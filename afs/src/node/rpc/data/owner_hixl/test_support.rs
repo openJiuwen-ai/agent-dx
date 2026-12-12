@@ -58,7 +58,6 @@ pub(crate) struct MemoryExports {
     pub(crate) fail_release: AtomicBool,
     /// Fails the next quarantine call once.
     pub(crate) fail_quarantine: AtomicBool,
-    pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl MemoryExports {
@@ -86,20 +85,11 @@ impl MemoryExports {
             fail_export_unsupported_at: AtomicUsize::new(0),
             fail_release: AtomicBool::new(false),
             fail_quarantine: AtomicBool::new(false),
-            pause: Mutex::new(None),
         }
     }
 
     pub(crate) fn active(&self) -> usize {
         self.memory.lock().unwrap().active.len()
-    }
-
-    /// Pauses the next reserve after taking a slot, with the pool lock released.
-    pub(crate) fn pause_next_export(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-        let (entered, wait_for_entry) = mpsc::sync_channel(1);
-        let (resume, wait_for_resume) = mpsc::sync_channel(1);
-        *self.pause.lock().unwrap() = Some((entered, wait_for_resume));
-        (wait_for_entry, resume)
     }
 
     /// Simulates a terminal native WRITE to a published address.
@@ -221,7 +211,7 @@ impl MemoryExports {
                     "all export slots are in use",
                 )
             })?;
-        memory.next_address += 0x1000;
+        memory.next_address += self.info.window_bytes.max(length).max(0x1000) as u64;
         memory.next_generation += 1;
         let (address, generation) = (memory.next_address, memory.next_generation);
         memory.active.insert(slot_id, (generation, address));
@@ -238,11 +228,6 @@ impl MemoryExports {
         // slots from published descriptors, once filling has finished.
         let reservation = unsafe { ReservedExport::from_raw(window, bytes.as_mut_ptr()) };
         drop(memory);
-        let pause = self.pause.lock().unwrap().take();
-        if let Some((entered, resume)) = pause {
-            entered.send(()).unwrap();
-            resume.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
         Ok(reservation)
     }
 
@@ -282,9 +267,6 @@ pub(crate) struct MemorySource {
     pub(super) append_writes: AtomicBool,
     max_chunk: usize,
     pause_write: Mutex<Option<WritePause>>,
-    overlap: Option<OverlapProbe>,
-    /// A non-empty read covering one of these offsets fails with its error code.
-    failing_offsets: Mutex<Vec<(u64, afs_error::ErrorCode)>>,
     /// Files a batch prepare can list, keyed by root-relative path. An open
     /// handle `OPEN_HANDLE#<path>` reads the tree file at `<path>`.
     pub(crate) tree: Arc<MemoryTree>,
@@ -315,14 +297,12 @@ impl MemoryEntry {
     }
 }
 
-/// Directory tree behind batch prepares and `OPEN_HANDLE#<path>` handles.
+/// Directory tree behind batch pushes and `OPEN_HANDLE#<path>` handles.
 #[derive(Default)]
 pub(crate) struct MemoryTree {
     entries: Mutex<BTreeMap<Vec<u8>, MemoryEntry>>,
     /// Batch opens of these paths fail.
     failing_opens: Mutex<HashSet<Vec<u8>>>,
-    /// These paths are rewritten between the batch stat and its open.
-    rewrite_on_open: Mutex<HashSet<Vec<u8>>>,
     pub(crate) listings: AtomicUsize,
     pub(crate) listed_entries: AtomicUsize,
     directory_version: AtomicUsize,
@@ -375,16 +355,8 @@ impl MemoryTree {
             .unwrap()
             .insert(path.as_bytes().to_vec());
     }
-
-    pub(crate) fn rewrite_on_open(&self, path: &str) {
-        self.rewrite_on_open
-            .lock()
-            .unwrap()
-            .insert(path.as_bytes().to_vec());
-    }
 }
 
-/// The tree path an `OPEN_HANDLE#<path>` handle names.
 pub(crate) fn tree_path(handle: &[u8]) -> Option<&[u8]> {
     let rest = handle.strip_prefix(OPEN_HANDLE)?;
     let index = rest.iter().position(|byte| *byte == b'#')?;
@@ -455,15 +427,6 @@ impl OwnerBatchDirectory for MemoryDirectory {
                 "injected open failure",
             ));
         }
-        if self.tree.rewrite_on_open.lock().unwrap().contains(&path)
-            && let Some(entry) = self.tree.entries.lock().unwrap().get_mut(&path)
-        {
-            entry
-                .data
-                .iter_mut()
-                .for_each(|byte| *byte = byte.wrapping_add(1));
-            entry.mtime_ns += 1;
-        }
         let entry = self
             .tree
             .get(&path)
@@ -497,15 +460,6 @@ impl OwnerBatchSource for MemoryBatchSource {
     }
 }
 
-/// Holds the first source reads until `target` of them run at once or the
-/// deadline passes, and records the largest concurrency it observed.
-struct OverlapProbe {
-    target: usize,
-    deadline: Mutex<Option<Instant>>,
-    active: AtomicUsize,
-    peak: AtomicUsize,
-}
-
 impl MemorySource {
     pub(crate) fn new(data: Vec<u8>, max_chunk: usize) -> Self {
         Self {
@@ -516,8 +470,6 @@ impl MemorySource {
             append_writes: AtomicBool::new(false),
             max_chunk,
             pause_write: Mutex::new(None),
-            overlap: None,
-            failing_offsets: Mutex::new(Vec::new()),
             tree: Arc::new(MemoryTree::default()),
         }
     }
@@ -545,50 +497,6 @@ impl MemorySource {
         }
         file[offset..end].copy_from_slice(&data[..written]);
         written
-    }
-
-    /// Makes every non-empty read whose range covers `offset` fail with `code`.
-    pub(crate) fn fail_read_at(&self, offset: u64, code: afs_error::ErrorCode) {
-        self.failing_offsets.lock().unwrap().push((offset, code));
-    }
-
-    pub(crate) fn with_overlap_probe(mut self, target: usize) -> Self {
-        self.overlap = Some(OverlapProbe {
-            target,
-            deadline: Mutex::new(None),
-            active: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-        });
-        self
-    }
-
-    /// The largest number of source reads that ran at the same time.
-    pub(crate) fn peak_overlap(&self) -> usize {
-        self.overlap
-            .as_ref()
-            .map_or(0, |probe| probe.peak.load(Ordering::SeqCst))
-    }
-
-    fn enter_probe(&self) {
-        let Some(probe) = &self.overlap else {
-            return;
-        };
-        let active = probe.active.fetch_add(1, Ordering::SeqCst) + 1;
-        probe.peak.fetch_max(active, Ordering::SeqCst);
-        let deadline = *probe
-            .deadline
-            .lock()
-            .unwrap()
-            .get_or_insert_with(|| Instant::now() + std::time::Duration::from_millis(500));
-        while Instant::now() < deadline && probe.peak.load(Ordering::SeqCst) < probe.target {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    }
-
-    fn exit_probe(&self) {
-        if let Some(probe) = &self.overlap {
-            probe.active.fetch_sub(1, Ordering::SeqCst);
-        }
     }
 }
 
@@ -675,22 +583,6 @@ impl OwnerWindowSource for MemorySource {
             return Ok(0);
         }
         self.reads.fetch_add(1, Ordering::SeqCst);
-        if let Some((_, code)) = self
-            .failing_offsets
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(failing, _)| {
-                (offset..offset.saturating_add(out.len().min(self.max_chunk) as u64))
-                    .contains(failing)
-            })
-        {
-            return Err(afs_error::Error::coded(
-                *code,
-                "injected source read failure",
-            ));
-        }
-        self.enter_probe();
         let data = match tree_path(&file.handle) {
             Some(path) => self
                 .tree
@@ -699,7 +591,6 @@ impl OwnerWindowSource for MemorySource {
                 .unwrap_or_default(),
             None => self.data.lock().unwrap().clone(),
         };
-        self.exit_probe();
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
             .min(data.len());

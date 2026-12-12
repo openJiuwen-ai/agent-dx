@@ -1,9 +1,5 @@
-//! Reads and writes multiplex one control session per lane. A request slot owns its
-//! pending read release or write window; the lane wire owns the control grant.
-use super::{
-    HomeLease, HomePool, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader, ParkedFlush, RootAccess,
-    protocol_error, remaining,
-};
+//! Shared control sessions and bounded operation slots for Home-initiated transfers.
+use super::{HomeLease, HomePool, HomeSession, LeaseUse, OwnerHixlReader, RootAccess, remaining};
 use afs_error::Result;
 use afs_protocol::node_data::owner_files_client::OwnerFilesClient;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -31,7 +27,7 @@ impl LaneSessions {
             wire.try_lock().is_ok_and(|wire| {
                 wire.as_ref().is_none_or(|wire| {
                     !wire.unresolved_io.load(Ordering::Acquire)
-                        && !wire.release_fenced.load(Ordering::Acquire)
+                        && !wire.poisoned.load(Ordering::Acquire)
                         && Arc::strong_count(wire) == 1
                         && wire.home_idle() >= super::HOME_POOL_IDLE
                 })
@@ -48,8 +44,6 @@ impl LaneSessions {
 }
 
 impl OwnerHixlReader {
-    // A validated successor already owns a credit on this grant.
-    #[allow(clippy::too_many_arguments)]
     async fn lane_session(
         &self,
         current: &mut Option<Wire>,
@@ -58,7 +52,6 @@ impl OwnerHixlReader {
         client: &OwnerFilesClient<Channel>,
         access: &RootAccess,
         deadline: Instant,
-        has_successor: bool,
     ) -> Result<Option<Arc<HomeSession>>> {
         if let Some(active) = current.as_ref() {
             let has_leases_or_tickets = Arc::strong_count(active) > 1;
@@ -68,7 +61,7 @@ impl OwnerHixlReader {
             if active.unresolved_io.load(Ordering::Acquire) {
                 return Err(lane_unavailable());
             }
-            if !must_rotate(active, access, has_successor)
+            if !must_rotate(active, access)
                 && (active.home_idle() < self.policy.session_idle || has_leases_or_tickets)
             {
                 return Ok(Some(active.clone()));
@@ -78,13 +71,10 @@ impl OwnerHixlReader {
             if has_leases_or_tickets {
                 return Err(lane_unavailable());
             }
-            if !active.retired.load(Ordering::Acquire) {
-                let started = Instant::now();
-                let closed =
-                    super::close_session(active, remaining(deadline)?.min(self.timeout)).await;
-                self.observe(super::Operation::Close, started.elapsed(), closed.is_ok());
-                closed?;
-            }
+            let started = Instant::now();
+            let closed = super::close_session(active, remaining(deadline)?.min(self.timeout)).await;
+            self.observe(super::Operation::Close, started.elapsed(), closed.is_ok());
+            closed?;
             *current = None;
         }
         let Some(session) = self.establish(home, client, access, deadline, lane).await? else {
@@ -118,7 +108,7 @@ impl OwnerHixlReader {
                     tokio::time::timeout(remaining(deadline)?, lanes.wires[lane].lock())
                         .await
                         .map_err(|_| admission_timeout())?;
-                self.lane_session(&mut current, lane, home, client, access, deadline, false)
+                self.lane_session(&mut current, lane, home, client, access, deadline)
                     .await
             }
             .await;
@@ -160,7 +150,7 @@ impl OwnerHixlReader {
         access: &RootAccess,
         deadline: Instant,
         permit: OwnedSemaphorePermit,
-        purpose: LeaseUse<'_>,
+        purpose: LeaseUse,
     ) -> Result<Option<HomeLease>> {
         let lanes = &pool.lanes;
         let mut start = lanes.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
@@ -183,7 +173,7 @@ impl OwnerHixlReader {
                     }
                     .boxed()
                 };
-                let (mut guard, current) = if let Some(pair) = ready.take() {
+                let (guard, mut current) = if let Some(pair) = ready.take() {
                     pair
                 } else if let Ok(guard) = slot.clone().try_lock_owned() {
                     if let Ok(current) = wire.try_lock() {
@@ -198,68 +188,18 @@ impl OwnerHixlReader {
                     }
                     continue;
                 };
-                let mut current =
-                    if guard.has_pending_read_release() || guard.write_window.is_some() {
-                        let same_wire = guard.session.as_ref().is_some_and(|old| {
-                            current
-                                .as_ref()
-                                .is_some_and(|active| Arc::ptr_eq(old, active))
-                        });
-                        // Pending tickets pin their original grant. Do not keep the target wire
-                        // locked while a Release or Abort goes to that grant.
-                        drop(current);
-                        let alternate = lanes.wires.len() > 1 && offset + 1 < pool.slots.len();
-                        let drained = match self
-                            .drain_slot(&mut guard, access, deadline, purpose, same_wire, alternate)
-                            .await
-                        {
-                            Ok(drained) => drained,
-                            Err(error) => {
-                                last_error = Some(error);
-                                continue;
-                            }
-                        };
-                        if drained && same_wire {
-                            failed_wires[lane] = false;
-                        }
-                        if failed_wires[lane] && guard.write_window.is_none() {
-                            continue;
-                        }
-                        let Ok(current) = wire.try_lock() else {
-                            busy.push(wait());
-                            continue;
-                        };
-                        current
-                    } else {
-                        guard.session = None;
-                        if failed_wires[lane] {
-                            continue;
-                        }
-                        current
-                    };
-                let has_successor = guard.write_window.is_some();
-                // A full grant with known outcomes can be replaced once the old leases drop.
-                // Keep scanning: another lane may already be available or a parked ticket
-                // in a later slot may be the very reference preventing rotation.
-                if current.as_ref().is_some_and(|s| {
-                    !has_successor
-                        && s.write_budget.is_full()
-                        && Arc::strong_count(s) > 1
-                        && !must_rotate(s, access, true)
-                }) {
+                if failed_wires[lane] {
+                    continue;
+                }
+                if current
+                    .as_ref()
+                    .is_some_and(|s| s.write_budget.is_full() && Arc::strong_count(s) > 1)
+                {
                     draining_budget = true;
                     continue;
                 }
                 let session = match self
-                    .lane_session(
-                        &mut current,
-                        lane,
-                        home,
-                        client,
-                        access,
-                        deadline,
-                        has_successor,
-                    )
+                    .lane_session(&mut current, lane, home, client, access, deadline)
                     .await
                 {
                     Ok(Some(session)) => session,
@@ -273,16 +213,6 @@ impl OwnerHixlReader {
                         continue;
                     }
                 };
-                if (guard.has_pending_read_release() || guard.write_window.is_some())
-                    && !guard
-                        .session
-                        .as_ref()
-                        .is_some_and(|old| Arc::ptr_eq(old, &session))
-                {
-                    return Err(protocol_error(
-                        "cannot move a pending ticket to another session",
-                    ));
-                }
                 let reverse_credit = if matches!(purpose, LeaseUse::Reverse) {
                     // Serialize session selection and allocation of its last receipt.
                     let Some(credit) = session.write_budget.try_reserve() else {
@@ -293,18 +223,10 @@ impl OwnerHixlReader {
                 } else {
                     None
                 };
-                guard.touched = Some(Instant::now());
-                guard.session = Some(session.clone());
                 return Ok(Some(HomeLease {
                     reverse_credit,
                     session,
-                    guard,
-                    flush: ParkedFlush {
-                        pool: pool.clone(),
-                        park: self.release_park,
-                        timeout: self.timeout,
-                        metrics: self.metrics.clone(),
-                    },
+                    _guard: guard,
                     _permit: permit,
                 }));
             }
@@ -333,78 +255,13 @@ impl OwnerHixlReader {
             return last_error.map_or(Ok(None), Err);
         }
     }
-
-    /// Drains tickets through the slot's original session before changing its grant or use.
-    async fn drain_slot(
-        &self,
-        slot: &mut HomeSlot,
-        access: &RootAccess,
-        deadline: Instant,
-        purpose: LeaseUse<'_>,
-        same_wire: bool,
-        alternate: bool,
-    ) -> Result<bool> {
-        let old = slot
-            .session
-            .clone()
-            .ok_or_else(|| protocol_error("pending HIXL ticket has no owning session"))?;
-        // Only a matching writer on the original grant may consume a successor,
-        // including at the budget limit: the window already owns its ticket credit.
-        let reuse_window = same_wire
-            && !must_rotate(&old, access, true)
-            && old.home_idle() < self.policy.session_idle
-            && slot.write_window.as_ref().is_some_and(|window| {
-                matches!(purpose, LeaseUse::Write(Some(handle)) if window.can_reuse(access, handle))
-            });
-        let mut drained = false;
-        if slot.write_window.is_some() && !reuse_window {
-            slot.return_write_window(&old, drain_budget(deadline, alternate)?.min(self.timeout))
-                .await?;
-            drained = true;
-        }
-        // Only a healthy read on the original wire can piggyback a Release. Retry
-        // a failed attempt or one handed back by the background worker immediately.
-        if slot.has_pending_read_release()
-            && (!same_wire
-                || must_rotate(&old, access, false)
-                || !matches!(purpose, LeaseUse::Read)
-                || slot.cleanup.is_some()
-                || slot.scheduled_release.is_none())
-        {
-            let budget = drain_budget(deadline, alternate)?;
-            tokio::time::timeout(
-                budget,
-                slot.flush_parked(
-                    &old,
-                    self.timeout.min(super::RELEASE_RETRY_RPC_TIMEOUT),
-                    self.metrics.as_ref(),
-                ),
-            )
-            .await
-            .map_err(|_| admission_timeout())??;
-            slot.scheduled_release = None;
-            drained = true;
-        }
-        // flush_parked can clear the session on acknowledgement. Keep its owner if
-        // a successor is still attached; otherwise let the wire rotate if needed.
-        slot.session =
-            (slot.has_pending_read_release() || slot.write_window.is_some()).then_some(old);
-        Ok(drained)
-    }
 }
 
-fn must_rotate(session: &HomeSession, access: &RootAccess, has_successor: bool) -> bool {
+fn must_rotate(session: &HomeSession, access: &RootAccess) -> bool {
     session.reply.home_session_id != access.home_session_id
         || session.unresolved_io.load(Ordering::Acquire)
         || session.poisoned.load(Ordering::Acquire)
-        || session.retired.load(Ordering::Acquire)
-        || session.release_fenced.load(Ordering::Acquire)
-        || (!has_successor && session.write_budget.is_full())
-}
-
-fn drain_budget(deadline: Instant, alternate: bool) -> Result<Duration> {
-    let budget = remaining(deadline)?;
-    Ok(if alternate { budget / 2 } else { budget })
+        || session.write_budget.is_full()
 }
 
 fn lane_unavailable() -> afs_error::Error {
@@ -427,7 +284,6 @@ mod tests {
     use super::{HomeSession, LaneSessions, RootAccess, must_rotate};
     use afs_protocol::node_data::OwnerNegotiateHixlReply;
     use afs_protocol::node_data::owner_files_client::OwnerFilesClient;
-    use std::sync::atomic::Ordering;
     use std::time::Instant;
     use tonic::transport::Channel;
 
@@ -440,7 +296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_budget_only_allows_an_existing_write_successor() {
+    async fn exhausted_receipt_budget_requires_a_new_session() {
         let access = RootAccess {
             home_session_id: "original".into(),
             ..Default::default()
@@ -449,16 +305,7 @@ mod tests {
         for _ in 0..MAX_SESSION_WRITE_TICKETS {
             session.write_budget.try_reserve().unwrap().mark_sent();
         }
-        assert!(must_rotate(&session, &access, false));
-        assert!(!must_rotate(&session, &access, true));
-        session.release_fenced.store(true, Ordering::Release);
-        assert!(must_rotate(&session, &access, true));
-        session.release_fenced.store(false, Ordering::Release);
-        let next = RootAccess {
-            home_session_id: "successor".into(),
-            ..access
-        };
-        assert!(must_rotate(&session, &next, true));
+        assert!(must_rotate(&session, &access));
     }
 
     fn session(access: &RootAccess) -> HomeSession {
@@ -475,9 +322,7 @@ mod tests {
             client,
             write_budget: Default::default(),
             poisoned: Default::default(),
-            release_fenced: Default::default(),
             unresolved_io: Default::default(),
-            retired: Default::default(),
         }
     }
 }

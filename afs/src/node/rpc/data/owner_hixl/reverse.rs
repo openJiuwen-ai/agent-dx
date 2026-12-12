@@ -5,16 +5,17 @@ use crate::node::data_plane::hixl::TransferLane;
 use crate::node::storage::MAX_TRANSFER_BYTES;
 use crate::node::vfs::types::WriteOptions;
 use afs_protocol::node_data::{OwnerReverseHixlReply, OwnerReverseHixlRequest};
-use afs_transport::hixl::TransferRole;
+use afs_transport::hixl::{MAX_BATCH_WINDOWS, TransferRole};
 use prost::Message;
 
 pub(super) struct ReversePeer {
     pub(super) lane: usize,
-    engine: String,
-    generation: u64,
-    home: EngineInfo,
+    pub(super) engine: String,
+    pub(super) generation: u64,
+    pub(super) home: EngineInfo,
     pub(super) snapshot_profile: bool,
-    native: Arc<dyn TransferLane>,
+    pub(super) buffered_write: bool,
+    pub(super) native: Arc<dyn TransferLane>,
 }
 
 /// Never evict a receipt from a live session: a late RPC must not repeat DMA or a file write.
@@ -29,7 +30,7 @@ impl ReverseReceipt {
     }
 }
 
-const MAX_RECEIPTS: usize = 4096;
+pub(super) const MAX_RECEIPTS: usize = 4096;
 
 /// Cluster node IDs are derived from the accepted socket's IPv4 address after
 /// certificate verification, never from the reverse request or its headers.
@@ -57,14 +58,12 @@ impl OwnerHixlService {
         request: &OwnerNegotiateHixlRequest,
         lanes: &[EngineInfo],
     ) -> Result<Option<Arc<ReversePeer>>, Status> {
-        if (self.reverse_reads, self.reverse_writes)
-            != (request.reverse_reads, request.reverse_writes)
-        {
+        if self.reverse_reads != request.reverse_reads {
             return Err(super::super::hixl::unsupported_status(
                 "OwnerFs HIXL directions differ",
             ));
         }
-        if !self.reverse_reads && !self.reverse_writes {
+        if !request.reverse_reads && !request.reverse_writes {
             if request.lane_id != 0 {
                 return Err(invalid("forward HIXL negotiation does not select a lane"));
             }
@@ -92,6 +91,7 @@ impl OwnerHixlService {
                 && self.provider.export_slots(lane) != 0
                 && SlotChecksum::negotiate(&request.slot_checksum_algorithms)
                     == SlotChecksum::Crc32c,
+            buffered_write: request.reverse_writes && self.reverse_writes && self.buffered_writes,
             native,
         })))
     }
@@ -169,6 +169,11 @@ impl OwnerHixlService {
                 .reverse
                 .as_ref()
                 .ok_or_else(|| invalid("not a reverse session"))?;
+            if request.file_write && !endpoint.buffered_write {
+                return Err(super::super::hixl::unsupported_status(
+                    "buffered write was not negotiated",
+                ));
+            }
             if endpoint.lane != lane
                 || endpoint.generation != request.client_engine_generation
                 || (request.file_write && request.checksum.len() != session.checksum.len())
@@ -182,6 +187,11 @@ impl OwnerHixlService {
                 self.provider.export_slots(lane),
             )?;
             let windows = checked_windows(&request, endpoint.home.window_bytes, limit)?;
+            if session.batch_receipts.contains_key(&request.operation_id) {
+                return Err(invalid(
+                    "reverse I/O identity already used for directory batch",
+                ));
+            }
             if let Some(old) = session.reverse_receipts.get(&request.operation_id) {
                 if old.fingerprint != fingerprint {
                     return Err(invalid(
@@ -193,7 +203,7 @@ impl OwnerHixlService {
                     .clone()
                     .unwrap_or_else(|| Err(Status::unavailable("reverse I/O still in flight")));
             }
-            if session.reverse_receipts.len() >= MAX_RECEIPTS {
+            if session.reverse_receipts.len() + session.batch_receipts.len() >= MAX_RECEIPTS {
                 return Err(exhausted("reverse HIXL session receipt budget exhausted"));
             }
             // The runtime group does not replace lanes or their generations.

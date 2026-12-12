@@ -95,7 +95,7 @@ impl Hixl {
                         timeout,
                     )?
                     .with_reverse_policy(reverse_reads, reverse_writes)
-                    .with_snapshot_profile(cfg.hixl.snapshot_profile_requested())
+                    .with_snapshot_profile(reverse_reads && cfg.hixl.supports_snapshot_push())
                     .with_owner_metrics(owner_metrics.clone());
                     if let Some(metrics) = &metrics {
                         reader = reader.with_metrics(metrics.clone());
@@ -150,7 +150,8 @@ pub(super) fn serve_home(
             .with_policy(&cfg.hixl.trusted_peers, cfg.hixl.ownerfs_buffered_writes)
             .with_reverse_policy(reverse_reads, reverse_writes)
             .with_snapshot_profile(
-                cfg.hixl.snapshot_profile_requested()
+                reverse_reads
+                    && cfg.hixl.supports_snapshot_push()
                     && afs_transport::hixl::supports_fabric_snapshot_exports(),
             );
     if let Some(metrics) = &state.hixl_metrics {

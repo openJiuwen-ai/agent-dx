@@ -248,15 +248,6 @@ impl TransferRuntime for ReverseRuntime {
             .get(lane)
             .map(|memory| Arc::clone(memory) as Arc<dyn TransferLane>)
     }
-
-    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
-        assert_eq!(lane, 0);
-        Ok(())
-    }
-
-    fn quarantine(&self) -> Result<(), HixlError> {
-        Ok(())
-    }
 }
 
 struct Fixture {
@@ -836,4 +827,60 @@ async fn snapshot_profile_quarantines_uncertain_dma_without_releasing_exports() 
         assert_eq!(exports.releases.load(Ordering::SeqCst), 0);
         assert_eq!(exports.active(), 2);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_batch_submits_home_write_once_and_replays_the_receipt() {
+    use afs_protocol::node_data::OwnerPushBatchHixlRequest;
+
+    let fixture = Fixture::new(b"abcde", WINDOW).await;
+    fixture.source.tree.insert_directory("batch");
+    fixture.source.tree.insert("batch/a", b"abcd".to_vec());
+    fixture.source.tree.insert("batch/b", b"x".to_vec());
+    fixture.source.tree.fail_open("batch/b");
+    fixture.source.tree.insert("batch/c", b"e".to_vec());
+    let read = fixture.request("batch-push", false);
+    let request = OwnerPushBatchHixlRequest {
+        session_id: read.session_id,
+        operation_id: read.operation_id,
+        access: read.access,
+        lane_id: read.lane_id,
+        client_engine_generation: read.client_engine_generation,
+        timeout_ms: read.timeout_ms,
+        slots: read.slots,
+        parent_path: b"batch".to_vec(),
+        anchor_name: b"a".to_vec(),
+        max_file_bytes: 4,
+        ..Default::default()
+    };
+    let mut invalid = request.clone();
+    invalid.slots[1].address = invalid.slots[0].address;
+    assert!(
+        fixture
+            .home
+            .push_batch(PEER.to_owned(), invalid)
+            .await
+            .is_err()
+    );
+    let mut invalid = request.clone();
+    invalid.lane_id = 1;
+    assert!(
+        fixture
+            .home
+            .push_batch(PEER.to_owned(), invalid)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.peer_memory.writes.load(Ordering::SeqCst), 0);
+
+    let call = || fixture.home.push_batch(PEER.to_owned(), request.clone());
+    let reply = call().await.unwrap().into_inner();
+    assert_eq!(reply.files.len(), 2);
+    assert_eq!(reply.files[0].checksum, CHECKSUM.digest(b"abcd"));
+    assert_eq!(reply.files[1].name, b"c");
+    assert_eq!(reply.files[1].offset_in_slot, 1);
+    assert_eq!(reply.files[1].checksum, CHECKSUM.digest(b"e"));
+    assert_eq!(reply, call().await.unwrap().into_inner());
+    assert_eq!(fixture.peer_memory.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.peer_memory.reads.load(Ordering::SeqCst), 0);
 }

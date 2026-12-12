@@ -886,7 +886,8 @@ impl OwnerReadSession {
         epoch: u64,
     ) -> Option<usize> {
         let reader = &self.reader;
-        if entry.batch.is_some()
+        if reader.policy.max_inflight < 2
+            || entry.batch.is_some()
             || state.streak < SEQUENTIAL_STREAK
             || state.pending.is_some()
             || entry.epoch.load(Ordering::Acquire) != epoch

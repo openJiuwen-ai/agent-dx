@@ -2189,46 +2189,11 @@ impl OwnerFiles for OwnerFilesService {
         owner_hixl_rpc!(self, request, "OwnerFiles.ReverseHixl", reverse_io)
     }
 
-    async fn prepare_read_hixl(
+    async fn push_batch_hixl(
         &self,
-        request: Request<afs_protocol::node_data::OwnerPrepareReadHixlRequest>,
-    ) -> Result<Response<afs_protocol::node_data::OwnerPrepareReadHixlReply>, Status> {
-        owner_hixl_rpc!(self, request, "OwnerFiles.PrepareReadHixl", prepare)
-    }
-
-    async fn prepare_batch_hixl(
-        &self,
-        request: Request<afs_protocol::node_data::OwnerPrepareBatchHixlRequest>,
-    ) -> Result<Response<afs_protocol::node_data::OwnerPrepareBatchHixlReply>, Status> {
-        owner_hixl_rpc!(self, request, "OwnerFiles.PrepareBatchHixl", prepare_batch)
-    }
-
-    async fn prepare_write_hixl(
-        &self,
-        request: Request<afs_protocol::node_data::OwnerPrepareWriteHixlRequest>,
-    ) -> Result<Response<afs_protocol::node_data::OwnerPrepareWriteHixlReply>, Status> {
-        owner_hixl_rpc!(self, request, "OwnerFiles.PrepareWriteHixl", prepare_write)
-    }
-
-    async fn commit_write_hixl(
-        &self,
-        request: Request<afs_protocol::node_data::OwnerFinishWriteHixlRequest>,
-    ) -> Result<Response<afs_protocol::node_data::OwnerCommitWriteHixlReply>, Status> {
-        owner_hixl_rpc!(self, request, "OwnerFiles.CommitWriteHixl", commit_write)
-    }
-
-    async fn abort_write_hixl(
-        &self,
-        request: Request<afs_protocol::node_data::OwnerAbortWriteHixlRequest>,
-    ) -> Result<Response<afs_protocol::node_data::OwnerAbortWriteHixlReply>, Status> {
-        owner_hixl_rpc!(self, request, "OwnerFiles.AbortWriteHixl", abort_write)
-    }
-
-    async fn release_hixl_read(
-        &self,
-        request: Request<afs_protocol::node_data::OwnerReleaseHixlReadRequest>,
-    ) -> Result<Response<afs_protocol::node_data::OwnerReleaseHixlReadReply>, Status> {
-        owner_hixl_rpc!(self, request, "OwnerFiles.ReleaseHixlRead", release)
+        request: Request<afs_protocol::node_data::OwnerPushBatchHixlRequest>,
+    ) -> Result<Response<afs_protocol::node_data::OwnerPushBatchHixlReply>, Status> {
+        owner_hixl_rpc!(self, request, "OwnerFiles.PushBatchHixl", push_batch)
     }
 
     async fn close_hixl(

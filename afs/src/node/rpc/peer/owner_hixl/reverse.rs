@@ -7,10 +7,10 @@ use afs_protocol::node_data::{OwnerReverseHixlReply, OwnerReverseHixlRequest};
 use afs_transport::hixl::ReservedExport;
 
 /// The reservation pointers are used only by the exclusive lease owner, on one task at a time.
-struct RemoteSlots {
+pub(super) struct RemoteSlots {
     provider: Arc<dyn ExportProvider>,
     slots: Vec<ReservedExport>,
-    published: bool,
+    pub(super) published: bool,
     session: Arc<HomeSession>,
 }
 // SAFETY: Registered host allocations are stable across threads. This private guard owns the
@@ -18,7 +18,7 @@ struct RemoteSlots {
 // a dropped pending guard quarantines the lane instead of freeing the underlying allocations.
 unsafe impl Send for RemoteSlots {}
 impl RemoteSlots {
-    fn new(
+    pub(super) fn new(
         provider: Arc<dyn ExportProvider>,
         session: Arc<HomeSession>,
         lengths: &[usize],
@@ -46,7 +46,7 @@ impl RemoteSlots {
         }
         Ok(lease)
     }
-    fn descriptors(&self) -> Vec<OwnerHixlSlot> {
+    pub(super) fn descriptors(&self) -> Vec<OwnerHixlSlot> {
         self.slots
             .iter()
             .map(|s| {
@@ -67,6 +67,18 @@ impl RemoteSlots {
             count,
         )
     }
+    pub(super) fn copy_prefixes(&mut self, lengths: &[usize]) -> afs_error::Result<Vec<u8>> {
+        let mut out = reserve_reverse_output(lengths.iter().sum())?;
+        for (slot, &length) in self.slots.iter_mut().zip(lengths) {
+            let prefix = slot
+                .as_mut_slice()
+                .get(..length)
+                .ok_or_else(|| protocol_error("directory batch slot prefix exceeds capacity"))?;
+            out.extend_from_slice(prefix);
+        }
+        Ok(out)
+    }
+
     fn fill(&mut self, mut bytes: &[u8]) {
         for slot in &mut self.slots {
             let len = slot.window().length;
@@ -85,8 +97,8 @@ impl Drop for RemoteSlots {
                 .map(|s| (s.window().slot_id, s.window().generation))
                 .collect::<Vec<_>>();
             self.slots.clear();
-            // SAFETY: Unpublished or explicitly acknowledged by the Home with matching operation
-            // identity and engine generation. No slice escapes this guard, and its local handles have been cleared.
+            // SAFETY: Slots are unpublished or Home confirmed DMA completion via the
+            // matching reply or the terminal write checksum error. Local handles are cleared.
             if unsafe { self.provider.release_exports(self.session.lane, ids) }.is_ok() {
                 return;
             }
@@ -120,7 +132,9 @@ impl OwnerHixlReader {
         budget: Option<BudgetLease>,
         mut lease: HomeLease,
     ) -> afs_error::Result<Fetched> {
-        let profile = if request.purpose == FetchPurpose::ProfileSnapshot {
+        let profile = if request.purpose == FetchPurpose::ProfileSnapshot
+            && lease.session.reply.snapshot_profile
+        {
             let (_, _, slot, slots) = self.read_lane(&lease.session)?;
             Some(SnapshotCapacity {
                 slot,
@@ -249,6 +263,14 @@ impl OwnerHixlReader {
                 result.is_ok(),
             );
         }
+        if request.file_write
+            && result.as_ref().is_err_and(|error| {
+                error.code() == afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_CHECKSUM
+            })
+        {
+            // Home emits this code only after READ completion and before file I/O.
+            slots.published = false;
+        }
         let reply = result?;
         let count =
             usize::try_from(reply.count).map_err(|_| protocol_error("reverse count overflow"))?;
@@ -338,7 +360,7 @@ fn reserve_reverse_output(count: usize) -> afs_error::Result<Vec<u8>> {
     Ok(output)
 }
 
-fn reverse_checksum_mismatch() -> afs_error::Error {
+pub(super) fn reverse_checksum_mismatch() -> afs_error::Error {
     afs_error::Error::coded(
         afs_error::NODE_TRANSFER_CORRUPT_DATA,
         "reverse read checksum mismatch",
@@ -370,13 +392,33 @@ async fn reverse_rpc(
     request: &OwnerReverseHixlRequest,
     deadline: Instant,
 ) -> afs_error::Result<OwnerReverseHixlReply> {
-    let mut client = session.client.clone();
+    retry_reverse_rpc(
+        session,
+        request,
+        deadline,
+        |mut client, command| async move { client.reverse_hixl(command).await },
+    )
+    .await
+}
+
+pub(super) async fn retry_reverse_rpc<Req, Reply, Call, Fut>(
+    session: &HomeSession,
+    request: &Req,
+    deadline: Instant,
+    call: Call,
+) -> afs_error::Result<Reply>
+where
+    Req: Clone,
+    Call: Fn(OwnerFilesClient<Channel>, tonic::Request<Req>) -> Fut,
+    Fut: std::future::Future<Output = Result<tonic::Response<Reply>, tonic::Status>>,
+{
+    let client = session.client.clone();
     for attempt in 0..3 {
         let left = remaining(deadline)?;
         let slice = if attempt == 0 { left / 2 } else { left };
         let mut command = afs_tracing::request_with_current_context(request.clone());
         command.set_timeout(slice);
-        match tokio::time::timeout(slice, client.reverse_hixl(command)).await {
+        match tokio::time::timeout(slice, call(client.clone(), command)).await {
             Ok(Ok(reply)) => return Ok(reply.into_inner()),
             Ok(Err(e))
                 if attempt == 2

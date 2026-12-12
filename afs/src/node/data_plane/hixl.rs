@@ -11,7 +11,6 @@ pub(crate) use export::{ExportProvider, PendingExport, runtime_export_provider};
 pub use metrics::HixlMetrics;
 pub(crate) use metrics::{Operation, observe_optional};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// The synchronous snapshot profile reserves at most eight slots and 32 MiB per request.
@@ -109,8 +108,6 @@ pub(crate) trait TransferRuntime: Send + Sync {
     fn infos(&self) -> Vec<EngineInfo>;
     fn lane_count(&self) -> usize;
     fn lane(&self, lane: usize) -> Option<Arc<dyn TransferLane>>;
-    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError>;
-    fn quarantine(&self) -> Result<(), HixlError>;
 }
 
 impl TransferRuntime for HixlRuntimeGroup {
@@ -129,14 +126,6 @@ impl TransferRuntime for HixlRuntimeGroup {
     fn lane(&self, lane: usize) -> Option<Arc<dyn TransferLane>> {
         self.lane(lane)
             .map(|runtime| runtime as Arc<dyn TransferLane>)
-    }
-
-    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
-        self.quarantine_lane(lane)
-    }
-
-    fn quarantine(&self) -> Result<(), HixlError> {
-        self.quarantine()
     }
 }
 
@@ -210,13 +199,6 @@ impl SlotChecksum {
         }
     }
 
-    fn matches(self, bytes: &[u8], expected: &[u8]) -> bool {
-        match self {
-            Self::Blake3 => blake3::hash(bytes).as_bytes() == expected,
-            Self::Crc32c => super::checksum::checksum(bytes).to_le_bytes() == expected,
-        }
-    }
-
     pub(crate) fn digest(self, bytes: &[u8]) -> Vec<u8> {
         match self {
             Self::Blake3 => blake3::hash(bytes).as_bytes().to_vec(),
@@ -225,266 +207,13 @@ impl SlotChecksum {
     }
 }
 
-/// A native READ left uncertain: it may still be in flight on the device.
-fn uncertain_read(error: &HixlError) -> bool {
-    error.read_may_be_in_flight
-        || matches!(
-            error.kind,
-            HixlErrorKind::EnginePoisoned | HixlErrorKind::ShutdownIncomplete
-        )
-}
-
-pub(crate) struct ReadWindow {
-    pub address: u64,
-    pub length: u64,
-    pub checksum: Vec<u8>,
-}
-
-pub(crate) fn checked_slot_length(
-    address: u64,
-    generation: u64,
-    length: u64,
-    digest_bytes: usize,
-    capacity: usize,
-    checksum: SlotChecksum,
-) -> afs_error::Result<usize> {
-    usize::try_from(length)
-        .ok()
-        .filter(|length| {
-            address != 0
-                && generation != 0
-                && (1..=capacity).contains(length)
-                && digest_bytes == checksum.len()
-        })
-        .filter(|_| address.checked_add(length).is_some())
-        .ok_or_else(|| protocol_error("HIXL slot descriptor is invalid"))
-}
-
-pub(crate) enum Completion {
-    NotSubmitted,
-    Completed,
-    Unknown,
-}
-
-pub(crate) struct ReadFailure {
-    pub error: afs_error::Error,
-    pub completion: Completion,
-    pub reuse_session: bool,
-}
-
-impl ReadFailure {
-    fn before_submit(error: afs_error::Error) -> Self {
-        Self {
-            error,
-            completion: Completion::NotSubmitted,
-            reuse_session: true,
-        }
-    }
-
-    fn after_completion(error: afs_error::Error) -> Self {
-        Self {
-            error,
-            completion: Completion::Completed,
-            reuse_session: false,
-        }
-    }
-}
-
-fn protocol_error(message: &'static str) -> afs_error::Error {
-    afs_error::Error::coded(afs_error::CLIENT_PROTOCOL_VIOLATION, message)
-}
-
-fn worker_error(error: tokio::task::JoinError) -> afs_error::Error {
-    afs_error::Error::coded(afs_error::CLIENT_WORKER_FAILED, error.to_string())
-}
-
-async fn quarantine_lane(runtime: &Arc<dyn TransferRuntime>, lane: usize) {
-    let runtime = runtime.clone();
-    let _ = tokio::task::spawn_blocking(move || runtime.quarantine_lane(lane)).await;
-}
-
-/// The caller must let the owned operation finish if it stops waiting.
-/// Native completion is reported separately from checksum validation.
-pub(crate) async fn read_batch(
-    runtime: &Arc<dyn TransferRuntime>,
-    metrics: Option<&HixlMetrics>,
-    lane_id: usize,
-    engine: String,
-    slots: Vec<ReadWindow>,
-    checksum: SlotChecksum,
-    deadline: Instant,
-) -> Result<Vec<u8>, ReadFailure> {
-    let bad_length = || ReadFailure::before_submit(protocol_error("HIXL read length overflow"));
-    let windows = slots
-        .iter()
-        .map(|slot| {
-            usize::try_from(slot.length)
-                .map(|length| (slot.address, length))
-                .map_err(|_| bad_length())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let read = windows
-        .iter()
-        .try_fold(0_usize, |total, (_, length)| total.checked_add(*length))
-        .ok_or_else(bad_length)?;
-    let native = runtime
-        .lane(lane_id)
-        .ok_or_else(|| ReadFailure::before_submit(protocol_error("HIXL local lane disappeared")))?;
-    let buffer = native
-        .prepare_read_batch_buffer(read)
-        .map_err(|error| ReadFailure::before_submit(runtime_error(error)))?;
-    let started = Instant::now();
-    let transfer = tokio::task::spawn_blocking(move || {
-        native.read_batch_timed_into(TransferRole::Accessor, &engine, &windows, buffer, deadline)
-    })
-    .await;
-    let elapsed = started.elapsed();
-    let outcome = match transfer {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => {
-            observe_optional(metrics, Operation::Read, elapsed, false);
-            let uncertain = uncertain_read(&error);
-            let completion = if error.read_may_be_in_flight {
-                Completion::Unknown
-            } else {
-                Completion::NotSubmitted
-            };
-            if uncertain {
-                quarantine_lane(runtime, lane_id).await;
-            }
-            let exhausted = !uncertain && error.kind == HixlErrorKind::ResourceExhausted;
-            return Err(ReadFailure {
-                error: runtime_error(error),
-                completion,
-                reuse_session: exhausted,
-            });
-        }
-        Err(error) => {
-            observe_optional(metrics, Operation::Read, elapsed, false);
-            quarantine_lane(runtime, lane_id).await;
-            return Err(ReadFailure {
-                error: worker_error(error),
-                completion: Completion::Unknown,
-                reuse_session: false,
-            });
-        }
-    };
-    observe_optional(metrics, Operation::Read, elapsed, true);
-    if let Some(metrics) = metrics {
-        metrics.observe_lane_read(lane_id, elapsed, true);
-        metrics.observe_read_timing(&outcome.timing);
-        metrics.observe_native_batch(slots.len(), read);
-    }
-    let started = Instant::now();
-    let (bytes, validated) = tokio::task::spawn_blocking(move || {
-        let bytes = outcome.bytes;
-        let validated = bytes.len() == read && validate_slots(&slots, &bytes, checksum);
-        (bytes, validated)
-    })
-    .await
-    .map_err(|error| ReadFailure::after_completion(worker_error(error)))?;
-    observe_optional(metrics, Operation::Validate, started.elapsed(), validated);
-    if !validated {
-        return Err(ReadFailure::after_completion(afs_error::Error::coded(
-            afs_error::NODE_TRANSFER_CORRUPT_DATA,
-            "HIXL slot checksum differs",
-        )));
-    }
-    if let Some(metrics) = metrics {
-        metrics.record_validated_bytes(read as u64);
-        metrics.record_lane_validated_bytes(lane_id, read as u64);
-    }
-    Ok(bytes)
-}
-
-/// Verifies every slot digest on the shared bounded hash pool.
-fn validate_slots(slots: &[ReadWindow], bytes: &[u8], checksum: SlotChecksum) -> bool {
-    let mut ranges = Vec::with_capacity(slots.len());
-    let mut offset = 0_usize;
-    for slot in slots {
-        let Ok(length) = usize::try_from(slot.length) else {
-            return false;
-        };
-        let Some(end) = offset.checked_add(length) else {
-            return false;
-        };
-        let Some(data) = bytes.get(offset..end) else {
-            return false;
-        };
-        ranges.push((data, slot.checksum.as_slice()));
-        offset = end;
-    }
-    if offset != bytes.len() {
-        return false;
-    }
-    let valid = AtomicBool::new(true);
-    let check = |index: usize| {
-        let (data, expected) = ranges[index];
-        if !checksum.matches(data, expected) {
-            valid.store(false, Ordering::Release);
-        }
-    };
-    match validation_pool() {
-        Some(pool) if ranges.len() > 1 => pool.install(|| {
-            rayon_core::scope(|scope| {
-                for index in 0..ranges.len() {
-                    scope.spawn(move |_| check(index));
-                }
-            });
-        }),
-        _ => (0..ranges.len()).for_each(check),
-    }
-    valid.load(Ordering::Acquire)
-}
-
-/// Bounded hash pool for native window verification. Every window is hashed
-/// independently, so a group completes in roughly one window's hash time
-/// instead of the sum of its windows.
-fn validation_pool() -> Option<&'static rayon_core::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon_core::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let workers = std::thread::available_parallelism()
-            .map_or(4, |parallel| parallel.get())
-            .clamp(1, 8);
-        rayon_core::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .thread_name(|index| format!("afs-hixl-validate-{index}"))
-            .build()
-            .ok()
-    })
-    .as_ref()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{SlotChecksum, checked_slot_length};
-
     #[test]
     fn snapshot_profile_caps_both_slot_count_and_wire_bytes() {
         let mib = 1024 * 1024;
         assert_eq!(super::snapshot_profile_limit(mib, 2), 2 * mib);
         assert_eq!(super::snapshot_profile_limit(mib, 12), 8 * mib);
         assert_eq!(super::snapshot_profile_limit(8 * mib, 8), 32 * mib);
-    }
-
-    #[test]
-    fn invalid_slot_ranges_never_reach_the_native_read() {
-        let crc = SlotChecksum::Crc32c;
-        assert_eq!(
-            checked_slot_length(4096, 1, 4096, 4, 4096, crc).unwrap(),
-            4096
-        );
-        for (address, generation, length, digest_bytes) in [
-            (0, 1, 4096, 4),
-            (4096, 0, 4096, 4),
-            (4096, 1, 0, 4),
-            (4096, 1, 4097, 4),
-            (4096, 1, 4096, 32),
-            (u64::MAX, 1, 1, 4),
-        ] {
-            let error = checked_slot_length(address, generation, length, digest_bytes, 4096, crc)
-                .unwrap_err();
-            assert_eq!(error.code(), afs_error::CLIENT_PROTOCOL_VIOLATION);
-        }
     }
 }

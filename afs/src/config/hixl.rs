@@ -67,15 +67,6 @@ pub enum OwnerfsDemandCompletion {
     Async,
 }
 
-/// Private OwnerFs snapshot transfer profile.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OwnerfsSnapshotProfile {
-    #[default]
-    Off,
-    FabricMemPush,
-}
-
 /// Fixed Host-memory pools and the administrator-managed HIXL device set.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -137,8 +128,6 @@ pub struct HixlConfig {
     pub ownerfs_demand_async_depth: usize,
     /// Enable cross-request caching only for immutable, long-lived read grants.
     pub ownerfs_snapshot_reads: bool,
-    #[serde(skip_serializing_if = "snapshot_profile_off")]
-    pub ownerfs_snapshot_profile: OwnerfsSnapshotProfile,
     /// Nodes explicitly trusted to share this runtime's registered HIXL slots.
     pub trusted_peers: Vec<String>,
     /// Total in-flight OwnerFs read and buffered write windows per Home across
@@ -198,7 +187,6 @@ impl Default for HixlConfig {
             ownerfs_demand_completion: OwnerfsDemandCompletion::Sync,
             ownerfs_demand_async_depth: 1,
             ownerfs_snapshot_reads: false,
-            ownerfs_snapshot_profile: OwnerfsSnapshotProfile::Off,
             trusted_peers: Vec::new(),
             ownerfs_sessions_per_home: 8,
             ownerfs_batch_read: true,
@@ -242,30 +230,16 @@ impl super::Config {
     }
 }
 
-fn snapshot_profile_off(value: &OwnerfsSnapshotProfile) -> bool {
-    *value == OwnerfsSnapshotProfile::Off
-}
-
 impl HixlConfig {
-    pub(crate) fn snapshot_profile_requested(&self) -> bool {
-        !snapshot_profile_off(&self.ownerfs_snapshot_profile)
-    }
-
-    fn validate_snapshot_profile(&self, deployment: HixlDeployment) -> Result<()> {
-        if self.snapshot_profile_requested()
-            && (!self.home_demand_eligible(deployment)
-                || !self.ownerfs_snapshot_reads
-                || self.transport != HixlTransport::Hccs
-                || !self.fabric_mem
-                || self.buffer_pool
-                || self.fabric_mem_async_read_depth != 0
-                || self.ownerfs_demand_completion != OwnerfsDemandCompletion::Sync)
-        {
-            return Err(invalid(
-                "hixl.ownerfs_snapshot_profile = fabric_mem_push requires enabled OwnerFs snapshot reads, eligible HCCS FabricMem without BufferPool, and synchronous transfers",
-            ));
-        }
-        Ok(())
+    /// Whether this node can offer the optimized sequential snapshot path.
+    /// Home-initiated I/O itself is negotiated independently of this optimization.
+    pub(crate) fn supports_snapshot_push(&self) -> bool {
+        self.ownerfs_snapshot_reads
+            && self.transport == HixlTransport::Hccs
+            && self.fabric_mem
+            && !self.buffer_pool
+            && self.fabric_mem_async_read_depth == 0
+            && self.ownerfs_demand_completion == OwnerfsDemandCompletion::Sync
     }
 
     pub(crate) fn enabled(&self, mode: DataMode, ownerfs: bool) -> bool {
@@ -412,7 +386,6 @@ impl HixlConfig {
 
     fn validate(&self, role: Role, deployment: HixlDeployment) -> Result<()> {
         self.validate_home_demand(deployment)?;
-        self.validate_snapshot_profile(deployment)?;
         let max_async_read_depth = self.receive_slots.min(MAX_ASYNC_READ_DEPTH);
         if self.fabric_mem_async_read_depth > max_async_read_depth {
             return Err(invalid(format!(
@@ -728,40 +701,24 @@ mod hixl_config_tests {
     use super::{DataMode, HixlConfig, HixlDeployment, HixlDeviceConfig, HixlTransport, Role};
 
     #[test]
-    fn snapshot_profile_is_typed_and_requires_the_tested_sync_fabric_mode() {
+    fn snapshot_optimization_is_automatic_only_for_sync_fabric_snapshots() {
         let mut config = ownerfs_config();
-        assert!(!config.snapshot_profile_requested());
-        config.ownerfs_snapshot_profile =
-            toml::from_str::<HixlConfig>("ownerfs_snapshot_profile = 'fabric_mem_push'")
-                .unwrap()
-                .ownerfs_snapshot_profile;
-        assert!(
-            config
-                .validate_snapshot_profile(ownerfs_deployment())
-                .is_err()
-        );
+        assert!(!config.supports_snapshot_push());
         config.transport = HixlTransport::Hccs;
         config.fabric_mem = true;
         config.ownerfs_snapshot_reads = true;
-        assert!(
-            config
-                .validate_snapshot_profile(ownerfs_deployment())
-                .is_ok()
-        );
+        assert!(config.supports_snapshot_push());
         config.buffer_pool = true;
-        assert!(
-            config
-                .validate_snapshot_profile(ownerfs_deployment())
-                .is_err()
-        );
+        assert!(!config.supports_snapshot_push());
         config.buffer_pool = false;
         config.fabric_mem_async_read_depth = 1;
+        assert!(!config.supports_snapshot_push());
+        config.fabric_mem_async_read_depth = 0;
+        config.ownerfs_demand_completion = super::OwnerfsDemandCompletion::Async;
+        assert!(!config.supports_snapshot_push());
         assert!(
-            config
-                .validate_snapshot_profile(ownerfs_deployment())
-                .is_err()
+            toml::from_str::<HixlConfig>("ownerfs_snapshot_profile = 'fabric_mem_push'").is_err()
         );
-        assert!(toml::from_str::<HixlConfig>("ownerfs_snapshot_profile = true").is_err());
     }
 
     fn ownerfs_deployment() -> HixlDeployment {
