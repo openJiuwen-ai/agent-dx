@@ -23,6 +23,7 @@ fn referenced_mount_roundtrip_keeps_fixed_uid() {
         target: "/home/jiuwen".into(),
         options: vec!["rw".into()],
         source: MountSource::Volume(VolumeRef {
+            environment_exclusive: true,
             id: "workspace".into(),
             uid: Some("uid-1".into()),
         }),
@@ -101,4 +102,17 @@ fn storage_mount_reports_validate_roots_before_use() {
         };
         assert!(adx_core::volumes::StorageMount::try_from(wire).is_err());
     }
+}
+
+#[test]
+fn managed_reference_requires_uid_and_preserves_its_policy() {
+    let mut wire = control::VolumeRef {
+        id: "state".into(),
+        uid: None,
+        environment_exclusive: true,
+    };
+    assert!(VolumeRef::try_from(wire.clone()).is_err());
+    wire.uid = Some("uid".into());
+    let converted = VolumeRef::try_from(wire.clone()).unwrap();
+    assert_eq!(control::VolumeRef::from(converted), wire);
 }

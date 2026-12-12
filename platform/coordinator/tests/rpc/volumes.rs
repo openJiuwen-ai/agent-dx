@@ -39,6 +39,44 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
     });
     let mut api =
         pb::volume_service_client::VolumeServiceClient::new(channel(address, "apiserver").await);
+    let confirmation = pb::ConfirmVolumeFenceRequest {
+        tenant_id: "tenant".into(),
+        id: "workspace".into(),
+        caller: caller(),
+        expected: None,
+        evidence: "hypervisor-event-1".into(),
+    };
+    assert_eq!(
+        api.confirm_fence(confirmation.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let admin_confirmation = pb::ConfirmVolumeFenceRequest {
+        caller: Some(pb::CallerContext {
+            tenant_id: "infra".into(),
+            administrator: true,
+        }),
+        ..confirmation
+    };
+    let mut worker =
+        pb::volume_service_client::VolumeServiceClient::new(channel(address, "node").await);
+    assert_eq!(
+        worker
+            .confirm_fence(admin_confirmation.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        api.confirm_fence(admin_confirmation)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
     let mut spec = pb::VolumeSpec {
         tenant_id: "tenant".into(),
         id: "workspace".into(),
@@ -50,6 +88,19 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
         )),
         ..Default::default()
     };
+    let mut restricted = spec.clone();
+    restricted.access_mode = pb::VolumeAccessMode::EnvironmentExclusive as i32;
+    assert_eq!(
+        api.ensure_volume(pb::EnsureVolumeRequest {
+            owner_id: String::new(),
+            spec: Some(restricted),
+            caller: caller()
+        })
+        .await
+        .unwrap_err()
+        .code(),
+        tonic::Code::PermissionDenied
+    );
     let original = api
         .ensure_volume(pb::EnsureVolumeRequest {
             owner_id: String::new(),
@@ -83,6 +134,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
         target: "/workspace".into(),
         options: vec!["rw".into()],
         source: adx_core::execution::MountSource::Volume(adx_core::volumes::VolumeRef {
+            environment_exclusive: false,
             id: "workspace".into(),
             uid: None,
         }),
@@ -242,6 +294,7 @@ async fn inspection_reports_latest_authorized_volume_execution() {
         target: "/workspace".into(),
         options: vec!["rw".into()],
         source: MountSource::Volume(VolumeRef {
+            environment_exclusive: false,
             id: "workspace".into(),
             uid: None,
         }),
@@ -407,6 +460,7 @@ async fn release_volume_owner_rejects_foreign_pending_requests_before_cancellati
         target: "/workspace".into(),
         options: vec!["rw".into()],
         source: MountSource::Volume(VolumeRef {
+            environment_exclusive: false,
             id: "workspace".into(),
             uid: Some(volume.uid),
         }),

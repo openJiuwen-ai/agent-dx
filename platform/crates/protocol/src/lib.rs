@@ -468,6 +468,7 @@ pub fn dependency_status(status: tonic::Status) -> Error {
             if value["code"] == "WAITING_FOR_VOLUME" {
                 if let Some(uid) = value["volume_uid"].as_str() {
                     let reference = adx_core::volumes::VolumeRef {
+                        environment_exclusive: false,
                         id: uid.into(),
                         uid: None,
                     };

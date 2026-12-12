@@ -52,6 +52,14 @@ pub enum AccessMode {
     #[default]
     Shared,
     Exclusive,
+    /// A recoverable Environment retains its claim across paused executions.
+    EnvironmentExclusive,
+}
+
+impl AccessMode {
+    pub fn is_exclusive(self) -> bool {
+        matches!(self, Self::Exclusive | Self::EnvironmentExclusive)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,12 +210,19 @@ pub struct VolumeRef {
         skip_serializing_if = "Option::is_none"
     )]
     pub uid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub environment_exclusive: bool,
 }
 
 impl VolumeRef {
     /// Reject an empty identity; a supplied UID must also be nonempty.
     pub fn validate(&self) -> Result<()> {
         validate_volume_id(&self.id)?;
+        if self.environment_exclusive && self.uid.is_none() {
+            return Err(Error::Invalid(
+                "environment-exclusive reference requires a fixed UID".into(),
+            ));
+        }
         if let Some(uid) = &self.uid {
             identifier(uid)?;
         }
@@ -239,6 +254,8 @@ impl Volume {
 pub enum OccupancyPhase {
     Reserved,
     Held,
+    /// A lost worker may still be writing. Only confirmation of an external fence releases it.
+    AwaitingFence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

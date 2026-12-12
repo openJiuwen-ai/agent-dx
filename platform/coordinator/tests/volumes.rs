@@ -64,6 +64,7 @@ fn environment(id: &str, reference: &str) -> EnvironmentSpec {
                 target: "/workspace".into(),
                 options: vec!["rw".into()],
                 source: MountSource::Volume(VolumeRef {
+                    environment_exclusive: false,
                     id: reference.into(),
                     uid: None,
                 }),
@@ -200,6 +201,7 @@ async fn recreation_generates_a_new_uid_and_rejects_an_old_fixed_reference() {
     assert_ne!(original.uid, recreated.uid);
     let mut spec = environment("env", "workspace");
     spec.execution.mounts[0].source = MountSource::Volume(VolumeRef {
+        environment_exclusive: false,
         id: "workspace".into(),
         uid: Some(original.uid),
     });
@@ -1998,4 +2000,145 @@ async fn concurrent_initial_volume_publications_preserve_references_and_receipts
     for index in 0..COUNT {
         assert!(held.references.contains(&format!("volume-burst-{index}")));
     }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn retained_volume_stays_exclusive_until_unpinned() {
+    let rig = common::Redis::new().await;
+    let session = store(&rig).await.begin(1).await.unwrap();
+    let mut definition = volume("personal", "workspaces/tenant/personal");
+    definition.access_mode = AccessMode::EnvironmentExclusive;
+    let uid = session
+        .ensure_volume(definition, &domains())
+        .await
+        .unwrap()
+        .uid;
+    let first = retained_environment("first", &uid);
+    let other = retained_environment("second", &uid);
+    assert!(session
+        .pin_volumes(&environment("ordinary", "personal"))
+        .await
+        .is_err());
+    session.pin_volumes(&first).await.unwrap();
+    session.pin_volumes(&first).await.unwrap();
+    assert!(matches!(
+        session.pin_volumes(&other).await,
+        Err(adx_core::Error::VolumeBusy(_))
+    ));
+    session.unpin_volumes(&first).await.unwrap();
+    session.pin_volumes(&other).await.unwrap();
+    let mut third = first;
+    third.id = "third".into();
+    assert!(matches!(
+        session.pin_volumes(&third).await,
+        Err(adx_core::Error::VolumeBusy(_))
+    ));
+}
+
+fn retained_environment(id: &str, uid: &str) -> EnvironmentSpec {
+    let mut spec = environment(id, "personal");
+    let MountSource::Volume(reference) = &mut spec.execution.mounts[0].source else {
+        panic!("Volume fixture")
+    };
+    reference.uid = Some(uid.to_owned());
+    reference.environment_exclusive = true;
+    spec
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn node_loss_quarantines_held_environment_volume_until_confirmed_fence() {
+    let rig = common::Redis::new().await;
+    let session = store(&rig).await.begin(2).await.unwrap();
+    let owner = claimant(&session, "node-a").await;
+    let mut definition = volume("personal", "workspaces/tenant/personal");
+    definition.access_mode = AccessMode::EnvironmentExclusive;
+    let uid = session
+        .ensure_volume(definition, &domains())
+        .await
+        .unwrap()
+        .uid;
+    let spec = retained_environment("first", &uid);
+    session.pin_volumes(&spec).await.unwrap();
+    let assignment = session
+        .claim(spec.clone(), &owner)
+        .await
+        .unwrap()
+        .record()
+        .assignment
+        .clone();
+    let record = starting(spec, assignment);
+    session
+        .authorize_volumes(&record, &record.runtime.id, &owner.node_session_id)
+        .await
+        .unwrap();
+    session
+        .invalidate_node("node-a", &owner.node_session_id)
+        .await
+        .unwrap();
+    let volume = session.get_volume("tenant", "personal").await.unwrap();
+    let lost = volume
+        .occupancy
+        .expect("loss of node contact does not prove a volume writer has stopped");
+    assert_eq!(serde_json::to_value(lost.phase).unwrap(), "awaiting_fence");
+    let mut stale = lost.clone();
+    stale.node_session_id.push_str("-stale");
+    assert!(matches!(
+        session
+            .confirm_volume_fence("tenant", "personal", &stale, "power-event-A")
+            .await,
+        Err(adx_core::Error::Conflict)
+    ));
+    assert!(session
+        .confirm_volume_fence("tenant", "personal", &lost, "")
+        .await
+        .is_err());
+    // Even terminal failure GC cannot erase evidence of an unresolved writer.
+    let failed = session.get(&record.spec.id).await.unwrap();
+    assert!(session
+        .retire_invalidated_failed(&failed, u64::MAX)
+        .await
+        .is_err());
+    assert_eq!(
+        session
+            .get_volume("tenant", "personal")
+            .await
+            .unwrap()
+            .occupancy
+            .as_ref(),
+        Some(&lost)
+    );
+    for _ in 0..2 {
+        session
+            .confirm_volume_fence("tenant", "personal", &lost, "power-event-A")
+            .await
+            .unwrap();
+    }
+    session
+        .retire_invalidated_failed(&failed, u64::MAX)
+        .await
+        .unwrap();
+    let released = session.get_volume("tenant", "personal").await.unwrap();
+    assert!(released.occupancy.is_none());
+    assert_eq!(released.last_confirmed_fence.unwrap().writer, lost);
+    let replacement = retained_environment("second", &uid);
+    let b = claimant(&session, "node-b").await;
+    session.pin_volumes(&replacement).await.unwrap();
+    session.claim(replacement, &b).await.unwrap();
+    assert!(matches!(
+        session
+            .confirm_volume_fence("tenant", "personal", &lost, "power-event-A")
+            .await,
+        Err(adx_core::Error::Conflict)
+    ));
+}
+
+#[test]
+fn lifetime_exclusion_is_a_volume_policy() {
+    let mut raw = serde_json::to_value(volume("state", "workspaces/tenant/state")).unwrap();
+    raw["access_mode"] = serde_json::json!("environment_exclusive");
+    let definition: VolumeSpec = serde_json::from_value(raw.clone()).unwrap();
+    definition.validate().unwrap();
+    assert_eq!(serde_json::to_value(definition).unwrap(), raw);
 }

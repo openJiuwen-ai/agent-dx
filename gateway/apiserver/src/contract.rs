@@ -482,6 +482,7 @@ fn mount(value: Value) -> Result<adx_core::execution::Mount, Status> {
         value.host_path.is_empty(),
     ) {
         (Some(id), true, None, true) => MountSource::Volume(adx_core::volumes::VolumeRef {
+            environment_exclusive: false,
             id,
             uid: value.volume_uid,
         }),

@@ -844,7 +844,8 @@ impl Controller {
                 return;
             }
             Command::Snapshot(request, ack) => {
-                let result = if self.retired || self.authority_fenced {
+                let result = if self.retired || self.authority_fenced
+                    || self.record.spec.execution.mounts.iter().any(|m| matches!(&m.source,adx_core::execution::MountSource::Volume(v) if v.environment_exclusive)) {
                     Err(Error::Conflict)
                 } else {
                     // Internal capture work keeps the original host deadline.

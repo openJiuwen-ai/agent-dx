@@ -2175,6 +2175,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         target: "/workspace".into(),
         options: vec!["rw".into()],
         source: MountSource::Volume(VolumeRef {
+            environment_exclusive: false,
             id: "workspace".into(),
             uid: Some(volume.uid),
         }),

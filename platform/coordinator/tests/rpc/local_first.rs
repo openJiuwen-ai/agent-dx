@@ -448,6 +448,7 @@ async fn volume_execution_preserves_existing_data_and_releases_after_cleanup() {
         target: "/workspace".into(),
         options: vec!["rw".into()],
         source: MountSource::Volume(VolumeRef {
+            environment_exclusive: false,
             id: "workspace".into(),
             uid: Some(volume.uid.clone()),
         }),
@@ -528,6 +529,7 @@ async fn heartbeat_expiry_wakes_only_the_volume_wait_and_allows_takeover_before_
             target: "/workspace".into(),
             options: vec!["rw".into()],
             source: MountSource::Volume(VolumeRef {
+                environment_exclusive: false,
                 id: "workspace".into(),
                 uid: Some(volume.uid.clone()),
             }),
@@ -694,6 +696,7 @@ async fn volume_wait_releases_local_capacity_and_expiry_removes_only_the_waiting
             target: "/workspace".into(),
             options: vec!["rw".into()],
             source: MountSource::Volume(VolumeRef {
+                environment_exclusive: false,
                 id: "workspace".into(),
                 uid: None,
             }),
@@ -2752,6 +2755,7 @@ fn managed_request(id: &str, volume: &adx_core::volumes::Volume) -> pb::CreateEn
         target: "/workspace".into(),
         options: vec!["rw".into()],
         source: adx_core::execution::MountSource::Volume(adx_core::volumes::VolumeRef {
+            environment_exclusive: false,
             id: volume.spec.id.clone(),
             uid: Some(volume.uid.clone()),
         }),

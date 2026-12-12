@@ -65,6 +65,7 @@ fn mount_reference_excludes_inline_source_and_initialization() {
         target: "/home/jiuwen".into(),
         options: vec!["rw".into()],
         source: MountSource::Volume(VolumeRef {
+            environment_exclusive: false,
             id: "workspace".into(),
             uid: Some("uid-1".into()),
         }),
@@ -130,7 +131,13 @@ fn volume_ids_use_the_same_url_safe_ascii_contract_for_definitions_and_reference
         let mut spec: VolumeSpec = serde_json::from_value(definition()).unwrap();
         spec.id = id.clone();
         spec.validate().unwrap();
-        VolumeRef { id, uid: None }.validate().unwrap();
+        VolumeRef {
+            environment_exclusive: false,
+            id,
+            uid: None,
+        }
+        .validate()
+        .unwrap();
     }
     for id in [
         "",
@@ -152,6 +159,7 @@ fn volume_ids_use_the_same_url_safe_ascii_contract_for_definitions_and_reference
         assert!(spec.validate().is_err(), "accepted definition ID {id:?}");
         assert!(
             VolumeRef {
+                environment_exclusive: false,
                 id: id.into(),
                 uid: None
             }

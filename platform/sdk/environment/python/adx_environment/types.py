@@ -793,8 +793,8 @@ class VolumeSpec:
         _volume_id(self.id)
         if not isinstance(self.source, DirectoryVolumeSource):
             raise ValueError("source must be DirectoryVolumeSource")
-        if self.access_mode not in ("shared", "exclusive"):
-            raise ValueError("access_mode must be shared or exclusive")
+        if self.access_mode not in ("shared", "exclusive", "environment_exclusive"):
+            raise ValueError("access_mode must be shared, exclusive or environment_exclusive")
         if not isinstance(self.create_if_missing, bool):
             raise ValueError("create_if_missing must be a boolean")
         if self.create_options is not None and (
@@ -838,6 +838,7 @@ class VolumeInfo:
     snapshot_ids: Tuple[str, ...] = ()
     occupancy: Optional[Mapping[str, Any]] = None
     initialization: Optional[Mapping[str, Any]] = None
+    last_confirmed_fence: Optional[Mapping[str, Any]] = None
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "VolumeInfo":
@@ -853,6 +854,7 @@ class VolumeInfo:
             snapshot_ids=tuple(value.get("snapshot_ids", ())),
             occupancy=value.get("occupancy"),
             initialization=value.get("initialization"),
+            last_confirmed_fence=value.get("last_confirmed_fence"),
         )
 
 

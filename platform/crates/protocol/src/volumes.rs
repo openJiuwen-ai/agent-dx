@@ -6,6 +6,7 @@ impl From<core::VolumeRef> for pb::VolumeRef {
         Self {
             id: value.id,
             uid: value.uid,
+            environment_exclusive: value.environment_exclusive,
         }
     }
 }
@@ -16,6 +17,7 @@ impl TryFrom<pb::VolumeRef> for core::VolumeRef {
         let reference = Self {
             id: value.id,
             uid: value.uid,
+            environment_exclusive: value.environment_exclusive,
         };
         reference.validate()?;
         Ok(reference)
@@ -39,6 +41,9 @@ impl From<core::VolumeSpec> for pb::VolumeSpec {
             access_mode: match value.access_mode {
                 core::AccessMode::Shared => pb::VolumeAccessMode::Shared,
                 core::AccessMode::Exclusive => pb::VolumeAccessMode::Exclusive,
+                core::AccessMode::EnvironmentExclusive => {
+                    pb::VolumeAccessMode::EnvironmentExclusive
+                }
             } as i32,
             create_if_missing: value.create_if_missing,
             create_options: value.create_options.map(Into::into),
@@ -64,6 +69,9 @@ impl TryFrom<pb::VolumeSpec> for core::VolumeSpec {
             access_mode: match pb::VolumeAccessMode::try_from(value.access_mode) {
                 Ok(pb::VolumeAccessMode::Shared) => core::AccessMode::Shared,
                 Ok(pb::VolumeAccessMode::Exclusive) => core::AccessMode::Exclusive,
+                Ok(pb::VolumeAccessMode::EnvironmentExclusive) => {
+                    core::AccessMode::EnvironmentExclusive
+                }
                 Err(_) => return Err(Error::Invalid("invalid volume access mode".into())),
             },
             create_if_missing: value.create_if_missing,
@@ -112,6 +120,7 @@ impl TryFrom<core::Occupancy> for pb::VolumeOccupancy {
             phase: match value.phase {
                 core::OccupancyPhase::Reserved => pb::VolumeOccupancyPhase::Reserved,
                 core::OccupancyPhase::Held => pb::VolumeOccupancyPhase::Held,
+                core::OccupancyPhase::AwaitingFence => pb::VolumeOccupancyPhase::AwaitingFence,
             } as i32,
         })
     }
@@ -131,6 +140,7 @@ impl TryFrom<pb::VolumeOccupancy> for core::Occupancy {
             phase: match pb::VolumeOccupancyPhase::try_from(value.phase) {
                 Ok(pb::VolumeOccupancyPhase::Reserved) => core::OccupancyPhase::Reserved,
                 Ok(pb::VolumeOccupancyPhase::Held) => core::OccupancyPhase::Held,
+                Ok(pb::VolumeOccupancyPhase::AwaitingFence) => core::OccupancyPhase::AwaitingFence,
                 _ => return Err(Error::Invalid("volume occupancy phase required".into())),
             },
         };

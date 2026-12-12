@@ -94,6 +94,7 @@ fn snapshot_source_replay_accepts_omitted_uid_but_rejects_different_mount_identi
         target: "/workspace".into(),
         options: vec!["rw".into()],
         source: MountSource::Volume(VolumeRef {
+            environment_exclusive: false,
             id: "workspace".into(),
             uid: Some("fixed-uid".into()),
         }),

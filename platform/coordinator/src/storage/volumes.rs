@@ -18,7 +18,16 @@ pub struct StoredVolume {
     pub snapshot_ids: BTreeSet<String>,
     pub delete_when_unused: bool,
     pub occupancy: Option<Occupancy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_fence: Option<ConfirmedFence>,
     pub initialization: Initialization,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedFence {
+    pub writer: Occupancy,
+    pub evidence: String,
+    pub confirmed_at_unix_seconds: u64,
 }
 
 impl StoredVolume {
@@ -121,9 +130,18 @@ impl Catalog {
             return Ok(());
         }
         let records = self.resolve(&snapshot.template)?;
+        if records
+            .iter()
+            .any(|record| record.volume.spec.access_mode == AccessMode::EnvironmentExclusive)
+        {
+            return Err(Error::Invalid(
+                "environment-exclusive volumes cannot be snapshotted".into(),
+            ));
+        }
         let fixed: Vec<_> = records
             .iter()
             .map(|record| VolumeRef {
+                environment_exclusive: false,
                 id: record.volume.spec.id.clone(),
                 uid: Some(record.volume.uid.clone()),
             })
@@ -177,7 +195,10 @@ impl Catalog {
     ) -> Result<()> {
         for mut volume in self.resolve(&record.spec)? {
             if let Some(slot) = &mut volume.occupancy {
-                if slot.assignment == record.assignment && slot.node_session_id == previous {
+                if slot.phase != OccupancyPhase::AwaitingFence
+                    && slot.assignment == record.assignment
+                    && slot.node_session_id == previous
+                {
                     slot.node_session_id = next.into();
                 }
             }
@@ -211,7 +232,11 @@ impl Catalog {
             if let Some(current) = &volume.occupancy {
                 let same =
                     current.assignment == result.assignment && current.node_session_id == session;
-                if !result.resources_held && same && stopped.contains(&current.runtime_id) {
+                if !result.resources_held
+                    && same
+                    && current.phase != OccupancyPhase::AwaitingFence
+                    && stopped.contains(&current.runtime_id)
+                {
                     volume.occupancy = None;
                 } else if result.resources_held && result.state == EnvironmentState::Running {
                     if current.assignment != result.assignment
@@ -225,9 +250,7 @@ impl Catalog {
                 {
                     return Err(Error::Conflict);
                 }
-            } else if volume.volume.spec.access_mode == AccessMode::Exclusive
-                && result.resources_held
-            {
+            } else if volume.volume.spec.access_mode.is_exclusive() && result.resources_held {
                 return Err(Error::Conflict);
             }
             if !result.resources_held
@@ -266,12 +289,19 @@ impl Catalog {
         let runtime = record.effective_record().runtime.id;
         for mut volume in self.resolve(&record.spec)? {
             let mut changed = false;
-            if volume.occupancy.as_ref().is_some_and(|current| {
+            if let Some(current) = volume.occupancy.as_mut().filter(|current| {
                 current.assignment == record.assignment
                     && current.runtime_id == runtime
                     && current.node_session_id == session
             }) {
-                volume.occupancy = None;
+                // A stale control session does not prove that the old writer has stopped.
+                if volume.volume.spec.access_mode == AccessMode::EnvironmentExclusive
+                    && current.phase != OccupancyPhase::Reserved
+                {
+                    current.phase = OccupancyPhase::AwaitingFence;
+                } else {
+                    volume.occupancy = None;
+                }
                 changed = true;
             }
             if matches!(&volume.initialization, Initialization::Pending {owner}
@@ -342,7 +372,10 @@ impl Catalog {
                 .ok_or(Error::Conflict)?;
             let key = volume_key(&spec.tenant_id, &reference.id)?;
             let volume = self.volumes.get(&key).ok_or(Error::Conflict)?;
-            if saved.uid.as_ref() != Some(&volume.volume.uid)
+            if saved.environment_exclusive != reference.environment_exclusive
+                || reference.environment_exclusive
+                    != (volume.volume.spec.access_mode == AccessMode::EnvironmentExclusive)
+                || saved.uid.as_ref() != Some(&volume.volume.uid)
                 || reference
                     .uid
                     .as_ref()
@@ -370,7 +403,7 @@ impl Catalog {
         let mut writes = Vec::new();
         for mut volume in self.resolve(spec)? {
             let key = volume_key(&spec.tenant_id, &volume.volume.spec.id)?;
-            if volume.volume.spec.access_mode == AccessMode::Exclusive {
+            if volume.volume.spec.access_mode.is_exclusive() {
                 let occupancy = Occupancy {
                     volume_uid: volume.volume.uid.clone(),
                     assignment: record.assignment.clone(),
@@ -646,11 +679,13 @@ impl Session {
             }
             let mut volumes = catalog.resolve(&request.spec)?;
             for volume in &mut volumes {
-                if volume.volume.spec.access_mode != AccessMode::Exclusive {
+                if !volume.volume.spec.access_mode.is_exclusive() {
                     continue;
                 }
                 if let Some(current) = &volume.occupancy {
-                    if current.assignment != request.assignment {
+                    if current.phase == OccupancyPhase::AwaitingFence
+                        || current.assignment != request.assignment
+                    {
                         return Err(Error::VolumeBusy(volume.volume.uid.clone()));
                     }
                     if current.node_session_id != session
@@ -897,7 +932,7 @@ impl Session {
             }
             if let Some(occupancy) = &record.occupancy {
                 occupancy.validate()?;
-                if record.volume.spec.access_mode != AccessMode::Exclusive
+                if !record.volume.spec.access_mode.is_exclusive()
                     || occupancy.volume_uid != record.volume.uid
                 {
                     return Err(Error::Unavailable("corrupt volume occupancy".into()));
@@ -1050,6 +1085,7 @@ impl Session {
                     [owner.into()].into()
                 },
                 occupancy: None,
+                last_confirmed_fence: None,
             };
             if self
                 .volume_cas(&catalog, vec![(key.clone(), Some(record))], None)
@@ -1132,11 +1168,22 @@ impl Session {
                 {
                     return Err(Error::Conflict);
                 }
+                let retained = record.volume.spec.access_mode == AccessMode::EnvironmentExclusive;
+                if reference.environment_exclusive != retained
+                    || (retained && spec.snapshot_id.is_some())
+                {
+                    return Err(Error::Invalid(
+                        "Volume requires a matching environment-exclusive grant".into(),
+                    ));
+                }
+                if retained && record.references.iter().any(|id| id != &spec.id) {
+                    return Err(Error::VolumeBusy(record.volume.uid.clone()));
+                }
                 records.insert(key, record);
             }
             if records
                 .values()
-                .filter(|record| record.volume.spec.access_mode == AccessMode::Exclusive)
+                .filter(|record| record.volume.spec.access_mode.is_exclusive())
                 .count()
                 > 1
             {
@@ -1158,6 +1205,8 @@ impl Session {
                 volumes: records
                     .values()
                     .map(|record| VolumeRef {
+                        environment_exclusive: record.volume.spec.access_mode
+                            == AccessMode::EnvironmentExclusive,
                         id: record.volume.spec.id.clone(),
                         uid: Some(record.volume.uid.clone()),
                     })
@@ -1295,6 +1344,58 @@ impl Session {
     }
 
     /// Remove a definition only. Directory data is never changed by this operation.
+    /// Record an infrastructure operator's verified fence. The exact execution
+    /// identity and volume UID prevent a late acknowledgement from evicting a
+    /// replacement. Receipt and release are committed by the same Redis CAS.
+    pub async fn confirm_volume_fence(
+        &self,
+        tenant: &str,
+        id: &str,
+        expected: &Occupancy,
+        evidence: &str,
+    ) -> Result<()> {
+        expected.validate()?;
+        if expected.phase != OccupancyPhase::AwaitingFence
+            || evidence.trim().is_empty()
+            || evidence.len() > 512
+            || evidence.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid(
+                "lost writer identity and fencing evidence ID required".into(),
+            ));
+        }
+        let key = volume_key(tenant, id)?;
+        for _ in 0..ATTEMPTS {
+            let catalog = self.volume_catalog().await?;
+            let mut volume = catalog.volumes.get(&key).ok_or(Error::NotFound)?.clone();
+            if volume.occupancy.is_none()
+                && volume.last_confirmed_fence.as_ref().is_some_and(|receipt| {
+                    &receipt.writer == expected && receipt.evidence == evidence
+                })
+            {
+                return Ok(());
+            }
+            if volume.occupancy.as_ref() != Some(expected) {
+                return Err(Error::Conflict);
+            }
+            volume.last_confirmed_fence = Some(ConfirmedFence {
+                writer: expected.clone(),
+                evidence: evidence.to_owned(),
+                confirmed_at_unix_seconds: super::collection::now()?,
+            });
+            volume.occupancy = None;
+            if self
+                .volume_cas(&catalog, vec![(key.clone(), Some(volume))], None)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(Error::Unavailable(
+            "Volume fence confirmation contended; retry".into(),
+        ))
+    }
+
     pub async fn delete_volume(&self, tenant: &str, id: &str) -> Result<()> {
         let key = volume_key(tenant, id)?;
         for _ in 0..ATTEMPTS {

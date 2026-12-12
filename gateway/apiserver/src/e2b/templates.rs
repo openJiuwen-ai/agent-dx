@@ -69,6 +69,11 @@ pub(super) async fn create_spec(
     if snapshot.state != pb::SnapshotState::Ready as i32 {
         return Err(Status::failed_precondition("snapshot is not ready"));
     }
+    if spec.execution.as_ref().is_some_and(|e|e.mounts.iter().any(|m| matches!(&m.mount_source, Some(pb::mount_spec::MountSource::Volume(v)) if v.environment_exclusive))) {
+        return Err(super::http::validation(super::ValidationError::unsupported(
+            "environment-exclusive mounts require a fresh environment",
+        )));
+    }
     let service = spec
         .envd
         .clone()

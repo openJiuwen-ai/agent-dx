@@ -42,6 +42,16 @@ fn info(value: pb::VolumeInfo, caller: &pb::CallerContext) -> Result<Value, Stat
         .transpose()
         .map_err(adx_protocol::status)?;
     result["occupancy"] = encode(occupancy)?;
+    if let Some(receipt) = value.last_confirmed_fence {
+        let writer: Occupancy = receipt
+            .writer
+            .ok_or_else(|| Status::data_loss("missing fenced writer"))?
+            .try_into()
+            .map_err(adx_protocol::status)?;
+        result["last_confirmed_fence"] = json!({
+            "writer": writer, "evidence":receipt.evidence, "confirmed_at_unix_seconds":receipt.confirmed_at_unix_seconds
+        });
+    }
     Ok(result)
 }
 impl EnvironmentService {
@@ -53,6 +63,42 @@ impl EnvironmentService {
         query: &HashMap<String, String>,
         caller: &pb::CallerContext,
     ) -> Result<Value, Status> {
+        if let Some(volume_id) = id.and_then(|id| id.strip_suffix("/confirm-fence")) {
+            if method != "POST" {
+                return Err(Status::unimplemented(
+                    "POST required to confirm a Volume fence",
+                ));
+            }
+            if !caller.administrator {
+                return Err(Status::permission_denied("administrator required"));
+            }
+            adx_core::volumes::validate_volume_id(volume_id).map_err(adx_protocol::status)?;
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Confirmation {
+                tenant_id: String,
+                expected: Occupancy,
+                evidence: String,
+            }
+            let confirm: Confirmation = serde_json::from_value(input)
+                .map_err(|_| Status::invalid_argument("invalid Volume fence confirmation"))?;
+            let mut client = pb::volume_service_client::VolumeServiceClient::new(
+                self.clients.coordinator().await?,
+            );
+            self.clients
+                .rpc(
+                    "apiserver.confirm_volume_fence",
+                    client.confirm_fence(trace::inject(pb::ConfirmVolumeFenceRequest {
+                        tenant_id: confirm.tenant_id,
+                        id: volume_id.into(),
+                        caller: Some(caller.clone()),
+                        expected: Some(confirm.expected.try_into().map_err(adx_protocol::status)?),
+                        evidence: confirm.evidence,
+                    })),
+                )
+                .await?;
+            return Ok(Value::Null);
+        }
         if let Some(id) = id {
             adx_core::volumes::validate_volume_id(id).map_err(adx_protocol::status)?;
         }

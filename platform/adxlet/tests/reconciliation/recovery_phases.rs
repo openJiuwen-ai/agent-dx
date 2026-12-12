@@ -933,6 +933,7 @@ async fn authoritative_terminal_cleanup_retains_new_stop_evidence_until_publishe
         target: "/data".into(),
         options: vec![],
         source: adx_core::execution::MountSource::Volume(adx_core::volumes::VolumeRef {
+            environment_exclusive: false,
             id: "data".into(),
             uid: Some("uid".into()),
         }),

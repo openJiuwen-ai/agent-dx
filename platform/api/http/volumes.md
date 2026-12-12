@@ -14,6 +14,7 @@ connection, credentials or storage configuration.
 | POST | `/api/environment/v1/volumes` | Ensure a definition; return `{uid,spec,revision}` |
 | GET | `/api/environment/v1/volumes/{id}` | Definition, `environment_ids`, `owner_ids`, `snapshot_ids`, `occupancy`, `initialization` |
 | GET | `/api/environment/v1/volumes?pageSize=100&pageToken=...` | `{items,nextPageToken}`; page size at most 1000 |
+| POST | `/api/environment/v1/volumes/{id}/confirm-fence` | Administrator confirms an externally fenced volume writer; match the complete lost occupancy and persist the evidence reference |
 | DELETE | `/api/environment/v1/volumes/{id}` | Remove unreferenced, unowned, unoccupied metadata; retain data |
 | DELETE | `/api/environment/v1/volume-owners/{id}` | Release this opaque lifecycle owner's associations after its Environment is absent |
 
@@ -120,7 +121,43 @@ runtime effects, and is released by confirmed cleanup publication. Releasing
 compute capacity alone does not release it. Heartbeat expiry invalidates the old
 assignment and releases its matching occupancy in one transaction. This policy
 allows the disconnected old runtime to keep accessing the filesystem; it supplies
-no storage-side fencing or bound on overlapping access.
+no storage-side fencing or bound on overlapping access for these general-purpose mounts.
+
+The Python SDK preserves all three modes on mixed list pages and exposes the optional
+`VolumeInfo.last_confirmed_fence` receipt on list and get. Upgrade readers before provisioning
+the new mode. The SDK cannot authorize a protected mount.
+
+The opt-in `environment_exclusive` access mode is provisioned by an administrator.
+Only a trusted service adapter can attach such a volume, using a pinned UID
+and a matching claim. The Coordinator retains one Environment reference across
+pause and resume, even when execution occupancy is empty. Ordinary mounts and
+snapshot publication cannot claim this data. Keep these volumes on a dedicated
+storage root inaccessible to inline mounts. Existing `shared` and `exclusive`
+definitions keep their previous behaviour.
+
+If the owner of an `environment_exclusive` volume loses its
+session **after write authorization**, the Volume retains the exact writer as
+`occupancy.phase = "awaiting_fence"`. Failed-record collection cannot retire that
+writer. A reservation that never received write access can expire normally.
+An authenticated infrastructure administrator must first confirm through an
+independent power or storage authority that the old execution can no longer
+write. A missing heartbeat, API timeout, or failed SSH connection is insufficient.
+The API records that attestation; it cannot operate a hypervisor or independently
+verify a storage provider's fencing event.
+
+Send `POST /api/environment/v1/volumes/{id}/confirm-fence` with the target
+`tenant_id`, the **entire** current `occupancy` object in `expected`, and a short
+durable external event reference in `evidence`. Use an administrator Bearer
+credential, separate from the assistant's API key. The Coordinator checks
+administrator privilege and CAS-compares the volume UID, assignment including
+its generation, node session, runtime and phase. A changed writer returns a
+conflict. Repeating the same confirmation after a lost response is safe. A
+successful GET exposes the last confirmed writer, evidence reference and
+confirmation time in `last_confirmed_fence`. Retire the failed Environment by
+its normal lifecycle or GC, then recreate from the same Volume. Persist external
+fencing events in the infrastructure audit log for longer-term history.
+If the storage is node-local, fencing only establishes exclusivity; a replacement
+host still needs the original durable data.
 
 A verified adxlet process replacement transfers retained assignments' occupancy
 and active execution authorization to the new node session atomically with node

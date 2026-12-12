@@ -217,6 +217,14 @@ fn info(record: crate::storage::StoredVolume) -> Result<pb::VolumeInfo> {
         Initialization::NeedsRepair { error } => (State::NeedsRepair, error),
     };
     Ok(pb::VolumeInfo {
+        last_confirmed_fence: match record.last_confirmed_fence {
+            Some(receipt) => Some(pb::ConfirmedVolumeFence {
+                writer: Some(receipt.writer.try_into()?),
+                evidence: receipt.evidence,
+                confirmed_at_unix_seconds: receipt.confirmed_at_unix_seconds,
+            }),
+            None => None,
+        },
         initialization_state: initialization_state as i32,
         initialization_error,
         volume: Some(record.volume.into()),
@@ -469,6 +477,47 @@ impl pb::volume_execution_service_server::VolumeExecutionService for Coordinator
 
 #[tonic::async_trait]
 impl pb::volume_service_server::VolumeService for CoordinatorRpc {
+    async fn confirm_fence(
+        &self,
+        request: Request<pb::ConfirmVolumeFenceRequest>,
+    ) -> std::result::Result<Response<pb::DeleteVolumeResponse>, Status> {
+        let trace =
+            adx_observability::trace::Trace::rpc("coordinator.volume.confirm_fence", &request);
+        trace
+            .run_result(async {
+                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                    return Err(Status::permission_denied("API Server identity required"));
+                }
+                let request = request.into_inner();
+                if !request
+                    .caller
+                    .as_ref()
+                    .is_some_and(|caller| caller.administrator)
+                {
+                    return Err(Status::permission_denied("administrator required"));
+                }
+                tenant(request.caller.as_ref(), &request.tenant_id)?;
+                let writer = request
+                    .expected
+                    .ok_or_else(|| Status::invalid_argument("expected writer required"))?
+                    .try_into()
+                    .map_err(status)?;
+                self.volume_session()
+                    .await?
+                    .confirm_volume_fence(
+                        &request.tenant_id,
+                        &request.id,
+                        &writer,
+                        &request.evidence,
+                    )
+                    .await
+                    .map_err(status)?;
+                self.0.changed.notify_waiters();
+                Ok(Response::new(pb::DeleteVolumeResponse {}))
+            })
+            .await
+    }
+
     async fn release_owner(
         &self,
         request: Request<pb::ReleaseVolumeOwnerRequest>,
@@ -547,6 +596,16 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
                     .try_into()
                     .map_err(status)?;
                 tenant(request.caller.as_ref(), &spec.tenant_id)?;
+                if spec.access_mode == adx_core::volumes::AccessMode::EnvironmentExclusive
+                    && !request
+                        .caller
+                        .as_ref()
+                        .is_some_and(|caller| caller.administrator)
+                {
+                    return Err(Status::permission_denied(
+                        "administrator required to provision environment-exclusive storage",
+                    ));
+                }
                 let domains = self
                     .0
                     .volume_domains

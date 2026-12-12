@@ -96,8 +96,13 @@ message MountSpec {
   MountCreateOptions create_options = 6;
 }
 
-message VolumeRef { string id = 1; optional string uid = 2; }
-enum VolumeAccessMode { VOLUME_ACCESS_MODE_SHARED = 0; VOLUME_ACCESS_MODE_EXCLUSIVE = 1; }
+message VolumeRef {
+  string id = 1;
+  optional string uid = 2;
+  // Accepted only from a trusted adapter, bound to the pre-provisioned UID.
+  bool environment_exclusive = 3;
+}
+enum VolumeAccessMode { VOLUME_ACCESS_MODE_SHARED = 0; VOLUME_ACCESS_MODE_EXCLUSIVE = 1; VOLUME_ACCESS_MODE_ENVIRONMENT_EXCLUSIVE = 2; }
 message DirectoryVolumeSource { string storage_domain = 1; string path = 2; }
 message VolumeSpec {
   string tenant_id = 1;
@@ -112,6 +117,7 @@ enum VolumeOccupancyPhase {
   VOLUME_OCCUPANCY_PHASE_UNSPECIFIED = 0;
   VOLUME_OCCUPANCY_PHASE_RESERVED = 1;
   VOLUME_OCCUPANCY_PHASE_HELD = 2;
+  VOLUME_OCCUPANCY_PHASE_AWAITING_FENCE = 3;
 }
 message VolumeOccupancy {
   string volume_uid = 1;

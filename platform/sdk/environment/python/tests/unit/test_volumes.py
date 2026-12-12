@@ -88,3 +88,29 @@ class VolumeIdentifierTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         operation(volume_id)
             client.assert_not_called()
+
+
+class VolumePageTests(unittest.TestCase):
+    def test_mixed_page_keeps_order_token_and_fence_receipt(self):
+        from unittest.mock import patch
+        from adx_environment import Environment
+
+        source = DirectoryVolumeSource(storage_domain="sfs", path="tenant/dir")
+        modes = ["shared", "environment_exclusive", "exclusive"]
+        items = [
+            {"uid": mode, "spec": dict(VolumeSpec(id=mode, source=source).to_dict(), access_mode=mode), "revision": 1}
+            for mode in modes
+        ]
+        receipt = {"evidence": "power-event", "confirmed_at_unix_seconds": 42, "writer": {"runtime_id": "old"}}
+        items[1]["last_confirmed_fence"] = receipt
+        with patch("adx_environment.environment_api.EnvironmentClient") as client:
+            client.return_value.list_volumes.return_value = {"items": items, "nextPageToken": "next"}
+            client.return_value.get_volume.return_value = items[1]
+            page, token = Environment.list_volumes(page_token="before", page_size=3)
+            self.assertEqual([item.spec.access_mode for item in page], modes)
+            self.assertEqual(token, "next")
+            self.assertEqual(Environment.get_volume(modes[1]), page[1])
+            self.assertEqual(page[1].last_confirmed_fence, receipt)
+            self.assertIsNone(page[0].last_confirmed_fence)
+        with self.assertRaises(ValueError):
+            VolumeSpec(id="unknown", source=source, access_mode="invalid")

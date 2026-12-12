@@ -8,6 +8,8 @@ Platform 增加独立 Volume 定义，与现有内联挂载并存。Volume 保�
 
 Agent 的别名选择、主动预初始化和版本升级由独立方案管理，不属于本次 Volume 实现。不使用独享 Volume 的 Environment 仍可并行启动，Platform 不解释模板版本或业务用户。
 
+以上心跳与占用规则适用于原有共享卷和执行期独占卷。管理员预置的 `environment_exclusive` 卷另有两重保护。Coordinator 在固定 UID 时原子地保留唯一 Environment 引用，暂停后继续保留。已授权执行者失联时进入 `awaiting_fence`，需要外部断写证据及管理员确认，正常回收旧引用后才能重新分配。详见 [Volume API](../../platform/api/http/volumes.md)。
+
 ## 1 范围与设计决定
 
 | 项目 | 决定 |

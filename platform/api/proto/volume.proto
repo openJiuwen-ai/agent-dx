@@ -8,6 +8,7 @@ service VolumeService {
   rpc GetVolume(GetVolumeRequest) returns (VolumeInfo);
   rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
   rpc DeleteVolume(GetVolumeRequest) returns (DeleteVolumeResponse);
+  rpc ConfirmFence(ConfirmVolumeFenceRequest) returns (DeleteVolumeResponse);
   rpc ReleaseOwner(ReleaseVolumeOwnerRequest) returns (DeleteVolumeResponse);
 }
 // Node execution authorization uses Coordinator storage; it does not claim placement.
@@ -37,6 +38,9 @@ message VolumeInitializationResponse {
 message CompleteVolumeInitializationRequest { VolumeInitializationRequest execution = 1; bool success = 2; string error = 3; }
 message EnsureVolumeRequest { VolumeSpec spec = 1; CallerContext caller = 2; string owner_id = 3; }
 message ReleaseVolumeOwnerRequest { string tenant_id = 1; string owner_id = 2; CallerContext caller = 3; }
+// Infrastructure administrators attest the prior writer has lost write access.
+message ConfirmVolumeFenceRequest { string tenant_id = 1; string id = 2; CallerContext caller = 3; VolumeOccupancy expected = 4; string evidence = 5; }
+message ConfirmedVolumeFence { VolumeOccupancy writer = 1; string evidence = 2; uint64 confirmed_at_unix_seconds = 3; }
 message GetVolumeRequest { string tenant_id = 1; string id = 2; CallerContext caller = 3; }
 enum VolumeInitializationState {
   VOLUME_INITIALIZATION_STATE_NOT_REQUESTED = 0;
@@ -45,7 +49,7 @@ enum VolumeInitializationState {
   VOLUME_INITIALIZATION_STATE_READY = 3;
   VOLUME_INITIALIZATION_STATE_NEEDS_REPAIR = 4;
 }
-message VolumeInfo { Volume volume = 1; repeated string environment_ids = 2; VolumeOccupancy occupancy = 3; repeated string owner_ids = 4; VolumeInitializationState initialization_state = 5; string initialization_error = 6; repeated string snapshot_ids = 7; }
+message VolumeInfo { Volume volume = 1; repeated string environment_ids = 2; VolumeOccupancy occupancy = 3; repeated string owner_ids = 4; VolumeInitializationState initialization_state = 5; string initialization_error = 6; repeated string snapshot_ids = 7; ConfirmedVolumeFence last_confirmed_fence = 8; }
 message ListVolumesRequest { string tenant_id = 1; CallerContext caller = 2; string page_token = 3; uint32 page_size = 4; }
 message ListVolumesResponse { repeated VolumeInfo volumes = 1; string next_page_token = 2; }
 message DeleteVolumeResponse {}

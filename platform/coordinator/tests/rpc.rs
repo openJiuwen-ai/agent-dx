@@ -3710,6 +3710,7 @@ async fn shared_checkpoint_recovery(
             target: "/workspace".into(),
             options: vec!["rw".into()],
             source: MountSource::Volume(VolumeRef {
+                environment_exclusive: false,
                 id: volume.spec.id.clone(),
                 uid: Some(volume.uid.clone()),
             }),

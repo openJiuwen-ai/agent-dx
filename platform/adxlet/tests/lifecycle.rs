@@ -243,6 +243,7 @@ async fn referenced_volume_cannot_start_without_coordinator_authorization() {
         target: "/workspace".into(),
         options: vec!["rw".into()],
         source: MountSource::Volume(VolumeRef {
+            environment_exclusive: false,
             id: "workspace".into(),
             uid: Some("uid".into()),
         }),

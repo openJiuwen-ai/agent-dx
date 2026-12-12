@@ -46,6 +46,7 @@ fn unrelated_prefixes_and_non_workspace_sources_are_ignored() {
             r#type: "bind".into(),
             target: "/volume".into(),
             mount_source: Some(pb::mount_spec::MountSource::Volume(pb::VolumeRef {
+                environment_exclusive: false,
                 id: "volume".into(),
                 uid: None,
             })),
