@@ -466,8 +466,13 @@ impl Controller {
                     Some(reader)
                 }
                 Err(error) => {
-                    self.fail_preparation(error.to_string(), RuntimePhase::Running);
-                    super::activity::reopen();
+                    // Opening a backend reader failed before any application
+                    // rollback. Preserve the existing failed-handoff contract.
+                    self.fail_preparation(
+                        error.to_string(),
+                        RuntimePhase::Running,
+                        CheckpointPhase::Failed,
+                    );
                     return;
                 }
             }
@@ -476,10 +481,15 @@ impl Controller {
         };
         if let Err(error) = self.hooks.prepare_checkpoint().await {
             let rollback = self.hooks.rollback_checkpoint_prepare().await;
-            let (phase, message) = match rollback {
-                Ok(()) => (RuntimePhase::Running, error.to_string()),
+            let (phase, outcome, message) = match rollback {
+                Ok(()) => (
+                    RuntimePhase::Running,
+                    CheckpointPhase::Aborted,
+                    error.to_string(),
+                ),
                 Err(rollback) => (
                     RuntimePhase::Failed,
+                    CheckpointPhase::Failed,
                     format!("{error}; rollback failed: {rollback}"),
                 ),
             };
@@ -487,7 +497,7 @@ impl Controller {
             if let Some(reader) = reader {
                 self.spawn_reader(reader, operation_id);
             }
-            self.fail_preparation(message, phase);
+            self.fail_preparation(message, phase, outcome);
             return;
         }
         {
@@ -524,11 +534,23 @@ impl Controller {
             controller.read_handoff(reader, operation_id).await;
         }));
     }
-    fn fail_preparation(&self, error: String, phase: RuntimePhase) {
+    fn fail_preparation(&self, error: String, phase: RuntimePhase, outcome: CheckpointPhase) {
         if let Ok(mut state) = self.state.lock() {
+            // A refused prepare never reached the backend. Preserve the error
+            // for its caller, but let the node replay abort after a confirmed
+            // rollback. Reopen only an idle barrier owned by this request.
+            let recovered = phase == RuntimePhase::Running;
+            if recovered
+                && state
+                    .prepare
+                    .as_ref()
+                    .is_some_and(|p| p.idle_revision.is_some())
+            {
+                super::activity::reopen();
+            }
             state.status.phase = phase;
             if let Some(checkpoint) = &mut state.status.checkpoint {
-                checkpoint.phase = CheckpointPhase::Failed;
+                checkpoint.phase = outcome;
                 checkpoint.error = Some(error);
             }
             self.publish(&mut state);
@@ -725,6 +747,79 @@ mod probe_progress_tests {
             unreachable!()
         }
     }
+    struct RefusePreparation(bool);
+    impl CheckpointHooks for RefusePreparation {
+        fn prepare_checkpoint(&self) -> Cooperation<'_> {
+            Box::pin(async { Err(io::Error::other("application busy")) })
+        }
+        fn rollback_checkpoint_prepare(&self) -> Cooperation<'_> {
+            Box::pin(async move {
+                if self.0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("rollback refused"))
+                }
+            })
+        }
+        fn open(&self) -> io::Result<Handoff> {
+            Ok(Box::pin(std::future::pending()))
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_preparation_reports_replayable_abort_only_after_rollback() {
+        for recovered in [false, true] {
+            let identity = RuntimeIdentity {
+                environment_id: "jobs".into(),
+                runtime_id: "jobs-1".into(),
+                ownership_generation: 1,
+            };
+            let ctrl =
+                Controller::new(identity.clone(), Arc::new(RefusePreparation(recovered))).unwrap();
+            let status = ctrl
+                .prepare(PrepareCheckpoint {
+                    operation_id: "checkpoint-1".into(),
+                    identity: identity.clone(),
+                    expected_revision: ctrl.status().revision,
+                    idle_revision: None,
+                })
+                .await
+                .unwrap();
+            let abort = ctrl
+                .abort_unstarted("checkpoint-1", &identity, status.revision)
+                .await;
+            if recovered {
+                assert_eq!(status.phase, RuntimePhase::Running);
+                let reply = abort.expect("confirmed rollback must tolerate the node abort");
+                let checkpoint = reply.checkpoint.unwrap();
+                assert_eq!(checkpoint.phase, CheckpointPhase::Aborted);
+                assert_eq!(checkpoint.error.as_deref(), Some("application busy"));
+                let retry = ctrl
+                    .prepare(PrepareCheckpoint {
+                        operation_id: "checkpoint-2".into(),
+                        identity: identity.clone(),
+                        expected_revision: reply.revision,
+                        idle_revision: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(retry.checkpoint.unwrap().phase, CheckpointPhase::Aborted);
+                assert!(ctrl
+                    .abort_unstarted("checkpoint-1", &identity, status.revision)
+                    .await
+                    .is_err());
+                assert!(ctrl
+                    .abort_unstarted("other", &identity, status.revision)
+                    .await
+                    .is_err());
+            } else {
+                assert_eq!(status.phase, RuntimePhase::Failed);
+                assert_eq!(status.checkpoint.unwrap().phase, CheckpointPhase::Failed);
+                assert!(abort.is_err());
+            }
+        }
+    }
+
     #[test]
     fn progress_is_fenced_by_execution_identity_epoch_and_running_phase() {
         let identity = RuntimeIdentity {
