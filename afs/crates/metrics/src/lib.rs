@@ -15,8 +15,8 @@ use std::{
 
 use prometheus::{Encoder, TextEncoder};
 pub use prometheus::{
-    Gauge, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec, Opts,
+    Gauge, Histogram, HistogramOpts, HistogramTimer, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Opts,
 };
 
 /// Process-owned collector registry plus shared metric handle bundles.
