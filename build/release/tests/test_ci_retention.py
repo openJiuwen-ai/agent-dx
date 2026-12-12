@@ -4,7 +4,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.append(str(ROOT / 'build/release'))
@@ -67,7 +67,7 @@ class RetentionTests(unittest.TestCase):
             status=404, errorCode='NoSuchLifecycleConfiguration',
         ))
         self.assertEqual(retention.read_rules(client, 'bucket'), [])
-        client.getBucketLifecycle = lambda _bucket: SimpleNamespace(status=404, errorCode='NoSuchBucket')
+        client.getBucketLifecycle = Mock(return_value=SimpleNamespace(status=404, errorCode='NoSuchBucket'))
         with self.assertRaisesRegex(RuntimeError, '404'):
             retention.read_rules(client, 'bucket')
 
@@ -98,11 +98,11 @@ class RetentionTests(unittest.TestCase):
         client = SimpleNamespace(getBucketVersioning=lambda _bucket: SimpleNamespace(status=200, body='Enabled'))
         with self.assertRaisesRegex(RuntimeError, 'versioning'):
             retention.configure(client, 'bucket', apply=True)
-        client.getBucketVersioning = lambda _bucket: SimpleNamespace(status=200, body=None)
-        client.getBucketLifecycle = lambda _bucket: SimpleNamespace(
+        client.getBucketVersioning = Mock(return_value=SimpleNamespace(status=200, body=None))
+        client.getBucketLifecycle = Mock(return_value=SimpleNamespace(
             status=404, errorCode='NoSuchLifecycleConfiguration',
-        )
-        client.setBucketLifecycle = lambda *_args: SimpleNamespace(status=403)
+        ))
+        client.setBucketLifecycle = Mock(return_value=SimpleNamespace(status=403))
         with self.assertRaisesRegex(RuntimeError, '403'):
             retention.configure(client, 'bucket', apply=True)
 
