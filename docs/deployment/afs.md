@@ -1550,5 +1550,5 @@ reader 仍通过 HIXL 拉取导出槽中的数据并校验槽摘要。
 | `AFS_OWNERFS_CACHE_TTL_MS` | `1000` | 独占本地 root 的 attr/entry TTL（毫秒）。调大可减少 `getattr`/`lookup` 往返，代价是外部并发变更的可见延迟变长；该 root 一旦被 peer 校验过就不再算独占。 |
 | `AFS_FUSE_TRACE` | 未设置 | 设为 `1`/`true` 时打印逐请求 trace 与 `create` 阶段计时，仅用于诊断，不要在生产常开。 |
 
-关闭语义的完整说明见 `afs/README.md` 的「OwnerFs 关闭语义」一节，性能归因见
-`afs/docs/perf/ownerfs-perf-summary.md`。
+关闭语义的完整说明见 [AFS README](../../afs/README.md#当前能力边界)，性能归因见
+[OwnerFs 本地 FUSE 性能优化总结](../performance/ownerfs-perf-summary.md)。
