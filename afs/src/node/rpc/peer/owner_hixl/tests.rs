@@ -1296,7 +1296,9 @@ async fn small_and_writable_opens_keep_the_grpc_path() {
     let fixture = fixture(small, true).await;
     fixture
         .with_open(libc::O_RDONLY, move |client, file| {
+            let before = client.channels.round_robin_position();
             assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
+            assert_eq!(client.channels.round_robin_position(), before + 1);
             let file = open(&client, libc::O_RDWR);
             assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
         })
@@ -2966,10 +2968,12 @@ async fn auto_writer_uses_write_size_before_prepare_or_reusing_a_window() {
     let sent = below.clone();
     let file = fixture
         .with_open(libc::O_WRONLY, move |peer, file| {
+            let before = peer.channels.round_robin_position();
             assert_eq!(
                 peer.write(&grant(), &file, start, &sent).unwrap(),
                 sent.len(),
             );
+            assert_eq!(peer.channels.round_robin_position(), before + 1);
             file
         })
         .await;

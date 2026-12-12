@@ -1244,6 +1244,14 @@ Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容�
 说明我们的号被人改过，失败关闭。代价是 Meta 记录已注销的 tombstone 不再清账，残留由运维
 `setquota -P <projid> 0 0` 清零。
 
+访问节点按 Home 节点、节点 epoch 和端点复用一组 OwnerFiles 连接
+（`ownerfs_peer_connections`，默认 5，范围 1..=16）。同组 workspace 共享轮询游标，
+发起普通 gRPC 请求时轮流选用组内连接。OwnerFiles 客户端和连接任务复用 Node 的 Tokio 运行时。
+
+OwnerFiles 和 DFS 共用 64 个缓存槽，每组 OwnerFiles 连接占一槽。连接组被淘汰后，
+只要仍有 workspace 持有它，新 workspace 就能通过弱引用复用同一组连接。
+节点 epoch 前进后，连接池拒绝以旧 epoch 获取连接。
+
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录
 的原子判空是唯一的决策点：非空返回 `ENOTEMPTY`，已封闭的准入会恢复、已卸载的 egress bind

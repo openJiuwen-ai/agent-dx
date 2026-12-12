@@ -462,6 +462,11 @@ pub struct Cli {
     /// quota enabled for enforcement to work.
     #[arg(long)]
     pub ownerfs_quota_default_limit_bytes: Option<u64>,
+    /// OwnerFiles connections to each Home node (default 5, range 1..=16).
+    /// Each connection carries one HTTP/2 channel; more connections let
+    /// concurrent reads run in parallel instead of queueing behind one.
+    #[arg(long)]
+    pub ownerfs_peer_connections: Option<u8>,
     #[arg(long)]
     pub uds_path: Option<PathBuf>,
     #[arg(long)]
@@ -725,6 +730,7 @@ struct FileConfig {
     ownerfs_data_dir: Option<PathBuf>,
     ownerfs_quota_enforced: Option<bool>,
     ownerfs_quota_default_limit_bytes: Option<u64>,
+    ownerfs_peer_connections: Option<u8>,
     uds_path: Option<PathBuf>,
     ownerfs_mount: Option<PathBuf>,
     experimental_ownerfs_workspace_bind: Option<bool>,
@@ -893,6 +899,8 @@ pub struct Config {
     pub ownerfs_quota_enforced: bool,
     /// Default workspace disk hard quota bytes (default 20 GiB).
     pub ownerfs_quota_default_limit_bytes: u64,
+    /// OwnerFiles connections to each Home node (default 5, range 1..=16).
+    pub ownerfs_peer_connections: u8,
     pub uds_path: PathBuf,
     pub ownerfs_mount: Option<PathBuf>,
     pub experimental_ownerfs_workspace_bind: bool,
@@ -973,7 +981,21 @@ impl Cli {
     }
 }
 
+/// Default number of OwnerFiles connections to each Home node.
+pub const DEFAULT_OWNER_FILES_CONNECTIONS: u8 = 5;
+/// Upper bound accepted for `ownerfs_peer_connections`.
+pub const MAX_OWNER_FILES_CONNECTIONS: u8 = 16;
+
 impl Config {
+    fn validate_ownerfs_peer_connections(&self) -> Result<()> {
+        if !(1..=MAX_OWNER_FILES_CONNECTIONS).contains(&self.ownerfs_peer_connections) {
+            return Err(invalid(format!(
+                "ownerfs_peer_connections must be 1..={MAX_OWNER_FILES_CONNECTIONS}"
+            )));
+        }
+        Ok(())
+    }
+
     /// 按默认值 < TOML < 显式 CLI 合并；所有可发现的配置错误在监听服务之前返回。
     /// Meta 可以没有文件后端；Node 至少启用一个。未指定 fs 时使用当前编译进去的集合。
     ///
@@ -1024,6 +1046,7 @@ impl Config {
         };
         let meta_store_named = cli.meta_store.is_some() || file.meta_store.is_some();
         let mut cfg = Self::merge(role, cli, file, resolved);
+        cfg.validate_ownerfs_peer_connections()?;
         let hixl_enabled = cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs);
         cfg.hixl.resolve_endpoints(
             cfg.advertise_endpoint.as_deref(),
@@ -1084,6 +1107,10 @@ impl Config {
             .ownerfs_quota_default_limit_bytes
             .or(file.ownerfs_quota_default_limit_bytes)
             .unwrap_or(20 * 1024 * 1024 * 1024);
+        let ownerfs_peer_connections = cli
+            .ownerfs_peer_connections
+            .or(file.ownerfs_peer_connections)
+            .unwrap_or(DEFAULT_OWNER_FILES_CONNECTIONS);
         Self {
             hixl: file.hixl.unwrap_or_default(),
             grpc_listen,
@@ -1144,6 +1171,7 @@ impl Config {
             ownerfs_data_dir,
             ownerfs_quota_enforced,
             ownerfs_quota_default_limit_bytes,
+            ownerfs_peer_connections,
             uds_path: cli
                 .uds_path
                 .or(file.uds_path)

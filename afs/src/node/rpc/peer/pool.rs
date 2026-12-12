@@ -5,7 +5,40 @@ use super::*;
 /// Node-owned connection resources shared by file reads, owner forwarding and
 /// replica commands. Epoch changes invalidate cached channels; grant/handle
 /// validity remains with the business operation, never with this pool.
+/// One LRU slot per (node, epoch, endpoint, OwnerFiles profile).
 pub(super) type PeerChannelKey = (String, u64, String, bool);
+
+pub(crate) struct PeerChannels {
+    pub(super) primary: Channel,
+    additional: Vec<Channel>,
+    #[cfg(feature = "ownerfs")]
+    next: AtomicUsize,
+}
+
+impl PeerChannels {
+    pub(super) fn single(primary: Channel) -> Self {
+        Self {
+            primary,
+            additional: Vec::new(),
+            #[cfg(feature = "ownerfs")]
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(feature = "ownerfs")]
+    pub(super) fn next_channel(&self) -> Channel {
+        let index = self.next.fetch_add(1, AtomicOrdering::Relaxed) % (1 + self.additional.len());
+        match index {
+            0 => self.primary.clone(),
+            n => self.additional[n - 1].clone(),
+        }
+    }
+
+    #[cfg(all(test, feature = "ownerfs"))]
+    pub(super) fn round_robin_position(&self) -> usize {
+        self.next.load(AtomicOrdering::Relaxed)
+    }
+}
 
 pub struct PeerConnectionPool {
     #[cfg(feature = "dfs")]
@@ -24,6 +57,7 @@ pub struct PeerConnectionPool {
     /// current-thread runtimes, and by the async read path on the Node runtime;
     /// dialing under a private runtime would park the connection there.
     channel_runtime: Option<tokio::runtime::Handle>,
+    owner_files_connections: u8,
     pub(super) state: tokio::sync::Mutex<PeerPoolState>,
     #[cfg(feature = "dfs")]
     pub(super) stream_work: Arc<PeerStreamWorkPool>,
@@ -32,12 +66,15 @@ pub struct PeerConnectionPool {
 #[derive(Default)]
 pub(super) struct PeerPoolState {
     pub(super) channels: std::collections::HashMap<PeerChannelKey, CachedPeerChannel>,
+    // An evicted group can still be in use by a workspace. Keep only a weak
+    // reference so the last workspace releases its connections immediately.
+    evicted_owners: std::collections::HashMap<PeerChannelKey, std::sync::Weak<PeerChannels>>,
     // A channel eviction does not erase the highest authority generation seen.
     pub(super) high_water_epochs: std::collections::HashMap<String, u64>,
 }
 
 pub(super) struct CachedPeerChannel {
-    pub(super) channel: Channel,
+    group: Arc<PeerChannels>,
     touched: std::time::Instant,
 }
 
@@ -61,6 +98,7 @@ impl PeerConnectionPool {
             security,
             capacity,
             channel_runtime: None,
+            owner_files_connections: 1,
             state: tokio::sync::Mutex::new(PeerPoolState::default()),
             #[cfg(feature = "dfs")]
             read_crc_mode: crate::config::DfsReadCrcMode::Both,
@@ -79,6 +117,13 @@ impl PeerConnectionPool {
     #[must_use]
     pub(crate) fn with_channel_runtime(mut self, runtime: tokio::runtime::Handle) -> Self {
         self.channel_runtime = Some(runtime);
+        self
+    }
+
+    #[cfg(feature = "ownerfs")]
+    #[must_use]
+    pub(crate) fn with_owner_files_connections(mut self, connections: u8) -> Self {
+        self.owner_files_connections = connections;
         self
     }
 
@@ -111,12 +156,14 @@ impl PeerConnectionPool {
         node_epoch: u64,
         endpoint: &str,
     ) -> afs_error::Result<Channel> {
-        self.channel_with_timeout(node_id, node_epoch, endpoint, true, false)
-            .await
+        let group = self
+            .channel_with_timeout(node_id, node_epoch, endpoint, true, false)
+            .await?;
+        Ok(group.primary.clone())
     }
 
-    /// OwnerFiles receive frames may carry large replies. Keep this profile
-    /// separate from DFS channels while sharing epoch fencing and pool bounds.
+    /// Return the primary OwnerFiles channel, with the same identity, epoch
+    /// and transport errors as the default peer channel.
     #[cfg(feature = "ownerfs")]
     pub async fn owner_files_channel(
         &self,
@@ -124,6 +171,19 @@ impl PeerConnectionPool {
         node_epoch: u64,
         endpoint: &str,
     ) -> afs_error::Result<Channel> {
+        let group = self
+            .owner_files_channels(node_id, node_epoch, endpoint)
+            .await?;
+        Ok(group.primary.clone())
+    }
+
+    #[cfg(feature = "ownerfs")]
+    pub(crate) async fn owner_files_channels(
+        &self,
+        node_id: &str,
+        node_epoch: u64,
+        endpoint: &str,
+    ) -> afs_error::Result<Arc<PeerChannels>> {
         self.channel_with_timeout(node_id, node_epoch, endpoint, true, true)
             .await
     }
@@ -135,8 +195,10 @@ impl PeerConnectionPool {
         node_epoch: u64,
         endpoint: &str,
     ) -> afs_error::Result<Channel> {
-        self.channel_with_timeout(node_id, node_epoch, endpoint, false, false)
-            .await
+        let group = self
+            .channel_with_timeout(node_id, node_epoch, endpoint, false, false)
+            .await?;
+        Ok(group.primary.clone())
     }
 
     async fn channel_with_timeout(
@@ -146,7 +208,7 @@ impl PeerConnectionPool {
         endpoint: &str,
         request_timeout: bool,
         owner_files: bool,
-    ) -> afs_error::Result<Channel> {
+    ) -> afs_error::Result<Arc<PeerChannels>> {
         if node_id.is_empty() || node_epoch == 0 || endpoint.is_empty() {
             return Err(afs_error::Error::coded(
                 afs_error::CLIENT_ARGUMENT_INVALID,
@@ -170,7 +232,7 @@ impl PeerConnectionPool {
         state: &mut PeerPoolState,
         key: &PeerChannelKey,
         request_timeout: bool,
-    ) -> afs_error::Result<Channel> {
+    ) -> afs_error::Result<Arc<PeerChannels>> {
         let (node_id, node_epoch, endpoint, owner_files) = key;
         let node_epoch = *node_epoch;
         let owner_files = *owner_files;
@@ -186,7 +248,16 @@ impl PeerConnectionPool {
         }
         if request_timeout && let Some(entry) = state.channels.get_mut(key) {
             entry.touched = std::time::Instant::now();
-            return Ok(entry.channel.clone());
+            return Ok(entry.group.clone());
+        }
+        if owner_files
+            && let Some(group) = state
+                .evicted_owners
+                .remove(key)
+                .and_then(|weak| weak.upgrade())
+        {
+            self.publish_channel(state, key.clone(), group.clone());
+            return Ok(group);
         }
         let endpoint =
             Endpoint::from_shared(self.security.endpoint_uri(endpoint)).map_err(|error| {
@@ -209,15 +280,26 @@ impl PeerConnectionPool {
         });
         // tonic spawns the connection task where the channel is built.
         let _channel_runtime = self.channel_runtime.as_ref().map(|runtime| runtime.enter());
-        let channel = self.security.connect_lazy(endpoint).map_err(|error| {
-            afs_error::Error::coded(afs_error::CLIENT_ARGUMENT_INVALID, error.to_string())
-        })?;
+        let connect = || {
+            self.security
+                .connect_lazy(endpoint.clone())
+                .map_err(|error| {
+                    afs_error::Error::coded(afs_error::CLIENT_ARGUMENT_INVALID, error.to_string())
+                })
+        };
+        let mut group = PeerChannels::single(connect()?);
+        if owner_files {
+            for _ in 1..self.owner_files_connections {
+                group.additional.push(connect()?);
+            }
+        }
+        let group = Arc::new(group);
         if request_timeout {
-            self.publish_channel(state, key.clone(), channel.clone());
+            self.publish_channel(state, key.clone(), group.clone());
         } else {
             self.publish_epoch(state, node_id, node_epoch);
         }
-        Ok(channel)
+        Ok(group)
     }
 
     #[cfg(feature = "dfs")]
@@ -311,7 +393,7 @@ impl PeerConnectionPool {
                     }
                     state.session = Some(Arc::new(PeerStreamSession {
                         key: key.clone(),
-                        channel: candidate,
+                        channel: candidate.primary.clone(),
                         blocks: std::sync::Mutex::new(blocks),
                         available: tokio::sync::Notify::new(),
                         controls: Arc::new(tokio::sync::Semaphore::new(STREAM_FRAME_BACKING_BYTES)),
@@ -349,9 +431,17 @@ impl PeerConnectionPool {
         state
             .channels
             .retain(|(id, epoch, _, _), _| id != node_id || *epoch == node_epoch);
+        state.evicted_owners.retain(|(id, epoch, _, _), group| {
+            group.strong_count() > 0 && (id != node_id || *epoch == node_epoch)
+        });
     }
 
-    fn publish_channel(&self, state: &mut PeerPoolState, key: PeerChannelKey, channel: Channel) {
+    fn publish_channel(
+        &self,
+        state: &mut PeerPoolState,
+        key: PeerChannelKey,
+        group: Arc<PeerChannels>,
+    ) {
         let (node_id, node_epoch, _, _) = &key;
         // No await occurs from the epoch check through publication. Lazy
         // connection completion cannot reinsert a stale channel after an epoch
@@ -364,12 +454,20 @@ impl PeerConnectionPool {
                 .min_by_key(|(_, value)| value.touched)
                 .map(|(key, _)| key.clone())
         {
-            channels.remove(&oldest);
+            let evicted = channels.remove(&oldest);
+            if let Some(entry) = evicted
+                && oldest.3
+                && Arc::strong_count(&entry.group) > 1
+            {
+                state
+                    .evicted_owners
+                    .insert(oldest, Arc::downgrade(&entry.group));
+            }
         }
         channels.insert(
             key,
             CachedPeerChannel {
-                channel,
+                group,
                 touched: std::time::Instant::now(),
             },
         );

@@ -339,6 +339,9 @@ fn peer_connections(
             format!("Peer connection pool needs the Node runtime: {error}"),
         )
     })?);
+    #[cfg(feature = "ownerfs")]
+    let peer_connections =
+        peer_connections.with_owner_files_connections(cfg.ownerfs_peer_connections);
     #[cfg(feature = "dfs")]
     let peer_connections = peer_connections
         .with_read_work_metrics(storage.dfs.read_work_metrics.clone())

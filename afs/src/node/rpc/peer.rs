@@ -47,7 +47,6 @@ use crate::{
         },
     },
 };
-#[cfg(any(feature = "ownerfs", feature = "dfs", feature = "rdma", test))]
 use std::sync::Arc;
 #[cfg(feature = "rdma")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -272,7 +271,7 @@ struct PrefetchedOwnerReads {
 /// 复用 diagnostics `NodeData` 会话。
 #[cfg(feature = "ownerfs")]
 pub struct OwnerPeerClient {
-    client: StdMutex<OwnerFilesClient<Channel>>,
+    channels: Arc<pool::PeerChannels>,
     lock_control: afs_protocol::node_control::owner_control_client::OwnerControlClient<Channel>,
     long_lock_control:
         Option<afs_protocol::node_control::owner_control_client::OwnerControlClient<Channel>>,
@@ -326,22 +325,11 @@ pub fn owner_files_client_from_channel(channel: Channel) -> OwnerPeerClient {
 /// existing Node/test wiring contract.
 #[cfg(feature = "ownerfs")]
 pub fn owner_files_client_from_channel_result(channel: Channel) -> PeerResult<OwnerPeerClient> {
-    Ok(OwnerPeerClient {
-        lock_control: afs_protocol::node_control::owner_control_client::OwnerControlClient::new(
-            channel.clone(),
-        ),
-        long_lock_control: None,
-        client: StdMutex::new(OwnerFilesClient::new(channel)),
-        runtime: OwnerRuntime::current_or_new("OwnerFiles client")?,
-        prefetched_reads: StdMutex::default(),
-        pending_releases: Arc::new(AtomicUsize::new(0)),
-        rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
-        metrics: None,
-        data_mode: DataMode::Grpc,
-        rdma_device: None,
-        timeout: Duration::from_secs(5),
-        read_session: None,
-    })
+    Ok(OwnerPeerClient::from_channels(
+        Arc::new(pool::PeerChannels::single(channel)),
+        OwnerRuntime::current_or_new("OwnerFiles client")?,
+        None,
+    ))
 }
 
 /// Production wiring passes the Node runtime so read-only CLOSE can be sent
@@ -361,26 +349,38 @@ pub fn owner_files_client_from_channel_with_runtime_and_metrics(
     runtime: tokio::runtime::Handle,
     metrics: Option<super::OwnerRpcMetrics>,
 ) -> OwnerPeerClient {
-    OwnerPeerClient {
-        lock_control: afs_protocol::node_control::owner_control_client::OwnerControlClient::new(
-            channel.clone(),
-        ),
-        long_lock_control: None,
-        client: StdMutex::new(OwnerFilesClient::new(channel)),
-        runtime: OwnerRuntime::Existing(runtime),
-        prefetched_reads: StdMutex::default(),
-        pending_releases: Arc::new(AtomicUsize::new(0)),
-        rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
+    OwnerPeerClient::from_channels(
+        Arc::new(pool::PeerChannels::single(channel)),
+        OwnerRuntime::Existing(runtime),
         metrics,
-        data_mode: DataMode::Grpc,
-        rdma_device: None,
-        timeout: Duration::from_secs(5),
-        read_session: None,
-    }
+    )
 }
 
 #[cfg(feature = "ownerfs")]
 impl OwnerPeerClient {
+    pub(crate) fn from_channels(
+        channels: Arc<pool::PeerChannels>,
+        runtime: OwnerRuntime,
+        metrics: Option<super::OwnerRpcMetrics>,
+    ) -> Self {
+        Self {
+            lock_control: afs_protocol::node_control::owner_control_client::OwnerControlClient::new(
+                channels.primary.clone(),
+            ),
+            long_lock_control: None,
+            channels,
+            runtime,
+            prefetched_reads: StdMutex::default(),
+            pending_releases: Arc::new(AtomicUsize::new(0)),
+            rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
+            metrics,
+            data_mode: DataMode::Grpc,
+            rdma_device: None,
+            timeout: Duration::from_secs(5),
+            read_session: None,
+        }
+    }
+
     fn acknowledge_lock_wait(
         &self,
         grant: &RootGrant,
@@ -464,16 +464,7 @@ impl OwnerPeerClient {
     }
 
     fn cloned_client(&self) -> PeerResult<OwnerFilesClient<Channel>> {
-        Ok(self
-            .client
-            .lock()
-            .map_err(|_| {
-                PeerError::coded(
-                    afs_error::CLIENT_WORKER_FAILED,
-                    "OwnerFiles client lock poisoned",
-                )
-            })?
-            .clone())
+        Ok(OwnerFilesClient::new(self.channels.next_channel()))
     }
 
     /// Keeps a Home-side close in a bounded background job so a transient
