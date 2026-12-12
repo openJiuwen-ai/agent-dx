@@ -32,8 +32,9 @@ class BuildSummaryTests(unittest.TestCase):
             (root / 'adx-execd.tar.gz').write_bytes(b'execd')
             result = summary.collect(root, 'release', 0, COMMIT, artifact_transport='obs', build_id='build-123')
             rendered = summary.render(result)
-            self.assertIn(f'/adx/ci/build-123/{COMMIT}/release/adx-release.tar.gz', rendered)
-            self.assertIn(f'/adx/ci/build-123/{COMMIT}/execd/execd.tar.gz', rendered)
+            self.assertEqual(result['release']['obs_staging']['build_id'], 'build-123')
+            self.assertIn('(artifact://out/buildkite/index.html)', rendered)
+            self.assertNotIn('/adx/ci/', rendered)
             self.assertNotIn('(artifact://out/buildkite/adx-release.tar.gz)', rendered)
             self.assertNotIn('(artifact://out/buildkite/adx-execd.tar.gz)', rendered)
 

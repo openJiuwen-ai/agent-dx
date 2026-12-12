@@ -60,18 +60,9 @@ def collect(root, stage, exit_code, commit, artifact_build=None, artifact_transp
             }
         if result.get('release'):
             if artifact_transport == 'obs' and build_id:
-                sys.path.append(str(Path(__file__).resolve().parents[1] / 'build/release'))
-                from ci_transfer import prefix
-                from obs_upload import DEFAULT_BUCKET, DEFAULT_ENDPOINT, public_url
-
-                endpoint = os.getenv('ADX_OBS_ENDPOINT', DEFAULT_ENDPOINT)
-                bucket = os.getenv('ADX_OBS_BUCKET', DEFAULT_BUCKET)
-                paths = {
-                    'adx-release.tar.gz': prefix(build_id, commit, 'release') + '/adx-release.tar.gz',
-                    'adx-execd.tar.gz': prefix(build_id, commit, 'execd') + '/execd.tar.gz',
-                }
-                result['release']['archive_urls'] = {
-                    name: public_url(endpoint, bucket, path) for name, path in paths.items()
+                result['release']['obs_staging'] = {
+                    'build_id': build_id,
+                    'publication_enabled': os.getenv('ADX_OBS_UPLOAD', '1') == '1',
                 }
             result['release']['admin'] = sorted(
                 p.name for p in (root / 'admin').glob('adxadmin-*') if p.suffix == '.whl' or p.name.endswith('.tar.gz')
@@ -165,13 +156,17 @@ def render(result):
     release = result.get('release')
     if release:
         manifest = release['manifest']
-        archive_urls = release.get('archive_urls', {})
-        release_url = archive_urls.get('adx-release.tar.gz', 'artifact://out/buildkite/adx-release.tar.gz')
+        staging = release.get('obs_staging')
+        download = link('下载统一发布包', 'adx-release.tar.gz')
+        if staging:
+            download = 'OBS 中转产物已验证；本次未启用正式发布。'
+            if staging['publication_enabled']:
+                download = link('正式发布产物索引（发布完成后可用）', 'index.html')
         lines += [
             '',
             '### 发布包',
             '',
-            f'[下载统一发布包]({release_url})'
+            download
             + ' · '
             + link('SHA256 文件', 'adx-release.tar.gz.sha256')
             + ' · '
@@ -194,14 +189,12 @@ def render(result):
         if release.get('admin'):
             lines += ['', 'adxadmin：' + ' · '.join(link(name, 'admin/' + name) for name in release['admin'])]
         if release.get('execd'):
-            execd_url = archive_urls.get('adx-execd.tar.gz', 'artifact://out/buildkite/adx-execd.tar.gz')
-            lines += [
-                '',
-                f'[独立 Execd 包]({execd_url})'
-                + ' · ' + link('Execd SHA256', 'adx-execd.tar.gz.sha256'),
-            ]
-        if archive_urls:
-            lines += ['', 'OBS 中转下载链接保留 3 天；正式发布结果见产物索引。']
+            execd = link('Execd SHA256', 'adx-execd.tar.gz.sha256')
+            if not staging:
+                execd = link('独立 Execd 包', 'adx-execd.tar.gz') + ' · ' + execd
+            lines += ['', execd]
+        if staging:
+            lines += ['', 'OBS 临时中转产物保留 3 天，读取需要构建凭据。']
     images = result.get('images')
     if images:
         lines += ['', '### 镜像', '', '| 镜像 | 拉取地址（固定 digest） |', '|---|---|']

@@ -815,8 +815,9 @@ Nightly selects `ADX_ARTIFACT_TRANSPORT=obs`: component and assembled archives
 use OBS staging with the 3-day retention rule above. Both architecture flows
 retain small manifests, candidates and diagnostics on Buildkite; assembly and
 publication do not upload duplicate release/backend/Execd/runtime archives to
-Buildkite's S3 storage. The x86 release summary links to this build's staged
-archives, while the final artifact index links to published OBS artifacts.
+Buildkite's S3 storage. Staged objects require the existing OBS credentials;
+the x86 release summary links to the final artifact index once publication
+finishes, and that index links to the published OBS artifacts.
 Explicit `buildkite` transport still uploads the required x86 archives inside
 the command, so an upload error fails assembly before a successful summary.
 The uploader checks bucket versioning before writing: disabled
