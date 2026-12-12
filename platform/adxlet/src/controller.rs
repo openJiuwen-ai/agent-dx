@@ -702,7 +702,7 @@ fn spawn_controller(
             let retry_count = controller.record.restart_attempts.to_string();
             // Keep the large command future out of the actor's tracing wrappers.
             // Commands still execute serially within this task.
-            let dispatch = Box::pin(controller.dispatch(command, reply));
+            let dispatch = controller.dispatch(command, reply);
             if let Some(trace) = trace {
                 let work = trace.scope(|| {
                     adx_observability::trace::with_current_context(async {
@@ -742,7 +742,29 @@ fn spawn_controller(
 }
 
 impl Controller {
-    async fn dispatch(&mut self, command: Command, reply: Reply) {
+    // A tick can descend into a pressure-triggered checkpoint. Keep the large
+    // unrelated command dispatcher out of that call stack. Both futures are
+    // still polled serially by the actor, with one allocation per command.
+    fn dispatch(
+        &mut self,
+        command: Command,
+        reply: Reply,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        match command {
+            Command::Tick(ack) => Box::pin(async move {
+                let result = if self.retired || self.authority_fenced {
+                    Err(Error::Conflict)
+                } else {
+                    self.tick().await
+                };
+                self.trace_observation_error("tick", &result);
+                let _ = ack.send(result);
+            }),
+            other => Box::pin(self.dispatch_command(other, reply)),
+        }
+    }
+
+    async fn dispatch_command(&mut self, command: Command, reply: Reply) {
         let command = match command {
             Command::Fence(ack) => {
                 self.authority_fenced = true;
@@ -904,16 +926,6 @@ impl Controller {
                     }
                     .await
                 };
-                let _ = ack.send(result);
-                return;
-            }
-            Command::Tick(ack) => {
-                let result = if self.retired || self.authority_fenced {
-                    Err(Error::Conflict)
-                } else {
-                    self.tick().await
-                };
-                self.trace_observation_error("tick", &result);
                 let _ = ack.send(result);
                 return;
             }
