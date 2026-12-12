@@ -14,12 +14,13 @@ BASH = shutil.which("bash")
 
 
 class IndependentPipelineTests(unittest.TestCase):
-    def test_master_nightly_schedule_rejects_other_branches_and_obs_staging(self):
+    def test_master_nightly_uses_obs_and_rejects_other_branches(self):
         schedule = json.loads((ROOT / ".buildkite/master-nightly.json").read_text())
         self.assertEqual(schedule["branch"], "master")
         self.assertEqual(schedule["commit"], "HEAD")
         self.assertEqual(schedule["cronline"], "0 2 * * * Asia/Shanghai")
         self.assertFalse(schedule["enabled"])
+        self.assertEqual(schedule["env"]["ADX_ARTIFACT_TRANSPORT"], "obs")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             agent = root / "buildkite-agent"
@@ -31,7 +32,7 @@ class IndependentPipelineTests(unittest.TestCase):
             env.update(BUILDKITE_BRANCH="master", BUILDKITE_PIPELINE_SLUG="agent-dx",
                        PATH=str(root) + os.pathsep + os.environ["PATH"], UPLOAD_ARGUMENTS=str(arguments))
             cases = [({}, 0), ({"BUILDKITE_BRANCH": "feature/example"}, 2),
-                     ({"ADX_ARTIFACT_TRANSPORT": "obs"}, 2),
+                     ({"ADX_ARTIFACT_TRANSPORT": "buildkite"}, 0),
                      ({"BUILDKITE_PIPELINE_SLUG": "agent-dx-python-sdk"}, 2)]
             for overrides, status in cases:
                 with self.subTest(overrides=overrides):

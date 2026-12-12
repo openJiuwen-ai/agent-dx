@@ -1,0 +1,119 @@
+"""Temporary CI retention must preserve unrelated bucket rules."""
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.append(str(ROOT / 'build/release'))
+import ci_retention as retention
+import ci_transfer as transfer
+
+
+class RetentionTests(unittest.TestCase):
+    def test_nightly_rejects_missing_retention_before_any_upload(self):
+        client = SimpleNamespace(
+            getBucketLifecycle=lambda _bucket: SimpleNamespace(
+                status=404, errorCode='NoSuchLifecycleConfiguration',
+            ),
+            close=lambda: None,
+        )
+        environment = {
+            'OBS_ACCESS_KEY_ID': 'fixture', 'OBS_SECRET_ACCESS_KEY': 'fixture',
+            'BUILDKITE_BUILD_ID': 'build-1', 'BUILDKITE_COMMIT': 'a' * 40,
+            'ADX_OBS_UPLOAD_CHANNEL': 'nightly',
+        }
+        with patch.dict('os.environ', environment), patch.object(transfer, 'obs_client', return_value=client):
+            with patch.object(sys, 'argv', ['ci_transfer.py', 'upload', 'platform', 'unused.tar.gz']):
+                with patch.object(transfer, 'upload') as upload:
+                    with self.assertRaisesRegex(RuntimeError, 'retention'):
+                        transfer.main()
+                    upload.assert_not_called()
+
+    def test_plan_preserves_unrelated_rules_and_replaces_only_its_rule(self):
+        permanent = {'id': 'other', 'prefix': 'unrelated/', 'status': 'Enabled'}
+        old = {'id': retention.RULE_ID, 'prefix': retention.PREFIX, 'status': 'Disabled'}
+        rules = retention.plan([permanent, old], 3)
+        self.assertEqual(rules[0], permanent)
+        self.assertEqual(rules[1], {
+            'id': retention.RULE_ID, 'prefix': 'adx/ci/', 'status': 'Enabled', 'expiration': {'days': 3},
+        })
+        self.assertEqual(old['status'], 'Disabled')
+        self.assertEqual(retention.plan(rules, 3), rules)
+
+    def test_plan_refuses_an_id_collision_on_another_prefix(self):
+        with self.assertRaisesRegex(ValueError, 'prefix'):
+            retention.plan([{'id': retention.RULE_ID, 'prefix': 'adx/release/'}], 3)
+
+    def test_retention_requires_enabled_expiration_on_only_the_temporary_prefix(self):
+        for update in (
+            {'prefix': 'adx/'}, {'prefix': 'adx/release/'}, {'status': 'Disabled'},
+            {'expiration': {'days': 30}}, {'expiration': {'date': '2030-01-01'}},
+        ):
+            rule = dict(retention.plan([], 3)[0], **update)
+            with self.subTest(update=update), self.assertRaisesRegex(RuntimeError, 'retention'):
+                retention.require_rule([rule])
+        retention.require_rule(retention.plan([], 3))
+
+    def test_permission_error_is_not_treated_as_an_empty_configuration(self):
+        client = SimpleNamespace(getBucketLifecycle=lambda _bucket: SimpleNamespace(status=403))
+        with self.assertRaisesRegex(RuntimeError, '403'):
+            retention.read_rules(client, 'bucket')
+
+    def test_only_missing_lifecycle_configuration_is_empty(self):
+        client = SimpleNamespace(getBucketLifecycle=lambda _bucket: SimpleNamespace(
+            status=404, errorCode='NoSuchLifecycleConfiguration',
+        ))
+        self.assertEqual(retention.read_rules(client, 'bucket'), [])
+        client.getBucketLifecycle = lambda _bucket: SimpleNamespace(status=404, errorCode='NoSuchBucket')
+        with self.assertRaisesRegex(RuntimeError, '404'):
+            retention.read_rules(client, 'bucket')
+
+    def test_preview_is_read_only_and_apply_preserves_other_rules(self):
+        unrelated = {'id': 'other', 'prefix': 'other/', 'status': 'Enabled'}
+        state = {'rule': [unrelated]}
+        writes = []
+
+        def save(_bucket, value):
+            writes.append(value)
+            state.update(value)
+            return SimpleNamespace(status=200)
+
+        client = SimpleNamespace(
+            getBucketVersioning=lambda _bucket: SimpleNamespace(status=200, body=None),
+            getBucketLifecycle=lambda _bucket: SimpleNamespace(status=200, body={'lifecycleConfig': state}),
+            setBucketLifecycle=save,
+        )
+        preview = retention.configure(client, 'bucket')
+        self.assertFalse(preview['applied'])
+        self.assertEqual(writes, [])
+        applied = retention.configure(client, 'bucket', apply=True)
+        self.assertTrue(applied['applied'])
+        self.assertEqual(state['rule'][0], unrelated)
+        retention.require_rule(state['rule'])
+
+    def test_versioning_and_write_errors_stop_configuration(self):
+        client = SimpleNamespace(getBucketVersioning=lambda _bucket: SimpleNamespace(status=200, body='Enabled'))
+        with self.assertRaisesRegex(RuntimeError, 'versioning'):
+            retention.configure(client, 'bucket', apply=True)
+        client.getBucketVersioning = lambda _bucket: SimpleNamespace(status=200, body=None)
+        client.getBucketLifecycle = lambda _bucket: SimpleNamespace(
+            status=404, errorCode='NoSuchLifecycleConfiguration',
+        )
+        client.setBucketLifecycle = lambda *_args: SimpleNamespace(status=403)
+        with self.assertRaisesRegex(RuntimeError, '403'):
+            retention.configure(client, 'bucket', apply=True)
+
+    def test_sdk_readback_unwraps_lifecycle_and_ignores_empty_transition_defaults(self):
+        rules = retention.plan([])
+        rules[0].update(transition=[], noncurrentVersionTransition=[])
+        client = SimpleNamespace(getBucketLifecycle=lambda _bucket: SimpleNamespace(
+            status=200, body={'lifecycleConfig': {'rule': rules}},
+        ))
+        self.assertEqual(retention.read_rules(client, 'bucket'), retention.plan([]))
+
+
+if __name__ == '__main__':
+    unittest.main()

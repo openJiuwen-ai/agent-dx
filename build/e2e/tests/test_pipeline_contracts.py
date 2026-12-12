@@ -421,7 +421,7 @@ class PipelineContracts(unittest.TestCase):
         self.assertIn("build-afs", steps["platform-build"]["depends_on"])
         self.assertEqual(steps["platform-e2e"]["env"]["ADX_E2E_PROFILE"], "l0")
         self.assertEqual(steps["platform-images"]["depends_on"], ["platform-build", "publish-amd64"])
-        self.assertIn("out/buildkite/adx-execd.tar.gz", steps["platform-build"]["artifact_paths"])
+        self.assertNotIn("out/buildkite/adx-execd.tar.gz", steps["platform-build"]["artifact_paths"])
         self.assertEqual(steps["admin-pypi"]["depends_on"], "platform-e2e")
         self.assertEqual(steps["sdk-pypi"]["depends_on"], "platform-e2e")
         self.assertTrue((ROOT / ".buildkite/pipeline-admin.yml").exists())

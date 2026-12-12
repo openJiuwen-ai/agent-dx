@@ -23,6 +23,20 @@ def write(root, name, value):
 
 
 class BuildSummaryTests(unittest.TestCase):
+    def test_obs_summary_links_to_the_current_build_without_large_buildkite_duplicates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write(root, 'release-manifest.json', {'target': 'linux-test', 'profile': 'release', 'files': {}})
+            write(root, 'build-manifest.json', {'commit': COMMIT})
+            (root / 'adx-release.tar.gz').write_bytes(b'archive')
+            (root / 'adx-execd.tar.gz').write_bytes(b'execd')
+            result = summary.collect(root, 'release', 0, COMMIT, artifact_transport='obs', build_id='build-123')
+            rendered = summary.render(result)
+            self.assertIn(f'/adx/ci/build-123/{COMMIT}/release/adx-release.tar.gz', rendered)
+            self.assertIn(f'/adx/ci/build-123/{COMMIT}/execd/execd.tar.gz', rendered)
+            self.assertNotIn('(artifact://out/buildkite/adx-release.tar.gz)', rendered)
+            self.assertNotIn('(artifact://out/buildkite/adx-execd.tar.gz)', rendered)
+
     def test_full_summary_keeps_harness_and_product_commits_distinct(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -315,7 +329,7 @@ class BuildSummaryTests(unittest.TestCase):
             agent.chmod(0o755)
             command = [sys.executable, '-u', '-c', 'import sys; print("compiler fixture output"); sys.exit(37)']
             process = subprocess.run(
-                ['bash', '.buildkite/step.sh', 'release', *command],
+                [shutil.which('bash'), '.buildkite/step.sh', 'release', *command],
                 cwd=root,
                 env={**os.environ, 'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'], 'BUILDKITE_COMMIT': COMMIT},
                 text=True,
@@ -332,7 +346,7 @@ class BuildSummaryTests(unittest.TestCase):
             (root / 'setup.sh').write_text('export ADX_TEST_CACHE=/fixture/cache\necho setup-output\n')
             result = subprocess.run(
                 [
-                    'bash',
+                    shutil.which('bash'),
                     '-euo',
                     'pipefail',
                     '-c',
