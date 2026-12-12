@@ -7,6 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from ci_retention import read_rules, require_rule
 from obs_upload import (
     COMMIT,
     DEFAULT_BUCKET,
@@ -93,6 +94,8 @@ def main():
     identity = (client, bucket, os.environ['BUILDKITE_BUILD_ID'], os.environ['BUILDKITE_COMMIT'], args.group)
     try:
         if args.action == 'upload':
+            if os.getenv('ADX_OBS_UPLOAD_CHANNEL') == 'nightly':
+                require_rule(read_rules(client, bucket))
             upload(*identity, args.paths)
         else:
             if len(args.paths) != 1:

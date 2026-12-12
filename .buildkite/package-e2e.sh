@@ -13,10 +13,12 @@ esac
 [[ $(git rev-parse HEAD) == "$BUILDKITE_COMMIT" ]]
 mkdir -p out/buildkite/logs
 echo "--- :package: Verify release artifact handoff"
-case "${ADX_BASE_ARTIFACT_TRANSPORT:-buildkite}" in
+case "${ADX_BASE_ARTIFACT_TRANSPORT:-obs}" in
   obs)
     source .buildkite/obs-python.sh
-    BUILDKITE_BUILD_ID="$ADX_BASE_PACKAGE_BUILD_ID" "$OBS_PYTHON" build/release/ci_transfer.py download release out/buildkite
+    BUILDKITE_BUILD_ID="$ADX_BASE_PACKAGE_BUILD_ID" \
+      BUILDKITE_COMMIT="${ADX_E2E_ARTIFACT_COMMIT:-$BUILDKITE_COMMIT}" \
+      "$OBS_PYTHON" build/release/ci_transfer.py download release out/buildkite
     ;;
   buildkite)
     for artifact in adx-release.tar.gz adx-release.tar.gz.sha256 build-manifest.json backend.tar.gz; do

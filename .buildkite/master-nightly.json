@@ -11,7 +11,7 @@
     "ADX_ARM_OBS_UPLOAD": "1",
     "ADX_OBS_BUCKET": "agent-dx",
     "ADX_OBS_UPLOAD_CHANNEL": "nightly",
-    "ADX_ARTIFACT_TRANSPORT": "buildkite"
+    "ADX_ARTIFACT_TRANSPORT": "obs"
   },
   "enabled": false
 }

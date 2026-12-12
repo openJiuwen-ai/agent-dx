@@ -5,7 +5,9 @@ import argparse
 import hashlib
 import html
 import json
+import logging
 import os
+import sys
 from pathlib import Path
 
 
@@ -21,7 +23,7 @@ def code(value):
     return '<code>' + html.escape(str(value)) + '</code>'
 
 
-def collect(root, stage, exit_code, commit, artifact_build=None):
+def collect(root, stage, exit_code, commit, artifact_build=None, artifact_transport='obs', build_id=None):
     # Base packaging and Full acceptance are independent Buildkite pipelines.
     # The Full image stage therefore starts its own summary, while the E2E job
     # still consumes and extends the image provenance from its preceding job.
@@ -57,6 +59,11 @@ def collect(root, stage, exit_code, commit, artifact_build=None):
                 'sdk': sorted(p.name for p in (root / 'sdk').glob('*.whl')),
             }
         if result.get('release'):
+            if artifact_transport == 'obs' and build_id:
+                result['release']['obs_staging'] = {
+                    'build_id': build_id,
+                    'publication_enabled': os.getenv('ADX_OBS_UPLOAD', '1') == '1',
+                }
             result['release']['admin'] = sorted(
                 p.name for p in (root / 'admin').glob('adxadmin-*') if p.suffix == '.whl' or p.name.endswith('.tar.gz')
             )
@@ -149,11 +156,17 @@ def render(result):
     release = result.get('release')
     if release:
         manifest = release['manifest']
+        staging = release.get('obs_staging')
+        download = link('下载统一发布包', 'adx-release.tar.gz')
+        if staging:
+            download = 'OBS 中转产物已验证；本次未启用正式发布。'
+            if staging['publication_enabled']:
+                download = link('正式发布产物索引（发布完成后可用）', 'index.html')
         lines += [
             '',
             '### 发布包',
             '',
-            link('下载统一发布包', 'adx-release.tar.gz')
+            download
             + ' · '
             + link('SHA256 文件', 'adx-release.tar.gz.sha256')
             + ' · '
@@ -171,14 +184,17 @@ def render(result):
         if release['sdk']:
             lines += ['', 'Environment SDK：' + ' · '.join(link(name, 'sdk/' + name) for name in release['sdk'])]
         if release.get('sdk_source'):
-            lines += ['', 'Environment SDK sdist：' + ' · '.join(link(name, 'sdk/' + name) for name in release['sdk_source'])]
+            lines += ['', 'Environment SDK sdist：'
+                      + ' · '.join(link(name, 'sdk/' + name) for name in release['sdk_source'])]
         if release.get('admin'):
             lines += ['', 'adxadmin：' + ' · '.join(link(name, 'admin/' + name) for name in release['admin'])]
         if release.get('execd'):
-            lines += [
-                '',
-                link('独立 Execd 包', 'adx-execd.tar.gz') + ' · ' + link('Execd SHA256', 'adx-execd.tar.gz.sha256'),
-            ]
+            execd = link('Execd SHA256', 'adx-execd.tar.gz.sha256')
+            if not staging:
+                execd = link('独立 Execd 包', 'adx-execd.tar.gz') + ' · ' + execd
+            lines += ['', execd]
+        if staging:
+            lines += ['', 'OBS 临时中转产物保留 3 天，读取需要构建凭据。']
     images = result.get('images')
     if images:
         lines += ['', '### 镜像', '', '| 镜像 | 拉取地址（固定 digest） |', '|---|---|']
@@ -239,13 +255,17 @@ def main():
     args = parser.parse_args()
     commit = os.environ['BUILDKITE_COMMIT']
     result = collect(
-        args.root, args.stage, args.exit_code, commit, artifact_build=os.environ.get('ADX_E2E_ARTIFACT_BUILD')
+        args.root, args.stage, args.exit_code, commit,
+        artifact_build=os.environ.get('ADX_E2E_ARTIFACT_BUILD'),
+        artifact_transport=os.getenv('ADX_ARTIFACT_TRANSPORT', 'obs'),
+        build_id=os.environ.get('BUILDKITE_BUILD_ID'),
     )
     output = args.root / 'summaries'
     output.mkdir(parents=True, exist_ok=True)
     (output / f'{args.stage}.json').write_text(json.dumps(result, indent=2) + '\n')
     (output / f'{args.stage}.md').write_text(render(result))
-    print('Build summary: ' + str(output / f'{args.stage}.md'), flush=True)
+    logging.basicConfig(stream=sys.stdout, format='%(message)s', level=logging.INFO)
+    logging.info('Build summary: %s', output / f'{args.stage}.md')
 
 
 if __name__ == '__main__':

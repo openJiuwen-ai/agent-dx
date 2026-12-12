@@ -56,7 +56,7 @@ class BuildImageContractTests(unittest.TestCase):
             ):
                 with self.subTest(overrides=overrides):
                     result = subprocess.run(
-                        ["bash", "-c", 'source "$1"', "test", str(script)],
+                        [shutil.which("bash"), "-c", 'source "$1"', "test", str(script)],
                         cwd=root,
                         env=dict(environment, **overrides),
                         capture_output=True,
@@ -89,13 +89,17 @@ class BuildImageContractTests(unittest.TestCase):
                 root = Path(directory)
                 (root / 'rust-toolchain.toml').write_text('[toolchain]\nchannel = "1.95.0"\n')
                 (root / 'rustc').write_text('#!/bin/sh\necho "rustc 1.95.0 (fixture)"\n')
-                (root / 'rustup').write_text('#!/bin/sh\nprintf "rustfmt-x86_64-unknown-linux-gnu\\nclippy-x86_64-unknown-linux-gnu\\n"\n')
+                (root / 'rustup').write_text(
+                    '#!/bin/sh\nprintf "rustfmt-x86_64-unknown-linux-gnu\\nclippy-x86_64-unknown-linux-gnu\\n"\n'
+                )
                 (root / 'sccache').write_text(
                     '#!/bin/sh\n'
                     'printf "%s\\n" "$1" >> "$SCCACHE_TEST_CALLS"\n'
                     'case "$1" in\n'
-                    ' --show-stats) [ "$SCCACHE_TEST_MODE" = ready ] || { [ "$SCCACHE_TEST_MODE" = start ] && [ -f "$SCCACHE_TEST_STARTED" ]; } ;;\n'
-                    ' --start-server) [ "$SCCACHE_TEST_MODE" != start-fails ] || { echo "server unavailable" >&2; exit 1; }; touch "$SCCACHE_TEST_STARTED" ;;\n'
+                    ' --show-stats) [ "$SCCACHE_TEST_MODE" = ready ] || { '
+                    '[ "$SCCACHE_TEST_MODE" = start ] && [ -f "$SCCACHE_TEST_STARTED" ]; } ;;\n'
+                    ' --start-server) [ "$SCCACHE_TEST_MODE" != start-fails ] || { '
+                    'echo "server unavailable" >&2; exit 1; }; touch "$SCCACHE_TEST_STARTED" ;;\n'
                     ' *) exit 9 ;;\n'
                     'esac\n'
                 )
@@ -114,7 +118,7 @@ class BuildImageContractTests(unittest.TestCase):
                     'SCCACHE_TEST_STARTED': str(root / 'started'),
                 }
                 result = subprocess.run(
-                    ['bash', '-c', 'source "$1"', 'test', str(ROOT / '.buildkite/setup-cargo.sh')],
+                    [shutil.which('bash'), '-c', 'source "$1"', 'test', str(ROOT / '.buildkite/setup-cargo.sh')],
                     cwd=root, env=environment, capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -203,7 +207,7 @@ class BuildImageContractTests(unittest.TestCase):
         self.assertIn('tar -czf "out/buildkite/components/$component.tar.gz"', component_build)
         self.assertIn("download_component()", component_package)
         self.assertIn('download_component "$component" &', component_package)
-        self.assertIn("out/buildkite/backend.tar.gz", pipeline)
+        self.assertNotIn("out/buildkite/backend.tar.gz", assembly["artifact_paths"])
         self.assertIn("tar -czf out/buildkite/backend.tar.gz", component_package)
         obs = (ROOT / ".buildkite/upload-obs.sh").read_text()
         self.assertNotIn("artifact download", obs)

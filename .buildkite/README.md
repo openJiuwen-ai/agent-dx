@@ -106,8 +106,28 @@ set `ADX_OBS_UPLOAD=0`. Missing OBS credentials or corrupt files fail the job;
 there is no silent transport fallback. Temporary artifacts use
 `adx/ci/<build UUID>/<commit>/<group>/`; AMD64 uses component names and ARM64
 adds `-arm64` to component and release groups. Commit/build/group and SHA256 are
-checked before extraction. Configure bucket retention for this temporary prefix
-separately from `adx/daily/` and `adx/release/`.
+checked before extraction. Nightly requires an enabled OBS lifecycle rule that
+expires exactly this temporary prefix within **3 days**. Final `adx/daily/` and
+`adx/release/` artifacts are outside this rule. Full tests consuming OBS staging
+must use a candidate that is still retained; after expiration, select a fresh
+Base build. Published release archives remain available independently of staging.
+
+An operator configures retention once with the existing OBS credentials:
+
+```sh
+# Preview the exact rules without writing bucket configuration.
+python3 build/release/ci_retention.py
+# Apply the 3-day temporary-prefix rule and verify the readback.
+python3 build/release/ci_retention.py --apply
+```
+
+The tool preserves unrelated lifecycle rules, rejects a rule-ID collision on
+another prefix and requires disabled or suspended bucket versioning. It needs
+`GetLifecycleConfiguration`, `PutLifecycleConfiguration` and
+`GetBucketVersioning` permissions; build jobs only need to read the rule.
+Expiration also applies to existing temporary objects older than 3 days and is
+processed asynchronously by OBS. Preview the affected `adx/ci/` inventory before
+applying the rule. Keep bucket-policy configuration separate from build jobs.
 
 Both architecture publication jobs honor the same transport choice: with `obs` they consume
 the verified staged release and the exact Execd component from this build. Small
@@ -115,7 +135,8 @@ SDK/admin candidates still come from Buildkite artifacts. Explicit `buildkite`
 retains the complete Buildkite handoff. A failed OBS transfer or identity/hash
 check stops publication without falling back to another transport.
 
-ARM64 assembly splits the two release archives into 8 MiB Buildkite artifacts.
+With explicit `buildkite` transport, ARM64 assembly splits the two release
+archives into 8 MiB Buildkite artifacts.
 The publication job downloads these parts in parallel through the agent, rebuilds
 the original archives and checks both SHA256 sidecars before OBS upload. This
 avoids one long download stream per large archive. Missing or corrupt parts fail
@@ -239,10 +260,11 @@ L0 cleanup stops services, verifies an empty backend and deletes the test namesp
 Collector outage/restart, complete trace and log rotation assertions remain in
 the broader profiles; L0 does not require their fault-injection evidence.
 
-L0 image composition downloads the base candidate once through OBS staging by
-default. Full keeps explicit base/SDK build IDs and its existing Buildkite input
-transport; `ADX_BASE_ARTIFACT_TRANSPORT=obs` can consume a new build's staged base
-candidate while that temporary prefix is retained.
+L0 and Full image composition download the base candidate through OBS staging
+by default. Full keeps explicit base/SDK build IDs and uses the recorded product
+commit when it differs from the harness. Select a Base candidate within the
+3-day staging window. Set `ADX_BASE_ARTIFACT_TRANSPORT=buildkite` explicitly to
+consume a candidate produced with Buildkite transport.
 
 The independent SDK and admin pipelines are convenient ways to build just one
 Python package. They share exactly the same package/test scripts with the base
@@ -790,13 +812,20 @@ those hashes and retry if a download overlaps publication; updating several
 objects is not an atomic operation. These URLs track the current nightly
 publication and do not identify a permanent release.
 
-Nightly requires `ADX_ARTIFACT_TRANSPORT=buildkite`, so intermediate component
-and assembled archives use Buildkite artifact storage instead of accumulating
-under `adx/ci/`. The uploader checks bucket versioning before writing: disabled
+Nightly selects `ADX_ARTIFACT_TRANSPORT=obs`: component and assembled archives
+use OBS staging with the 3-day retention rule above. Both architecture flows
+retain small manifests, candidates and diagnostics on Buildkite; assembly and
+publication do not upload duplicate release/backend/Execd/runtime archives to
+Buildkite's S3 storage. Staged objects require the existing OBS credentials;
+the x86 release summary links to the final artifact index once publication
+finishes, and that index links to the published OBS artifacts.
+Explicit `buildkite` transport still uploads the required x86 archives inside
+the command, so an upload error fails assembly before a successful summary.
+The uploader checks bucket versioning before writing: disabled
 or suspended versioning permits replacement; enabled versioning or a failed
 versioning query stops publication. It does not change bucket settings or
-remove existing objects or historical versions. The nightly task therefore
-needs no OBS garbage collection for its new output when this check passes.
+remove existing objects or historical versions. OBS lifecycle handles temporary
+staging expiration; final nightly files continue to overwrite the bounded set.
 The CI OBS identity needs `GetBucketVersioning` permission for this check in
 addition to its artifact upload permissions.
 
