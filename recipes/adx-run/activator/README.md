@@ -33,7 +33,7 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 | `bindings/activate` | scope、expected_generation?、bypasscache?、parameters? | 热命中续期返回 AgentBinding 绑定；未命中或显式 bypass 时读取 Redis 并查询/创建 Environment |
 | `bindings/delete` | scope | 平台确认删除或明确返回 NotFound 后条件清理元数据 |
 
-仅可信服务可传入租户 scope；公网租户认证在 Gateway 完成。端点不持有用户流量，不限制 HTTP/WS/SSH 并发。`x-adx-deadline-ms` 传递入口绝对期限，创建 Environment 时以剩余期限限制 API Server HTTP 等待。API Server 当前不接受此绝对期限：`createTimeoutSeconds` 使用固定配置，使相同创建操作的重试请求体保持一致；后端可能继续运行到自己的期限。参与调用的主机需要同步时钟。写入响应超时不表示拒绝，调用方复用原身份查询或重试。
+仅可信服务可传入租户 scope；公网租户认证在 Gateway 完成。端点不持有用户流量。普通 Binding 不限制 HTTP/WS/SSH 并发，共享池通过准入事务限制成员并发。`x-adx-deadline-ms` 传递入口绝对期限，创建 Environment 时以剩余期限限制 API Server HTTP 等待。API Server 当前不接受此绝对期限：`createTimeoutSeconds` 使用固定配置，使相同创建操作的重试请求体保持一致；后端可能继续运行到自己的期限。参与调用的主机需要同步时钟。写入响应超时不表示拒绝，调用方复用原身份查询或重试。
 
 列表默认每页 50 条，最多 100 条，返回 `bindings` 和 `next_page_token`。分页 token 绑定租户、模板及 template_ref，非法参数或跨范围 token 返回 Invalid；模板不存在返回 NotFound。列表包含 Deleting 元数据，不表示平台运行状态，并发更新期间不提供快照。删除完成后的独立回源请求可重建同名 AgentBinding；回源发现 Deleting 返回 Conflict。其他副本的热缓存允许短暂陈旧，删除中的并发请求可能成功或失败。
 
@@ -225,3 +225,20 @@ HTTP 模式复用线上既有 CREATE 错误协议：409 的 `message` 必须精�
 API Server 在重放 CREATE 成功缓存前校验现有本地 Env 目录，Activator 直接使用已确认的 CREATE 成功响应，不再增加成功后的 GET。该 Activator 行为需要配套 API Server 的成功缓存校验修复；终态 409 后确认原 Env 不存在的 GET 仍保留。
 
 Alias目标变化会先退役原候选；清理完成时同时移除该候选的创建尝试元数据，不改Binding generation。此机制不会改变业务请求对current的解析、主动暂停旧Env或保留休眠状态的既有灰度行为。
+
+### 共享别名成员就绪
+
+共享池控制器启用时，`service_route_probe.url` 指向 Run Ingress 的私有 HTTPS 服务地址，`service_route_probe.ca_file` 可以指定该地址所需的 CA 文件。证书名称须与 HTTPS 地址匹配。启用租户 API Key 时，Activator 使用已有的 `ADX_ACTIVATOR_SERVICE_TOKEN` 探测路由。Ingress 验证服务凭据后检查请求指定的租户、Environment 和运行代次。Ingress 配置固定租户时，可设置 `service_route_probe.unauthenticated: true`，让 Activator 发送无凭据探针。Ingress 使用固定租户检查路由。
+
+```json
+{
+  "service_route_probe": {
+    "url": "https://run-ingress.internal.example",
+    "ca_file": "/run/tls/ingress-ca.pem"
+  }
+}
+```
+
+控制器在别名配置提交后逐批持久化并创建固定版本成员。Platform 报告 `Running`、`ready=true` 和运行 ID，且 Run Ingress 的路由表可见同一代次时，成员进入 `ready`。探针直接读取路由表。已经启动但暂时缺少匹配路由的成员进入 `unknown`。
+
+共享池按 `(tenant, template, alias)` 管理。Activator 按池汇集 100 ms 内的变化，定向计算容量和调度成员，每秒全量对账以补偿跨副本或丢失的通知。成员创建删除与资源采样独立运行。每个副本对有本地等待者的池合并续租，名额释放时唤醒对应成员或版本的队首。其他副本通过 150 ms 的周期检查发现变化。多个副本通过条件事务复核池修订、全局配置、等待组与成员状态。弹性创建先登记唯一 ID 和物理占用，随后转换成同一 ID 的成员。并发准入与排空竞争同一条成员记录。详情见[共享池管理](../reference.md#共享池管理)及[运维设置](../reference.md#自动扩缩容及运维配置)。

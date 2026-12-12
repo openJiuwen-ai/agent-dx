@@ -215,7 +215,7 @@ async fn slow_snapshot_publication_does_not_block_a_live_heartbeat() {
                 }
                 "inspect" => {
                     let _ = rpc
-                        .inspect_node(node_request(pb::InspectNodeRequest {
+                        .inspect_node_catalog(node_request(pb::InspectNodeRequest {
                             node_id: "node".into(),
                             session_id: "boot".into(),
                             ..Default::default()

@@ -32,6 +32,17 @@ pub struct AgentConfig {
     pub timeout_seconds: u64,
     pub activator: Option<ActivatorClientConfig>,
 }
+impl AgentConfig {
+    pub fn activator_token(&self) -> Result<String, Error> {
+        let settings = self
+            .activator
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
+        std::env::var(&settings.token_env)
+            .map_err(|_| Error::Invalid("Activator token environment variable missing".into()))
+    }
+}
+
 pub struct AgentApi {
     pub managed: Arc<ManagedService>,
     pub request_timeout: Duration,
@@ -50,11 +61,10 @@ impl AgentApi {
                 Error::Invalid("Agent timeout must be positive and representable".into()).into(),
             );
         }
+        let token = config.activator_token()?;
         let settings = config
             .activator
             .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
-        let token = std::env::var(&settings.token_env)
-            .map_err(|_| Error::Invalid("Activator token environment variable missing".into()))?;
         let ca = settings.ca_path.map(std::fs::read).transpose()?;
         let control = Arc::new(match settings.discovery {
             Some(discovery) => {
@@ -124,8 +134,10 @@ struct AliasInput {
     seed: String,
     versions: Vec<adx_agent_core::alias::VersionWeight>,
     expected_revision: Option<String>,
+    service_pool: Option<adx_agent_core::service_pool::ServicePoolPolicy>,
+    operation_id: Option<String>,
 }
-fn segment(value: &str) -> Result<String, Error> {
+pub(crate) fn segment(value: &str) -> Result<String, Error> {
     let value = percent_encoding::percent_decode_str(value)
         .decode_utf8()
         .map_err(|_| Error::Invalid("invalid UTF-8 path identifier".into()))?
@@ -224,7 +236,8 @@ impl AgentApi {
             let adx_agent_core::TemplateRef::Alias(alias) = &template_ref else {
                 return Err(Error::NotFound);
             };
-            let input: AliasInput = decode_body(body).await?;
+            let bytes = read_body(body).await?;
+            let input:AliasInput=serde_json::from_slice(&bytes).map_err(|e| Error::Invalid(format!("invalid alias or service_pool field, check the six business fields and remove unknown fields: {e}")))?;
             let request = adx_agent_core::activator::AliasUpdate {
                 config: adx_agent_core::alias::AliasConfig {
                     tenant: tenant.into(),
@@ -234,6 +247,8 @@ impl AgentApi {
                     versions: input.versions,
                 },
                 expected_revision: input.expected_revision,
+                service_pool: input.service_pool,
+                operation_id: input.operation_id,
             };
             return Ok(serde_json::json!({"alias":managed.update_alias(ctx, &request).await?}));
         }
@@ -364,7 +379,7 @@ impl AgentApi {
     }
 }
 
-async fn decode_body<T: serde::de::DeserializeOwned>(
+pub(crate) async fn decode_body<T: serde::de::DeserializeOwned>(
     body: hyper::body::Incoming,
 ) -> Result<T, Error> {
     let bytes = read_body(body).await?;

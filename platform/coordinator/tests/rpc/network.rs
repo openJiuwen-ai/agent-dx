@@ -116,7 +116,7 @@ async fn network_create_preserves_tenant_session_and_api_key_checks() {
     worker.register_node(register.clone()).await.unwrap();
     receive_inspection(
         worker
-            .inspect_node(pb::InspectNodeRequest {
+            .inspect_node_catalog(pb::InspectNodeRequest {
                 node_id: "node".into(),
                 session_id: "boot-1".into(),
                 ..Default::default()
@@ -291,7 +291,7 @@ async fn create_retries_ready_delivery_and_lost_response_within_original_deadlin
     worker.register_node(register.clone()).await.unwrap();
     receive_inspection(
         worker
-            .inspect_node(pb::InspectNodeRequest {
+            .inspect_node_catalog(pb::InspectNodeRequest {
                 node_id: "node".into(),
                 session_id: "boot-1".into(),
                 ..Default::default()

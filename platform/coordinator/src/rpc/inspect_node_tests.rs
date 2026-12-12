@@ -6,7 +6,7 @@ async fn inspect(
     rpc: &CoordinatorRpc,
     request: Request<pb::InspectNodeRequest>,
 ) -> std::result::Result<Response<adx_protocol::inspection::Complete>, Status> {
-    receive_inspection(rpc.inspect_node(request).await).await
+    receive_inspection(rpc.inspect_node_catalog(request).await).await
 }
 use super::*;
 use pb::coordinator_service_server::CoordinatorService;
@@ -228,6 +228,22 @@ fn inspect_node_build_releases_state_and_preserves_inventory_semantics() {
 
 #[test]
 #[ignore = "requires isolated Redis; run coordinator library suite"]
+fn legacy_inspect_node_returns_the_complete_unary_catalog() {
+    runtime().block_on(async {
+        let (_redis, rpc) = fixture(false).await;
+        let response = rpc.inspect_node(request()).await.unwrap().into_inner();
+        assert_eq!(response.coordinator_epoch, 1);
+        assert_eq!(response.records.len(), 1);
+        assert_eq!(response.records[0].spec.as_ref().unwrap().id, "own");
+        assert!(response.snapshots.is_empty());
+        assert_eq!(response.retained_artifacts.len(), 1);
+        assert_eq!(response.retained_artifacts[0].size_bytes, 2);
+        assert!(rpc.0.state.lock().await.live["node"].inspected);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Redis; run coordinator library suite"]
 fn inspect_node_build_rechecks_recovery_and_same_session_aba() {
     runtime().block_on(async {
         for recovery in [false, true] {
@@ -381,7 +397,11 @@ async fn inspection_stream_reuses_validation_after_one_directory_change() {
             .insert("PAYLOAD".into(), "x".repeat(1024 * 1024));
         own.result.as_mut().unwrap().spec = own.spec.clone();
         rpc.0.lifecycle.environments.insert("own".into(), own);
-        let mut stream = rpc.inspect_node(request()).await.unwrap().into_inner();
+        let mut stream = rpc
+            .inspect_node_catalog(request())
+            .await
+            .unwrap()
+            .into_inner();
         let first = stream.next().await.unwrap().unwrap();
         let captured_version = first.node_directory_version;
         assert!(!first.complete);
@@ -428,7 +448,11 @@ async fn large_node_stream_fences_recovery_and_publishes_only_its_complete_view(
             .insert("LARGE_RECORD".into(), "x".repeat(1024 * 1024));
         own.result.as_mut().unwrap().spec = own.spec.clone();
         rpc.0.lifecycle.environments.insert("own".into(), own);
-        let mut stream = rpc.inspect_node(request()).await.unwrap().into_inner();
+        let mut stream = rpc
+            .inspect_node_catalog(request())
+            .await
+            .unwrap()
+            .into_inner();
         let first = stream.next().await.unwrap().unwrap();
         assert!(!first.complete);
         assert!(!rpc.0.state.lock().await.live["node"].inspected);
@@ -474,7 +498,11 @@ async fn cancelled_stream_releases_its_captured_directory() {
     own.result.as_mut().unwrap().spec = own.spec.clone();
     rpc.0.lifecycle.environments.insert("own".into(), own);
     let owner = Arc::downgrade(&rpc.0.lifecycle.environments.get("own").unwrap());
-    let mut stream = rpc.inspect_node(request()).await.unwrap().into_inner();
+    let mut stream = rpc
+        .inspect_node_catalog(request())
+        .await
+        .unwrap()
+        .into_inner();
     assert!(!stream.next().await.unwrap().unwrap().complete);
     rpc.0.lifecycle.environments.remove("own");
     assert!(

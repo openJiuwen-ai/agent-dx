@@ -305,7 +305,12 @@ pub(crate) fn observed(
             ));
         }
     };
-    Ok(observation(tenant, id, phase))
+    let mut observed = observation(tenant, id, phase);
+    observed.runtime_id = row["runtime_id"]
+        .as_str()
+        .filter(|runtime_id| !runtime_id.is_empty())
+        .map(str::to_owned);
+    Ok(observed)
 }
 
 /// Deterministic pause operation identity for a stable tenant/id. The `pause-` prefix

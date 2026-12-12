@@ -4,6 +4,8 @@ use crate::request::RequestContext;
 use crate::{Error, Result};
 use adx_agent_core::discovery::{ranked_endpoints, ActivatorEndpoint};
 use adx_agent_core::prewarm::GoldenRetirement;
+use adx_agent_core::service_pool::{PoolCommand, PoolOperation, PoolQuery};
+use adx_agent_core::session::{AdmissionRequest, MemberLookup, Receipt, ReceiptUpdate};
 use adx_agent_core::{activator::*, transport, AgentBinding, Scope, TemplateVersion};
 use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
@@ -18,6 +20,61 @@ use std::{
 /// Product operations exposed by the Activator service client.
 #[async_trait]
 pub trait Control: Send + Sync {
+    async fn pool_settings(
+        &self,
+        _ctx: &RequestContext,
+        _request: &adx_agent_core::service_pool::SettingsRequest,
+    ) -> Result<serde_json::Value> {
+        Err(Error::Unsupported(
+            "service pool settings unavailable".into(),
+        ))
+    }
+    async fn query_service_pool(
+        &self,
+        _ctx: &RequestContext,
+        _request: &PoolQuery,
+    ) -> Result<serde_json::Value> {
+        Err(Error::Unsupported(
+            "service pool administration unavailable".into(),
+        ))
+    }
+
+    async fn command_service_pool(
+        &self,
+        _ctx: &RequestContext,
+        _request: &PoolCommand,
+    ) -> Result<PoolOperation> {
+        Err(Error::Unsupported(
+            "service pool administration unavailable".into(),
+        ))
+    }
+
+    async fn admit_service(
+        &self,
+        _ctx: &RequestContext,
+        _request: &AdmissionRequest,
+    ) -> Result<Receipt> {
+        Err(Error::Unsupported(
+            "shared service admission unavailable".into(),
+        ))
+    }
+
+    async fn update_receipt(&self, _ctx: &RequestContext, _update: &ReceiptUpdate) -> Result<()> {
+        Err(Error::Unsupported(
+            "shared service receipts unavailable".into(),
+        ))
+    }
+
+    async fn is_service_environment(
+        &self,
+        _ctx: &RequestContext,
+        _lookup: &MemberLookup,
+    ) -> Result<bool> {
+        Err(Error::Unsupported(
+            "shared service lookup unavailable".into(),
+        ))
+    }
+
     async fn retire_golden(
         &self,
         _ctx: &RequestContext,
@@ -305,6 +362,60 @@ impl ActivatorClient {
 
 #[async_trait]
 impl Control for ActivatorClient {
+    async fn pool_settings(
+        &self,
+        ctx: &RequestContext,
+        request: &adx_agent_core::service_pool::SettingsRequest,
+    ) -> Result<serde_json::Value> {
+        self.request(
+            ctx,
+            "pools/settings",
+            request,
+            request.patch.is_some(),
+            None,
+        )
+        .await
+    }
+    async fn query_service_pool(
+        &self,
+        ctx: &RequestContext,
+        request: &PoolQuery,
+    ) -> Result<serde_json::Value> {
+        self.request(ctx, "pools/query", request, false, None).await
+    }
+
+    async fn command_service_pool(
+        &self,
+        ctx: &RequestContext,
+        request: &PoolCommand,
+    ) -> Result<PoolOperation> {
+        self.request(ctx, "pools/command", request, true, None)
+            .await
+    }
+
+    async fn admit_service(
+        &self,
+        ctx: &RequestContext,
+        request: &AdmissionRequest,
+    ) -> Result<Receipt> {
+        self.request(ctx, "sessions/admit", request, true, None)
+            .await
+    }
+
+    async fn update_receipt(&self, ctx: &RequestContext, update: &ReceiptUpdate) -> Result<()> {
+        self.request(ctx, "sessions/receipt", update, true, None)
+            .await
+    }
+
+    async fn is_service_environment(
+        &self,
+        ctx: &RequestContext,
+        lookup: &MemberLookup,
+    ) -> Result<bool> {
+        self.request(ctx, "sessions/member", lookup, false, None)
+            .await
+    }
+
     async fn retire_golden(&self, ctx: &RequestContext, request: &GoldenRetirement) -> Result<()> {
         self.request(ctx, "prewarm/retire", request, true, None)
             .await

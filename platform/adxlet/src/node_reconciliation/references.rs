@@ -149,7 +149,7 @@ pub(crate) async fn fetch(
     request: Request<pb::InspectNodeRequest>,
     timeout: Duration,
 ) -> Result<adx_protocol::inspection::Complete, Status> {
-    let mut stream = bounded_rpc(timeout, coordinator.inspect_node(request))
+    let mut stream = bounded_rpc(timeout, coordinator.inspect_node_catalog(request))
         .await?
         .into_inner();
     let mut assembly = adx_protocol::inspection::Assembly::default();

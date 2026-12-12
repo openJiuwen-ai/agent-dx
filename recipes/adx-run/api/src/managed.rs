@@ -26,6 +26,63 @@ impl ManagedService {
             templates: Mutex::new(BoundedCache::new(1024)),
         }
     }
+    pub async fn pool_settings(
+        &self,
+        ctx: &RequestContext,
+        request: &service_pool::SettingsRequest,
+    ) -> Result<serde_json::Value> {
+        self.control.pool_settings(ctx, request).await
+    }
+    pub async fn query_service_pool(
+        &self,
+        ctx: &RequestContext,
+        request: &service_pool::PoolQuery,
+    ) -> Result<serde_json::Value> {
+        self.control.query_service_pool(ctx, request).await
+    }
+
+    pub async fn command_service_pool(
+        &self,
+        ctx: &RequestContext,
+        request: &service_pool::PoolCommand,
+    ) -> Result<service_pool::PoolOperation> {
+        self.control.command_service_pool(ctx, request).await
+    }
+
+    pub async fn admit_service(
+        &self,
+        ctx: &RequestContext,
+        request: &session::AdmissionRequest,
+    ) -> Result<session::Receipt> {
+        request.validate().map_err(Error::Invalid)?;
+        self.control.admit_service(ctx, request).await
+    }
+
+    pub async fn update_receipt(
+        &self,
+        ctx: &RequestContext,
+        update: &session::ReceiptUpdate,
+    ) -> Result<()> {
+        self.control.update_receipt(ctx, update).await
+    }
+
+    pub async fn is_service_environment(
+        &self,
+        ctx: &RequestContext,
+        tenant: &str,
+        environment: &str,
+    ) -> Result<bool> {
+        self.control
+            .is_service_environment(
+                ctx,
+                &session::MemberLookup {
+                    tenant: tenant.into(),
+                    environment: environment.into(),
+                },
+            )
+            .await
+    }
+
     pub async fn retire_golden(
         &self,
         ctx: &RequestContext,

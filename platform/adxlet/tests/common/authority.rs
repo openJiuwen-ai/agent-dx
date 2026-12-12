@@ -98,13 +98,21 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             ..Default::default()
         }))
     }
-    type InspectNodeStream = std::pin::Pin<
-        Box<dyn futures_util::Stream<Item = Result<pb::InspectNodeResponse, Status>> + Send>,
-    >;
     async fn inspect_node(
         &self,
+        _: Request<pb::InspectNodeRequest>,
+    ) -> Result<Response<pb::InspectNodeLegacyResponse>, Status> {
+        Err(Status::unimplemented(
+            "legacy inspection unused in this fixture",
+        ))
+    }
+    type InspectNodeCatalogStream = std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<pb::InspectNodeResponse, Status>> + Send>,
+    >;
+    async fn inspect_node_catalog(
+        &self,
         request: Request<pb::InspectNodeRequest>,
-    ) -> Result<Response<Self::InspectNodeStream>, Status> {
+    ) -> Result<Response<Self::InspectNodeCatalogStream>, Status> {
         use futures_util::StreamExt;
         {
             let reports = self.reports.lock().unwrap();
@@ -258,6 +266,12 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         &self,
         _: Request<pb::GetEnvironmentRequest>,
     ) -> Result<Response<pb::GetEnvironmentResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    async fn confirm_runtime_deletion(
+        &self,
+        _: Request<pb::ConfirmRuntimeDeletionRequest>,
+    ) -> Result<Response<pb::ConfirmRuntimeDeletionResponse>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
     async fn get_environment_control(

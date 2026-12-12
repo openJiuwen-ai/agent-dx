@@ -36,8 +36,14 @@ macro_rules! service_impl {
 }
 
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
-    type InspectNodeStream = futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
-    async fn inspect_node(&self, _: Request<pb::InspectNodeRequest>) -> Result<Response<Self::InspectNodeStream>, Status> {
+    async fn inspect_node(
+        &self,
+        _: Request<pb::InspectNodeRequest>,
+    ) -> Result<Response<pb::InspectNodeLegacyResponse>, Status> {
+        Err(Status::unimplemented("legacy inspection unused in this fixture"))
+    }
+    type InspectNodeCatalogStream = futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
+    async fn inspect_node_catalog(&self, _: Request<pb::InspectNodeRequest>) -> Result<Response<Self::InspectNodeCatalogStream>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
     type WatchNodesStream = futures_util::stream::Empty<Result<pb::NodeDirectory, Status>>;
@@ -61,6 +67,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     reserve_local_environment(ClaimEnvironmentRequest) -> ClaimEnvironmentResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
     retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    confirm_runtime_deletion(ConfirmRuntimeDeletionRequest) -> ConfirmRuntimeDeletionResponse,
     add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
     remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
     list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,

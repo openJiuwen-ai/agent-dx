@@ -82,6 +82,11 @@ impl CoordinatorRpc {
                     // Keep their durable reference until an owner can clean them.
                     return Ok(false);
                 }
+                // The returning worker needs this assignment to verify and publish
+                // teardown of the exact runtime. Invalidation only fences execution.
+                if state.session.has_pending_runtime_deletion(&stored).await? {
+                    return Ok(false);
+                }
                 // Any failure after the durable retirement must rebuild the in-memory
                 // ledger before serving another placement or collection request.
                 state.set_recovery(true);
@@ -168,6 +173,93 @@ impl CoordinatorRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn offline_collection_preserves_pending_runtime_deletion_until_node_returns() {
+        let redis = cancellation_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let mut running: EnvironmentRecord = serde_json::from_value(serde_json::json!({
+            "spec":{"id":"shared","tenant_id":"tenant","image":"image","runtime_class":"runsc",
+                "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}},
+            "assignment":{"environment_id":"shared","node_id":"node","shard_id":0,
+                "generation":1,"devices":[]},
+            "state":"Running","revision":1,"runtime":{"id":"shared-1","ip":"10.0.0.1"},
+            "resources_held":true,"restart_attempts":0,"restart_pending":false
+        }))
+        .unwrap();
+        let node = Node {
+            id: running.assignment.node_id.clone(),
+            capacity: running.spec.resources,
+            available: true,
+            labels: Default::default(),
+            devices: vec![],
+            runtime_classes: vec!["runsc".into()],
+        };
+        let register = |boot: &str| {
+            session.register_session(
+                node.clone(),
+                "127.0.0.1:1".into(),
+                "127.0.0.1:2".into(),
+                Some(NodeSession {
+                    id: boot.into(),
+                    sequence: 1,
+                    routable: true,
+                }),
+            )
+        };
+        register("original").await.unwrap();
+        running.assignment.generation = session.next_generation().unwrap();
+        running.runtime.id = adx_core::runtime_id(&running.spec.id, running.assignment.generation);
+        session
+            .publish_initial(running.clone(), "create", "original")
+            .await
+            .unwrap();
+        session
+            .retain_runtime_deletion("tenant", "shared", &running.runtime.id)
+            .await
+            .unwrap();
+        let rpc = CoordinatorRpc::new(
+            session.clone(),
+            Placement::Pack,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        rpc.0
+            .state
+            .lock()
+            .await
+            .invalidate_node("node")
+            .await
+            .unwrap();
+
+        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 0);
+        assert!(!session
+            .confirm_runtime_deletion("tenant", "shared", &running.runtime.id)
+            .await
+            .unwrap());
+
+        register("replacement").await.unwrap();
+        let failed = session.get("shared").await.unwrap();
+        assert!(requires_node_reconciliation(&failed));
+        let mut deleted = failed.result.unwrap();
+        assert_eq!(deleted.state, EnvironmentState::Failed);
+        assert_eq!(deleted.runtime.id, running.runtime.id);
+        deleted.state = EnvironmentState::Deleted;
+        deleted.revision += 1;
+        session
+            .commit_releasing(deleted, "replacement", &[])
+            .await
+            .unwrap();
+        assert!(matches!(session.get("shared").await, Err(Error::NotFound)));
+        assert!(session
+            .confirm_runtime_deletion("tenant", "shared", &running.runtime.id)
+            .await
+            .unwrap());
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated Redis; run control-rpc suite"]

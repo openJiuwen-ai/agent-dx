@@ -67,6 +67,8 @@ Environment SDK 保持非空 Token 的配置要求。连接上述固定租户集
 
 当 Run Ingress 与 Core API Server 配置相同的 `unauthenticated_tenant` 时，Agent CLI 可以省略租户 Key。Run Ingress 显式配置可鉴权的 HTTP 监听器后，CLI 使用 `adx --endpoint http://adx.internal:8080 --allow-http ...`。Activator 和 Run Ingress 的服务间请求使用 `ADX_ACTIVATOR_SERVICE_TOKEN`。其余配置见 [Activator 说明](../../recipes/adx-run/activator/README.md)。
 
+使用共享别名池时，将 Activator 的 `service_route_probe.url` 设置为 Run Ingress 的 HTTP origin，并显式设置 `service_route_probe.allow_plaintext: true`。Helm 对应的值为 `run.shared_pool.route_probe_url` 和 `run.shared_pool.route_probe_allow_plaintext`。固定租户部署同时使用 `service_route_probe.unauthenticated: true`，由 Ingress 按配置的租户验证路由。Helm 会根据 `core.unauthenticated_tenant` 生成该选项。HTTP 探针默认关闭，启用后只应通过隔离的可信内网传输。
+
 需要 API Key 鉴权时，省略服务端 `unauthenticated_tenant` 并设置 `ADX_TOKEN`；缺失或无效的 Key 由服务端拒绝。adxadmin 向远端 HTTP 发送 Key 时使用 `--allow-http-credentials --token-file /path/to/admin-key`。
 
 外部代理可终止 HTTPS/WSS 并通过 HTTP 转发到 ADX Ingress，需保留路径、WebSocket Upgrade 和 API Key，ADX 来源网段须包含代理地址。HTTP 明文传输业务数据，健康检查使用独立的 Ingress health listener。

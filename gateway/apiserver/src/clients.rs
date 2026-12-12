@@ -844,6 +844,37 @@ impl Clients {
         )
         .await
     }
+    pub async fn confirm_runtime_deletion(
+        &self,
+        id: &str,
+        runtime_id: &str,
+        creation_request_id: &str,
+        caller: &pb::CallerContext,
+        action: pb::RuntimeDeletionAction,
+    ) -> Result<bool, Status> {
+        let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+            self.coordinator().await?,
+        );
+        self.rpc(
+            "apiserver.confirm_runtime_deletion",
+            client.confirm_runtime_deletion(trace::inject(pb::ConfirmRuntimeDeletionRequest {
+                environment_id: id.into(),
+                runtime_id: runtime_id.into(),
+                caller: Some(caller.clone()),
+                action: action.into(),
+                creation_request_id: creation_request_id.into(),
+            })),
+        )
+        .await
+        .and_then(|response| {
+            if action != pb::RuntimeDeletionAction::Query && !response.mutation_applied {
+                return Err(Status::unavailable(
+                    "Coordinator did not acknowledge runtime deletion retention",
+                ));
+            }
+            Ok(response.confirmed)
+        })
+    }
     pub async fn owner(
         &self,
         id: &str,

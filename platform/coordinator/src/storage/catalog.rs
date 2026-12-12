@@ -1222,6 +1222,22 @@ mod tests {
             .publication_recovery_pause
             .lock()
             .unwrap() = Some(pause.clone());
+        session
+            .retain_runtime_deletion(
+                &running.spec.tenant_id,
+                &running.spec.id,
+                &running.runtime.id,
+            )
+            .await
+            .unwrap();
+        assert!(!session
+            .confirm_runtime_deletion(
+                &running.spec.tenant_id,
+                &running.spec.id,
+                &running.runtime.id
+            )
+            .await
+            .unwrap());
         let mut deleted = running;
         deleted.revision += 1;
         deleted.state = EnvironmentState::Deleted;
@@ -1254,6 +1270,36 @@ mod tests {
             session.get(&deleted.spec.id).await,
             Err(Error::NotFound)
         ));
+        assert!(session
+            .confirm_runtime_deletion(
+                &deleted.spec.tenant_id,
+                &deleted.spec.id,
+                &deleted.runtime.id
+            )
+            .await
+            .unwrap());
+        for (tenant, id, runtime) in [
+            (
+                "other-tenant",
+                deleted.spec.id.as_str(),
+                deleted.runtime.id.as_str(),
+            ),
+            (
+                deleted.spec.tenant_id.as_str(),
+                "other-environment",
+                deleted.runtime.id.as_str(),
+            ),
+            (
+                deleted.spec.tenant_id.as_str(),
+                deleted.spec.id.as_str(),
+                "different-runtime",
+            ),
+        ] {
+            assert!(!session
+                .confirm_runtime_deletion(tenant, id, runtime)
+                .await
+                .unwrap());
+        }
         assert_eq!(session.business_counters().await.unwrap(), counters);
         // First DELETE and an identical retry must retire and account once.
         assert_eq!(
@@ -1265,6 +1311,26 @@ mod tests {
         );
         assert_eq!(session.business_counters().await.unwrap(), counters);
         publisher.refresh().await.unwrap();
+        let mut expire = redis::cmd("DEL");
+        expire.arg(session.store.deleted_receipt_key(&deleted.spec.id));
+        assert_eq!(session.store.query::<u64>(expire).await.unwrap(), 1);
+        let (tenant, id, runtime) = (
+            &deleted.spec.tenant_id,
+            &deleted.spec.id,
+            &deleted.runtime.id,
+        );
+        assert!(session
+            .confirm_runtime_deletion(tenant, id, runtime)
+            .await
+            .unwrap());
+        session
+            .release_runtime_deletion(tenant, id, runtime)
+            .await
+            .unwrap();
+        assert!(!session
+            .confirm_runtime_deletion(tenant, id, runtime)
+            .await
+            .unwrap());
         assert!(session
             .snapshot()
             .await

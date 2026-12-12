@@ -5,6 +5,26 @@
 {{- if ne $v.core.internal_security "network" -}}
 {{- $_ := set $activator "environment_ca_file" "/secrets/ca.pem" -}}
 {{- end -}}
+{{- $shared := $v.run.shared_pool -}}
+{{- if $shared.route_probe_url -}}
+{{- $plain := hasPrefix "http://" $shared.route_probe_url -}}
+{{- if and $plain (not $shared.route_probe_allow_plaintext) -}}
+{{- fail "HTTP shared-pool route probe requires run.shared_pool.route_probe_allow_plaintext=true" -}}
+{{- end -}}
+{{- $fixedTenant := ne (dig "core" "unauthenticated_tenant" "" $v) "" -}}
+{{- $probe := dict "url" $shared.route_probe_url "allow_plaintext" $shared.route_probe_allow_plaintext "unauthenticated" $fixedTenant -}}
+{{- if and (not $plain) (ne $v.core.internal_security "network") }}{{ $_ := set $probe "ca_file" "/secrets/ca.pem" }}{{ end -}}
+{{- $_ := set $activator "service_route_probe" $probe -}}
+{{- if $shared.prometheus_url -}}
+{{- $prometheusPlain := hasPrefix "http://" $shared.prometheus_url -}}
+{{- if and $prometheusPlain (not $shared.prometheus_allow_plaintext) -}}
+{{- fail "HTTP Prometheus requires run.shared_pool.prometheus_allow_plaintext=true" -}}
+{{- end -}}
+{{- $metrics := dict "url" $shared.prometheus_url "allow_plaintext" $shared.prometheus_allow_plaintext -}}
+{{- if $shared.prometheus_token -}}{{- $_ := set $metrics "token_env" "ADX_RUN_PROMETHEUS_TOKEN" -}}{{- end -}}
+{{- $_ := set $activator "service_metrics" $metrics -}}
+{{- end -}}
+{{- end -}}
 {{- $network := $v.sandbox_network -}}
 {{- if dig "enabled" true $network -}}
 {{- $allow := list -}}

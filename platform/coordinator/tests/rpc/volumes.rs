@@ -331,7 +331,7 @@ async fn inspection_reports_latest_authorized_volume_execution() {
     client.register_node(report).await.unwrap();
     let inspected = receive_inspection(
         client
-            .inspect_node(pb::InspectNodeRequest {
+            .inspect_node_catalog(pb::InspectNodeRequest {
                 node_id: "node".into(),
                 session_id: "boot".into(),
                 ..Default::default()
@@ -661,7 +661,7 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
     );
     node.register_node(report).await.unwrap();
     receive_inspection(
-        node.inspect_node(pb::InspectNodeRequest {
+        node.inspect_node_catalog(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot".into(),
             ..Default::default()

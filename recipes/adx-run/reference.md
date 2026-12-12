@@ -20,9 +20,44 @@ curl --get 'https://gateway.example/agent/http/chat' \
   --data-urlencode 'target=urn:adx:template:assistant:1'
 ```
 
-模板目标的 HTTP 和 SSE 响应、WebSocket 101 响应，以及选定身份后的失败响应都带 `X-ADX-Binding-Id`。网关覆盖后端的同名响应头，并移除后端的 `X-ADX-Binding-Urn`。这个响应头表示绑定身份已确定，创建结果仍由响应状态表示。每次省略请求头的新请求都会生成新 ID，同一次请求的内部重试复用原 ID 和代次。后续访问使用相同的模板目标，并原样回传响应中的绑定 ID。
+使用 Binding 路径访问模板目标时，HTTP 和 SSE 响应、WebSocket 101 响应，以及选定身份后的失败响应都带 `X-ADX-Binding-Id`。网关覆盖后端的同名响应头，并移除后端的 `X-ADX-Binding-Urn`。这个响应头表示绑定身份已确定，创建结果仍由响应状态表示。每次省略请求头的新请求都会生成新 ID，同一次请求的内部重试复用原 ID 和代次。后续访问使用相同的模板目标，并原样回传响应中的绑定 ID。
 
 HTTP 和 WebSocket 入口与 Agent v2 管理端点共用监听地址和租户鉴权。入口处理 `target`、`port` 及平台请求头，将业务路径、`Authorization` 和其余查询参数原样转发给应用。其余查询参数（包括 `instance` 与 `token`）保留重复键、无等号的键、空值、顺序和原始编码。HTTP 响应体按流转发，WebSocket 升级后双向转发字节。共享数据面管理 Relay 连接和路由。直接按 Environment ID 访问可使用 `/direct` 或 CONNECT 等入口。
+
+### 共享别名的 Session 请求
+
+HTTP 或 WebSocket 请求访问已开启共享池的别名并携带一个 `sessionId` 时，走共享池准入。同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并把会话置于关闭中。每次成功准入更新有效 TTL，最后一项活动确认结束后再启动空闲计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
+
+空闲 TTL 到期后，Activator 删除会话映射和活跃索引，并扣减原成员的会话数。使用同一 Session ID 和新请求 ID 的后续请求按当前别名重新准入。映射清理后，Session 查询返回 404，已结算的请求收据继续保留 24 小时。
+
+```http
+POST /agent/http/chat?target=urn:adx:template:chat:prod&sessionId=S1
+X-Request-Id: chat-001
+X-ADX-Session-TTL-Seconds: 120
+
+GET /agent/ws/chat?target=urn:adx:template:chat:prod&sessionId=S2
+X-Request-Id: chat-002
+X-ADX-Session-TTL-Seconds: 0
+Upgrade: websocket
+```
+
+WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求或 WebSocket 连接各占一个名额。共享调用不接受启动参数。
+
+| 目标与请求字段 | 调度方式 |
+| --- | --- |
+| 共享别名和 `sessionId` | 首次按版本选健康成员，绑定有效期间只用原成员。满载在原处等待 |
+| 共享别名和 `X-ADX-Binding-ID` 指定池成员 | 使用成员列表中的 `binding.binding_id`。没有 `sessionId` 时只占本次转发的名额，转发结束后不保留会话。满载只等指定成员，不触发扩容 |
+| 同时携带会话与池成员 ID | 首次绑定指定成员。与已有亲和冲突返回 409 |
+| 固定版本和池成员 ID，或错误的池别名 | 拒绝，不会自动创建独立绑定 |
+| 无会话且未指定池成员，或未启用共享池的别名 | 沿用普通 AgentBinding。未启用共享池时业务查询参数 `sessionId` 透传 |
+
+新共享成员使用 `pool-` 加标准带连字符的 UUID。使用共享别名访问时，请从成员查询结果复制完整 ID。固定版本访问、直接实例 URN 和 SSH 不提供绕过共享准入的路径。
+
+等待预算依次使用别名覆盖值、模板值、默认 2000 ms，并受总期限约束。入队后沿用首次确定的截止时间，唤醒、重试和在线调参均不续期。没有就绪成员时，新会话可以排队等待冷启动。每个会话最多等待 32 个请求，每池最多 1000 个。队列已满返回 429 和 `admission_queue_full`。容量超时且确认未准入时返回 429、`RESOURCE_EXHAUSTED`、`admission_wait_timeout` 和 `outcome=not_started`。请求总期限或路由查证超时返回 503。关闭中的会话和重复请求 ID 返回 409。
+
+网关向 Harness 透传 `X-Request-Id`，未给出时生成 UUID。发送前先复核原运行代次的路由。只有原尝试确定未发送、原运行代次确认停止且同一会话无其他在途请求，才允许用原请求 ID 重新准入。定向请求不改投。发送后、收到响应头前上游断开时，返回 503 和 `OUTCOME_UNKNOWN`，保留收据，不自动重放。已开始的流按原协议处理断开。用原请求 ID 查询收据及业务端结果，ADX 不保存业务正文。
+
+客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。Session 没有其他在途请求时，开始空闲 TTL 计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
 ## 模板与绑定管理
 
@@ -30,7 +65,50 @@ Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 
 
 启用固定租户时，所有能访问 Run Ingress 的客户端都可以以该租户身份调用管理端点，包括发布模板、更新 Alias 和删除 Binding。将 Run Ingress 和 Core API Server 的入口与不可信客户端及沙箱网络隔离。
 
-Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, expected_revision?}`，返回 `{alias:{config,revision}}`；tenant 由 Gateway 按与模板发布相同的规则确定。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
+Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, expected_revision?, service_pool?, operation_id?}`，返回 `{alias:{config,revision,service_pool?}}`。Gateway 从调用者凭据解析租户。共享别名更新须携带 `operation_id`，已有别名须携带当前 `expected_revision`。同一操作 ID 可原样重试并回读原修订。省略整个 `service_pool` 时沿用已保存的策略。提交完整策略并省略其中的 `admission_wait_timeout_ms` 时清除别名覆盖。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
+
+共享别名 PUT 示例首次配置版本 7 的 2 个目标位置。
+
+```json
+{
+  "seed": "chat-v1",
+  "versions": [{"version": "7", "weight": 100}],
+  "operation_id": "prod-initial",
+  "service_pool": {
+    "reserved_replicas": 2,
+    "max_replicas": 8,
+    "target_cpu_percent": 65,
+    "target_memory_percent": 70,
+    "target_concurrency": 6,
+    "admission_wait_timeout_ms": 15000
+  }
+}
+```
+
+`reserved_replicas` 是全池保底，可为零。各版本按权重分配预留，余量按小数余数从大到小补齐，平局按数字版本升序。`max_replicas` 为跨版本物理上限，包含已登记创建和未确认删除。`target_concurrency` 是单实例硬上限，在线调低不会中断存量请求。CPU 和内存阈值均为 1 至 100，用于限制新会话和提示持续过载。
+
+### 自动扩缩容及运维配置
+
+同一会话的多个未绑定请求合并为一个需求。排除已绑定等待、指定成员等待、取消和过期请求。每个版本保留最近 32 次从成员登记到路由就绪的耗时。至少有 5 个样本时，只剩不足 P95 加 100 ms 预算的会话仍可使用现有和在途容量，单独排队不会触发新建。先为原成员的等待请求留出名额，再按剩余空位选择可接收新会话的健康成员。单个成员满载或有人排队时，仍可选用同版本其他空闲成员。扣除在途创建的容量后，将剩余缺口除以单实例上限后向上取整。与该版本的预留缺口取较大值，优先保底，再按等待顺序轮转分配剩余物理额度。首个需求变化启动 100 ms 汇集窗口，后续变化不推迟截止点。每秒独立对账。`waiting_sessions` 统计待绑定会话，`pinned_waiters` 统计定向和已绑定等待请求，`pool.control.capacity` 是最近一次计算快照。
+
+自动回收要求实例没有绑定、在途请求、待确认收据或可接收的等待组。会话空闲 TTL 到期解绑后再计算实例连续空闲窗口。正常缩容同时保留版本和全池健康下限。排空后由 Platform 确认删除才释放物理额度。
+
+`GET /api/agent/v2/ops/service-pool/settings` 返回 `revision`、`effective` 和 `defaults`。`PATCH` 同路径，使用模板发布的鉴权方式。**设置作用于同一 Run 存储命名空间的所有共享池。具备发布权限的租户可以修改全局设置。** 固定租户部署必须将该管理路径限制在可信网络。
+
+| 字段 | 默认值（秒） | 作用 |
+| --- | ---: | --- |
+| `sample_period_seconds` | 10 | 资源采样周期，正数 |
+| `scale_out_window_seconds` | 20 | 持续过载观察，至少两个采样周期 |
+| `scale_in_window_seconds` | 60 | 成员连续空闲时间，至少为过载观察窗口，两窗口均须为采样周期的整数倍 |
+| `scale_out_cooldown_seconds` | 0 | 流量扩容冷却 |
+| `scale_in_cooldown_seconds` | 0 | 自动缩容冷却 |
+| `drain_alert_seconds` | 60 | 排空告警阈值，正数 |
+
+先 GET 读取当前修订，替换示例中的 `expected_revision`，再提交非空变更。修订冲突返回 409，字段或合并后的参数无效返回 400，旧值保持不变。恢复默认值时将 GET 响应的 `defaults` 作为 `changes`。
+
+```json
+{"expected_revision":"defaults","changes":{"scale_in_window_seconds":120}}
+```
 
 SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文件入口从 Activator 的只读 Binding/模板联合结果读取实际版本配置与 EnvID，不重新根据 Alias 选择模板，也不因查询元数据创建 Env。业务会话鉴权、下载令牌与文件范围检查仍由 Ingress 负责。
 
@@ -47,6 +125,27 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 `GET /api/agent/v2/templates/{name}/versions/{version}/bindings` 返回 `bindings` 和 `next_page_token`。可传 `page_size`（默认 50，范围 1–100）和 `page_token`；token 绑定认证租户、模板与版本。列表仅返回产品元数据，包含删除中的记录，不查询平台健康状态；并发创建/删除期间不保证分页快照。模板不存在时返回 404。
 
 Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。HTTP CLI 支持方法、Header、文件/stdin 请求体、逐块响应和 stdout AgentBinding 通知；SSH CLI 使用系统 OpenSSH。
+
+### 共享池管理
+
+共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池查询、成员分页和生命周期操作与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询和操作该租户的池与会话。
+
+| 操作 | 路径和参数 |
+| --- | --- |
+| 查看池状态 | `GET /`，返回 `pool.scale_revision`、目标数量、物理占用、状态计数、准入压力和 Ready 缺口 |
+| 分页看成员 | `GET /members?page_size=50`，继续使用返回的 `next_page_token` |
+| 设置手动目标 | `PUT /scale`，提交 `{"mode":"manual","target":3,"expected_revision":"<scale_revision>","operation_id":"scale-1"}` |
+| 恢复自动伸缩 | `PUT /scale`，提交 `mode=auto`、池修订和新操作 ID |
+| 退役 | `POST /retire`，提交池修订和操作 ID |
+| 查询操作 | `GET /operations/{operationId}`，接受的异步请求返回 202 和 `Location` |
+| 查看会话和收据 | `GET /sessions/{sessionId}` 或 `GET /sessions/{sessionId}/requests/{requestId}` |
+| 关闭、恢复或重建 | `POST /sessions/{sessionId}/close`、`/recover` 或 `/rebuild`，提交 `expected_revision`（会话映射修订）和操作 ID。重建另传 `accept_context_loss: true`。 |
+
+切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。
+
+Platform 确认原 Runtime 已拆除后，故障成员自动进入排空，即使池目标副本数没有变化。原 Runtime 的在途收据结算后，控制器解除旧 Session 与成员的容量占用关系。确认 Environment 删除后，释放旧成员的物理名额，并按当前版本目标补建。仅有路由超时或尚未确认拆除时，保留原成员的名额。
+
+解除占用的 Session 显示为 `recovery_required` 和 `member_detached: true`，继续沿用结算后确定的原空闲截止时间，旧映射和已结算收据仍可查询。到期前，携带同一 `sessionId` 和新请求 ID 的请求会在自身时限内等待旧 runtime 停止、在途请求结算和替代成员 Ready。条件满足后，准入事务按当前别名更新映射，业务请求使用新 Binding 发出，从新的运行时上下文开始。旧请求 ID 保留原收据。仍可通过 `/close` 显式关闭，或通过 `/rebuild` 提前重建映射。池与成员的会话计数只包含仍占用成员的 Session。
 
 ## SSH 交互终端
 
@@ -95,7 +194,7 @@ AgentBinding 对应一个长期存在的逻辑实例；current 保存当前实�
 
 Gateway 对同一次请求的目标失效重试强制绕过 Activator 的成功激活缓存。HTTP/SSH 固定首次选定的 generation。WS 在发送任何后端握手或业务字节前，若权威元数据确认 Binding 已删除或换代，可在原 deadline 内重新解析同一逻辑 Binding 一次；缺失时使用本次初始化参数创建，已存在时忽略参数。Deleting、鉴权失败、draining 及同 generation 的其他冲突不触发重选。已开始发送后不切换生命周期，不重放业务请求。
 
-用户 Harness 由 Execd 启动，自行定义业务接口。HTTP/WS/SSH 保持透明转发，不限制业务并发。Ingress 的 Inline 管理、exec/files 和旧 JWT/IAM 适配已移除；Environment 生命周期由 API Server 管理。
+用户 Harness 由 Execd 启动，自行定义业务接口。Binding 路径保持 HTTP/WS/SSH 透明转发。共享别名的 Session 路径按池策略限制并发，见 [共享别名的 Session 请求](#共享别名的-session-请求)。Ingress 的 Inline 管理、exec/files 和旧 JWT/IAM 适配已移除；Environment 生命周期由 API Server 管理。
 
 ## 镜像启动与 Environment 配置
 
@@ -145,6 +244,13 @@ prefer_golden_snapshot_source: false
 文件访问与 Execd `/direct` 复用 `data-plane-gateway` 通用 `environment_files` 能力；配置示例见 [Gateway 文档](../../gateway/README.md#common-environment-file-access)。
 
 Agent 模板无需逐镜像注册预装 profile。Environment Running 仍不等于业务端口通过自定义就绪检查。
+
+## 共享服务模板发布字段
+
+模板版本可以声明 `"shared_service": true`，表明 Harness 支持在同一个进程中隔离多个 Session。
+启用时需要声明 HTTP 或 WebSocket 端口、就绪探针，保持 `lifecycle.idle_timeout_seconds` 为 0，
+并确保环境变量、挂载和卷无需依赖请求参数。发布时可提供正整数毫秒
+`admission_wait_timeout_ms`，其值作为不可变模板版本的一部分保存。模板发布只写入版本的规格。
 
 ## 自动暂停与按需恢复
 

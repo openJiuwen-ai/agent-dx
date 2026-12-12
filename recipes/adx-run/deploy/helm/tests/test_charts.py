@@ -68,6 +68,74 @@ def _by_kind_name(docs):
 
 
 class AdxRunHelmChartTests(unittest.TestCase):
+    def test_shared_pool_route_probe_matches_core_transport(self):
+        cases = (
+            ("mtls", "https://run-ingress:8443", False, "/secrets/ca.pem"),
+            ("network", "http://run-ingress:8080", True, None),
+            ("network", "https://proxy.example.internal", False, None),
+        )
+        for mode, url, allow_plaintext, ca_file in cases:
+            with self.subTest(mode=mode, url=url):
+                docs = _render_run([
+                    f"core.internal_security={mode}",
+                    f"run.shared_pool.route_probe_url={url}",
+                    f"run.shared_pool.route_probe_allow_plaintext={str(allow_plaintext).lower()}",
+                ])
+                config = next(
+                    doc["data"]["activator.json"]
+                    for doc in docs
+                    if doc["kind"] == "ConfigMap" and "activator.json" in doc["data"]
+                )
+                probe = json.loads(config)["service_route_probe"]
+                self.assertEqual(probe["url"], url)
+                self.assertEqual(probe["allow_plaintext"], allow_plaintext)
+                self.assertEqual(probe.get("ca_file"), ca_file)
+                self.assertFalse(probe["unauthenticated"])
+
+        with self.assertRaisesRegex(AssertionError, "route_probe_allow_plaintext=true"):
+            _render_run([
+                "core.internal_security=network",
+                "run.shared_pool.route_probe_url=http://run-ingress:8080",
+            ])
+
+        docs = _render_run([
+            "core.internal_security=network",
+            "core.unauthenticated_tenant=default",
+            "run.shared_pool.route_probe_url=http://run-ingress:8080",
+            "run.shared_pool.route_probe_allow_plaintext=true",
+        ])
+        config = next(
+            doc["data"]["activator.json"]
+            for doc in docs
+            if doc["kind"] == "ConfigMap" and "activator.json" in doc["data"]
+        )
+        self.assertTrue(json.loads(config)["service_route_probe"]["unauthenticated"])
+
+    def test_shared_pool_prometheus_requires_explicit_plaintext(self):
+        docs = _render_run([
+            "core.internal_security=network",
+            "run.shared_pool.route_probe_url=http://run-ingress:8080",
+            "run.shared_pool.route_probe_allow_plaintext=true",
+            "run.shared_pool.prometheus_url=http://adx-prometheus:9090",
+            "run.shared_pool.prometheus_allow_plaintext=true",
+        ])
+        config = next(
+            doc["data"]["activator.json"]
+            for doc in docs
+            if doc["kind"] == "ConfigMap" and "activator.json" in doc["data"]
+        )
+        metrics = json.loads(config)["service_metrics"]
+        self.assertEqual(metrics["url"], "http://adx-prometheus:9090")
+        self.assertTrue(metrics["allow_plaintext"])
+
+        with self.assertRaisesRegex(AssertionError, "prometheus_allow_plaintext=true"):
+            _render_run([
+                "core.internal_security=network",
+                "run.shared_pool.route_probe_url=http://run-ingress:8080",
+                "run.shared_pool.route_probe_allow_plaintext=true",
+                "run.shared_pool.prometheus_url=http://adx-prometheus:9090",
+            ])
+
     def test_run_ingress_mounts_configured_certificate_keys(self):
         objects = _render_run(extra=[
             "secrets.ingress_cert_key=run-ingress.pem",

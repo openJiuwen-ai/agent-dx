@@ -123,12 +123,15 @@ resources are omitted. A rejecting heartbeat can also carry
 can contain several reasons and distinguishes pressure thresholds from
 resource-ledger overcommit. An empty list on a rejecting heartbeat provides no
 cause information. Coordinator can add its own admission gates when serving the
-node-scoped autoscaling management query. InspectNode reads
-the complete authoritative catalog only for the current registered session with
-allocation admission closed. Startup uses the reconciliation flag; a validated
-live session closes allocation admission for periodic inspection while preserving
-published routes. Unchanged local bindings keep their existing synchronization
-session and active streams.
+node-scoped autoscaling management query.
+
+`InspectNode` serves the complete unary catalog for master Nodes during control-plane
+upgrades. An oversized reply fails instead of delivering a partial catalog.
+`InspectNodeCatalog` serves the current streaming catalog with versioned artifact
+references. Both read authority bound to the current node session and revalidate it
+before the final response. Unchanged local bindings keep their published routes
+and active streams.
+
 StartAssignedEnvironment and CommitEnvironment carry the destination/source node process
 session to reject delayed requests from a superseded process. Full Assignment and
 record revision checks remain mandatory. See [recovery contract](../../../docs/testing/recovery-discovery.md).

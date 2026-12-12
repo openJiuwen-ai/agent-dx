@@ -216,6 +216,116 @@ async fn connection(
         .unwrap();
     (sender, serving, tokio::spawn(connection.with_upgrades()))
 }
+#[tokio::test]
+async fn route_probe_checks_the_authenticated_tenant_and_runtime() {
+    use adx_agent_core::activator::ROUTE_READINESS_PATH;
+
+    const TOKEN: &str = "test-activator-service-token-at-least-32-bytes";
+    let routes = Arc::new(RouteStore::new());
+    routes.set_ready(true);
+    routes.put(
+        serde_json::from_value(serde_json::json!({
+            "instanceID": "env", "instanceStatus": {"code": 3},
+            "tenantID": "tenant", "environmentID": "runtime",
+            "environmentIP": "127.0.0.1", "nodeProxyAddress": "127.0.0.1:1"
+        }))
+        .unwrap(),
+    );
+    for (auth, cases) in [
+        (
+            IngressAuthenticator::with_verifier(Arc::new(Identity)),
+            vec![
+                (None, false, None, "runtime", StatusCode::UNAUTHORIZED),
+                (
+                    Some("tenant"),
+                    false,
+                    None,
+                    "runtime",
+                    StatusCode::NO_CONTENT,
+                ),
+                (
+                    Some("other"),
+                    false,
+                    Some("tenant"),
+                    "runtime",
+                    StatusCode::NOT_FOUND,
+                ),
+                (Some("other"), true, None, "runtime", StatusCode::NOT_FOUND),
+                (
+                    Some("tenant"),
+                    false,
+                    None,
+                    "old-runtime",
+                    StatusCode::NOT_FOUND,
+                ),
+                (
+                    None,
+                    true,
+                    Some("tenant"),
+                    "runtime",
+                    StatusCode::NO_CONTENT,
+                ),
+            ],
+        ),
+        (
+            IngressAuthenticator::for_unauthenticated_tenant("tenant".into()).unwrap(),
+            vec![
+                (None, false, None, "runtime", StatusCode::NO_CONTENT),
+                (None, true, Some("other"), "runtime", StatusCode::NOT_FOUND),
+            ],
+        ),
+    ] {
+        let gateway = Arc::new(
+            Ingress::new(
+                Arc::new(IngressRouteResolver::new(routes.clone())),
+                DataPlaneL4Connector::new(H2PoolConfig::default()),
+                auth,
+                50090,
+                8765,
+                "127.0.0.1:1",
+                vec![],
+            )
+            .with_extension(Arc::new(
+                AgentExtension::instance_only()
+                    .with_activator_auth(TOKEN)
+                    .unwrap(),
+            )),
+        );
+        let (mut sender, server, client) =
+            connection(gateway, IngressSecurity::AuthenticatedHttp).await;
+        for (key, service, tenant, runtime, expected) in cases {
+            let mut request = Request::post(ROUTE_READINESS_PATH);
+            if let Some(key) = key {
+                request = request.header("x-adx-auth", key);
+            }
+            if service {
+                request = request.header("authorization", format!("Bearer {TOKEN}"));
+            }
+            let response = sender
+                .send_request(
+                    request
+                        .body(Full::new(Bytes::from(
+                            serde_json::json!({
+                                "tenant": tenant, "environment": "env", "runtime": runtime,
+                            })
+                            .to_string(),
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "key={key:?} tenant={tenant:?} runtime={runtime}"
+            );
+            response.collect().await.unwrap();
+        }
+        client.abort();
+        server.abort();
+    }
+}
+
 fn request(
     method: &str,
     path: &str,
@@ -954,19 +1064,27 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (seen_tx, mut seen) = mpsc::unbounded_channel();
+    let release_http = Arc::new(tokio::sync::Notify::new());
+    let backend_release = release_http.clone();
     let backend_task = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let seen_tx = seen_tx.clone();
+            let release_http = backend_release.clone();
             tokio::spawn(async move {
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |mut req: Request<Incoming>| {
                             let seen_tx = seen_tx.clone();
+                            let release_http = release_http.clone();
                             async move {
                                 let uri = req.uri().to_string();
                                 let headers = req.headers().clone();
+                                if uri == "/hold" {
+                                    seen_tx.send((uri.clone(), headers.clone())).unwrap();
+                                    release_http.notified().await;
+                                }
                                 let response = if req.headers().contains_key("upgrade") {
                                     let upgrade = hyper::upgrade::on(&mut req);
                                     tokio::spawn(async move {
@@ -1122,7 +1240,7 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             Some("tenant"),
         ),
         (
-            instance_gateway,
+            instance_gateway.clone(),
             "target=urn:adx:instance:api",
             false,
             Some("tenant"),
@@ -1263,6 +1381,46 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             server.abort();
         }
     }
+    let (mut ws_sender, _, _) = connection(instance_gateway.clone(), IngressSecurity::Tls).await;
+    let mut response = ws_sender
+        .send_request(
+            Request::get(format!(
+                "/agent/ws/socket?target=urn:adx:instance:api&port={port}"
+            ))
+            .header("x-adx-auth", "Bearer tenant")
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(&mut response).await.unwrap();
+    assert_eq!(seen.recv().await.unwrap().0, "/socket");
+
+    let (mut http_sender, _, _) = connection(instance_gateway.clone(), IngressSecurity::Tls).await;
+    let hold = tokio::spawn(async move {
+        http_sender
+            .send_request(
+                Request::post(format!(
+                    "/agent/http/hold?target=urn:adx:instance:api&port={port}"
+                ))
+                .header("x-adx-auth", "Bearer tenant")
+                .body(Full::new(Bytes::from_static(b"business-body")))
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+    });
+    assert_eq!(seen.recv().await.unwrap().0, "/hold");
+    release_http.notify_one();
+    assert_eq!(hold.await.unwrap(), "business-result");
+    drop(upgraded);
     backend_task.abort();
     node_task.abort();
 }
@@ -1682,6 +1840,8 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
             }],
         },
         expected_revision: None,
+        service_pool: None,
+        operation_id: None,
     };
     let created = activator.update_alias(&alias("1")).await.unwrap();
     let scope = Scope {
@@ -1844,6 +2004,152 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
         assert_eq!(binding.current.version, "1");
         server.abort();
         client.abort();
+    }
+}
+
+#[tokio::test]
+async fn shared_alias_uses_session_only_when_requested() {
+    use adx_agent_core::{activator::AliasUpdate, session::SessionScope, TemplateDraft};
+
+    let backend = Arc::new(Backend::default());
+    let (gateway, _, _) = fixture_with_backend(backend.clone()).await;
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let draft: TemplateDraft = serde_json::from_value(serde_json::json!({
+        "name":"chat", "image":"app:1", "isolation_runtime":"runc", "shared_service":true,
+        "resources":{"cpu_millis":100,"memory_mib":128},
+        "service":[{"protocol":"http","port":8080},{"protocol":"ws","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    let update: AliasUpdate = serde_json::from_value(serde_json::json!({
+        "config":{"tenant":"tenant","template":"chat","alias":"stable","seed":"seed",
+                  "versions":[{"version":"1","weight":1}]},
+        "operation_id":"enable",
+        "service_pool":{
+            "reserved_replicas":1,"max_replicas":1,
+            "target_cpu_percent":80,"target_memory_percent":80,
+            "target_concurrency":3
+        }
+    }))
+    .unwrap();
+    let alias = state.update_alias(&update).await.unwrap();
+    let mut legacy = update.config.clone();
+    legacy.alias = "legacy".into();
+    state.put_alias(&legacy, None).await.unwrap();
+    let member = state
+        .reserve_service_member(&alias.config, &alias.revision, "1", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = format!("{}-runtime", member.environment_id);
+    backend.0.lock().unwrap().insert(
+        ("tenant".into(), member.environment_id.clone()),
+        EnvironmentObservation {
+            id: member.environment_id.clone(),
+            tenant: "tenant".into(),
+            phase: EnvironmentPhase::Running,
+            ready: true,
+            runtime_id: Some(runtime.clone()),
+            message: None,
+        },
+    );
+    state
+        .observe_service_member(
+            &member,
+            adx_agent_store::ServiceMemberPhase::Ready,
+            Some(&runtime),
+        )
+        .await
+        .unwrap();
+    let extension = AgentExtension::new(Arc::new(AgentApi {
+        managed: Arc::new(adx_agent_api::managed::ManagedService::new(Arc::new(
+            remote_control(adx_activator::Activator::new(state.clone(), backend)).await,
+        ))),
+        request_timeout: std::time::Duration::from_secs(3),
+    }));
+
+    for (protocol, ttl, session) in [("http", None, "S1"), ("ws", Some("120"), "S2")] {
+        let mut builder = Request::get(format!(
+            "/agent/{protocol}/echo?target=urn:adx:template:chat:stable&sessionId={session}"
+        ))
+        .header("x-adx-auth", "Bearer tenant");
+        if protocol == "ws" {
+            builder = builder
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket");
+        }
+        if let Some(ttl) = ttl {
+            builder = builder.header("x-adx-session-ttl-seconds", ttl);
+        }
+        let mut request = builder.body(()).unwrap();
+        prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
+            .await
+            .unwrap();
+        assert!(request
+            .extensions()
+            .get::<crate::session_access::PreparedSession>()
+            .is_some());
+        let saved = state
+            .session(&SessionScope {
+                tenant: "tenant".into(),
+                template: "chat".into(),
+                alias: "stable".into(),
+                session: session.into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.mapping.environment_id, member.environment_id);
+        assert_eq!(
+            saved.effective_ttl_seconds,
+            if ttl.is_some() { 120 } else { 30 }
+        );
+    }
+
+    let mut ordinary =
+        Request::get("/agent/http/echo?target=urn:adx:template:chat:legacy&sessionId=business")
+            .header("x-adx-auth", "Bearer tenant")
+            .header("x-adx-session-ttl-seconds", "invalid")
+            .body(())
+            .unwrap();
+    prepare_agent_data(&extension, &gateway, &mut ordinary, IngressSecurity::Tls)
+        .await
+        .unwrap();
+    assert_eq!(ordinary.uri().query(), Some("sessionId=business"));
+    assert!(ordinary
+        .extensions()
+        .get::<crate::agent_access::BindingNotice>()
+        .is_some());
+
+    for (reference, id) in [
+        ("stable", None),
+        ("stable", Some("pool-business")),
+        ("1", Some(member.binding.binding_id.as_str())),
+        ("stable", Some(member.binding.binding_id.as_str())),
+    ] {
+        let mut builder = Request::get(format!(
+            "/agent/http/echo?target=urn:adx:template:chat:{reference}"
+        ))
+        .header("x-adx-auth", "Bearer tenant");
+        if let Some(id) = id {
+            builder = builder.header("x-adx-binding-id", id);
+        }
+        let mut request = builder.body(()).unwrap();
+        let result =
+            prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls).await;
+        if reference == "1" {
+            assert!(result.is_err());
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(
+            request
+                .extensions()
+                .get::<crate::session_access::PreparedSession>()
+                .is_some(),
+            id == Some(member.binding.binding_id.as_str())
+        );
     }
 }
 

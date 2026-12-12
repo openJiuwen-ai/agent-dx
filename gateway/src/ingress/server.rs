@@ -5,6 +5,7 @@ use super::e2b_route::{
     E2bAuthorizationError, E2bTarget,
 };
 use super::extension::PreserveApplicationData;
+use super::forward_observer::{ForwardEnd, ForwardObserver, ObservedBody};
 use super::http_pool::{
     BackendHttpPool, BackendHttpPoolConfig, BackendHttpPoolError, BackendHttpPoolKey,
 };
@@ -881,6 +882,14 @@ impl Ingress {
         self.resolver.subscribe_changes()
     }
 
+    /// Inspect the local synced route table without waking or connecting to an Environment.
+    pub fn observes_running_route(&self, tenant: &str, instance: &str, runtime: &str) -> bool {
+        !self.draining.load(Ordering::Acquire)
+            && self
+                .resolver
+                .observes_running_route(tenant, instance, runtime)
+    }
+
     pub fn route_is_current(&self, route: &RouteHandle) -> bool {
         self.resolver.route_is_current(route)
     }
@@ -1554,6 +1563,7 @@ impl Ingress {
         } else {
             None
         };
+        let extension_rejected = extension_error.is_some();
         let response = if let Some(response) = extension_error {
             response
         } else if agent_forward {
@@ -1613,6 +1623,11 @@ impl Ingress {
         let mut response = response;
         if let Some(mutations) = response_headers {
             mutations.apply(response.headers_mut());
+        }
+        if agent_forward || extension_rejected {
+            if let Ok(value) = http::HeaderValue::from_str(&request_id) {
+                response.headers_mut().insert("x-request-id", value);
+            }
         }
         let status = response.status();
         let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -2331,6 +2346,48 @@ impl Ingress {
             .unwrap_or_else(|(response, _)| response)
     }
 
+    /// Authenticate and connect without consuming a request. A caller can resolve
+    /// the same execution again after a route change, before sending any bytes.
+    pub async fn connect_pinned_http(
+        &self,
+        route: RouteHandle,
+        tenant: &str,
+    ) -> Result<PinnedHttp, IngressOpenError> {
+        self.authorize(&route, tenant)?;
+        if route.needs_resume || !self.route_is_current(&route) {
+            return Err(IngressOpenError::RouteChanged);
+        }
+        let stream = self.open_pinned_stream(route.clone()).await?;
+        if !self.route_is_current(&route) {
+            return Err(IngressOpenError::RouteChanged);
+        }
+        Ok(PinnedHttp { route, stream })
+    }
+
+    /// Forward once on an already authorized connection.
+    pub async fn proxy_pinned_http(
+        &self,
+        request: Request<Incoming>,
+        connection: PinnedHttp,
+        mut observer: ForwardObserver,
+    ) -> Response<ProxyBody> {
+        let PinnedHttp { route, stream } = connection;
+        let cancelled = stream.cancelled.clone();
+        observer.upstream_cancellation = Some(stream.stream.cancellation_handle());
+        let resolver = self.resolver.clone();
+        let current = move || resolver.route_is_current(&route);
+        proxy_http_observed(
+            request,
+            stream,
+            "environment",
+            Some(cancelled),
+            self.frontend_work.clone(),
+            Some(observer),
+            current,
+        )
+        .await
+    }
+
     pub async fn proxy_upgraded_http(
         &self,
         request: Request<Incoming>,
@@ -2500,15 +2557,9 @@ impl Ingress {
                     return Err((error_response(error), request));
                 }
             };
-            let cancelled = stream.cancelled.clone();
-            return Ok(proxy_http(
-                request,
-                stream,
-                "environment",
-                Some(cancelled),
-                self.frontend_work.clone(),
-            )
-            .await);
+            return Ok(self
+                .proxy_upgraded_http(request, stream, "environment")
+                .await);
         }
 
         if let Err(error) = self.authorize(&route, &tenant_id) {
@@ -3361,11 +3412,35 @@ pub(super) async fn wait_for_route_cancellation(cancelled: Option<watch::Receive
 }
 
 pub(super) async fn proxy_http<T>(
+    request: Request<Incoming>,
+    stream: T,
+    upstream_name: &'static str,
+    cancelled: Option<watch::Receiver<bool>>,
+    frontend_work: Arc<FrontendWork>,
+) -> Response<ProxyBody>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    proxy_http_observed(
+        request,
+        stream,
+        upstream_name,
+        cancelled,
+        frontend_work,
+        None,
+        || true,
+    )
+    .await
+}
+
+async fn proxy_http_observed<T>(
     mut request: Request<Incoming>,
     stream: T,
     upstream_name: &'static str,
     cancelled: Option<watch::Receiver<bool>>,
     frontend_work: Arc<FrontendWork>,
+    mut observer: Option<ForwardObserver>,
+    current: impl FnOnce() -> bool + Send,
 ) -> Response<ProxyBody>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -3377,12 +3452,21 @@ where
             Ok(parts) => parts,
             Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
         };
+    let lease_cancelled = observer.as_ref().map(|observer| observer.cancelled.clone());
+    if !current()
+        || cancelled.as_ref().is_some_and(|flag| *flag.borrow())
+        || lease_cancelled.as_ref().is_some_and(|flag| *flag.borrow())
+    {
+        return error_response(IngressOpenError::RouteChanged);
+    }
     let connection_cancelled = cancelled.clone();
-    // The connection driver outlives the request span; retain its context so
-    // the close log can be correlated.
-    tokio::spawn(adx_observability::trace::with_current_context(async move {
+    let connection_lease = lease_cancelled.clone();
+    // Keep the driver with the observer for non-upgraded session requests.
+    // Its trace can outlive the request span.
+    let driver = tokio::spawn(adx_observability::trace::with_current_context(async move {
         tokio::select! {
             _ = wait_for_route_cancellation(connection_cancelled) => {}
+            _ = wait_for_route_cancellation(connection_lease) => {}
             result = connection.with_upgrades() => {
                 if let Err(error) = result {
                     tracing::debug!(%error, upstream = upstream_name, "upstream HTTP connection closed");
@@ -3393,17 +3477,33 @@ where
     if let Some(processing) = request.extensions().get::<ProcessingDeadline>() {
         processing.forwarded();
     }
+    if let Some(observer) = observer.as_mut() {
+        observer.sent = true;
+        if !upgrade_requested {
+            observer.http_driver = Some(driver);
+        }
+    }
     let mut response = match sender
         .send_request(super::processing::forwarding_request(request))
         .await
     {
         Ok(response) => response,
-        Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+        Err(error) => {
+            let mut response = plain(StatusCode::BAD_GATEWAY, &error.to_string());
+            if let Some(observer) = observer.as_mut() {
+                observer.finish(ForwardEnd::Uncertain);
+                // Only a local transport failure carries this marker. Never
+                // reinterpret a status returned by the upstream application.
+                response.extensions_mut().insert(ForwardEnd::Uncertain);
+            }
+            return response;
+        }
     };
     response.headers_mut().remove("x-adx-error-code");
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(downstream_upgrade) = downstream_upgrade {
             let upstream_upgrade = hyper::upgrade::on(&mut response);
+            let mut relay_observer = observer.take();
             tokio::spawn(async move {
                 let _frontend = FrontendGuard::adopted(frontend_work);
                 let relay = async move {
@@ -3423,13 +3523,27 @@ where
                     )
                     .await
                 };
-                let _ = relay_until_cancelled(relay, cancelled).await;
+                let end = tokio::select! {
+                    biased;
+                    _ = wait_for_route_cancellation(lease_cancelled) => ForwardEnd::Uncertain,
+                    result = relay_until_cancelled(relay, cancelled) => {
+                        if result.is_ok() { ForwardEnd::Complete } else { ForwardEnd::Uncertain }
+                    }
+                };
+                if let Some(observer) = relay_observer.as_mut() {
+                    observer.finish(end);
+                }
             });
         }
     }
     response.map(|body| {
-        body.map_err(|error| -> BoxError { Box::new(error) })
-            .boxed_unsync()
+        let body = body
+            .map_err(|error| -> BoxError { Box::new(error) })
+            .boxed_unsync();
+        match observer {
+            Some(observer) => ObservedBody::new(body, observer).boxed_unsync(),
+            None => body,
+        }
     })
 }
 
@@ -3526,6 +3640,12 @@ pub enum IngressOpenError {
     RouteChanged,
     #[error("Relay connection failed: {0}")]
     Connect(#[from] io::Error),
+}
+
+/// An authorized connection bound to a single route generation.
+pub struct PinnedHttp {
+    route: RouteHandle,
+    stream: IngressStream,
 }
 
 #[derive(Clone)]

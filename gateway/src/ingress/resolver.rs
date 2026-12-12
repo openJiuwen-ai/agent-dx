@@ -233,6 +233,23 @@ impl IngressRouteResolver {
         self.store.subscribe()
     }
 
+    /// Check the exact running generation in the locally published route table.
+    pub(super) fn observes_running_route(
+        &self,
+        tenant: &str,
+        instance: &str,
+        runtime: &str,
+    ) -> bool {
+        self.store.ready()
+            && self.store.get(instance).is_some_and(|route| {
+                is_connectable(&route.environment_status)
+                    && route.tenant_id == tenant
+                    && route.environment_id == runtime
+                    && !route.relay_address.is_empty()
+                    && route.environment_ip.parse::<std::net::IpAddr>().is_ok()
+            })
+    }
+
     pub fn route_is_current(&self, handle: &RouteHandle) -> bool {
         self.current_route_revision(handle).is_some()
     }
@@ -419,6 +436,21 @@ mod tests {
             private_service_ports: Vec::new(),
             e2b: None,
         }
+    }
+
+    #[test]
+    fn observes_only_the_running_route_on_a_synced_gateway() {
+        let store = Arc::new(RouteStore::new());
+        let resolver = IngressRouteResolver::new(store.clone());
+        store.put(route(3));
+        assert!(!resolver.observes_running_route("tenant-a", "i", "s"));
+        store.set_ready(true);
+        assert!(resolver.observes_running_route("tenant-a", "i", "s"));
+        assert!(!resolver.observes_running_route("tenant-b", "i", "s"));
+        assert!(!resolver.observes_running_route("tenant-a", "i", "other-runtime"));
+        assert!(!resolver.observes_running_route("tenant-a", "missing", "s"));
+        store.put(route(5));
+        assert!(!resolver.observes_running_route("tenant-a", "i", "s"));
     }
 
     #[tokio::test]

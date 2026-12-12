@@ -28,6 +28,43 @@ async fn same_execution_takeover_preserves_the_original_idle_deadline() {
     recovered_pause(true).await;
 }
 
+async fn advance_with_control_stream(
+    fixture: &Fixture,
+    send: &mpsc::Sender<pb::RuntimeEvent>,
+    status: &mut RuntimeStatus,
+    mut duration: Duration,
+) {
+    // Keep loopback I/O progressing before the HTTP/2 keepalive timeout can
+    // expire. Status revisions advance without changing the activity revision.
+    while !duration.is_zero() {
+        let step = duration.min(Duration::from_secs(5));
+        tokio::time::advance(step).await;
+        duration -= step;
+        status.revision += 1;
+        send.send(pb::RuntimeEvent {
+            event: Some(pb::runtime_event::Event::StatusJson(
+                serde_json::to_vec(status).unwrap(),
+            )),
+        })
+        .await
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while fixture
+            .hub
+            .observed(&fixture.identity)
+            .unwrap()
+            .as_ref()
+            .is_none_or(|observed| observed.revision != status.revision)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "status must cross the control stream"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 async fn recovered_pause(takeover: bool) {
     let previous = Fixture::new().await;
     let backend = previous.backend.clone();
@@ -150,7 +187,7 @@ async fn recovered_pause(takeover: bool) {
     .await
     .unwrap();
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(600)).await;
+    advance_with_control_stream(&fixture, &send, &mut status, Duration::from_secs(600)).await;
     assert_eq!(
         fixture.backend.records.borrow().as_ref().unwrap().state,
         EnvironmentState::Running
@@ -193,7 +230,7 @@ async fn recovered_pause(takeover: bool) {
     .await
     .unwrap();
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(599)).await;
+    advance_with_control_stream(&fixture, &send, &mut status, Duration::from_secs(599)).await;
     assert_eq!(
         fixture.backend.records.borrow().as_ref().unwrap().state,
         EnvironmentState::Running

@@ -51,6 +51,7 @@ pub(crate) fn failure(error: Error) -> Response {
         Error::Invalid(_) => StatusCode::BAD_REQUEST,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Conflict(_) => StatusCode::CONFLICT,
+        Error::AdmissionWaitTimeout | Error::AdmissionQueueFull => StatusCode::TOO_MANY_REQUESTS,
         Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -143,6 +144,12 @@ pub fn router_with_readiness(
         .route("/internal/adx/v1/aliases/get", post(alias))
         .route("/internal/adx/v1/aliases/put", post(update_alias))
         .route("/internal/adx/v1/prewarm/retire", post(retire_golden))
+        .route("/internal/adx/v1/pools/query", post(query_service_pool))
+        .route("/internal/adx/v1/pools/settings", post(pool_settings))
+        .route("/internal/adx/v1/pools/command", post(command_service_pool))
+        .route("/internal/adx/v1/sessions/admit", post(admit_service))
+        .route("/internal/adx/v1/sessions/receipt", post(update_receipt))
+        .route("/internal/adx/v1/sessions/member", post(service_member))
         .route("/internal/adx/v1/bindings/get", post(binding))
         .route("/internal/adx/v1/bindings/list", post(bindings))
         .route("/internal/adx/v1/bindings/delete", post(delete))
@@ -220,6 +227,102 @@ async fn update_alias(
         Err(error) => failure(error),
     }
 }
+async fn pool_settings(
+    State(service): State<Service>,
+    axum::Extension(progress): axum::Extension<Arc<RequestProgress>>,
+    Json(input): Json<adx_agent_core::service_pool::SettingsRequest>,
+) -> Response {
+    let activator = match service.activator() {
+        Ok(a) => a,
+        Err(e) => return failure(e),
+    };
+    if input.patch.is_some() {
+        progress.start_write();
+    }
+    match activator.state.pool_settings(&input).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => failure(e.into()),
+    }
+}
+
+async fn query_service_pool(
+    State(service): State<Service>,
+    Json(query): Json<adx_agent_core::service_pool::PoolQuery>,
+) -> Response {
+    let activator = match service.activator() {
+        Ok(activator) => activator,
+        Err(error) => return failure(error),
+    };
+    match activator.state.query_service_pool(&query).await {
+        Ok(Some(result)) => Json(result).into_response(),
+        Ok(None) => failure(Error::NotFound),
+        Err(error) => failure(error.into()),
+    }
+}
+
+async fn command_service_pool(
+    State(service): State<Service>,
+    axum::Extension(progress): axum::Extension<Arc<RequestProgress>>,
+    Json(command): Json<adx_agent_core::service_pool::PoolCommand>,
+) -> Response {
+    let activator = match service.activator() {
+        Ok(activator) => activator,
+        Err(error) => return failure(error),
+    };
+    progress.start_write();
+    match activator.state.command_service_pool(&command).await {
+        Ok(result) => Json(result).into_response(),
+        Err(error) => failure(error.into()),
+    }
+}
+
+async fn admit_service(
+    State(service): State<Service>,
+    axum::Extension(progress): axum::Extension<Arc<RequestProgress>>,
+    axum::Extension(deadline): axum::Extension<u64>,
+    Json(request): Json<adx_agent_core::session::AdmissionRequest>,
+) -> Response {
+    let activator = match service.activator() {
+        Ok(activator) => activator,
+        Err(error) => return failure(error),
+    };
+    match activator.admit_service(&request, deadline, &progress).await {
+        Ok(receipt) => Json(receipt).into_response(),
+        Err(error) => failure(error),
+    }
+}
+
+async fn update_receipt(
+    State(service): State<Service>,
+    axum::Extension(progress): axum::Extension<Arc<RequestProgress>>,
+    axum::Extension(deadline): axum::Extension<u64>,
+    Json(request): Json<adx_agent_core::session::ReceiptUpdate>,
+) -> Response {
+    let activator = match service.activator() {
+        Ok(activator) => activator,
+        Err(error) => return failure(error),
+    };
+    progress.start_write();
+    match activator.update_receipt(&request, deadline).await {
+        Ok(()) => Json(()).into_response(),
+        Err(error) => failure(error),
+    }
+}
+
+async fn service_member(
+    State(service): State<Service>,
+    Json(request): Json<adx_agent_core::session::MemberLookup>,
+) -> Response {
+    let activator = match service.activator() {
+        Ok(activator) => activator,
+        Err(error) => return failure(error),
+    };
+    match activator.is_service_environment(&request).await {
+        Ok(managed) => Json(managed).into_response(),
+        Err(error) => failure(error),
+    }
+}
+
 async fn binding(State(s): State<Service>, Json(r): Json<ScopeRequest>) -> Response {
     let Ok(activator) = s.activator() else {
         return failure(Error::Unavailable(

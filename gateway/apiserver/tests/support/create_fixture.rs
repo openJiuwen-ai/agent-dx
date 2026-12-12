@@ -118,8 +118,14 @@ macro_rules! service_impl {
     };
 }
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
-    type InspectNodeStream = futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
-    async fn inspect_node(&self, _: Request<pb::InspectNodeRequest>) -> Result<Response<Self::InspectNodeStream>, Status> {
+    async fn inspect_node(
+        &self,
+        _: Request<pb::InspectNodeRequest>,
+    ) -> Result<Response<pb::InspectNodeLegacyResponse>, Status> {
+        Err(Status::unimplemented("legacy inspection unused in this fixture"))
+    }
+    type InspectNodeCatalogStream = futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
+    async fn inspect_node_catalog(&self, _: Request<pb::InspectNodeRequest>) -> Result<Response<Self::InspectNodeCatalogStream>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
     type WatchNodesStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::NodeDirectory, Status>> + Send>>;
@@ -309,6 +315,17 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
             }
         }
         Ok(Response::new(pb::BatchGetEnvironmentControlResponse { records }))
+    }
+    async fn confirm_runtime_deletion(&self, request: Request<pb::ConfirmRuntimeDeletionRequest>) -> Result<Response<pb::ConfirmRuntimeDeletionResponse>, Status> {
+        let query = request.into_inner();
+        let matches_runtime = query.runtime_id == "failed-runtime" && query.creation_request_id.is_empty();
+        let matches_create = query.runtime_id.is_empty() && query.creation_request_id == "failed-create";
+        Ok(Response::new(pb::ConfirmRuntimeDeletionResponse {
+            confirmed: query.environment_id == "missing"
+                && query.caller == Some(caller())
+                && (matches_runtime || matches_create),
+            mutation_applied: false,
+        }))
     }
 }, [
     get_scheduling_queue(GetSchedulingQueueRequest) -> GetSchedulingQueueResponse,

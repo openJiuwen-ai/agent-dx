@@ -66,7 +66,7 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
         .await
         .unwrap();
     receive_inspection(
-        rpc.inspect_node(node_request(pb::InspectNodeRequest {
+        rpc.inspect_node_catalog(node_request(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot".into(),
             ..Default::default()
@@ -77,7 +77,7 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
     .unwrap();
     for _ in 0..3 {
         receive_inspection(
-            rpc.inspect_node(node_request(pb::InspectNodeRequest {
+            rpc.inspect_node_catalog(node_request(pb::InspectNodeRequest {
                 node_id: "node".into(),
                 session_id: "boot".into(),
                 ..Default::default()
@@ -93,7 +93,7 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
         "normal node inspection must stay silent"
     );
     assert!(receive_inspection(
-        rpc.inspect_node(node_request(pb::InspectNodeRequest {
+        rpc.inspect_node_catalog(node_request(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "stale".into(),
             ..Default::default()
@@ -113,7 +113,7 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
             .parse()
             .unwrap(),
     );
-    receive_inspection(rpc.inspect_node(diagnostic).await)
+    receive_inspection(rpc.inspect_node_catalog(diagnostic).await)
         .await
         .unwrap();
     report.reconciling = false;
@@ -271,7 +271,11 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
                     .unwrap(),
             );
         }
-        let mut stream = rpc.inspect_node(request).await.unwrap().into_inner();
+        let mut stream = rpc
+            .inspect_node_catalog(request)
+            .await
+            .unwrap()
+            .into_inner();
         assert!(!stream.next().await.unwrap().unwrap().complete);
         provider.force_flush().unwrap();
         assert_eq!(
