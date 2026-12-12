@@ -248,6 +248,8 @@ async fn terminal_case(native: bool) {
             remote_control(adx_activator::Activator::new(state.clone(), environment)).await,
         ))),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     });
     let gateway = Arc::new(
         Arc::try_unwrap(gateway)

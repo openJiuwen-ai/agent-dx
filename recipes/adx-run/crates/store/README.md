@@ -10,6 +10,8 @@ AgentBinding scope 包含 tenant、template、template_ref、binding_id。templa
 
 AgentBinding 列表使用按 tenant/template/template_ref 分组的有序集合索引。成员是 AgentBinding 记录的完整键，score 固定为 0，按键的字典序分页。创建、元数据更新和最终删除通过同一 Lua 事务维护记录、分组索引与全局恢复索引；Deleting 仍可见。每页最多读取 page_size + 1 条，读取索引和记录也在同一 Lua 脚本内完成，不执行全命名空间 SCAN。索引只派生自产品状态，不作为额外生命周期目录。
 
+模板、版本和别名列表使用同样的索引机制，各有按 tenant 或 tenant/template 分组的有序集合索引：模板列表的索引成员是 `template-sequence` 记录的键，记录值是该模板的最新版本号；版本列表的索引成员是 `template` 记录的键，版本号取自键；别名列表的索引成员是 `alias` 记录的键。发布模板和写入别名时，索引与记录在同一事务中提交。索引不回填：升级前已发布的模板和已写入的别名没有索引项，在下一次发布或写入后才出现在列表中。`Repository::index_page` 只返回索引中的键而不读取记录，版本列表使用它避免加载模板内容。列表按记录键的字典序排列，版本号因此按字符串排序。
+
 schema marker 为 `binding-numbered-versions-v3`，初始化 `SET NX` 后读取确认，不扫描命名空间，不覆盖冲突 marker。旧 marker 拒绝连接；由运维完成版本映射、Binding/索引和序列核对后最后更新 marker，不提供自动迁移或后台修复扫描。迁移工具由独立运维流程管理，不接入本库或服务启动。
 
 `OutcomeUnknown` 可能已经提交。调用方读取原身份，不能换一个 Environment ID 绕过未知结果。Redis 断线后允许重新连接，不能自动重放结果未知的写入。

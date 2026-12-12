@@ -13,6 +13,7 @@ mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
 pub use aliases::RolloutProgress;
+mod listing;
 #[cfg(feature = "test-memory")]
 mod memory;
 mod prewarm;
@@ -61,6 +62,31 @@ impl Index {
     pub fn all_bindings() -> Self {
         Self("all-bindings".into())
     }
+    /// Version-sequence records of one tenant; each record value is the template's latest version.
+    pub fn templates(tenant: &str) -> Result<Self> {
+        adx_agent_core::identifier(tenant, "index scope").map_err(Error::Invalid)?;
+        Ok(Self(format!(
+            "templates:{}",
+            adx_agent_core::encode_key(&[tenant])
+        )))
+    }
+    /// Published version records of one tenant and template.
+    pub fn template_versions(tenant: &str, template: &str) -> Result<Self> {
+        Self::scoped("template-versions", tenant, template)
+    }
+    /// Alias records of one tenant and template.
+    pub fn aliases(tenant: &str, template: &str) -> Result<Self> {
+        Self::scoped("aliases", tenant, template)
+    }
+    fn scoped(name: &str, tenant: &str, template: &str) -> Result<Self> {
+        for value in [tenant, template] {
+            adx_agent_core::identifier(value, "index scope").map_err(Error::Invalid)?;
+        }
+        Ok(Self(format!(
+            "{name}:{}",
+            adx_agent_core::encode_key(&[tenant, template])
+        )))
+    }
     pub(crate) fn snapshot_preparations() -> Self {
         Self("pending-snapshot-preparations".into())
     }
@@ -98,6 +124,17 @@ impl Key {
                 };
                 indexes.push(Index::bindings(parts[0], parts[1], &reference)?);
             }
+        }
+        // Only records written with their complete identity scope maintain a list index.
+        match (kind, parts) {
+            ("template-sequence", [tenant, _]) => indexes.push(Index::templates(tenant)?),
+            ("template", [tenant, template, _]) => {
+                indexes.push(Index::template_versions(tenant, template)?);
+            }
+            ("alias", [tenant, template, _]) => {
+                indexes.push(Index::aliases(tenant, template)?);
+            }
+            _ => {}
         }
         Ok(Self(
             format!("{kind}:{}", adx_agent_core::encode_key(parts)),
@@ -226,6 +263,22 @@ pub trait Repository: Send + Sync {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, Record)>>;
+    /// Exclusive lexicographic cursor returning only the keys of at most `limit` index
+    /// members. No record is read. Repositories that can scan an index without its
+    /// records override this; the default reads and discards them.
+    async fn index_page(
+        &self,
+        index: &Index,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .page(index, after, limit)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
+    }
 }
 
 impl From<Error> for adx_agent_core::error::Error {

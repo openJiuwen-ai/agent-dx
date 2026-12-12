@@ -9,7 +9,9 @@ use adx_agent_core::{
 use std::collections::BTreeMap;
 
 enum CreationStep {
-    Observed(EnvironmentObservation),
+    /// Boxed so that the optional Platform failure record of an observation does not
+    /// size the two lightweight variants.
+    Observed(Box<EnvironmentObservation>),
     Deferred(u64),
     PreviousEnvironmentActive,
 }
@@ -109,7 +111,7 @@ impl Activator {
                     if pre_phase.is_none() {
                         pre_phase = Some(observed.phase);
                     }
-                    return Ok(CreationStep::Observed(observed));
+                    return Ok(CreationStep::Observed(Box::new(observed)));
                 }
                 if attempt.retry_after_unix_ms > adx_agent_core::unix_time_millis() {
                     return Ok(CreationStep::Deferred(attempt.retry_after_unix_ms));
@@ -191,7 +193,7 @@ impl Activator {
                         creation_attempt: attempt.number,
                     })
                     .await
-                    .map(CreationStep::Observed)
+                    .map(|observed| CreationStep::Observed(Box::new(observed)))
             })
             .await
             .map_err(|_| {
@@ -200,7 +202,7 @@ impl Activator {
                 )
             })?;
             match result {
-                Ok(CreationStep::Observed(observed)) => return Ok((observed, pre_phase)),
+                Ok(CreationStep::Observed(observed)) => return Ok((*observed, pre_phase)),
                 Ok(CreationStep::Deferred(retry_after_unix_ms)) => {
                     return Err(Error::CreationDeferred {
                         retry_after_unix_ms,

@@ -24,18 +24,28 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 | --- | --- | --- |
 | `templates/publish` | tenant、不含 version 的 template | 原子分配数字版本，返回完整 TemplateVersion |
 | `templates/get` | tenant、name、version | 查询模板 |
+| `templates/list` | tenant、page_size?、page_token? | 按版本序列索引分页返回 `{templates: [{name, latest_version}], next_page_token}` |
+| `templates/versions` | tenant、template、page_size?、page_token? | 只读取版本索引的键，返回 `{versions, next_page_token}`；模板不存在返回 NotFound |
 | `aliases/get` | tenant、template、alias | 查询最新配置和 revision |
 | `aliases/put` | config、expected_revision? | 校验已发布版本并 CAS 保存完整分布 |
+| `aliases/list` | tenant、template、page_size?、page_token? | 按别名索引分页返回 `{aliases: [{config, revision}], next_page_token}`；模板不存在返回 NotFound |
 | `bindings/get` | scope | 查询产品元数据 |
 | `bindings/view` | scope | Activator 解析版本或别名，返回同一次读取的 `{binding, template}`；尚无 Binding 时 binding 为 null，不创建或激活 Env |
 | `bindings/resolve` | activation（scope、expected_generation?、bypasscache?、parameters?）、service（protocol、port?） | Activator 选择实际版本并在创建前校验服务，返回 `{target, port}`；热命中不读取 Redis/Platform |
 | `bindings/list` | tenant、template、template_ref、page_size?、page_token? | 有界分页查询产品元数据，不访问 Environment |
-| `bindings/activate` | scope、expected_generation?、bypasscache?、parameters? | 热命中续期返回 AgentBinding 绑定；未命中或显式 bypass 时读取 Redis 并查询/创建 Environment |
+| `bindings/activate` | scope、expected_generation?、bypasscache?、parameters?、wait_ready? | 热命中续期返回 AgentBinding 绑定；未命中或显式 bypass 时读取 Redis 并查询/创建 Environment。`wait_ready` 默认 false；为 true 时 Environment 仍在创建中则轮询 Platform，直到可用或接近请求期限，后者返回 NotReady |
+| `bindings/status` | scope | 从 Redis 读取 Binding 并查询 Platform，返回 `{binding, runtime_phase, ready, failure}`；不创建或唤醒 Environment |
+| `bindings/pause` | scope、timeout_seconds? | 调用 `Environment::pause` 后返回 `{binding, runtime_phase, ready, failure}`。Binding 正在删除或存在 secondary 时返回 Conflict，不调用 Platform；已经是 Paused 时直接返回 |
+| `bindings/resume` | scope | 调用 `Environment::resume`，Platform 提交 Running 后返回 `{binding, runtime_phase, ready, failure}`；已经是 Running 时直接返回，不调用 Platform |
 | `bindings/delete` | scope | 平台确认删除或明确返回 NotFound 后条件清理元数据 |
 
 仅可信服务可传入租户 scope；公网租户认证在 Gateway 完成。端点不持有用户流量，不限制 HTTP/WS/SSH 并发。`x-adx-deadline-ms` 传递入口绝对期限，创建 Environment 时以剩余期限限制 API Server HTTP 等待。API Server 当前不接受此绝对期限：`createTimeoutSeconds` 使用固定配置，使相同创建操作的重试请求体保持一致；后端可能继续运行到自己的期限。参与调用的主机需要同步时钟。写入响应超时不表示拒绝，调用方复用原身份查询或重试。
 
 列表默认每页 50 条，最多 100 条，返回 `bindings` 和 `next_page_token`。分页 token 绑定租户、模板及 template_ref，非法参数或跨范围 token 返回 Invalid；模板不存在返回 NotFound。列表包含 Deleting 元数据，不表示平台运行状态，并发更新期间不提供快照。删除完成后的独立回源请求可重建同名 AgentBinding；回源发现 Deleting 返回 Conflict。其他副本的热缓存允许短暂陈旧，删除中的并发请求可能成功或失败。
+
+`templates/list`、`templates/versions` 和 `aliases/list` 使用同样的分页参数，token 绑定租户，后两者还绑定模板。三个列表按派生索引分页，索引在发布模板或写入别名的同一事务中维护，不回填升级前已有的记录，见 [状态存储](../crates/store/README.md)。版本号按记录键的字符串顺序排列。
+
+`bindings/status`、`bindings/pause` 和 `bindings/resume` 每次都从 Redis 读取权威 Binding，不使用激活缓存；运行状态每次向 Platform 查询，Activator 不保存它，也不做后台恢复。`runtime_phase` 为 null 表示 Platform 当前没有该 Environment 的记录，包括已删除的 Environment。暂停的 `timeout_seconds` 依次取请求值、模板 `lifecycle.pause.timeout_seconds`、300 秒，它加上 15 秒的发布等待必须落在请求剩余时间内。请求值放不下时返回 Invalid，不调用 Platform。由模板或默认值得到的值只是检查点时间的上限，放不下时 Activator 把它缩小到请求剩余时间减 15 秒；剩余时间不足 16 秒时返回 Invalid。Platform 拒绝暂停时 Activator 重新查询一次，已经是 Paused 则按成功处理。暂停或恢复没有得到确定结果时返回 OutcomeUnknown，Binding 身份不变。
 
 同一次 HTTP/WS 用户请求在 Gateway 内部重试时，携带首次选定的 `expected_generation` 和 `bypasscache: true`。元数据已删除或属于新 generation 时返回 Conflict，不重新创建或转到另一次生命周期；`expected_generation` 不属于用户的调用参数。
 
@@ -78,8 +88,10 @@ incarnation 在进程生命周期内保持稳定：初始化重试复用同一�
 ## Environment HTTP 适配契约
 
 - 创建：`POST /api/environment/v1/environments`，将 `adx-<generation>` 拆为 namespace/name，保留镜像、隔离 runtime、资源、业务 env、模板 service 端口、渲染后的 mounts、模板 lifecycle、`init_timeout_seconds`、`readiness_probe` 和 `inheritEntrypoint=true`。Activator 将模板和部署出站规则合并到 `network`。模板 readiness 支持 HTTP、TCP 或 exec 单动作，Activator 映射为公共 Environment 的 `readinessProbe`；runtime profile 由 API Server 注入。显式启动覆盖与保留环境变量在提交前拒绝。
-- 查询：`GET /api/instances?instance_id=<id>`，检查单条记录的 ID，Running 才标记 ready。没有返回的 runtime ID 不合成；404 表示当前不可见，不能确认已删除。
+- 查询：`GET /api/instances?instance_id=<id>`，检查单条记录的 ID，Running 才标记 ready。记录中的 `failure` 原样转换为 `RuntimeFailure` 保留在观察结果中；该字段存在但无法解析时返回 Unavailable，不忽略。没有返回的 runtime ID 不合成；404 表示当前不可见，不能确认已删除。
 - 删除：`DELETE /api/environment/v1/environments/<id>`，API Server 确认成功返回 Deleted；明确 HTTP 404 返回 NotFound，Activator 对这两种结果均按 generation 条件清理 Binding 及其 parameters。断连、超时或不完整响应保留 OutcomeUnknown，不清理绑定。
+- 暂停：`POST /api/environment/v1/environments/<id>/pause`，只提交检查点捕获预算。请求头 `x-adx-request-id` 以 `pause-activator-` 加由租户和 Environment ID 计算的哈希开头。显式暂停（`bindings/pause`）在后面附加一个每次请求新生成的后缀：Platform 只接受一个操作 ID 对应的一次状态变化，Environment 恢复之后再次暂停如果沿用之前的 ID，请求会被拒绝。API Server 返回 Paused 后才算成功；HTTP 409 映射 Conflict，400 映射 Invalid，其余失败和不可读的响应为 OutcomeUnknown。
+- 恢复：`POST /api/environment/v1/environments/<id>/resume`，请求头 `x-adx-request-id` 为 `resume-activator-` 加同样的哈希。API Server 同步等待 Running 提交后返回，返回的 Environment ID 一致且状态为 `running` 才算成功，否则为 OutcomeUnknown。HTTP 404 和 409 映射 Conflict，400 映射 Invalid，501 映射 Unsupported，401 和 403 表示上游鉴权不可用。
 - 删除使用由动作、tenant 和 Environment ID 确定的 `X-Request-Id`；创建还包含持久化的尝试序号，仅在确定分配前取消，或 CREATE 明确终态且再次确认 Env 不存在后推进；同一组 Activator 副本须使用一致的创建规格、网络配置与 `request_timeout_seconds`，未完成操作期间改变请求体会被 API Server 的幂等校验拒绝。禁止重定向及自动重放。HTTP 400/409 映射 Invalid/Conflict，查询 403 映射 NotFound；创建/删除 403 和所有 401 表示上游鉴权不可用，不触发删除收尾。读响应丢失为 Unavailable，写响应丢失为 OutcomeUnknown。
 
 旧配置中的 `ADX_ENVIRONMENT_SERVICE_TOKEN` 已移除；Activator 默认使用 `ADX_ACTIVATOR_SERVICE_TOKEN` 通过 `x-adx-agent-authorization` + `x-adx-tenant` 委托调用 API Server 管理地址（也可选配 `environment_api_key_envs` 显式按租户指定 Key）。Ingress 不再提供 `/api/environment/v2/instances`。
@@ -128,6 +140,8 @@ incarnation 在进程生命周期内保持稳定：初始化重试复用同一�
 ## 休眠实例的解析
 
 模板 `lifecycle` 的空闲窗口、暂停保留期、超时和存储设置映射到 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`。默认策略不额外写入请求字段。生命周期状态只作为平台观察值，不持久化到 `AgentBinding`。暂停相关状态返回稳定的目标身份，`ready` 仍为 `false`。业务请求通过鉴权后，由网关发起 `EnsureRunning` 唤醒环境。缓存命中、缓存未命中和显式绕过缓存时均使用这一流程。[自动暂停与按需恢复](../reference.md#自动暂停与按需恢复)
+
+`bindings/status`、`bindings/pause` 和 `bindings/resume` 由请求触发，经 `Environment` 接口的 `pause` 和 `resume` 访问 Platform。`Environment::resume` 默认返回 `Unsupported`，HTTP 适配器调用 Platform 的恢复接口。Activator 仍不实现恢复控制器，不在后台轮询或恢复 Environment。
 
 激活请求的 parameters 为原始 URL 表单字节，由共享激活流程仅在 Binding 缺失时解析。已有 Binding 完全忽略输入；并发创建复用成功落库的参数。Template.env 与 mounts.host_path 使用持久化参数渲染。参数当前明文存储，无独立 prepare 或模型专用 launch 配置。
 

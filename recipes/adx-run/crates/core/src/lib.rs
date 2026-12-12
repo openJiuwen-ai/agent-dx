@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activator;
 pub mod cache;
+pub mod capabilities;
 pub mod environment;
 pub mod error;
 pub mod lifecycle;
@@ -63,6 +64,26 @@ fn hex_key(bytes: Vec<u8>) -> String {
         write!(encoded, "{byte:02x}").expect("write to String");
     }
     encoded
+}
+
+/// Inverse of [`encode_key`]: the record parts of one encoded key.
+pub fn decode_key(key: &str) -> Result<Vec<String>, String> {
+    let invalid = || "invalid encoded key".to_owned();
+    if !key.len().is_multiple_of(2) {
+        return Err(invalid());
+    }
+    let bytes = key
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            if !pair.iter().all(u8::is_ascii_hexdigit) {
+                return Err(invalid());
+            }
+            u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| invalid())?, 16)
+                .map_err(|_| invalid())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

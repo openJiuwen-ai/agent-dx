@@ -89,6 +89,50 @@ pub trait Control: Send + Sync {
         self.activate_with_cache(ctx, scope, expected_generation, bypass_cache)
             .await
     }
+    /// Explicit activation. An existing Binding is returned unchanged and ignores the raw
+    /// input. The default serves requests that do not wait; waiting needs the Activator.
+    async fn activate_binding(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+        parameters: Option<&[u8]>,
+        wait_ready: bool,
+    ) -> Result<Target> {
+        if wait_ready {
+            return Err(Error::Unsupported("waiting activation unavailable".into()));
+        }
+        self.activate_with_parameters(ctx, scope, None, false, parameters)
+            .await
+    }
+    /// Binding plus the Platform state of its current Environment; no side effects.
+    async fn binding_status(&self, _ctx: &RequestContext, _scope: &Scope) -> Result<BindingStatus> {
+        Err(Error::Unsupported("Binding status unavailable".into()))
+    }
+    async fn pause(&self, _ctx: &RequestContext, _request: &PauseRequest) -> Result<BindingStatus> {
+        Err(Error::Unsupported("Binding pause unavailable".into()))
+    }
+    async fn resume(&self, _ctx: &RequestContext, _scope: &Scope) -> Result<BindingStatus> {
+        Err(Error::Unsupported("Binding resume unavailable".into()))
+    }
+    async fn list_templates(
+        &self,
+        _ctx: &RequestContext,
+        _query: &TemplateList,
+    ) -> Result<TemplatePage> {
+        Err(Error::Unsupported("template listing unavailable".into()))
+    }
+    async fn list_versions(
+        &self,
+        _ctx: &RequestContext,
+        _query: &VersionList,
+    ) -> Result<VersionPage> {
+        Err(Error::Unsupported(
+            "template version listing unavailable".into(),
+        ))
+    }
+    async fn list_aliases(&self, _ctx: &RequestContext, _query: &AliasList) -> Result<AliasPage> {
+        Err(Error::Unsupported("alias listing unavailable".into()))
+    }
     /// Admission-readiness signal: true once this control's own startup work
     /// (e.g. the first membership discovery read) has completed. This is an
     /// initialization latch only — later transient failures never flip it
@@ -415,6 +459,60 @@ impl Control for ActivatorClient {
         )
         .await
     }
+    async fn activate_binding(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+        parameters: Option<&[u8]>,
+        wait_ready: bool,
+    ) -> Result<Target> {
+        self.request(
+            ctx,
+            "bindings/activate",
+            &ActivationRequest {
+                scope: scope.clone(),
+                expected_generation: None,
+                bypass_cache: false,
+                parameters: parameters.map(<[u8]>::to_vec),
+                reuse_subject_binding: false,
+                wait_ready,
+            },
+            true,
+            Some(scope),
+        )
+        .await
+    }
+    async fn binding_status(&self, ctx: &RequestContext, scope: &Scope) -> Result<BindingStatus> {
+        self.status_request(ctx, "bindings/status", scope, false)
+            .await
+    }
+    async fn pause(&self, ctx: &RequestContext, request: &PauseRequest) -> Result<BindingStatus> {
+        self.request(ctx, "bindings/pause", request, true, Some(&request.scope))
+            .await
+    }
+    async fn resume(&self, ctx: &RequestContext, scope: &Scope) -> Result<BindingStatus> {
+        self.status_request(ctx, "bindings/resume", scope, true)
+            .await
+    }
+    async fn list_templates(
+        &self,
+        ctx: &RequestContext,
+        query: &TemplateList,
+    ) -> Result<TemplatePage> {
+        self.request(ctx, "templates/list", query, false, None)
+            .await
+    }
+    async fn list_versions(
+        &self,
+        ctx: &RequestContext,
+        query: &VersionList,
+    ) -> Result<VersionPage> {
+        self.request(ctx, "templates/versions", query, false, None)
+            .await
+    }
+    async fn list_aliases(&self, ctx: &RequestContext, query: &AliasList) -> Result<AliasPage> {
+        self.request(ctx, "aliases/list", query, false, None).await
+    }
     fn ready(&self) -> bool {
         self.discovery_synced.load(Ordering::Acquire)
     }
@@ -427,6 +525,26 @@ pub(crate) fn uncertain(writes: bool, message: &str) -> Error {
     }
 }
 impl ActivatorClient {
+    /// One endpoint that addresses a Binding by scope and returns its status.
+    /// `writes` marks lifecycle requests, whose interruption is an unknown outcome.
+    async fn status_request(
+        &self,
+        ctx: &RequestContext,
+        path: &str,
+        scope: &Scope,
+        writes: bool,
+    ) -> Result<BindingStatus> {
+        self.request(
+            ctx,
+            path,
+            &ScopeRequest {
+                scope: scope.clone(),
+            },
+            writes,
+            Some(scope),
+        )
+        .await
+    }
     pub async fn publish(
         &self,
         ctx: &RequestContext,
@@ -534,6 +652,7 @@ impl ActivatorClient {
                 bypass_cache,
                 parameters: parameters.map(<[u8]>::to_vec),
                 reuse_subject_binding: false,
+                wait_ready: false,
             },
             true,
             Some(scope),

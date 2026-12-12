@@ -218,6 +218,106 @@ impl ManagedService {
         self.control.delete_binding(ctx, scope).await
     }
 
+    /// Explicit activation of one Binding. A missing Binding is created with the raw
+    /// initialization input; an existing Binding is returned unchanged and ignores it.
+    /// The returned target is validated against the requested scope before use.
+    pub async fn activate(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+        parameters: Option<&mounts::Parameters>,
+        wait_ready: bool,
+    ) -> Result<Target> {
+        scope.validate().map_err(Error::Invalid)?;
+        let parameters = parameters.map(adx_agent_core::parameters::encode);
+        let target = ctx
+            .run(
+                self.control
+                    .activate_binding(ctx, scope, parameters.as_deref(), wait_ready),
+            )
+            .await?;
+        if target.binding.scope != *scope
+            || target.binding.phase != BindingPhase::Active
+            || target.binding.generation.is_empty()
+            || target.binding.current.environment_id.is_empty()
+        {
+            return Err(Error::Unavailable(
+                "Activator target identity mismatch".into(),
+            ));
+        }
+        Ok(target)
+    }
+
+    /// Binding together with the Platform state of its current Environment.
+    pub async fn binding_status(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+    ) -> Result<activator::BindingStatus> {
+        scope.validate().map_err(Error::Invalid)?;
+        let status = ctx.run(self.control.binding_status(ctx, scope)).await?;
+        Self::check_status_scope(scope, &status)?;
+        Ok(status)
+    }
+
+    /// Pause the current Environment; the Binding identity is unchanged.
+    pub async fn pause(
+        &self,
+        ctx: &RequestContext,
+        request: &activator::PauseRequest,
+    ) -> Result<activator::BindingStatus> {
+        request.scope.validate().map_err(Error::Invalid)?;
+        let status = ctx.run(self.control.pause(ctx, request)).await?;
+        Self::check_status_scope(&request.scope, &status)?;
+        Ok(status)
+    }
+
+    /// Resume the current Environment; returns after Platform reports it Running.
+    pub async fn resume(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+    ) -> Result<activator::BindingStatus> {
+        scope.validate().map_err(Error::Invalid)?;
+        let status = ctx.run(self.control.resume(ctx, scope)).await?;
+        Self::check_status_scope(scope, &status)?;
+        Ok(status)
+    }
+
+    fn check_status_scope(scope: &Scope, status: &activator::BindingStatus) -> Result<()> {
+        if status.binding.scope != *scope {
+            return Err(Error::Unavailable(
+                "Activator returned another AgentBinding".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn list_templates(
+        &self,
+        ctx: &RequestContext,
+        query: &activator::TemplateList,
+    ) -> Result<activator::TemplatePage> {
+        query.validate().map_err(Error::Invalid)?;
+        self.control.list_templates(ctx, query).await
+    }
+    pub async fn list_versions(
+        &self,
+        ctx: &RequestContext,
+        query: &activator::VersionList,
+    ) -> Result<activator::VersionPage> {
+        query.validate().map_err(Error::Invalid)?;
+        self.control.list_versions(ctx, query).await
+    }
+    pub async fn list_aliases(
+        &self,
+        ctx: &RequestContext,
+        query: &activator::AliasList,
+    ) -> Result<activator::AliasPage> {
+        query.validate().map_err(Error::Invalid)?;
+        self.control.list_aliases(ctx, query).await
+    }
+
     /// Each request validates the service; the Activator may reuse a cached AgentBinding binding.
     pub async fn resolve(
         &self,
@@ -334,6 +434,7 @@ impl ManagedService {
                 bypass_cache: input.bypass_cache,
                 parameters: input.parameters.map(<[u8]>::to_vec),
                 reuse_subject_binding: input.reuse_subject_binding,
+                wait_ready: false,
             },
             service: activator::ServiceSelector { protocol, port },
         };

@@ -50,6 +50,7 @@ pub(crate) fn observation(
         phase,
         runtime_id: None,
         message: None,
+        failure: None,
     }
 }
 pub fn validate_timeout(timeout: Duration) -> Result<(), EnvironmentError> {
@@ -305,18 +306,44 @@ pub(crate) fn observed(
             ));
         }
     };
-    Ok(observation(tenant, id, phase))
+    // The failure is Platform-owned evidence. A present field that cannot be decoded is
+    // reported instead of dropped: guessing its shape would hide the real cause.
+    let failure = if row.get("failure").is_none_or(Value::is_null) {
+        None
+    } else {
+        Some(serde_json::from_value(row["failure"].clone()).map_err(|_| {
+            EnvironmentError::Unavailable("invalid API Server instance failure".into())
+        })?)
+    };
+    Ok(EnvironmentObservation {
+        failure,
+        ..observation(tenant, id, phase)
+    })
 }
 
-/// Deterministic pause operation identity for a stable tenant/id. The `pause-` prefix
-/// satisfies the Platform `x-adx-request-id` lifecycle contract; the hash makes retries
-/// replay the authoritative result instead of conflicting with a prior pause.
-pub fn pause_operation_id(tenant: &str, id: &str) -> Result<String, EnvironmentError> {
+/// Deterministic lifecycle operation identity for a stable tenant/id. The `<action>-`
+/// prefix satisfies the Platform `x-adx-request-id` lifecycle contract; the hash makes
+/// retries replay the authoritative result instead of conflicting with a prior request.
+fn lifecycle_operation_id(
+    action: &str,
+    tenant: &str,
+    id: &str,
+) -> Result<String, EnvironmentError> {
     validate_identity(tenant)?;
     validate_identity(id)?;
     let identity = serde_json::to_vec(&(tenant, id))
         .map_err(|_| EnvironmentError::Invalid("invalid Environment identity".into()))?;
-    Ok(format!("pause-activator-{:x}", Sha256::digest(identity)))
+    Ok(format!("{action}-activator-{:x}", Sha256::digest(identity)))
+}
+
+pub fn pause_operation_id(tenant: &str, id: &str) -> Result<String, EnvironmentError> {
+    lifecycle_operation_id("pause", tenant, id)
+}
+
+/// Identity of the explicit resume request. A resumed Environment resumes under the same
+/// ID on every call, so Platform can merge concurrent requests.
+pub fn resume_operation_id(tenant: &str, id: &str) -> Result<String, EnvironmentError> {
+    lifecycle_operation_id("resume", tenant, id)
 }
 
 pub(crate) fn pause_attempt_operation_id(
@@ -329,6 +356,20 @@ pub(crate) fn pause_attempt_operation_id(
         Some(attempt) => format!("{id}-a{attempt}"),
         None => id,
     })
+}
+
+/// Identity of one explicit pause request.
+///
+/// The platform accepts an operation identity for a single state transition: once the
+/// Environment left the paused state, a pause that repeats an earlier identity is
+/// rejected. Every explicit pause therefore carries a new suffix. A retry of a finished
+/// pause does not reach the platform, because the caller observes the paused state first.
+pub fn pause_unique_operation_id(tenant: &str, id: &str) -> Result<String, EnvironmentError> {
+    Ok(format!(
+        "{}-{}",
+        pause_operation_id(tenant, id)?,
+        uuid::Uuid::new_v4()
+    ))
 }
 
 /// Time after capture for checkpoint and Paused publication to settle.
@@ -370,6 +411,21 @@ pub fn paused(
         ));
     }
     Ok(observation(tenant, id, EnvironmentPhase::Paused))
+}
+
+/// Validate a durable Running response. The Platform acknowledges resume only after it
+/// commits Running, so a mismatched identity or other state is an unknown outcome.
+pub fn resumed(
+    tenant: &str,
+    id: &str,
+    value: &Value,
+) -> Result<EnvironmentObservation, EnvironmentError> {
+    if value["environmentId"] != id || value["state"] != "running" {
+        return Err(EnvironmentError::OutcomeUnknown(
+            "invalid API Server resume response".into(),
+        ));
+    }
+    Ok(observation(tenant, id, EnvironmentPhase::Running))
 }
 
 pub(crate) fn validate_platform_egress(

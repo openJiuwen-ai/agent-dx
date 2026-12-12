@@ -116,6 +116,11 @@ end
 return result
 "#;
 
+// Key-only scan: the caller needs the index order, not the record bodies.
+const INDEX_PAGE: &str = r#"
+return redis.call('ZRANGEBYLEX', KEYS[1], ARGV[1], '+', 'LIMIT', 0, ARGV[2])
+"#;
+
 struct ConnectionState {
     generation: u64,
     connection: Option<MultiplexedConnection>,
@@ -346,6 +351,30 @@ impl Repository for RedisRepository {
                 let record =
                     serde_json::from_str(&pair[1]).map_err(|e| Error::Corrupt(e.to_string()))?;
                 Ok((key.to_owned(), record))
+            })
+            .collect()
+    }
+    async fn index_page(
+        &self,
+        index: &Index,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(INDEX_PAGE)
+            .arg(1)
+            .arg(format!("{}{}", self.prefix, index.0))
+            .arg(after.map_or_else(|| "-".to_owned(), |v| format!("({}{v}", self.prefix)))
+            .arg(limit);
+        let members: Vec<String> = self.execute(command, false).await?;
+        members
+            .iter()
+            .map(|member| {
+                member
+                    .strip_prefix(&self.prefix)
+                    .map(str::to_owned)
+                    .ok_or_else(|| Error::Corrupt("invalid AgentBinding index member".into()))
             })
             .collect()
     }

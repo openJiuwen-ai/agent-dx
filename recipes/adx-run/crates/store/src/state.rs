@@ -6,7 +6,6 @@ use adx_agent_core::{
     environment::ExecutionSpec, limits, AgentBinding, BindingPhase, Scope, TemplateDraft,
     TemplateVersion,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
@@ -52,10 +51,11 @@ impl PublishedTemplate {
     }
 }
 
+/// Opaque listing cursor. `scope` identifies the listed tenant, template and record kind.
 #[derive(Serialize, Deserialize)]
-struct PageCursor {
-    scope: [String; 3],
-    after: String,
+pub(super) struct PageCursor {
+    pub(super) scope: Vec<String>,
+    pub(super) after: String,
 }
 
 #[derive(Clone)]
@@ -321,46 +321,21 @@ impl AgentState {
                 query.template_ref.name()
             ),
         ];
-        let after = query
-            .page_token
-            .as_ref()
-            .map(|raw| {
-                let bytes = URL_SAFE_NO_PAD
-                    .decode(raw)
-                    .map_err(|_| Error::Invalid("invalid page token".into()))?;
-                let token: PageCursor = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Invalid("invalid page token".into()))?;
-                if token.scope != scope || !token.after.starts_with("binding:") {
-                    return Err(Error::Invalid(
-                        "page token does not match query scope".into(),
-                    ));
-                }
-                Ok(token.after)
-            })
-            .transpose()?;
-        let mut records = self
+        let after = crate::listing::cursor_after(query.page_token.as_deref(), &scope, "binding:")?;
+        let records = self
             .store
             .page(&index, after.as_deref(), query.page_size + 1)
             .await?;
-        let has_next = records.len() > query.page_size;
-        records.truncate(query.page_size);
-        let next_page_token = if has_next {
+        let next_page_token = crate::listing::following_page(
+            &scope,
+            records.len() > query.page_size,
             records
-                .last()
-                .map(|(key, _)| {
-                    serde_json::to_vec(&PageCursor {
-                        scope,
-                        after: key.clone(),
-                    })
-                    .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
-                    .map_err(|e| Error::Invalid(e.to_string()))
-                })
-                .transpose()?
-        } else {
-            None
-        };
+                .get(query.page_size - 1)
+                .map(|(key, _)| key.as_str()),
+        )?;
         let bindings = records
             .into_iter()
+            .take(query.page_size)
             .map(|(key, record)| {
                 let value: AgentBinding = record.decode()?;
                 if value.scope.tenant != query.tenant

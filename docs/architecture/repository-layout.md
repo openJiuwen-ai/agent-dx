@@ -157,6 +157,8 @@ Proxy 首次启动关闭 Environment 准入，adxlet 完成权威对账与全量
 
 通用 HTTP/WS 接入的 `X-ADX-Parameters` 使用 URL 表单编码。Ingress 将原始字节交给共享解析/激活流程，只有 Binding 不存在时才解析、校验并原子保存参数；已有 Binding 忽略新输入，包括格式错误。并发首次访问复用成功落库的 Binding。Template.env 和 mounts.host_path 使用持久化参数渲染，挂载参数仍受路径约束；Binding 参数当前明文保存。业务网关在首次请求时通过该过程提供模板参数。`adx-run-ingress` 使用配置的固定租户，或者在启用 Key 鉴权时验证 `X-ADX-AUTH`。Ingress 剥离平台凭据及参数 Header，并通过共享数据面把业务 `Authorization` 和剩余 query 原样传给 Harness。
 
+Binding 也可以由 Agent v2 的 `activate` 显式创建，参数放在 JSON 请求体中，生效规则与请求头方式相同。`status`、`pause`、`resume` 每次从 Redis 读取 Binding 并通过 Environment 能力接口查询或操作 Platform，Agent 不保存运行状态。`/agent/files` 和 `/agent/exec` 按 Binding 定位 Environment，只放行白名单内的 Execd 路径，由共享 Ingress 注入 Execd token；Ingress 为此移除调用方的 `Authorization`。接口说明见 [adx-run 接口与配置参考](../../recipes/adx-run/reference.md)。
+
 模板发布定义不携带版本号；Agent 用同一持久化 CAS 事务推进 tenant/template 序列并保存数字版本快照。统一 template URN 中的纯数字 reference 选择版本，非数字 reference 选择 Alias；Binding ID 独立放在 HTTP/WS 的 `X-ADX-Binding-Id` Header 或 SSH 的 `binding_id` 路由选项。内部 Scope 继续保存显式类型。Orbit 入口配置 `template_ref` 字符串并复用此解析，用户和 workspace 身份不变；其模板通过受管 Volume 挂载原目录。已有字符串模板转成同名 Alias 由独立的人工运维流程完成，不在运行时自动迁移。
 
 ## 协议与持久化

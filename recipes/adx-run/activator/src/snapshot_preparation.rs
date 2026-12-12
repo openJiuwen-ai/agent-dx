@@ -357,6 +357,7 @@ mod tests {
                 ready: true,
                 runtime_id: None,
                 message: None,
+                failure: None,
             })
         }
 

@@ -66,6 +66,7 @@ impl Environment for Platform {
             ready: true,
             runtime_id: None,
             message: None,
+            failure: None,
         };
         self.records
             .lock()
@@ -99,6 +100,7 @@ impl Environment for Platform {
             ready: false,
             runtime_id: None,
             message: None,
+            failure: None,
         })
     }
 }
@@ -333,6 +335,7 @@ async fn not_ready_binding_is_not_cached_and_can_become_ready() {
             ready: false,
             runtime_id: None,
             message: None,
+            failure: None,
         },
     );
     let service = Activator::new(state, platform.clone());
