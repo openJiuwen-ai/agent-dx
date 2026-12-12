@@ -110,6 +110,9 @@ experimental_ownerfs_workspace_bind = false
 # skipped with a warning. ON by default.
 # ownerfs_adopt_on_startup = true
 
+# Preserve O_DIRECT for read-only peer opens on Home (default: false).
+# ownerfs_peer_forward_o_direct = true
+
 # OwnerFs storage root (workspace directories plus the private catalog and
 # trash). Defaults to <data_dir>/ownerfs. To adopt existing data in place,
 # point it at the parent of those directories, e.g.:

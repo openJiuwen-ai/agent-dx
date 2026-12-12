@@ -227,17 +227,26 @@ impl OwnerFs {
     /// RootManager, and file operations receive only short-lived `RootUse`s.
     #[must_use]
     pub fn new_local(roots: Arc<RootManager>, disk: Arc<LocalFs>) -> Self {
-        Self::new_local_with_native_home_eligibility(roots, disk, None, false)
+        Self::new_local_with_native_home_eligibility(roots, disk, None, false, false)
     }
 
     /// Construct OwnerFs with B-side remote dispatch enabled.
+    ///
+    /// `peer_forward_o_direct` preserves read-only peer opens' `O_DIRECT` on Home.
     #[must_use]
     pub fn new_local_with_remote(
         roots: Arc<RootManager>,
         disk: Arc<LocalFs>,
         remote_factory: Arc<dyn RemoteFilesFactory>,
+        peer_forward_o_direct: bool,
     ) -> Self {
-        Self::new_local_with_native_home_eligibility(roots, disk, Some(remote_factory), false)
+        Self::new_local_with_native_home_eligibility(
+            roots,
+            disk,
+            Some(remote_factory),
+            false,
+            peer_forward_o_direct,
+        )
     }
 
     /// Construct an explicitly native-Home-eligible OwnerFs with remote dispatch.
@@ -251,7 +260,7 @@ impl OwnerFs {
         disk: Arc<LocalFs>,
         remote_factory: Arc<dyn RemoteFilesFactory>,
     ) -> Self {
-        Self::new_local_with_native_home_eligibility(roots, disk, Some(remote_factory), true)
+        Self::new_local_with_native_home_eligibility(roots, disk, Some(remote_factory), true, false)
     }
 
     /// Construct an OwnerFs with a MountManager for multi-workspace bind mount.
@@ -265,6 +274,7 @@ impl OwnerFs {
         disk: Arc<LocalFs>,
         remote_factory: Arc<dyn RemoteFilesFactory>,
         egress_root: PathBuf,
+        peer_forward_o_direct: bool,
     ) -> Self {
         let private_cache = Arc::new(Mutex::new(PrivateFuseCache::with_native_home_eligibility(
             true,
@@ -277,6 +287,7 @@ impl OwnerFs {
                 disk,
                 Some(remote_factory),
                 private_cache.clone(),
+                peer_forward_o_direct,
                 Some(mount_manager.clone()),
             ))),
             private_cache,
@@ -289,6 +300,7 @@ impl OwnerFs {
         disk: Arc<LocalFs>,
         remote_factory: Option<Arc<dyn RemoteFilesFactory>>,
         native_home_eligible: bool,
+        peer_forward_o_direct: bool,
     ) -> Self {
         let private_cache = Arc::new(Mutex::new(PrivateFuseCache::with_native_home_eligibility(
             native_home_eligible,
@@ -300,6 +312,7 @@ impl OwnerFs {
                 disk,
                 remote_factory,
                 private_cache.clone(),
+                peer_forward_o_direct,
                 None,
             ))),
             private_cache,
@@ -321,7 +334,7 @@ impl OwnerFs {
 
     #[cfg(test)]
     fn new_local_native_home_for_tests(roots: Arc<RootManager>, disk: Arc<LocalFs>) -> Self {
-        Self::new_local_with_native_home_eligibility(roots, disk, None, true)
+        Self::new_local_with_native_home_eligibility(roots, disk, None, true, false)
     }
 
     /// The mount owns the notifier. Register it before the peer service starts
@@ -1669,6 +1682,7 @@ struct LocalOwnerFs {
     state: Mutex<OwnerState>,
     locks: Mutex<OwnerLockRegistry>,
     private_cache: Arc<Mutex<PrivateFuseCache>>,
+    peer_forward_o_direct: bool,
     mount_manager: Option<Arc<mount_manager::MountManager>>,
 }
 
@@ -2630,6 +2644,7 @@ impl LocalOwnerFs {
         disk: Arc<LocalFs>,
         remote_factory: Option<Arc<dyn RemoteFilesFactory>>,
         private_cache: Arc<Mutex<PrivateFuseCache>>,
+        peer_forward_o_direct: bool,
         mount_manager: Option<Arc<mount_manager::MountManager>>,
     ) -> Self {
         let mut state = OwnerState::new();
@@ -2657,6 +2672,7 @@ impl LocalOwnerFs {
             state: Mutex::new(state),
             locks: Mutex::new(OwnerLockRegistry::default()),
             private_cache,
+            peer_forward_o_direct,
             mount_manager,
         }
     }
@@ -3105,7 +3121,7 @@ impl LocalOwnerFs {
             self.namespace_parent_attributes(root_use.data_dir(), &parent, expected_parent)?;
         let child = parent.join_component(&name).map_err(Error::from)?;
         let physical = root_use.data_dir().join_path(&child).map_err(Error::from)?;
-        let create_flags = create_open_flags_for_backend(flags) | libc::O_CREAT;
+        let (create_flags, reopen_flags) = peer_create_flags(flags, self.peer_forward_o_direct);
         let created_new = path_missing_before_create(&self.disk, &physical)?;
         if created_new {
             authorize_create_in_directory(ctx, &parent_attributes)?;
@@ -3127,7 +3143,7 @@ impl LocalOwnerFs {
         drop(create_file);
         let file = self
             .disk
-            .open_file(&physical, OpenSpec::new(flags & !libc::O_CREAT, 0))
+            .open_file(&physical, OpenSpec::new(reopen_flags, 0))
             .map_err(Error::from)?;
         let reopened_identity = identity_from_metadata(&file.metadata().map_err(Error::from)?)?;
         if reopened_identity != created_identity {
@@ -3863,7 +3879,7 @@ impl LocalOwnerFs {
             .data_dir()
             .join_path(&relative)
             .map_err(Error::from)?;
-        let open_flags = flags & !libc::O_TRUNC;
+        let open_flags = peer_open_flags(flags, self.peer_forward_o_direct);
         let file = self
             .disk
             .open_file(&physical, OpenSpec::new(open_flags, 0))
@@ -8519,6 +8535,23 @@ impl WriteSyncMode {
     }
 }
 
+/// Peer OPEN and CREATE reopen flags. Apply `O_TRUNC` after the identity check.
+fn peer_open_flags(flags: i32, forward_o_direct: bool) -> i32 {
+    let flags = flags & !libc::O_TRUNC;
+    if !forward_o_direct && flags & libc::O_ACCMODE == libc::O_RDONLY {
+        flags & !libc::O_DIRECT
+    } else {
+        flags
+    }
+}
+
+fn peer_create_flags(flags: i32, forward_o_direct: bool) -> (i32, i32) {
+    // Decide O_DIRECT before the backend upgrades a read-only create to O_WRONLY.
+    let reopen = peer_open_flags(flags & !libc::O_CREAT, forward_o_direct);
+    let create = create_open_flags_for_backend(reopen) | libc::O_CREAT | (flags & libc::O_TRUNC);
+    (create, reopen)
+}
+
 fn write_sync_mode_from_flags(flags: i32) -> WriteSyncMode {
     if flags & libc::O_SYNC == libc::O_SYNC {
         WriteSyncMode::Full
@@ -10231,7 +10264,7 @@ mod tests {
         let factory = Arc::new(StaticRemoteFactory {
             files: remote.clone(),
         });
-        let fs = OwnerFs::new_local_with_remote(roots, disk, factory);
+        let fs = OwnerFs::new_local_with_remote(roots, disk, factory, false);
         let ctx = test_context_for_path(temp.path());
         (temp, fs, ctx, meta, remote, root_id)
     }
@@ -10803,6 +10836,53 @@ mod tests {
             .is_err()
         );
         fs.release(&ctx, file.handle).unwrap();
+    }
+
+    #[test]
+    fn peer_open_keeps_o_direct_only_for_writable_handles() {
+        let read_only = libc::O_RDONLY | libc::O_DIRECT | libc::O_TRUNC;
+        assert_eq!(peer_open_flags(read_only, false), libc::O_RDONLY);
+        for access in [libc::O_WRONLY, libc::O_RDWR] {
+            assert_eq!(
+                peer_open_flags(access | libc::O_DIRECT | libc::O_TRUNC, false),
+                access | libc::O_DIRECT
+            );
+        }
+        assert_eq!(
+            peer_open_flags(libc::O_RDONLY | libc::O_NOATIME, false),
+            libc::O_RDONLY | libc::O_NOATIME
+        );
+    }
+
+    #[test]
+    fn peer_create_applies_o_direct_policy_to_both_opens() {
+        for (access, forward, create_access, direct) in [
+            (libc::O_RDONLY, false, libc::O_WRONLY, 0),
+            (libc::O_RDONLY, true, libc::O_WRONLY, libc::O_DIRECT),
+            (libc::O_WRONLY, false, libc::O_WRONLY, libc::O_DIRECT),
+            (libc::O_RDWR, false, libc::O_RDWR, libc::O_DIRECT),
+        ] {
+            let flags = access | libc::O_DIRECT | libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC;
+            let (create, reopen) = peer_create_flags(flags, forward);
+            assert_eq!(
+                create,
+                create_access | direct | libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC
+            );
+            assert_eq!(reopen, access | direct | libc::O_EXCL);
+        }
+    }
+
+    #[test]
+    fn peer_open_forwards_read_only_o_direct_when_configured() {
+        let read_only = libc::O_RDONLY | libc::O_DIRECT | libc::O_TRUNC;
+        assert_eq!(
+            peer_open_flags(read_only, true),
+            libc::O_RDONLY | libc::O_DIRECT
+        );
+        assert_eq!(
+            peer_open_flags(libc::O_WRONLY | libc::O_DIRECT, true),
+            libc::O_WRONLY | libc::O_DIRECT
+        );
     }
 
     fn test_grant(root_id: RootId) -> RootGrant {
@@ -16519,6 +16599,141 @@ mod tests {
             baseline,
             "closes must drop the real fds"
         );
+    }
+
+    #[test]
+    fn peer_create_reopens_read_only_o_direct_buffered() {
+        let (temp, fs, ctx, root, binding) = pf1_fixture();
+        let access = pf1_peer(&fs, &binding);
+        let local = fs.require_local().unwrap();
+        let parent = local.record(root.inode.value).unwrap();
+        let created = local
+            .peer_create_with_options(
+                &ctx,
+                "node-b",
+                &access,
+                OsStr::new("created"),
+                libc::O_RDONLY | libc::O_DIRECT,
+                0o600,
+                &parent.identity,
+                OpenOptions::default(),
+            )
+            .unwrap();
+        let root_use = local
+            .roots
+            .enter_root(&binding.root_id, RootRight::Write)
+            .unwrap();
+        let path = temp
+            .path()
+            .join(root_use.data_dir().as_path())
+            .join("created");
+        std::fs::write(path, b"ab").unwrap();
+        let mut buf = [0];
+        let read = local
+            .peer_read("node-b", &access, &created.file, 1, &mut buf)
+            .unwrap();
+        assert_eq!(read, 1);
+        assert_eq!(&buf, b"b");
+        local.peer_release("node-b", &access, created.file).unwrap();
+    }
+
+    fn open_peer_o_direct_reader(
+        fs: &OwnerFs,
+        ctx: &RequestContext,
+        root: &Entry,
+        access: &PresentedRootAccess,
+    ) -> (OwnerFsPeerExecutor, files::RemoteFile) {
+        let created = pf1_file(fs, ctx, root, libc::O_RDWR);
+        let data = [0xAA; OPEN_PREFETCH_LIMIT as usize];
+        assert_eq!(fs.write(ctx, created.handle, 0, &data).unwrap(), data.len());
+        fs.release(ctx, created.handle).unwrap();
+
+        let executor = fs.peer_executor().unwrap();
+        let (reader, _, prefetched_data) = executor
+            .open(
+                "node-b",
+                access,
+                OsStr::new("file"),
+                libc::O_RDONLY | libc::O_DIRECT,
+                None,
+            )
+            .unwrap();
+        assert!(prefetched_data.is_none());
+        (executor, rpc_file(access, &reader.handle))
+    }
+
+    #[test]
+    fn peer_open_buffers_o_direct_reads_without_prefetch() {
+        let (_temp, fs, ctx, root, binding) = pf1_fixture();
+        let access = pf1_peer(&fs, &binding);
+        let (executor, reader) = open_peer_o_direct_reader(&fs, &ctx, &root, &access);
+        let mut observed = [0u8; 1];
+        executor
+            .read("node-b", &access, &reader, 1, &mut observed)
+            .unwrap();
+        assert_eq!(observed, [0xAA]);
+        executor.release("node-b", &access, reader).unwrap();
+    }
+
+    #[test]
+    fn o_direct_write_is_visible_to_a_buffered_peer_read() {
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+        let (temp, fs, ctx, root, binding) = pf1_fixture();
+        let probe = tempfile::NamedTempFile::new_in(temp.path()).unwrap();
+        let direct = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(probe.path())
+        {
+            Ok(file) => file,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                eprintln!("skipping direct write: O_DIRECT open failed: {e}");
+                return;
+            }
+            Err(e) => panic!("O_DIRECT open failed: {e}"),
+        };
+        match direct.write_at(&[0], 1) {
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                eprintln!("skipping direct write: {e}");
+                return;
+            }
+            Ok(_) => {
+                eprintln!("skipping direct write: filesystem accepts unaligned O_DIRECT writes");
+                return;
+            }
+            Err(e) => panic!("O_DIRECT write probe failed: {e}"),
+        }
+
+        let access = pf1_peer(&fs, &binding);
+        let (executor, reader) = open_peer_o_direct_reader(&fs, &ctx, &root, &access);
+        let (writer, _, _) = executor
+            .open(
+                "node-b",
+                &access,
+                OsStr::new("file"),
+                libc::O_RDWR | libc::O_DIRECT,
+                None,
+            )
+            .unwrap();
+        let writer = rpc_file(&access, &writer.handle);
+        #[repr(align(4096))]
+        struct AlignedBlock([u8; 4096]);
+        let payload = AlignedBlock([0xBB; 4096]);
+        let written = executor
+            .write("node-b", &access, &writer, 0, &payload.0)
+            .unwrap();
+        assert_eq!(written, payload.0.len());
+
+        let mut observed = [0u8; 4096];
+        executor
+            .read("node-b", &access, &reader, 0, &mut observed)
+            .unwrap();
+        assert_eq!(observed, payload.0);
+        executor.release("node-b", &access, writer).unwrap();
+        executor.release("node-b", &access, reader).unwrap();
     }
 
     #[test]
