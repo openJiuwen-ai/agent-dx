@@ -263,6 +263,7 @@ async fn handle_conn(
     sock: &mut tokio::net::TcpStream,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    sock.set_nodelay(true)?;
     loop {
         // Distinguish an orderly peer close from the next request without
         // consuming its first byte. The Ingress proxy does not pipeline requests on
@@ -2175,6 +2176,21 @@ mod tests {
     };
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn http_connection_disables_nagle() {
+        let listener = bind(0).await.unwrap();
+        let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        peer.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        super::handle_conn(&mut socket, None).await.unwrap();
+        assert!(socket.nodelay().unwrap());
+    }
 
     #[tokio::test]
     async fn restore_discards_inherited_listener_backlog() {
