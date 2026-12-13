@@ -1,5 +1,5 @@
 //! Cold-create a private browser using the node-owned runtime and an authorized Volume.
-use super::{CreateRequest, ValidationError};
+use super::{computer, CreateRequest, ValidationError};
 use crate::{contract, http::Api};
 
 use adx_core::envd::service_ingress_rules;
@@ -11,6 +11,7 @@ use tonic::Status;
 
 const PORT: u16 = 9222;
 const PATH: &str = "/cdp";
+pub(super) const CDP: (u16, &str) = (PORT, PATH);
 pub(super) const TEMPLATE: &str = "adx-browser-v1";
 const PROFILE_DIR: &str = "/var/lib/adx-browser";
 const IMAGE_LABEL: &str = "adx.runtime.strict.browser-image";
@@ -135,8 +136,12 @@ pub(super) async fn create_spec(
         .runtime_profile
         .as_ref()
         .ok_or_else(|| Status::unimplemented("browser RuntimeProfile missing"))?;
-    let image = config
-        .browser
+    let (deployment, label) = if input.adx_computer.is_some() {
+        (&config.computer, computer::IMAGE_LABEL)
+    } else {
+        (&config.browser, IMAGE_LABEL)
+    };
+    let image = deployment
         .as_ref()
         .map(|b| b.image.as_str())
         .ok_or_else(|| {
@@ -148,9 +153,7 @@ pub(super) async fn create_spec(
     selector
         .match_labels
         .extend(config.required_node_labels.clone());
-    selector
-        .match_labels
-        .insert(IMAGE_LABEL.into(), image.to_owned());
+    selector.match_labels.insert(label.into(), image.to_owned());
     if !api.clients.nodes().await?.iter().any(|node| {
         node.accepting_allocations
             && selector
@@ -200,26 +203,60 @@ fn execution_spec(
     volume_uid: String,
     selector: pb::LabelSelector,
 ) -> Result<pb::EnvironmentSpec, Status> {
-    let settings = config
-        .browser
-        .as_ref()
-        .ok_or_else(|| Status::failed_precondition("browser deployment missing"))?;
+    let desktop = input.adx_computer.is_some();
+    let settings = if desktop {
+        &config.computer
+    } else {
+        &config.browser
+    }
+    .as_ref()
+    .ok_or_else(|| Status::failed_precondition("browser deployment missing"))?;
     settings.validate().map_err(super::http::validation)?;
     let image = &settings.image;
     let ready_seconds = settings.ready_timeout_seconds;
-    let command = vec![
-        "/usr/local/bin/adx-browser".to_string(),
-        ready_seconds.to_string(),
-    ];
-    let body = json!({
-        "namespace":"e2b-browser","name":uuid::Uuid::new_v4().to_string(),"image":image,
-        "cpu":1000,"memory":1536,"idleTimeoutSeconds":0,
+    let (namespace, template, services, cpu, memory, command) = if desktop {
+        (
+            "e2b-computer",
+            computer::TEMPLATE,
+            computer::SERVICES,
+            2000,
+            3072,
+            vec![
+                "/usr/local/bin/adx-computer".to_string(),
+                ready_seconds.to_string(),
+                config.envd_ingress_sources.join(","),
+            ],
+        )
+    } else {
+        (
+            "e2b-browser",
+            TEMPLATE,
+            std::slice::from_ref(&CDP),
+            1000,
+            1536,
+            vec![
+                "/usr/local/bin/adx-browser".to_string(),
+                ready_seconds.to_string(),
+            ],
+        )
+    };
+    let mut body = json!({
+        "namespace":namespace,"name":uuid::Uuid::new_v4().to_string(),"image":image,
+        "cpu":cpu,"memory":memory,"idleTimeoutSeconds":0,
         "initCallTimeoutSeconds":ready_seconds,
         "process":{"commands":[command],"user":"10001:10001","cwd":"/home/browser"},
         "mounts":[{"type":"bind","target":PROFILE_DIR,"options":["rw"],"volume_id":browser.profile,"volume_uid":volume_uid}],
         "readinessProbe":{"httpGet":{"port":PORT,"path":"/ready"},"periodSeconds":1,"timeoutSeconds":2},
         "dataPlane":{"portForwardSecurityMode":"tls-token"}
     });
+    // Readiness stops after launch. A failed desktop supervisor must also
+    // retire the group when the enclosing guest and Execd remain healthy.
+    if desktop {
+        body["healthcheckProbe"] = json!({
+            "httpGet":{"port":PORT,"path":"/ready"},
+            "periodSeconds":2,"timeoutSeconds":2,"failureThreshold":2
+        });
+    }
     let mut spec = contract::create_spec_with_environment(body, caller, Some(profile))?;
     let scheduling = spec.scheduling.get_or_insert_with(Default::default);
     scheduling.labels.extend(input.metadata.clone());
@@ -247,20 +284,31 @@ fn execution_spec(
         .as_mut()
         .and_then(|n| n.traffic.as_mut())
         .ok_or_else(|| Status::internal("missing protected traffic policy"))?;
-    for rule in
-        service_ingress_rules(PORT, &config.envd_ingress_sources).map_err(adx_protocol::status)?
-    {
-        let rule: pb::NetworkRule = rule.into();
-        traffic.rules.push(rule.clone());
-        execution.protected_ingress.push(rule);
+    let mut private_ws = Vec::with_capacity(services.len());
+    for &(port, path) in services {
+        for rule in service_ingress_rules(port, &config.envd_ingress_sources)
+            .map_err(adx_protocol::status)?
+        {
+            let rule: pb::NetworkRule = rule.into();
+            traffic.rules.push(rule.clone());
+            execution.protected_ingress.push(rule);
+        }
+        execution.private_service_ports.push(u32::from(port));
+        private_ws.push(pb::PrivateWebSocket {
+            port: u32::from(port),
+            path: path.into(),
+            auth_mode: browser.auth_mode.clone(),
+        });
     }
-    execution.private_service_ports.push(u32::from(PORT));
     let process = execution
         .process
         .as_mut()
         .ok_or_else(|| Status::internal("missing launcher"))?;
     process.graceful_stop = true;
     process.restore_before_delete = true;
+    if desktop {
+        process.cooperative_checkpoint = true;
+    }
     let Some(pb::mount_spec::MountSource::Volume(reference)) = execution
         .mounts
         .first_mut()
@@ -271,12 +319,8 @@ fn execution_spec(
     reference.environment_exclusive = true;
     spec.compatibility = Some(Box::new(pb::EnvironmentCompatibility {
         execution_scoped: Some(true),
-        private_ws: vec![pb::PrivateWebSocket {
-            port: u32::from(PORT),
-            path: PATH.into(),
-            auth_mode: browser.auth_mode.clone(),
-        }],
-        template_id: TEMPLATE.into(),
+        private_ws,
+        template_id: template.into(),
         allow_public_traffic: false,
         envd_access_token: uuid::Uuid::new_v4().to_string(),
         traffic_access_token: uuid::Uuid::new_v4().to_string(),
@@ -315,6 +359,36 @@ mod tests {
             "domain":"sandbox.test","envdVersion":"0.9.0","envdIngressSources":["10.23.0.2"]
         }))
         .unwrap();
+        let mut desktop_input = input.clone();
+        desktop_input.adx_computer =
+            Some(serde_json::from_value(json!({"version":1,"authMode":"Token"})).unwrap());
+        let mut desktop_config = config.clone();
+        desktop_config.computer = desktop_config.browser.take();
+        let desktop = execution_spec(
+            &desktop_input,
+            desktop_input.adx_browser.as_ref().unwrap(),
+            &pb::CallerContext {
+                tenant_id: "tenant".into(),
+                ..Default::default()
+            },
+            &desktop_config,
+            &profile,
+            "volume-uid".into(),
+            Default::default(),
+        )
+        .unwrap();
+        let session = desktop.execution.unwrap();
+        assert_eq!(desktop.compatibility.unwrap().private_ws.len(), 3);
+        let process = session.process.unwrap();
+        assert!(process.cooperative_checkpoint);
+        assert!(process.restore_before_delete);
+        assert!(
+            process.graceful_stop && process.stop_grace_seconds.is_none(),
+            "profile must survive paused deletion"
+        );
+        let health = session.healthcheck_probe.unwrap();
+        assert_eq!(health.failure_threshold, 2);
+        assert_eq!(health.action, session.readiness_probe.unwrap().action);
         let spec = execution_spec(
             &input,
             input.adx_browser.as_ref().unwrap(),
@@ -332,6 +406,7 @@ mod tests {
         let launcher = spec.execution.as_ref().unwrap().process.as_ref().unwrap();
         assert!(launcher.restore_before_delete);
         assert!(!launcher.cooperative_checkpoint);
+        assert!(spec.execution.as_ref().unwrap().healthcheck_probe.is_none());
         let mut detail = json!({"sandboxID":"opaque-id","endAt":"expiry"});
         let mut record = pb::EnvironmentRecord {
             runtime: Some(pb::Runtime {

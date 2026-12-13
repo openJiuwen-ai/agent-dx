@@ -181,6 +181,8 @@ adxlet 使用 `CheckpointAccess` 捕获和取得恢复目录；Coordinator 使�
 
 ## E2B 兼容入口与公共平台能力
 
+[Browser Use](../deployment/browser-use.md) 和 [Linux Computer Use](../deployment/computer-use.md) 在该入口组合受信镜像与私有服务。只按受信规格选择响应字段。受限环境使用一次冷创建，直接绑定独占卷。Coordinator 以执行为单位发布或撤销服务集合。Ingress 按精确路径与独立凭据鉴权，Relay 不解析应用消息。guest 内会话启动器负责浏览器、显示与桌面应用。Execd 只处理受托进程的启停和可选检查点确认。CDP、输入与图片不经过管理 API，普通模板保留原先的创建和快照路径。
+
 E2B 入口复用 Platform Environment、可靠 fromImage → Golden Snapshot 准备和原生 Snapshot 查询，不经过 Agent Template/Activator。公共准备目录只保留单个 current preparation 与 latest-success 指针，同名准备串行；不保存多 build 历史或 tag 目录。E2B 仅接受 default tag，旧 buildID 不再是当前准备或 latest-success 时返回 404；`GET /v2/templates` 明确不支持，Golden 使用原生 Snapshot 列表。
 
 运行策略默认值保存在 EnvironmentSpec.run_policy，动态 timer 只属于当前 owner adxlet。Connect 只延长、setTimeout 替换（0 到期），由 owner 串行接受；crash 或 preserve 重启后成功接管现存 Runtime 时按默认时长重建 timer；preserve 必须在心跳期限内通过同节点身份和地址复核，不延长存活期限。显式 drain 计划退役会使旧 owner 会话失效。节点计划升级先 Pause 并确认恢复点／结果持久化，或完成排空；升级后通过 Connect 恢复，恢复节点须保留匹配原 Spec 的 profile/bootstrap，必要时沿原生恢复调度重新分配。Pause 停 timer，Resume 新周期；暂停态更新仅影响下一周期一次，Snapshot 源流程保留原 deadline 并计入拍摄时间。Coordinator 转发读写到 owner，不保存动态 control、不扫描或 claim 运行到期；Gateway 只负责鉴权、执行身份和正常路由撤销，不承担运行 deadline 准入或逐流 expiry guard。`startedAt` 来自原生首次成功 Running，运行态 `endAt` 为估计，暂停态来自真实恢复点保留期限。

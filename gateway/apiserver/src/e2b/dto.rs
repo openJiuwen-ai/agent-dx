@@ -9,6 +9,7 @@ const MAX_METADATA_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateRequest {
+    pub(super) adx_computer: Option<super::computer::ComputerRequest>,
     pub(super) adx_browser: Option<super::browser::BrowserRequest>,
     #[serde(rename = "templateID", default = "base_template")]
     pub template_id: String,
@@ -258,6 +259,12 @@ impl CreateRequest {
             ));
         }
         let (_, public) = self.network_configuration()?;
+        if let Some(computer) = &self.adx_computer {
+            computer.validate()?;
+            if self.adx_browser.is_none() {
+                return Err(ValidationError::invalid("adxComputer requires adxBrowser"));
+            }
+        }
         if let Some(browser) = &self.adx_browser {
             browser.validate()?;
             if public == Some(true) || !self.env_vars.is_empty() || self.template_id != "base" {

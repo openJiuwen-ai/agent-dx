@@ -1,0 +1,63 @@
+#!/bin/bash
+# One unprivileged display session and exactly one browser per guest.
+set -euo pipefail
+[[ $# == 2 && $(id -u) == 10001 && -n $2 ]] || exit 1
+umask 077
+export DISPLAY=:99 HOME=/home/browser XDG_RUNTIME_DIR=/tmp/adx-workload
+export XAUTHORITY=$XDG_RUNTIME_DIR/Xauthority DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+export LANG=C.UTF-8
+mkdir -m 0700 "$XDG_RUNTIME_DIR"
+mkdir -p "$HOME/Downloads"
+display_pid= bus_pid= wm_pid= service_pid= browser_pid=
+cleanup() {
+    trap - EXIT
+    trap '' TERM INT
+    local pid
+    for pid in "$service_pid" "$browser_pid" "$wm_pid" "$bus_pid" "$display_pid"; do
+        if [[ -n $pid ]]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" || true
+        fi
+    done
+}
+stop() {
+    trap '' TERM INT
+    [[ -n $service_pid && -n $browser_pid ]] || exit 1
+    kill -TERM "$service_pid"
+    wait "$service_pid"
+    service_pid=
+    kill -TERM "$browser_pid"
+    wait "$browser_pid"
+    browser_pid=
+    exit 0
+}
+trap cleanup EXIT
+trap stop TERM
+trap 'exit 1' INT
+touch "$XAUTHORITY"
+xauth -f "$XAUTHORITY" add "$DISPLAY" . "$(od -An -N16 -tx1 /dev/urandom | tr -d ' ')"
+Xvfb "$DISPLAY" -screen 0 1280x800x24 -auth "$XAUTHORITY" -nolisten tcp -noreset &
+display_pid=$!
+for ((t=0;t<200;t++)); do
+    if xdpyinfo >/dev/null 2>&1; then break; fi
+    kill -0 "$display_pid"
+    sleep .05
+done
+xdpyinfo | grep 'dimensions:'
+dbus-daemon --session --nofork --address="$DBUS_SESSION_BUS_ADDRESS" &
+bus_pid=$!
+openbox --sm-disable --config-file /opt/adx-desktop/openbox.xml &
+wm_pid=$!
+/usr/bin/python3 -B -s /opt/adx-desktop/desktop.py "$2" &
+service_pid=$!
+for ((t=0;t<600;t++)); do
+    if [[ -f $XDG_RUNTIME_DIR/ready ]] && xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id'; then break; fi
+    kill -0 "$wm_pid" "$service_pid" "$bus_pid" "$display_pid"
+    sleep .05
+done
+[[ -f $XDG_RUNTIME_DIR/ready ]]
+xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id'
+/usr/local/bin/adx-browser "$1" "$2" &
+browser_pid=$!
+wait -n "$browser_pid" "$display_pid" "$wm_pid" "$service_pid" "$bus_pid" || true
+exit 1

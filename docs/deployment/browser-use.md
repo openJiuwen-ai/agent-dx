@@ -1,5 +1,7 @@
 # ADX 浏览器沙箱（M0）
 
+仅请求 `adxBrowser` 时仍使用独立的无界面镜像。需要网页和桌面共用 Chromium 时见 [Computer Use M1](computer-use.md)。客户端应原样传递返回的 headers，其中 `X-ADX-Private-WS: 1` 与 Accept 一起协商撤路后的结构化错误。
+
 这个部署在每个新建的 Linux 沙箱中启动一个 Chromium。助手在沙箱外使用平台返回的 WebSocket 地址和请求头。接入需要私有 DNS、TLS Ingress、sandboxd 和具名卷。
 
 ## 部署

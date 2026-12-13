@@ -1,6 +1,7 @@
 //! E2B management API boundary types and adapters.
 
 mod browser;
+mod computer;
 mod config;
 mod dto;
 pub mod http;

@@ -900,6 +900,9 @@ async fn sandbox_detail(
         .clone();
     let mut detail = json!({"templateID":compatibility.template_id,"sandboxID":control.environment_id,"clientID":"adx","envdVersion":envd.version,"state":state,"startedAt":rfc3339(control.started_at_unix_ms),"endAt":sandbox_end_at(&record, control),"cpuCount":resources.cpu_millis / 1000,"memoryMB":resources.memory_bytes / 1_048_576,"diskSizeMB":resources.disk_bytes / 1_048_576,"metadata":metadata.cloned().unwrap_or_default(),"domain":domain});
     match compatibility.template_id.as_str() {
+        super::computer::TEMPLATE => {
+            super::computer::project_credentials(&mut detail, &record, compatibility, &domain)?
+        }
         super::browser::TEMPLATE => {
             super::browser::project_credentials(&mut detail, &record, compatibility, &domain)?
         }
