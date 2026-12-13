@@ -2,7 +2,6 @@
 """Preview or configure OBS expiration for temporary CI transfers only."""
 
 import argparse
-import copy
 import json
 import os
 
@@ -11,6 +10,15 @@ from obs_upload import DEFAULT_BUCKET, DEFAULT_ENDPOINT, configured_obs_client, 
 PREFIX = 'adx/ci/'
 RULE_ID = 'adx-ci-temporary-artifacts'
 DAYS = 3
+
+
+def plain_value(value):
+    """Detach SDK dict/list models without invoking their pickle hooks."""
+    if isinstance(value, dict):
+        return {key: plain_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [plain_value(item) for item in value]
+    return value
 
 
 def plan(current_rules, days=DAYS):
@@ -22,7 +30,7 @@ def plan(current_rules, days=DAYS):
             if rule.get('prefix') != PREFIX:
                 raise ValueError('CI retention rule ID is already used for another prefix')
         else:
-            rules.append(copy.deepcopy(rule))
+            rules.append(plain_value(rule))
     rules.append({'id': RULE_ID, 'prefix': PREFIX, 'status': 'Enabled', 'expiration': {'days': days}})
     return rules
 
@@ -36,7 +44,7 @@ def read_rules(client, bucket):
     configuration = response.body.get('lifecycleConfig')
     if configuration is None:
         raise RuntimeError('OBS lifecycle response is missing lifecycleConfig')
-    rules = copy.deepcopy(configuration.get('rule') or [])
+    rules = plain_value(configuration.get('rule') or [])
     for rule in rules:
         for field in ('transition', 'noncurrentVersionTransition'):
             if rule.get(field) == []:
