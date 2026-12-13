@@ -41,17 +41,34 @@ fn recovery_blocked_status(record: &EnvironmentRecord) -> Status {
 }
 
 impl CoordinatorRpc {
+    async fn resume_publication(
+        &self,
+        id: &str,
+        wait: bool,
+    ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, Status> {
+        let lock = self.create_lock(format!("publication:{id}"));
+        if wait {
+            Ok(lock.lock_owned().await)
+        } else {
+            lock.try_lock_owned()
+                .map_err(|_| Status::unavailable("resume publication busy"))
+        }
+    }
+
     async fn resume_mutation(
         &self,
         id: &str,
         mutation: ResumeMutation,
+        wait_for_publication: bool,
         caller: Option<&pb::CallerContext>,
     ) -> std::result::Result<(ResumeAdmission, ReconciliationEvidence), Status> {
         let service = self.clone();
         let id = id.to_owned();
         let caller = caller.cloned();
         let completion = tokio::spawn(async move {
-            let _publication = service.create_guard(format!("publication:{id}")).await;
+            let _publication = service
+                .resume_publication(&id, wait_for_publication)
+                .await?;
             let (session, evidence, lifetime) = {
                 let state = service.0.state.lock().await;
                 let state = if state.needs_recovery
@@ -255,54 +272,25 @@ impl CoordinatorRpc {
             .map(TryInto::try_into)
             .transpose()
             .map_err(status)?;
-        let mut state = self.0.recovered_state().await.map_err(status)?;
-        let stored = state
-            .session
-            .get(&request.environment_id)
+        let _publication = self
+            .create_guard(format!("publication:{}", request.environment_id))
+            .await;
+        let session = self
+            .0
+            .recovered_state()
             .await
-            .map_err(status)?;
+            .map_err(status)?
+            .session
+            .clone();
+        let stored = session.get(&request.environment_id).await.map_err(status)?;
         tenant(request.caller.as_ref(), &stored.spec.tenant_id)?;
-        // Reject an ineligible retirement before closing the global gate.
-        // Closing it clears the node session authority irreversibly, and this
-        // refusal is the expected outcome for a live node's record or a
-        // non-dormant state, which changes no state at all. The durable CAS in
-        // the session still decides once the gate is closed.
         if !Session::retirable(&stored) {
             return Err(status(Error::Conflict));
         }
-        state.set_recovery(true);
-        // A lost retirement reply must not requeue the removed durable record
-        // as an in-memory creation that has not reached Redis yet.
-        state.specs.remove(&request.environment_id);
-        let retired = state
-            .session
-            .retire_dormant(&stored, termination)
+        let retired = self
+            .retire_locked(&stored, maintenance::Retirement::Requested(termination))
             .await
             .map_err(status)?;
-        if let Some(snapshot) = &stored.spec.snapshot_id {
-            state
-                .session
-                .release_snapshot(
-                    snapshot,
-                    adx_core::snapshots::Reference::Restore {
-                        environment_id: stored.spec.id.clone(),
-                    },
-                )
-                .await
-                .map_err(status)?;
-        }
-        state
-            .scheduler
-            .retire_claim(&request.environment_id)
-            .map_err(status)?;
-        state
-            .scheduler
-            .forget_deleted(&request.environment_id)
-            .map_err(status)?;
-        state.lifecycle.environments.remove(&request.environment_id);
-        state.specs.remove(&request.environment_id);
-        state.set_recovery(false);
-        self.0.changed.notify_waiters();
         Ok(pb::EnvironmentResult {
             newly_created: false,
             record: Some(retired.try_into().map_err(status)?),
@@ -311,51 +299,45 @@ impl CoordinatorRpc {
         })
     }
     pub async fn expire_dormant(&self) -> Result<usize> {
-        let mut state = self.0.recovered_state().await?;
+        // Recovery itself is outside State; discovery uses the committed index.
+        let (epoch, generation) = {
+            let state = self.0.recovered_state().await?;
+            (state.session.epoch(), state.recovery_generation)
+        };
         let now = recovery::now()?;
-        let candidates = state
-            .lifecycle
-            .environments
-            .values()
-            .filter(|s| {
-                s.invalidated
-                    && s.result.as_ref().is_some_and(|r| {
-                        r.state == EnvironmentState::Paused
-                            && r.checkpoint.as_ref().is_some_and(|cp| cp.expired(now))
-                    })
+        let candidates = self
+            .maintenance_candidates(maintenance::Cursor::Dormant, epoch, generation, |stored| {
+                Session::retirable(stored)
+                    && stored
+                        .result
+                        .as_ref()
+                        .is_some_and(|r| r.checkpoint.as_ref().is_some_and(|cp| cp.expired(now)))
             })
-            .take(16)
-            .collect::<Vec<_>>();
+            .await?;
+        let selected = candidates.len();
         let mut completed = 0;
+        let mut failure = None;
         for stored in candidates {
-            state.set_recovery(true);
-            state.specs.remove(&stored.spec.id);
-            match state.session.retire_dormant(&stored, None).await {
-                Ok(_) => {
-                    if let Some(snapshot) = &stored.spec.snapshot_id {
-                        state
-                            .session
-                            .release_snapshot(
-                                snapshot,
-                                adx_core::snapshots::Reference::Restore {
-                                    environment_id: stored.spec.id.clone(),
-                                },
-                            )
-                            .await?;
-                    }
-                    state.scheduler.retire_claim(&stored.spec.id)?;
-                    state.scheduler.forget_deleted(&stored.spec.id)?;
-                    state.lifecycle.environments.remove(&stored.spec.id);
-                    state.specs.remove(&stored.spec.id);
-                    state.set_recovery(false);
-                    completed += 1;
+            match self.retire_maintenance(stored, None).await {
+                Ok(true) => completed += 1,
+                Ok(false) | Err(Error::Conflict | Error::NotFound) => {}
+                Err(error) => {
+                    failure = Some(error);
                 }
-                Err(Error::Conflict | Error::NotFound) => (),
-                Err(error) => return Err(error),
             }
+        }
+        adx_observability::debug!(
+            task = "dormant",
+            selected,
+            completed,
+            "maintenance round completed"
+        );
+        if let Some(error) = failure {
+            return Err(error);
         }
         Ok(completed)
     }
+
     pub(super) async fn ensure_running(
         &self,
         request: pb::EnsureRunningRequest,
@@ -386,6 +368,7 @@ impl CoordinatorRpc {
                                 run_timeout_seconds: request.run_timeout_seconds,
                                 only_pending: false,
                             },
+                            true,
                             request.caller.as_ref(),
                         )
                         .await?;
@@ -409,10 +392,13 @@ impl CoordinatorRpc {
                                     .nodes
                                     .get(&stored.assignment.node_id)
                                     .ok_or_else(|| Status::unavailable("owner node missing"))?;
+                                let node_address = node.address.clone();
+                                let relay_address = node.proxy_address.clone();
+                                drop(state);
                                 return Ok(pb::GetEnvironmentResponse {
                                     record: Some((&stored).try_into().map_err(status)?),
-                                    node_address: node.address.clone(),
-                                    relay_address: node.proxy_address.clone(),
+                                    node_address,
+                                    relay_address,
                                 });
                             }
                             ResumeAdmission::Demanded(_) => false,
@@ -429,7 +415,7 @@ impl CoordinatorRpc {
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {},
                     }
                 }
-                match self.drive_resume(&request.environment_id).await? {
+                match self.drive_resume(&request.environment_id, true).await? {
                     ResumeDrive::Running(response) => Ok(*response),
                     ResumeDrive::Idle => Err(Status::aborted("resume intent disappeared")),
                 }
@@ -441,8 +427,21 @@ impl CoordinatorRpc {
         })?
     }
 
-    async fn drive_resume(&self, id: &str) -> std::result::Result<ResumeDrive, Status> {
+    async fn drive_resume(
+        &self,
+        id: &str,
+        wait_for_ready: bool,
+    ) -> std::result::Result<ResumeDrive, Status> {
+        let mut rounds = 0;
         loop {
+            // Maintenance completes issued mutations before yielding this
+            // object. A second pass can observe a just-published Running result.
+            if !wait_for_ready {
+                if rounds == 2 {
+                    return Err(Status::unavailable("resume remains pending"));
+                }
+                rounds += 1;
+            }
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -455,6 +454,7 @@ impl CoordinatorRpc {
                         run_timeout_seconds: None,
                         only_pending: true,
                     },
+                    wait_for_ready,
                     None,
                 )
                 .await?;
@@ -493,7 +493,7 @@ impl CoordinatorRpc {
                             .ok_or_else(|| status(Error::Conflict))?;
                         let recovery_generation = state.recovery_generation;
                         drop(state);
-                        let publication = self.create_guard(format!("publication:{id}")).await;
+                        let publication = self.resume_publication(id, wait_for_ready).await?;
                         let prepared = self
                             .prepare_volumes_locked(&stored.spec, &publication)
                             .await
@@ -621,7 +621,7 @@ impl CoordinatorRpc {
                             .ok_or_else(|| status(Error::Conflict))?;
                         let recovery_generation = state.recovery_generation;
                         drop(state);
-                        let publication = self.create_guard(format!("publication:{id}")).await;
+                        let publication = self.resume_publication(id, wait_for_ready).await?;
                         let prepared = self
                             .prepare_volumes_locked(&stored.spec, &publication)
                             .await
@@ -661,6 +661,7 @@ impl CoordinatorRpc {
                     && stored.resume.is_none()
                     && !stored.invalidated
                 {
+                    drop(state);
                     return Ok(ResumeDrive::Running(Box::new(pb::GetEnvironmentResponse {
                         record: Some((&stored).try_into().map_err(status)?),
                         node_address: node.address,
@@ -682,8 +683,8 @@ impl CoordinatorRpc {
                     let evidence = ReconciliationEvidence::capture(&state, id).map_err(status)?;
                     let session = state.session.clone();
                     drop(state);
-                    let publication = self.create_guard(format!("publication:{id}")).await;
-                    let task = session.upgrade_task().await.map_err(status)?;
+                    let publication = self.resume_publication(id, wait_for_ready).await?;
+                    let allowed = session.allows_drain_resume(&node).await.map_err(status)?;
                     state = self.0.state.lock().await;
                     if !evidence.valid(&state, id, Some(&stored))
                         || state.nodes.get(&node.node.id) != Some(&node)
@@ -691,7 +692,7 @@ impl CoordinatorRpc {
                         continue;
                     }
                     drop(publication);
-                    task.is_some_and(|task| task.allows_drain_resume(&node))
+                    allowed
                 } else {
                     true
                 };
@@ -714,6 +715,9 @@ impl CoordinatorRpc {
                 }
             };
             let Some((stored, node, record, coordinator_epoch)) = work else {
+                if !wait_for_ready {
+                    return Err(Status::unavailable("resume remains pending"));
+                }
                 if waiting_for_volume {
                     changed.await;
                 } else {
@@ -804,6 +808,8 @@ impl CoordinatorRpc {
                                 assignment: stored.assignment.clone(),
                                 operation_id: intent.operation_id.clone(),
                             },
+                            // Record a definitive response even when a local writer is busy.
+                            true,
                             None,
                         )
                         .await?;
@@ -855,26 +861,36 @@ impl CoordinatorRpc {
             return Err(Error::Unavailable("Coordinator recovery pending".into()));
         }
         let (epoch, generation) = (view.epoch, view.generation);
+        let now = recovery::now()?;
         let pending = self
             .maintenance_candidates(maintenance::Cursor::Resume, epoch, generation, |record| {
-                record.resume.is_some()
+                record.resume.as_ref().is_some_and(|intent| {
+                    intent.retry_after_unix_seconds == 0 || now >= intent.retry_after_unix_seconds
+                })
             })
             .await?;
+        let selected = pending.len();
         let mut count = 0;
         for stored in pending {
             let lock = self.resume_lock(&stored.spec.id)?;
-            let result = tokio::time::timeout(
-                Duration::from_secs(1),
-                Box::pin(async {
-                    let _guard = lock.lock().await;
-                    self.drive_resume(&stored.spec.id).await
-                }),
-            )
-            .await;
-            if matches!(result, Ok(Ok(ResumeDrive::Running(_)))) {
+            let Ok(_guard) = lock.try_lock_owned() else {
+                continue;
+            };
+            // Skip a busy publication before starting. Join issued metadata
+            // work so another tick cannot start a duplicate mutation.
+            if matches!(
+                Box::pin(self.drive_resume(&stored.spec.id, false)).await,
+                Ok(ResumeDrive::Running(_))
+            ) {
                 count += 1;
             }
         }
+        adx_observability::debug!(
+            task = "resume",
+            selected,
+            completed = count,
+            "maintenance round completed"
+        );
         Ok(count)
     }
 }
@@ -967,7 +983,8 @@ mod tests {
     async fn resume_drive_without_intent_exits_immediately() {
         let (_redis, session, rpc) = fixture().await;
         let result =
-            tokio::time::timeout(Duration::from_millis(100), rpc.drive_resume("resume")).await;
+            tokio::time::timeout(Duration::from_millis(100), rpc.drive_resume("resume", true))
+                .await;
         assert!(
             matches!(result, Ok(Ok(ResumeDrive::Idle))),
             "absent intent must exit Idle, not wait or fail: {result:?}"
@@ -1046,13 +1063,13 @@ mod tests {
         });
         session.commit(running).await.unwrap();
         assert!(matches!(
-            rpc.drive_resume("resume").await.unwrap(),
+            rpc.drive_resume("resume", true).await.unwrap(),
             ResumeDrive::Running(_)
         ));
         // A restart recovery reload must also retain the legitimate idle result.
         rpc.0.state.lock().await.set_recovery(true);
         assert!(matches!(
-            rpc.drive_resume("resume").await.unwrap(),
+            rpc.drive_resume("resume", true).await.unwrap(),
             ResumeDrive::Running(_)
         ));
         assert!(!rpc.0.state.lock().await.needs_recovery);
@@ -1105,7 +1122,10 @@ mod tests {
         };
         let first = page().await.unwrap();
         assert_eq!(first.len(), 16);
-        rpc.0.maintenance_cursors.reset(maintenance::Cursor::Resume);
+        rpc.0
+            .lifecycle
+            .environments
+            .reset_scan(maintenance::Cursor::Resume);
         let locked_id = first
             .iter()
             .find(|e| e.spec.id == "resume")

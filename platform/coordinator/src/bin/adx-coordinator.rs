@@ -78,10 +78,12 @@ struct Config {
     /// deployment-tuned (D5); 15s aligns with the discovery TTL.
     #[serde(default = "default_lease_seconds")]
     lease_seconds: u64,
-    /// Standby read-only synchronization period. Synchronization is
-    /// evidence and readiness only — takeover always re-reads.
+    /// Complete standby validation period, measured after each completion.
     #[serde(default = "default_standby_sync_seconds")]
     standby_sync_seconds: u64,
+    /// Lightweight header/reachability checks use an independent connection.
+    #[serde(default = "default_standby_check_seconds")]
+    standby_check_seconds: u64,
     /// Handover drain budget: after SIGTERM stops admitting new work,
     /// in-flight work gets this long to finish before the process exits
     /// and releases the lease. Deployment grace periods must cover it.
@@ -119,7 +121,10 @@ fn default_lease_seconds() -> u64 {
     15
 }
 fn default_standby_sync_seconds() -> u64 {
-    5
+    adx_coordinator::standby::DEFAULT_FULL_PERIOD.as_secs()
+}
+fn default_standby_check_seconds() -> u64 {
+    adx_coordinator::standby::DEFAULT_CHECK_PERIOD.as_secs()
 }
 fn default_shutdown_timeout_seconds() -> u64 {
     15
@@ -236,6 +241,7 @@ async fn run_configured(
         || config.unconfirmed_retention_seconds <= config.heartbeat_timeout_seconds
         || !(1..=600).contains(&config.lease_seconds)
         || config.standby_sync_seconds == 0
+        || config.standby_check_seconds == 0
         || config.shutdown_timeout_seconds == 0
     {
         return Err(
@@ -305,7 +311,10 @@ async fn run_configured(
             Ok(true) => break,
             Ok(false) => {
                 adx_observability::info!("Coordinator lease held elsewhere; entering standby");
-                let standby = Standby::new(store.clone());
+                let standby = Standby::with_check_period(
+                    store.clone(),
+                    Duration::from_secs(config.standby_check_seconds),
+                );
                 match standby
                     .run_until_promotion(
                         &lease,
@@ -381,44 +390,46 @@ async fn run_primary(
     readiness: &readiness::Readiness,
     memory: adx_coordinator::memory::MemoryReclaimer,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let takeover_started = std::time::Instant::now();
     let (server_tls, client_tls, peers) =
         tls.load_rpc(adx_protocol::auth::Principal::Coordinator)?;
     let timeout = Duration::from_secs(config.rpc_timeout_seconds);
     let lease_ttl = Duration::from_secs(config.lease_seconds);
-    // The lease only grants the RIGHT to take an epoch; begin still runs the
-    // full storage recovery, retried while the lease is kept alive. Each
-    // attempt renews right before begin: a definitive rejection means the
-    // takeover right is gone and this process must not advance the epoch.
-    // An inconclusive (unavailable) renewal waits and retries instead.
-    let session = loop {
-        match lease.renew(holder, 0, lease_ttl).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err("Coordinator lease lost before begin completed".into());
-            }
-            Err(error) => {
-                adx_observability::warn!(
-                    "Coordinator lease renewal unavailable before begin: {error}"
-                );
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
-                    _ = shutdown() => return Ok(()),
-                }
-                continue;
-            }
-        }
-        match store.begin(config.scheduler_shards).await {
-            Ok(session) => break session,
-            Err(Error::Unavailable(message)) => {
-                adx_observability::warn!("Coordinator storage recovery unavailable: {message}");
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
-                    _ = shutdown() => return Ok(()),
-                }
-            }
-            Err(error) => return Err(error.into()),
+    // The recovery future can spend an entire lease period decoding records.
+    // Renew on a worker, not a sibling future polled by that same caller.
+    // Dropping the set aborts its task on every early return.
+    let mut recovery_renewal = tokio::task::JoinSet::new();
+    let supervise_epoch = |epoch| {
+        let lease = lease.clone();
+        let holder = holder.to_owned();
+        async move {
+            lease
+                .supervise(&holder, epoch, lease_ttl, std::future::pending())
+                .await
         }
     };
+    recovery_renewal.spawn(supervise_epoch(0));
+    let recover = async {
+        loop {
+            match store
+                .begin_leased(config.scheduler_shards, &config.namespace, holder)
+                .await
+            {
+                Err(Error::Unavailable(message)) => {
+                    adx_observability::warn!("Coordinator storage recovery unavailable: {message}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                result => return result,
+            }
+        }
+    };
+    let session = tokio::select! {
+        biased;
+        _ = shutdown() => return Ok(()),
+        _ = recovery_renewal.join_next() => return Err("Coordinator lease lost during begin".into()),
+        result = Box::pin(recover) => result?,
+    };
+    recovery_renewal.shutdown().await;
     let session = session.with_legacy_checkpoint_proofs(config.legacy_checkpoint_proofs.clone());
     // Bind the epoch we just took to the lease, and gate the whole primary
     // role on it: anything but a successful renewal means the lease was
@@ -431,6 +442,7 @@ async fn run_primary(
     ) {
         return Err("Coordinator lease lost during begin; not becoming primary".into());
     }
+    recovery_renewal.spawn(supervise_epoch(session.epoch()));
     let mut administrators = Vec::new();
     let mut tenants = Vec::new();
     for credential in &config.bootstrap_credentials {
@@ -448,6 +460,7 @@ async fn run_primary(
     for (key, credential) in tenants {
         session.bootstrap_credential(&key, &credential).await?;
     }
+    let rpc_restore_started = std::time::Instant::now();
     let rpc = CoordinatorRpc::with_node_recovery_limits(
         session.clone(),
         placement,
@@ -459,6 +472,10 @@ async fn run_primary(
         Duration::from_secs(config.unconfirmed_retention_seconds),
     )
     .await?;
+    adx_observability::info!(
+        rpc_restore_us = rpc_restore_started.elapsed().as_micros() as u64,
+        "Coordinator RPC authoritative snapshot and indexes restored"
+    );
     let auth = AuthRpc::with_draining(session.clone(), peers.clone(), rpc.draining_receiver());
     let routes = adx_coordinator::routes::RoutePublisher::new(session.clone(), peers.clone());
     let mut reclaimers = adx_checkpoint_storage::reclaim::Reclaimers::default();
@@ -504,11 +521,28 @@ async fn run_primary(
         std::future::pending::<std::io::Result<()>>().await
     };
     routes.refresh().await?;
+    readiness.recovered();
+    adx_observability::info!(
+        recovery_us = takeover_started.elapsed().as_micros() as u64,
+        "Coordinator authoritative recovery and indexes complete"
+    );
     let ttl = Duration::from_secs(config.discovery_ttl_seconds);
     if let Some(address) = &config.advertised_address {
         session.advertise(&config.namespace, address, ttl).await?;
     }
+    // Hand over to serving supervision only after a fresh confirmation.
+    recovery_renewal.shutdown().await;
+    if !matches!(
+        lease.renew(holder, session.epoch(), lease_ttl).await,
+        Ok(true)
+    ) {
+        return Err("Coordinator lease lost during recovery; not opening primary service".into());
+    }
     readiness.promote();
+    adx_observability::info!(
+        ready_us = takeover_started.elapsed().as_micros() as u64,
+        "Coordinator primary ready"
+    );
     // Background tasks stop between iterations on the stop token: an
     // iteration in flight when the token fires still completes (issued
     // node commands are finished), the next one never starts. Dropping
@@ -564,6 +598,7 @@ async fn run_primary(
     let mut recovery_stop = stop_rx.clone();
     let mut recovery = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
@@ -577,15 +612,13 @@ async fn run_primary(
             if let Err(error) = recovery_rpc.recover_environments().await {
                 adx_observability::warn!("environment recovery incomplete: {error}");
             }
-            if let Err(error) = recovery_rpc.resume_pending().await {
-                adx_observability::warn!("pending resume reconciliation unavailable: {error}");
-            }
         }
     });
     let preparation_rpc = rpc.clone();
     let mut preparation_stop = stop_rx.clone();
     let mut preparation = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
@@ -602,37 +635,153 @@ async fn run_primary(
         }
     });
     let collection_retention = Duration::from_secs(config.failed_retention_seconds);
-    let collection_rpc = rpc.clone();
-    let mut collection_stop = stop_rx;
-    let mut collection = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let resume_rpc = rpc.clone();
+    let mut resume_stop = stop_rx.clone();
+    let mut resume = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
-                changed = collection_stop.changed() => {
-                    if changed.is_err() || *collection_stop.borrow() {
-                        return;
-                    }
+                changed = resume_stop.changed() => {
+                    if changed.is_err() || *resume_stop.borrow() { return; }
                 }
                 _ = tick.tick() => {}
             }
-            if let Err(error) = collection_rpc.collect_shared_artifacts().await {
-                adx_observability::warn!("shared artifact collection incomplete: {error}");
+            if let Err(error) = resume_rpc.resume_pending().await {
+                adx_observability::warn!(%error, task = "resume", "maintenance deferred");
             }
-            if let Err(error) = collection_rpc.collect_snapshots().await {
-                adx_observability::warn!("snapshot collection incomplete: {error}");
+        }
+    });
+    let collection_rpc = rpc.clone();
+    let mut collection_stop = stop_rx.clone();
+    let mut collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_scan = None;
+        loop {
+            let periodic = tokio::select! {
+                biased;
+                changed = collection_stop.changed() => {
+                    if changed.is_err() || *collection_stop.borrow() { return; }
+                    continue;
+                }
+                _ = tick.tick() => {
+                    let now=tokio::time::Instant::now();
+                    if last_scan.is_some_and(|last| now.duration_since(last)<Duration::from_secs(30))
+                        && !collection_rpc.artifact_scan_pending() {continue;}
+                    last_scan=Some(now);
+                    true
+                }
+                _ = collection_rpc.wait_for_artifact_releases() => false,
+            };
+            let delay = match collection_rpc.collect_artifact_batch(periodic).await {
+                Ok(_) => Duration::from_millis(20),
+                Err(error) => {
+                    adx_observability::warn!(%error, task = "collection", "maintenance deferred");
+                    Duration::from_millis(250)
+                }
+            };
+            // Pace sustained drains even when the backend responds immediately.
+            tokio::time::sleep(delay).await;
+        }
+    });
+    let snapshot_collection_rpc = rpc.clone();
+    let mut snapshot_collection_stop = stop_rx.clone();
+    let mut snapshot_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = snapshot_collection_stop.changed() => {
+                    if changed.is_err() || *snapshot_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
             }
-            if let Err(error) = collection_rpc.expire_dormant().await {
-                adx_observability::warn!("dormant expiration incomplete: {error}");
+            if let Err(error) = snapshot_collection_rpc.collect_snapshots().await {
+                adx_observability::warn!(%error, task = "snapshot_collection", "maintenance deferred");
             }
-            if let Err(error) = collection_rpc.collect_checkpoint_cleanups().await {
-                adx_observability::warn!("checkpoint cleanup incomplete: {error}");
+        }
+    });
+    let dormant_collection_rpc = rpc.clone();
+    let mut dormant_collection_stop = stop_rx.clone();
+    let mut dormant_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = dormant_collection_stop.changed() => {
+                    if changed.is_err() || *dormant_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
             }
-            if let Err(error) = collection_rpc.collect_retired_volume_references().await {
-                adx_observability::warn!("retired Volume reference collection incomplete: {error}");
+            if let Err(error) = dormant_collection_rpc.expire_dormant().await {
+                adx_observability::warn!(%error, task = "dormant_collection", "maintenance deferred");
             }
-            if let Err(error) = collection_rpc.collect_failed(collection_retention).await {
-                adx_observability::warn!("failed environment collection incomplete: {error}");
+        }
+    });
+    let checkpoint_collection_rpc = rpc.clone();
+    let mut checkpoint_collection_stop = stop_rx.clone();
+    let mut checkpoint_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = checkpoint_collection_stop.changed() => {
+                    if changed.is_err() || *checkpoint_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
+            }
+            if let Err(error) = checkpoint_collection_rpc
+                .collect_checkpoint_cleanups()
+                .await
+            {
+                adx_observability::warn!(%error, task = "checkpoint_collection", "maintenance deferred");
+            }
+        }
+    });
+    let volume_collection_rpc = rpc.clone();
+    let mut volume_collection_stop = stop_rx.clone();
+    let mut volume_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = volume_collection_stop.changed() => {
+                    if changed.is_err() || *volume_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
+            }
+            if let Err(error) = volume_collection_rpc
+                .collect_retired_volume_references()
+                .await
+            {
+                adx_observability::warn!(%error, task = "volume_collection", "maintenance deferred");
+            }
+        }
+    });
+    let failed_collection_rpc = rpc.clone();
+    let mut failed_collection_stop = stop_rx.clone();
+    let mut failed_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = failed_collection_stop.changed() => {
+                    if changed.is_err() || *failed_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
+            }
+            if let Err(error) = failed_collection_rpc
+                .collect_failed(collection_retention)
+                .await
+            {
+                adx_observability::warn!(%error, task = "failed_collection", "maintenance deferred");
             }
         }
     });
@@ -643,15 +792,7 @@ async fn run_primary(
     // drain — and end the primary role the moment the lease is lost or
     // factually expired, so no write outlives the lease.
     let epoch = session.epoch();
-    let mut renewer = tokio::spawn({
-        let lease = lease.clone();
-        let holder = holder.to_owned();
-        async move {
-            lease
-                .supervise(&holder, epoch, lease_ttl, std::future::pending::<()>())
-                .await
-        }
-    });
+    let mut renewer = tokio::spawn(supervise_epoch(epoch));
     adx_observability::info!("adx-coordinator listening on {}", listener.local_addr()?);
     let mut builder = tonic::transport::Server::builder();
     if let Some(tls) = server_tls {
@@ -711,6 +852,12 @@ async fn run_primary(
                     ("recovery", &mut recovery),
                     ("preparation", &mut preparation),
                     ("collection", &mut collection),
+                    ("resume", &mut resume),
+                    ("snapshot_collection", &mut snapshot_collection),
+                    ("dormant_collection", &mut dormant_collection),
+                    ("checkpoint_collection", &mut checkpoint_collection),
+                    ("volume_collection", &mut volume_collection),
+                    ("failed_collection", &mut failed_collection),
                 ],
                 &mut route_task,
                 &mut renewer,
@@ -731,8 +878,32 @@ async fn run_primary(
             Err(error) => error.into(),
         }),
         _result = &mut route_task => Some(std::io::Error::other("route task ended").into()),
+        result = &mut resume => Some(match result {
+            Ok(()) => std::io::Error::other("resume task ended").into(),
+            Err(error) => error.into(),
+        }),
         result = &mut collection => Some(match result {
             Ok(()) => std::io::Error::other("collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut snapshot_collection => Some(match result {
+            Ok(()) => std::io::Error::other("snapshot_collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut dormant_collection => Some(match result {
+            Ok(()) => std::io::Error::other("dormant_collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut checkpoint_collection => Some(match result {
+            Ok(()) => std::io::Error::other("checkpoint_collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut volume_collection => Some(match result {
+            Ok(()) => std::io::Error::other("volume_collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut failed_collection => Some(match result {
+            Ok(()) => std::io::Error::other("failed_collection task ended").into(),
             Err(error) => error.into(),
         }),
         result = &mut recovery => Some(match result {
@@ -757,7 +928,13 @@ async fn run_primary(
     maintenance.abort();
     recovery.abort();
     preparation.abort();
+    resume.abort();
     collection.abort();
+    snapshot_collection.abort();
+    dormant_collection.abort();
+    checkpoint_collection.abort();
+    volume_collection.abort();
+    failed_collection.abort();
     route_task.abort();
     server.abort();
     match outcome {
@@ -778,12 +955,12 @@ async fn run_primary(
 /// drain aborts immediately — a primary must not keep finishing work
 /// with a lost lease.
 #[allow(clippy::too_many_arguments)]
-async fn drain_primary(
+async fn drain_primary<const N: usize>(
     rpc: &CoordinatorRpc,
     routes: &adx_coordinator::routes::RoutePublisher,
     readiness: &readiness::Readiness,
     stop: &watch::Sender<bool>,
-    background: [(&'static str, &mut tokio::task::JoinHandle<()>); 4],
+    background: [(&'static str, &mut tokio::task::JoinHandle<()>); N],
     route_task: &mut tokio::task::JoinHandle<()>,
     renewer: &mut tokio::task::JoinHandle<Result<(), Error>>,
     server: &mut tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,

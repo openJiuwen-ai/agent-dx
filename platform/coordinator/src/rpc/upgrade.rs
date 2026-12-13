@@ -41,6 +41,14 @@ impl Drop for SourcePause<'_> {
     }
 }
 
+enum MigrationStep<'a> {
+    Finished(Value),
+    Deferred(
+        Box<(UpgradeTask, String, UpgradeOperation)>,
+        tokio::sync::MutexGuard<'a, ()>,
+    ),
+}
+
 #[derive(Deserialize)]
 struct Begin {
     #[serde(default)]
@@ -2588,27 +2596,47 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
-        let session = self.upgrade_session().await;
-        let stored = {
-            let mut state = self.0.recovered_state().await?;
-            let stored = session.get(&op.environment_id).await?;
-            if stored.assignment.node_id != op.source_node_id
-                || stored.assignment.generation != op.source_generation
-                || stored.invalidated
-                || stored.resume.is_some()
-                || stored.recovery.as_ref().is_some_and(|r| r.pending)
-            {
-                return Err(Error::Conflict);
-            }
-            if state
-                .scheduler
-                .recovery_requests
-                .contains(&op.environment_id)
-            {
-                state.scheduler.retire_claim(&op.environment_id)?;
-            }
-            stored
+        let environment_id = &op.environment_id;
+        let (session, generation, queued, owner) = {
+            let state = self.0.recovered_state().await?;
+            (
+                state.session.clone(),
+                state.recovery_generation,
+                state.scheduler.recovery_requests.contains(environment_id),
+                state.lifecycle.environments.get(environment_id),
+            )
         };
+        let stored = session.get(environment_id).await?;
+        if stored.assignment.node_id != op.source_node_id
+            || stored.assignment.generation != op.source_generation
+            || stored.invalidated
+            || stored.resume.is_some()
+            || stored.recovery.as_ref().is_some_and(|r| r.pending)
+        {
+            return Err(Error::Conflict);
+        }
+        {
+            let mut state = self.0.state.lock().await;
+            state.healthy()?;
+            if state.scheduler.recovery_requests.contains(environment_id) {
+                // A recovery or a new publication can replace the queued claim
+                // while Redis is answering. Leave that claim to its owner.
+                let current = state.lifecycle.environments.get(environment_id);
+                let same_owner = match (&owner, &current) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !queued
+                    || state.recovery_generation != generation
+                    || state.session.epoch() != session.epoch()
+                    || !same_owner
+                {
+                    return Err(Error::Conflict);
+                }
+                state.scheduler.retire_claim(environment_id)?;
+            }
+        }
         let node = self.upgrade_node(&op.source_node_id).await?;
         let source = node.session.as_ref().ok_or(Error::Conflict)?;
         if !source.routable || source.id != requested_session.unwrap_or(&binding.node_session_id) {
@@ -2924,7 +2952,7 @@ impl CoordinatorRpc {
         &'a self,
         mut task: UpgradeTask,
         r: Action,
-        mut _owner: tokio::sync::MutexGuard<'a, ()>,
+        owner: tokio::sync::MutexGuard<'a, ()>,
     ) -> RpcFuture<'a, Value> {
         Box::pin(async move {
             if r.environment_id.is_empty() {
@@ -2980,7 +3008,7 @@ impl CoordinatorRpc {
             if r.rebind_source {
                 return Err(Error::Conflict);
             }
-            let mut stored = session.get(&r.environment_id).await?;
+            let stored = session.get(&r.environment_id).await?;
             let replaying = task.operations.contains_key(&r.operation_id);
             if !replaying {
                 if (scoped
@@ -3104,7 +3132,7 @@ impl CoordinatorRpc {
                 }
                 task = self.save_task(task).await?;
             }
-            let mut op = task
+            let op = task
                 .operations
                 .get(&r.operation_id)
                 .ok_or(Error::Conflict)?
@@ -3143,6 +3171,33 @@ impl CoordinatorRpc {
             if r.node_session_id != op.source_session_id {
                 return Err(Error::Conflict);
             }
+            match self
+                .continue_migration((task, op), r, session, stored, replaying, owner)
+                .await?
+            {
+                MigrationStep::Finished(value) => Ok(value),
+                MigrationStep::Deferred(pending, _owner) => {
+                    let (mut task, id, op) = *pending;
+                    self.finish_migration_deferral(&mut task, &id, &op, None)
+                        .await
+                }
+            }
+        })
+    }
+
+    // Deferral replay commits the restored execution. Keep the separate
+    // pause and transfer workflow off that nested RPC's poll stack.
+    fn continue_migration<'a>(
+        &'a self,
+        (mut task, mut op): (UpgradeTask, UpgradeOperation),
+        r: Action,
+        session: Session,
+        mut stored: StoredEnvironment,
+        replaying: bool,
+        mut owner: tokio::sync::MutexGuard<'a, ()>,
+    ) -> RpcFuture<'a, MigrationStep<'a>> {
+        Box::pin(async move {
+            let scoped = !task.source_daemonset_uid.is_empty();
             if stored.assignment.node_id == op.source_node_id {
                 if task.phase != "Active" || op.phase != "Prepared" {
                     return Err(Error::Conflict);
@@ -3152,7 +3207,7 @@ impl CoordinatorRpc {
                     self.require_rebound_source_adoption(&task, &source_node, &stored)
                         .await?;
                 }
-                let draining = binding.phase == "draining";
+                let draining = task.nodes[&op.source_node_id].phase == "draining";
                 if draining && replaying {
                     self.require_guarded_drain(&source_node).await?;
                 }
@@ -3162,7 +3217,7 @@ impl CoordinatorRpc {
                 }
                 let defer_on_capacity = draining || r.defer_on_capacity;
                 if !scoped && !op.automatic_target {
-                    if binding.phase == "draining"
+                    if draining
                         && !task.drain_target_eligible(&op.target_node_id, &op.target_session_id)
                     {
                         return Err(Error::Conflict);
@@ -3203,7 +3258,8 @@ impl CoordinatorRpc {
                             Some(source.revision),
                             false,
                         )
-                        .await;
+                        .await
+                        .map(MigrationStep::Finished);
                 }
                 if source.state == EnvironmentState::Running {
                     let grace = task.disconnect_streams_after_seconds.unwrap_or(0);
@@ -3225,9 +3281,9 @@ impl CoordinatorRpc {
                         &self.0.upgrade_pauses,
                         (task.task_id.clone(), r.operation_id.clone()),
                     )?;
-                    drop(_owner);
+                    drop(owner);
                     let paused = Box::pin(client.pause_environment(request)).await;
-                    _owner = self.0.upgrade_lock.lock().await;
+                    owner = self.0.upgrade_lock.lock().await;
                     // All task mutations after the unlocked RPC use Redis's
                     // current task, including concurrent abort/control revisions.
                     task = Box::pin(self.upgrade_session().await.upgrade_task())
@@ -3248,7 +3304,8 @@ impl CoordinatorRpc {
                                     None,
                                     false,
                                 )
-                                .await;
+                                .await
+                                .map(MigrationStep::Finished);
                         }
                         Err(error) => return Err(error),
                     };
@@ -3488,9 +3545,11 @@ impl CoordinatorRpc {
                     )
                     .await?;
                     drop(publication);
-                    return self
-                        .finish_migration_deferral(&mut task, &r.operation_id, &op, None)
-                        .await;
+                    // Keep the upgrade serialized until the caller finishes deferral.
+                    return Ok(MigrationStep::Deferred(
+                        Box::new((task, r.operation_id, op)),
+                        owner,
+                    ));
                 }
             }
             if !op.owns_transfer(&stored) {
@@ -3552,7 +3611,9 @@ impl CoordinatorRpc {
                 .phase = "Completed".into();
             self.save_task(task).await?;
             self.0.changed.notify_waiters();
-            self.migration_result(&stored).await
+            self.migration_result(&stored)
+                .await
+                .map(MigrationStep::Finished)
         })
     }
 
@@ -3938,6 +3999,144 @@ mod tests {
         let missing = evidence(&pb::NodeUpgradeInspection::default(), None, "node");
         assert_eq!(missing.get("observed_pod_uid"), Some(&json!("")));
         assert!(missing["pod_uid"].is_null());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis"]
+    async fn maintenance_deferral_allows_state_progress_and_preserves_new_claim() {
+        use crate::rpc::node_failure_tests::{redis_proxy::Proxy, report};
+        let rig = cancellation_test_redis::Redis::new().await;
+        let proxy = Proxy::new(&rig.url).await;
+        let store =
+            crate::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(10))
+                .await
+                .unwrap();
+        let session = store.begin(1).await.unwrap();
+        session
+            .register_session(
+                Node::try_from(report("node")).unwrap(),
+                "127.0.0.1:9000".into(),
+                "127.0.0.1:9001".into(),
+                Some(NodeSession {
+                    id: "boot".into(),
+                    sequence: 1,
+                    routable: true,
+                }),
+            )
+            .await
+            .unwrap();
+        let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"deferral-probe","tenant_id":"tenant","image":"image","runtime_class":"runc","priority":0,
+            "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+        }))
+        .unwrap();
+        let assignment = adx_core::Assignment {
+            environment_id: spec.id.clone(),
+            node_id: "node".into(),
+            shard_id: 0,
+            generation: session.next_generation().unwrap(),
+            devices: vec![],
+        };
+        let stored = session.reserve(spec, assignment).await.unwrap();
+
+        let rpc = CoordinatorRpc::new(
+            session.clone(),
+            Placement::Pack,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let task = UpgradeTask {
+            nodes: [(
+                "node".into(),
+                UpgradeNode {
+                    node_id: "node".into(),
+                    phase: "evacuating".into(),
+                    pod_uid: "pod".into(),
+                    original_pod_uid: "pod".into(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let op = UpgradeOperation {
+            environment_id: "deferral-probe".into(),
+            source_node_id: "node".into(),
+            target_node_id: "target".into(),
+            automatic_target: false,
+            source_generation: stored.assignment.generation,
+            source_revision: 1,
+            source_stopped_revision: None,
+            retry_target_admission: false,
+            source_session_id: "boot".into(),
+            target_session_id: "other".into(),
+            was_running: true,
+            phase: "Deferring".into(),
+        };
+        for race in ["new-claim", "recovery", "publication"] {
+            proxy.stall(1);
+            let pending = tokio::spawn({
+                let rpc = rpc.clone();
+                let mut task = task.clone();
+                let op = op.clone();
+                async move {
+                    rpc.finish_migration_deferral(&mut task, "migration", &op, None)
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), proxy.gate.reached.notified())
+                .await
+                .unwrap();
+            assert_eq!(
+                proxy.gate.commands.lock().unwrap().last().unwrap(),
+                b"HMGET"
+            );
+            let start = std::time::Instant::now();
+            let state = tokio::time::timeout(Duration::from_millis(200), rpc.0.state.lock()).await;
+            println!(
+                "maintenance_deferral race={race} state_wait_us={} blocked={}",
+                start.elapsed().as_micros(),
+                state.is_err()
+            );
+            if let Ok(mut state) = state {
+                match race {
+                    "new-claim" => {
+                        state
+                            .scheduler
+                            .recovery_requests
+                            .insert("deferral-probe".into());
+                    }
+                    "recovery" => {
+                        state.set_recovery(true);
+                        state.set_recovery(false);
+                    }
+                    _ => {
+                        let mut replacement = stored.clone();
+                        replacement.assignment.generation += 1;
+                        state
+                            .lifecycle
+                            .environments
+                            .insert("deferral-probe".into(), replacement);
+                    }
+                }
+            } else {
+                proxy.release();
+                panic!("deferral held State across the Redis read");
+            }
+            proxy.release();
+            assert!(matches!(pending.await.unwrap(), Err(Error::Conflict)));
+            assert!(rpc
+                .0
+                .state
+                .lock()
+                .await
+                .scheduler
+                .recovery_requests
+                .contains("deferral-probe"));
+        }
     }
 
     #[tokio::test]

@@ -703,8 +703,9 @@ Tunnel ports cannot overlap the Execd control or published ports, and caller
 reverse tunnels require stateful mode; stateless combinations are rejected at
 creation and replacement. After a successful policy update, an Environment
 that owns a tunnel actively retires its current WS transport. The existing
-reconnect loop retains the session and resumable requests while opening a fresh
-connection. Policy-update completion does not wait for tunnel readiness; retry
+reconnect loop retains the session and resumable requests and makes its first
+replacement attempt immediately. Failed attempts, peer disconnects and heartbeat
+timeouts keep their usual backoff. Policy-update completion does not wait for tunnel readiness; retry
 application requests during recovery. Updates through another client or raw HTTP
 are detected by the existing application heartbeat (20-second interval and
 10-second pong timeout by default). Only tunnel ingress is protected, so its

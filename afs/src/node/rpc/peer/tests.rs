@@ -1895,6 +1895,24 @@ async fn owner_rdma_missing_device_errors_are_counted_by_client_timer() {
 }
 
 #[cfg(feature = "ownerfs")]
+type OwnerReadHook = Box<dyn FnOnce(&mut OwnerReadReply)>;
+
+#[cfg(feature = "ownerfs")]
+std::thread_local! {
+    // The synchronous client resumes on the calling thread after block_on.
+    static NEXT_OWNER_READ: std::cell::Cell<Option<OwnerReadHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "ownerfs")]
+pub(super) fn on_owner_read_decoded(mut reply: OwnerReadReply) -> OwnerReadReply {
+    if let Some(hook) = NEXT_OWNER_READ.take() {
+        hook(&mut reply);
+    }
+    reply
+}
+
+#[cfg(feature = "ownerfs")]
 #[tokio::test]
 async fn owner_grpc_payload_bytes_count_successful_logical_bytes() {
     let registry = afs_metrics::Registry::new();
@@ -1913,15 +1931,74 @@ async fn owner_grpc_payload_bytes_count_successful_logical_bytes() {
         let mut out = [0_u8; 8];
         assert_eq!(client.read(&grant, &file, 0, &mut out).unwrap(), 3);
         assert_eq!(&out[..3], b"abc");
+        // Keep the decoded allocation alive until the FUSE reply is available.
+        let (sender, decoded) = std::sync::mpsc::channel();
+        NEXT_OWNER_READ.set(Some(Box::new(move |reply| {
+            sender.send(reply.data.clone()).unwrap();
+        })));
+        let data = client.read_reply(&grant, &file, 0, 8).unwrap();
+        assert_eq!(data.as_ref(), b"abc");
+        let decoded = decoded.try_recv().expect("client decoded a gRPC reply");
+        assert_eq!(data.as_ptr(), decoded.as_ptr());
         assert_eq!(client.write(&grant, &file, 0, b"hello").unwrap(), 2);
     })
     .await
     .expect("payload metrics worker");
 
-    assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 3);
-    assert_eq!(owner_payload_bytes(&registry, "server", "read", "grpc"), 3);
+    assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 6);
+    assert_eq!(owner_payload_bytes(&registry, "server", "read", "grpc"), 6);
     assert_eq!(owner_payload_bytes(&registry, "client", "write", "grpc"), 2);
     assert_eq!(owner_payload_bytes(&registry, "server", "write", "grpc"), 2);
+    assert_eq!(owner_rpc_histogram_count(&registry, "client", "read"), 2);
+    server.abort();
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_grpc_read_reply_validates_length_and_checksum_before_counting_bytes() {
+    let registry = afs_metrics::Registry::new();
+    let metrics = crate::node::rpc::OwnerRpcMetrics::register(&registry).unwrap();
+    let handler = std::sync::Arc::new(PayloadMetricsHandler::success());
+    let (channel, server) = spawn_owner_payload_server(handler, metrics.clone()).await;
+    let client = owner_files_client_from_channel_with_runtime_and_metrics(
+        channel,
+        tokio::runtime::Handle::current(),
+        Some(metrics),
+    );
+
+    tokio::task::spawn_blocking(move || {
+        let grant = test_grant();
+        let file = test_remote_file(b"handle-validate".to_vec());
+        let read = |size| client.read_reply(&grant, &file, 0, size);
+
+        // The server accepts its internally consistent three-byte response.
+        let error = read(2).unwrap_err();
+        assert_eq!(error.code(), afs_error::CLIENT_PROTOCOL_VIOLATION);
+        assert_eq!(owner_payload_bytes(&registry, "server", "read", "grpc"), 3);
+
+        // The production server rejects inconsistent lengths and omits inline checksums.
+        NEXT_OWNER_READ.set(Some(Box::new(|reply| reply.read = 4)));
+        assert_eq!(
+            read(8).unwrap_err().code(),
+            afs_error::CLIENT_PROTOCOL_VIOLATION
+        );
+        NEXT_OWNER_READ.set(Some(Box::new(|reply| {
+            reply.data_checksum = blake3::hash(b"bad").as_bytes().to_vec();
+        })));
+        assert_eq!(
+            read(8).unwrap_err().code(),
+            afs_error::NODE_TRANSFER_CORRUPT_DATA
+        );
+        assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 0);
+
+        NEXT_OWNER_READ.set(Some(Box::new(|reply| {
+            reply.data_checksum = blake3::hash(b"abc").as_bytes().to_vec();
+        })));
+        assert_eq!(read(8).unwrap().as_ref(), b"abc");
+        assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 3);
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 
@@ -2210,6 +2287,8 @@ async fn owner_grpc_malformed_replies_do_not_count_successful_payload_bytes() {
         let mut out = [0_u8; 8];
         let read = client.read(&grant, &file, 0, &mut out).unwrap_err();
         assert_eq!(read.code(), afs_error::NODE_TRANSFER_INVALID);
+        let reply = client.read_reply(&grant, &file, 0, out.len()).unwrap_err();
+        assert_eq!(reply.code(), afs_error::NODE_TRANSFER_INVALID);
         let write = client.write(&grant, &file, 0, b"abc").unwrap_err();
         assert_eq!(write.code(), afs_error::NODE_OWNER_WRITE_UNKNOWN);
     })
@@ -2247,6 +2326,11 @@ async fn owner_prefetch_cache_hits_do_not_count_as_client_rpc_or_payload() {
     let mut out = [0_u8; 6];
     assert_eq!(client.read(&grant, &file, 0, &mut out).unwrap(), 6);
     assert_eq!(&out, b"cached");
+    assert_eq!(
+        client.read_reply(&grant, &file, 3, 8).unwrap().as_ref(),
+        b"hed"
+    );
+    assert!(client.read_reply(&grant, &file, 6, 1).unwrap().is_empty());
     assert_eq!(owner_rpc_histogram_count(&registry, "client", "read"), 0);
     assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 0);
 }

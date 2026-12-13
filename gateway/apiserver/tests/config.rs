@@ -1,4 +1,7 @@
-use adx_apiserver::config::{Config, IngressMode, WorkspaceAffinityErrorPolicy};
+use adx_apiserver::{
+    clients::Clients,
+    config::{Config, IngressMode, WorkspaceAffinityErrorPolicy},
+};
 use serde_json::{json, Value};
 
 fn base() -> Value {
@@ -205,12 +208,37 @@ fn workspace_affinity_is_optional_and_validated() {
     ] {
         let mut invalid_value = value.clone();
         invalid_value["workspace_affinity"][field] = invalid;
-        let config: Config = serde_json::from_value(invalid_value).unwrap();
-        assert!(
-            config.validate().is_err(),
-            "{field} should reject its invalid value"
-        );
+        for enabled in [true, false] {
+            invalid_value["workspace_affinity"]["enabled"] = json!(enabled);
+            let config: Config = serde_json::from_value(invalid_value.clone()).unwrap();
+            assert!(
+                config.validate().is_err(),
+                "{field} should reject its invalid value with enabled={enabled}"
+            );
+        }
     }
+    value["workspace_affinity"] = json!({"enabled": false});
+    assert!(serde_json::from_value::<Config>(value).is_err());
+}
+
+#[tokio::test]
+async fn workspace_affinity_switch_controls_resolver_creation() {
+    adx_transport::install_crypto_provider();
+    let mut value = base();
+    value["internal_security"] = json!("network");
+    value["coordinator_address"] = json!("http://127.0.0.1:1");
+    value["ingress_mode"] = json!("standalone");
+    for (enabled, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
+        value["workspace_affinity"] = affinity();
+        if let Some(enabled) = enabled {
+            value["workspace_affinity"]["enabled"] = json!(enabled);
+        }
+        let config = serde_json::from_value(value.clone()).unwrap();
+        let clients = Clients::new(config).unwrap();
+        assert_eq!(clients.workspace.is_some(), expected);
+    }
+    value["workspace_affinity"]["enabled"] = json!("false");
+    assert!(serde_json::from_value::<Config>(value).is_err());
 }
 
 #[test]

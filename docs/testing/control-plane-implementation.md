@@ -62,3 +62,5 @@ adxlet 调用 sandboxd Start 时，RPC 失败、超时、应答丢失或成功�
 当前核对范围、修订及检查结果见 [2026-09-18 文档核对](2026-09-18-documentation-audit.md)；前一轮全仓基线清单保留在 [2026-09-17 核对](2026-09-17-documentation-audit.md)。
 
 Rust API Server 与 Shard 改名已通过本地回归及独立K8s验收；升级与验证过程见 [迁移记录](rust-apiserver.md)。
+
+后台维护的候选条件、扫描/处理预算、独立任务和恢复边界见 [Coordinator background maintenance](coordinator-maintenance.md)。
