@@ -370,7 +370,7 @@ fn request_id<B>(request: &Request<B>) -> &str {
         .unwrap_or_default()
 }
 
-fn now_unix_seconds() -> i64 {
+pub(super) fn now_unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
