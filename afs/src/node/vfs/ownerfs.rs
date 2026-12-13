@@ -44,6 +44,7 @@ use crate::node::storage::{
 
 pub(in crate::node) mod bind_mount;
 pub mod catalog;
+mod copy;
 pub mod files;
 
 /// Largest read-only file that can return its contents with OPEN.
@@ -1317,7 +1318,7 @@ pub trait RemoteFilesFactory: Send + Sync {
     fn supports_advisory_locks(&self) -> bool {
         false
     }
-    fn connect(&self, home_node_id: &str) -> Result<Arc<dyn remote::RemoteFiles>>;
+    fn connect(&self, grant: &RootGrant) -> Result<Arc<dyn remote::RemoteFiles>>;
 
     fn supports_killpriv_v2(&self) -> bool {
         false
@@ -1531,6 +1532,14 @@ impl Backend for OwnerFs {
     ) -> Result<usize> {
         self.require_local()?
             .write_with_options(handle, offset, data, options)
+    }
+
+    fn copy_file_range(
+        &self,
+        _: &RequestContext,
+        range: super::types::CopyFileRange,
+    ) -> Result<u64> {
+        self.require_local()?.copy_file_range(range)
     }
 
     /// Every write is dispatched to a worker.
@@ -5059,12 +5068,7 @@ impl LocalOwnerFs {
                             }
                         })?;
                     }
-                    file.needs_flush = true;
-                    file.sync_after_write()
-                        .map_err(|error| file.write_failure(error, true))?;
-                    if file.write_sync != WriteSyncMode::None {
-                        file.needs_flush = false;
-                    }
+                    file.finish_write(file.write_sync)?;
                 }
                 Ok(written)
             }
@@ -5123,7 +5127,7 @@ impl LocalOwnerFs {
                     file.remember_fatal_sync_error(error);
                 }
                 sync_result?;
-                file.needs_flush = false;
+                file.mark_synced();
                 Ok(())
             }
             OpenFileHandle::Local(file) => file.check_no_fatal_sync_error(),
@@ -5155,7 +5159,7 @@ impl LocalOwnerFs {
                 }
                 .map_err(Error::from)
                 .inspect_err(|error| file.remember_fatal_sync_error(error))
-                .map(|()| file.needs_flush = false)
+                .map(|()| file.mark_synced())
             }
             OpenFileHandle::Remote(file) => {
                 file.check_no_fatal_sync_error()?;
@@ -6469,7 +6473,7 @@ impl LocalOwnerFs {
             ));
         }
         let remote = RemoteRoot {
-            files: factory.connect(&grant.home_node_id)?,
+            files: factory.connect(&grant)?,
             grant,
         };
         // Retire the replaced incarnation's records before this grant becomes
@@ -7513,6 +7517,7 @@ impl OwnerState {
         self.insert_open_file(OpenFileHandle::Local(OpenLocalFile {
             handle,
             needs_flush,
+            copied_since_sync: 0,
             write_sync,
             writable: flags_allow_write(flags),
             readable: flags & libc::O_ACCMODE != libc::O_WRONLY,
@@ -7638,6 +7643,7 @@ struct OpenLocalFile {
     readable: bool,
     handle: files::LocalOpenFile,
     needs_flush: bool,
+    copied_since_sync: usize,
     write_sync: WriteSyncMode,
     writable: bool,
     fatal_sync_error: Option<Error>,
@@ -7713,12 +7719,27 @@ impl OpenLocalFile {
         self.handle.file.write_at(offset, data)
     }
 
-    fn sync_after_write(&self) -> Result<()> {
+    fn mark_synced(&mut self) {
+        self.needs_flush = false;
+        self.copied_since_sync = 0;
+    }
+
+    fn finish_write(&mut self, mode: WriteSyncMode) -> Result<()> {
+        self.needs_flush = true;
+        if mode != WriteSyncMode::None {
+            self.sync_after_write(mode)
+                .map_err(|error| self.write_failure(error, true))?;
+            self.mark_synced();
+        }
+        Ok(())
+    }
+
+    fn sync_after_write(&self, mode: WriteSyncMode) -> Result<()> {
         #[cfg(test)]
         if matches!(self.test_write_fault, Some(TestHomeWriteFault::Sync)) {
             return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
         }
-        self.write_sync.sync(&self.handle.file)
+        mode.sync(&self.handle.file)
     }
 
     fn write_syscall_failure(&mut self, error: std::io::Error, nonempty: bool) -> Error {
@@ -8941,6 +8962,10 @@ impl OwnerFs {
 
 #[cfg(test)]
 mod tests {
+    mod copy_file_range {
+        include!("ownerfs/copy_tests.rs");
+    }
+
     mod official_fuser {
         include!("ownerfs/official_fuser_tests.rs");
     }
@@ -9277,7 +9302,7 @@ mod tests {
     }
 
     impl RemoteFilesFactory for StaticRemoteFactory {
-        fn connect(&self, _: &str) -> Result<Arc<dyn remote::RemoteFiles>> {
+        fn connect(&self, _: &RootGrant) -> Result<Arc<dyn remote::RemoteFiles>> {
             Ok(self.files.clone())
         }
 
@@ -13376,7 +13401,12 @@ mod tests {
         }
     }
 
-    async fn check_home_write_fault(fault: TestHomeWriteFault, expected: &[u8]) {
+    async fn start_peer_server(
+        fs: &OwnerFs,
+    ) -> (
+        crate::node::rpc::peer::OwnerPeerClient,
+        tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+    ) {
         use crate::node::rpc::{
             data::{
                 PeerAuthenticator, make_owner_files_handler, make_owner_files_server_with_handler,
@@ -13392,6 +13422,30 @@ mod tests {
             }
         }
 
+        let handler = make_owner_files_handler(fs.peer_executor().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(make_owner_files_server_with_handler(
+                    handler,
+                    Arc::new(TestPeer),
+                ))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let client = owner_files_client_from_channel_with_runtime(
+            channel,
+            tokio::runtime::Handle::current(),
+        );
+        (client, server)
+    }
+
+    async fn check_home_write_fault(fault: TestHomeWriteFault, expected: &[u8]) {
         let (_temp, fs, ctx) = fixture();
         let root = BackendInode {
             value: OWNERFS_ROOT_INODE,
@@ -13424,26 +13478,7 @@ mod tests {
             };
             open.test_write_fault = Some(fault);
         }
-        let handler = make_owner_files_handler(fs.peer_executor().unwrap());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(make_owner_files_server_with_handler(
-                    handler,
-                    Arc::new(TestPeer),
-                ))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-        );
-        let channel = tonic::transport::Endpoint::from_shared(endpoint)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        let client = owner_files_client_from_channel_with_runtime(
-            channel,
-            tokio::runtime::Handle::current(),
-        );
+        let (client, server) = start_peer_server(&fs).await;
         let (_caller_temp, caller, caller_ctx) = fixture();
         let caller_handle = caller
             .require_local()

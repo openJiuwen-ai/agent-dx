@@ -10,7 +10,7 @@ use crate::node::vfs::ownerfs::root::{
 struct RejectRemoteFactory;
 
 impl RemoteFilesFactory for RejectRemoteFactory {
-    fn connect(&self, _: &str) -> Result<Arc<dyn remote::RemoteFiles>> {
+    fn connect(&self, _: &RootGrant) -> Result<Arc<dyn remote::RemoteFiles>> {
         Err(Error::coded(
             afs_error::NODE_VFS_UNIMPLEMENTED,
             "native home test does not connect remote files",

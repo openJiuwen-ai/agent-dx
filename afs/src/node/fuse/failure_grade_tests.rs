@@ -72,6 +72,13 @@ fn cases() -> Vec<(FuseOp, Error, i32, FailureGrade)> {
         (Read, coded(NODE_VFS_NOT_FOUND), libc::ENOENT, Fault),
         (Write, coded(IO_NOT_FOUND), libc::ENOENT, Fault),
         (CopyFileRange, coded(IO_NOT_FOUND), libc::ENOENT, Fault),
+        (
+            CopyFileRange,
+            coded(IO_NOT_SUPPORTED),
+            libc::EOPNOTSUPP,
+            Debug,
+        ),
+        (CopyFileRange, coded(IO_CROSS_DEVICE), libc::EXDEV, Debug),
         (Flush, coded(IO_NOT_FOUND), libc::ENOENT, Fault),
         (Fsync, coded(IO_NOT_FOUND), libc::ENOENT, Fault),
         (Release, coded(IO_NOT_FOUND), libc::ENOENT, Fault),

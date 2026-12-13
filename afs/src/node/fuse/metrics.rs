@@ -7,6 +7,8 @@
 pub struct FuseRequestMetrics {
     pub(super) requests: afs_metrics::IntCounterVec,
     pub(super) io_size_bytes: afs_metrics::HistogramVec,
+    copy_range_bytes: afs_metrics::IntCounterVec,
+    copy_range_results: afs_metrics::IntCounterVec,
     pub(super) copy_range_duration: afs_metrics::HistogramVec,
     pub(super) write_duration: afs_metrics::HistogramVec,
     pub(super) front_write_admissions: afs_metrics::IntCounterVec,
@@ -39,6 +41,16 @@ impl FuseRequestMetrics {
                 &["filesystem", "stage"],
             )?;
             afs_metrics::register_collector(registry, &copy_range_duration)?;
+            let copy_range_bytes = afs_metrics::IntCounterVec::new(
+                afs_metrics::Opts::new("afs_fuse_copy_file_range_bytes_total", "Bytes copied by the backend, excluding kernel fallback."),
+                &["filesystem"],
+            )?;
+            let copy_range_results = afs_metrics::IntCounterVec::new(
+                afs_metrics::Opts::new("afs_fuse_copy_file_range_results_total", "Backend copy completions, fallback replies and errors."),
+                &["filesystem", "outcome"],
+            )?;
+            afs_metrics::register_collector(registry, &copy_range_bytes)?;
+            afs_metrics::register_collector(registry, &copy_range_results)?;
             let write_duration = afs_metrics::HistogramVec::new(
                 afs_metrics::HistogramOpts::new(
                     "afs_fuse_write_duration_seconds",
@@ -74,13 +86,30 @@ impl FuseRequestMetrics {
                     front_write_admissions.with_label_values(&[filesystem, outcome]);
                 }
             }
-            Ok(Self { requests, io_size_bytes, copy_range_duration, write_duration, front_write_admissions })
+            Ok(Self { requests, io_size_bytes, copy_range_duration, copy_range_bytes, copy_range_results, write_duration, front_write_admissions })
         })
     }
 
     pub(super) fn record(&self, filesystem: &'static str, operation: &'static str) {
         self.requests
             .with_label_values(&[filesystem, operation])
+            .inc();
+    }
+
+    pub(super) fn record_copy(&self, filesystem: &str, result: Result<u32, i32>) {
+        let outcome = match result {
+            Ok(count) => {
+                self.copy_range_bytes
+                    .with_label_values(&[filesystem])
+                    .inc_by(u64::from(count));
+                "success"
+            }
+            Err(libc::EXDEV) => "cross_device",
+            Err(libc::EOPNOTSUPP) => "unsupported",
+            Err(_) => "error",
+        };
+        self.copy_range_results
+            .with_label_values(&[filesystem, outcome])
             .inc();
     }
 

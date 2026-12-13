@@ -339,6 +339,7 @@ service OwnerFiles {
   rpc Readlink(OwnerReadlinkRequest) returns (OwnerReadlinkReply);
   rpc Read(OwnerReadRequest) returns (OwnerReadReply);
   rpc Write(OwnerWriteRequest) returns (OwnerWriteReply);
+  rpc CopyFileRange(OwnerCopyFileRangeRequest) returns (OwnerCopyFileRangeReply);
   rpc Flush(OwnerFlushRequest) returns (OwnerFlushReply);
   rpc Fsync(OwnerFsyncRequest) returns (OwnerFsyncReply);
   rpc Release(OwnerReleaseRequest) returns (OwnerReleaseReply);
@@ -727,6 +728,22 @@ message OwnerWriteRequest {
 
 message OwnerWriteReply {
   uint32 written = 1;
+}
+
+// Each open is bound to its own root grant, even on the same Home.
+message OwnerCopyFileRangeRequest {
+  RootAccess source_access = 1;
+  OwnerHandle source_handle = 2;
+  uint64 source_offset = 3;
+  RootAccess destination_access = 4;
+  OwnerHandle destination_handle = 5;
+  uint64 destination_offset = 6;
+  uint32 length = 7; // At most 16 MiB per call. No file payload on the wire.
+}
+
+message OwnerCopyFileRangeReply {
+  // Must be present, including zero at EOF. A missing count is not EOF.
+  optional uint32 copied = 1;
 }
 
 message OwnerFlushRequest {
