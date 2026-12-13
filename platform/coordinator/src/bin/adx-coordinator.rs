@@ -78,10 +78,12 @@ struct Config {
     /// deployment-tuned (D5); 15s aligns with the discovery TTL.
     #[serde(default = "default_lease_seconds")]
     lease_seconds: u64,
-    /// Standby read-only synchronization period. Synchronization is
-    /// evidence and readiness only — takeover always re-reads.
+    /// Complete standby validation period, measured after each completion.
     #[serde(default = "default_standby_sync_seconds")]
     standby_sync_seconds: u64,
+    /// Lightweight header/reachability checks use an independent connection.
+    #[serde(default = "default_standby_check_seconds")]
+    standby_check_seconds: u64,
     /// Handover drain budget: after SIGTERM stops admitting new work,
     /// in-flight work gets this long to finish before the process exits
     /// and releases the lease. Deployment grace periods must cover it.
@@ -119,7 +121,10 @@ fn default_lease_seconds() -> u64 {
     15
 }
 fn default_standby_sync_seconds() -> u64 {
-    5
+    adx_coordinator::standby::DEFAULT_FULL_PERIOD.as_secs()
+}
+fn default_standby_check_seconds() -> u64 {
+    adx_coordinator::standby::DEFAULT_CHECK_PERIOD.as_secs()
 }
 fn default_shutdown_timeout_seconds() -> u64 {
     15
@@ -236,6 +241,7 @@ async fn run_configured(
         || config.unconfirmed_retention_seconds <= config.heartbeat_timeout_seconds
         || !(1..=600).contains(&config.lease_seconds)
         || config.standby_sync_seconds == 0
+        || config.standby_check_seconds == 0
         || config.shutdown_timeout_seconds == 0
     {
         return Err(
@@ -305,7 +311,10 @@ async fn run_configured(
             Ok(true) => break,
             Ok(false) => {
                 adx_observability::info!("Coordinator lease held elsewhere; entering standby");
-                let standby = Standby::new(store.clone());
+                let standby = Standby::with_check_period(
+                    store.clone(),
+                    Duration::from_secs(config.standby_check_seconds),
+                );
                 match standby
                     .run_until_promotion(
                         &lease,
@@ -381,44 +390,46 @@ async fn run_primary(
     readiness: &readiness::Readiness,
     memory: adx_coordinator::memory::MemoryReclaimer,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let takeover_started = std::time::Instant::now();
     let (server_tls, client_tls, peers) =
         tls.load_rpc(adx_protocol::auth::Principal::Coordinator)?;
     let timeout = Duration::from_secs(config.rpc_timeout_seconds);
     let lease_ttl = Duration::from_secs(config.lease_seconds);
-    // The lease only grants the RIGHT to take an epoch; begin still runs the
-    // full storage recovery, retried while the lease is kept alive. Each
-    // attempt renews right before begin: a definitive rejection means the
-    // takeover right is gone and this process must not advance the epoch.
-    // An inconclusive (unavailable) renewal waits and retries instead.
-    let session = loop {
-        match lease.renew(holder, 0, lease_ttl).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err("Coordinator lease lost before begin completed".into());
-            }
-            Err(error) => {
-                adx_observability::warn!(
-                    "Coordinator lease renewal unavailable before begin: {error}"
-                );
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
-                    _ = shutdown() => return Ok(()),
-                }
-                continue;
-            }
-        }
-        match store.begin(config.scheduler_shards).await {
-            Ok(session) => break session,
-            Err(Error::Unavailable(message)) => {
-                adx_observability::warn!("Coordinator storage recovery unavailable: {message}");
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
-                    _ = shutdown() => return Ok(()),
-                }
-            }
-            Err(error) => return Err(error.into()),
+    // The recovery future can spend an entire lease period decoding records.
+    // Renew on a worker, not a sibling future polled by that same caller.
+    // Dropping the set aborts its task on every early return.
+    let mut recovery_renewal = tokio::task::JoinSet::new();
+    let supervise_epoch = |epoch| {
+        let lease = lease.clone();
+        let holder = holder.to_owned();
+        async move {
+            lease
+                .supervise(&holder, epoch, lease_ttl, std::future::pending())
+                .await
         }
     };
+    recovery_renewal.spawn(supervise_epoch(0));
+    let recover = async {
+        loop {
+            match store
+                .begin_leased(config.scheduler_shards, &config.namespace, holder)
+                .await
+            {
+                Err(Error::Unavailable(message)) => {
+                    adx_observability::warn!("Coordinator storage recovery unavailable: {message}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                result => return result,
+            }
+        }
+    };
+    let session = tokio::select! {
+        biased;
+        _ = shutdown() => return Ok(()),
+        _ = recovery_renewal.join_next() => return Err("Coordinator lease lost during begin".into()),
+        result = Box::pin(recover) => result?,
+    };
+    recovery_renewal.shutdown().await;
     let session = session.with_legacy_checkpoint_proofs(config.legacy_checkpoint_proofs.clone());
     // Bind the epoch we just took to the lease, and gate the whole primary
     // role on it: anything but a successful renewal means the lease was
@@ -431,6 +442,7 @@ async fn run_primary(
     ) {
         return Err("Coordinator lease lost during begin; not becoming primary".into());
     }
+    recovery_renewal.spawn(supervise_epoch(session.epoch()));
     let mut administrators = Vec::new();
     let mut tenants = Vec::new();
     for credential in &config.bootstrap_credentials {
@@ -448,6 +460,7 @@ async fn run_primary(
     for (key, credential) in tenants {
         session.bootstrap_credential(&key, &credential).await?;
     }
+    let rpc_restore_started = std::time::Instant::now();
     let rpc = CoordinatorRpc::with_node_recovery_limits(
         session.clone(),
         placement,
@@ -459,6 +472,10 @@ async fn run_primary(
         Duration::from_secs(config.unconfirmed_retention_seconds),
     )
     .await?;
+    adx_observability::info!(
+        rpc_restore_us = rpc_restore_started.elapsed().as_micros() as u64,
+        "Coordinator RPC authoritative snapshot and indexes restored"
+    );
     let auth = AuthRpc::with_draining(session.clone(), peers.clone(), rpc.draining_receiver());
     let routes = adx_coordinator::routes::RoutePublisher::new(session.clone(), peers.clone());
     let mut reclaimers = adx_checkpoint_storage::reclaim::Reclaimers::default();
@@ -504,11 +521,28 @@ async fn run_primary(
         std::future::pending::<std::io::Result<()>>().await
     };
     routes.refresh().await?;
+    readiness.recovered();
+    adx_observability::info!(
+        recovery_us = takeover_started.elapsed().as_micros() as u64,
+        "Coordinator authoritative recovery and indexes complete"
+    );
     let ttl = Duration::from_secs(config.discovery_ttl_seconds);
     if let Some(address) = &config.advertised_address {
         session.advertise(&config.namespace, address, ttl).await?;
     }
+    // Hand over to serving supervision only after a fresh confirmation.
+    recovery_renewal.shutdown().await;
+    if !matches!(
+        lease.renew(holder, session.epoch(), lease_ttl).await,
+        Ok(true)
+    ) {
+        return Err("Coordinator lease lost during recovery; not opening primary service".into());
+    }
     readiness.promote();
+    adx_observability::info!(
+        ready_us = takeover_started.elapsed().as_micros() as u64,
+        "Coordinator primary ready"
+    );
     // Background tasks stop between iterations on the stop token: an
     // iteration in flight when the token fires still completes (issued
     // node commands are finished), the next one never starts. Dropping
@@ -758,15 +792,7 @@ async fn run_primary(
     // drain — and end the primary role the moment the lease is lost or
     // factually expired, so no write outlives the lease.
     let epoch = session.epoch();
-    let mut renewer = tokio::spawn({
-        let lease = lease.clone();
-        let holder = holder.to_owned();
-        async move {
-            lease
-                .supervise(&holder, epoch, lease_ttl, std::future::pending::<()>())
-                .await
-        }
-    });
+    let mut renewer = tokio::spawn(supervise_epoch(epoch));
     adx_observability::info!("adx-coordinator listening on {}", listener.local_addr()?);
     let mut builder = tonic::transport::Server::builder();
     if let Some(tls) = server_tls {
