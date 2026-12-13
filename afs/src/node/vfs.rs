@@ -11,6 +11,7 @@ pub mod locks;
 pub mod ownerfs;
 pub mod types;
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 
 use afs_error::{Error, Result};
@@ -401,6 +402,21 @@ pub trait Backend: Send + Sync {
             return Err(unsupported("write kill_suidgid"));
         }
         self.write(ctx, handle, offset, data)
+    }
+
+    /// A worker may transfer its queued buffer. Backends that only need a
+    /// slice retain the same write options and completion semantics.
+    /// The default delegates to [`Self::write_with_options`], whose default
+    /// implementation returns `NODE_VFS_UNIMPLEMENTED` for `kill_suidgid`.
+    fn write_payload(
+        &self,
+        ctx: &types::RequestContext,
+        handle: types::FileHandle,
+        offset: u64,
+        data: Cow<'_, [u8]>,
+        options: types::WriteOptions,
+    ) -> Result<usize> {
+        self.write_with_options(ctx, handle, offset, &data, options)
     }
 
     /// Copy file data, allowing a backend to share immutable chunks via COW.

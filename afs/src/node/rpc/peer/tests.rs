@@ -2003,6 +2003,30 @@ async fn owner_grpc_read_reply_validates_length_and_checksum_before_counting_byt
 }
 
 #[cfg(feature = "ownerfs")]
+#[test]
+fn owner_grpc_write_reuses_owned_payload() {
+    let grant = test_grant();
+    let file = test_remote_file(b"owned-write".to_vec());
+    for size in [1, 4096, MAX_TRANSFER_BYTES - 1, MAX_TRANSFER_BYTES] {
+        let payload = deterministic_bytes(size);
+        let address = payload.as_ptr();
+        let checksum = blake3::hash(&payload);
+        let request = owner_grpc_write_request(
+            &grant,
+            &file,
+            17,
+            Cow::Owned(payload),
+            WriteOptions { kill_suidgid: true },
+        );
+        assert_eq!(request.data.as_ptr(), address);
+        assert_eq!(request.data_checksum, checksum.as_bytes());
+        assert_eq!(request.length as usize, size);
+        assert_eq!(request.offset, 17);
+        assert!(request.kill_suidgid);
+    }
+}
+
+#[cfg(feature = "ownerfs")]
 #[tokio::test]
 async fn owner_grpc_write_preserves_request_contract() {
     let registry = afs_metrics::Registry::new();

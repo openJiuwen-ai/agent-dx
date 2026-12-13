@@ -4,6 +4,7 @@
 //! 负责 wire 转换；A 侧 `node/rpc/data.rs` 校验授权后交给本机 OwnerFs。
 //! 当前仅定义接口，尚无实现或可用的远端文件业务。
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 
 use afs_error::{Error, ErrorKind, Result};
@@ -394,6 +395,21 @@ pub trait RemoteFiles: Send + Sync {
             return Err(killpriv_unsupported("OwnerFs remote write"));
         }
         self.write(grant, file, offset, data)
+    }
+
+    /// Transfer an owned body to transports that can reuse it in the request.
+    /// As with [`Self::write`], an inconclusive reply after dispatch yields
+    /// `NODE_OWNER_WRITE_UNKNOWN`. The handle retains this error for subsequent
+    /// writes, flush and fsync until release.
+    fn write_payload(
+        &self,
+        grant: &RootGrant,
+        file: &RemoteFile,
+        offset: u64,
+        data: Cow<'_, [u8]>,
+        options: WriteOptions,
+    ) -> Result<usize> {
+        self.write_with_options(grant, file, offset, &data, options)
     }
 
     /// Close-time flush is the error-reporting data durability boundary for
