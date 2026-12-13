@@ -1,8 +1,9 @@
 //! New control-plane route subscription. Cache hits never call discovery or Redis.
 use super::{
-    auth::{AuthError, AuthenticatedIdentity, CredentialVerifier},
+    auth::{now_unix_seconds, AuthError, AuthenticatedIdentity, CredentialVerifier},
     RouteStore,
 };
+use crate::common::cache::Cache;
 use crate::common::route::{
     DataPlaneAuthMode, DataPlaneSecurityMode, EnvironmentStatus, PortForwardRoute, RouteCache,
     RouteInfo,
@@ -15,9 +16,9 @@ use adx_transport::tls::TlsFiles;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub struct RouteConsumer {
@@ -424,19 +425,17 @@ pub struct ControlConfig {
     pub auth_cache_seconds: u64,
     pub auth_cache_entries: usize,
 }
-struct Cached {
-    identity: AuthenticatedIdentity,
-    until: Instant,
-}
+
+type IdentityCache = Cache<[u8; 32], AuthenticatedIdentity>;
+
 pub struct CoordinatorConnection {
     discovery: RedisDiscovery,
     tls: RpcClient,
     channel: RwLock<Option<RpcChannel>>,
     timeout: Duration,
     refresh: Duration,
-    cache: Mutex<HashMap<Vec<u8>, Cached>>,
+    cache: Mutex<IdentityCache>,
     cache_ttl: Duration,
-    cache_entries: usize,
 }
 impl std::fmt::Debug for CoordinatorConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -458,11 +457,17 @@ impl CoordinatorConnection {
             channel: RwLock::new(None),
             timeout,
             refresh: Duration::from_secs(c.refresh_seconds),
-            cache: Mutex::default(),
+            cache: Mutex::new(IdentityCache::new(c.auth_cache_entries)),
             cache_ttl: Duration::from_secs(c.auth_cache_seconds),
-            cache_entries: c.auth_cache_entries,
         })
     }
+
+    fn lock_cache(&self) -> Result<std::sync::MutexGuard<'_, IdentityCache>, AuthError> {
+        self.cache
+            .lock()
+            .map_err(|_| AuthError::IamUnavailable("authentication cache unavailable".into()))
+    }
+
     pub async fn run(self: Arc<Self>, store: Arc<RouteStore>) {
         let mut consumer = RouteConsumer::new(store);
         loop {
@@ -683,19 +688,18 @@ impl CredentialVerifier for CoordinatorConnection {
         if !(32..=512).contains(&key.len()) {
             return Err(AuthError::Invalid("API key length".into()));
         }
-        let digest = Sha256::digest(key.as_bytes()).to_vec();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        {
-            let mut cache = self.cache.lock().unwrap();
-            cache.retain(|_, c| {
-                c.until > Instant::now()
-                    && c.identity.expires_at_unix.is_none_or(|v| v > now as i64)
-            });
-            if let Some(c) = cache.get(&digest) {
-                return Ok(c.identity.clone());
+        let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        if !self.cache_ttl.is_zero() {
+            let mut cache = self.lock_cache()?;
+            if let Some(identity) = cache.get(&digest) {
+                // The cache enforces monotonic TTL. Also honor the key's wall-clock expiry.
+                if identity
+                    .expires_at_unix
+                    .is_none_or(|exp| exp > now_unix_seconds())
+                {
+                    return Ok(identity);
+                }
+                cache.remove(&digest);
             }
         }
         let channel =
@@ -745,19 +749,9 @@ impl CredentialVerifier for CoordinatorConnection {
         } else {
             self.cache_ttl.min(Duration::from_secs(exp - now))
         };
-        let mut cache = self.cache.lock().unwrap();
-        if cache.len() >= self.cache_entries {
-            if let Some(victim) = cache.keys().next().cloned() {
-                cache.remove(&victim);
-            }
+        if !ttl.is_zero() {
+            self.lock_cache()?.insert(digest, identity.clone(), ttl);
         }
-        cache.insert(
-            digest,
-            Cached {
-                identity: identity.clone(),
-                until: Instant::now() + ttl,
-            },
-        );
         Ok(identity)
     }
 }
@@ -803,3 +797,6 @@ mod control_config_tests {
         assert_eq!(resolved, "redis://:s%40cr%23et@redis:6379/0");
     }
 }
+
+#[cfg(test)]
+mod auth_cache_tests;

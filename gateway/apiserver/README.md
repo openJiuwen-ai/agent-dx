@@ -57,7 +57,7 @@ resuming admission makes the current resources visible again.
 | `http.rs` | REST routes, authentication boundary, JSON/SSE responses and Agent compatibility forwarding |
 | `environment_service.rs` | Environment lifecycle semantics, create replay handling and durable-result checks |
 | `clients.rs` | Configurable RPC clients, Redis discovery, API Key validation and ownership reads |
-| `ownership.rs` | Bounded LRU caches with fixed expiration |
+| [`ownership`](../src/common/cache.rs) | Bounded LRU caches with fixed expiration, using the shared Gateway implementation |
 | `operations.rs` | Pause/delete/snapshot with pinned identity; resume through Coordinator EnsureRunning |
 | `ingress.rs` | Default in-process Ingress lifecycle; same service as the standalone binary |
 | `config.rs`, `main.rs` | Configuration, HTTPS or explicitly enabled HTTP, graceful shutdown |
