@@ -19,6 +19,7 @@ pub struct Gate {
     // Hide an upstream close until the next command reaches the old socket.
     pub hold_disconnect: AtomicBool,
     pub commands: Mutex<Vec<Vec<u8>>>,
+    pub eval_times: Mutex<Vec<std::time::Instant>>,
     pub reached: Notify,
     pub mutations: Mutex<Vec<Vec<Vec<u8>>>>,
     pub response_bytes: AtomicU64,
@@ -102,6 +103,10 @@ async fn forward_commands<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             frame.extend_from_slice(&bytes);
         }
         if eval {
+            gate.eval_times
+                .lock()
+                .unwrap()
+                .push(std::time::Instant::now());
             gate.mutations.lock().unwrap().push(arguments);
         }
         gate.hold_disconnect.store(false, Ordering::Release);
@@ -189,6 +194,11 @@ impl Proxy {
     pub fn stall_mutation(&self, direction: u8) {
         self.gate.mutation_seen.store(false, Ordering::Release);
         self.gate.mode.store(direction, Ordering::Release);
+    }
+    #[allow(dead_code)] // Only process takeover tests gate a specific outgoing EVAL.
+    pub fn hold_matching_command(&self, fragment: &'static [u8]) {
+        *self.gate.mutation_filter.lock().unwrap() = Some(fragment);
+        self.stall_mutation(2);
     }
     /// Hold the reply to the first EVAL containing this argument fragment.
     pub fn hold_matching_response(&self, fragment: &'static [u8]) {

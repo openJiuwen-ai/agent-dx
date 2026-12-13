@@ -4,6 +4,13 @@
 
 Shipped deployment examples:
 
+Coordinator standby probes default to `standby_check_seconds: 5` for a small
+header read and `standby_sync_seconds: 600` for complete validation after the
+first successful check. Startup failures retry with backoff, by default from
+5 to 60 seconds. Configure these periods through `service_overrides.coordinator.config`.
+Explicit short sync overrides still request full scans. See
+[standby and takeover](../../../docs/deployment/coordinator-standby.md).
+
 | File | Host roles | Redis mode |
 | --- | --- | --- |
 | `deployment.yaml` | Single-host Coordinator, Adxlet with embedded Relay, API Server and Ingress | External Redis |

@@ -72,27 +72,35 @@ pub use volumes::{
 const HEADER: &str = "header";
 const UPGRADE: &str = "node-upgrade";
 const UPGRADE_VERSION: &str = "node-upgrade-version";
-const CAS: &str = r#"
+// Both epoch changes and discovery writes must check Redis TIME and the
+// holder in the write itself. A delayed command can outlive any earlier renew.
+// Standalone storage users without election use the empty holder.
+const CHECK_LEASE: &str = r#"
+if ARGV[4] ~= '' then
+  local record = redis.call('GET', KEYS[3])
+  if not record then return 2 end
+  local lease = cjson.decode(record)
+  local t = redis.call('TIME')
+  local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+  if lease.holder ~= ARGV[4] or tonumber(lease.epoch) ~= tonumber(ARGV[5])
+      or tonumber(lease.renewed_at) + tonumber(lease.lease_ms) <= now then return 2 end
+end
+"#;
+const BEGIN_EPOCH: &str = r#"
 local old = redis.call('HGET', KEYS[1], 'header')
 if ARGV[1] == '' then
   if redis.call('HLEN', KEYS[1]) ~= 0 then return 0 end
-  redis.call('DEL',KEYS[3],KEYS[3]..':summary',KEYS[3]..':pending')
+  redis.call('DEL',KEYS[2],KEYS[2]..':summary',KEYS[2]..':pending')
 elseif old ~= ARGV[1] then return 0 end
-if #ARGV == 3 then
-  redis.call('HSET', KEYS[1], 'header', ARGV[2], 'epoch', ARGV[#ARGV])
-else
-  redis.call('HSET', KEYS[1], 'header', ARGV[2])
-  environment_put(ARGV[3], ARGV[4])
-end
-for i = 5, #ARGV, 2 do maintenance_put(KEYS[2], ARGV[i], ARGV[i+1]) end
-return 1
-"#;
-const RETIRE_FIELDS: &str = r#"
-if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
-for i = 4, #ARGV do
+for i = 6, #ARGV do
   environment_remove(ARGV[i])
 end
 redis.call('HSET', KEYS[1], 'header', ARGV[2], 'epoch', ARGV[3])
+return 1
+"#;
+const ADVERTISE: &str = r#"
+if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3])
 return 1
 "#;
 const RETIRE_ENVIRONMENT: &str = r#"
@@ -521,6 +529,9 @@ pub struct StoredSnapshot {
 }
 impl StoredSnapshot {
     pub fn validate(&self) -> Result<()> {
+        self.validate_until(|| false)
+    }
+    fn validate_until(&self, cancelled: impl Fn() -> bool) -> Result<()> {
         if self.shard_count == 0 {
             return Err(Error::Conflict);
         }
@@ -535,6 +546,9 @@ impl StoredSnapshot {
             }
         }
         for (id, i) in &self.environments {
+            if cancelled() {
+                return Err(Error::Unavailable("standby validation cancelled".into()));
+            }
             i.validate()?;
             let n = self
                 .nodes
@@ -777,7 +791,115 @@ pub struct RedisStore {
     connection: Arc<Connection>,
     key: String,
 }
+
+/// Small metadata probe on its own physical Redis connection. Cloning a
+/// MultiplexedConnection would still queue behind a large hash response.
+pub struct ControlHeaderReader {
+    client: redis::Client,
+    key: String,
+    timeout: Duration,
+    connection: Mutex<Option<redis::aio::MultiplexedConnection>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlHeader {
+    pub epoch: u64,
+    pub revision: u64,
+}
+
+impl ControlHeaderReader {
+    /// Read and validate only the header. Missing or corrupt metadata and
+    /// transport failures are errors; no control records are scanned or written.
+    pub async fn read(&self) -> Result<ControlHeader> {
+        let mut connection = self.connection.lock().await;
+        let operation = async {
+            if connection.is_none() {
+                let config = redis::AsyncConnectionConfig::new()
+                    .set_connection_timeout(None)
+                    .set_response_timeout(None);
+                *connection = Some(
+                    self.client
+                        .get_multiplexed_async_connection_with_config(&config)
+                        .await
+                        .map_err(|_| {
+                            Error::Unavailable("standby header connection unavailable".into())
+                        })?,
+                );
+            }
+            let encoded: Option<String> = redis::cmd("HGET")
+                .arg(&self.key)
+                .arg(HEADER)
+                .query_async(
+                    connection
+                        .as_mut()
+                        .expect("header connection initialized above"),
+                )
+                .await
+                .map_err(|_| Error::Unavailable("standby header read unavailable".into()))?;
+            let header: Header = decode(
+                encoded
+                    .as_deref()
+                    .ok_or_else(|| Error::Unavailable("control metadata missing".into()))?,
+            )?;
+            header.validate()?;
+            Ok(ControlHeader {
+                epoch: header.epoch,
+                revision: header.revision,
+            })
+        };
+        match timeout(self.timeout, operation).await {
+            Ok(Ok(header)) => Ok(header),
+            result => {
+                // Read-only cancellation needs no mutation fencing. Drop this
+                // channel so the next probe does not inherit a queued reply.
+                *connection = None;
+                match result {
+                    Ok(Err(error)) => Err(error),
+                    _ => Err(Error::Unavailable("standby header read timed out".into())),
+                }
+            }
+        }
+    }
+}
+
 impl RedisStore {
+    pub fn control_header_reader(&self) -> ControlHeaderReader {
+        ControlHeaderReader {
+            client: self.connection.client.clone(),
+            key: self.key.clone(),
+            timeout: self.connection.timeout,
+            connection: Mutex::new(None),
+        }
+    }
+
+    pub(crate) async fn read_snapshot_summary(
+        &self,
+        in_flight: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(u64, u64)> {
+        let mut cmd = redis::cmd("HGETALL");
+        cmd.arg(&self.key);
+        let reply: redis::Value = self.query(cmd).await?;
+        // Closing the receiver on stop or promotion cancels the CPU pass too.
+        // Keep conversion, record decoding and destruction off the lease loop.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            if tx.is_closed() {
+                return;
+            }
+            let result = (|| {
+                let raw = redis::from_redis_value(reply)
+                    .map_err(|_| Error::Unavailable("invalid control hash response".into()))?;
+                adx_observability::info!("standby validating control records");
+                let saved = snapshot_until(&raw, || tx.is_closed())?;
+                Ok((saved.revision, saved.generation))
+            })();
+            // Do not wake a caller while the completed scan still owns its permit.
+            drop(in_flight);
+            let _ = tx.send(result);
+        });
+        rx.await
+            .map_err(|_| Error::Unavailable("standby validation worker failed".into()))?
+    }
     fn notify_committed_change(&self, _revision: u64, fields: Vec<String>) {
         // Volume waiters share this bus. Their events carry an empty directory
         // delta, preserving cursor continuity without a full routing scan.
@@ -854,53 +976,32 @@ impl RedisStore {
         cmd.arg(&self.key);
         self.query(cmd).await
     }
-    async fn cas(
+    async fn advance_epoch(
         &self,
         expected: &str,
         header: &Header,
-        field: Option<(&str, String)>,
+        retired: &[String],
+        lease: Option<(&str, &str)>,
     ) -> Result<bool> {
-        let header_only = field.is_none();
-        let changed = field
-            .as_ref()
-            .map(|(name, _)| vec![(*name).to_owned()])
-            .unwrap_or_default();
-        let values = Self::publication_values(field.iter().map(|(f, v)| (*f, Some(v.as_str()))))?;
-        let artifacts = match &field {
-            Some((name, value)) if name.starts_with("environment:") => {
-                decode::<StoredEnvironment>(value)?
-                    .result
-                    .as_ref()
-                    .map(artifacts::record_artifacts)
-                    .unwrap_or_default()
-            }
-            _ => vec![],
-        };
-        let _access = self.lock_artifacts(&artifacts)?;
+        let (lease_key, holder) = lease.unwrap_or((&self.key, ""));
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(membership::script(CAS))
+        cmd.arg(membership::script(&format!("{CHECK_LEASE}{BEGIN_EPOCH}")))
             .arg(3)
             .arg(&self.key)
-            .arg(format!("{}:artifacts", self.key))
             .arg(format!("{}:business", self.key))
+            .arg(lease_key)
             .arg(expected)
-            .arg(encode(header)?);
-        if let Some((name, value)) = field {
-            cmd.arg(name).arg(value);
-            for artifact in artifacts {
-                cmd.arg(artifacts::artifact_key(&artifact))
-                    .arg(encode(&artifact)?);
-            }
-        }
-        if header_only {
-            cmd.arg(header.epoch.to_string());
-        }
-        let write = self.publication_write(header.epoch, changed).await;
+            .arg(encode(header)?)
+            .arg(header.epoch.to_string())
+            .arg(holder)
+            .arg(0)
+            .arg(retired);
+        let write = self.publication_write(header.epoch, Vec::new()).await;
         let applied: u8 = self.query(cmd).await?;
+        write.finish(applied == 1, Vec::new());
         if applied == 2 {
             return Err(Error::Conflict);
         }
-        write.finish(applied == 1, values);
         Ok(applied == 1)
     }
     /// Compare only the touched record under a stable process epoch.
@@ -1077,25 +1178,6 @@ impl RedisStore {
             .map(|value| decode(&value))
             .transpose()
     }
-    async fn retire_fields(
-        &self,
-        expected: &str,
-        header: &Header,
-        retired: &[String],
-    ) -> Result<bool> {
-        let mut cmd = redis::cmd("EVAL");
-        cmd.arg(membership::script(RETIRE_FIELDS))
-            .arg(1)
-            .arg(&self.key)
-            .arg(expected)
-            .arg(encode(header)?)
-            .arg(header.epoch.to_string());
-        for field in retired {
-            cmd.arg(field);
-        }
-        let applied: u8 = self.query(cmd).await?;
-        Ok(applied == 1)
-    }
     async fn retire_environment_with_cleanup(
         &self,
         expected: (&str, &str),
@@ -1178,11 +1260,34 @@ impl RedisStore {
     /// Called once per Coordinator startup, never on a Redis reconnect. A new epoch
     /// rejects old Coordinator writes; this is fencing, not leader election or HA.
     pub async fn begin(&self, shards: usize) -> Result<Session> {
+        self.begin_inner(shards, None).await
+    }
+
+    /// Take an epoch only while this holder owns the unbound lease. Discovery
+    /// published through the returned session must match the bound lease.
+    pub async fn begin_leased(
+        &self,
+        shards: usize,
+        namespace: &str,
+        holder: &str,
+    ) -> Result<Session> {
+        let (_, control) = adx_discovery::keys(namespace)?;
+        if control != self.key || holder.is_empty() {
+            return Err(Error::Invalid("invalid Coordinator lease identity".into()));
+        }
+        let key = adx_discovery::lease_key(namespace)?;
+        self.begin_inner(shards, Some((&key, holder))).await
+    }
+
+    async fn begin_inner(&self, shards: usize, lease: Option<(&str, &str)>) -> Result<Session> {
         if shards == 0 {
             return Err(Error::Invalid("shard count must be positive".into()));
         }
         for _ in 0..ATTEMPTS {
+            let read_started = std::time::Instant::now();
             let raw = self.raw().await?;
+            let first_read_us = read_started.elapsed().as_micros() as u64;
+            let validation_started = std::time::Instant::now();
             let old = raw.get(HEADER).map(String::as_str).unwrap_or("");
             let mut retired = Vec::new();
             let mut h = if raw.is_empty() {
@@ -1240,12 +1345,8 @@ impl RedisStore {
             };
             h.epoch.checked_mul(1_u64 << 32).ok_or(Error::Conflict)?;
             h.advance()?;
-            let applied = if retired.is_empty() {
-                self.cas(old, &h, None).await?
-            } else {
-                self.retire_fields(old, &h, &retired).await?
-            };
-            if applied {
+            let validation_us = validation_started.elapsed().as_micros() as u64;
+            if self.advance_epoch(old, &h, &retired, lease).await? {
                 self.connection
                     .active_epoch
                     .store(h.epoch, Ordering::Release);
@@ -1256,6 +1357,7 @@ impl RedisStore {
                     .clear();
                 let session = Session {
                     store: self.clone(),
+                    lease_holder: lease.map(|(_, holder)| Arc::from(holder)),
                     epoch: h.epoch,
                     create_receipts: Arc::new(create_receipts::ReceiptHints::new(
                         self.connection.transport_generation.load(Ordering::Acquire),
@@ -1275,7 +1377,11 @@ impl RedisStore {
                 // can therefore commit after the pre-fence scan but before the
                 // epoch change. Read once after fencing; no new Session is yet
                 // exposed and all old-epoch Redis writes are now rejected.
+                let read_started = std::time::Instant::now();
                 let active = self.raw().await?;
+                let authoritative_read_us =
+                    first_read_us + read_started.elapsed().as_micros() as u64;
+                let indexes_started = std::time::Instant::now();
                 session.header(&active.get(HEADER).cloned())?;
                 session.rebuild_node_members(&active).await?;
                 session.rebuild_maintenance_indexes().await?;
@@ -1295,6 +1401,12 @@ impl RedisStore {
                         "Central creates retain authoritative request inspection"
                     );
                 }
+                adx_observability::info!(
+                    authoritative_read_us,
+                    validation_us,
+                    indexes_us = indexes_started.elapsed().as_micros() as u64,
+                    "Coordinator begin authoritative recovery complete"
+                );
                 return Ok(session);
             }
         }
@@ -1369,6 +1481,13 @@ fn legacy_deleted_capsule(id: &str, encoded: &str) -> Result<StoredEnvironment> 
     Ok(record)
 }
 fn snapshot(raw: &BTreeMap<String, String>) -> Result<StoredSnapshot> {
+    snapshot_until(raw, || false)
+}
+
+fn snapshot_until(
+    raw: &BTreeMap<String, String>,
+    cancelled: impl Fn() -> bool,
+) -> Result<StoredSnapshot> {
     let h: Header = decode(
         raw.get(HEADER)
             .ok_or_else(|| Error::Unavailable("control metadata missing".into()))?,
@@ -1382,6 +1501,9 @@ fn snapshot(raw: &BTreeMap<String, String>) -> Result<StoredSnapshot> {
         environments: BTreeMap::new(),
     };
     for (key, value) in raw {
+        if cancelled() {
+            return Err(Error::Unavailable("standby validation cancelled".into()));
+        }
         if let Some(id) = key.strip_prefix("node:") {
             out.nodes.insert(id.into(), decode(value)?);
         } else if let Some(id) = key.strip_prefix("environment:") {
@@ -1407,12 +1529,13 @@ fn snapshot(raw: &BTreeMap<String, String>) -> Result<StoredSnapshot> {
         .max()
         .unwrap_or(0)
         .max(h.generation);
-    out.validate()?;
+    out.validate_until(cancelled)?;
     Ok(out)
 }
 #[derive(Clone)]
 pub struct Session {
     store: RedisStore,
+    lease_holder: Option<Arc<str>>,
     epoch: u64,
     create_receipts: Arc<create_receipts::ReceiptHints>,
     inspection: Arc<inspection::InspectionCache>,
@@ -1454,14 +1577,20 @@ impl Session {
             self.header(&header_value)?;
             let expected_header = header_value.as_deref().ok_or(Error::Conflict)?;
             let mut cmd = redis::cmd("EVAL");
-            cmd.arg("if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end; redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3]); return 1")
-                .arg(2)
+            cmd.arg(format!("{CHECK_LEASE}{ADVERTISE}"))
+                .arg(3)
                 .arg(&self.store.key)
                 .arg(&key)
+                .arg(adx_discovery::lease_key(namespace)?)
                 .arg(expected_header)
                 .arg(encode(&record)?)
-                .arg(ttl.as_millis() as u64);
+                .arg(ttl.as_millis() as u64)
+                .arg(self.lease_holder.as_deref().unwrap_or_default())
+                .arg(self.epoch);
             let accepted: u64 = self.store.query(cmd).await?;
+            if accepted == 2 {
+                return Err(Error::Conflict);
+            }
             if accepted == 1 {
                 return Ok(());
             }

@@ -1636,6 +1636,7 @@ mod tests {
         ));
         Session {
             store,
+            lease_holder: None,
             epoch: 1,
             create_receipts: Arc::new(super::create_receipts::ReceiptHints::new(0, true)),
             inspection,

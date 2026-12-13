@@ -11,7 +11,8 @@
 //! orchestrator replaces it.
 use bytes::Bytes;
 use http_body_util::Full;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -52,14 +53,22 @@ impl Role {
 /// Shared role state, updated by the process lifecycle and read by the
 /// readiness endpoint.
 #[derive(Clone)]
-pub struct Readiness(watch::Sender<Role>);
+pub struct Readiness(watch::Sender<Role>, Arc<Mutex<Option<Instant>>>);
 
 impl Readiness {
     pub fn new() -> Self {
-        Self(watch::channel(Role::Preparing).0)
+        Self(watch::channel(Role::Preparing).0, Arc::default())
     }
     pub fn get(&self) -> Role {
         *self.0.borrow()
+    }
+    /// Timestamp for the primary's authoritative recovery and index rebuild.
+    /// Standby checks never set this. It does not itself open primary service.
+    pub fn recovered(&self) {
+        *self.1.lock().expect("recovery timestamp lock poisoned") = Some(Instant::now());
+    }
+    pub fn recovered_at(&self) -> Option<Instant> {
+        *self.1.lock().expect("recovery timestamp lock poisoned")
     }
     /// Enter or update the standby role. A successful synchronization
     /// latches readiness and never unlatches; a failed refresh of an
@@ -183,6 +192,7 @@ mod tests {
     #[test]
     fn readiness_only_distinguishes_initialization() {
         let readiness = Readiness::new();
+        assert!(readiness.recovered_at().is_none());
         assert!(!readiness.get().ready());
         readiness.standby(false);
         assert!(!readiness.get().ready());
@@ -191,6 +201,10 @@ mod tests {
         // A stale refresh never un-readies a synced standby.
         readiness.standby(false);
         assert!(readiness.get().ready());
+        assert!(readiness.recovered_at().is_none());
+        readiness.recovered();
+        assert!(readiness.recovered_at().is_some());
+        assert!(matches!(readiness.get(), Role::Standby { .. }));
         readiness.promote();
         assert_eq!(readiness.get(), Role::Primary);
         // Late standby updates must not demote a primary.

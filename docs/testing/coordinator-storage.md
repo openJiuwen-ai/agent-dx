@@ -4,6 +4,10 @@
 
 ## 模块与边界
 
+备用实例的轻量检查、完整校验、readiness 与接管边界见
+[备用与接管说明](../deployment/coordinator-standby.md)，真实 Redis 和十万条记录的
+组合验收入口见 [任务 09/11 验证](coordinator-standby.md)。
+
 | 模块 | 职责 |
 |---|---|
 | `coordinator/src/storage.rs`：`RedisStore` | Redis 连接、超时、断线后重新连接、原子条件提交 |
@@ -29,15 +33,15 @@
 
 节点更新和实例提交使用 HMGET 读取头部与目标字段，再通过比较旧头部的 Lua 脚本提交。只有首次节点注册需要统计各域节点数；全量 HGETALL 用于启动恢复和完整目录读取，不用于每次实例结果提交。
 
-脚本不解析 JSON、不把 u64 转为 Lua 浮点数。验证和计数器递增在 Rust 中进行，脚本只比较字节，最终用一条 HSET 同时写入记录和新头部。Redis 保证脚本执行期间不被其他命令插入；使用单条写命令也避免脚本先写部分数据、随后报错的路径。[Redis 脚本语义](https://redis.io/docs/latest/develop/programmability/eval-intro/)
+任期推进与服务发现发布在各自的 Lua 脚本内读取租约 JSON，利用 Redis TIME 判断是否过期，同时校验持有者、绑定任期及控制头。Redis 保证脚本执行期间不被其他命令插入。[Redis 脚本语义](https://redis.io/docs/latest/develop/programmability/eval-intro/)
 
 实例和发布版本不存在两份独立提交的状态：Redis 中的节点、Environment 和控制头仍由一次 CAS 原子推进。revision 是集群目录发布游标，允许包含不改变路由的更新；不是 adxlet 的实例 revision。Coordinator 进程内维护有界变更流，只记录已确认提交的 revision 与受影响字段，用于从 Redis 定点读取并生成 gRPC 增量；它不是第二份持久化账本。进程重启、revision 断档或内存变更流溢出时仍从同一个 Redis 全量视图恢复。
 
-这个布局面向已选的单 Coordinator、单 Redis。全局头部 CAS 会串行化持久化写入，有限重试 32 次后返回暂不可用。全量读取只保留在启动恢复、订阅重置和变更断档恢复路径；普通 claim、commit 和节点心跳不得让历史终态记录重新进入发布热路径。数据规模增大时，仍需分别测量启动全量读取、CAS 提交争用和增量发布，不能沿用调度内核基准作为存储性能证据。
+这个布局面向已选的单 Coordinator、单 Redis。全局头部 CAS 会串行化持久化写入，有限重试 32 次后返回暂不可用。全量读取用于启动恢复、备用完整校验、订阅重置和变更断档恢复等路径；普通 claim、commit 和节点心跳不得让历史终态记录重新进入发布热路径。数据规模增大时，仍需分别测量启动全量读取、CAS 提交争用和增量发布，不能沿用调度内核基准作为存储性能证据。
 
 ## 写入与恢复契约
 
-1. **Coordinator 启动**：`RedisStore::begin(scheduler_shards)` 增加持久化 epoch，返回 Session；加载目录并通过 `Coordinator::restore` 重建调度状态。旧 `capsule:<id>` 或 `environment:<id>` 只有在确认已删除且不占资源时才原子移除；仍可能运行、格式不明或同 ID 新旧字段共存时不自动丢弃。缺少头部、未知 schema、域数量不兼容、非法归属或重复卡占用也会阻止恢复。暂不可用时进程保持运行但不开放服务，每 5 秒重试并记录原因；不会把损坏目录重新初始化为空集群。
+1. **Coordinator 启动**：取得租约后由 `RedisStore::begin_leased` 增加持久化 epoch，返回 Session；加载目录并通过 `Coordinator::restore` 重建调度状态。旧 `capsule:<id>` 或 `environment:<id>` 只有在确认已删除且不占资源时才原子移除；仍可能运行、格式不明或同 ID 新旧字段共存时不自动丢弃。缺少头部、未知 schema、域数量不兼容、非法归属或重复卡占用也会阻止恢复。暂不可用时进程保持运行但不开放服务，每 5 秒重试并记录原因；不会把损坏目录重新初始化为空集群。
 2. **节点注册**：首次按节点数量最少的域分配，并列时轮转；已有节点保留 shard_id。节点地址与资源更新也通过条件提交。恢复到内存后的所有节点暂时关闭新调度，重新注册后才参与选点。
 3. **首次分配**：调度内核产生 Assignment；`Session::reserve` 持久化后才能向节点派发。请求仍在等待资源时不写 Redis，重启后由客户端重试。不能把仅有的内存分配当作可执行的持久化授权。
 4. **节点结果**：adxlet 完成本机操作后提交结果，Coordinator 核验 EnvironmentSpec、完整 Assignment、实例 revision 和占用一致性，再调用 `Session::commit`。普通生命周期操作没有新增一轮 Coordinator 操作意图登记。Running 才进入路由视图；Failed 移除路由但保留诊断状态；Deleted 在同一次 Redis Lua 提交中推进 header、删除完整记录并写入 10 分钟最小幂等回执。
