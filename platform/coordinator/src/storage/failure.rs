@@ -422,7 +422,7 @@ impl Session {
             let applied = self.store.query::<u8>(command).await?;
             if applied == 1 {
                 inventory_write
-                    .finish(true, |inventory| {
+                    .finish_holds(id, |inventory| {
                         cached_holds
                             .into_iter()
                             .filter_map(|(id, hold)| inventory.put_hold(id, hold))

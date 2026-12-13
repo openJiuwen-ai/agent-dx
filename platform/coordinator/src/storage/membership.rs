@@ -39,7 +39,7 @@ end
 "#;
 
 pub(super) fn script(body: &str) -> String {
-    format!("{LUA}{body}")
+    format!("{}{LUA}{body}", maintenance::LUA)
 }
 
 impl Session {

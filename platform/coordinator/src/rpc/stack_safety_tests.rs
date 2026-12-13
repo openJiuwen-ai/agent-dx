@@ -93,3 +93,12 @@ fn creation_future_layouts_leave_room_on_the_default_thread_stack() {
         assert!(bytes <= 64 * 1024, "{name} future is {bytes} bytes");
     }
 }
+
+#[test]
+fn maintenance_future_layouts_leave_room_for_node_rpc_and_ack_replay() {
+    // Snapshot GC runs inside an already active control RPC runtime. Keep the
+    // page driver small even when a deletion spans both a node ACK and a CAS.
+    let bytes = future_size(|rpc: &'static CoordinatorRpc| rpc.collect_snapshots());
+    eprintln!("maintenance future layout: collect_snapshots = {bytes} bytes");
+    assert!(bytes <= 8 * 1024, "Snapshot GC future is {bytes} bytes");
+}
