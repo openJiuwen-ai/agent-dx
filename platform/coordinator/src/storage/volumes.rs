@@ -126,6 +126,16 @@ impl Catalog {
         &mut self,
         snapshot: &mut adx_core::snapshots::Snapshot,
     ) -> Result<()> {
+        if snapshot
+            .template
+            .compatibility
+            .as_ref()
+            .is_some_and(|c| !c.private_ws.is_empty())
+        {
+            return Err(Error::Invalid(
+                "private service credentials cannot be snapshotted".into(),
+            ));
+        }
         if !has_volumes(&snapshot.template) {
             return Ok(());
         }

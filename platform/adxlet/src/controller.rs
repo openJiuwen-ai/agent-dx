@@ -870,6 +870,7 @@ impl Controller {
             }
             Command::Snapshot(request, ack) => {
                 let result = if self.retired || self.authority_fenced || self.record.stop_phase().is_some()
+                    || self.record.spec.compatibility.as_ref().is_some_and(|c|!c.private_ws.is_empty())
                     || self.record.spec.execution.mounts.iter().any(|m| matches!(&m.source,adx_core::execution::MountSource::Volume(v) if v.environment_exclusive)) {
                     Err(Error::Conflict)
                 } else {

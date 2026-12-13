@@ -154,7 +154,8 @@ pub struct EnvironmentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_policy: Option<environment_control::RunPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compatibility: Option<environment_control::EnvironmentCompatibility>,
+    // Keep the optional compatibility contract out of nested execution records.
+    pub compatibility: Option<Box<environment_control::EnvironmentCompatibility>>,
     #[serde(default)]
     pub runtime_profile: Option<runtime_profile::RuntimeProfile>,
     #[serde(default)]
@@ -197,6 +198,28 @@ impl EnvironmentSpec {
         }
         if let Some(compatibility) = &self.compatibility {
             compatibility.validate()?;
+            for target in &compatibility.private_ws {
+                let port = target.validate()?;
+                let service = self
+                    .envd
+                    .as_ref()
+                    .filter(|service| service.gateway_auth)
+                    .ok_or_else(|| Error::Invalid("trusted service ingress required".into()))?;
+                let expected = envd::service_ingress_rules(port, &service.ingress_sources)?;
+                if self.snapshot_id.is_some()
+                    || !self.execution.private_service_ports.contains(&port)
+                    || self.execution.data_plane.port_forward
+                        != execution::DataPlaneSecurityMode::TlsToken
+                    || !self.execution.ports.is_empty()
+                    || expected
+                        .iter()
+                        .any(|r| !self.execution.protected_ingress.contains(r))
+                {
+                    return Err(Error::Invalid(
+                        "inconsistent private WebSocket service declaration".into(),
+                    ));
+                }
+            }
         }
         if let Some(run_policy) = &self.run_policy {
             run_policy.validate()?;

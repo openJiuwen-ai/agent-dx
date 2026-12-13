@@ -1,8 +1,33 @@
 use crate::control as pb;
 use adx_core::environment_control::{
-    EnvironmentCompatibility, EnvironmentControlRecord, RunExpiryAction, RunPolicy,
+    EnvironmentCompatibility, EnvironmentControlRecord, PrivateWebSocket, RunExpiryAction,
+    RunPolicy,
 };
 use std::fmt;
+
+/// Derive a bearer for one service on this runtime only. Never send the root
+/// credential to a client of a multi-service environment.
+pub fn private_service_token(
+    secret: &str,
+    runtime_id: &str,
+    port: u32,
+    path: &str,
+) -> adx_core::Result<String> {
+    use hmac::{Hmac, Mac};
+    if secret.len() < 32 || runtime_id.is_empty() {
+        return Err(adx_core::Error::Invalid(
+            "missing service execution identity".into(),
+        ));
+    }
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
+        .map_err(|_| adx_core::Error::Invalid("invalid service secret".into()))?;
+    mac.update(b"adx/private-service/v1\0");
+    mac.update(runtime_id.as_bytes());
+    mac.update(&[0]);
+    mac.update(&port.to_be_bytes());
+    mac.update(path.as_bytes());
+    Ok(format!("{:x}", mac.finalize().into_bytes()))
+}
 
 impl fmt::Debug for pb::EnvironmentCompatibility {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -26,9 +51,30 @@ impl fmt::Debug for pb::SandboxRouteCompatibility {
             .finish()
     }
 }
+impl From<pb::PrivateWebSocket> for PrivateWebSocket {
+    fn from(v: pb::PrivateWebSocket) -> Self {
+        Self {
+            port: v.port,
+            path: v.path,
+            auth_mode: v.auth_mode,
+        }
+    }
+}
+impl From<PrivateWebSocket> for pb::PrivateWebSocket {
+    fn from(v: PrivateWebSocket) -> Self {
+        Self {
+            port: v.port,
+            path: v.path,
+            auth_mode: v.auth_mode,
+        }
+    }
+}
+
 impl From<pb::EnvironmentCompatibility> for EnvironmentCompatibility {
     fn from(v: pb::EnvironmentCompatibility) -> Self {
         Self {
+            execution_scoped: v.execution_scoped,
+            private_ws: v.private_ws.into_iter().map(Into::into).collect(),
             template_id: v.template_id,
             envd_access_token: v.envd_access_token,
             traffic_access_token: v.traffic_access_token,
@@ -39,6 +85,8 @@ impl From<pb::EnvironmentCompatibility> for EnvironmentCompatibility {
 impl From<EnvironmentCompatibility> for pb::EnvironmentCompatibility {
     fn from(v: EnvironmentCompatibility) -> Self {
         Self {
+            execution_scoped: v.execution_scoped,
+            private_ws: v.private_ws.into_iter().map(Into::into).collect(),
             template_id: v.template_id,
             envd_access_token: v.envd_access_token,
             traffic_access_token: v.traffic_access_token,
@@ -101,12 +149,14 @@ mod tests {
     #[test]
     fn compatibility_debug_redacts_credentials_when_nested_in_spec() {
         let spec = pb::EnvironmentSpec {
-            compatibility: Some(pb::EnvironmentCompatibility {
+            compatibility: Some(Box::new(pb::EnvironmentCompatibility {
+                execution_scoped: None,
+                private_ws: Vec::new(),
                 template_id: "template".into(),
                 envd_access_token: "sdk-secret".into(),
                 traffic_access_token: "traffic-secret".into(),
                 allow_public_traffic: true,
-            }),
+            })),
             ..Default::default()
         };
         let debug = format!("{spec:?}");
@@ -117,6 +167,7 @@ mod tests {
     #[test]
     fn route_compatibility_debug_redacts_signing_key() {
         let compatibility = pb::SandboxRouteCompatibility {
+            private_ws: Vec::new(),
             envd_token_sha256: "envd-hash".into(),
             traffic_token_sha256: "traffic-hash".into(),
             allow_public_traffic: true,
@@ -127,5 +178,24 @@ mod tests {
         let debug = format!("{compatibility:?}");
         assert!(debug.contains("envd-hash"));
         assert!(!debug.contains("sdk-secret"));
+    }
+}
+
+#[cfg(test)]
+mod scoped_credentials {
+    use super::private_service_token;
+    #[test]
+    fn credential_changes_on_restore_or_service_change() {
+        let secret = "d".repeat(32);
+        let token = |runtime: &str, port, path: &str| {
+            private_service_token(&secret, runtime, port, path).unwrap()
+        };
+        let first = token("env-1", 7800, "/events");
+        assert_ne!(first, secret);
+        assert_eq!(first, token("env-1", 7800, "/events"));
+        assert_ne!(first, token("env-2", 7800, "/events"));
+        assert_ne!(first, token("env-1", 7801, "/events"));
+        assert_ne!(first, token("env-1", 7800, "/frames"));
+        assert!(private_service_token(&secret, "", 7800, "/events").is_err());
     }
 }

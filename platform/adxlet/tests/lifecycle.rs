@@ -201,6 +201,8 @@ fn envd_service() -> adx_core::envd::EnvdServiceConfig {
 }
 fn e2b_compatibility() -> adx_core::environment_control::EnvironmentCompatibility {
     adx_core::environment_control::EnvironmentCompatibility {
+        execution_scoped: None,
+        private_ws: Vec::new(),
         template_id: "base".into(),
         envd_access_token: "a".repeat(32),
         traffic_access_token: "b".repeat(32),
@@ -344,7 +346,7 @@ async fn compatibility_identity_does_not_enable_optional_service_health() {
     let deps = Dependencies::new(false);
     let node = node(&deps);
     let mut value = spec("native");
-    value.compatibility = Some(e2b_compatibility());
+    value.compatibility = Some(Box::new(e2b_compatibility()));
     let environment = node.environment(value, assignment("native")).unwrap();
     environment.create().await.unwrap();
 
@@ -556,7 +558,7 @@ async fn gateway_envd_network_replacement_requires_the_persisted_guard_before_ba
         access_token: None,
         ingress_sources: vec!["10.0.0.2".into()],
     });
-    value.compatibility = Some(compatibility);
+    value.compatibility = Some(Box::new(compatibility));
     value.execution.network = Some(guarded_policy());
     value.execution.protected_ingress = guarded_policy().traffic.unwrap().rules;
     value.execution.private_service_ports = vec![49_983];

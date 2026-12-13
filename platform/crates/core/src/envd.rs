@@ -30,6 +30,14 @@ pub const ENVD_GUARD_ALLOW_PRIORITY: u32 = u32::MAX - 1;
 /// Construct the canonical envd deny/allow rules from exact trusted IPv4 sources.
 /// Returns Invalid for an empty list, malformed, unspecified or multicast address.
 pub fn gateway_ingress_rules(sources: &[String]) -> Result<Vec<crate::execution::NetworkRule>> {
+    service_ingress_rules(ENVD_PORT, sources)
+}
+
+/// Construct immutable direct-network protection for one private guest listener.
+pub fn service_ingress_rules(
+    port: u16,
+    sources: &[String],
+) -> Result<Vec<crate::execution::NetworkRule>> {
     use crate::execution::{
         NetworkAction, NetworkDirection, NetworkPeer, NetworkProtocol, NetworkRule, PortRange,
     };
@@ -41,7 +49,7 @@ pub fn gateway_ingress_rules(sources: &[String]) -> Result<Vec<crate::execution:
         })
     {
         return Err(Error::Invalid(
-            "envd requires exact trusted ingress IPv4 sources".into(),
+            "private service requires exact trusted ingress IPv4 sources".into(),
         ));
     }
     let rule = |action, priority, peer| NetworkRule {
@@ -51,8 +59,8 @@ pub fn gateway_ingress_rules(sources: &[String]) -> Result<Vec<crate::execution:
         peer,
         environment_port: 0,
         environment_port_range: Some(PortRange {
-            first: u32::from(ENVD_PORT),
-            last: u32::from(ENVD_PORT),
+            first: u32::from(port),
+            last: u32::from(port),
         }),
         priority,
     };

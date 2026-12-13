@@ -57,8 +57,17 @@ pub enum E2bTargetError {
     ConflictingTarget,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct PrivateGrant {
+    #[serde(flatten)]
+    pub target: adx_core::environment_control::PrivateWebSocket,
+    pub token_sha256: String,
+}
+
 #[derive(Clone, Deserialize, PartialEq, Eq, Default)]
 pub struct E2bRouteConfig {
+    #[serde(default)]
+    pub private_ws: Vec<PrivateGrant>,
     pub envd_token_sha256: String,
     pub traffic_token_sha256: String,
     pub allow_public_traffic: bool,
@@ -202,6 +211,38 @@ fn valid_sandbox_id(value: &str) -> bool {
         && !value.ends_with('-')
 }
 
+impl PrivateGrant {
+    /// Verify only the selected listener. The adapter owns service selection,
+    /// credential header and the policy for other services on this environment.
+    fn authorize_upgrade<B>(
+        &self,
+        request: &Request<B>,
+        port: u16,
+        credential: &str,
+    ) -> Result<(), E2bAuthorizationError> {
+        let headers = request.headers();
+        if self.target.validate().ok() != Some(port)
+            || reserved_port(port)
+            || matches!(port, ENVD_PORT | EXECD_PORT)
+            || request.method() != http::Method::GET
+            || request.uri().path_and_query().map(|v| v.as_str()) != Some(self.target.path.as_str())
+            || !headers
+                .get(header::UPGRADE)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+            || !headers
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+                })
+        {
+            return Err(E2bAuthorizationError::Forbidden);
+        }
+        verify_header(headers, credential, &self.token_sha256)
+    }
+}
+
 impl E2bRouteConfig {
     pub fn authorize<B>(
         &self,
@@ -213,6 +254,19 @@ impl E2bRouteConfig {
         }
         if !self.valid_signing_material() {
             return Err(E2bAuthorizationError::Unavailable);
+        }
+        if !self.private_ws.is_empty() {
+            // This E2B profile is a closed allowlist. Never fall through to
+            // ordinary port or envd authorization on an unmatched grant.
+            if self.allow_public_traffic {
+                return Err(E2bAuthorizationError::Forbidden);
+            }
+            return self
+                .private_ws
+                .iter()
+                .find(|g| g.target.port == u32::from(target.port))
+                .ok_or(E2bAuthorizationError::Forbidden)?
+                .authorize_upgrade(request, target.port, TRAFFIC_ACCESS_TOKEN);
         }
         match target.port {
             EXECD_PORT => Err(E2bAuthorizationError::Forbidden),
@@ -337,6 +391,7 @@ mod tests {
 
     fn config(public: bool) -> E2bRouteConfig {
         E2bRouteConfig {
+            private_ws: Vec::new(),
             envd_token_sha256: hex_sha256(b"envd"),
             traffic_token_sha256: hex_sha256(b"traffic"),
             allow_public_traffic: public,
@@ -344,6 +399,74 @@ mod tests {
             envd_gateway_auth: false,
             envd_signing_key: String::new(),
         }
+    }
+
+    #[test]
+    fn private_grants_isolate_three_services_and_reject_the_environment_secret() {
+        let cases = [
+            (7811, "/a", "one"),
+            (7822, "/b", "two"),
+            (7833, "/c", "three"),
+        ];
+        let services: Vec<_> = cases.iter().map(|(port,path,token)| serde_json::json!({
+            "port":port, "path":path, "auth_mode":"Token", "token_sha256":hex_sha256(token.as_bytes())
+        })).collect();
+        let policy: E2bRouteConfig = serde_json::from_value(serde_json::json!({
+            "envd_token_sha256":hex_sha256(b"envd"), "traffic_token_sha256":hex_sha256(b"master"),
+            "envd_ready":true, "allow_public_traffic":false, "private_ws":services
+        }))
+        .unwrap();
+        for (port, path, expected) in cases {
+            let target = E2bTarget {
+                sandbox_id: "service-test".into(),
+                port,
+            };
+            for key in ["one", "two", "three", "master", "envd"] {
+                let request = Request::builder()
+                    .uri(path)
+                    .header(header::CONNECTION, "Upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header(TRAFFIC_ACCESS_TOKEN, key)
+                    .body(())
+                    .unwrap();
+                assert_eq!(policy.authorize(&request, &target).is_ok(), key == expected);
+            }
+        }
+    }
+
+    #[test]
+    fn private_ws_credential_cannot_authorize_another_route() {
+        let policy: E2bRouteConfig = serde_json::from_value(serde_json::json!({
+            "envd_token_sha256":hex_sha256(b"other"), "traffic_token_sha256":hex_sha256(b"traffic"),
+            "envd_ready":true,"allow_public_traffic":false,
+            "private_ws":[{"port":7821,"path":"/events","auth_mode":"Token","token_sha256":hex_sha256(b"traffic")}]
+        }))
+        .unwrap();
+        let mut target = E2bTarget {
+            sandbox_id: "plain-test".into(),
+            port: 7821,
+        };
+        let handshake = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header(TRAFFIC_ACCESS_TOKEN, "traffic")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .body(())
+                .unwrap()
+        };
+        assert!(policy.authorize(&handshake("/events"), &target).is_ok());
+        for path in ["/", "/events?x", "/events/", "/ready"] {
+            assert_eq!(
+                policy.authorize(&handshake(path), &target),
+                Err(E2bAuthorizationError::Forbidden)
+            );
+        }
+        let mut plain = handshake("/events");
+        plain.headers_mut().remove(header::UPGRADE);
+        assert!(policy.authorize(&plain, &target).is_err());
+        target.port = 7811;
+        assert!(policy.authorize(&handshake("/events"), &target).is_err());
     }
 
     #[test]

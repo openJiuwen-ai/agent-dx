@@ -37,7 +37,15 @@ message EnvdServiceConfig {
 }
 
 
+message PrivateWebSocket {
+  uint32 port = 1;
+  string path = 2;
+  string auth_mode = 3;
+}
 message EnvironmentCompatibility {
+  repeated PrivateWebSocket private_ws = 14;
+  // Unset only for historical records or environments without private services.
+  optional bool execution_scoped = 15;
   string template_id = 1;
   string envd_access_token = 3;
   string traffic_access_token = 4;

@@ -147,6 +147,7 @@ fn e2b_route(relay_address: String, sandbox_ip: IpAddr) -> RouteInfo {
         port_forward_security_mode: Default::default(),
         port_forward_routes: Vec::new(),
         e2b: Some(data_plane_gateway::ingress::e2b_route::E2bRouteConfig {
+            private_ws: Vec::new(),
             envd_token_sha256: sha256(ENVD_TOKEN),
             traffic_token_sha256: sha256(TRAFFIC_TOKEN),
             allow_public_traffic: false,
@@ -427,4 +428,133 @@ for http2 in (False, True):
             assert response.status_code == 401, response.text
 "#
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "uses a non-loopback fixture address and Python TLS client"]
+async fn private_ws_service_requires_token_and_strips_it_on_upgrade() {
+    use tokio::io::AsyncBufReadExt;
+    let ip = sandbox_ip();
+    let mut listeners = Vec::new();
+    let mut ports = Vec::new();
+    for _ in 0..3 {
+        let app = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = app.local_addr().unwrap().port();
+        ports.push(port);
+        listeners.push(tokio::spawn(async move {
+        let (mut socket, _) = app.accept().await.unwrap();
+        let mut request = tokio::io::BufReader::new(&mut socket);
+        let mut line = String::new(); let mut epoch = false;
+        loop {
+            line.clear();
+            assert!(request.read_line(&mut line).await.unwrap() > 0);
+            assert!(!line
+                .to_ascii_lowercase()
+                .starts_with("e2b-traffic-access-token:"));
+            if line.to_ascii_lowercase().starts_with("x-adx-execution:") {
+                assert_eq!(line.split_once(':').unwrap().1.trim(), sha256(SANDBOX_ID));
+                epoch = true;
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(epoch);
+        socket.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        let mut data = [0u8; 4];
+        socket.read_exact(&mut data).await.unwrap();
+        socket.write_all(&data).await.unwrap();
+    }));
+    }
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let relay = Arc::new(
+        Relay::new(GatewayPolicy::new(vec![format!("{ip}/32")
+            .parse()
+            .unwrap()]))
+        .with_route_enforcement(),
+    );
+    relay
+        .activate_route(SANDBOX_ID.into(), SANDBOX_ID.into(), ip)
+        .await;
+    let relay_task = serve_relay(relay_listener, relay);
+    let store = Arc::new(RouteStore::new());
+    let mut route = e2b_route(relay_addr.to_string(), ip);
+    route.private_service_ports.extend(ports.iter().copied());
+    route.port_forward_security_mode =
+        data_plane_gateway::common::route::DataPlaneSecurityMode::TlsToken;
+    let policy = route.e2b.as_mut().unwrap();
+    for (index, port) in ports.iter().copied().enumerate() {
+        policy
+            .private_ws
+            .push(data_plane_gateway::ingress::e2b_route::PrivateGrant {
+                token_sha256: sha256(&format!("{TRAFFIC_TOKEN}-{index}")),
+                target: adx_core::environment_control::PrivateWebSocket {
+                    port: u32::from(port),
+                    path: "/events".into(),
+                    auth_mode: "Token".into(),
+                },
+            });
+    }
+    store.put(route);
+    store.set_ready(true);
+    let ingress = Arc::new(
+        Ingress::new(
+            Arc::new(IngressRouteResolver::new(store)),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
+            IngressAuthenticator::disabled(),
+            50090,
+            8765,
+            "127.0.0.1:1",
+            Vec::new(),
+        )
+        .with_port_host_domain(Some("sandbox.test".into()))
+        .with_e2b_enabled(true)
+        .with_client_acl(vec!["127.0.0.1/32".parse().unwrap()], false),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown, rx) = watch::channel(false);
+    let server = tokio::spawn(ingress.serve_http_tls(listener, tls_acceptor(), rx));
+    let script = r#"
+import socket, ssl, sys
+address, ports, sandbox, token = sys.argv[1:]
+ctx = ssl._create_unverified_context() # loopback fixture, bundled test certificate
+for index, port in enumerate(ports.split(",")):
+   for supplied in (None,token,*(token+"-"+str(i) for i in range(3))):
+    allowed = supplied == token+"-"+str(index)
+    with ctx.wrap_socket(socket.create_connection(('127.0.0.1',int(address)),timeout=5),server_hostname='sandbox.test') as client:
+        credential = ('e2b-traffic-access-token: '+supplied+'\r\n') if supplied else ''
+        client.sendall((f'GET /events HTTP/1.1\r\nHost: {port}-{sandbox}.sandbox.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nx-adx-execution: forged\r\n'+credential+'\r\n').encode())
+        r=client.makefile('rb')
+        status=int(r.readline().split()[1])
+        print('private port',index,'allowed',allowed,'status',status,flush=True)
+        assert status == (101 if allowed else 401)
+        if allowed:
+            while r.readline() != b'\r\n': pass
+            client.sendall(b'ping')
+            assert r.read(4) == b'ping'
+"#;
+    let result = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            &addr.port().to_string(),
+            &ports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            SANDBOX_ID,
+            TRAFFIC_TOKEN,
+        ])
+        .status()
+        .unwrap();
+    assert!(result.success());
+    for task in listeners {
+        task.await.unwrap();
+    }
+    shutdown.send(true).unwrap();
+    server.await.unwrap().unwrap();
+    relay_task.abort();
 }

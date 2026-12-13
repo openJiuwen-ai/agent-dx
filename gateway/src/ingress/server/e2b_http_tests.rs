@@ -23,6 +23,7 @@ fn gateway(allow_http: bool, frontend: String, public: bool) -> Arc<Ingress> {
         port_forward_routes: Vec::new(),
         private_service_ports: vec![49_983],
         e2b: Some(E2bRouteConfig {
+            private_ws: Vec::new(),
             envd_token_sha256: format!("{:x}", Sha256::digest(b"envd-token")),
             traffic_token_sha256: format!("{:x}", Sha256::digest(b"traffic-token")),
             allow_public_traffic: public,

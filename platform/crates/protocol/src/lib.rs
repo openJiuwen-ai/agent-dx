@@ -4,6 +4,7 @@ mod checkpoint_cleanup;
 mod envd;
 mod environment_control;
 pub use admission::{scheduling_deadline, scheduling_failure};
+pub use environment_control::private_service_token;
 mod runtime_profile;
 mod snapshots;
 mod volumes;
@@ -41,7 +42,7 @@ impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
         let spec = Self {
             run_policy: value.run_policy.map(TryInto::try_into).transpose()?,
             envd: value.envd.map(Into::into),
-            compatibility: value.compatibility.map(Into::into),
+            compatibility: value.compatibility.map(|value| Box::new((*value).into())),
             runtime_profile: value.runtime_profile.map(TryInto::try_into).transpose()?,
             snapshot_id: value.snapshot_id,
             lifecycle: value
@@ -81,7 +82,7 @@ impl From<adx_core::EnvironmentSpec> for control::EnvironmentSpec {
         Self {
             run_policy: value.run_policy.map(Into::into),
             envd: value.envd.map(Into::into),
-            compatibility: value.compatibility.map(Into::into),
+            compatibility: value.compatibility.map(|value| Box::new((*value).into())),
             runtime_profile: value.runtime_profile.map(Into::into),
             snapshot_id: value.snapshot_id,
             lifecycle: Some(value.lifecycle.into()),
@@ -164,12 +165,16 @@ mod tests {
                 access_token: Some("a".repeat(32)),
                 ingress_sources: Vec::new(),
             }),
-            compatibility: Some(adx_core::environment_control::EnvironmentCompatibility {
-                template_id: "template-id".into(),
-                envd_access_token: "a".repeat(32),
-                traffic_access_token: "b".repeat(32),
-                allow_public_traffic: false,
-            }),
+            compatibility: Some(Box::new(
+                adx_core::environment_control::EnvironmentCompatibility {
+                    execution_scoped: None,
+                    private_ws: Vec::new(),
+                    template_id: "template-id".into(),
+                    envd_access_token: "a".repeat(32),
+                    traffic_access_token: "b".repeat(32),
+                    allow_public_traffic: false,
+                },
+            )),
             runtime_profile: None,
             snapshot_id: None,
             lifecycle: Default::default(),

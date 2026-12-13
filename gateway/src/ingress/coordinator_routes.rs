@@ -7,7 +7,7 @@ use crate::common::route::{
     DataPlaneAuthMode, DataPlaneSecurityMode, EnvironmentStatus, PortForwardRoute, RouteCache,
     RouteInfo,
 };
-use crate::ingress::e2b_route::E2bRouteConfig;
+use crate::ingress::e2b_route::{E2bRouteConfig, PrivateGrant};
 use adx_discovery::RedisDiscovery;
 use adx_protocol::control as pb;
 use adx_transport::rpc::{RpcChannel, RpcClient};
@@ -136,6 +136,47 @@ fn route_info(r: &pb::PublishedRoute) -> Result<RouteInfo, String> {
         DataPlaneSecurityMode::TlsToken => DataPlaneAuthMode::Token,
         DataPlaneSecurityMode::Inherit | DataPlaneSecurityMode::Tls => DataPlaneAuthMode::None,
     };
+    let mut grants = Vec::new();
+    if let Some(policy) = &r.compatibility {
+        if policy.private_ws.len() > adx_core::environment_control::MAX_PRIVATE_SERVICES {
+            return Err("too many private services".into());
+        }
+        let mut ports = BTreeSet::new();
+        let mut hashes = BTreeSet::new();
+        for ws in &policy.private_ws {
+            let target = adx_core::environment_control::PrivateWebSocket {
+                port: ws.port,
+                path: ws.path.clone(),
+                auth_mode: ws.auth_mode.clone(),
+            };
+            target.validate().map_err(|e| e.to_string())?;
+            // A v1 publisher omitted the per-service digest. This fallback is
+            // never valid for scoped services or incomplete service groups.
+            let scoped = ws.execution_scoped || policy.private_ws.len() > 1;
+            let digest = if !scoped && ws.token_sha256.is_empty() {
+                &policy.traffic_token_sha256
+            } else {
+                &ws.token_sha256
+            };
+            if policy.allow_public_traffic
+                || !ports.insert(ws.port)
+                || !valid_sha256(digest)
+                || !hashes.insert(digest)
+                || policy.envd_token_sha256 == *digest
+                || (scoped && policy.traffic_token_sha256 == *digest)
+                || !r.private_service_ports.contains(&ws.port)
+                || !r.forwarded_ports.is_empty()
+                || auth_mode != DataPlaneAuthMode::Token
+                || policy.envd_token_sha256 == policy.traffic_token_sha256
+            {
+                return Err("inconsistent private WebSocket route".into());
+            }
+            grants.push(PrivateGrant {
+                target,
+                token_sha256: digest.clone(),
+            });
+        }
+    }
     Ok(RouteInfo {
         instance_id: r.environment_id.clone(),
         tenant_id: r.tenant_id.clone(),
@@ -175,6 +216,7 @@ fn route_info(r: &pb::PublishedRoute) -> Result<RouteInfo, String> {
             .compatibility
             .as_ref()
             .map(|compatibility| E2bRouteConfig {
+                private_ws: grants,
                 envd_token_sha256: compatibility.envd_token_sha256.clone(),
                 traffic_token_sha256: compatibility.traffic_token_sha256.clone(),
                 allow_public_traffic: compatibility.allow_public_traffic,
@@ -189,8 +231,12 @@ fn paused_e2b_config(spec: &pb::EnvironmentSpec) -> Result<Option<E2bRouteConfig
     let Some(compatibility) = &spec.compatibility else {
         return Ok(None);
     };
+    if !compatibility.private_ws.is_empty() {
+        return Err("private services require a published execution".into());
+    }
     let service = spec.envd.as_ref().ok_or("E2B envd service missing")?;
     Ok(Some(E2bRouteConfig {
+        private_ws: Vec::new(),
         envd_token_sha256: format!(
             "{:x}",
             Sha256::digest(compatibility.envd_access_token.as_bytes())
@@ -234,6 +280,7 @@ mod route_consumer_tests {
 
     fn compatibility() -> pb::SandboxRouteCompatibility {
         pb::SandboxRouteCompatibility {
+            private_ws: Vec::new(),
             envd_token_sha256: "a".repeat(64),
             traffic_token_sha256: "b".repeat(64),
             allow_public_traffic: false,
@@ -258,6 +305,80 @@ mod route_consumer_tests {
             private_service_ports: Vec::new(),
             compatibility: None,
         }
+    }
+
+    #[test]
+    fn legacy_private_route_and_ordinary_route_share_one_frame() {
+        let mut legacy = published_route("legacy-123", 1);
+        legacy.forwarded_ports.clear();
+        legacy.private_service_ports.push(7821);
+        let mut policy = compatibility();
+        // Old publishers only sent tags 1-3. The only digest was on the parent.
+        policy.private_ws.push(pb::PrivateWebSocketGrant {
+            port: 7821,
+            path: "/events".into(),
+            auth_mode: "Token".into(),
+            ..Default::default()
+        });
+        legacy.compatibility = Some(policy.clone());
+        let mut consumer = RouteConsumer::new(Arc::new(RouteStore::new()));
+        consumer
+            .apply(pb::RouteFrame {
+                epoch: 1,
+                revision: 1,
+                reset: true,
+                upserts: vec![published_route("regular-123", 1), legacy.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(consumer.routes.len(), 2);
+        let grant = route_info(&legacy).unwrap().e2b.unwrap();
+        assert_eq!(
+            grant.private_ws[0].token_sha256,
+            policy.traffic_token_sha256
+        );
+        let mut scoped = legacy.clone();
+        scoped.compatibility.as_mut().unwrap().private_ws[0].execution_scoped = true;
+        assert!(route_info(&scoped).is_err());
+        scoped.compatibility.as_mut().unwrap().private_ws[0].token_sha256 =
+            policy.traffic_token_sha256.clone();
+        assert!(route_info(&scoped).is_err());
+        let mut invalid = legacy.clone();
+        invalid.compatibility.as_mut().unwrap().private_ws[0].token_sha256 = "truncated".into();
+        assert!(route_info(&invalid).is_err());
+        let mut other = policy.private_ws[0].clone();
+        other.port = 7822;
+        other.token_sha256 = "c".repeat(64);
+        legacy.private_service_ports.push(7822);
+        legacy
+            .compatibility
+            .as_mut()
+            .unwrap()
+            .private_ws
+            .push(other);
+        assert!(route_info(&legacy).is_err());
+    }
+
+    #[test]
+    fn private_ws_requires_explicit_token_and_never_becomes_forwardable() {
+        let mut route = published_route("ordinary-123", 1);
+        route.forwarded_ports.clear();
+        route.private_service_ports.push(7821);
+        let mut policy = compatibility();
+        policy.private_ws.push(pb::PrivateWebSocketGrant {
+            execution_scoped: false,
+            token_sha256: policy.traffic_token_sha256.clone(),
+            port: 7821,
+            path: "/events".into(),
+            auth_mode: "Token".into(),
+        });
+        route.compatibility = Some(policy);
+        let info = route_info(&route).unwrap();
+        assert!(info.port_forward_routes.is_empty());
+        assert_eq!(info.port_forward_auth_mode(7821), DataPlaneAuthMode::Token);
+        route.port_forward_security_mode =
+            pb::DataPlaneSecurityMode::DataPlaneSecurityInherit as i32;
+        assert!(route_info(&route).is_err());
     }
 
     #[test]
@@ -374,12 +495,14 @@ mod route_consumer_tests {
     #[test]
     fn paused_metadata_keeps_e2b_policy_unavailable() {
         let spec = pb::EnvironmentSpec {
-            compatibility: Some(pb::EnvironmentCompatibility {
+            compatibility: Some(Box::new(pb::EnvironmentCompatibility {
+                execution_scoped: None,
+                private_ws: Vec::new(),
                 envd_access_token: "envd".into(),
                 traffic_access_token: "traffic".into(),
                 allow_public_traffic: true,
                 ..Default::default()
-            }),
+            })),
             envd: Some(pb::EnvdServiceConfig {
                 gateway_auth: true,
                 ..Default::default()
@@ -389,6 +512,7 @@ mod route_consumer_tests {
         assert_eq!(
             paused_e2b_config(&spec).unwrap(),
             Some(E2bRouteConfig {
+                private_ws: Vec::new(),
                 envd_token_sha256: format!("{:x}", Sha256::digest(b"envd")),
                 traffic_token_sha256: format!("{:x}", Sha256::digest(b"traffic")),
                 allow_public_traffic: true,
@@ -545,6 +669,19 @@ impl super::resolver::DemandResolver for CoordinatorConnection {
             .is_some_and(|o| !o.stop_phase.is_empty())
         {
             return Err(ResolveError::NotFound);
+        }
+        // A private service only connects to a published execution. Never wake it,
+        // including requests through a different service port on the same sandbox.
+        if spec
+            .compatibility
+            .as_ref()
+            .is_some_and(|c| !c.private_ws.is_empty())
+        {
+            return Err(if record.state == pb::EnvironmentState::Paused as i32 {
+                ResolveError::NotFound
+            } else {
+                ResolveError::NotReady
+            });
         }
         let runtime = record.runtime.as_ref().ok_or(ResolveError::NotFound)?;
         let data_plane = spec.execution.as_ref().and_then(|s| s.data_plane.as_ref());

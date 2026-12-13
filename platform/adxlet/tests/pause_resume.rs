@@ -3158,12 +3158,16 @@ async fn unsupported_snapshot_does_not_stop_source_or_allocate_capture() {
 #[tokio::test]
 async fn e2b_runtime_event_processes_guest_checkpoint_before_service_health() {
     let (_temp, backend, node, mut spec, assignment) = fixture();
-    spec.compatibility = Some(adx_core::environment_control::EnvironmentCompatibility {
-        template_id: "base".into(),
-        envd_access_token: "a".repeat(32),
-        traffic_access_token: "b".repeat(32),
-        allow_public_traffic: false,
-    });
+    spec.compatibility = Some(Box::new(
+        adx_core::environment_control::EnvironmentCompatibility {
+            execution_scoped: None,
+            private_ws: Vec::new(),
+            template_id: "base".into(),
+            envd_access_token: "a".repeat(32),
+            traffic_access_token: "b".repeat(32),
+            allow_public_traffic: false,
+        },
+    ));
     let handle = node.environment(spec, assignment).unwrap();
     let created = handle.create().await.unwrap();
     *backend.workload_request.lock().unwrap() = Some("guest-checkpoint".into());

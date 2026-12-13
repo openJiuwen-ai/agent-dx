@@ -69,9 +69,10 @@ pub(super) async fn create_spec(
     if snapshot.state != pb::SnapshotState::Ready as i32 {
         return Err(Status::failed_precondition("snapshot is not ready"));
     }
-    if spec.execution.as_ref().is_some_and(|e|e.mounts.iter().any(|m| matches!(&m.mount_source, Some(pb::mount_spec::MountSource::Volume(v)) if v.environment_exclusive))) {
+    if spec.compatibility.as_ref().is_some_and(|c| !c.private_ws.is_empty()) ||
+        spec.execution.as_ref().is_some_and(|e|e.mounts.iter().any(|m| matches!(&m.mount_source, Some(pb::mount_spec::MountSource::Volume(v)) if v.environment_exclusive))) {
         return Err(super::http::validation(super::ValidationError::unsupported(
-            "environment-exclusive mounts require a fresh environment",
+            "private services and environment-exclusive mounts require a fresh environment",
         )));
     }
     let service = spec
@@ -114,12 +115,14 @@ pub(super) async fn create_spec(
     if let Some(network) = network {
         spec.execution.get_or_insert_with(Default::default).network = Some(network.into());
     }
-    spec.compatibility = Some(pb::EnvironmentCompatibility {
+    spec.compatibility = Some(Box::new(pb::EnvironmentCompatibility {
+        execution_scoped: None,
+        private_ws: Vec::new(),
         template_id,
         envd_access_token: uuid::Uuid::new_v4().to_string(),
         traffic_access_token: uuid::Uuid::new_v4().to_string(),
         allow_public_traffic: public_traffic.unwrap_or(previous_public),
-    });
+    }));
     // Runtime configuration is independent from the SDK identity and credentials above.
     configure_envd_service(
         &mut spec,

@@ -2288,6 +2288,15 @@ impl Ingress {
         if ingress_security != IngressSecurity::Tls && !self.e2b_http_allowed() {
             return tls_required();
         }
+        let json_upgrade = request
+            .headers()
+            .get("x-adx-private-ws")
+            .is_some_and(|v| v == "1")
+            && request
+                .headers()
+                .get(header::ACCEPT)
+                .is_some_and(|v| v == "application/json")
+            && request.headers().contains_key(header::UPGRADE);
         let request_id = header_string(&request, "x-request-id");
         let route = match self
             .resolve_route(
@@ -2299,6 +2308,10 @@ impl Ingress {
             .await
         {
             Ok(route) => route,
+            // Preserve retry and outcome metadata for ordinary E2B clients.
+            Err(IngressOpenError::Resolve(ResolveError::NotFound)) if json_upgrade => {
+                return private_ws_error(StatusCode::NOT_FOUND)
+            }
             Err(error) => return error_response(error),
         };
         self.proxy_service_route(request, ingress_security, route)
@@ -2329,13 +2342,48 @@ impl Ingress {
                 "E2B routing is not enabled for this sandbox",
             );
         };
+        let restricted = !policy.private_ws.is_empty();
+        if restricted
+            && (ingress_security != IngressSecurity::Tls
+                || self.allow_any_client
+                || self
+                    .allowed_client_networks
+                    .iter()
+                    .any(|network| network.prefix_len() == 0)
+                || !route.private_service_ports.contains(&target.port)
+                || route.port_forward_auth_mode != crate::common::route::DataPlaneAuthMode::Token
+                || policy.allow_public_traffic)
+        {
+            return private_ws_error(StatusCode::FORBIDDEN);
+        }
         if let Err(error) = policy.authorize(&request, &target) {
+            if restricted {
+                return private_ws_error(error.status());
+            }
             return e2b_policy_error(error);
         }
+        if restricted && route.needs_resume {
+            return private_ws_error(StatusCode::GONE);
+        }
         if !self.resolver.route_is_current(&route) {
-            return error_response(IngressOpenError::RouteChanged);
+            return if restricted {
+                private_ws_error(StatusCode::SERVICE_UNAVAILABLE)
+            } else {
+                error_response(IngressOpenError::RouteChanged)
+            };
         }
         strip_service_credentials(&mut request, target.port);
+        if restricted {
+            use sha2::{Digest, Sha256};
+            // A restored application may retain its memory. Overwrite any
+            // caller-supplied epoch with an opaque execution-specific value.
+            let epoch = format!("{:x}", Sha256::digest(route.target.workload_id.as_bytes()));
+            let Ok(epoch) = header::HeaderValue::from_str(&epoch) else {
+                return private_ws_error(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            request.headers_mut().insert("x-adx-execution", epoch);
+            request.headers_mut().remove("x-adx-private-ws");
+        }
         if policy.envd_gateway_auth
             && target.port == super::e2b_route::ENVD_PORT
             && strip_gateway_envd_credentials(&mut request).is_err()
@@ -2346,10 +2394,20 @@ impl Ingress {
         if upgrade_requested {
             let stream = match self.open_service_http_stream(route).await {
                 Ok(stream) => stream,
+                Err(error) if restricted => {
+                    return private_ws_error(
+                        error_response(IngressOpenError::Connect(error)).status(),
+                    )
+                }
                 Err(error) => return error_response(IngressOpenError::Connect(error)),
             };
             let cancelled = stream.cancelled.clone();
-            return proxy_http(request, stream, "envd-or-application", Some(cancelled)).await;
+            let response =
+                proxy_http(request, stream, "envd-or-application", Some(cancelled)).await;
+            if restricted && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+                return private_ws_error(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            return response;
         }
         strip_hop_by_hop_headers(request.headers_mut());
         let Some(route_revision) = self.resolver.current_route_revision(&route) else {
@@ -2413,6 +2471,24 @@ fn strip_service_credentials<B>(request: &mut Request<B>, port: u16) {
     if port != super::e2b_route::ENVD_PORT {
         request.headers_mut().remove("x-access-token");
     }
+}
+
+fn private_ws_error(status: StatusCode) -> Response<ProxyBody> {
+    let code = match status {
+        StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::CONFLICT => "endpoint_expired",
+        StatusCode::FORBIDDEN => "policy_denied",
+        StatusCode::UNAUTHORIZED => "invalid_credentials",
+        _ => "sandbox_not_ready",
+    };
+    let mut response = plain(
+        status,
+        &serde_json::json!({"error":{"code":code}}).to_string(),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
 fn e2b_policy_error(error: E2bAuthorizationError) -> Response<ProxyBody> {
@@ -3046,6 +3122,7 @@ fn e2b_session_policy_unchanged(
         && previous.envd_gateway_auth == current.envd_gateway_auth
         && previous.envd_signing_key == current.envd_signing_key
         && previous.traffic_token_sha256 == current.traffic_token_sha256
+        && previous.private_ws == current.private_ws
         && previous.allow_public_traffic == current.allow_public_traffic
 }
 
@@ -3689,6 +3766,7 @@ mod tests {
 
     fn e2b_route_config() -> super::super::e2b_route::E2bRouteConfig {
         super::super::e2b_route::E2bRouteConfig {
+            private_ws: Vec::new(),
             envd_token_sha256: "a".repeat(64),
             traffic_token_sha256: "b".repeat(64),
             allow_public_traffic: false,

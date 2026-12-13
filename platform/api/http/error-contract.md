@@ -234,3 +234,34 @@ confirm application shutdown. Coordinator returns UNAVAILABLE on direct retireme
 and retains the restore point, including after expiry. Treat the deletion as
 incomplete. Recover the environment before retrying where possible, or escalate
 for operator recovery. Ordinary paused deletion is unchanged.
+
+### Private WebSocket handshake
+
+The private service uses HTTP errors before a successful WebSocket upgrade. A
+missing or invalid traffic token yields 401 with `error.code=invalid_credentials`.
+A disallowed service route or an unsafe exposure policy yields 403 with
+`error.code=policy_denied`. Resolution of a withdrawn sandbox endpoint yields
+`endpoint_expired` (404/409/410); an unavailable route yields `sandbox_not_ready`.
+A global source CIDR rejection may close the connection before HTTP. After a 101,
+route retirement closes the stream. A client can look up the Sandbox through
+the management API and explicitly reconnect following resume.
+
+A restricted service admits one exact GET WebSocket path on its declared private
+port. Its traffic token cannot be used on another path or service. HTTP upgrade
+requests can send both `Accept: application/json` and `X-ADX-Private-WS: 1`
+to negotiate a structured 404 after withdrawal. Other lookup failures retain
+their original status and retry metadata. Neither header grants access. No request to the
+restricted environment triggers an implicit resume.
+
+A deployment can declare up to eight private services on distinct ports. With `execution_scoped=true`
+the control plane derives separate credentials from an internal secret,
+execution identity, port and exact path. It publishes only digests to Ingress.
+New groups must use this mode. Historical specifications without a scope
+retain their original behavior (one environment credential for a single
+listener, derived credentials for groups). Ingress accepts the parent digest
+only for an unscoped single listener from a legacy publisher. Missing or
+malformed scoped grants fail validation. Ingress replaces
+`X-ADX-Execution` on restricted requests with an opaque execution identifier
+and removes the traffic credential. Services must enforce trusted peers.
+Drain before downgrading. Enable groups or scoped listeners only after all components understand
+repeated grants, including the route consumer and the execution agent.

@@ -330,10 +330,12 @@ fn owner(address: &str) -> pb::GetEnvironmentResponse {
                     network: Some(network),
                     ..Default::default()
                 }),
-                compatibility: Some(pb::EnvironmentCompatibility {
+                compatibility: Some(Box::new(pb::EnvironmentCompatibility {
+                    execution_scoped: None,
+                    private_ws: Vec::new(),
                     template_id: "base".into(),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }),
             assignment: Some(pb::Assignment {

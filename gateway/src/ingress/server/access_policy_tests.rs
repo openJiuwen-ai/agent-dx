@@ -93,6 +93,7 @@ fn published_route(public: Option<bool>, native_private: bool, instance_id: &str
             Vec::new()
         },
         e2b: public.map(|public| E2bRouteConfig {
+            private_ws: Vec::new(),
             envd_token_sha256: format!("{:x}", Sha256::digest(b"envd")),
             traffic_token_sha256: format!("{:x}", Sha256::digest(b"traffic")),
             allow_public_traffic: public,

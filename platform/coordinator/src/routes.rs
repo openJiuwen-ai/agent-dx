@@ -132,7 +132,7 @@ impl RoutePublisher {
             next_environments.insert(
                 id.clone(),
                 pb::PublishedEnvironment {
-                    compatibility: route_compatibility(environment),
+                    compatibility: route_compatibility(environment)?,
                     record: Some(record.try_into()?),
                     node_address: node.address.clone(),
                     relay_address: node.proxy_address.clone(),
@@ -447,14 +447,16 @@ fn published_environment(
     node: &StoredNode,
 ) -> Result<pb::PublishedEnvironment> {
     Ok(pb::PublishedEnvironment {
-        compatibility: route_compatibility(environment),
+        compatibility: route_compatibility(environment)?,
         record: Some(environment.try_into()?),
         node_address: node.address.clone(),
         relay_address: node.proxy_address.clone(),
     })
 }
 
-fn route_compatibility(environment: &StoredEnvironment) -> Option<pb::SandboxRouteCompatibility> {
+fn route_compatibility(
+    environment: &StoredEnvironment,
+) -> Result<Option<pb::SandboxRouteCompatibility>> {
     use sha2::{Digest, Sha256};
     let envd_gateway_auth = environment
         .spec
@@ -465,28 +467,60 @@ fn route_compatibility(environment: &StoredEnvironment) -> Option<pb::SandboxRou
         .spec
         .compatibility
         .as_ref()
-        .map(|compatibility| pb::SandboxRouteCompatibility {
-            envd_token_sha256: format!(
-                "{:x}",
-                Sha256::digest(compatibility.envd_access_token.as_bytes())
-            ),
-            traffic_token_sha256: format!(
-                "{:x}",
-                Sha256::digest(compatibility.traffic_access_token.as_bytes())
-            ),
-            allow_public_traffic: compatibility.allow_public_traffic,
-            envd_gateway_auth,
-            envd_signing_key: if envd_gateway_auth {
-                compatibility.envd_access_token.clone()
-            } else {
-                String::new()
-            },
-            envd_ready: environment.result.as_ref().is_some_and(|record| {
-                record.state == adx_core::EnvironmentState::Running
-                    && record.stop_phase().is_none()
-                    && record.spec.required_services().any(|name| name == "envd")
-            }),
+        .map(|compatibility| {
+            let mut grants = Vec::with_capacity(compatibility.private_ws.len());
+            for target in &compatibility.private_ws {
+                // No live runtime means there is no usable credential. Publication
+                // of an actual route is additionally guarded by published_route.
+                let token_sha256 = if !compatibility.uses_execution_tokens() {
+                    format!(
+                        "{:x}",
+                        Sha256::digest(compatibility.traffic_access_token.as_bytes())
+                    )
+                } else if let Some(record) = &environment.result {
+                    let token = adx_protocol::private_service_token(
+                        &compatibility.traffic_access_token,
+                        &record.runtime.id,
+                        target.port,
+                        &target.path,
+                    )?;
+                    format!("{:x}", Sha256::digest(token.as_bytes()))
+                } else {
+                    String::new()
+                };
+                grants.push(pb::PrivateWebSocketGrant {
+                    execution_scoped: compatibility.uses_execution_tokens(),
+                    port: target.port,
+                    path: target.path.clone(),
+                    auth_mode: target.auth_mode.clone(),
+                    token_sha256,
+                });
+            }
+            Ok(pb::SandboxRouteCompatibility {
+                private_ws: grants,
+                envd_token_sha256: format!(
+                    "{:x}",
+                    Sha256::digest(compatibility.envd_access_token.as_bytes())
+                ),
+                traffic_token_sha256: format!(
+                    "{:x}",
+                    Sha256::digest(compatibility.traffic_access_token.as_bytes())
+                ),
+                allow_public_traffic: compatibility.allow_public_traffic,
+                envd_gateway_auth,
+                envd_signing_key: if envd_gateway_auth {
+                    compatibility.envd_access_token.clone()
+                } else {
+                    String::new()
+                },
+                envd_ready: environment.result.as_ref().is_some_and(|record| {
+                    record.state == adx_core::EnvironmentState::Running
+                        && record.stop_phase().is_none()
+                        && record.spec.required_services().any(|name| name == "envd")
+                }),
+            })
         })
+        .transpose()
 }
 
 fn published_route(
@@ -507,7 +541,7 @@ fn published_route(
         return Ok(None);
     };
     Ok(Some(pb::PublishedRoute {
-        compatibility: route_compatibility(environment),
+        compatibility: route_compatibility(environment)?,
         environment_id: record.spec.id.clone(),
         tenant_id: record.spec.tenant_id.clone(),
         runtime_id: record.runtime.id.clone(),
@@ -736,9 +770,8 @@ mod tests {
         assert!(!receiver.is_empty());
     }
 
-    #[test]
-    fn route_uses_authoritative_envd_auth_and_preserves_sdk_signing_key() {
-        let mut environment: StoredEnvironment = serde_json::from_value(serde_json::json!({
+    fn compatible_environment() -> StoredEnvironment {
+        serde_json::from_value(serde_json::json!({
             "creation_generation": 1,
             "spec": {
                 "id": "e2b-test", "tenant_id": "tenant", "image": "image",
@@ -754,8 +787,56 @@ mod tests {
                 "shard_id": 0, "generation": 1, "devices": []},
             "result": null
         }))
-        .unwrap();
-        let compatibility = route_compatibility(&environment).unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn private_scope_survives_legacy_specs_and_rotates_even_for_one_service() {
+        let mut environment = compatible_environment();
+        let mut spec: adx_core::environment_control::EnvironmentCompatibility =
+            serde_json::from_value(serde_json::json!({
+                "template_id":"jobs", "envd_access_token":"e".repeat(32),
+                "traffic_access_token":"t".repeat(32), "allow_public_traffic":false,
+                "private_ws":{"port":7821, "path":"/events", "auth_mode":"Token"}
+            }))
+            .unwrap();
+        spec.validate().unwrap();
+        assert!(!spec.uses_execution_tokens());
+        environment.spec.compatibility = Some(spec.clone().into());
+        let legacy = route_compatibility(&environment).unwrap().unwrap();
+        assert_eq!(
+            legacy.private_ws[0].token_sha256,
+            legacy.traffic_token_sha256
+        );
+        spec.execution_scoped = Some(true);
+        environment.spec.compatibility = Some(spec.clone().into());
+        let mut record = environment.effective_record();
+        record.runtime.id = "jobs-1".into();
+        environment.result = Some(record.clone());
+        let first = route_compatibility(&environment).unwrap().unwrap();
+        assert!(first.private_ws[0].execution_scoped);
+        assert_ne!(first.private_ws[0].token_sha256, first.traffic_token_sha256);
+        record.runtime.id = "jobs-2".into();
+        environment.result = Some(record);
+        let second = route_compatibility(&environment).unwrap().unwrap();
+        assert_ne!(
+            first.private_ws[0].token_sha256,
+            second.private_ws[0].token_sha256
+        );
+        let mut other = spec.private_ws[0].clone();
+        other.port += 1;
+        spec.private_ws.push(other);
+        spec.execution_scoped = Some(false);
+        assert!(spec.validate().is_err());
+        spec.execution_scoped = None;
+        assert!(spec.uses_execution_tokens());
+        spec.validate().unwrap();
+    }
+
+    #[test]
+    fn route_uses_authoritative_envd_auth_and_preserves_sdk_signing_key() {
+        let mut environment = compatible_environment();
+        let compatibility = route_compatibility(&environment).unwrap().unwrap();
         assert!(compatibility.envd_gateway_auth);
         assert_eq!(compatibility.envd_signing_key, "sdk-signing-key");
         assert!(!compatibility.envd_ready);
@@ -763,18 +844,33 @@ mod tests {
         let mut record = environment.effective_record();
         record.state = adx_core::EnvironmentState::Running;
         environment.result = Some(record.clone());
-        assert!(route_compatibility(&environment).unwrap().envd_ready);
+        assert!(
+            route_compatibility(&environment)
+                .unwrap()
+                .unwrap()
+                .envd_ready
+        );
         record.observation = Some(adx_core::observation::ExecutionObservation {
             stop_phase: Some(adx_core::observation::StopPhase::Draining),
             ..Default::default()
         });
         environment.result = Some(record);
-        assert!(!route_compatibility(&environment).unwrap().envd_ready);
+        assert!(
+            !route_compatibility(&environment)
+                .unwrap()
+                .unwrap()
+                .envd_ready
+        );
         environment.spec.envd.as_mut().unwrap().gateway_auth = false;
-        let compatibility = route_compatibility(&environment).unwrap();
+        let compatibility = route_compatibility(&environment).unwrap().unwrap();
         assert!(!compatibility.envd_gateway_auth);
         assert!(compatibility.envd_signing_key.is_empty());
         environment.spec.envd = None;
-        assert!(!route_compatibility(&environment).unwrap().envd_gateway_auth);
+        assert!(
+            !route_compatibility(&environment)
+                .unwrap()
+                .unwrap()
+                .envd_gateway_auth
+        );
     }
 }

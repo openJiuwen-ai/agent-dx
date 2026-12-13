@@ -28,7 +28,17 @@ message PublishedRoute {
  repeated uint32 private_service_ports = 13;
 }
 
+// Same first three tags as the old single target. Only digests reach ingress.
+message PrivateWebSocketGrant {
+ uint32 port = 1;
+ string path = 2;
+ string auth_mode = 3;
+ string token_sha256 = 4;
+ bool execution_scoped = 5;
+}
+
 message SandboxRouteCompatibility {
+ repeated PrivateWebSocketGrant private_ws = 9;
  string envd_token_sha256 = 1;
  string traffic_token_sha256 = 2;
  bool allow_public_traffic = 3;

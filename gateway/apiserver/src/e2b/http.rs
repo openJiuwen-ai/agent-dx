@@ -898,6 +898,13 @@ async fn sandbox_detail(
         .ok_or_else(|| Status::unimplemented("E2B API is disabled"))?
         .domain
         .clone();
+    // A product adapter projects only its own grants. Never expose the
+    // environment secret for an unknown private service.
+    if !compatibility.private_ws.is_empty() {
+        return Err(Status::failed_precondition(
+            "unknown private service template",
+        ));
+    }
     Ok(
         json!({"templateID":compatibility.template_id,"sandboxID":control.environment_id,"clientID":"adx","envdVersion":envd.version,"state":state,"startedAt":rfc3339(control.started_at_unix_ms),"endAt":sandbox_end_at(&record, control),"cpuCount":resources.cpu_millis / 1000,"memoryMB":resources.memory_bytes / 1_048_576,"diskSizeMB":resources.disk_bytes / 1_048_576,"metadata":metadata.cloned().unwrap_or_default(),"envdAccessToken":compatibility.envd_access_token,"trafficAccessToken":compatibility.traffic_access_token,"domain":domain}),
     )
@@ -1194,12 +1201,14 @@ mod tests {
             spec: Some(pb::EnvironmentSpec {
                 id: "box".into(),
                 resources: Some(pb::Resources::default()),
-                compatibility: Some(pb::EnvironmentCompatibility {
+                compatibility: Some(Box::new(pb::EnvironmentCompatibility {
+                    execution_scoped: None,
+                    private_ws: Vec::new(),
                     template_id: "template".into(),
                     envd_access_token: "secret-sdk-token".into(),
                     traffic_access_token: "secret-traffic-token".into(),
                     ..Default::default()
-                }),
+                })),
                 envd: Some(pb::EnvdServiceConfig {
                     version: "0.9.0".into(),
                     ..Default::default()

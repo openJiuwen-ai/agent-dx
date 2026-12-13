@@ -3,13 +3,73 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub const MAX_PRIVATE_SERVICES: usize = 8;
+
+/// A single exact HTTP upgrade target in a deployment-owned service set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateWebSocket {
+    pub port: u32,
+    pub path: String,
+    pub auth_mode: String,
+}
+
+impl PrivateWebSocket {
+    pub fn validate(&self) -> Result<u16> {
+        let port =
+            u16::try_from(self.port).map_err(|_| Error::Invalid("invalid service port".into()))?;
+        if matches!(port, 0 | crate::envd::ENVD_PORT | 50090 | 8765 | 8766)
+            || self.auth_mode != "Token"
+            || !self.path.starts_with('/')
+            || self.path.len() > 512
+            || self.path[1..].split('/').any(|part| {
+                part.is_empty()
+                    || part == "."
+                    || part == ".."
+                    || !part
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-._~".contains(&c))
+            })
+        {
+            return Err(Error::Invalid(
+                "private WebSocket requires an exact path and Token".into(),
+            ));
+        }
+        Ok(port)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentCompatibility {
+    #[serde(
+        default,
+        deserialize_with = "service_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub private_ws: Vec<PrivateWebSocket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_scoped: Option<bool>,
     pub template_id: String,
     pub envd_access_token: String,
     pub traffic_access_token: String,
     pub allow_public_traffic: bool,
+}
+// A retained environment from the single-service deployment stores an object.
+fn service_list<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<PrivateWebSocket>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Services {
+        List(Vec<PrivateWebSocket>),
+        One(PrivateWebSocket),
+    }
+    Ok(match Option::<Services>::deserialize(d)? {
+        Some(Services::List(items)) => items,
+        Some(Services::One(item)) => vec![item],
+        None => vec![],
+    })
 }
 impl fmt::Debug for EnvironmentCompatibility {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -20,7 +80,32 @@ impl fmt::Debug for EnvironmentCompatibility {
     }
 }
 impl EnvironmentCompatibility {
+    /// Previous deployments persisted a single environment token or a group
+    /// of derived grants. Only records without an explicit policy infer scope.
+    pub fn uses_execution_tokens(&self) -> bool {
+        self.execution_scoped.unwrap_or(self.private_ws.len() > 1)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if (self.private_ws.len() > 1 && !self.uses_execution_tokens())
+            || (self.private_ws.is_empty() && self.execution_scoped.is_some())
+        {
+            return Err(Error::Invalid("invalid private credential scope".into()));
+        }
+        if self.private_ws.len() > MAX_PRIVATE_SERVICES {
+            return Err(Error::Invalid("too many private services".into()));
+        }
+        let mut ports = std::collections::BTreeSet::new();
+        for target in &self.private_ws {
+            if !ports.insert(target.validate()?) {
+                return Err(Error::Invalid("duplicate private service port".into()));
+            }
+            if self.allow_public_traffic || self.envd_access_token == self.traffic_access_token {
+                return Err(Error::Invalid(
+                    "private WebSocket requires isolated credentials".into(),
+                ));
+            }
+        }
         if self.template_id.is_empty()
             || self.envd_access_token.len() < 32
             || self.traffic_access_token.len() < 32

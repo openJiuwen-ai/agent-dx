@@ -147,6 +147,14 @@ where
 
 impl RouteInfo {
     pub fn port_forward_auth_mode(&self, target_port: u16) -> DataPlaneAuthMode {
+        // This is a service credential requirement, not a forwardable port.
+        if self
+            .e2b
+            .as_ref()
+            .is_some_and(|policy| !policy.private_ws.is_empty())
+        {
+            return DataPlaneAuthMode::Token;
+        }
         self.port_forward_routes
             .iter()
             .find(|route| route.target_port == target_port)
