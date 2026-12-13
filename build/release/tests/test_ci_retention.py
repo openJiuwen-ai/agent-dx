@@ -12,6 +12,13 @@ import ci_retention as retention
 import ci_transfer as transfer
 
 
+class LifecycleModel(dict):
+    """OBS models return None for missing attributes, including pickle hooks."""
+
+    def __getattr__(self, _name):
+        return None
+
+
 class RetentionTests(unittest.TestCase):
     def test_nightly_rejects_missing_retention_before_any_upload(self):
         client = SimpleNamespace(
@@ -113,6 +120,44 @@ class RetentionTests(unittest.TestCase):
             status=200, body={'lifecycleConfig': {'rule': rules}},
         ))
         self.assertEqual(retention.read_rules(client, 'bucket'), retention.plan([]))
+
+    def test_sdk_mapping_rules_become_detached_plain_data(self):
+        expiration = LifecycleModel(days=3)
+        current = LifecycleModel(
+            id=retention.RULE_ID, prefix=retention.PREFIX, status='Enabled', expiration=expiration,
+            transition=[], noncurrentVersionTransition=[],
+        )
+        other = LifecycleModel(
+            id='other', prefix='archive/', status='Enabled',
+            expiration=LifecycleModel(date='2030-01-01T00:00:00Z'),
+            transition=[LifecycleModel(days=30, storageClass='COLD')],
+            noncurrentVersionExpiration=LifecycleModel(noncurrentDays=60),
+            abortIncompleteMultipartUpload=LifecycleModel(daysAfterInitiation=1),
+        )
+        client = SimpleNamespace(getBucketLifecycle=Mock(return_value=SimpleNamespace(
+            status=200, body={'lifecycleConfig': LifecycleModel(rule=[current, other])},
+        )))
+        rules = retention.read_rules(client, 'bucket')
+        retention.require_rule(rules)
+        self.assertNotIsInstance(rules[0], LifecycleModel)
+        self.assertNotIsInstance(rules[0]['expiration'], LifecycleModel)
+        self.assertNotIsInstance(rules[1]['transition'][0], LifecycleModel)
+        self.assertEqual(rules[0], retention.plan([])[0])
+        self.assertEqual(rules[1], other)
+        rules[0]['expiration']['days'] = 1
+        rules[1]['transition'][0]['storageClass'] = 'WARM'
+        self.assertEqual(expiration['days'], 3)
+        self.assertEqual(other['transition'][0]['storageClass'], 'COLD')
+        self.assertEqual(current['transition'], [])
+
+    def test_plan_preserves_and_detaches_nested_sdk_mapping_fields(self):
+        other = LifecycleModel(id='other', prefix='archive/', transition=[LifecycleModel(days=30, storageClass='COLD')])
+        rules = retention.plan([other])
+        self.assertEqual(rules[0], other)
+        self.assertNotIsInstance(rules[0], LifecycleModel)
+        self.assertNotIsInstance(rules[0]['transition'][0], LifecycleModel)
+        rules[0]['transition'][0]['days'] = 60
+        self.assertEqual(other['transition'][0]['days'], 30)
 
 
 if __name__ == '__main__':
