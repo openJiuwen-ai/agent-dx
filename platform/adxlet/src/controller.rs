@@ -783,7 +783,10 @@ impl Controller {
                 return;
             }
             Command::RunTimeout(seconds, extend_only, ack) => {
-                let result = if self.retired || self.authority_fenced {
+                let result = if self.retired
+                    || self.authority_fenced
+                    || self.record.stop_phase().is_some()
+                {
                     Err(Error::Conflict)
                 } else {
                     self.update_run_timeout(seconds, extend_only)
@@ -866,7 +869,7 @@ impl Controller {
                 return;
             }
             Command::Snapshot(request, ack) => {
-                let result = if self.retired || self.authority_fenced
+                let result = if self.retired || self.authority_fenced || self.record.stop_phase().is_some()
                     || self.record.spec.execution.mounts.iter().any(|m| matches!(&m.source,adx_core::execution::MountSource::Volume(v) if v.environment_exclusive)) {
                     Err(Error::Conflict)
                 } else {
@@ -961,6 +964,15 @@ impl Controller {
             let _ = reply.send(Err(Error::Unavailable(
                 "environment authority reconciliation pending".into(),
             )));
+            return;
+        }
+        if self.record.stop_phase().is_some()
+            && !matches!(
+                &command,
+                Command::Delete | Command::DeleteAt(_) | Command::CollectFailed(_) | Command::Sync
+            )
+        {
+            let _ = reply.send(Err(Error::Conflict));
             return;
         }
         if self.submissions.deleting()
@@ -1173,6 +1185,7 @@ impl Drop for Controller {
 impl Controller {
     fn publish_view(&self) {
         let eligible = self.record.state == EnvironmentState::Running
+            && self.record.stop_phase().is_none()
             && !self.retired
             && !self.authority_fenced
             && !self
@@ -1409,6 +1422,23 @@ impl Controller {
                 self.transition(Event::Fail)?;
             }
             return self.sync().await;
+        }
+        // The recorded drain survives a node restart. Reattach control only,
+        // never reopen the data path or run normal service-readiness handling.
+        if self.record.stop_phase().is_some()
+            && matches!(
+                self.record.state,
+                EnvironmentState::Running | EnvironmentState::Paused
+            )
+        {
+            if self.record.state == EnvironmentState::Running {
+                if let Some(control) = &self.services.runtime_control {
+                    control.expect_runtime(&self.record)?;
+                }
+            }
+            self.retain_inputs().await?;
+            self.retry_lifecycle();
+            return self.replay_or_sync().await;
         }
         let observation = if self.record.state == EnvironmentState::Running {
             Some(
@@ -2032,10 +2062,108 @@ impl Controller {
         attempt.finish(&result);
         result
     }
+    async fn publish_stop_phase(&mut self, phase: adx_core::observation::StopPhase) -> Result<()> {
+        if self.record.stop_phase() != Some(phase) {
+            self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+            self.record
+                .observation
+                .get_or_insert_with(Default::default)
+                .stop_phase = Some(phase);
+            self.durability = None;
+        }
+        if self.durability != Some(Durability::Published)
+            && self.sync().await?.durability != Durability::Published
+        {
+            return Err(Error::Unavailable(
+                "workload stop publication pending".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn stop_before_removal(&mut self) -> Result<()> {
+        use adx_core::observation::StopPhase;
+        if let Some(phase @ (StopPhase::Stopped | StopPhase::Unconfirmed)) =
+            self.record.stop_phase()
+        {
+            return self.publish_stop_phase(phase).await;
+        }
+        self.run_timer = None;
+        self.publish_stop_phase(StopPhase::Draining).await?;
+        timeout(
+            self.services.operation_timeout,
+            self.services.routes.retire(&self.record),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("route retirement timed out".into()))??;
+        let limit = self
+            .record
+            .spec
+            .execution
+            .process
+            .as_ref()
+            .and_then(|p| p.stop_grace_seconds)
+            // Never turn a failed flush into a successful delete for a mounted
+            // workspace, including a restored pre-upgrade record.
+            .filter(|_| self.record.spec.execution.mounts.is_empty());
+        let outcome = if let Some(seconds) = limit {
+            timeout(std::time::Duration::from_secs(u64::from(seconds)), async {
+                loop {
+                    if self.notify_stop().await.is_ok() {
+                        break;
+                    }
+                    // The control operation is idempotent for this runtime.
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .map_err(|_| Error::Unavailable("application stop not confirmed".into()))
+        } else {
+            self.notify_stop().await
+        };
+        let phase = match outcome {
+            Ok(()) => StopPhase::Stopped,
+            Err(error) if limit.is_none() => return Err(error),
+            Err(_) => {
+                // This only permits the normal remove + confirmed cleanup path.
+                // It is neither evidence of application commit nor a writer fence.
+                adx_observability::warn!(event = "workload_stop_unconfirmed", environment_id = %self.record.spec.id, runtime_id = %self.record.runtime.id);
+                StopPhase::Unconfirmed
+            }
+        };
+        self.publish_stop_phase(phase).await
+    }
+
+    async fn notify_stop(&self) -> Result<()> {
+        self.services
+            .runtime_control
+            .as_ref()
+            .ok_or_else(|| Error::Unavailable("runtime control missing for graceful stop".into()))?
+            .stop_workload(&self.record)
+            .await
+            .map(|_| ())
+    }
+
     async fn delete_inner(&mut self, user_delete: bool) -> Result<OperationResult> {
-        if let Err(error) = self.publish_operation_intent().await {
+        let prepare = if self.record.state == EnvironmentState::Running
+            && self
+                .record
+                .spec
+                .execution
+                .process
+                .as_ref()
+                .is_some_and(|p| p.graceful_stop)
+        {
+            self.stop_before_removal().await
+        } else {
+            self.publish_operation_intent().await
+        };
+        if let Err(error) = prepare {
             if user_delete {
                 self.submissions.reject_delete();
+            }
+            if self.record.stop_phase().is_some() {
+                self.retry_lifecycle();
             }
             return Err(error);
         }

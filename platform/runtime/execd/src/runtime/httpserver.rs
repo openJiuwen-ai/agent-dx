@@ -518,6 +518,10 @@ async fn control_response(method: &str, path: &str, body: &[u8]) -> CachedRespon
         };
     };
     let result = match (method, path) {
+        ("POST", "/control/v1/workload/stop") => match serde_json::from_slice(body) {
+            Ok(identity) => super::entrypoint::stop_workload(controller, &identity).await,
+            Err(error) => Err(Error::Invalid(error.to_string())),
+        },
         ("GET", "/control/v1/status") => Ok(controller.status()),
         ("POST", "/control/v1/checkpoint/finish") => {
             match serde_json::from_slice::<FinishWorkloadCheckpoint>(body) {

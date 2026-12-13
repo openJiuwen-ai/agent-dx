@@ -184,6 +184,10 @@ message WorkloadProcess {
   bool override_commands = 2;
   optional string user = 3;
   optional string cwd = 4;
+  bool graceful_stop = 5;
+  // Deployment-only. Leave absent for strict acknowledged shutdown.
+  optional uint32 stop_grace_seconds = 6;
+  reserved 7; // Withdrawn pre-release discard_paused flag.
 }
 message ExecutionOptions {
   RootfsSpec rootfs = 1;
@@ -299,6 +303,7 @@ message ExecutionObservation {
   InterruptionEvidence interruption = 1;
   string intent = 2;
   string create_stage = 3;
+  string stop_phase = 4;
 }
 message InterruptionEvidence {
   string event_id = 1;

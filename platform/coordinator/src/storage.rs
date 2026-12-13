@@ -355,6 +355,12 @@ impl DeletedReceipt {
     }
 }
 impl StoredEnvironment {
+    pub(crate) fn stopping(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_some_and(|record| record.stop_phase().is_some())
+    }
+
     pub fn failed_collectable(&self, now: u64, retention_seconds: u64) -> bool {
         self.result
             .as_ref()
@@ -549,6 +555,16 @@ fn decode<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T> {
     serde_json::from_str(v).map_err(|_| Error::Unavailable("corrupt control record".into()))
 }
 fn validate_result(r: &EnvironmentRecord) -> Result<()> {
+    if r.stop_phase().is_some()
+        && !r
+            .spec
+            .execution
+            .process
+            .as_ref()
+            .is_some_and(|p| p.graceful_stop)
+    {
+        return Err(Error::Conflict);
+    }
     if r.restart_attempts
         > r.spec
             .lifecycle
@@ -685,6 +701,18 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
                                     .is_some_and(|recovery| recovery.pending)));
                     op.kind == adx_core::LifecycleKind::Resume && expected
                 }));
+        // Once the owner withdraws a service, a delayed update must never make
+        // the same execution routable again or transfer an old stop receipt.
+        if previous.stop_phase().is_some()
+            && matches!(
+                r.state,
+                EnvironmentState::Paused | EnvironmentState::Running
+            )
+            && (r.stop_phase() < previous.stop_phase()
+                || (previous.runtime.id != r.runtime.id && !resume_completed))
+        {
+            return Err(Error::Conflict);
+        }
         if r.restart_attempts < previous.restart_attempts
             || (r.restart_attempts != previous.restart_attempts && !restarting)
             || r.revision <= previous.revision
@@ -2424,8 +2452,13 @@ impl Session {
             if cleanup.is_some() && catalog.is_none() {
                 header.advance()?;
             }
-            if result.state != EnvironmentState::Paused {
+            // The owner may need this checkpoint for a private restore to stop
+            // the workload. Cancel ordinary wake demand in the very same CAS,
+            // including a failed capacity round still waiting to be retried.
+            if result.state != EnvironmentState::Paused || result.stop_phase().is_some() {
                 stored_environment.resume = None;
+            }
+            if result.state != EnvironmentState::Paused {
                 if let Some(recovery) = &mut stored_environment.recovery {
                     recovery.pending = false;
                 }

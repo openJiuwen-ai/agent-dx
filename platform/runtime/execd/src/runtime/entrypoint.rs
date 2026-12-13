@@ -94,6 +94,8 @@ enum State {
 struct Inner {
     state: State,
     create_completed: bool,
+    graceful_stop: bool,
+    stop_requested: bool,
 }
 
 struct Manager {
@@ -116,6 +118,8 @@ impl Manager {
             inner: Mutex::new(Inner {
                 state: State::Disabled,
                 create_completed: false,
+                graceful_stop: false,
+                stop_requested: false,
             }),
             changed: Condvar::new(),
         }
@@ -227,6 +231,13 @@ fn start_from_environment(manager: Arc<Manager>) {
             return;
         }
     };
+    if process.as_ref().is_some_and(|p| p.graceful_stop) {
+        manager
+            .inner
+            .lock()
+            .expect("entrypoint state poisoned")
+            .graceful_stop = true;
+    }
     let specs = match raw_path {
         Some(path) => read_specs(&PathBuf::from(path), process.as_ref()),
         None if process.is_some() => workload_specs(
@@ -784,9 +795,92 @@ pub(crate) fn poll(wait_timeout: f64) -> Value {
     global().poll(Duration::from_secs_f64(wait_timeout))
 }
 
+impl Manager {
+    /// The child lock also guards try_wait on the reaper thread. A PID cannot be
+    /// recycled between checking liveness and sending the directed notification.
+    fn request_stop(&self) -> adx_core::Result<bool> {
+        use adx_core::Error;
+        let unavailable = || Error::Unavailable("workload state unavailable".into());
+        let mut inner = self.inner.lock().map_err(|_| unavailable())?;
+        if !inner.graceful_stop {
+            return Err(Error::Conflict);
+        }
+        match &inner.state {
+            State::Exited(info) if inner.stop_requested && info.exit_code == Some(0) => Ok(true),
+            State::Running { children, .. } if children.len() == 1 => {
+                if !inner.stop_requested {
+                    let mut child = children[0].lock().map_err(|_| unavailable())?;
+                    if child.try_wait().map_err(|_| unavailable())?.is_some() {
+                        return Err(Error::Unavailable(
+                            "workload exited before stop request".into(),
+                        ));
+                    }
+                    let pid = i32::try_from(child.id()).map_err(|_| Error::Conflict)?;
+                    if pid <= 0 {
+                        return Err(Error::Conflict);
+                    }
+                    // SAFETY: the still-owned, unreaped positive child PID is checked
+                    // under its reaper lock. Never signal a process group here.
+                    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                        return Err(Error::Unavailable("cannot notify workload".into()));
+                    }
+                    drop(child);
+                    inner.stop_requested = true;
+                }
+                Ok(false)
+            }
+            _ => Err(Error::Unavailable(
+                "workload did not acknowledge graceful stop".into(),
+            )),
+        }
+    }
+}
+
+pub(super) async fn stop_workload(
+    controller: &super::control::Controller,
+    identity: &adx_core::runtime::RuntimeIdentity,
+) -> adx_core::Result<adx_core::runtime::RuntimeStatus> {
+    // A managed execution has one terminal stop. Its full identity is also
+    // the idempotency key on both the HTTP and stream control paths.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = controller.status();
+            if &status.identity != identity {
+                return Err(adx_core::Error::Conflict);
+            }
+            if global().request_stop()? {
+                return Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| adx_core::Error::Unavailable("workload stop timed out".into()))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_requires_opt_in_and_a_matching_successful_exit() {
+        let manager = Manager::disabled();
+        assert_eq!(manager.request_stop(), Err(adx_core::Error::Conflict));
+        let status = Command::new("/bin/true").status().unwrap();
+        {
+            let mut inner = manager.inner.lock().unwrap();
+            inner.graceful_stop = true;
+            inner.state = State::Exited(exit_info(42, status, 1, 2, 1, String::new()));
+        }
+        assert!(manager.request_stop().is_err());
+        manager.inner.lock().unwrap().stop_requested = true;
+        assert_eq!(manager.request_stop(), Ok(true));
+        assert_eq!(manager.request_stop(), Ok(true));
+        let failed = Command::new("/bin/false").status().unwrap();
+        manager.inner.lock().unwrap().state =
+            State::Exited(exit_info(42, failed, 1, 2, 1, String::new()));
+        assert!(manager.request_stop().is_err());
+    }
 
     #[test]
     fn empty_effective_argv_matches_docker_create_failure() {

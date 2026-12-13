@@ -539,6 +539,13 @@ impl super::resolver::DemandResolver for CoordinatorConnection {
         {
             return Err(ResolveError::NotFound);
         }
+        if record
+            .observation
+            .as_ref()
+            .is_some_and(|o| !o.stop_phase.is_empty())
+        {
+            return Err(ResolveError::NotFound);
+        }
         let runtime = record.runtime.as_ref().ok_or(ResolveError::NotFound)?;
         let data_plane = spec.execution.as_ref().and_then(|s| s.data_plane.as_ref());
         let tunnel_security_mode =

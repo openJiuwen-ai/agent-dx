@@ -5,6 +5,16 @@ async fn paused_fixture() -> (
     adx_coordinator::storage::Session,
     EnvironmentRecord,
 ) {
+    paused_fixture_with_process(false).await
+}
+
+async fn paused_fixture_with_process(
+    managed: bool,
+) -> (
+    common::Redis,
+    adx_coordinator::storage::Session,
+    EnvironmentRecord,
+) {
     let rig = common::Redis::new().await;
     let session = rig.store().await.begin(1).await.unwrap();
     for id in ["source", "target"] {
@@ -18,6 +28,13 @@ async fn paused_fixture() -> (
         devices: vec![],
     };
     let mut specification = spec("sleep");
+    if managed {
+        specification.execution.process = Some(adx_core::execution::WorkloadProcess {
+            commands: Some(vec![vec!["app".into()]]),
+            graceful_stop: true,
+            ..Default::default()
+        });
+    }
     let profile = recovery_profile::qualify(&mut specification);
 
     session
@@ -43,6 +60,45 @@ async fn paused_fixture() -> (
     });
     session.commit(record.clone()).await.unwrap();
     (rig, session, record)
+}
+
+fn drain(record: &mut EnvironmentRecord) {
+    record.revision += 1;
+    record.observation = Some(adx_core::observation::ExecutionObservation {
+        stop_phase: Some(adx_core::observation::StopPhase::Draining),
+        ..Default::default()
+    });
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn draining_cancels_rejected_wake_before_private_restore() {
+    let (_rig, session, mut record) = paused_fixture_with_process(true).await;
+    let pending = session.request_resume("sleep", 1).await.unwrap();
+    let id = pending.resume.unwrap().operation_id;
+    session
+        .reject_local_resume(&record.assignment, &id, 1)
+        .await
+        .unwrap();
+    drain(&mut record);
+    session.commit(record.clone()).await.unwrap();
+    let stored = session.get("sleep").await.unwrap();
+    assert_eq!(stored.result, Some(record));
+    assert!(stored.resume.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn draining_rejects_new_wake_without_mutating_checkpoint() {
+    let (_rig, session, mut record) = paused_fixture_with_process(true).await;
+    drain(&mut record);
+    session.commit(record).await.unwrap();
+    let before = session.get("sleep").await.unwrap();
+    assert_eq!(
+        session.request_resume("sleep", 1).await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(session.get("sleep").await.unwrap(), before);
 }
 
 #[tokio::test]

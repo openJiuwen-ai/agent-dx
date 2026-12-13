@@ -133,6 +133,7 @@ async fn session(controller: Arc<Controller>, config: ControlStreamConfig) -> Re
             command = commands.message() => {
                 let command = command.map_err(|_| unavailable("node control stream failed"))?.ok_or_else(|| unavailable("node control stream closed"))?;
                 let result = match serde_json::from_slice::<ControlOperation>(&command.operation_json) {
+                    Ok(ControlOperation::StopWorkload { identity }) => super::entrypoint::stop_workload(&controller, &identity).await,
                     Ok(ControlOperation::Status) => Ok(controller.status()),
                     Ok(ControlOperation::Quiesce { identity, activity_revision }) => controller.quiesce_idle(&identity, activity_revision),
                     Ok(ControlOperation::ReopenIdle { identity }) => controller.reopen_idle(&identity),

@@ -369,6 +369,9 @@ impl RuntimeControlClient {
             };
             let operation = match path {
                 "status" => ControlOperation::Status,
+                "workload/stop" => ControlOperation::StopWorkload {
+                    identity: serde_json::from_slice(&parse(body)?).map_err(unavailable)?,
+                },
                 "checkpoint/prepare" => ControlOperation::Prepare(
                     serde_json::from_slice(&parse(body)?).map_err(unavailable)?,
                 ),
@@ -485,6 +488,10 @@ impl RuntimeControlClient {
     }
     pub async fn status(&self, record: &EnvironmentRecord) -> Result<RuntimeStatus> {
         self.request(record, "status", None).await
+    }
+    pub async fn stop_workload(&self, record: &EnvironmentRecord) -> Result<RuntimeStatus> {
+        let identity = serde_json::to_vec(&Self::identity(record)).map_err(unavailable)?;
+        self.request(record, "workload/stop", Some(identity)).await
     }
     pub async fn finish_checkpoint(
         &self,

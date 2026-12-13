@@ -41,6 +41,11 @@ impl TryFrom<pb::ExecutionObservation> for ExecutionObservation {
     type Error = Error;
     fn try_from(v: pb::ExecutionObservation) -> Result<Self> {
         Ok(Self {
+            stop_phase: if v.stop_phase.is_empty() {
+                None
+            } else {
+                Some(adx_core::observation::StopPhase::parse(&v.stop_phase)?)
+            },
             interruption: v.interruption.map(TryInto::try_into).transpose()?,
             intent: if v.intent.is_empty() {
                 None
@@ -58,6 +63,10 @@ impl TryFrom<pb::ExecutionObservation> for ExecutionObservation {
 impl From<ExecutionObservation> for pb::ExecutionObservation {
     fn from(v: ExecutionObservation) -> Self {
         Self {
+            stop_phase: v
+                .stop_phase
+                .map_or("", adx_core::observation::StopPhase::as_str)
+                .into(),
             interruption: v.interruption.map(Into::into),
             intent: v.intent.map_or("", OperationIntent::as_str).into(),
             create_stage: v.create_stage.map_or("", CreateStage::as_str).into(),

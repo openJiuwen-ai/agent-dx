@@ -1815,6 +1815,11 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
+        if accepted.stop_phase().is_some() {
+            // The durable commit cancelled any rejected wake. Remove only a
+            // queued transfer, never the owner's assigned execution.
+            state.scheduler.cancel_pending(&accepted.spec.id);
+        }
         if first_create {
             self.0
                 .created

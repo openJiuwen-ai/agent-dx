@@ -799,6 +799,22 @@ async fn expiry_cleans_paused_environment_but_never_deletes_resumed_execution() 
 }
 
 #[tokio::test]
+async fn graceful_stop_alone_never_restarts_a_paused_workload() {
+    let (_temp, backend, node, mut spec, assignment) = fixture();
+    spec.execution.process = Some(adx_core::execution::WorkloadProcess {
+        commands: Some(vec![vec!["app".into()]]),
+        graceful_stop: true,
+        ..Default::default()
+    });
+    let h = node.environment(spec, assignment).unwrap();
+    let running = h.create().await.unwrap();
+    h.pause(pause(running.record.revision)).await.unwrap();
+    *backend.fail_restore.lock().unwrap() = true;
+    h.delete().await.unwrap();
+    assert_eq!(node.used(), Resources::default());
+}
+
+#[tokio::test]
 async fn permanent_pause_survives_expiry_and_reconcile_then_resumes_and_deletes() {
     let (_temp, backend, node, spec, assignment) = fixture();
     let h = node.environment(spec, assignment).unwrap();

@@ -336,7 +336,7 @@ impl Session {
             {
                 return Ok(stored_environment);
             }
-            if &stored_environment.assignment != previous {
+            if &stored_environment.assignment != previous || stored_environment.stopping() {
                 return Err(Error::Conflict);
             }
             let planned_point = stored_environment

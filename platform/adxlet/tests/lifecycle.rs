@@ -1854,3 +1854,46 @@ async fn ordinary_workload_does_not_select_accounting_policy_by_id_and_port() {
     env.create().await.unwrap();
     env.delete().await.unwrap();
 }
+
+#[tokio::test]
+async fn failed_graceful_stop_withdraws_route_retains_capacity_and_rejects_reopen() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps);
+    let id = "worker-stop";
+    let mut workload = spec(id);
+    workload.execution.process = Some(adx_core::execution::WorkloadProcess {
+        commands: Some(vec![vec!["app".into()]]),
+        graceful_stop: true,
+        ..Default::default()
+    });
+    let env = node.environment(workload, assignment(id)).unwrap();
+    env.create().await.unwrap();
+    assert!(env.delete().await.is_err());
+    assert!(env.create().await.is_err());
+    assert_ne!(node.used(), Resources::default());
+    let events = deps.events.lock().unwrap();
+    assert!(events.iter().any(|event| event == "retire"));
+    assert!(!events.iter().any(|event| event == "remove"));
+}
+
+#[tokio::test]
+async fn bounded_stop_still_removes_runtime_after_control_failure() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps);
+    let mut workload = spec("bounded-stop");
+    workload.execution.process = Some(
+        serde_json::from_value(serde_json::json!({
+            "commands":[["app"]],"graceful_stop":true,"stop_grace_seconds":1
+        }))
+        .unwrap(),
+    );
+    let env = node
+        .environment(workload, assignment("bounded-stop"))
+        .unwrap();
+    env.create().await.unwrap();
+    env.delete().await.unwrap();
+    let events = deps.events.lock().unwrap();
+    let pos = |name: &str| events.iter().position(|e| e == name).unwrap();
+    assert!(pos("retire") < pos("remove"));
+    assert_eq!(node.used(), Resources::default());
+}

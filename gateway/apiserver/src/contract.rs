@@ -660,6 +660,14 @@ pub fn create_spec_with_environment(
     if caller.tenant_id.is_empty() {
         return Err(Status::unauthenticated("verified identity required"));
     }
+    if r.process
+        .as_ref()
+        .is_some_and(|p| p.graceful_stop || p.stop_grace_seconds.is_some())
+    {
+        return Err(invalid(
+            "stop policy must be configured by a trusted adapter",
+        ));
+    }
     let rootfs_value = std::mem::take(&mut r.rootfs);
     let mut root = rootfs(rootfs_value, &r.image)?;
     if !r.runtime.is_empty() && !root.runtime.is_empty() && r.runtime != root.runtime {

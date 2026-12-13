@@ -28,6 +28,8 @@ labels!(EvidenceSource {
     BackendExit => "backend_exit", Probe => "probe", Reconcile => "reconcile",
     Coordinator => "coordinator", Control => "control", Unknown => "unknown",
 });
+// Persisted in the same record revision and assignment as the runtime being retired.
+labels!(StopPhase { Draining => "draining", Stopped => "stopped", Unconfirmed => "unconfirmed" });
 labels!(OperationIntent { User => "user", Idle => "idle", Policy => "policy", Pressure => "pressure" });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +67,8 @@ impl InterruptionEvidence {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_phase: Option<StopPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption: Option<InterruptionEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent: Option<OperationIntent>,
@@ -86,4 +90,10 @@ pub fn bounded_detail(value: &str) -> String {
         end -= 1;
     }
     value[..end].to_owned()
+}
+
+impl crate::EnvironmentRecord {
+    pub fn stop_phase(&self) -> Option<StopPhase> {
+        self.observation.as_ref().and_then(|o| o.stop_phase)
+    }
 }

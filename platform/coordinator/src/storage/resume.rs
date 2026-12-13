@@ -5,6 +5,7 @@ use super::*;
 /// planned migration is waiting, not a failed resume or a new wake intent.
 pub(crate) enum ResumeAdmission {
     Upgrading,
+    Stopping,
     Running(StoredEnvironment),
     Demanded(StoredEnvironment),
 }
@@ -46,6 +47,7 @@ impl Session {
     ) -> Result<StoredEnvironment> {
         match self.admit_resume(id, now, "", run_timeout_seconds).await? {
             ResumeAdmission::Running(stored) | ResumeAdmission::Demanded(stored) => Ok(stored),
+            ResumeAdmission::Stopping => Err(Error::Conflict),
             ResumeAdmission::Upgrading => Err(Error::Unavailable(
                 "environment is being evacuated; retry after ownership settles".into(),
             )),
@@ -72,6 +74,11 @@ impl Session {
                 .transpose()?;
             let mut stored: StoredEnvironment = decode(value.as_deref().ok_or(Error::NotFound)?)?;
             stored.validate()?;
+            // This read and demand publication share the environment CAS.
+            // A concurrent drain must win even on retry or a stale route.
+            if stored.stopping() {
+                return Ok(ResumeAdmission::Stopping);
+            }
             if upgrade
                 .as_ref()
                 .is_some_and(|task| task.blocks_resume(&stored))

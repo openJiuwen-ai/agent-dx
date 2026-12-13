@@ -166,6 +166,7 @@ impl CoordinatorRpc {
                             .map_err(status)?;
                         state.needs_recovery = false;
                         match admission {
+                            ResumeAdmission::Stopping => return Err(status(Error::Conflict)),
                             ResumeAdmission::Upgrading => true,
                             ResumeAdmission::Running(stored) => {
                                 let node = state
@@ -230,6 +231,7 @@ impl CoordinatorRpc {
                         ResumeAdmission::Demanded(stored) | ResumeAdmission::Running(stored) => {
                             stored
                         }
+                        ResumeAdmission::Stopping => return Err(status(Error::Conflict)),
                         ResumeAdmission::Upgrading => {
                             drop(state);
                             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -286,6 +288,11 @@ impl CoordinatorRpc {
                     }
                     stored = state.session.get(id).await.map_err(status)?;
                     state.remember_environment(stored.clone());
+                }
+                // Stop may have cancelled this demand since admission. Never
+                // return its private Running execution to a waiting caller.
+                if stored.stopping() {
+                    return Err(status(Error::Conflict));
                 }
                 let record = stored
                     .result
@@ -482,7 +489,7 @@ impl CoordinatorRpc {
                 .values()
                 .filter(|e| e.spec.id > cursor)
                 .chain(state.environments.values().filter(|e| e.spec.id <= cursor))
-                .filter(|e| e.resume.is_some())
+                .filter(|e| e.resume.is_some() && !e.stopping())
                 .take(16)
                 .cloned()
                 .collect::<Vec<_>>();

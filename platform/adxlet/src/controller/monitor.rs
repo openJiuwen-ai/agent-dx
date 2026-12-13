@@ -11,6 +11,14 @@ impl Controller {
     }
 
     async fn tick_inner(&mut self) -> Result<()> {
+        if self.record.stop_phase().is_some()
+            && matches!(
+                self.record.state,
+                EnvironmentState::Running | EnvironmentState::Paused
+            )
+        {
+            return self.delete(false).await.map(|_| ());
+        }
         let demand = self.sync_demand();
         let failed_cleanup =
             self.record.state == EnvironmentState::Failed && !self.record.restart_pending;

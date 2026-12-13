@@ -168,6 +168,9 @@ impl Controller {
             .saturating_mul(self.services.health_failure_threshold.unwrap_or(1))
     }
     pub(super) async fn control_observed(&mut self, status: Option<RuntimeStatus>) -> Result<()> {
+        if self.record.stop_phase().is_some() {
+            return Ok(());
+        }
         let Some(status) = status else {
             self.events.runtime = None;
             self.idle = None;
@@ -328,6 +331,14 @@ impl Controller {
     }
     pub(super) async fn lifecycle_due(&mut self) -> Result<()> {
         self.events.retry = None;
+        if self.record.stop_phase().is_some()
+            && matches!(
+                self.record.state,
+                EnvironmentState::Running | EnvironmentState::Paused
+            )
+        {
+            return self.delete(false).await.map(|_| ());
+        }
         if self.record.state == EnvironmentState::Running && self.events.reopen_idle {
             self.recover_idle_admission().await?;
         }

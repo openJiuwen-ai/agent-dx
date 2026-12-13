@@ -313,6 +313,9 @@ impl Controller {
         }
     }
     pub(super) async fn pause(&mut self, request: PauseRequest) -> Result<OperationResult> {
+        if self.record.stop_phase().is_some() {
+            return Err(Error::Conflict);
+        }
         let intent = self.pause_intent();
         let services = self.services.clone();
         let mut attempt = services.metrics.operation_attempt("pause", intent);

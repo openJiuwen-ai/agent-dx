@@ -9,6 +9,9 @@ pub const MAX_CONTROL_MESSAGE_BYTES: usize = 65_536;
 #[serde(rename_all = "snake_case")]
 pub enum ControlOperation {
     Status,
+    StopWorkload {
+        identity: RuntimeIdentity,
+    },
     Quiesce {
         identity: RuntimeIdentity,
         activity_revision: u64,

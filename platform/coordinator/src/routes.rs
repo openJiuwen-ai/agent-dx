@@ -483,6 +483,7 @@ fn route_compatibility(environment: &StoredEnvironment) -> Option<pb::SandboxRou
             },
             envd_ready: environment.result.as_ref().is_some_and(|record| {
                 record.state == adx_core::EnvironmentState::Running
+                    && record.stop_phase().is_none()
                     && record.spec.required_services().any(|name| name == "envd")
             }),
         })
@@ -494,6 +495,7 @@ fn published_route(
 ) -> Result<Option<pb::PublishedRoute>> {
     let Some(record) = environment.result.as_ref().filter(|record| {
         record.state == adx_core::EnvironmentState::Running
+            && record.stop_phase().is_none()
             && environment
                 .volume_execution
                 .as_ref()
@@ -758,6 +760,16 @@ mod tests {
         assert_eq!(compatibility.envd_signing_key, "sdk-signing-key");
         assert!(!compatibility.envd_ready);
 
+        let mut record = environment.effective_record();
+        record.state = adx_core::EnvironmentState::Running;
+        environment.result = Some(record.clone());
+        assert!(route_compatibility(&environment).unwrap().envd_ready);
+        record.observation = Some(adx_core::observation::ExecutionObservation {
+            stop_phase: Some(adx_core::observation::StopPhase::Draining),
+            ..Default::default()
+        });
+        environment.result = Some(record);
+        assert!(!route_compatibility(&environment).unwrap().envd_ready);
         environment.spec.envd.as_mut().unwrap().gateway_auth = false;
         let compatibility = route_compatibility(&environment).unwrap();
         assert!(!compatibility.envd_gateway_auth);

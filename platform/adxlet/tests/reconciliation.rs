@@ -1862,3 +1862,42 @@ async fn missing_execution_after_intended_stop_does_not_become_interruption_on_r
         Some(adx_core::observation::OperationIntent::User)
     );
 }
+
+#[tokio::test]
+async fn restart_never_reopens_a_draining_or_stopped_execution() {
+    use adx_core::observation::{ExecutionObservation, StopPhase};
+    for phase in [StopPhase::Draining, StopPhase::Stopped] {
+        let backend = Arc::new(Backend::default());
+        *backend.actual.lock().unwrap() = vec![observed("closing")];
+        let node = manager(&backend);
+        let mut original = record("closing", EnvironmentState::Running);
+        original.spec.execution.process = Some(adx_core::execution::WorkloadProcess {
+            commands: Some(vec![vec!["app".into()]]),
+            graceful_stop: true,
+            ..Default::default()
+        });
+        original.observation = Some(ExecutionObservation {
+            stop_phase: Some(phase),
+            ..Default::default()
+        });
+        node.reconcile(vec![original.clone()]).await.unwrap();
+        let handle = node
+            .environment(original.spec, original.assignment)
+            .unwrap();
+        assert!(handle.create().await.is_err());
+        assert!(!backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.starts_with("bind:")));
+        if phase == StopPhase::Stopped {
+            handle.delete().await.unwrap();
+            assert_eq!(node.used(), Resources::default());
+        } else {
+            // Control is unavailable in this fixture. Keep the original claim.
+            assert!(handle.delete().await.is_err());
+            assert_eq!(node.used().cpu_millis, 2);
+        }
+    }
+}

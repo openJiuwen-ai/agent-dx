@@ -533,12 +533,18 @@ impl Services {
     }
 
     async fn activate_route(&self, record: &EnvironmentRecord) -> Result<()> {
+        if record.stop_phase().is_some() {
+            return Err(Error::Conflict);
+        }
         let _execution = self.execution(record, "route").await?;
         self.verify_runtime_accounting(record).await?;
         self.routes.activate(record).await
     }
 
     async fn reopen_route(&self, record: &EnvironmentRecord) -> Result<()> {
+        if record.stop_phase().is_some() {
+            return Err(Error::Conflict);
+        }
         let _execution = self.execution(record, "route").await?;
         self.verify_runtime_accounting(record).await?;
         self.routes.reopen(record).await

@@ -421,6 +421,16 @@ pub const WORKLOAD_PROCESS_ENV: &str = "ADX_WORKLOAD_PROCESS";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadProcess {
+    /// The single trusted launcher handles TERM and acknowledges completion by exiting zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graceful_stop: bool,
+    /// A finite wait permits runtime removal after an unconfirmed application exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace_seconds: Option<u32>,
+    /// Read the prototype's persisted records without reviving its unsafe policy.
+    #[doc(hidden)]
+    #[serde(default, rename = "discard_paused", skip_serializing)]
+    pub legacy_discard_paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,6 +440,18 @@ pub struct WorkloadProcess {
 }
 impl WorkloadProcess {
     pub fn validate(&self) -> Result<()> {
+        if self.stop_grace_seconds.is_some() && !self.graceful_stop
+            || self
+                .stop_grace_seconds
+                .is_some_and(|n| !(1..=300).contains(&n))
+        {
+            return Err(Error::Invalid("invalid managed stop policy".into()));
+        }
+        if self.graceful_stop && self.commands.as_ref().is_none_or(|cmds| cmds.len() != 1) {
+            return Err(Error::Invalid(
+                "graceful stop requires one explicit workload command".into(),
+            ));
+        }
         if let Some(commands) = &self.commands {
             if commands.is_empty()
                 || commands.len() > 32
@@ -714,4 +736,30 @@ pub fn validate_process_identity(user: Option<&str>, group: Option<&str>) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod graceful_stop_tests {
+    use super::WorkloadProcess;
+    #[test]
+    fn legacy_discard_is_read_only_and_not_republished() {
+        let process: WorkloadProcess = serde_json::from_value(serde_json::json!({
+            "commands":[["worker"]],"graceful_stop":true,"discard_paused":true
+        }))
+        .unwrap();
+        process.validate().unwrap();
+        assert!(serde_json::to_value(process)
+            .unwrap()
+            .get("discard_paused")
+            .is_none());
+    }
+    #[test]
+    fn graceful_stop_requires_one_managed_main_process() {
+        let mut raw = serde_json::json!({"commands":[["worker"]],"graceful_stop":true});
+        let process: WorkloadProcess = serde_json::from_value(raw.clone()).unwrap();
+        process.validate().unwrap();
+        raw["commands"] = serde_json::json!([["one"], ["two"]]);
+        let process: WorkloadProcess = serde_json::from_value(raw).unwrap();
+        assert!(process.validate().is_err());
+    }
 }
