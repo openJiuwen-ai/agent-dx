@@ -427,6 +427,9 @@ pub struct WorkloadProcess {
     /// A finite wait permits runtime removal after an unconfirmed application exit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_grace_seconds: Option<u32>,
+    /// Explicitly authorize running a paused workload without ingress to finish shutdown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_before_delete: bool,
     /// Read the prototype's persisted records without reviving its unsafe policy.
     #[doc(hidden)]
     #[serde(default, rename = "discard_paused", skip_serializing)]
@@ -440,7 +443,8 @@ pub struct WorkloadProcess {
 }
 impl WorkloadProcess {
     pub fn validate(&self) -> Result<()> {
-        if self.stop_grace_seconds.is_some() && !self.graceful_stop
+        if self.restore_before_delete && (!self.graceful_stop || self.stop_grace_seconds.is_some())
+            || self.stop_grace_seconds.is_some() && !self.graceful_stop
             || self
                 .stop_grace_seconds
                 .is_some_and(|n| !(1..=300).contains(&n))
@@ -753,6 +757,20 @@ mod graceful_stop_tests {
             .get("discard_paused")
             .is_none());
     }
+    #[test]
+    fn paused_restore_requires_strict_managed_stop() {
+        let mut policy = WorkloadProcess {
+            commands: Some(vec![vec!["app".into()]]),
+            restore_before_delete: true,
+            ..Default::default()
+        };
+        assert!(policy.validate().is_err());
+        policy.graceful_stop = true;
+        policy.validate().unwrap();
+        policy.stop_grace_seconds = Some(1);
+        assert!(policy.validate().is_err());
+    }
+
     #[test]
     fn graceful_stop_requires_one_managed_main_process() {
         let mut raw = serde_json::json!({"commands":[["worker"]],"graceful_stop":true});

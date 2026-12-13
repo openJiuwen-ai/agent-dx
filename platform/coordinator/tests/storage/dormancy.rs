@@ -32,6 +32,7 @@ async fn paused_fixture_with_process(
         specification.execution.process = Some(adx_core::execution::WorkloadProcess {
             commands: Some(vec![vec!["app".into()]]),
             graceful_stop: true,
+            restore_before_delete: true,
             ..Default::default()
         });
     }
@@ -670,5 +671,27 @@ fn legacy_upgrade_tasks_require_settled_terminal_evidence() {
         legacy["cleaned_canaries"] = serde_json::json!([]);
         assert!(serde_json::from_value::<UpgradeTask>(legacy.clone()).is_err());
         legacy["cleaned_canaries"] = serde_json::json!(["old-probe"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn lost_owner_cannot_retire_protected_pause() {
+    for managed in [false, true] {
+        let (_rig, session, _) = paused_fixture_with_process(managed).await;
+        session
+            .invalidate_node("source", "source-session")
+            .await
+            .unwrap();
+        let before = session.get("sleep").await.unwrap();
+        assert!(before.invalidated);
+        assert!(before.result.as_ref().unwrap().checkpoint.is_some());
+        let result = session.retire_dormant(&before).await;
+        if managed {
+            assert!(result.is_err(), "lost the only restore point");
+            assert_eq!(session.get("sleep").await.unwrap(), before);
+        } else {
+            assert_eq!(result.unwrap().state, EnvironmentState::Deleted);
+        }
     }
 }

@@ -14,6 +14,12 @@ struct ResumeFailure {
     retry_admission: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestorePurpose {
+    Serve,
+    StopOnly,
+}
+
 impl ResumeFailure {
     fn admission(error: Error) -> Self {
         Self {
@@ -661,7 +667,7 @@ impl Controller {
                     .clone();
                 let path = services.store.prepare_restore(&artifact).await?;
                 let rollback = self
-                    .restore_execution(&path, execution)
+                    .restore_execution(&path, execution, RestorePurpose::Serve)
                     .await
                     .map_err(|failure| failure.error);
                 if self.held
@@ -706,6 +712,7 @@ impl Controller {
         &mut self,
         path: &Path,
         _accepted: &ExecutionLease,
+        purpose: RestorePurpose,
     ) -> std::result::Result<(), ResumeFailure> {
         // An admitted pause/resume settles under its original lease, including
         // rollback after new execution grants have been revoked.
@@ -766,7 +773,9 @@ impl Controller {
             self.services.readiness.wait_ready(&self.record).await?;
             let readiness_ms = ready_started.elapsed().as_secs_f64() * 1_000.0;
             let route_started = Instant::now();
-            self.services.activate_route(&self.record).await?;
+            if purpose == RestorePurpose::Serve {
+                self.services.activate_route(&self.record).await?;
+            }
             adx_observability::info!(
                 event = "environment_restore_execution_stages",
                 environment_id = %self.record.spec.id, runtime_id = %self.record.runtime.id,
@@ -779,7 +788,7 @@ impl Controller {
         };
         let attempt = tokio::select! {
             biased;
-            _ = submissions.cancelled() => Err(ResumeFailure::from(Error::Unavailable(
+            _ = submissions.cancelled(), if purpose == RestorePurpose::Serve => Err(ResumeFailure::from(Error::Unavailable(
                 "restore interrupted by accepted deletion".into(),
             ))),
             result = tokio::time::timeout(initialization_timeout, initialization) => result.unwrap_or_else(|_| {
@@ -863,7 +872,7 @@ impl Controller {
             }
             request.expected_revision = operation.expected_revision;
         }
-        let attempt = self.resume_attempt(request).await;
+        let attempt = self.resume_attempt(request, RestorePurpose::Serve).await;
         let retry_admission = attempt
             .as_ref()
             .is_err_and(|failure| failure.retry_admission);
@@ -897,14 +906,35 @@ impl Controller {
         result
     }
     pub(super) async fn resume(&mut self, request: ResumeRequest) -> Result<OperationResult> {
-        self.resume_attempt(request)
+        self.resume_attempt(request, RestorePurpose::Serve)
             .await
+            .map_err(|failure| failure.error)
+    }
+
+    // The checkpoint may have expired for interactive use. Restore the still
+    // retained artifact only to finish deletion, never to serve a new client.
+    pub(super) async fn restore_for_stop(&mut self) -> Result<()> {
+        let operation_id = format!("stop-workload-{}", self.record.assignment.generation);
+        let expected_revision = self
+            .capture_preparation
+            .as_ref()
+            .filter(|(op, _)| op.id == operation_id && op.kind == LifecycleKind::Resume)
+            .map_or(self.record.revision, |(op, _)| op.expected_revision);
+        let request = ResumeRequest {
+            operation_id,
+            expected_revision,
+            run_timeout_seconds: None,
+        };
+        self.resume_attempt(request, RestorePurpose::StopOnly)
+            .await
+            .map(|_| ())
             .map_err(|failure| failure.error)
     }
 
     async fn resume_attempt(
         &mut self,
         request: ResumeRequest,
+        purpose: RestorePurpose,
     ) -> std::result::Result<OperationResult, ResumeFailure> {
         if self.replay_operation(
             &request.operation_id,
@@ -931,7 +961,10 @@ impl Controller {
             .clone()
             .or_else(|| self.record.snapshot_source.clone())
             .ok_or(Error::Conflict)?;
-        if cp.expired(now()?) {
+        if (purpose == RestorePurpose::StopOnly) != self.record.stop_phase().is_some() {
+            return Err(Error::Conflict.into());
+        }
+        if purpose == RestorePurpose::Serve && cp.expired(now()?) {
             return Err(Error::Invalid("checkpoint expired".into()).into());
         }
         let transferred = cp.origin.as_ref().is_some_and(|origin| {
@@ -954,7 +987,7 @@ impl Controller {
         let submissions = self.submissions.clone();
         let path = tokio::select! {
             biased;
-            _ = submissions.cancelled() => {
+            _ = submissions.cancelled(), if purpose == RestorePurpose::Serve => {
                 return Err(Error::Unavailable(
                     "restore interrupted by accepted deletion".into(),
                 ).into());
@@ -984,7 +1017,7 @@ impl Controller {
         self.capture_preparation = None;
         let input_commit_ms = input_started.elapsed().as_secs_f64() * 1_000.0;
         let execution_started = Instant::now();
-        let restored = self.restore_execution(&path, &execution).await;
+        let restored = self.restore_execution(&path, &execution, purpose).await;
         let restore_execution_ms = execution_started.elapsed().as_secs_f64() * 1_000.0;
         if matches!(&restored, Err(failure) if failure.error == Error::NoCapacity) && !already_held
         {

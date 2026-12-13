@@ -15,6 +15,11 @@ impl CoordinatorRpc {
             .await
             .map_err(status)?;
         tenant(request.caller.as_ref(), &stored.spec.tenant_id)?;
+        if stored.protected_dormant() {
+            return Err(Status::unavailable(
+                "shutdown requires checkpoint recovery; owner lost, checkpoint retained",
+            ));
+        }
         state.needs_recovery = true;
         // A lost retirement reply must not requeue the removed durable record
         // as an in-memory creation that has not reached Redis yet.
@@ -64,6 +69,7 @@ impl CoordinatorRpc {
             .values()
             .filter(|s| {
                 s.invalidated
+                    && !s.protected_dormant()
                     && s.result.as_ref().is_some_and(|r| {
                         r.state == EnvironmentState::Paused
                             && r.checkpoint.as_ref().is_some_and(|cp| cp.expired(now))

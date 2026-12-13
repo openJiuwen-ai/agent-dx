@@ -2441,3 +2441,40 @@ async fn background_recovery_keeps_the_durable_resume_duration_after_restart() {
     );
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn lost_owner_preserves_protected_pause_on_delete_and_expiry() {
+    let mut workload = spec();
+    workload.execution.process = Some(adx_core::execution::WorkloadProcess {
+        commands: Some(vec![vec!["app".into()]]),
+        graceful_stop: true,
+        restore_before_delete: true,
+        ..Default::default()
+    });
+    let mut rig = Rig::with_spec(Duration::from_secs(2), 1, workload).await;
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    rig.restart_coordinator(false).await;
+    let before = rig.session.get("sleep").await.unwrap();
+    assert!(before.invalidated);
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    let err = client
+        .retire_dormant(pb::GetEnvironmentRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(rig.rpc.expire_dormant().await.unwrap(), 0);
+    let after = rig.session.get("sleep").await.unwrap();
+    assert_eq!(after, before);
+    assert!(after.result.unwrap().checkpoint.is_some());
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+}

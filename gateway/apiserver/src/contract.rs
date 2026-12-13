@@ -660,10 +660,9 @@ pub fn create_spec_with_environment(
     if caller.tenant_id.is_empty() {
         return Err(Status::unauthenticated("verified identity required"));
     }
-    if r.process
-        .as_ref()
-        .is_some_and(|p| p.graceful_stop || p.stop_grace_seconds.is_some())
-    {
+    if r.process.as_ref().is_some_and(|p| {
+        p.graceful_stop || p.restore_before_delete || p.stop_grace_seconds.is_some()
+    }) {
         return Err(invalid(
             "stop policy must be configured by a trusted adapter",
         ));

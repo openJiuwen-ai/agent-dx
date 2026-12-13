@@ -799,6 +799,32 @@ async fn expiry_cleans_paused_environment_but_never_deletes_resumed_execution() 
 }
 
 #[tokio::test]
+async fn managed_paused_delete_preserves_checkpoint_when_restore_fails() {
+    let (_temp, backend, node, mut spec, assignment) = fixture();
+    spec.execution.process = Some(
+        serde_json::from_value(serde_json::json!({
+            "commands":[["app"]],"graceful_stop":true,"restore_before_delete":true
+        }))
+        .unwrap(),
+    );
+    let h = node.environment(spec, assignment).unwrap();
+    let running = h.create().await.unwrap();
+    let paused = h.pause(pause(running.record.revision)).await.unwrap();
+    *backend.fail_restore.lock().unwrap() = true;
+    assert!(h.delete().await.is_err());
+    let after = h.sync().await.unwrap().record;
+    assert_eq!(after.state, EnvironmentState::Paused);
+    assert_eq!(
+        after.stop_phase(),
+        Some(adx_core::observation::StopPhase::Draining)
+    );
+    assert_eq!(after.checkpoint, paused.record.checkpoint);
+    assert!(Path::new(&after.checkpoint.unwrap().artifact.location).exists());
+    assert!(h.resume(resume(after.revision)).await.is_err());
+    assert_eq!(node.used(), Resources::default());
+}
+
+#[tokio::test]
 async fn graceful_stop_alone_never_restarts_a_paused_workload() {
     let (_temp, backend, node, mut spec, assignment) = fixture();
     spec.execution.process = Some(adx_core::execution::WorkloadProcess {

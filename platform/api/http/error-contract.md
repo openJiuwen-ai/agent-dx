@@ -226,3 +226,11 @@ routes; missing or invalid credentials still produce401, and tenant/service
 policy violations retain403/404. Envd not-ready and unavailable routes retain
 the existing error mapping. Native control and administrator paths continue to
 require TLS. Noncanonical management paths cannot use the plaintext opt-in.
+
+### Protected paused deletion
+
+With the trusted restore-before-delete policy an invalidated paused owner cannot
+confirm application shutdown. Coordinator returns UNAVAILABLE on direct retirement
+and retains the restore point, including after expiry. Treat the deletion as
+incomplete. Recover the environment before retrying where possible, or escalate
+for operator recovery. Ordinary paused deletion is unchanged.

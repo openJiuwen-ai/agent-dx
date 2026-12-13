@@ -14,6 +14,7 @@ impl Session {
     pub async fn retire_dormant(&self, expected: &StoredEnvironment) -> Result<EnvironmentRecord> {
         let stored = self.get(&expected.spec.id).await?;
         if stored != *expected
+            || stored.protected_dormant()
             || !stored.invalidated
             || stored.resources_held()
             || stored

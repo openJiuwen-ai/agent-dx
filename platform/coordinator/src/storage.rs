@@ -355,6 +355,23 @@ impl DeletedReceipt {
     }
 }
 impl StoredEnvironment {
+    // A lost owner cannot acknowledge stop. Preserve the restore point and
+    // volume reference even after interactive expiry or an interrupted drain.
+    pub(crate) fn protected_dormant(&self) -> bool {
+        self.invalidated
+            && self
+                .result
+                .as_ref()
+                .is_some_and(|r| r.state == EnvironmentState::Paused)
+            && (self.stopping()
+                || self
+                    .spec
+                    .execution
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| p.restore_before_delete))
+    }
+
     pub(crate) fn stopping(&self) -> bool {
         self.result
             .as_ref()
@@ -643,6 +660,9 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
         return Err(Error::Conflict);
     }
     validate_result(r)?;
+    if old.protected_dormant() && r.state == EnvironmentState::Deleted {
+        return Err(Error::Conflict);
+    }
     if old.invalidated
         && (!matches!(
             r.state,

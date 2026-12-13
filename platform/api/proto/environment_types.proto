@@ -185,6 +185,8 @@ message WorkloadProcess {
   optional string user = 3;
   optional string cwd = 4;
   bool graceful_stop = 5;
+  // Trusted adapter only. Requires confirmed stop and may execute user code.
+  bool restore_before_delete = 9;
   // Deployment-only. Leave absent for strict acknowledged shutdown.
   optional uint32 stop_grace_seconds = 6;
   reserved 7; // Withdrawn pre-release discard_paused flag.

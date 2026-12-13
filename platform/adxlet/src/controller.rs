@@ -2090,6 +2090,9 @@ impl Controller {
         }
         self.run_timer = None;
         self.publish_stop_phase(StopPhase::Draining).await?;
+        if self.record.state == EnvironmentState::Paused {
+            self.restore_for_stop().await?;
+        }
         timeout(
             self.services.operation_timeout,
             self.services.routes.retire(&self.record),
@@ -2145,15 +2148,13 @@ impl Controller {
     }
 
     async fn delete_inner(&mut self, user_delete: bool) -> Result<OperationResult> {
-        let prepare = if self.record.state == EnvironmentState::Running
-            && self
-                .record
-                .spec
-                .execution
-                .process
-                .as_ref()
-                .is_some_and(|p| p.graceful_stop)
-        {
+        let process = self.record.spec.execution.process.as_ref();
+        let needs_stop = process.is_some_and(|policy| match self.record.state {
+            EnvironmentState::Running => policy.graceful_stop,
+            EnvironmentState::Paused => policy.restore_before_delete,
+            _ => false,
+        });
+        let prepare = if needs_stop {
             self.stop_before_removal().await
         } else {
             self.publish_operation_intent().await

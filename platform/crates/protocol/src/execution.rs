@@ -337,6 +337,7 @@ impl From<core::WorkloadProcess> for pb::WorkloadProcess {
     fn from(value: core::WorkloadProcess) -> Self {
         Self {
             graceful_stop: value.graceful_stop,
+            restore_before_delete: value.restore_before_delete,
             stop_grace_seconds: value.stop_grace_seconds,
             override_commands: value.commands.is_some(),
             commands: value
@@ -358,6 +359,7 @@ impl TryFrom<pb::WorkloadProcess> for core::WorkloadProcess {
         }
         let process = Self {
             graceful_stop: value.graceful_stop,
+            restore_before_delete: value.restore_before_delete,
             stop_grace_seconds: value.stop_grace_seconds,
             legacy_discard_paused: false,
             commands: value.override_commands.then(|| {
