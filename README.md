@@ -269,3 +269,5 @@ Agent DX is released under the [Apache License 2.0](LICENSE).
 Creation throughput, Running/Paused views and tiered resource collection: [observability capacity](docs/testing/observability-capacity.md).
 
 The Linux browser sandbox candidate exposes an authenticated CDP endpoint through the shared Gateway. See the [Browser Use design](docs/development/browser-use-m0.md) and [browser use deployment](docs/deployment/browser-use.md).
+
+For desktop interaction and CDP on one dynamically created guest, see the [Computer Use design](docs/development/computer-use-m1.md) and [Linux Computer Use deployment](docs/deployment/computer-use.md). Desktop components are optional.

@@ -4,6 +4,8 @@ ADX 在原生 Environment 生命周期上提供 E2B SDK 兼容入口。控制面
 
 浏览器 M0 候选扩展与独占卷、镜像及 WSS 连接示例见 [动态浏览器沙箱](browser-use.md)。
 
+同时提交 `adxBrowser` 和 `adxComputer` 时，受信适配器选择单个带桌面的 Linux 环境。[Computer Use M1](computer-use.md) 规定创建字段、三个受限端点、暂停和删除规则。这些是 ADX 的可选扩展，普通 E2B 模板与 SDK 无需启用。
+
 ## 支持范围
 
 | 能力 | 当前合同 |

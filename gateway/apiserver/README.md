@@ -1,5 +1,7 @@
 # ADX API Server
 
+The E2B create adapter also accepts [Browser Use](../../docs/deployment/browser-use.md) and [Computer Use](../../docs/deployment/computer-use.md) when configured. Only a trusted deployment can select their image, private services and managed process policy. Owner-only connection details omit the generic traffic and envd secrets.
+
 Rust public management HTTP service, binary `adx-apiserver`, in the root Cargo workspace. It owns API Key validation/cache, HTTP validation and compatibility responses, Environment ownership caching, immutable-target retries, snapshot/key endpoints and Agent route forwarding. Lifecycle state and scheduling stay in Adxlet and Coordinator.
 
 Requests are converted directly to the generated Environment RPC types. There is no Go adapter, function payload, generic Signal dispatch or legacy protobuf dependency. Public Environment paths and base64 JSON response envelopes remain compatible with the Environment SDK. Existing `functionProxyId` in a resume response is a public compatibility field containing the node ID.

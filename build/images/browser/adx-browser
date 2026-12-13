@@ -2,7 +2,7 @@
 # Started by execd as the browser user, after the Coordinator grants the Volume.
 set -euo pipefail
 ready_seconds=${1-30}
-if (( $# > 1 )) || [[ ! $ready_seconds =~ ^[1-9][0-9]{0,4}$ ]] || (( ready_seconds > 86400 )); then
+if (( $# > 2 )) || [[ ! $ready_seconds =~ ^[1-9][0-9]{0,4}$ ]] || (( ready_seconds > 86400 )); then
     echo 'browser readiness timeout must be 1..86400 seconds' >&2
     exit 1
 fi
@@ -47,7 +47,21 @@ stop_workload() {
 trap cleanup EXIT
 trap stop_workload TERM
 trap 'exit 1' INT
-args=(--headless=new --no-first-run --disable-dev-shm-usage --password-store=basic
+# Only the desktop supervisor supplies a second argument. Keep the standalone
+# browser headless and independent of any desktop packages.
+display_args=(--headless=new)
+location_rules=
+if (( $# == 2 )); then
+    [[ -n ${DISPLAY:-} && -n $2 ]] || exit 1
+    display_args=(--no-default-browser-check --window-position=0,0 --window-size=1200,720)
+    IFS=, read -r -a sources <<< "$2"
+    for source in "${sources[@]}"; do
+        [[ $source =~ ^[0-9]+(\.[0-9]+){3}$ ]] || exit 1
+        location_rules+="allow $source; "
+    done
+    location_rules+='deny all; if ($http_origin) { return 403; }'
+fi
+args=("${display_args[@]}" --no-first-run --disable-dev-shm-usage --password-store=basic
       --remote-debugging-pipe --remote-debugging-address=127.0.0.1 --remote-debugging-port=9223
       "--user-data-dir=$profile")
 chromium "${args[@]}" about:blank 3<&7 4>&8 7>&- 8>&- 9>&- &
@@ -90,6 +104,7 @@ http {
       proxy_pass http://127.0.0.1:9223/json/version;
     }
     location = /cdp {
+      $location_rules
       proxy_http_version 1.1;
       proxy_set_header Host localhost;
       proxy_set_header Upgrade \$http_upgrade;
