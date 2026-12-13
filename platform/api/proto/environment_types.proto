@@ -198,6 +198,7 @@ message WorkloadProcess {
   // Deployment-only. Leave absent for strict acknowledged shutdown.
   optional uint32 stop_grace_seconds = 6;
   reserved 7; // Withdrawn pre-release discard_paused flag.
+  bool cooperative_checkpoint = 8;
 }
 message ExecutionOptions {
   RootfsSpec rootfs = 1;

@@ -95,6 +95,7 @@ struct Inner {
     state: State,
     create_completed: bool,
     graceful_stop: bool,
+    cooperative_checkpoint: bool,
     stop_requested: bool,
 }
 
@@ -119,6 +120,7 @@ impl Manager {
                 state: State::Disabled,
                 create_completed: false,
                 graceful_stop: false,
+                cooperative_checkpoint: false,
                 stop_requested: false,
             }),
             changed: Condvar::new(),
@@ -198,6 +200,14 @@ impl Manager {
     }
 }
 
+pub(super) fn cooperative_checkpoint() -> bool {
+    global()
+        .inner
+        .lock()
+        .expect("entrypoint state poisoned")
+        .cooperative_checkpoint
+}
+
 pub(crate) fn initialize() {
     if INITIALIZED.set(()).is_err() {
         return;
@@ -231,12 +241,10 @@ fn start_from_environment(manager: Arc<Manager>) {
             return;
         }
     };
-    if process.as_ref().is_some_and(|p| p.graceful_stop) {
-        manager
-            .inner
-            .lock()
-            .expect("entrypoint state poisoned")
-            .graceful_stop = true;
+    if let Some(policy) = &process {
+        let mut inner = manager.inner.lock().expect("entrypoint state poisoned");
+        inner.graceful_stop = policy.graceful_stop;
+        inner.cooperative_checkpoint = policy.cooperative_checkpoint;
     }
     let specs = match raw_path {
         Some(path) => read_specs(&PathBuf::from(path), process.as_ref()),

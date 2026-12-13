@@ -661,10 +661,13 @@ pub fn create_spec_with_environment(
         return Err(Status::unauthenticated("verified identity required"));
     }
     if r.process.as_ref().is_some_and(|p| {
-        p.graceful_stop || p.restore_before_delete || p.stop_grace_seconds.is_some()
+        p.graceful_stop
+            || p.restore_before_delete
+            || p.cooperative_checkpoint
+            || p.stop_grace_seconds.is_some()
     }) {
         return Err(invalid(
-            "stop policy must be configured by a trusted adapter",
+            "workload lifecycle policy must be configured by a trusted adapter",
         ));
     }
     let rootfs_value = std::mem::take(&mut r.rootfs);

@@ -424,6 +424,9 @@ pub struct WorkloadProcess {
     /// The single trusted launcher handles TERM and acknowledges completion by exiting zero.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub graceful_stop: bool,
+    /// Require acknowledgement from the single trusted launcher on checkpoint transitions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cooperative_checkpoint: bool,
     /// A finite wait permits runtime removal after an unconfirmed application exit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_grace_seconds: Option<u32>,
@@ -451,9 +454,11 @@ impl WorkloadProcess {
         {
             return Err(Error::Invalid("invalid managed stop policy".into()));
         }
-        if self.graceful_stop && self.commands.as_ref().is_none_or(|cmds| cmds.len() != 1) {
+        if (self.graceful_stop || self.cooperative_checkpoint)
+            && self.commands.as_ref().is_none_or(|cmds| cmds.len() != 1)
+        {
             return Err(Error::Invalid(
-                "graceful stop requires one explicit workload command".into(),
+                "managed lifecycle requires one explicit workload command".into(),
             ));
         }
         if let Some(commands) = &self.commands {
@@ -771,6 +776,22 @@ mod graceful_stop_tests {
         assert!(policy.validate().is_err());
     }
 
+    #[test]
+    fn checkpoint_cooperation_is_independent_of_managed_stop() {
+        let mut process = WorkloadProcess {
+            cooperative_checkpoint: true,
+            ..Default::default()
+        };
+        assert!(process.validate().is_err());
+        process.commands = Some(vec![vec!["app".into()]]);
+        process.validate().unwrap();
+        process
+            .commands
+            .as_mut()
+            .unwrap()
+            .push(vec!["other".into()]);
+        assert!(process.validate().is_err());
+    }
     #[test]
     fn graceful_stop_requires_one_managed_main_process() {
         let mut raw = serde_json::json!({"commands":[["worker"]],"graceful_stop":true});

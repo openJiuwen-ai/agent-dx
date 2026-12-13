@@ -40,6 +40,7 @@ mod fs;
 mod httpserver;
 mod probes;
 mod tunnel;
+mod workload_checkpoint;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimeReadyState {
@@ -130,7 +131,7 @@ impl control::CheckpointHooks for RuntimeHooks {
                     }
                 }
             }
-            Ok(())
+            workload_checkpoint::notify(workload_checkpoint::Phase::Prepare).await
         })
     }
     fn rollback_checkpoint_prepare(&self) -> control::Cooperation<'_> {
@@ -141,7 +142,7 @@ impl control::CheckpointHooks for RuntimeHooks {
                     .await
                     .map_err(std::io::Error::other)?;
             }
-            Ok(())
+            workload_checkpoint::notify(workload_checkpoint::Phase::Continue).await
         })
     }
     fn resume_after_checkpoint(&self) -> control::Cooperation<'_> {
@@ -152,7 +153,7 @@ impl control::CheckpointHooks for RuntimeHooks {
                     .await
                     .map_err(std::io::Error::other)?;
             }
-            Ok(())
+            workload_checkpoint::notify(workload_checkpoint::Phase::Continue).await
         })
     }
     fn open(&self) -> std::io::Result<control::Handoff> {
@@ -231,6 +232,7 @@ impl control::CheckpointHooks for RuntimeHooks {
                     )),
                 }
             }?;
+            workload_checkpoint::notify(workload_checkpoint::Phase::Restore).await?;
             self.http.rearm()?;
             if let Some(checkpoint) = &self.checkpoint {
                 checkpoint.rearm()?;
