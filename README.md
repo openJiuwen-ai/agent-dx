@@ -267,3 +267,5 @@ The SDK distribution is `adx-environment`, its Python import is `adx_environment
 Agent DX is released under the [Apache License 2.0](LICENSE).
 
 Creation throughput, Running/Paused views and tiered resource collection: [observability capacity](docs/testing/observability-capacity.md).
+
+The Linux browser sandbox candidate exposes an authenticated CDP endpoint through the shared Gateway. See the [Browser Use design](docs/development/browser-use-m0.md) and [browser use deployment](docs/deployment/browser-use.md).

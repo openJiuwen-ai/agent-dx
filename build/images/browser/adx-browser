@@ -1,0 +1,108 @@
+#!/bin/bash
+# Started by execd as the browser user, after the Coordinator grants the Volume.
+set -euo pipefail
+ready_seconds=${1-30}
+if (( $# > 1 )) || [[ ! $ready_seconds =~ ^[1-9][0-9]{0,4}$ ]] || (( ready_seconds > 86400 )); then
+    echo 'browser readiness timeout must be 1..86400 seconds' >&2
+    exit 1
+fi
+export HOME=/home/browser
+umask 077
+profile=/var/lib/adx-browser
+[[ $(id -u) == 10001 && -w $profile ]] || { echo 'browser profile is not writable by uid 10001' >&2; exit 1; }
+exec 9>"$profile/.adx-browser.lock"
+flock -n 9 || { echo 'browser profile is already in use' >&2; exit 1; }
+# The platform owns this dedicated profile. A previous guest can leave links
+# naming a hostname no longer in existence. Only clear them after exclusive grant.
+rm -f -- "$profile"/Singleton{Lock,Cookie,Socket}
+runtime=$(mktemp -d)
+chrome_pid=
+proxy_pid=
+cleanup() {
+    trap - EXIT TERM INT
+    if [[ -n $proxy_pid ]]; then kill -QUIT "$proxy_pid" 2>/dev/null || true; fi
+    if [[ -n $chrome_pid ]]; then kill -TERM "$chrome_pid" 2>/dev/null || true; fi
+    wait || true
+    rm -rf -- "$runtime"
+}
+# Chrome accepts NUL-terminated CDP messages on fd 3. Reserve this local
+# channel for the launcher, independent of the already withdrawn public route.
+mkfifo -m 0600 "$runtime/request" "$runtime/reply"
+exec 7<>"$runtime/request" 8<>"$runtime/reply"
+stop_workload() {
+    trap '' TERM INT
+    [[ -n $chrome_pid && -n $proxy_pid ]] || exit 1
+    printf '%s\0' '{"id":1,"method":"Browser.close"}' >&7
+    wait "$chrome_pid" || exit 1
+    chrome_pid=
+    # A response can race a clean exit. Require the browser's acknowledgement
+    # so that an earlier exit cannot masquerade as a successful stop.
+    IFS= read -r -d '' -t 2 result <&8 || exit 1
+    [[ $result == *'"id":1'* && $result == *'"result":'* ]] || exit 1
+    kill -QUIT "$proxy_pid"
+    wait "$proxy_pid"
+    proxy_pid=
+    exit 0
+}
+trap cleanup EXIT
+trap stop_workload TERM
+trap 'exit 1' INT
+args=(--headless=new --no-first-run --disable-dev-shm-usage --password-store=basic
+      --remote-debugging-pipe --remote-debugging-address=127.0.0.1 --remote-debugging-port=9223
+      "--user-data-dir=$profile")
+chromium "${args[@]}" about:blank 3<&7 4>&8 7>&- 8>&- 9>&- &
+chrome_pid=$!
+ws=
+deadline=$((SECONDS + ready_seconds))
+# Chromium can accept TCP before its UI thread can answer /json/version.
+# Wait for that reply within the readiness budget instead of discarding it
+# every second and queuing duplicate discovery requests during cold start.
+while (( (remaining = deadline - SECONDS) > 0 )); do
+    kill -0 "$chrome_pid" || exit 1
+    info=$(curl --noproxy '*' -fsS --connect-timeout 1 --max-time "$remaining" http://127.0.0.1:9223/json/version 2>/dev/null) || info=
+    if [[ $info =~ /devtools/browser/([a-f0-9-]{36}) ]]; then
+        ws=/devtools/browser/${BASH_REMATCH[1]}
+        break
+    fi
+    sleep 0.1
+done
+[[ -n $ws ]] || { echo 'browser DevTools handshake timed out' >&2; exit 1; }
+printf 'browser=%s pid=%d private_listener=9222 arguments=' "$(chromium --version)" "$chrome_pid"
+tr '\0' ' ' < "/proc/$chrome_pid/cmdline"
+printf '\n'
+cat > "$runtime/nginx.conf" <<CONF
+worker_processes 1;
+pid $runtime/nginx.pid;
+error_log stderr warn;
+events { worker_connections 128; }
+http {
+  access_log off;
+  client_body_temp_path $runtime/client;
+  proxy_temp_path $runtime/proxy;
+  fastcgi_temp_path $runtime/fastcgi;
+  uwsgi_temp_path $runtime/uwsgi;
+  scgi_temp_path $runtime/scgi;
+  server {
+    listen 9222;
+    location = /ready {
+      proxy_http_version 1.1;
+      proxy_set_header Host localhost;
+      proxy_pass http://127.0.0.1:9223/json/version;
+    }
+    location = /cdp {
+      proxy_http_version 1.1;
+      proxy_set_header Host localhost;
+      proxy_set_header Upgrade \$http_upgrade;
+      proxy_set_header Connection upgrade;
+      proxy_read_timeout 86400s;
+      proxy_pass http://127.0.0.1:9223$ws;
+    }
+    location / { return 404; }
+  }
+}
+CONF
+nginx -c "$runtime/nginx.conf" -p "$runtime" -g 'daemon off;' 7>&- 8>&- 9>&- &
+proxy_pid=$!
+# Unsolicited termination, even with status zero, is not a managed stop.
+wait -n "$chrome_pid" "$proxy_pid" || true
+exit 1

@@ -2,6 +2,8 @@
 
 ADX 在原生 Environment 生命周期上提供 E2B SDK 兼容入口。控制面适配管理协议，数据面经 Ingress/Relay 到 guest envd；Coordinator 负责调度，owner adxlet 负责运行计时和生命周期，Execd 管理固定上游 envd。本文说明部署配置、接口合同、能力边界和验证方法。
 
+浏览器 M0 候选扩展与独占卷、镜像及 WSS 连接示例见 [动态浏览器沙箱](browser-use.md)。
+
 ## 支持范围
 
 | 能力 | 当前合同 |

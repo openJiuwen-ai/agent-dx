@@ -9,6 +9,8 @@ use std::net::Ipv4Addr;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     pub domain: String,
+    #[serde(default)]
+    pub browser: Option<super::browser::Deployment>,
     pub envd_version: String,
     /// Exact Relay or bridge source addresses permitted to reach envd.
     #[serde(default)]
@@ -20,6 +22,9 @@ pub struct Config {
 
 impl Config {
     pub fn validate(&self, profile: Option<&RuntimeProfile>) -> Result<(), ValidationError> {
+        if let Some(deployment) = &self.browser {
+            deployment.validate()?;
+        }
         if self.domain.trim().is_empty() || self.envd_version.trim().is_empty() {
             return Err(ValidationError::invalid(
                 "E2B domain and envd version required",

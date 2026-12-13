@@ -898,16 +898,22 @@ async fn sandbox_detail(
         .ok_or_else(|| Status::unimplemented("E2B API is disabled"))?
         .domain
         .clone();
-    // A product adapter projects only its own grants. Never expose the
-    // environment secret for an unknown private service.
-    if !compatibility.private_ws.is_empty() {
-        return Err(Status::failed_precondition(
-            "unknown private service template",
-        ));
+    let mut detail = json!({"templateID":compatibility.template_id,"sandboxID":control.environment_id,"clientID":"adx","envdVersion":envd.version,"state":state,"startedAt":rfc3339(control.started_at_unix_ms),"endAt":sandbox_end_at(&record, control),"cpuCount":resources.cpu_millis / 1000,"memoryMB":resources.memory_bytes / 1_048_576,"diskSizeMB":resources.disk_bytes / 1_048_576,"metadata":metadata.cloned().unwrap_or_default(),"domain":domain});
+    match compatibility.template_id.as_str() {
+        super::browser::TEMPLATE => {
+            super::browser::project_credentials(&mut detail, &record, compatibility, &domain)?
+        }
+        _ if !compatibility.private_ws.is_empty() => {
+            return Err(Status::failed_precondition(
+                "unknown private service template",
+            ))
+        }
+        _ => {
+            detail["envdAccessToken"] = json!(compatibility.envd_access_token);
+            detail["trafficAccessToken"] = json!(compatibility.traffic_access_token);
+        }
     }
-    Ok(
-        json!({"templateID":compatibility.template_id,"sandboxID":control.environment_id,"clientID":"adx","envdVersion":envd.version,"state":state,"startedAt":rfc3339(control.started_at_unix_ms),"endAt":sandbox_end_at(&record, control),"cpuCount":resources.cpu_millis / 1000,"memoryMB":resources.memory_bytes / 1_048_576,"diskSizeMB":resources.disk_bytes / 1_048_576,"metadata":metadata.cloned().unwrap_or_default(),"envdAccessToken":compatibility.envd_access_token,"trafficAccessToken":compatibility.traffic_access_token,"domain":domain}),
-    )
+    Ok(detail)
 }
 pub(super) fn rfc3339(milliseconds: u64) -> String {
     DateTime::<Utc>::from_timestamp_millis(milliseconds.min(i64::MAX as u64) as i64)
