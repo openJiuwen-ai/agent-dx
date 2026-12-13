@@ -9,6 +9,7 @@ const MAX_METADATA_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateRequest {
+    pub(super) adx_browser: Option<super::browser::BrowserRequest>,
     #[serde(rename = "templateID", default = "base_template")]
     pub template_id: String,
     pub timeout: Option<u64>,
@@ -256,7 +257,15 @@ impl CreateRequest {
                 "filesystem-only pause is not supported by this profile",
             ));
         }
-        self.network_configuration()?;
+        let (_, public) = self.network_configuration()?;
+        if let Some(browser) = &self.adx_browser {
+            browser.validate()?;
+            if public == Some(true) || !self.env_vars.is_empty() || self.template_id != "base" {
+                return Err(ValidationError::invalid(
+                    "browser sandboxes require private traffic and the deployment-owned image and environment",
+                ));
+            }
+        }
         Ok(())
     }
 }

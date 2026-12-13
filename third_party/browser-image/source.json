@@ -1,0 +1,9 @@
+{
+  "distribution": "Debian trixie",
+  "base": "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+  "package_source": "https://snapshot.debian.org/archive/debian-security/20261206T000000Z/",
+  "distribution_source": "https://snapshot.debian.org/archive/debian/20261206T000000Z/",
+  "chromium_version": "156.0.8078.129-1~deb13u1",
+  "package_licenses": "/usr/share/doc/*/copyright",
+  "recipe": "build/images/browser/Dockerfile"
+}

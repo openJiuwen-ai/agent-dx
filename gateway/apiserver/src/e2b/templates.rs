@@ -40,6 +40,9 @@ pub(super) async fn create_spec(
     input: &CreateRequest,
     caller: &pb::CallerContext,
 ) -> Result<pb::EnvironmentSpec, Status> {
+    if let Some(browser) = &input.adx_browser {
+        return super::browser::create_spec(api, input, browser, caller).await;
+    }
     let (id, template_id) = resolve_reference(api, &input.template_id, caller).await?;
     let mut client =
         pb::snapshot_service_client::SnapshotServiceClient::new(api.clients.coordinator().await?);
