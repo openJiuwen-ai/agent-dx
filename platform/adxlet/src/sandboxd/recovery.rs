@@ -243,6 +243,10 @@ mod tests {
         ));
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[tokio::test]
     async fn retained_bootstrap_is_selected_by_digest_and_remeasured() {
         use crate::{
@@ -325,7 +329,11 @@ mod tests {
         );
         spec.image = "repo/image:latest".into();
         assert!(driver.recovery_profile(&spec).unwrap().is_empty());
-        std::fs::write(&old, b"changed").unwrap();
+        // Another well-formed EROFS header still cannot satisfy the previous digest.
+        std::fs::copy(&active, &old).unwrap();
+        assert!(
+            matches!(verify_bootstrap(&old, &old_hash), Err(Error::Invalid(message)) if message.contains("digest mismatch"))
+        );
         assert!(driver.bootstrap_inventory().is_err());
         assert!(sandboxd::start_request(&spec, "demo-1", 1, &[], &driver.config).is_err());
         std::fs::remove_file(&old).unwrap();
