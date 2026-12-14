@@ -505,6 +505,8 @@ retained routes do not authorize new allocation before reconciliation.
 Terminal receipts survive node removal. Replaying completion returns the
 receipt without changing a newer maintenance operation or node session.
 Receipts include `state` (`released` or `aborted`), `abort_reason`, the original
-and terminal session IDs, and terminal scheduling facts. GET can report current
-scheduling facts when the terminal session is still registered. Abort reasons
+and terminal session IDs, and terminal scheduling facts. GET and completion
+replays report current scheduling facts while the terminal session is still
+registered. Recovery keeps scheduling closed until a fresh heartbeat confirms
+that the registered session is accepting allocations. Abort reasons
 are `operator`, `expired`, `pod_replaced` and `node_unregistered`.

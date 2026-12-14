@@ -18,11 +18,13 @@ mod tests {
 
     #[tokio::test]
     async fn process_maintenance_http_expiry_reconciliation_and_release() {
-        exercise_maintenance(false).await;
-        exercise_maintenance(true).await;
+        for hold_commit in [false, true] {
+            exercise_maintenance(hold_commit, false).await;
+            exercise_maintenance(hold_commit, true).await;
+        }
     }
 
-    async fn exercise_maintenance(hold_commit: bool) {
+    async fn exercise_maintenance(hold_commit: bool, draining: bool) {
         use crate::rpc::node_failure_tests::{redis_proxy::Proxy, report};
         use pb::coordinator_service_server::CoordinatorService;
 
@@ -71,11 +73,18 @@ mod tests {
         rpc.register_node(heartbeat("peer", "boot", 2, 0))
             .await
             .unwrap();
-        let generation = rpc.0.state.lock().await.recovery_generation;
         let prepare = json!({"owner":"owner","node_id":"node","pod_uid":"pod"});
+        let status = || {
+            rpc.process_maintenance_http(
+                &hyper::Method::GET,
+                "/v1/node-process-maintenance/owner",
+                Value::Null,
+            )
+        };
         // Exercise heartbeats during both the initial read and the committed reply.
         let during_heartbeat =
             async |action: &str, body: Value, session_id: &str, sequence, disk_bytes| {
+                let generation = rpc.0.state.lock().await.recovery_generation;
                 if !hold_commit {
                     proxy.stall(1);
                 } else if action == "prepare" {
@@ -84,17 +93,25 @@ mod tests {
                     proxy.hold_matching_response(b"redis.call('HDEL',KEYS[3],ARGV[6])");
                 }
                 let path = format!("/v1/node-process-maintenance/{action}");
+                let drain = draining && action == "release";
                 let pending = rpc.process_maintenance_http(&hyper::Method::POST, &path, body);
                 let (value, ()) = tokio::join!(pending, async {
                     tokio::time::timeout(Duration::from_secs(2), proxy.gate.reached.notified())
                         .await
                         .unwrap();
-                    rpc.register_node(heartbeat("node", session_id, sequence, disk_bytes))
-                        .await
-                        .unwrap();
+                    let mut request = heartbeat("node", session_id, sequence, disk_bytes);
+                    if drain {
+                        request.get_mut().accepting_allocations = false;
+                        request.get_mut().admission_blockers =
+                            vec![pb::NodeAdmissionBlocker::Draining as i32];
+                    }
+                    rpc.register_node(request).await.unwrap();
                     proxy.release();
                 });
-                let value = value.unwrap();
+                let value = match value {
+                    Err(Error::Conflict) if drain => return status().await.unwrap(),
+                    result => result.unwrap(),
+                };
                 let state = rpc.0.state.lock().await;
                 assert_eq!(state.recovery_generation, generation);
                 state.healthy().unwrap();
@@ -207,7 +224,22 @@ mod tests {
             .await
             .unwrap();
         let released = during_heartbeat("release", release.clone(), "new", 3, 768).await;
-        assert_eq!(released["accepting_allocations"], true);
+        let spec = serde_json::from_value(json!({
+            "id":"placement", "tenant_id":"tenant", "image":"img", "runtime_class":"runc",
+            "priority":0, "resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0}
+        }))
+        .unwrap();
+        let shard = {
+            let mut state = rpc.0.state.lock().await;
+            let shard = state.scheduler.submit(spec).unwrap();
+            let placed = state.scheduler.schedule(shard).unwrap();
+            assert_eq!(released["accepting_allocations"], !draining);
+            assert_eq!(
+                placed.as_ref().map(|a| a.node_id.as_str()),
+                (!draining).then_some("node")
+            );
+            shard
+        };
         assert_eq!(released["state"], "released");
         assert_eq!(released["released_session_id"], "new");
         assert_eq!(
@@ -220,16 +252,17 @@ mod tests {
             .unwrap(),
             released
         );
-        assert_eq!(
-            rpc.process_maintenance_http(
-                &hyper::Method::GET,
-                "/v1/node-process-maintenance/owner",
-                Value::Null
-            )
-            .await
-            .unwrap(),
-            released
-        );
+        assert_eq!(status().await.unwrap(), released);
+        if draining {
+            rpc.register_node(heartbeat("node", "new", 4, 768))
+                .await
+                .unwrap();
+            let mut state = rpc.0.state.lock().await;
+            assert_eq!(
+                state.scheduler.schedule(shard).unwrap().unwrap().node_id,
+                "node"
+            );
+        }
         rpc.process_maintenance_http(
             &hyper::Method::POST,
             "/v1/node-process-maintenance/prepare",
@@ -241,7 +274,7 @@ mod tests {
             "abort",
             json!({"owner":"next","node_id":"node","expected_session_id":"new"}),
             "new",
-            4,
+            5,
             512,
         )
         .await;
@@ -852,10 +885,12 @@ impl State {
     }
 }
 
-fn terminal_status(
-    receipt: ProcessMaintenanceReceipt,
-    current: Option<(&StoredNode, bool)>,
-) -> Value {
+fn terminal_status(state: &State, receipt: ProcessMaintenanceReceipt, timeout: Duration) -> Value {
+    let current = state.nodes.get(&receipt.node_id).filter(|node| {
+        node.session
+            .as_ref()
+            .is_some_and(|session| session.id == receipt.released_session_id)
+    });
     let (routable, reconciling, paused, available) = current.map_or(
         (
             receipt.session_routable,
@@ -863,12 +898,13 @@ fn terminal_status(
             receipt.admin_scheduling_paused,
             receipt.accepting_allocations,
         ),
-        |(node, reconciling)| {
+        |node| {
+            let admission = state.maintenance_admission(&receipt.node_id, timeout);
             (
                 node.serves_existing_routes(),
-                reconciling,
+                admission.is_none(),
                 node.scheduling_paused,
-                node.node.available,
+                node.node.available && admission == Some(true),
             )
         },
     );
@@ -1002,7 +1038,7 @@ impl CoordinatorRpc {
                 state = self.0.state.lock().await;
                 let receipt = write.publish(&mut state, result)?;
                 self.0.changed.notify_waiters();
-                return Ok(terminal_status(receipt, None));
+                return Ok(terminal_status(&state, receipt, self.0.heartbeat_timeout));
             }
             (&hyper::Method::GET, owner) if !owner.is_empty() && !owner.contains('/') => {
                 // Preserve the active observation if completion races the receipt read.
@@ -1013,23 +1049,7 @@ impl CoordinatorRpc {
                 state = self.0.recovered_state().await?;
                 state.healthy()?;
                 if let Some(receipt) = receipt {
-                    let current = state
-                        .nodes
-                        .get(&receipt.node_id)
-                        .filter(|node| {
-                            node.session
-                                .as_ref()
-                                .is_some_and(|session| session.id == receipt.released_session_id)
-                        })
-                        .map(|node| {
-                            (
-                                node,
-                                state.live.get(&receipt.node_id).is_none_or(|live| {
-                                    !live.matches_registration(node) || live.report.reconciling
-                                }),
-                            )
-                        });
-                    return Ok(terminal_status(receipt, current));
+                    return Ok(terminal_status(&state, receipt, self.0.heartbeat_timeout));
                 }
                 return active;
             }
