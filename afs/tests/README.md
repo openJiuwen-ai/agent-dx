@@ -11,8 +11,8 @@ feature 组合门禁：在 Linux 上于仓库任意目录运行 `bash afs/tests/
 并提供 `c++` 和 `openssl`。在仓库根运行 `cargo test -p afs --features hixl --test hixl_shutdown -- --ignored`。
 测试覆盖无文件流量时等待 native 清理后退出，以及 native 清理和 C 退出处理器分别阻塞时以 `124` 退出。
 三个场景都要求在发出 SIGTERM 后的 processctl 默认 20 秒等待预算内退出。
-无流量场景还检查 Home 排空先于 gRPC 退场。`cargo test -p afs --lib node::rpc::data::owner_hixl::tests::drain`
-使用内存槽验证排空时的拒绝准入、释放、在途回滚及超时隔离。
+无流量场景还检查 Home 排空先于 gRPC 退场。`cargo test --locked -p afs --lib owner_hixl`
+使用内存槽和模拟设备覆盖 Home 发起单文件与目录批读、缓冲写和操作重放。组件测试不等同于停机集成验证。
 它不需要 NPU 或 FUSE 挂载，A3 真机停机行为需另行验证。
 
 公共E2E已补测试资产交接：AFS ON时，`build/e2e/prepare.py`及K8s

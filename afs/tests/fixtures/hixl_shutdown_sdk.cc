@@ -77,4 +77,11 @@ Status Hixl::RegisterMem(const MemDesc &memory, MemType, MemHandle &handle) {
 }
 
 Status Hixl::DeregisterMem(MemHandle) { return SUCCESS; }
+
+Status Hixl::TransferAsync(const AscendString &, TransferOp, const std::vector<TransferOpDesc> &,
+                           const TransferArgs &, TransferReq &) {
+    return UNSUPPORTED;
+}
+
+Status Hixl::GetTransferStatus(const TransferReq &, TransferStatus &) { return UNSUPPORTED; }
 }  // namespace hixl

@@ -920,6 +920,7 @@ fn hixl_disabled_accepts_wildcard_grpc_without_engine_ip() {
         assert_eq!(cfg.data_mode, DataMode::Grpc);
         assert_eq!(cfg.grpc_listen.to_string(), listen);
         assert_eq!(cfg.hixl.devices.len(), 2);
+        assert_eq!(cfg.hixl.fabric_mem_async_read_depth, 0);
         assert!(
             cfg.hixl.devices.iter().all(|device| {
                 device.engine_id.is_empty() && device.device_listen_port.is_none()
@@ -4097,4 +4098,152 @@ fn dfs_kernel_cache_ttl_defaults_to_one_second_and_rejects_out_of_range() {
     )
     .unwrap_err();
     assert_eq!(error.code(), afs_error::CONFIG_INVALID);
+}
+
+#[test]
+fn ownerfs_demand_rejects_direction_overrides() {
+    use afs::config::HixlConfig;
+    let baseline: HixlConfig = toml::from_str("").unwrap();
+    let baseline = toml::Value::try_from(baseline).unwrap();
+    assert!(baseline.get("ownerfs_reverse_reads").is_none());
+    assert!(baseline.get("ownerfs_reverse_writes").is_none());
+    assert_eq!(baseline["ownerfs_demand_completion"].as_str(), Some("sync"));
+    assert_eq!(baseline["ownerfs_demand_async_depth"].as_integer(), Some(1));
+    for key in ["ownerfs_reverse_reads", "ownerfs_reverse_writes"] {
+        for value in [true, false] {
+            let error = toml::from_str::<HixlConfig>(&format!("{key} = {value}")).unwrap_err();
+            assert!(error.message().contains("unknown field"));
+            assert!(error.message().contains(key));
+        }
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+fn resolve_ownerfs_home_hixl(options: &str) -> afs_error::Result<Config> {
+    resolve_ownerfs_home_hixl_profile("transport='hccs'\nfabric_mem=true", options)
+}
+
+#[cfg(feature = "ownerfs")]
+fn resolve_ownerfs_home_hixl_profile(profile: &str, options: &str) -> afs_error::Result<Config> {
+    resolve_ownerfs_home_hixl_devices(profile, options, HIXL_DEVICE)
+}
+
+#[cfg(feature = "ownerfs")]
+fn resolve_ownerfs_home_hixl_devices(
+    profile: &str,
+    options: &str,
+    devices: &str,
+) -> afs_error::Result<Config> {
+    let identity = "fs='ownerfs'
+data_mode='auto'
+id='node-10-0-0-11'
+tls_encryption_enabled=true
+tls_ca_certificate='/tmp/ca.pem'
+tls_identity_certificate='/tmp/node.pem'
+tls_identity_private_key='/tmp/node.key'
+cluster_nodes=['10.0.0.11','10.0.0.12']";
+    resolve_hixl_table(
+        identity,
+        &format!("{profile}\ntrusted_peers=['node-10-0-0-12']\n{options}\n{devices}"),
+    )
+}
+
+#[cfg(feature = "ownerfs")]
+#[test]
+fn ownerfs_demand_lane_matrix() {
+    for (profile, supports_async, supports_fabric_pull) in [
+        ("transport='hccs'\nfabric_mem=true", true, true),
+        ("transport='roce'", true, false),
+        ("transport='hccs'\nbuffer_pool=true", false, false),
+        ("transport='roce'\nbuffer_pool=true", false, false),
+    ] {
+        let pair =
+            format!("{HIXL_DEVICE}\n[[hixl.devices]]\ndevice_id=1\nengine_id='192.0.2.10:7921'");
+        for (devices, lane_count) in [(HIXL_DEVICE, 1), (pair.as_str(), 2)] {
+            for (completion, depth) in [("sync", 0), ("async", 2)] {
+                for writes in [false, true] {
+                    let options = format!(
+                        "ownerfs_demand_completion='{completion}'\nownerfs_demand_async_depth=2\nownerfs_buffered_writes={writes}"
+                    );
+                    let cfg = resolve_ownerfs_home_hixl_devices(profile, &options, devices);
+                    if completion == "async" && !supports_async {
+                        let error = cfg.unwrap_err();
+                        assert!(error.message().contains("ownerfs_demand_completion"));
+                        assert!(error.message().contains("buffer_pool"));
+                        continue;
+                    }
+                    let cfg = cfg.unwrap();
+                    assert_eq!(cfg.ownerfs_hixl_reverse_policy(), (true, writes));
+                    let lanes = cfg.hixl.runtime_options_per_device().unwrap();
+                    assert_eq!(lanes.len(), lane_count);
+                    for lane in lanes {
+                        assert_eq!(lane.ownerfs_demand_async_depth, depth);
+                        assert_eq!(lane.fabric_mem_async_read_depth, 0);
+                    }
+                }
+            }
+        }
+        if !supports_fabric_pull {
+            let error = resolve_ownerfs_home_hixl_profile(profile, "fabric_mem_async_read_depth=2")
+                .unwrap_err();
+            assert!(error.message().contains("fabric_mem_async_read_depth"));
+        }
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+#[test]
+fn ownerfs_demand_directions_default_independently_of_other_read_paths() {
+    for (options, expected) in [
+        ("", (true, false)),
+        ("ownerfs_buffered_writes=true", (true, true)),
+        (
+            "ownerfs_snapshot_reads=true\nfabric_mem_async_read_depth=2",
+            (true, false),
+        ),
+    ] {
+        let cfg = resolve_ownerfs_home_hixl(options).unwrap();
+        assert_eq!(cfg.ownerfs_hixl_reverse_policy(), expected);
+    }
+    assert!(
+        !resolve_ownerfs_home_hixl("")
+            .unwrap()
+            .hixl
+            .ownerfs_buffered_writes
+    );
+}
+
+#[cfg(feature = "ownerfs")]
+#[test]
+fn ownerfs_demand_completion_maps_independent_bounded_depth() {
+    for (options, expected_depth) in [
+        ("", 0),
+        (
+            "ownerfs_demand_completion='sync'\nownerfs_demand_async_depth=4",
+            0,
+        ),
+        ("ownerfs_demand_completion='async'", 1),
+        (
+            "ownerfs_demand_completion='async'\nownerfs_demand_async_depth=4",
+            4,
+        ),
+    ] {
+        let cfg = resolve_ownerfs_home_hixl(&format!(
+            "{options}\nownerfs_buffered_writes=true\nownerfs_snapshot_reads=true\nfabric_mem_async_read_depth=2"
+        ))
+        .unwrap();
+        assert_eq!(cfg.ownerfs_hixl_reverse_policy(), (true, true));
+        let lane = cfg.hixl.runtime_options_per_device().unwrap().remove(0);
+        assert_eq!(lane.ownerfs_demand_async_depth, expected_depth);
+        assert_eq!(lane.fabric_mem_async_read_depth, 2);
+    }
+    for options in [
+        "ownerfs_demand_completion='async'\nownerfs_demand_async_depth=0",
+        "ownerfs_demand_completion='async'\nownerfs_demand_async_depth=5",
+        "ownerfs_demand_completion='async'\nownerfs_demand_async_depth=4\nreceive_slots=3\nownerfs_read_group_bytes=4194304",
+    ] {
+        let error = resolve_ownerfs_home_hixl(options).unwrap_err();
+        assert!(error.message().contains("ownerfs_demand_async_depth"));
+    }
+    assert!(resolve_ownerfs_home_hixl("ownerfs_demand_completion='invalid'").is_err());
 }

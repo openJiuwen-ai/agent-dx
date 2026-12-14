@@ -1,896 +1,136 @@
 use super::*;
-use afs_transport::hixl::ReservedExport;
 
-const SECOND_HOME_ENGINE: &str = "127.0.0.1:8941";
-const READ_BYTES: usize = 1000;
-
-struct MemoryExportLanes {
-    primary: Arc<MemoryExports>,
-    secondary: Arc<MemoryExports>,
-}
-
-impl MemoryExportLanes {
-    fn lane(&self, lane: usize) -> &MemoryExports {
-        match lane {
-            0 => &self.primary,
-            1 => &self.secondary,
-            _ => panic!("unexpected export lane {lane}"),
-        }
-    }
-}
-
-impl ExportProvider for MemoryExportLanes {
-    fn info(&self) -> EngineInfo {
-        self.primary.info()
-    }
-
-    fn lane_infos(&self) -> Vec<EngineInfo> {
-        let mut secondary = self.secondary.info();
-        secondary.engine_id = SECOND_HOME_ENGINE.to_owned();
-        vec![self.info(), secondary]
-    }
-
-    fn export_slots(&self, lane: usize) -> usize {
-        self.lane(lane).export_slots(0)
-    }
-
-    fn reserve_exports(
-        &self,
-        lane: usize,
-        lengths: &[usize],
-        deadline: Instant,
-    ) -> Result<Vec<ReservedExport>, HixlError> {
-        self.lane(lane).reserve_exports(0, lengths, deadline)
-    }
-
-    unsafe fn release_exports(&self, lane: usize, slots: Vec<(u64, u64)>) -> Result<(), HixlError> {
-        // SAFETY: this delegates the caller's release guarantee to the same
-        // in-memory pool that reserved the lane's slots.
-        unsafe { self.lane(lane).release_exports(0, slots) }
-    }
-
-    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
-        self.lane(lane).quarantine_lane(0)
-    }
-
-    fn quarantine(&self) -> Result<(), HixlError> {
-        self.primary.quarantine()?;
-        self.secondary.quarantine()
-    }
-}
-
-struct MemoryReadLanes([Arc<MemoryReader>; 2]);
-
-impl TransferRuntime for MemoryReadLanes {
-    fn info(&self) -> EngineInfo {
-        self.0[0].info.clone()
-    }
-
-    fn infos(&self) -> Vec<EngineInfo> {
-        self.0.iter().map(|lane| lane.info.clone()).collect()
-    }
-
-    fn lane_count(&self) -> usize {
-        self.0.len()
-    }
-
-    fn lane(&self, lane: usize) -> Option<Arc<dyn TransferLane>> {
-        self.0
-            .get(lane)
-            .map(|lane| lane.clone() as Arc<dyn TransferLane>)
-    }
-
-    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
-        self.0[lane].quarantines.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn quarantine(&self) -> Result<(), HixlError> {
-        for lane in &self.0 {
-            lane.quarantines.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok(())
-    }
-}
-
-fn lane_policy() -> OwnerHixlPolicy {
+pub(super) async fn multi_lane_fixture(lanes: usize, windows: usize) -> Fixture {
     let mut policy = policy(DataMode::Hixl);
-    policy.sessions_per_home = 2;
-    policy
-}
-
-async fn dual_lane_fixture() -> (Fixture, Arc<MemoryReader>) {
-    dual_lane_fixture_with_park(RELEASE_PARK).await
-}
-
-pub(super) async fn dual_lane_fixture_with_park(park: Duration) -> (Fixture, Arc<MemoryReader>) {
-    let primary = Arc::new(MemoryExports::new(SLOT, 8));
-    let secondary = Arc::new(MemoryExports::new(SLOT, 8));
-    let first = memory_reader(
-        primary.clone(),
-        engine("127.0.0.1:7940", 3, SLOT),
-        HOME_ENGINE,
-    );
-    let second = memory_reader(
-        secondary.clone(),
-        engine("127.0.0.1:7941", 3, SLOT),
-        SECOND_HOME_ENGINE,
-    );
-    let fixture = fixture_with_runtime(
-        lane_policy(),
+    policy.sessions_per_home = windows;
+    let pools: Vec<_> = (0..lanes)
+        .map(|lane| {
+            Arc::new(MemoryExports::with_info(
+                engine(&format!("127.0.0.1:{}", 7930 + lane), 7, SLOT),
+                8,
+            ))
+        })
+        .collect();
+    let readers: Vec<_> = pools
+        .iter()
+        .enumerate()
+        .map(|(lane, remote)| {
+            memory_reader(
+                remote.clone(),
+                engine(&format!("127.0.0.1:{}", 7940 + lane), 3, SLOT),
+                &remote.info().engine_id,
+            )
+        })
+        .collect();
+    fixture_with_runtime(
+        policy,
         true,
         MemorySource::new(content(), 3000),
-        (primary.clone(), first.clone()),
+        readers[0].clone(),
         (
-            Arc::new(MemoryExportLanes { primary, secondary }),
-            Arc::new(MemoryReadLanes([first, second.clone()])),
+            Arc::new(MemoryExportPools(pools)),
+            Arc::new(MemoryLanes(readers)),
         ),
-        park,
-        None,
-    )
-    .await;
-    (fixture, second)
-}
-
-/// Pauses just the first native read, even on a one-lane runtime. Always
-/// resume it before unwinding so Tokio can shut down its blocking workers.
-pub(super) struct PauseFirstRead<'a>(&'a MemoryReader);
-
-impl<'a> PauseFirstRead<'a> {
-    pub(super) fn new(lane: &'a MemoryReader) -> Self {
-        lane.hold_read_at.store(1, Ordering::SeqCst);
-        Self(lane)
-    }
-}
-
-impl Drop for PauseFirstRead<'_> {
-    fn drop(&mut self) {
-        self.0.hold_read_at.store(0, Ordering::SeqCst);
-    }
-}
-
-fn start_read(
-    fixture: &Fixture,
-    offset: u64,
-) -> tokio::task::JoinHandle<afs_error::Result<Vec<u8>>> {
-    let client = fixture.client.clone();
-    tokio::task::spawn_blocking(move || {
-        let file = open(&client, libc::O_RDONLY);
-        read(&client, &file, offset, READ_BYTES)
-    })
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn frozen_window_leaves_another_window_on_its_lane_usable_without_renegotiation() {
-    let fixture = fixture(lane_policy(), true).await;
-    let pause = PauseFirstRead::new(&fixture.native);
-    let first = start_read(&fixture, 0);
-    fixture
-        .wait_until("the first native read entered", |fixture| {
-            fixture.native.reads_started.load(Ordering::SeqCst) == 1
-        })
-        .await;
-    let pinned = fixture.exports.active();
-    assert!(pinned > 0);
-
-    let second = tokio::time::timeout(Duration::from_secs(3), start_read(&fixture, SLOT as u64))
-        .await
-        .expect("one paused window must not block another window on its lane")
-        .unwrap()
-        .unwrap();
-    assert_eq!(second, content()[SLOT..SLOT + READ_BYTES]);
-    fixture
-        .wait_until("the second window's exports were released", |fixture| {
-            fixture.exports.releases.load(Ordering::SeqCst) > 0
-        })
-        .await;
-    assert!(!first.is_finished());
-    assert_eq!(fixture.exports.active(), pinned);
-    assert_eq!(fixture.native_read_batches(), 1);
-    assert_eq!(fixture.negotiations(), 1);
-    assert_eq!(fixture.connects(), 1);
-
-    drop(pause);
-    assert_eq!(first.await.unwrap().unwrap(), content()[..READ_BYTES]);
-    fixture.wait_released().await;
-    assert_eq!(fixture.native_read_batches(), 2);
-    assert_eq!(fixture.grpc_reads(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn frozen_primary_lane_does_not_block_the_secondary_lane() {
-    let (fixture, secondary) = dual_lane_fixture().await;
-    let pause = PauseFirstRead::new(&fixture.native);
-    let first = start_read(&fixture, 0);
-    fixture
-        .wait_until("the primary native read entered", |fixture| {
-            fixture.native.reads_started.load(Ordering::SeqCst) == 1
-        })
-        .await;
-    let pinned = fixture.exports.active();
-    assert!(pinned > 0);
-    assert_eq!(fixture.connects(), 1);
-    assert_eq!(secondary.connects.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.negotiations(), 1);
-
-    let second = tokio::time::timeout(Duration::from_secs(3), start_read(&fixture, SLOT as u64))
-        .await
-        .expect("the secondary lane must finish while the primary lane is paused")
-        .unwrap()
-        .unwrap();
-    assert_eq!(second, content()[SLOT..SLOT + READ_BYTES]);
-    assert!(!first.is_finished());
-    assert_eq!(fixture.native_read_batches(), 0);
-    assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
-    assert_eq!(secondary.connects.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.connects(), 1);
-    assert_eq!(fixture.negotiations(), 2);
-    assert_eq!(fixture.exports.active(), pinned);
-    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 0);
-
-    drop(pause);
-    assert_eq!(first.await.unwrap().unwrap(), content()[..READ_BYTES]);
-    fixture
-        .wait_until("both lanes' exports were released", |fixture| {
-            fixture.exports.active() == 0 && secondary.exports.active() == 0
-        })
-        .await;
-    assert_eq!(fixture.native_read_batches(), 1);
-    assert_eq!(fixture.grpc_reads(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unknown_read_completion_quarantines_only_its_lane_and_retains_exports() {
-    let (fixture, secondary) = dual_lane_fixture().await;
-    *fixture.read_release_probe.lock().unwrap() = Some(ReadReleaseProbe {
-        reject: false,
-        attempts: Vec::new(),
-    });
-    fixture.native.unknown_read.store(true, Ordering::SeqCst);
-    let error = start_read(&fixture, 0).await.unwrap().unwrap_err();
-    assert_eq!(error.code(), afs_error::IO_TIMEOUT);
-    fixture
-        .wait_until("the primary export lane was quarantined", |fixture| {
-            fixture.home_quarantines() > 0
-        })
-        .await;
-    let pinned = fixture.exports.active();
-    assert!(pinned > 0);
-    assert_eq!(fixture.native.quarantines.load(Ordering::SeqCst), 1);
-    assert_eq!(secondary.quarantines.load(Ordering::SeqCst), 0);
-    assert_eq!(secondary.exports.quarantines.load(Ordering::SeqCst), 0);
-
-    let unknown = fixture
-        .read_release_probe
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .attempts[0]
-        .clone();
-    assert_eq!(unknown.outcome, HixlReleaseOutcome::Unknown as i32);
-    for outcome in [
-        HixlReleaseOutcome::NotSubmitted,
-        HixlReleaseOutcome::Completed,
-    ] {
-        let mut release = unknown.clone();
-        release.outcome = outcome as i32;
-        assert!(
-            fixture
-                .home
-                .release("node-b".to_owned(), release)
-                .await
-                .is_err()
-        );
-    }
-
-    // First negotiate the healthy lane after the fault, then reuse its wire
-    // when the round-robin cursor lands back on the fenced lane.
-    for offset in [SLOT, 2 * SLOT] {
-        let bytes = start_read(&fixture, offset as u64).await.unwrap().unwrap();
-        assert_eq!(bytes, content()[offset..offset + READ_BYTES]);
-    }
-    assert_eq!(secondary.batches.load(Ordering::SeqCst), 2);
-    assert_eq!(secondary.connects.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.negotiations(), 2);
-    fixture
-        .wait_until("the healthy export lane released its slots", |_| {
-            secondary.exports.active() == 0
-        })
-        .await;
-    assert_eq!(fixture.exports.active(), pinned);
-    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.grpc_reads(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lost_release_fences_only_its_lane_and_preserves_its_ticket() {
-    let (fixture, secondary) = dual_lane_fixture().await;
-    // Drop the release requests before Home handles them. The native READ
-    // completes normally, so this does not exercise DMA-unknown quarantine.
-    fixture.lost_read_releases.store(100, Ordering::SeqCst);
-    let first = start_read(&fixture, 0).await.unwrap().unwrap();
-    assert_eq!(first, content()[..READ_BYTES]);
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    let primary_session = pool.slots[0]
-        .lock()
-        .await
-        .session
-        .as_ref()
-        .unwrap()
-        .reply
-        .session_id;
-    fixture
-        .lost_read_release_session
-        .store(primary_session, Ordering::SeqCst);
-    fixture.lost_read_releases.store(0, Ordering::SeqCst);
-    fixture
-        .wait_until("the primary release failed", |fixture| {
-            operations(&fixture.registry, "release") > 0
-        })
-        .await;
-
-    let ticket = {
-        let slot = pool.slots[0].lock().await;
-        assert!(
-            slot.session
-                .as_ref()
-                .unwrap()
-                .release_fenced
-                .load(Ordering::Acquire)
-        );
-        slot.parked.as_ref().unwrap().read_id.clone()
-    };
-    let pinned = fixture.exports.active();
-    assert!(pinned > 0);
-    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 0);
-    assert_eq!(secondary.connects.load(Ordering::SeqCst), 0);
-
-    // The first request starts at the secondary slot; the next starts at
-    // the fenced primary slot and must skip it to use the secondary again.
-    for offset in [SLOT, 2 * SLOT] {
-        let read =
-            tokio::time::timeout(Duration::from_secs(3), start_read(&fixture, offset as u64))
-                .await
-                .expect("the healthy lane must finish after the primary release fails")
-                .unwrap()
-                .unwrap();
-        assert_eq!(read, content()[offset..offset + READ_BYTES]);
-    }
-    fixture
-        .wait_until(
-            "the healthy lane released its exports during the fault",
-            |_| secondary.exports.active() == 0,
-        )
-        .await;
-    {
-        let slot = pool.slots[0].lock().await;
-        assert_eq!(slot.parked.as_ref().unwrap().read_id, ticket);
-    }
-    assert_eq!(fixture.exports.active(), pinned);
-    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.native_read_batches(), 1);
-    assert_eq!(secondary.batches.load(Ordering::SeqCst), 2);
-    assert_eq!(fixture.negotiations(), 2);
-    assert_eq!(fixture.connects(), 1);
-    assert_eq!(secondary.connects.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.grpc_reads(), 0);
-    assert_eq!(fixture.home_quarantines(), 0);
-    assert_eq!(secondary.exports.quarantines.load(Ordering::SeqCst), 0);
-
-    fixture.lost_read_release_session.store(0, Ordering::SeqCst);
-    fixture
-        .wait_until(
-            "both lanes released their tickets after recovery",
-            |fixture| fixture.exports.active() == 0 && secondary.exports.active() == 0,
-        )
-        .await;
-    assert!(pool.slots[0].lock().await.parked.is_none());
-    for offset in [3 * SLOT, 4 * SLOT] {
-        assert_eq!(
-            start_read(&fixture, offset as u64).await.unwrap().unwrap(),
-            content()[offset..offset + READ_BYTES]
-        );
-    }
-    assert_eq!(fixture.native_read_batches(), 2);
-    assert_eq!(fixture.negotiations(), 3);
-    assert_eq!(fixture.home_quarantines(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn expired_lost_release_quarantines_only_its_export_lane() {
-    let (fixture, secondary) = dual_lane_fixture().await;
-    // Cover the interval before the first Read reveals its session ID.
-    // Afterwards only releases for that session are lost.
-    fixture.lost_read_releases.store(100, Ordering::SeqCst);
-    let first = start_read(&fixture, 0).await.unwrap().unwrap();
-    assert_eq!(first, content()[..READ_BYTES]);
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    let primary_session = pool.slots[0]
-        .lock()
-        .await
-        .session
-        .as_ref()
-        .unwrap()
-        .reply
-        .session_id;
-    fixture
-        .lost_read_release_session
-        .store(primary_session, Ordering::SeqCst);
-    fixture.lost_read_releases.store(0, Ordering::SeqCst);
-    fixture
-        .wait_until("the primary release failed", |fixture| {
-            operations(&fixture.registry, "release") > 0
-        })
-        .await;
-    let pinned = fixture.exports.active();
-    assert!(pinned > 0);
-
-    // Establish the secondary wire before expiry, and verify its release is
-    // unaffected by the scoped loss.
-    let second = start_read(&fixture, SLOT as u64).await.unwrap().unwrap();
-    assert_eq!(second, content()[SLOT..SLOT + READ_BYTES]);
-    fixture
-        .wait_until("secondary released before expiry", |_| {
-            secondary.exports.active() == 0
-                && secondary.exports.releases.load(Ordering::SeqCst) == 1
-        })
-        .await;
-    assert_eq!(fixture.home_quarantines(), 0);
-    let negotiations = fixture.negotiations();
-    let secondary_connects = secondary.connects.load(Ordering::SeqCst);
-    assert_eq!(negotiations, 2);
-    assert_eq!(secondary_connects, 1);
-
-    // Move only the primary session's Home clock. Use real expiry to close
-    // it and quarantine its pinned export generation.
-    fixture.home.age_session_for_test(primary_session);
-    fixture.home.expire().await.unwrap();
-
-    let third = tokio::time::timeout(
-        Duration::from_secs(3),
-        start_read(&fixture, (2 * SLOT) as u64),
     )
     .await
-    .expect("the healthy lane must finish after primary expiry")
-    .unwrap()
-    .expect("primary expiry must not block healthy-lane prepares");
-    assert_eq!(third, content()[2 * SLOT..2 * SLOT + READ_BYTES]);
-    fixture
-        .wait_until("secondary released after expiry", |_| {
-            secondary.exports.active() == 0
-                && secondary.exports.releases.load(Ordering::SeqCst) == 2
-        })
-        .await;
-    assert_eq!(fixture.home_quarantines(), 1);
-    assert_eq!(fixture.exports.active(), pinned);
-    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 0);
-    assert_eq!(secondary.exports.quarantines.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.native_read_batches(), 1);
-    assert_eq!(fixture.native.quarantines.load(Ordering::SeqCst), 0);
-    assert_eq!(secondary.batches.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        secondary.connects.load(Ordering::SeqCst),
-        secondary_connects
-    );
-    assert_eq!(fixture.negotiations(), negotiations);
-    assert_eq!(fixture.grpc_reads(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recoverable_prepare_error_keeps_the_single_lane_usable_on_the_same_home_generation() {
-    let fixture = fixture(lane_policy(), true).await;
-    fixture
-        .reject_next_read_prepare
-        .store(true, Ordering::SeqCst);
+struct ResumeWrite<'a>(&'a AtomicBool);
 
-    let error = start_read(&fixture, 0).await.unwrap().unwrap_err();
-    assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNAVAILABLE);
-    assert_eq!(operations(&fixture.registry, "prepare"), 1);
-    assert_eq!(operations(&fixture.registry, "release"), 0);
-    assert_eq!(fixture.negotiations(), 1);
-    assert_eq!(fixture.native_read_batches(), 0);
-    assert_eq!(fixture.exports.active(), 0);
-
-    assert_eq!(
-        start_read(&fixture, SLOT as u64).await.unwrap().unwrap(),
-        content()[SLOT..SLOT + READ_BYTES]
-    );
-    fixture.wait_released().await;
-    assert_eq!(operations(&fixture.registry, "prepare"), 2);
-    assert_eq!(fixture.negotiations(), 2);
-    assert_eq!(fixture.native_read_batches(), 1);
-    assert_eq!(fixture.grpc_reads(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn foreground_retries_the_parked_ticket_after_background_release_exits() {
-    let mut policy = lane_policy();
-    policy.sessions_per_home = 1;
-    let fixture = fixture(policy, true).await;
-    *fixture.read_release_probe.lock().unwrap() = Some(ReadReleaseProbe {
-        reject: true,
-        attempts: Vec::new(),
-    });
-    assert_eq!(
-        start_read(&fixture, 0).await.unwrap().unwrap(),
-        content()[..READ_BYTES]
-    );
-
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    fixture
-        .wait_until("the background flush exited", |fixture| {
-            // Only the reader's Home table and this test still hold the pool.
-            operations(&fixture.registry, "release") == 1 && Arc::strong_count(&pool) == 2
-        })
-        .await;
-    let original = pool.slots[0]
-        .lock()
-        .await
-        .parked
-        .as_ref()
-        .unwrap()
-        .release(HixlReleaseOutcome::Completed, true);
-    let pinned = fixture.exports.active();
-    assert!(pinned > 0);
-    assert_eq!(operations(&fixture.registry, "release"), 1);
-    let prepares = operations(&fixture.registry, "prepare");
-
-    // Keep rejecting Release to prove the foreground cannot reuse the lane or
-    // prepare another window before Home acknowledges the original ticket.
-    assert!(start_read(&fixture, SLOT as u64).await.unwrap().is_err());
-    assert_eq!(fixture.exports.active(), pinned);
-    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.native_read_batches(), 1);
-    assert_eq!(fixture.negotiations(), 1);
-    assert_eq!(operations(&fixture.registry, "prepare"), prepares);
-    {
-        let mut probe = fixture.read_release_probe.lock().unwrap();
-        let probe = probe.as_mut().unwrap();
-        assert_eq!(
-            probe.attempts.as_slice(),
-            &[original.clone(), original.clone()]
-        );
-        probe.reject = false;
-    }
-
-    assert_eq!(
-        start_read(&fixture, SLOT as u64).await.unwrap().unwrap(),
-        content()[SLOT..SLOT + READ_BYTES]
-    );
-    fixture.wait_released().await;
-    let probe = fixture.read_release_probe.lock().unwrap();
-    assert_eq!(probe.as_ref().unwrap().attempts[2], original);
-    assert_eq!(fixture.native_read_batches(), 2);
-    assert_eq!(fixture.grpc_reads(), 0);
-    assert_eq!(fixture.home_quarantines(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shared_reads_and_prewarm_cache_unsupported_negotiation_by_home_generation() {
-    let fixture = fixture(lane_policy(), true).await;
-    fixture
-        .reject_next_negotiation
-        .store(true, Ordering::SeqCst);
-    let mut route = grant();
-    let old_access = root_access(&route);
-    let client = fixture.client.cloned_client().unwrap();
-
-    for offset in [0, SLOT] {
-        let error = start_read(&fixture, offset as u64)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
-        assert_eq!(fixture.negotiations(), 1);
-    }
-    assert!(
-        !fixture
-            .reader
-            .warm_lanes(
-                "node-a",
-                &client,
-                &old_access,
-                Instant::now() + fixture.reader.timeout
-            )
-            .await
-            .unwrap()
-    );
-    assert_eq!(fixture.negotiations(), 1);
-    assert_eq!(fixture.connects(), 0);
-    assert_eq!(fixture.native_read_batches(), 0);
-    assert_eq!(fixture.grpc_reads(), 0);
-
-    route.home_session_id = "home-session-b".to_owned();
-    let new_access = root_access(&route);
-    assert!(
-        fixture
-            .reader
-            .warm_lanes(
-                "node-a",
-                &client,
-                &new_access,
-                Instant::now() + fixture.reader.timeout
-            )
-            .await
-            .unwrap()
-    );
-    assert_eq!(fixture.negotiations(), 2);
-    assert_eq!(fixture.connects(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_drained_lane_renegotiates_after_home_reaps_its_idle_session() {
-    let idle = Duration::from_millis(50);
-    let mut policy = lane_policy();
-    policy.session_idle = idle;
-    let fixture = fixture(policy, true).await;
-    let first = start_read(&fixture, 0).await.unwrap().unwrap();
-    assert_eq!(first, content()[..READ_BYTES]);
-    fixture.wait_released().await;
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    for slot in &pool.slots {
-        assert!(slot.lock().await.parked.is_none());
-    }
-    assert_eq!(fixture.negotiations(), 1);
-
-    // Reap the Home-side record without changing the grant's Home generation.
-    fixture.home.expire_drained_sessions_for_test();
-    tokio::time::sleep(idle).await;
-    let next = start_read(&fixture, SLOT as u64).await.unwrap().unwrap();
-    assert_eq!(next, content()[SLOT..SLOT + READ_BYTES]);
-    assert_eq!(fixture.negotiations(), 2);
-    assert_eq!(fixture.native_read_batches(), 2);
-    assert_eq!(fixture.grpc_reads(), 0);
-    fixture.wait_released().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn recently_warmed_or_used_lane_pools_are_not_idle_without_tickets() {
-    for prewarm in [true, false] {
-        let fixture = fixture(lane_policy(), true).await;
-        if prewarm {
-            let client = fixture.client.cloned_client().unwrap();
-            assert!(
-                fixture
-                    .reader
-                    .warm_lanes(
-                        "node-a",
-                        &client,
-                        &root_access(&grant()),
-                        Instant::now() + Duration::from_secs(5),
-                    )
-                    .await
-                    .unwrap()
-            );
-            assert_eq!(fixture.native_read_batches(), 0);
-        } else {
-            let bytes = start_read(&fixture, 0).await.unwrap().unwrap();
-            assert_eq!(bytes, content()[..READ_BYTES]);
-            fixture.wait_released().await;
-            assert_eq!(fixture.native_read_batches(), 1);
-        }
-        assert_eq!(fixture.negotiations(), 1);
-        let pool = fixture.reader.home_pool("node-a").unwrap();
-        for slot in &pool.slots {
-            assert!(slot.lock().await.parked.is_none());
-        }
-        assert!(!pool.is_idle(), "recent lane pool, prewarm={prewarm}");
-    }
-}
-
-// Unblock in-memory native workers even if an assertion unwinds the test.
-struct ResumeConnect<'a>(&'a AtomicBool);
-
-impl Drop for ResumeConnect<'_> {
+impl Drop for ResumeWrite<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_blocked() {
-    let (fixture, secondary) = dual_lane_fixture().await;
-    let reader = fixture.reader.clone();
-    let client = fixture.client.cloned_client().unwrap();
-    let access = root_access(&grant());
-    fixture.native.hold_connect.store(true, Ordering::SeqCst);
-    let pause = ResumeConnect(&fixture.native.hold_connect);
-    let warm = tokio::spawn(async move {
-        reader
-            .warm_lanes(
-                "node-a",
-                &client,
-                &access,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await
-    });
+async fn blocked_home_write_does_not_block_a_second_lane() {
+    let fixture = multi_lane_fixture(2, 2).await;
+    let file = fixture
+        .with_client(|client| open(&client, libc::O_RDONLY))
+        .await;
+    fixture.home_lanes[0]
+        .hold_write
+        .store(true, Ordering::SeqCst);
+    let resume = ResumeWrite(&fixture.home_lanes[0].hold_write);
+    let client = fixture.client.clone();
+    let primary_file = file.clone();
+    let primary = tokio::task::spawn_blocking(move || read(&client, &primary_file, 100, 1000));
     fixture
-        .wait_until("both grants negotiated and the secondary warmed", |f| {
-            f.negotiations() == 2 && secondary.connects.load(Ordering::SeqCst) == 1
+        .wait_until("primary Home WRITE entered", |f| {
+            f.home_lanes[0].writes.load(Ordering::SeqCst) == 1
         })
         .await;
-    let request = FetchRequest {
-        home: "node-a".to_owned(),
-        client: fixture.client.cloned_client().unwrap(),
-        access: root_access(&grant()),
-        handle: OPEN_HANDLE.to_vec(),
-        offset: 0,
-        size: READ_BYTES,
-        deadline: Instant::now() + Duration::from_millis(250),
-    };
-    let Fetched::Window(window) = fixture.reader.clone().fetch(request, None).await.unwrap() else {
-        panic!("expected native body")
-    };
-    assert_eq!(window.bytes.as_ref(), &content()[..READ_BYTES]);
-    assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.connects(), 0);
-    assert_eq!(fixture.negotiations(), 2);
-    assert_eq!(secondary.connects.load(Ordering::SeqCst), 1);
-    assert!(!warm.is_finished());
-    drop(pause);
-    assert!(warm.await.unwrap().unwrap());
+    assert_eq!(fixture.reader_exports[0].active(), 1);
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.with_client(move |client| {
+            // A second open has its own read-session lock; this test isolates lane scheduling.
+            let second_file = open(&client, libc::O_RDONLY);
+            read(&client, &second_file, 2000, 1000).unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second, content()[2000..3000]);
+    assert_eq!(fixture.home_lanes[1].writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.reader_exports[1].active(), 0);
+    assert!(!primary.is_finished());
+    drop(resume);
+    assert_eq!(primary.await.unwrap().unwrap(), content()[100..1100]);
+    assert_eq!(fixture.reader_exports[0].active(), 0);
+    assert_eq!(fixture.grpc_reads(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unsupported_prewarm_drains_the_other_inflight_grant() {
-    let (fixture, secondary) = dual_lane_fixture().await;
+async fn unknown_home_write_quarantines_only_its_reader_lane() {
+    let fixture = multi_lane_fixture(2, 2).await;
+    fixture.home_lanes[0]
+        .unknown_write
+        .store(true, Ordering::SeqCst);
+    fixture.read_error("file", 100, 1000).await;
+    assert_eq!(fixture.reader_exports[0].active(), 1);
+    assert_eq!(
+        fixture.reader_exports[0].quarantines.load(Ordering::SeqCst),
+        1
+    );
+    let second = fixture
+        .with_open(libc::O_RDONLY, |client, file| {
+            read(&client, &file, 2000, 1000).unwrap()
+        })
+        .await;
+    assert_eq!(second, content()[2000..3000]);
+    assert_eq!(fixture.home_lanes[1].writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.reader_exports[1].active(), 0);
+    assert_eq!(
+        fixture.reader_exports[1].quarantines.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(fixture.grpc_reads(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_warm_negotiation_is_reused_by_auto_demand_reads() {
+    let fixture = fixture(policy(DataMode::Auto), true).await;
     fixture
         .reject_next_negotiation
         .store(true, Ordering::SeqCst);
-    fixture.native.hold_connect.store(true, Ordering::SeqCst);
-    secondary.hold_connect.store(true, Ordering::SeqCst);
-    let paused = (
-        ResumeConnect(&fixture.native.hold_connect),
-        ResumeConnect(&secondary.hold_connect),
-    );
-    let reader = fixture.reader.clone();
-    let client = fixture.client.cloned_client().unwrap();
-    let access = root_access(&grant());
-    let warm = tokio::spawn(async move {
-        reader
-            .warm_lanes("node-a", &client, &access, Instant::now() + reader.timeout)
-            .await
-    });
-    let pool = fixture.reader.home_pool("node-a").unwrap();
+    fixture.with_client(|client| client.warm(&grant())).await;
     fixture
-        .wait_until("unsupported recorded with the other grant in flight", |f| {
-            pool.unsupported(&grant().home_session_id) && f.negotiations() == 2
+        .wait_until("unsupported Home generation is cached", |f| {
+            f.reader
+                .home_pool("node-a")
+                .unwrap()
+                .unsupported(&root_access(&grant()).home_session_id)
         })
         .await;
-    assert!(!warm.is_finished());
-    drop(paused);
-    assert!(!warm.await.unwrap().unwrap());
-
-    // Once the capability cache expires, reuse the grant that finished. Only
-    // the refused lane may negotiate again.
-    pool.set_unsupported(None);
-    let client = fixture.client.cloned_client().unwrap();
-    assert!(
-        fixture
-            .reader
-            .warm_lanes(
-                "node-a",
-                &client,
-                &root_access(&grant()),
-                Instant::now() + fixture.reader.timeout,
-            )
-            .await
-            .unwrap()
-    );
-    assert_eq!(fixture.negotiations(), 3);
-    assert_eq!(fixture.connects(), 1);
-    assert_eq!(secondary.connects.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn warm_cache_hits_do_not_renew_an_idle_home_grant() {
-    let fixture = fixture(lane_policy(), true).await;
-    let client = fixture.client.cloned_client().unwrap();
-    let access = root_access(&grant());
-    let warm = || {
-        fixture.reader.warm_lanes(
-            "node-a",
-            &client,
-            &access,
-            Instant::now() + fixture.reader.timeout,
-        )
-    };
-    assert!(warm().await.unwrap());
-    // Only control traffic visible to Home can renew its 30-second idle lease.
-    for _ in 0..4 {
-        tokio::time::sleep(Duration::from_secs(8)).await;
-        assert!(warm().await.unwrap());
-    }
-    let bytes = start_read(&fixture, 0).await.unwrap().unwrap();
-    assert_eq!(bytes, content()[..READ_BYTES]);
-    assert!(fixture.negotiations() >= 2);
-    assert_eq!(fixture.grpc_reads(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stalled_foreground_release_leaves_time_for_secondary_read() {
-    // Keep the idle worker asleep so that only the foreground can replay the ticket.
-    let (fixture, secondary) = dual_lane_fixture_with_park(Duration::from_secs(10)).await;
-    assert_eq!(
-        start_read(&fixture, 0).await.unwrap().unwrap(),
-        content()[..READ_BYTES]
-    );
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    let (session, ticket) = {
-        let slot = pool.slots[0].lock().await;
-        let session = slot.session.as_ref().unwrap();
-        session.release_fenced.store(true, Ordering::Release);
-        (
-            session.reply.session_id,
-            slot.parked.as_ref().unwrap().read_id.clone(),
-        )
-    };
-    let pinned = fixture.exports.active();
-    assert!(pinned > 0);
-    // Advance the round-robin cursor through slot 1 and warm its wire.
-    let client = fixture.client.cloned_client().unwrap();
-    let access = root_access(&grant());
-    let lease = fixture
-        .reader
-        .acquire_for(
-            "node-a",
-            &client,
-            &access,
-            Instant::now() + fixture.reader.timeout,
-            LeaseUse::Read,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(lease.session.lane, 1);
-    drop(lease);
-    *fixture.read_release_probe.lock().unwrap() = Some(ReadReleaseProbe {
-        reject: false,
-        attempts: Vec::new(),
-    });
-    fixture
-        .stalled_release_session
-        .store(session, Ordering::SeqCst);
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(250);
-    let request = FetchRequest {
-        home: "node-a".to_owned(),
-        client,
-        access,
-        handle: OPEN_HANDLE.to_vec(),
-        offset: SLOT as u64,
-        size: READ_BYTES,
-        deadline,
-    };
-    let Fetched::Window(window) =
-        tokio::time::timeout_at(deadline.into(), fixture.reader.clone().fetch(request, None))
-            .await
-            .expect("healthy lane missed foreground deadline")
-            .unwrap()
-    else {
-        panic!("expected native body");
-    };
-    eprintln!("foreground read completed in {:?}", started.elapsed());
-    assert_eq!(window.bytes.as_ref(), &content()[SLOT..SLOT + READ_BYTES]);
-    assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.grpc_reads(), 0);
-    assert!(
-        fixture
-            .read_release_probe
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .attempts
-            .iter()
-            .any(|req| req.session_id == session && req.read_id == ticket)
-    );
-    assert_eq!(
-        pool.slots[0].lock().await.parked.as_ref().unwrap().read_id,
-        ticket
-    );
-    assert_eq!(fixture.exports.active(), pinned);
-    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 0);
+    let bytes = fixture
+        .with_open(libc::O_RDONLY, |client, file| {
+            read(&client, &file, 123, 1000).unwrap()
+        })
+        .await;
+    assert_eq!(bytes, content()[123..1123]);
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(fixture.grpc_reads(), 1);
+    assert_eq!(fixture.home_native.writes.load(Ordering::SeqCst), 0);
 }

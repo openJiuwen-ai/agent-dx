@@ -11,7 +11,8 @@ use super::{
 use crate::node::storage::MAX_TRANSFER_BYTES;
 use afs_error::Result;
 use afs_transport::hixl::{
-    FabricMemOptions, FabricMemUnfold, GroupHostBudget, MAX_DIRECT_REGISTRATIONS,
+    FabricMemOptions, FabricMemUnfold, GroupHostBudget, MAX_ASYNC_READ_DEPTH,
+    MAX_DIRECT_REGISTRATIONS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -57,6 +58,15 @@ pub enum HixlFabricMemUnfold {
     Host,
 }
 
+/// How the local Home waits for demand HIXL transfers to complete.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerfsDemandCompletion {
+    #[default]
+    Sync,
+    Async,
+}
+
 /// Fixed Host-memory pools and the administrator-managed HIXL device set.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -80,6 +90,8 @@ pub struct HixlConfig {
     pub buffer_pool: bool,
     /// Use Host Fabric windows over HCCS, without a Device relay pool.
     pub fabric_mem: bool,
+    /// Maximum in-flight async reads per direct FabricMem lane. Zero uses synchronous reads.
+    pub fabric_mem_async_read_depth: usize,
     pub fabric_mem_unfold: Option<HixlFabricMemUnfold>,
     pub fabric_mem_task_streams: Option<u16>,
     pub fabric_mem_max_capacity_tb: Option<u16>,
@@ -109,6 +121,11 @@ pub struct HixlConfig {
     pub ownerfs_min_write_bytes: usize,
     /// Allow buffered HIXL writes on both ingress and Home.
     pub ownerfs_buffered_writes: bool,
+    /// Home uses WRITE for demand reads and READ for enabled buffered writes.
+    /// Direct RoCE and HCCS FabricMem support sync and async; BufferPool is sync only.
+    pub ownerfs_demand_completion: OwnerfsDemandCompletion,
+    /// Depth in async mode only, 1..=4 and bounded by local transfer slots.
+    pub ownerfs_demand_async_depth: usize,
     /// Enable cross-request caching only for immutable, long-lived read grants.
     pub ownerfs_snapshot_reads: bool,
     /// Nodes explicitly trusted to share this runtime's registered HIXL slots.
@@ -125,6 +142,7 @@ pub struct HixlConfig {
 }
 
 const MAX_OWNERFS_HIXL_MIN_FILE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+const MAX_OWNERFS_DEMAND_ASYNC_DEPTH: usize = 4;
 /// Maximum number of receive or total export slots on a lane.
 pub(crate) const MAX_OWNERFS_HIXL_SLOTS_PER_POOL: usize =
     afs_transport::hixl::MAX_HOST_SLOTS_PER_POOL;
@@ -151,6 +169,7 @@ impl Default for HixlConfig {
             session_idle_ms: 20_000,
             buffer_pool: false,
             fabric_mem: false,
+            fabric_mem_async_read_depth: 0,
             fabric_mem_unfold: None,
             fabric_mem_task_streams: None,
             fabric_mem_max_capacity_tb: None,
@@ -165,6 +184,8 @@ impl Default for HixlConfig {
             ownerfs_min_file_bytes: 1024 * 1024,
             ownerfs_min_write_bytes: 512 * 1024,
             ownerfs_buffered_writes: false,
+            ownerfs_demand_completion: OwnerfsDemandCompletion::Sync,
+            ownerfs_demand_async_depth: 1,
             ownerfs_snapshot_reads: false,
             trusted_peers: Vec::new(),
             ownerfs_sessions_per_home: 8,
@@ -184,9 +205,90 @@ struct HixlDeployment {
     bound_peers: bool,
 }
 
+impl From<&super::Config> for HixlDeployment {
+    fn from(cfg: &super::Config) -> Self {
+        Self {
+            ownerfs: cfg.ownerfs,
+            dfs: cfg.dfs,
+            data_mode: cfg.data_mode,
+            mutual_tls: cfg.auth_mode == AuthMode::Mtls
+                && cfg.tls_encryption_enabled
+                && cfg.tls_ca_certificate.is_some()
+                && cfg.tls_identity_certificate.is_some()
+                && cfg.tls_identity_private_key.is_some(),
+            bound_peers: !cfg.cluster_nodes.is_empty(),
+        }
+    }
+}
+
+impl super::Config {
+    /// Effective Home-initiated directions for demand reads and buffered writes,
+    /// respectively. Both ends advertise this policy during HIXL negotiation.
+    #[must_use]
+    pub fn ownerfs_hixl_reverse_policy(&self) -> (bool, bool) {
+        self.hixl.reverse_policy(self.into())
+    }
+}
+
 impl HixlConfig {
+    /// Whether this node can offer the optimized sequential snapshot path.
+    /// Home-initiated I/O itself is negotiated independently of this optimization.
+    pub(crate) fn supports_snapshot_push(&self) -> bool {
+        self.ownerfs_snapshot_reads
+            && self.transport == HixlTransport::Hccs
+            && self.fabric_mem
+            && !self.buffer_pool
+            && self.fabric_mem_async_read_depth == 0
+            && self.ownerfs_demand_completion == OwnerfsDemandCompletion::Sync
+    }
+
     pub(crate) fn enabled(&self, mode: DataMode, ownerfs: bool) -> bool {
         mode == DataMode::Hixl || (mode == DataMode::Auto && ownerfs && !self.devices.is_empty())
+    }
+
+    fn home_demand_eligible(&self, deployment: HixlDeployment) -> bool {
+        deployment.ownerfs
+            && self.enabled(deployment.data_mode, deployment.ownerfs)
+            && !(deployment.data_mode == DataMode::Hixl && deployment.dfs)
+            && deployment.mutual_tls
+            && deployment.bound_peers
+            && !self.devices.is_empty()
+            && match self.transport {
+                HixlTransport::Roce => !self.fabric_mem,
+                HixlTransport::Hccs => self.fabric_mem != self.buffer_pool,
+            }
+    }
+
+    fn reverse_policy(&self, deployment: HixlDeployment) -> (bool, bool) {
+        let eligible = self.home_demand_eligible(deployment);
+        (eligible, eligible && self.ownerfs_buffered_writes)
+    }
+
+    fn validate_home_demand(&self, deployment: HixlDeployment) -> Result<()> {
+        if !(1..=MAX_OWNERFS_DEMAND_ASYNC_DEPTH).contains(&self.ownerfs_demand_async_depth) {
+            return Err(invalid(format!(
+                "hixl.ownerfs_demand_async_depth must be in 1..={MAX_OWNERFS_DEMAND_ASYNC_DEPTH}"
+            )));
+        }
+        if self.ownerfs_demand_completion == OwnerfsDemandCompletion::Async {
+            if !self.home_demand_eligible(deployment) {
+                return Err(invalid(
+                    "hixl.ownerfs_demand_completion = async requires an eligible Home-initiated OwnerFs HIXL deployment",
+                ));
+            }
+            if self.buffer_pool {
+                return Err(invalid(
+                    "hixl.ownerfs_demand_completion = async requires buffer_pool = false",
+                ));
+            }
+            if self.ownerfs_demand_async_depth > self.receive_slots {
+                return Err(invalid(format!(
+                    "hixl.ownerfs_demand_async_depth must not exceed the lane's receive_slots ({})",
+                    self.receive_slots
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve endpoints once so startup, peer negotiation and health use identical values.
@@ -283,6 +385,20 @@ impl HixlConfig {
     }
 
     fn validate(&self, role: Role, deployment: HixlDeployment) -> Result<()> {
+        self.validate_home_demand(deployment)?;
+        let max_async_read_depth = self.receive_slots.min(MAX_ASYNC_READ_DEPTH);
+        if self.fabric_mem_async_read_depth > max_async_read_depth {
+            return Err(invalid(format!(
+                "hixl.fabric_mem_async_read_depth must be in 0..={max_async_read_depth}"
+            )));
+        }
+        if self.fabric_mem_async_read_depth > 0
+            && (self.transport != HixlTransport::Hccs || !self.fabric_mem || self.buffer_pool)
+        {
+            return Err(invalid(
+                "hixl.fabric_mem_async_read_depth requires transport = hccs, fabric_mem = true, and buffer_pool = false",
+            ));
+        }
         self.fabric_mem_options()
             .validate(self.fabric_mem)
             .map_err(invalid)?;
@@ -529,6 +645,11 @@ impl HixlConfig {
                 HixlTransport::Hccs => afs_transport::hixl::ReadTransport::Hccs,
             },
             fabric_mem_options: self.fabric_mem_options(),
+            fabric_mem_async_read_depth: self.fabric_mem_async_read_depth,
+            ownerfs_demand_async_depth: match self.ownerfs_demand_completion {
+                OwnerfsDemandCompletion::Sync => 0,
+                OwnerfsDemandCompletion::Async => self.ownerfs_demand_async_depth,
+            },
             buffer_pool: self.buffer_pool,
             buffer_pool_count: self.buffer_pool_count,
             buffer_pool_size_mib: self.buffer_pool_size_mib,
@@ -556,20 +677,7 @@ impl HixlConfig {
 
 /// Checks the `[hixl]` table against the merged configuration.
 pub(super) fn validate(role: Role, cfg: &super::Config) -> Result<()> {
-    cfg.hixl.validate(
-        role,
-        HixlDeployment {
-            ownerfs: cfg.ownerfs,
-            dfs: cfg.dfs,
-            data_mode: cfg.data_mode,
-            mutual_tls: cfg.auth_mode == AuthMode::Mtls
-                && cfg.tls_encryption_enabled
-                && cfg.tls_ca_certificate.is_some()
-                && cfg.tls_identity_certificate.is_some()
-                && cfg.tls_identity_private_key.is_some(),
-            bound_peers: !cfg.cluster_nodes.is_empty(),
-        },
-    )?;
+    cfg.hixl.validate(role, cfg.into())?;
     if cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs)
         && (cfg.hixl.trusted_peers.is_empty()
             || cfg.hixl.trusted_peers.iter().any(|peer| {
@@ -590,7 +698,28 @@ pub(super) fn validate(role: Role, cfg: &super::Config) -> Result<()> {
 #[cfg(test)]
 mod hixl_config_tests {
     use super::super::FileConfig;
-    use super::{DataMode, HixlConfig, HixlDeployment, HixlDeviceConfig, Role};
+    use super::{DataMode, HixlConfig, HixlDeployment, HixlDeviceConfig, HixlTransport, Role};
+
+    #[test]
+    fn snapshot_optimization_is_automatic_only_for_sync_fabric_snapshots() {
+        let mut config = ownerfs_config();
+        assert!(!config.supports_snapshot_push());
+        config.transport = HixlTransport::Hccs;
+        config.fabric_mem = true;
+        config.ownerfs_snapshot_reads = true;
+        assert!(config.supports_snapshot_push());
+        config.buffer_pool = true;
+        assert!(!config.supports_snapshot_push());
+        config.buffer_pool = false;
+        config.fabric_mem_async_read_depth = 1;
+        assert!(!config.supports_snapshot_push());
+        config.fabric_mem_async_read_depth = 0;
+        config.ownerfs_demand_completion = super::OwnerfsDemandCompletion::Async;
+        assert!(!config.supports_snapshot_push());
+        assert!(
+            toml::from_str::<HixlConfig>("ownerfs_snapshot_profile = 'fabric_mem_push'").is_err()
+        );
+    }
 
     fn ownerfs_deployment() -> HixlDeployment {
         HixlDeployment {
@@ -623,6 +752,151 @@ mod hixl_config_tests {
                 device_listen_port: None,
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn async_demand_rejects_ineligible_profiles() {
+        let profile = HixlConfig {
+            transport: HixlTransport::Hccs,
+            fabric_mem: true,
+            ownerfs_demand_completion: super::OwnerfsDemandCompletion::Async,
+            ..ownerfs_config()
+        };
+        assert!(profile.validate(Role::Node, ownerfs_deployment()).is_ok());
+        let invalid_memory_mode = HixlConfig {
+            buffer_pool: true,
+            ..profile.clone()
+        };
+        assert_eq!(
+            invalid_memory_mode.reverse_policy(ownerfs_deployment()),
+            (false, false)
+        );
+        assert!(
+            invalid_memory_mode
+                .validate_home_demand(ownerfs_deployment())
+                .is_err()
+        );
+        for deployment in [
+            HixlDeployment {
+                data_mode: DataMode::Grpc,
+                ..ownerfs_deployment()
+            },
+            HixlDeployment {
+                mutual_tls: false,
+                ..ownerfs_deployment()
+            },
+            HixlDeployment {
+                bound_peers: false,
+                ..ownerfs_deployment()
+            },
+        ] {
+            assert!(profile.validate_home_demand(deployment).is_err());
+            assert_eq!(profile.reverse_policy(deployment), (false, false));
+        }
+        let explicit = HixlDeployment {
+            data_mode: DataMode::Hixl,
+            ..ownerfs_deployment()
+        };
+        assert_eq!(profile.reverse_policy(explicit), (true, false));
+        assert!(
+            profile
+                .validate_home_demand(HixlDeployment {
+                    dfs: true,
+                    ..explicit
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn fabric_mem_async_read_depth_defaults_to_sync() {
+        let file: FileConfig = toml::from_str("[hixl]").unwrap();
+        assert_eq!(file.hixl.unwrap().fabric_mem_async_read_depth, 0);
+        assert_eq!(HixlConfig::default().fabric_mem_async_read_depth, 0);
+
+        let lanes = ownerfs_config().runtime_options_per_device().unwrap();
+        assert_eq!(lanes[0].fabric_mem_async_read_depth, 0);
+    }
+
+    #[test]
+    fn fabric_mem_async_read_depth_round_trips_and_maps_to_every_lane() {
+        let file: FileConfig = toml::from_str(
+            r#"
+                [hixl]
+                transport = "hccs"
+                fabric_mem = true
+                buffer_pool = false
+                receive_slots = 8
+                fabric_mem_async_read_depth = 8
+                devices = [
+                    { device_id = 0, engine_id = "127.0.0.1:7920" },
+                    { device_id = 1, engine_id = "127.0.0.1:7921" },
+                ]
+            "#,
+        )
+        .unwrap();
+        let config = file.hixl.unwrap();
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(serialized.contains("fabric_mem_async_read_depth = 8"));
+        let round_trip: HixlConfig = toml::from_str(&serialized).unwrap();
+        round_trip
+            .validate(Role::Node, ownerfs_deployment())
+            .unwrap();
+        let lanes = round_trip.runtime_options_per_device().unwrap();
+        assert_eq!(lanes.len(), 2);
+        assert!(
+            lanes
+                .iter()
+                .all(|lane| lane.fabric_mem_async_read_depth == 8)
+        );
+    }
+
+    #[test]
+    fn fabric_mem_async_read_depth_is_bounded_by_64_and_receive_slots() {
+        let mut config = HixlConfig {
+            transport: HixlTransport::Hccs,
+            fabric_mem: true,
+            ..ownerfs_config()
+        };
+        for (receive_slots, max_depth) in [(8, 8), (65, 64)] {
+            config.receive_slots = receive_slots;
+            for depth in [0, 1, max_depth] {
+                config.fabric_mem_async_read_depth = depth;
+                config.validate(Role::Node, ownerfs_deployment()).unwrap();
+            }
+            config.fabric_mem_async_read_depth = max_depth + 1;
+            let error = config
+                .validate(Role::Node, ownerfs_deployment())
+                .unwrap_err();
+            assert!(error.to_string().contains(&format!(
+                "hixl.fabric_mem_async_read_depth must be in 0..={max_depth}"
+            )));
+        }
+        assert!(toml::from_str::<FileConfig>("[hixl]\nfabric_mem_async_read_depth = -1").is_err());
+    }
+
+    #[test]
+    fn nonzero_fabric_mem_async_read_depth_requires_direct_hccs_fabric_mem() {
+        for (transport, fabric_mem, buffer_pool) in [
+            (HixlTransport::Roce, true, false),
+            (HixlTransport::Hccs, false, false),
+            (HixlTransport::Hccs, true, true),
+            (HixlTransport::Roce, false, false),
+            (HixlTransport::Roce, false, true),
+            (HixlTransport::Hccs, false, true),
+        ] {
+            let config = HixlConfig {
+                transport,
+                fabric_mem,
+                buffer_pool,
+                fabric_mem_async_read_depth: 1,
+                ..ownerfs_config()
+            };
+            let error = validate_hixl_disabled(&config).unwrap_err();
+            assert!(error.to_string().contains(
+                "hixl.fabric_mem_async_read_depth requires transport = hccs, fabric_mem = true, and buffer_pool = false"
+            ));
         }
     }
 

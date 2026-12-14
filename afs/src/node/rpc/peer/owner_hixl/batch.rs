@@ -1,19 +1,19 @@
 //! Reader-side OwnerFs HIXL directory batches.
 //!
 //! A batch is the Home content of several small files of one directory,
-//! fetched through one `PrepareBatchHixl` and one native batch READ. Unlike a
+//! fetched through one `PushBatchHixl` and one Home native batch WRITE. Unlike a
 //! window, a batch outlives the open that triggered it, so a file is served
 //! from a batch only when the open reading it sees the identity, size, mtime
 //! and ctime the batch recorded (close-to-open), and only while this node has
 //! not written the file since the batch was requested. An open claims its
 //! file's slice once and keeps it until release, like a window.
 
-use super::{BudgetLease, OwnerHixlReader, ReadTicket, WindowBudget, protocol_error};
-use crate::node::data_plane::hixl::{SlotChecksum, checked_slot_length};
-use crate::node::rpc::hixl::is_unsupported;
+use super::reverse::{RemoteSlots, retry_reverse_rpc, reverse_checksum_mismatch};
+use super::{BudgetLease, LeaseUse, OwnerHixlReader, WindowBudget, protocol_error, remaining};
+use crate::node::data_plane::hixl::SlotChecksum;
 use crate::node::vfs::ownerfs::OPEN_PREFETCH_LIMIT;
 use afs_protocol::node_data::{
-    HixlLane, OwnerPrepareBatchHixlReply, OwnerPrepareBatchHixlRequest, RootAccess,
+    OwnerPushBatchHixlReply, OwnerPushBatchHixlRequest, RootAccess,
     owner_files_client::OwnerFilesClient,
 };
 use prost::bytes::Bytes;
@@ -546,7 +546,13 @@ impl OwnerHixlReader {
     async fn fetch_batch_inner(&self, request: &BatchRequest) -> afs_error::Result<BatchFetched> {
         let deadline = request.deadline;
         let Some(mut lease) = self
-            .acquire(&request.home, &request.client, &request.access, deadline)
+            .acquire_for(
+                &request.home,
+                &request.client,
+                &request.access,
+                deadline,
+                LeaseUse::Reverse,
+            )
             .await?
         else {
             return Ok(BatchFetched::Unavailable);
@@ -557,65 +563,68 @@ impl OwnerHixlReader {
         if slots == 0 || max_file_bytes <= OPEN_PREFETCH_LIMIT {
             return Ok(BatchFetched::Unavailable);
         }
-        let prepare = OwnerPrepareBatchHixlRequest {
+        let checksum = SlotChecksum::from_reply(lease.session.reply.slot_checksum_algorithm)
+            .ok_or_else(|| protocol_error("directory batch checksum was not negotiated"))?;
+        let provider = self
+            .reverse_exports
+            .clone()
+            .ok_or_else(|| protocol_error("reverse export provider is absent"))?;
+        let mut receive = RemoteSlots::new(
+            provider,
+            lease.session.clone(),
+            &vec![slot_bytes; slots],
+            deadline,
+        )?;
+        let push = OwnerPushBatchHixlRequest {
             session_id: lease.session.reply.session_id,
-            read_id: self.next_read_id()?,
+            operation_id: self.next_read_id()?,
             access: Some(request.access.clone()),
             parent_path: request.parent_path.clone(),
             anchor_name: request.anchor.clone(),
             lane_id: u32::try_from(lane_id)
                 .map_err(|_| protocol_error("OwnerFs HIXL lane overflow"))?,
-            slot_bytes: slot_bytes as u64,
-            max_bytes: (slot_bytes * slots) as u64,
             min_file_bytes: OPEN_PREFETCH_LIMIT,
             max_file_bytes,
-            prior_release: lease.prior_release(),
+            client_engine_generation: lease.session.local_generation,
+            timeout_ms: u32::try_from(remaining(deadline)?.as_millis())
+                .unwrap_or(300_000)
+                .clamp(1, 300_000),
+            slots: receive.descriptors(),
         };
-        let attempt = ReadTicket::for_prepare(&lease.session, &prepare.read_id, &remote);
-        let reply = match self
-            .prepare(
-                &mut lease,
-                &attempt,
-                &prepare,
-                prepare.prior_release.as_ref(),
-                deadline,
-                |mut client, command| async move { client.prepare_batch_hixl(command).await },
-            )
-            .await
+        let mut credit = lease
+            .reverse_credit
+            .take()
+            .ok_or_else(|| protocol_error("missing directory batch receipt reservation"))?;
+        let started = Instant::now();
+        credit.mark_sent();
+        receive.published = true;
+        let reply = retry_reverse_rpc(
+            &lease.session,
+            &push,
+            deadline,
+            |mut client, command| async move { client.push_batch_hixl(command).await },
+        )
+        .await?;
+        if reply.session_id != push.session_id
+            || reply.operation_id != push.operation_id
+            || reply.lane_id != push.lane_id
+            || reply.engine_generation != remote.engine_generation
         {
-            Ok(reply) => reply,
-            Err(error) if is_unsupported(&error) => return Ok(BatchFetched::Unavailable),
-            Err(error) => return Err(error),
-        };
-        let checksum = SlotChecksum::from_reply(lease.session.reply.slot_checksum_algorithm)
-            .ok_or_else(|| protocol_error("OwnerFs HIXL slot checksum is not negotiated"))?;
-        let files =
-            match validate_batch_prepare(&prepare, &reply, &remote, slot_bytes, slots, checksum) {
-                Ok(files) => files,
-                Err(error) => {
-                    self.reject_prepare(&mut lease, &attempt).await;
-                    return Err(error);
-                }
-            };
-        if reply.slots.is_empty() {
-            return Ok(BatchFetched::Batch(FetchedBatch {
-                bytes: Vec::new(),
-                files: Vec::new(),
-                next: reply.next_name,
-            }));
+            return Err(protocol_error(
+                "OwnerFs HIXL batch completion identity differs",
+            ));
         }
-        let ticket: ReadTicket = (&reply).into();
-        let bytes = self
-            .pull_slots(
-                lease,
-                lane_id,
-                reply.engine_id,
-                reply.slots,
-                ticket,
-                checksum,
-                deadline,
-            )
-            .await?;
+        receive.published = false;
+        lease.session.record_home_activity(started);
+        let lengths = validate_batch_lengths(&push, &reply)?;
+        let bytes = receive.copy_prefixes(&lengths)?;
+        drop(receive);
+        let files = validate_batch_manifest(&push, &reply, &lengths, &bytes, checksum)?;
+        if let Some(metrics) = &self.metrics {
+            let validated = files.iter().map(|(_, _, range)| range.len() as u64).sum();
+            metrics.record_validated_bytes(validated);
+            metrics.record_lane_validated_bytes(lane_id, validated);
+        }
         Ok(BatchFetched::Batch(FetchedBatch {
             bytes,
             files,
@@ -624,91 +633,152 @@ impl OwnerHixlReader {
     }
 }
 
-/// Checks a batch reply against its request and returns, per packed file,
-/// its identity, version and byte range in the pulled buffer. Files must be
-/// in name order, inside their slot and must not overlap.
-fn validate_batch_prepare(
-    request: &OwnerPrepareBatchHixlRequest,
-    reply: &OwnerPrepareBatchHixlReply,
-    lane: &HixlLane,
-    slot_bytes: usize,
-    max_slots: usize,
+fn validate_batch_lengths(
+    request: &OwnerPushBatchHixlRequest,
+    reply: &OwnerPushBatchHixlReply,
+) -> afs_error::Result<Vec<usize>> {
+    if reply.used_lengths.len() > request.slots.len()
+        || reply.used_lengths.is_empty() != reply.files.is_empty()
+    {
+        return Err(protocol_error(
+            "OwnerFs HIXL directory batch has invalid slot count",
+        ));
+    }
+    reply
+        .used_lengths
+        .iter()
+        .zip(&request.slots)
+        .map(|(&length, slot)| {
+            if length == 0 || length > slot.length {
+                return Err(protocol_error(
+                    "OwnerFs HIXL directory batch exceeds slot capacity",
+                ));
+            }
+            usize::try_from(length)
+                .map_err(|_| protocol_error("OwnerFs HIXL directory batch length overflow"))
+        })
+        .collect()
+}
+
+/// Validates the whole manifest before any individual slice can enter the cache.
+fn validate_batch_manifest(
+    request: &OwnerPushBatchHixlRequest,
+    reply: &OwnerPushBatchHixlReply,
+    lengths: &[usize],
+    bytes: &[u8],
     checksum: SlotChecksum,
 ) -> afs_error::Result<PackedFiles> {
-    if reply.session_id != request.session_id
-        || reply.read_id != request.read_id
-        || reply.lane_id != request.lane_id
-        || reply.bytes > request.max_bytes
+    let invalid = || protocol_error("OwnerFs HIXL batch manifest is invalid");
+    let valid_name = |name: &[u8]| {
+        !name.is_empty()
+            && name.len() <= 255
+            && !name.contains(&b'/')
+            && !name.contains(&0)
+            && name != b"."
+            && name != b".."
+    };
+    let mut start = 0_usize;
+    let mut starts = Vec::with_capacity(lengths.len());
+    for &length in lengths {
+        starts.push(start);
+        start = start.checked_add(length).ok_or_else(invalid)?;
+    }
+    if start != bytes.len()
+        || reply.files.len() > 1024
+        || (!reply.next_name.is_empty()
+            && (!valid_name(&reply.next_name) || reply.next_name <= request.anchor_name))
     {
-        return Err(protocol_error("OwnerFs HIXL batch reply identity differs"));
+        return Err(invalid());
     }
-    if reply.slots.is_empty() {
-        return if reply.files.is_empty() && reply.bytes == 0 {
-            Ok(Vec::new())
-        } else {
-            Err(protocol_error("OwnerFs HIXL empty batch carries files"))
-        };
-    }
-    if reply.engine_id != lane.engine_id
-        || reply.engine_generation != lane.engine_generation
-        || reply.slots.len() > max_slots
-    {
-        return Err(protocol_error("OwnerFs HIXL batch reply lane differs"));
-    }
-    let mut starts = Vec::with_capacity(reply.slots.len());
-    let mut total = 0_usize;
-    for slot in &reply.slots {
-        let length = checked_slot_length(
-            slot.address,
-            slot.slot_generation,
-            slot.length,
-            slot.checksum.len(),
-            slot_bytes,
-            checksum,
-        )?;
-        starts.push((total, length));
-        total = total
-            .checked_add(length)
-            .ok_or_else(|| protocol_error("OwnerFs HIXL slot length overflow"))?;
-    }
-    if total as u64 != reply.bytes {
-        return Err(protocol_error("OwnerFs HIXL slots do not cover the batch"));
-    }
-    let mut files = Vec::with_capacity(reply.files.len());
     let mut previous: Option<(&[u8], usize, usize)> = None;
+    let mut files = Vec::with_capacity(reply.files.len());
     for file in &reply.files {
-        let invalid = || protocol_error("OwnerFs HIXL batch file is invalid");
+        let name = file.name.as_slice();
         let slot = usize::try_from(file.slot_index).map_err(|_| invalid())?;
-        let (start, length) = *starts.get(slot).ok_or_else(invalid)?;
+        let length = *lengths.get(slot).ok_or_else(invalid)?;
         let offset = usize::try_from(file.offset_in_slot).map_err(|_| invalid())?;
         let size = usize::try_from(file.size).map_err(|_| invalid())?;
         let end = offset.checked_add(size).ok_or_else(invalid)?;
         let identity = file
             .identity
             .as_ref()
-            .map(|identity| identity.opaque.clone())
-            .filter(|identity| !identity.is_empty())
+            .filter(|identity| !identity.opaque.is_empty())
             .ok_or_else(invalid)?;
-        if size == 0 || end > length || file.name.is_empty() {
-            return Err(invalid());
-        }
-        if let Some((name, previous_slot, previous_end)) = previous
-            && (file.name.as_slice() <= name
-                || slot < previous_slot
-                || (slot == previous_slot && offset < previous_end))
+        if file.size <= request.min_file_bytes
+            || file.size > request.max_file_bytes
+            || end > length
+            || !valid_name(name)
+            || name < request.anchor_name.as_slice()
+            || (!reply.next_name.is_empty() && name >= reply.next_name.as_slice())
+            || file.checksum.len() != checksum.len()
         {
             return Err(invalid());
         }
-        previous = Some((&file.name, slot, end));
+        if let Some((prev_name, prev_slot, prev_end)) = previous
+            && (name <= prev_name || slot < prev_slot || (slot == prev_slot && offset < prev_end))
+        {
+            return Err(invalid());
+        }
+        previous = Some((name, slot, end));
+        let range = starts[slot] + offset..starts[slot] + end;
+        if checksum.digest(&bytes[range.clone()]) != file.checksum {
+            return Err(reverse_checksum_mismatch());
+        }
         files.push((
-            identity,
+            identity.opaque.clone(),
             FileVersion {
                 size: file.size,
                 mtime_ns: file.mtime_ns,
                 ctime_ns: file.ctime_ns,
             },
-            start + offset..start + end,
+            range,
         ));
     }
     Ok(files)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use afs_protocol::node_data::{FileIdentity, OwnerBatchFile, OwnerHixlSlot};
+
+    #[test]
+    fn directory_batch_manifest_rejects_overlaps_and_corrupt_payloads() {
+        let request = OwnerPushBatchHixlRequest {
+            anchor_name: b"a".to_vec(),
+            max_file_bytes: 4,
+            slots: vec![OwnerHixlSlot {
+                length: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let checksum = SlotChecksum::Crc32c;
+        let file = |name: u8, offset_in_slot, data: &[u8]| OwnerBatchFile {
+            name: vec![name],
+            identity: Some(FileIdentity { opaque: vec![name] }),
+            offset_in_slot,
+            size: data.len() as u64,
+            checksum: checksum.digest(data),
+            ..Default::default()
+        };
+        let mut reply = OwnerPushBatchHixlReply {
+            used_lengths: vec![4],
+            files: vec![file(b'a', 0, b"ab"), file(b'c', 3, b"d")],
+            next_name: b"e".to_vec(),
+            ..Default::default()
+        };
+        let lengths = validate_batch_lengths(&request, &reply).unwrap();
+        let validate = |reply: &OwnerPushBatchHixlReply, bytes: &[u8]| {
+            validate_batch_manifest(&request, reply, &lengths, bytes, checksum)
+        };
+        assert_eq!(validate(&reply, b"ab\0d").unwrap().len(), 2);
+        assert_eq!(
+            validate(&reply, b"ab\0z").unwrap_err().code(),
+            afs_error::NODE_TRANSFER_CORRUPT_DATA
+        );
+        reply.files[1].offset_in_slot = 1;
+        assert!(validate(&reply, b"ab\0d").is_err());
+        reply.used_lengths[0] = 5;
+        assert!(validate_batch_lengths(&request, &reply).is_err());
+    }
 }

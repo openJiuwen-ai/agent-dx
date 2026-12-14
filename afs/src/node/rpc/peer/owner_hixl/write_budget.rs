@@ -45,15 +45,6 @@ impl WriteTicketReservation {
     pub(super) fn mark_sent(&mut self) {
         self.refundable = false;
     }
-
-    /// Refund after an acknowledged discard, or proof Home issued no successor.
-    pub(super) fn release(mut self) {
-        self.refund();
-    }
-
-    pub(super) fn refund(&mut self) {
-        self.refundable = true;
-    }
 }
 
 impl Drop for WriteTicketReservation {
@@ -101,34 +92,13 @@ mod tests {
     }
 
     #[test]
-    fn last_credit_can_be_carried_by_a_cached_successor() {
-        let budget = almost_full();
-        let mut cached = budget.try_reserve().unwrap();
-        cached.mark_sent();
-        assert!(budget.try_reserve().is_none());
-
-        // A cached grant already owns its credit: consuming it does not need a
-        // second credit and a successful Commit leaves a receipt behind.
-        let current = cached;
-        assert!(budget.try_reserve().is_none());
-        drop(current);
-        assert!(budget.is_full());
-    }
-
-    #[test]
-    fn only_unused_or_confirmed_discarded_windows_refund_their_credit() {
+    fn only_unsent_operations_refund_their_credit() {
         let budget = almost_full();
         drop(budget.try_reserve().unwrap());
-        let mut successor = budget.try_reserve().unwrap();
-        successor.mark_sent();
-        assert!(budget.is_full());
-        successor.release();
         assert!(!budget.is_full());
-
-        // An unresolved Commit, Abort, or recovery may leave Home records.
-        let mut unknown = budget.try_reserve().unwrap();
-        unknown.mark_sent();
-        drop(unknown);
+        let mut dispatched = budget.try_reserve().unwrap();
+        dispatched.mark_sent();
+        drop(dispatched);
         assert!(budget.is_full());
     }
 

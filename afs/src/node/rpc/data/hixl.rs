@@ -1,7 +1,7 @@
 //! HIXL source-side helpers shared by the OwnerFs directory-batch Home path.
 //!
 //! This module keeps the wire negotiation helpers the
-//! OwnerFs `PrepareReadHixl` / `PrepareBatchHixl` service needs.
+//! OwnerFs HIXL service needs.
 
 use crate::config::MAX_OWNERFS_HIXL_SLOTS_PER_POOL;
 use crate::node::data_plane::hixl::{ExportProvider, runtime_error};

@@ -5,8 +5,8 @@ use super::batch::{
     batch_reservation,
 };
 use super::{
-    FetchRequest, Fetched, OwnerHixlReader, ReadOutcome, protocol_error, remaining,
-    unsupported_read,
+    FetchPurpose, FetchRequest, Fetched, OwnerHixlReader, ReadOutcome, SnapshotCapacity,
+    protocol_error, remaining, unsupported_read,
 };
 use crate::config::DataMode;
 use crate::node::rpc::peer::{OwnerRuntime, root_access};
@@ -29,6 +29,7 @@ struct CachedWindow {
     /// its bytes after the window is replaced.
     bytes: prost::bytes::Bytes,
     eof: bool,
+    profile: Option<SnapshotCapacity>,
     epoch: u64,
 }
 
@@ -68,6 +69,7 @@ impl CachedWindow {
 
 struct PendingWindow {
     offset: u64,
+    push_length: Option<usize>,
     epoch: u64,
     receiver: oneshot::Receiver<afs_error::Result<Fetched>>,
 }
@@ -86,8 +88,24 @@ struct WindowState {
     claimed: Option<ClaimedSlice>,
     next_offset: u64,
     ramp: usize,
+    profile_progress: usize,
+    profile_capacity: Option<SnapshotCapacity>,
     /// READs in a row that started where the previous one ended.
     streak: u32,
+}
+
+impl WindowState {
+    fn record_profile_progress(&mut self, offset: u64, served: usize) {
+        self.profile_progress = if offset == self.next_offset {
+            self.profile_progress.saturating_add(served)
+        } else {
+            0
+        };
+    }
+}
+
+fn profile_prefetch_ready(state: &WindowState, slot: usize) -> bool {
+    state.profile_progress > slot
 }
 
 /// Consecutive sequential READs that confirm a stream after a jump. The kernel
@@ -96,6 +114,7 @@ struct WindowState {
 const SEQUENTIAL_STREAK: u32 = 2;
 
 struct OpenEntry {
+    size_at_open: u64,
     identity: Vec<u8>,
     epoch: AtomicU64,
     cacheable: bool,
@@ -219,6 +238,7 @@ impl OwnerReadSession {
             self.opens().insert(
                 handle.to_vec(),
                 Arc::new(OpenEntry {
+                    size_at_open: size,
                     identity: identity.to_vec(),
                     epoch: AtomicU64::new(0),
                     cacheable,
@@ -276,7 +296,7 @@ impl OwnerReadSession {
     /// Answers a READ that lies in this open's cached window or batch slice
     /// with a shared slice, or `None` when it needs the copying path. A hit
     /// continues the stream exactly like a copied hit, so prefetch keeps its
-    /// depth. `client` is only asked for when a batch claim starts a lookahead.
+    /// depth. `client` is acquired only for batch claims or eligible push readahead.
     pub(in crate::node::rpc::peer) fn slice_window(
         &self,
         runtime: &OwnerRuntime,
@@ -295,6 +315,7 @@ impl OwnerReadSession {
         }
         let mut state = entry.state.lock().ok()?;
         let epoch = entry.epoch.load(Ordering::Acquire);
+        let client = &client;
         if let Some(route) = &entry.batch {
             let handle = runtime.handle();
             // Only claims here; waiting for or starting a batch blocks, so it
@@ -333,7 +354,18 @@ impl OwnerReadSession {
         } else {
             0
         };
+        if self.reader.snapshot_profile {
+            state.record_profile_progress(offset, hit.len());
+        }
         state.next_offset = offset.saturating_add(hit.len() as u64);
+        if let Some(size) = self.profile_prefetch_size(&entry, &state, epoch)
+            && let Some(handle) = runtime.handle()
+            && let Some(client) = client()
+        {
+            self.start_profile_prefetch(
+                &handle, &entry, &mut state, grant, file, &client, epoch, size,
+            );
+        }
         self.reader.count(ReadOutcome::WindowHit);
         if let Some(metrics) = &self.reader.owner_metrics {
             metrics.record_payload("client", "read", "hixl", hit.len() as u64);
@@ -384,19 +416,25 @@ impl OwnerReadSession {
                 return self.fallback(&mut state, offset, 0, out.len());
             }
         }
-        if state
+        let stale_window = state
             .window
             .as_ref()
-            .is_some_and(|window| window.epoch != epoch)
-        {
-            state.window = None;
-        }
-        if state
+            .is_some_and(|window| window.epoch != epoch);
+        let stale_pending = state
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.epoch != epoch)
-        {
+            .is_some_and(|pending| pending.epoch != epoch);
+        if stale_window {
+            state.window = None;
+        }
+        if stale_pending {
             state.pending = None;
+        }
+        if self.reader.snapshot_profile && (stale_window || stale_pending) {
+            state.streak = 0;
+            state.ramp = 0;
+            state.profile_progress = 0;
+            state.profile_capacity = None;
         }
         if cacheable && let Some(route) = &entry.batch {
             if let Some(bytes) = self.batch_slice(
@@ -434,6 +472,9 @@ impl OwnerReadSession {
             offset == state.next_offset && (offset == 0 || state.streak >= SEQUENTIAL_STREAK);
         let reader = &self.reader;
         let policy = reader.policy;
+        // The runtime transport is immutable and was checked when the profile was enabled.
+        let profile_snapshot =
+            cacheable && reader.snapshot_profile && reader.reverse_reads && policy.snapshot_reads;
         let mut served = 0_usize;
         let mut cursor = offset;
         let mut fetched = false;
@@ -451,22 +492,49 @@ impl OwnerReadSession {
             }
             let wanted = out.len() - served;
             let sequential = served > 0 || stream;
-            if let Some(pending) = state.pending.take()
-                && pending.offset == cursor
-            {
+            // Keep an unmatched push alive across a jump. A foreground window
+            // approaching it must stop at its start instead of fetching the
+            // same bytes again; after a jump beyond it, discard only a finished
+            // push so it cannot hide a second speculative operation.
+            let pending = match state.pending.take() {
+                Some(mut pending)
+                    if pending.push_length.is_some_and(|length| {
+                        cursor < pending.offset || cursor - pending.offset >= length as u64
+                    }) =>
+                {
+                    if cursor < pending.offset
+                        || matches!(
+                            pending.receiver.try_recv(),
+                            Err(oneshot::error::TryRecvError::Empty)
+                        )
+                    {
+                        state.pending = Some(pending);
+                    }
+                    None
+                }
+                pending => pending
+                    .filter(|pending| pending.push_length.is_some() || pending.offset == cursor),
+            };
+            if let Some(mut pending) = pending {
+                let push_length = pending.push_length;
                 let waited = handle.block_on(async {
                     match remaining(deadline) {
-                        Ok(wait) => tokio::time::timeout(wait, pending.receiver).await.ok(),
+                        Ok(wait) => tokio::time::timeout(wait, &mut pending.receiver).await.ok(),
                         Err(_) => None,
                     }
                 });
                 match waited {
                     Some(Ok(Ok(Fetched::Window(window)))) => {
                         if entry.epoch.load(Ordering::Acquire) == epoch {
+                            if push_length.is_some() && window.profile.is_some() {
+                                state.ramp = window.bytes.len();
+                            }
+                            state.profile_capacity = window.profile;
                             state.window = Some(CachedWindow {
                                 offset: window.offset,
                                 bytes: window.bytes,
                                 eof: window.eof,
+                                profile: window.profile,
                                 epoch,
                             });
                             reader.count(ReadOutcome::PrefetchHit);
@@ -485,6 +553,11 @@ impl OwnerReadSession {
                         ));
                     }
                     None => {
+                        // A timed-out waiter must not let the next read submit
+                        // the same push while the previous one still owns slots.
+                        if push_length.is_some() {
+                            state.pending = Some(pending);
+                        }
                         return Err(afs_error::Error::coded(
                             afs_error::CLIENT_DEADLINE_EXCEEDED,
                             "OwnerFs HIXL prefetch did not finish before the read deadline",
@@ -492,12 +565,37 @@ impl OwnerReadSession {
                     }
                 }
             }
-            let size = if sequential && cacheable {
+            let size = if profile_snapshot {
+                let profile = state.profile_capacity;
+                let slot = profile.map_or_else(|| reader.slot_bytes(), |cap| cap.slot);
+                let limit = profile.map_or(policy.max_group_bytes, |cap| {
+                    cap.limit.min(policy.max_group_bytes)
+                });
+                state.ramp = if sequential {
+                    next_ramp(state.ramp, slot, limit)
+                } else {
+                    0
+                };
+                let left = usize::try_from(entry.size_at_open.saturating_sub(cursor))
+                    .unwrap_or(usize::MAX);
+                profile_window_size(wanted, state.ramp, left, sequential)
+            } else if sequential && cacheable {
                 state.ramp = next_ramp(state.ramp, reader.slot_bytes(), policy.max_group_bytes);
                 state.ramp.max(wanted)
             } else {
                 state.ramp = 0;
                 wanted
+            };
+            let (size, wanted) = match state
+                .pending
+                .as_ref()
+                .filter(|pending| pending.push_length.is_some())
+            {
+                Some(pending) if cursor < pending.offset => {
+                    let gap = usize::try_from(pending.offset - cursor).unwrap_or(usize::MAX);
+                    (size.min(gap), wanted.min(gap))
+                }
+                _ => (size, wanted),
             };
             // Drop the replaced window before reserving budget. Without
             // cache budget the verified window only serves this read.
@@ -508,6 +606,13 @@ impl OwnerReadSession {
                 None => (size, None),
             };
             let request = FetchRequest {
+                purpose: if profile_snapshot {
+                    FetchPurpose::ProfileSnapshot
+                } else if cacheable {
+                    FetchPurpose::Snapshot
+                } else {
+                    FetchPurpose::Demand
+                },
                 home: self.home.clone(),
                 client: client.clone(),
                 access: root_access(grant),
@@ -540,6 +645,7 @@ impl OwnerReadSession {
                         offset: window.offset,
                         bytes: window.bytes,
                         eof: window.eof,
+                        profile: window.profile,
                         epoch,
                     };
                     let copied = transient.copy_at(cursor, &mut out[served..]);
@@ -550,11 +656,16 @@ impl OwnerReadSession {
                     }
                 }
                 Fetched::Window(window) => {
+                    state.profile_capacity = window.profile;
+                    if window.profile.is_some() && sequential {
+                        state.ramp = window.bytes.len();
+                    }
                     fetched = true;
                     state.window = Some(CachedWindow {
                         offset: window.offset,
                         bytes: window.bytes,
                         eof: window.eof,
+                        profile: window.profile,
                         epoch,
                     });
                 }
@@ -563,6 +674,9 @@ impl OwnerReadSession {
                 }
                 Fetched::Fallback => return Err(unsupported_read()),
             }
+        }
+        if profile_snapshot {
+            state.record_profile_progress(offset, served);
         }
         state.next_offset = offset.saturating_add(served as u64);
         reader.count(if fetched {
@@ -573,7 +687,21 @@ impl OwnerReadSession {
         if let Some(metrics) = &reader.owner_metrics {
             metrics.record_payload("client", "read", "hixl", served as u64);
         }
-        if cacheable && policy.max_inflight > 1 {
+        if cacheable
+            && served != 0
+            && let Some(size) = self.profile_prefetch_size(&entry, &state, epoch)
+        {
+            self.start_profile_prefetch(
+                &handle, &entry, &mut state, grant, file, client, epoch, size,
+            );
+        }
+        if cacheable
+            && policy.max_inflight > 1
+            && state
+                .window
+                .as_ref()
+                .is_none_or(|window| window.profile.is_none())
+        {
             self.start_prefetch(&handle, &mut state, grant, file, client, epoch);
         }
         Ok(WindowRead::Done(served))
@@ -751,6 +879,98 @@ impl OwnerReadSession {
         Ok(WindowRead::Fallback { served })
     }
 
+    fn profile_prefetch_size(
+        &self,
+        entry: &OpenEntry,
+        state: &WindowState,
+        epoch: u64,
+    ) -> Option<usize> {
+        let reader = &self.reader;
+        if reader.policy.max_inflight < 2
+            || entry.batch.is_some()
+            || state.streak < SEQUENTIAL_STREAK
+            || state.pending.is_some()
+            || entry.epoch.load(Ordering::Acquire) != epoch
+        {
+            return None;
+        }
+        let window = state.window.as_ref()?;
+        if window.epoch != epoch
+            || window.eof
+            || state.next_offset <= window.offset
+            || state.next_offset >= window.end()
+            || entry.size_at_open <= OPEN_PREFETCH_LIMIT.max(reader.policy.min_file_bytes)
+        {
+            return None;
+        }
+        let group = reader.policy.max_group_bytes;
+        let profile = window.profile?;
+        if !profile_prefetch_ready(state, profile.slot) {
+            return None;
+        }
+        let size = next_ramp(state.ramp, profile.slot, group)
+            .min(group)
+            .min(profile.limit);
+        let left = entry.size_at_open.checked_sub(window.end())?;
+        let size = usize::try_from(left.min(size as u64)).ok()?;
+        (size != 0).then_some(size)
+    }
+
+    /// Keep at most one verified current window plus one owned Home WRITE.
+    /// Dropping the receiver never interrupts a published reverse transfer.
+    #[allow(clippy::too_many_arguments)]
+    fn start_profile_prefetch(
+        &self,
+        handle: &tokio::runtime::Handle,
+        entry: &Arc<OpenEntry>,
+        state: &mut WindowState,
+        grant: &RootGrant,
+        file: &RemoteFile,
+        client: &OwnerFilesClient<Channel>,
+        epoch: u64,
+        size: usize,
+    ) {
+        let Some(window) = &state.window else {
+            return;
+        };
+        let offset = window.end();
+        let reader = &self.reader;
+        let Some(budget) = reader.budget.reserve(size) else {
+            return;
+        };
+        let Ok(deadline) = reader.operation_deadline() else {
+            return;
+        };
+        let request = FetchRequest {
+            purpose: FetchPurpose::ProfileSnapshot,
+            home: self.home.clone(),
+            client: client.clone(),
+            access: root_access(grant),
+            handle: file.handle.clone(),
+            offset,
+            size,
+            deadline,
+        };
+        let (sender, receiver) = oneshot::channel();
+        let entry = Arc::downgrade(entry);
+        let reader = reader.clone();
+        handle.spawn(async move {
+            if !sender.is_closed()
+                && entry
+                    .upgrade()
+                    .is_some_and(|entry| entry.epoch.load(Ordering::Acquire) == epoch)
+            {
+                let _ = sender.send(reader.fetch(request, Some(budget)).await);
+            }
+        });
+        state.pending = Some(PendingWindow {
+            offset,
+            push_length: Some(size),
+            epoch,
+            receiver,
+        });
+    }
+
     /// Prefetches the window after the current one as soon as the current one
     /// is installed, so the Home prepare of the next window overlaps the whole
     /// consumption of this one. The task owns its lease and releases its slots
@@ -785,6 +1005,7 @@ impl OwnerReadSession {
         };
         state.ramp = size;
         let request = FetchRequest {
+            purpose: FetchPurpose::Prefetch,
             home: self.home.clone(),
             client: client.clone(),
             access: root_access(grant),
@@ -800,6 +1021,7 @@ impl OwnerReadSession {
         });
         state.pending = Some(PendingWindow {
             offset,
+            push_length: None,
             epoch,
             receiver,
         });
@@ -841,7 +1063,14 @@ fn time_ns(time: std::time::SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// Doubles a sequential window from one slot up to the configured maximum.
+fn profile_window_size(wanted: usize, ramp: usize, left: usize, sequential: bool) -> usize {
+    if sequential {
+        wanted.max(ramp.min(left))
+    } else {
+        wanted
+    }
+}
+
 fn next_ramp(previous: usize, slot_bytes: usize, max_window: usize) -> usize {
     let slot = slot_bytes.max(1);
     if previous == 0 {
@@ -849,6 +1078,24 @@ fn next_ramp(previous: usize, slot_bytes: usize, max_window: usize) -> usize {
     } else {
         previous.saturating_mul(2).min(max_window.max(slot))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn owner_hixl_snapshot_profile_prefetch_requires_more_than_a_slot_of_sequential_reads() {
+    let mut state = WindowState {
+        next_offset: 3,
+        profile_progress: 3,
+        ..Default::default()
+    };
+    state.record_profile_progress(3, 5);
+    assert!(!profile_prefetch_ready(&state, 8));
+    state.next_offset = 8;
+    state.record_profile_progress(8, 1);
+    assert!(profile_prefetch_ready(&state, 8));
+    state.next_offset = 9;
+    state.record_profile_progress(32, 2);
+    assert!(!profile_prefetch_ready(&state, 8));
 }
 
 #[cfg(test)]

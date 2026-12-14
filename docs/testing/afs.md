@@ -1382,7 +1382,7 @@ See [the measurement boundary](../performance/afs-write-owned-admission.md#measu
 Linux 组件测试覆盖显式模式、Auto 优先顺序和健康状态，以及普通窗口与目录批量
 所用的共用拉取路径。loopback 使用内存导出槽验证取消等待、释放合并、校验错误、打开版本与
 失效和 `Bytes` 切片。组件测试也覆盖显式 HIXL 的远端缓冲可写打开与直接 I/O 拒绝、尾部补读和缓存 EOF 命中的
-1 MiB 请求上限，以及窗口与目录批量 Prepare 的 128 MiB 上限。
+1 MiB 请求上限，以及 HIXL 窗口的容量和描述符边界。
 
 ```sh
 cargo test --locked -p afs --lib owner_hixl
@@ -1390,7 +1390,7 @@ cargo test --locked -p afs --lib node::data_plane
 cargo test --locked -p afs --test config_contract --test node_health_contract
 ```
 
-组件测试也覆盖重启后同号会话拒绝旧 Close、默认按需读在同一 fd 上看到远端覆盖和追加，以及写等待者超时后迟到的设备完成不能触发 Commit。RoCE、HCCS、多 lane 和 FUSE 真挂载各需独立 Linux 运行证据。组件测试验证软件契约。HIXL 回归还覆盖释放 RPC 短暂失败后的重试、禁用快照读时的 Auto OPEN、批量目录路径失效、Commit 响应超时后回收回执，以及关闭文件时有界地清理写槽。
+Home-only 回归使用内存槽和模拟设备：单文件读和目录批读应由 Home 提交 `WRITE`，写入应由 Home 提交 `READ`。核对 EOF 前缀、批量清单、校验失败、错误 lane 或代际拒绝、同一操作 ID 回放时不重复传输或追加，以及 DMA 状态未知时的槽隔离。重启后旧 Close 不得关闭同号新会话。组件测试不证明 RoCE、HCCS、多 lane 或 FUSE 真挂载行为，这些需要独立的 Linux 真机运行证据。
 
 无 CANN 的 Linux 环境可以用 `cargo test --locked -p afs-transport --features hixl` 检查模块加载错误和软件路径。
 有 SDK 且已准备 CANN 运行库时，运行
@@ -1402,7 +1402,9 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 
 日志报告节点来源和首个接收槽的分配策略，不保证实际页落点。另用槽地址对应的 `/proc/<pid>/numa_maps` 核对页数；若 `/dev/davinci_manager` 映射未报告页数且 `move_pages` 查询返回 `-EFAULT`，将实际落点记为未知。
 
-写路径的硬件验收应分别在 HCCS 和 RoCE 双机上执行同一文件的顺序写、短写、追加、读回和 fsync。断链时检查目标槽隔离，Commit 回包丢失时以同一票据确认文件只追加一次。记录两端 SDK、设备型号、实际写入字节和读回摘要。
+读路径的真机验收应分别检查按需、不可变顺序快照及目录批读，确认 native `WRITE` 的发起端是 Home，并核对多 lane、EOF 及摘要。记录本轮是否启用快照、预读和目录批量。
+
+写路径的硬件验收应分别在 HCCS 和 RoCE 双机上执行同一文件的顺序写、短写、追加、读回和 fsync。断链时检查仍可能被访问的槽是否隔离。注入 Home 控制回复丢失，用同一操作 ID 重试并确认文件只追加一次。记录两端 SDK、设备型号、实际写入字节和读回摘要。
 
 **A3 FabricMem 双机验证**
 

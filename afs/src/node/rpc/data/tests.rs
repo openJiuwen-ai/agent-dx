@@ -345,6 +345,51 @@ async fn owner_files_attr_dir_and_fsync_rpcs_are_registered_but_not_faked() {
 }
 
 #[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn reverse_hixl_endpoint_rejects_connections_without_a_verified_node_id() {
+    use afs_protocol::node_data::OwnerNegotiateHixlRequest;
+    use afs_transport::grpc::{SecurityManager, TlsConfig};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // An allowed test RPC identity is not the IP-bound identity of an accepted cluster node.
+    let incoming = SecurityManager::new(TlsConfig::Disabled)
+        .unwrap()
+        .incoming(TcpListenerStream::new(listener))
+        .unwrap();
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(make_owner_files_server_with_handler(
+                Arc::new(CaptureOwnerNamespaceHandler::default()),
+                Arc::new(AllowOwnerTestPeer),
+            ))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let mut client = OwnerFilesClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
+    for endpoint in [
+        "127.0.0.1:23456",
+        "[::ffff:127.0.0.1]:23456",
+        "192.0.2.1:23456",
+        "127.0.0.1:0",
+    ] {
+        let err = client
+            .negotiate_hixl(OwnerNegotiateHixlRequest {
+                client_engine_id: endpoint.into(),
+                reverse_reads: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+    server.abort();
+}
+
+#[cfg(feature = "ownerfs")]
 struct AllowOwnerTestPeer;
 
 #[cfg(feature = "ownerfs")]
