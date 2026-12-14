@@ -56,25 +56,23 @@ mod tests {
         )
         .await
         .unwrap();
-        let heartbeat = |id: &str, heartbeat_sequence| {
-            node_request(
-                id,
-                pb::RegisterNodeRequest {
-                    heartbeat_sequence,
-                    ..report(id)
-                },
-            )
+        let heartbeat = |id: &str, sequence, disk_bytes| {
+            let mut request = report(id);
+            request.heartbeat_sequence = sequence;
+            request.capacity.as_mut().unwrap().disk_bytes = disk_bytes;
+            node_request(id, request)
         };
-        rpc.register_node(heartbeat("peer", 2)).await.unwrap();
+        rpc.register_node(heartbeat("peer", 2, 0)).await.unwrap();
         let generation = rpc.0.state.lock().await.recovery_generation;
         let prepare = json!({"owner":"owner","node_id":"node","pod_uid":"pod"});
         // Hold the committed prepare reply while a peer or the target heartbeats.
-        for (request, sequence) in [
+        for (request, sequence, disk_bytes) in [
             (
                 json!({"owner":"peer-owner","node_id":"peer","pod_uid":"peer-pod"}),
                 2,
+                55_039_254_528,
             ),
-            (prepare.clone(), 3),
+            (prepare.clone(), 3, 55_039_045_632),
         ] {
             proxy.hold_matching_response(b"local owner_node=");
             let pending = rpc.process_maintenance_http(
@@ -86,7 +84,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(2), proxy.gate.reached.notified())
                     .await
                     .unwrap();
-                rpc.register_node(heartbeat("node", sequence))
+                rpc.register_node(heartbeat("node", sequence, disk_bytes))
                     .await
                     .unwrap();
                 proxy.release();
@@ -99,6 +97,7 @@ mod tests {
             assert!(state.healthy().is_ok());
             let current = &state.nodes["node"];
             assert_eq!(current.session.as_ref().unwrap().sequence, sequence);
+            assert_eq!(current.node.capacity.disk_bytes, disk_bytes);
             assert_eq!(session.observed_node("node").as_ref(), Some(current));
         }
         let node = Node::try_from(report("node")).unwrap();
@@ -737,6 +736,8 @@ impl MaintenanceWrite {
                             && now.sequence > before.sequence =>
                     {
                         before.sequence = now.sequence;
+                        // Capacity is sampled with each heartbeat, including free disk space.
+                        snapshot.node.capacity = live.node.capacity;
                         if snapshot.process_maintenance.is_none()
                             && live.process_maintenance == node.process_maintenance
                         {
@@ -745,8 +746,11 @@ impl MaintenanceWrite {
                                 .clone_from(&node.process_maintenance);
                             snapshot.node.available = node.node.available;
                         }
-                        refresh = now.sequence > saved.sequence;
-                        saved.sequence = saved.sequence.max(now.sequence);
+                        if now.sequence > saved.sequence {
+                            saved.sequence = now.sequence;
+                            node.node.capacity = live.node.capacity;
+                            refresh = true;
+                        }
                     }
                     _ => {}
                 }
