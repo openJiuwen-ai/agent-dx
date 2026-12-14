@@ -1244,6 +1244,13 @@ Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容�
 说明我们的号被人改过，失败关闭。代价是 Meta 记录已注销的 tombstone 不再清账，残留由运维
 `setquota -P <projid> 0 0` 清零。
 
+跨节点文件访问走 gRPC 时，只读 `O_DIRECT` 请求绕过访问节点的 OPEN 预读缓存。
+Home 默认清除只读句柄的 `O_DIRECT`，允许使用本地页缓存。远端 CREATE 首次打开和
+重开都按原始请求的访问模式处理。显式 HIXL 模式不支持 `O_DIRECT`。
+
+设置 `ownerfs_peer_forward_o_direct = true` 可恢复只读透传。可写句柄始终保留
+请求中的 `O_DIRECT`。实际直接 I/O 行为和对齐要求由底层文件系统决定。
+
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录
 的原子判空是唯一的决策点：非空返回 `ENOTEMPTY`，已封闭的准入会恢复、已卸载的 egress bind

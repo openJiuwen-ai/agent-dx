@@ -1,6 +1,9 @@
 use super::*;
 use crate::{Durability, Readiness, Routes, RuntimeDriver, StateSink};
-use adx_core::{EnvironmentRecord, EnvironmentSpec, Resources};
+use adx_core::{
+    scheduling::{Device, DeviceAllocation, DeviceKind, DeviceRequest},
+    EnvironmentRecord, EnvironmentSpec, Resources,
+};
 use async_trait::async_trait;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize},
@@ -61,12 +64,16 @@ impl StateSink for Hooks {
     }
 }
 fn node() -> (Adxlet, Arc<Hooks>) {
+    node_with_capacity(10000)
+}
+
+fn node_with_capacity(capacity: u64) -> (Adxlet, Arc<Hooks>) {
     let h = Arc::new(Hooks::default());
     let n = Adxlet::new("n".into(), h.clone(), h.clone(), h.clone(), h.clone());
     n.update_capacity(
         Resources {
-            cpu_millis: 10000,
-            memory_bytes: 10000,
+            cpu_millis: capacity,
+            memory_bytes: capacity,
             disk_bytes: 0,
         },
         Duration::from_secs(3600),
@@ -83,6 +90,31 @@ fn record(i: usize, running: bool) -> EnvironmentRecord {
         "restart_attempts":0,"restart_pending":false,"execution_artifacts":[]
     })).unwrap()
 }
+
+fn card() -> Device {
+    Device {
+        kind: DeviceKind::Gpu,
+        id: 0,
+        model: "card".into(),
+        healthy: true,
+    }
+}
+
+fn gpu_record(i: usize, card: &Device) -> EnvironmentRecord {
+    let mut r = record(i, true);
+    r.spec.scheduling.devices.push(DeviceRequest {
+        kind: card.kind,
+        model: None,
+        count: 1,
+    });
+    r.assignment.devices.push(DeviceAllocation {
+        kind: card.kind,
+        id: card.id,
+        model: card.model.clone(),
+    });
+    r
+}
+
 fn incoming(
     records: &[EnvironmentRecord],
     directory: u64,
@@ -688,20 +720,10 @@ async fn one_adoption_conflict_keeps_peer_admission_and_retries_the_object() {
 
 #[tokio::test]
 async fn audit_reservation_failure_rolls_back_scalar_and_preserves_device_ownership() {
-    use adx_core::scheduling::{DeviceAllocation, DeviceKind, DeviceRequest};
     let (n, _) = node();
-    let mut owned = record(0, true);
-    let device = DeviceAllocation {
-        id: 0,
-        kind: DeviceKind::Gpu,
-        model: "test-gpu".into(),
-    };
-    owned.spec.scheduling.devices = vec![DeviceRequest {
-        kind: DeviceKind::Gpu,
-        model: Some("test-gpu".into()),
-        count: 1,
-    }];
-    owned.assignment.devices = vec![device.clone()];
+    let mut owned = gpu_record(0, &card());
+    let device = owned.assignment.devices[0].clone();
+    owned.spec.scheduling.devices[0].model = Some(device.model.clone());
     n.reconcile(vec![owned.clone()]).await.unwrap();
     let handle = n
         .environment(owned.spec.clone(), owned.assignment.clone())
@@ -792,3 +814,6 @@ async fn failed_live_comparison_retries_selected_ids_without_a_new_version() {
     let state = n.live_reconciliation.lock().await;
     assert_eq!(state.received, state.applied);
 }
+
+#[path = "ledger_tests.rs"]
+mod ledger_tests;

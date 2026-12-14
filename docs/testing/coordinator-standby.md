@@ -73,10 +73,64 @@ Kubernetes deployment. The current control-rpc runner deliberately skips
 because that fixture assumes a 300ms Redis budget. Report this separately;
 a green runner is not evidence for that skipped case.
 
-The target distribution matters: a single node with 100,000 allocations hits
-the existing per-record resource-map copy in `ShardScheduler::restore`. That
-skewed recovery needs a separate performance fix/acceptance; the 1,000-node
-result does not establish a bound for it.
+## Resource accounting at 100,000 allocations (tasks 12 and 11)
+
+Coordinator restores scalar and device ownership for one ID at a time.
+A full rebuild still validates every record and reconstructs placements.
+The following probes isolate this work from Redis and process startup.
+Run both distributions on the combined commit. Set a fresh target and the
+same build profile on both sides of a comparison.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/out/scale-plan/12/target"
+export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_PROFILE_DEV_DEBUG=0
+for gpu in 0 1; do
+  export ADX_LEDGER_GPU="$gpu"
+  for shape in 1000x100 1x100 1x1000 1x10000 1x100000; do
+    for mode in shard full single; do
+      if [ "$shape" = 1000x100 ] && [ "$mode" = single ]; then continue; fi
+      ADX_LEDGER_NODES="${shape%x*}" ADX_LEDGER_HELD="${shape#*x}" \
+        ADX_LEDGER_MODE="$mode" cargo test --locked -p adx-coordinator --lib \
+        -j 2 ledger_tests::ledger_scale -- --ignored --nocapture --test-threads=2
+    done
+  done
+  for held in 100 1000 10000; do
+    ADX_LEDGER_HELD="$held" cargo test --locked -p adxlet --lib \
+      -j 2 ledger_tests::ledger_scale -- --ignored --nocapture --test-threads=2
+  done
+done
+unset ADX_LEDGER_GPU
+```
+
+The Coordinator fixture uses one shard, a session per node and pending
+assignments with resources held. With GPUs enabled, each node has two cards
+and its first assignment holds one. The probe verifies every assignment,
+generation, device owner, remaining inventory and resource totals. `shard`
+times registration on pre-registered nodes. `full` times `Coordinator::restore`
+including validation and snapshot reconstruction. Both exclude fixture setup.
+`single` preloads the node accounting directly and measures a local candidate,
+a confirmed claim and Central submit plus schedule. It omits prior placements
+from the scheduling snapshot. Use the single-node shapes for this comparison.
+
+The adxlet probe preloads scalar reservations with empty device entries. The
+measured operation requests one card when GPUs are enabled. It measures lock
+acquisition, reserve and release inside the admission lock, hold adoption and
+restoration with an explicit runtime ID. Each single-operation probe prints
+21 samples in nanoseconds. Discard the first as warmup. The default ignored
+test invocation uses 100 reservations on one node without GPUs.
+
+On one Apple M5 host (Rust 1.95 test profile, debug info disabled), three
+runs with allocation counting and sampled lock timing gave the following
+medians for the fixture without GPUs. At 1,000 nodes × 100 reservations, shard
+registration took 403 ms and full recovery took 928 ms, down from 1,499 ms
+and 2,013 ms on `091fcba8`. For one node × 100,000, registration took 669 ms
+and full recovery took 1,284 ms. Each corresponding baseline run stopped
+at 45 seconds with at least 23,000 entries processed. There is no completed
+baseline time for that shape. The commands above omit the timing instrumentation
+inside the resource lock and the allocation counter.
+
+These in-memory cases do not establish a takeover SLO. Use the Redis and
+process tests above for separate evidence of authoritative recovery.
 
 Task 11 should run these commands again against the combined commits,
 especially `run_primary`, `RedisStore::begin_leased`, maintenance index reconstruction and standby configuration wiring.

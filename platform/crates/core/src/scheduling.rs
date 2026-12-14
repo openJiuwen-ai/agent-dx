@@ -378,7 +378,7 @@ pub fn validate_device_assignment(
     }
     Ok(())
 }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct DeviceLedger {
     inventory: Vec<Device>,
     held: BTreeMap<String, Vec<DeviceAllocation>>,
@@ -406,30 +406,52 @@ impl DeviceLedger {
             .cloned()
             .collect()
     }
-    pub fn reserve(
-        &mut self,
-        id: &str,
+    /// The target ID alone suffices to distinguish a replay from a new reservation.
+    pub fn held(&self, id: &str) -> Option<&[DeviceAllocation]> {
+        self.held.get(id).map(Vec::as_slice)
+    }
+
+    /// Validate an assignment against a consistent view of free cards and this
+    /// ID's existing allocation. Returns the same errors as reserve.
+    pub fn check_reservation(
         requests: &[DeviceRequest],
         allocated: &[DeviceAllocation],
+        existing: Option<&[DeviceAllocation]>,
+        available: &[Device],
     ) -> Result<()> {
         validate_device_assignment(requests, allocated)?;
-        if let Some(existing) = self.held.get(id) {
+        if let Some(existing) = existing {
             return if existing == allocated {
                 Ok(())
             } else {
                 Err(Error::Conflict)
             };
         }
-        let available = if allocated.is_empty() {
-            Vec::new()
-        } else {
-            self.available()
-        };
         if allocated.iter().any(|a| {
             !available
                 .iter()
-                .any(|d| d.id == a.id && d.kind == a.kind && d.model == a.model)
+                .any(|d| d.healthy && d.id == a.id && d.kind == a.kind && d.model == a.model)
         }) {
+            return Err(Error::NoCapacity);
+        }
+        Ok(())
+    }
+
+    pub fn reserve(
+        &mut self,
+        id: &str,
+        requests: &[DeviceRequest],
+        allocated: &[DeviceAllocation],
+    ) -> Result<()> {
+        let existing = self.held(id);
+        Self::check_reservation(requests, allocated, existing, &self.inventory)?;
+        if existing.is_some() {
+            return Ok(());
+        }
+        if allocated
+            .iter()
+            .any(|d| self.busy.contains_key(&(d.kind, d.id)))
+        {
             return Err(Error::NoCapacity);
         }
         self.busy
@@ -437,6 +459,19 @@ impl DeviceLedger {
         self.held.insert(id.into(), allocated.to_vec());
         Ok(())
     }
+    // The physical cards stay busy. Only the per-owner entry moves.
+    pub(super) fn transfer(&mut self, from: &str, to: &str) -> Result<()> {
+        let source = self.held.get(from).ok_or(Error::NotFound)?;
+        if self.held.get(to).is_some_and(|old| old != source) {
+            return Err(Error::Conflict);
+        }
+        if from != to {
+            let cards = self.held.remove(from).ok_or(Error::NotFound)?;
+            self.held.insert(to.into(), cards);
+        }
+        Ok(())
+    }
+
     pub fn release(&mut self, id: &str) -> Result<()> {
         let allocated = self.held.remove(id).ok_or(Error::NotFound)?;
         for d in allocated {
@@ -511,9 +546,22 @@ mod tests {
         }];
         let allocated = select_devices(&requests, &cards).unwrap();
         let mut ledger = DeviceLedger::default();
+        let mut unhealthy = cards.clone();
+        unhealthy[0].healthy = false;
+        ledger.update(unhealthy.clone()).unwrap();
+        assert_eq!(
+            ledger.reserve("a", &requests, &allocated),
+            Err(Error::NoCapacity)
+        );
+        assert!(ledger.held("a").is_none());
         ledger.update(cards.clone()).unwrap();
         ledger.reserve("a", &requests, &allocated).unwrap();
-        assert!(ledger.reserve("b", &requests, &allocated).is_err());
+        assert_eq!(
+            ledger.reserve("b", &requests, &allocated),
+            Err(Error::NoCapacity)
+        );
+        ledger.update(unhealthy).unwrap();
+        ledger.reserve("a", &requests, &allocated).unwrap();
         ledger.update(vec![]).unwrap();
         ledger.update(cards).unwrap();
         assert!(ledger.available().is_empty());

@@ -22,6 +22,13 @@ struct StoredControl {
     may_have_executed: bool,
 }
 
+impl StoredControl {
+    fn needs_effect_record(&self) -> bool {
+        (self.bootstrap_isolated || self.control.as_ref().is_some_and(|c| c.phase != "released"))
+            && !self.may_have_executed
+    }
+}
+
 pub struct UpgradeGate {
     session: String,
     observed_pod_uid: String,
@@ -245,6 +252,18 @@ impl UpgradeGate {
         self.record_action_locked(&mut state, id, generation, action, None)
     }
 
+    /// Keep isolation from taking effect between the final check and publishing a hold.
+    /// A new upgrade task may also have reset the durable marker while admission waited.
+    pub(crate) fn guard_local_create(&self, id: &str) -> Result<impl Drop + '_> {
+        let state = self.lock()?;
+        if !self.allowed(&state, id, 0, "create", None) || state.needs_effect_record() {
+            return Err(Error::Unavailable(
+                "node upgrade execution admission is closed".into(),
+            ));
+        }
+        Ok(state)
+    }
+
     /// Terminal records may be adopted for query/deletion, without opening execution.
     pub(crate) fn record_cleanup(&self) -> Result<()> {
         let mut state = self.lock()?;
@@ -277,13 +296,7 @@ impl UpgradeGate {
     }
 
     fn record_effect(&self, state: &mut StoredControl) -> Result<()> {
-        if (state.bootstrap_isolated
-            || state
-                .control
-                .as_ref()
-                .is_some_and(|c| c.phase != "released"))
-            && !state.may_have_executed
-        {
+        if state.needs_effect_record() {
             let mut next = state.clone();
             next.may_have_executed = true;
             self.persist(&next)?;
