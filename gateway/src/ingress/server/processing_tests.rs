@@ -47,6 +47,7 @@ async fn request(ingress: Arc<Ingress>, headers: &str) -> String {
     send_request(ingress, &format!("POST /direct/environment/invoke HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\nX-ADX-Request-ID: stable-request\r\n{headers}\r\n{{}}")).await
 }
 
+#[cfg(feature = "mock-e2e")]
 async fn download_request(ingress: Arc<Ingress>, query: &str, headers: &str) -> String {
     send_request(ingress, &format!("GET /direct/environment/download?path=/fixture.bin{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nRange: bytes=5-\r\nX-ADX-Request-ID: stable-request\r\n{headers}\r\n")).await
 }
@@ -189,6 +190,9 @@ async fn running_backend(
 }
 
 #[cfg(feature = "mock-e2e")]
+const DISCONNECT_AFTER_POST: u8 = 10;
+
+#[cfg(feature = "mock-e2e")]
 async fn running_backend_with_connect_timeout(
     mode: u8,
     connect_timeout: std::time::Duration,
@@ -238,6 +242,18 @@ async fn running_backend_with_connect_timeout(
             assert_eq!(&body, b"{}");
         }
         executions.fetch_add(1, Ordering::SeqCst);
+        if mode == DISCONNECT_AFTER_POST {
+            // Lose the response after consuming the POST body. Leave the listener
+            // alive long enough to detect an unsafe second business attempt.
+            drop(stream);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(300), backend.accept())
+                    .await
+                    .is_err(),
+                "Ingress replayed a POST after its body was consumed"
+            );
+            return;
+        }
         if mode == 1 {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
@@ -260,8 +276,6 @@ async fn running_backend_with_connect_timeout(
                 body.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();
-            return;
-        } else if mode == 10 {
             return;
         }
         if (3..=5).contains(&mode) {
@@ -392,7 +406,7 @@ async fn relay_connect_timeout_proves_only_native_direct_invoke_was_not_forwarde
 #[cfg(feature = "mock-e2e")]
 #[tokio::test]
 async fn direct_invoke_never_attests_a_guest_504_or_a_disconnect_after_forwarding() {
-    for (mode, status) in [(9, "HTTP/1.1 504"), (10, "HTTP/1.1 502")] {
+    for (mode, status) in [(9, "HTTP/1.1 504"), (DISCONNECT_AFTER_POST, "HTTP/1.1 502")] {
         let (ingress, tasks, count) = running_backend(mode).await;
         let response = request(ingress, "").await;
         assert!(response.starts_with(status), "{response}");
@@ -414,6 +428,20 @@ async fn processing_timeout_after_forwarding_is_never_reported_as_resuming() {
     assert!(response.contains("\"retry\":\"never\""), "{response}");
     assert!(!response.contains("ENV_RESUMING"), "{response}");
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[cfg(feature = "mock-e2e")]
+#[tokio::test]
+async fn lost_post_response_after_connect_admission_is_never_replayed() {
+    let (ingress, mut tasks, count) = running_backend(DISCONNECT_AFTER_POST).await;
+    let response = request(ingress, "").await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let backend = tasks.remove(0);
+    backend.await.unwrap();
     for task in tasks {
         task.abort();
     }

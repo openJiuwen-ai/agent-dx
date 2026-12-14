@@ -9,6 +9,104 @@ const INTERVAL: Duration = Duration::from_millis(60);
 const PONG_TIMEOUT: Duration = Duration::from_millis(60);
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[tokio::test]
+async fn drain_notification_survives_subscription_and_handshake_races() {
+    for timing in 0..3 {
+        for _ in 0..16 {
+            let node = gateway();
+            let (mut client, server_io) = tokio::io::duplex(65536);
+            if timing == 0 {
+                node.start_drain();
+            }
+            let serving = tokio::spawn({
+                let node = node.clone();
+                async move { node.serve_h2(server_io).await }
+            });
+            if timing == 1 {
+                tokio::task::yield_now().await;
+                node.start_drain();
+            }
+            client
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                .await
+                .unwrap();
+            client
+                .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            timeout(Duration::from_millis(500), async {
+                loop {
+                    let mut header = [0; 9];
+                    client.read_exact(&mut header).await.unwrap();
+                    let length = (usize::from(header[0]) << 16)
+                        | (usize::from(header[1]) << 8)
+                        | usize::from(header[2]);
+                    let mut payload = vec![0; length];
+                    client.read_exact(&mut payload).await.unwrap();
+                    if header[3] == 4 && header[4] == 0 {
+                        client
+                            .write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0])
+                            .await
+                            .unwrap();
+                        if timing == 2 {
+                            node.start_drain();
+                        }
+                    }
+                    if header[3] == 7 {
+                        // GOAWAY, observed on the wire.
+                        assert!(payload.len() >= 8);
+                        assert_eq!(&payload[4..8], &[0; 4]); // NO_ERROR
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("drain missed GOAWAY notification");
+            // Close the test peer only after observing GOAWAY. A subsequent
+            // BrokenPipe at the server is an expected peer-close outcome.
+            drop(client);
+            let _ = timeout(TEST_TIMEOUT, serving).await.unwrap().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn draining_connect_response_has_explicit_header() {
+    let node = gateway();
+    node.start_drain();
+    let (client_io, server_io) = tokio::io::duplex(65536);
+    let server = tokio::spawn(async move {
+        let mut connection = h2::server::handshake(server_io).await.unwrap();
+        let (_lifetime, closed) = watch::channel(());
+        let (request, response) = connection.accept().await.unwrap().unwrap();
+        node.handle(request, response, closed).await;
+        while connection.accept().await.is_some() {}
+    });
+    let (mut sender, driver) = h2::client::handshake(client_io).await.unwrap();
+    let driver = tokio::spawn(driver);
+    let (response, _) = sender
+        .send_request(
+            Request::builder()
+                .method("CONNECT")
+                .uri("node:8443")
+                .body(())
+                .unwrap(),
+            true,
+        )
+        .unwrap();
+    let response = timeout(TEST_TIMEOUT, response).await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["x-adx-relay-draining"], "1");
+    drop(response);
+    drop(sender);
+    timeout(TEST_TIMEOUT, driver)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+}
+
 struct Link {
     client: h2::client::SendRequest<Bytes>,
     node_task: JoinHandle<Result<(), h2::Error>>,

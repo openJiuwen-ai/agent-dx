@@ -4,13 +4,55 @@ use crate::storage::{ScopedRetirement, UpgradeNode, UpgradeOperation, UpgradeTas
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-enum MigrationStep {
+pub(super) type PauseFlights = StdMutex<BTreeMap<(String, String), watch::Receiver<bool>>>;
+
+/// Tracks the source RPC until its result is published under upgrade_lock.
+/// Dropping a request must release its registration too, even without a reply.
+struct SourcePause<'a> {
+    flights: &'a PauseFlights,
+    key: (String, String),
+    completed: watch::Sender<bool>,
+}
+
+impl<'a> SourcePause<'a> {
+    fn register(flights: &'a PauseFlights, key: (String, String)) -> Result<Self> {
+        let mut pending = flights
+            .lock()
+            .map_err(|_| Error::Unavailable("upgrade pause registry unavailable".into()))?;
+        if pending.contains_key(&key) {
+            return Err(Error::Unavailable("source pause in progress".into()));
+        }
+        let (completed, completion) = watch::channel(false);
+        pending.insert(key.clone(), completion);
+        Ok(Self {
+            flights,
+            key,
+            completed,
+        })
+    }
+}
+
+impl Drop for SourcePause<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.flights.lock() {
+            pending.remove(&self.key);
+        }
+        self.completed.send_replace(true);
+    }
+}
+
+enum MigrationStep<'a> {
     Finished(Value),
-    Deferred(Box<(UpgradeTask, String, UpgradeOperation)>),
+    Deferred(
+        Box<(UpgradeTask, String, UpgradeOperation)>,
+        tokio::sync::MutexGuard<'a, ()>,
+    ),
 }
 
 #[derive(Deserialize)]
 struct Begin {
+    #[serde(default)]
+    disconnect_streams_after_seconds: Option<u64>,
     task_id: String,
     epoch: u64,
     namespace: String,
@@ -246,6 +288,7 @@ fn require_verified_node(node: &StoredNode, inspection: &pb::NodeUpgradeInspecti
 
 fn evidence(i: &pb::NodeUpgradeInspection, node: Option<&UpgradeNode>, id: &str) -> Value {
     json!({"task_id":i.task_id,"epoch":i.epoch,"node_id":id,
+        "observed_pod_uid":i.observed_pod_uid,
         "node_session_id":i.node_session_id,"pod_uid":node.map(|n| &n.pod_uid),"revision":i.revision,
         "phase":if i.phase=="quiescing" {"Quiescing"} else {i.phase.as_str()},
         "controllers":i.controllers,"holds":i.holds,"backends":i.backends,
@@ -280,6 +323,7 @@ impl CoordinatorRpc {
     async fn upgrade_node_client(
         &self,
         node: &StoredNode,
+        timeout_seconds: u64,
     ) -> Result<pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>> {
         let channel = self
             .0
@@ -287,7 +331,7 @@ impl CoordinatorRpc {
             .endpoint(&node.address)
             .map_err(|_| Error::Conflict)?
             .connect_timeout(self.0.timeout)
-            .timeout(Duration::from_secs(600))
+            .timeout(Duration::from_secs(timeout_seconds))
             .connect()
             .await
             .map_err(|_| {
@@ -302,11 +346,12 @@ impl CoordinatorRpc {
         &self,
         node: &StoredNode,
         environment: &str,
+        timeout_seconds: u64,
     ) -> Result<(
         pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
         pb::NodeUpgradeInspection,
     )> {
-        let mut client = self.upgrade_node_client(node).await?;
+        let mut client = self.upgrade_node_client(node, timeout_seconds).await?;
         let session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
         let view = client
             .inspect_node_upgrade(pb::NodeUpgradeInspectRequest {
@@ -337,7 +382,7 @@ impl CoordinatorRpc {
             .get(&operation.target_node_id)
             .ok_or(Error::Conflict)?;
         tokio::time::timeout(self.0.timeout, async {
-            let mut client = match self.upgrade_node_client(target).await {
+            let mut client = match self.upgrade_node_client(target, 600).await {
                 Ok(client) => client,
                 Err(Error::Unavailable(_)) => return Ok(false),
                 Err(error) => return Err(error),
@@ -379,7 +424,7 @@ impl CoordinatorRpc {
         node: &StoredNode,
         environment: &str,
     ) -> Result<pb::NodeUpgradeInspection> {
-        Ok(self.checked_node(node, environment).await?.1)
+        Ok(self.checked_node(node, environment, 600).await?.1)
     }
 
     async fn upgrade_node(&self, id: &str) -> Result<StoredNode> {
@@ -424,7 +469,7 @@ impl CoordinatorRpc {
     ) -> Result<pb::NodeUpgradeInspection> {
         let saved = self.upgrade_node(id).await?;
         // Compatibility must be confirmed before persisting any control intent.
-        let (mut client, _) = self.checked_node(&saved, "").await?;
+        let (mut client, _) = self.checked_node(&saved, "", 600).await?;
         let current = saved.session.as_ref().ok_or(Error::Conflict)?;
         let session = current.id.clone();
         let entry = task.nodes.get_mut(id).ok_or(Error::Conflict)?;
@@ -551,7 +596,7 @@ impl CoordinatorRpc {
                     "Coordinator handover in progress; operation not accepted".into(),
                 ));
             }
-            let _owner = self.0.upgrade_lock.lock().await;
+            let owner = self.0.upgrade_lock.lock().await;
             if suffix == "tasks" {
                 return self.begin_upgrade(parse(body)?).await;
             }
@@ -640,7 +685,7 @@ impl CoordinatorRpc {
             {
                 return Err(Error::Conflict);
             }
-            self.upgrade_action(task, request, action).await
+            self.upgrade_action(task, request, action, owner).await
         })
     }
 
@@ -649,13 +694,18 @@ impl CoordinatorRpc {
         mut task: UpgradeTask,
         request: Action,
         action: &'a str,
+        owner: tokio::sync::MutexGuard<'a, ()>,
     ) -> RpcFuture<'a, Value> {
         // Select the workflow before constructing the other action branches.
-        // Migration must not poll below their large debug dispatch frame.
+        // Migration and freeze must not poll below their large debug dispatch frame.
         if action == "migrate" {
-            return self.migrate_upgrade(task, request);
+            return self.migrate_upgrade(task, request, owner);
+        }
+        if action == "abort" && request.stage == "freeze" {
+            return self.freeze_upgrade(task, owner);
         }
         Box::pin(async move {
+            let _owner = owner;
             match action {
                 "retire-node" => self.retire_scoped_node(&mut task, &request).await?,
                 "enroll-node" => self.enroll_scoped_node(&mut task, &request).await?,
@@ -916,21 +966,6 @@ impl CoordinatorRpc {
                     }
                     task = self.finish_upgrade(task, "Completed").await?;
                 }
-                "abort" if request.stage == "freeze" => {
-                    task.phase = "Aborting".into();
-                    task = self.save_task(task).await?;
-                    let deferring: Vec<_> = task
-                        .operations
-                        .iter()
-                        .filter(|(_, op)| op.phase == "Deferring")
-                        .map(|(id, op)| (id.clone(), op.clone()))
-                        .collect();
-                    for (id, op) in deferring {
-                        self.finish_migration_deferral(&mut task, &id, &op, None)
-                            .await?;
-                    }
-                    self.cancel_prepared_operations(&mut task).await?;
-                }
                 "abort" if request.stage == "restore-original" => {
                     return self.restore_original(task, &request).await;
                 }
@@ -958,7 +993,7 @@ impl CoordinatorRpc {
     async fn rebind_node_session(&self, task: &mut UpgradeTask, request: &Action) -> Result<()> {
         let id = &request.node_id;
         let current = self.upgrade_node(id).await?;
-        let (mut client, view) = self.checked_node(&current, "").await?;
+        let (mut client, view) = self.checked_node(&current, "", 600).await?;
         let needs_control = session_rebind_needed(task, request, &current, &view)?;
         let binding = task.nodes.get(id).ok_or(Error::Conflict)?;
         let phase = if binding.v1 && binding.phase == "pending" {
@@ -1105,6 +1140,68 @@ impl CoordinatorRpc {
         Ok(())
     }
 
+    fn freeze_upgrade<'a>(
+        &'a self,
+        mut task: UpgradeTask,
+        mut owner: tokio::sync::MutexGuard<'a, ()>,
+    ) -> RpcFuture<'a, Value> {
+        // Keep this RPC workflow off the management dispatch future's frame.
+        Box::pin(async move {
+            task.phase = "Aborting".into();
+            task = self.save_task(task).await?;
+            let deferring: Vec<_> = task
+                .operations
+                .iter()
+                .filter(|(_, op)| op.phase == "Deferring")
+                .map(|(id, op)| (id.clone(), op.clone()))
+                .collect();
+            for (id, op) in deferring {
+                self.finish_migration_deferral(&mut task, &id, &op, None)
+                    .await?;
+            }
+            self.revoke_prepared_pauses(&mut task).await?;
+            let flights: Vec<_> = self
+                .0
+                .upgrade_pauses
+                .lock()
+                .map_err(|_| Error::Unavailable("upgrade pause registry unavailable".into()))?
+                .iter()
+                .filter(|((id, _), _)| id == &task.task_id)
+                .map(|(_, completion)| completion.clone())
+                .collect();
+            if !flights.is_empty() {
+                // Node control fences queued/accepted Pause even after a lost RPC.
+                // Let surviving migrate requests publish their final source record
+                // before cancellation inspects it, without deadlocking on this lock.
+                drop(owner);
+                let settled = tokio::time::timeout(Duration::from_secs(10), async {
+                    for mut completion in flights {
+                        let _ = completion.wait_for(|done| *done).await;
+                    }
+                })
+                .await;
+                owner = self.0.upgrade_lock.lock().await;
+                let fresh = self
+                    .upgrade_session()
+                    .await
+                    .upgrade_task()
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                fresh.fence(&task.task_id, task.epoch)?;
+                task = fresh;
+                if task.phase != "Aborting" {
+                    return Err(Error::Conflict);
+                }
+                settled.map_err(|_| {
+                    Error::Unavailable("source pause settlement pending; retry abort freeze".into())
+                })?;
+            }
+            let _owner = owner;
+            self.cancel_prepared_operations(&mut task).await?;
+            serde_json::to_value(task).map_err(|_| Error::Conflict)
+        })
+    }
+
     async fn observe_upgrade_operations(&self, task: &mut UpgradeTask) -> Result<()> {
         let session = self.upgrade_session().await;
         let mut changed = false;
@@ -1244,7 +1341,7 @@ impl CoordinatorRpc {
         self.save_task(task).await
     }
 
-    async fn cancel_prepared_operations(&self, task: &mut UpgradeTask) -> Result<()> {
+    async fn revoke_prepared_pauses(&self, task: &mut UpgradeTask) -> Result<()> {
         if task.phase != "Aborting" {
             return Err(Error::Conflict);
         }
@@ -1306,10 +1403,31 @@ impl CoordinatorRpc {
                 .collect();
             // Close delayed/queued task Pause calls while admitted work settles.
             // Routes remain available for a successful rollback on this source.
-            if !grants.is_empty() {
+            // Evacuating also waits for accepted execution leases on adxlet.
+            // This barrier covers a checkpoint whose RPC waiter was dropped.
+            if !grants.is_empty() || pending.iter().any(|(_, op)| op.source_node_id == *id) {
                 self.control(task, id, "evacuating", grants).await?;
             }
         }
+        Ok(())
+    }
+
+    async fn cancel_prepared_operations(&self, task: &mut UpgradeTask) -> Result<()> {
+        if task.phase != "Aborting" {
+            return Err(Error::Conflict);
+        }
+        let session = self.upgrade_session().await;
+        let pending: Vec<_> = task
+            .operations
+            .iter()
+            .filter(|(_, op)| {
+                op.phase == "Prepared"
+                    && task.nodes.get(&op.source_node_id).is_some_and(|node| {
+                        matches!(node.phase.as_str(), "evacuating" | "draining")
+                    })
+            })
+            .map(|(id, op)| (id.clone(), op.clone()))
+            .collect();
         let mut changed = false;
         for (id, op) in pending {
             let stored = session.get(&op.environment_id).await?;
@@ -1360,7 +1478,7 @@ impl CoordinatorRpc {
             {
                 continue;
             }
-            let (mut client, view) = self.checked_node(&node, &op.environment_id).await?;
+            let (mut client, view) = self.checked_node(&node, &op.environment_id, 600).await?;
             if view.unknown
                 || view.task_id != task.task_id
                 || view.epoch != task.epoch
@@ -1426,6 +1544,14 @@ impl CoordinatorRpc {
         Ok(())
     }
     async fn begin_upgrade(&self, request: Begin) -> Result<Value> {
+        if request
+            .disconnect_streams_after_seconds
+            .is_some_and(|seconds| seconds > 3600)
+        {
+            return Err(Error::Invalid(
+                "disconnect grace must be at most 3600 seconds".into(),
+            ));
+        }
         let session = self.upgrade_session().await;
         if let Some(old) = session
             .upgrade_task()
@@ -1440,6 +1566,7 @@ impl CoordinatorRpc {
                 || old.target_image != request.target_image
                 || old.scoped_registration != request.scoped_registration
                 || old.namespace != request.namespace
+                || old.disconnect_streams_after_seconds != request.disconnect_streams_after_seconds
             {
                 return Err(Error::Conflict);
             }
@@ -1483,6 +1610,7 @@ impl CoordinatorRpc {
             }
         }
         let task = UpgradeTask {
+            disconnect_streams_after_seconds: request.disconnect_streams_after_seconds,
             protocol_version: 3,
             task_id: request.task_id,
             epoch: request.epoch,
@@ -2212,7 +2340,7 @@ impl CoordinatorRpc {
     ) -> Result<()> {
         let binding = task.nodes.get(&source.node.id).ok_or(Error::Conflict)?;
         let expected = stored.result.as_ref().ok_or(Error::Conflict)?;
-        let (mut client, mut view) = self.checked_node(source, &stored.spec.id).await?;
+        let (mut client, mut view) = self.checked_node(source, &stored.spec.id, 600).await?;
         let reconciled = |view: &pb::NodeUpgradeInspection| -> Result<bool> {
             if view.unknown
                 || view.task_id != task.task_id
@@ -2241,7 +2369,7 @@ impl CoordinatorRpc {
         let deadline = tokio::time::Instant::now() + self.0.timeout.min(Duration::from_secs(3));
         wake_reconciliation(&mut client, &binding.node_session_id, false, deadline).await;
         while tokio::time::Instant::now() < deadline {
-            (_, view) = self.checked_node(source, &stored.spec.id).await?;
+            (_, view) = self.checked_node(source, &stored.spec.id, 600).await?;
             if reconciled(&view)? {
                 return Ok(());
             }
@@ -2440,9 +2568,21 @@ impl CoordinatorRpc {
         })
     }
 
+    // Keep deferral's large future off the pause/transfer poll frame, which also
+    // carries the source RPC result while reacquiring the upgrade lock.
+    fn finish_migration_deferral<'a>(
+        &'a self,
+        task: &'a mut UpgradeTask,
+        id: &'a str,
+        op: &'a UpgradeOperation,
+        requested_session: Option<&'a str>,
+    ) -> RpcFuture<'a, Value> {
+        Box::pin(self.finish_migration_deferral_inner(task, id, op, requested_session))
+    }
+
     // Deferring already fences transfer in Redis. Retire its queued claim
     // without releasing an original execution that was already restored.
-    async fn finish_migration_deferral(
+    async fn finish_migration_deferral_inner(
         &self,
         task: &mut UpgradeTask,
         id: &str,
@@ -2502,14 +2642,14 @@ impl CoordinatorRpc {
         if !source.routable || source.id != requested_session.unwrap_or(&binding.node_session_id) {
             return Err(Error::Conflict);
         }
-        let (mut client, mut view) = self.checked_node(&node, &op.environment_id).await?;
+        let (mut client, mut view) = self.checked_node(&node, &op.environment_id, 600).await?;
         let operation_id = format!("task:{}:{id}", task.task_id);
         if source.id != binding.node_session_id
             || (view.phase == "isolated" && task.has_rebound_source(&op.source_node_id))
         {
             self.rebind_deferral_source(task, op, &node, &stored, &view, &operation_id)
                 .await?;
-            (client, view) = self.checked_node(&node, &op.environment_id).await?;
+            (client, view) = self.checked_node(&node, &op.environment_id, 600).await?;
         }
         let rebound = task.has_rebound_source(&op.source_node_id);
         let ready = |view: &pb::NodeUpgradeInspection| {
@@ -2536,7 +2676,7 @@ impl CoordinatorRpc {
                     ));
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                (client, view) = self.checked_node(&node, &op.environment_id).await?;
+                (client, view) = self.checked_node(&node, &op.environment_id, 600).await?;
                 if ready(&view) {
                     break;
                 }
@@ -2784,7 +2924,7 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
-        let (mut client, view) = self.checked_node(&node, "").await?;
+        let (mut client, view) = self.checked_node(&node, "", 600).await?;
         if view.phase == "isolated" {
             self.apply_deferral_source_rebind(task, op, &node, &view)
                 .await?;
@@ -2808,7 +2948,12 @@ impl CoordinatorRpc {
         Ok(())
     }
 
-    fn migrate_upgrade(&self, mut task: UpgradeTask, r: Action) -> RpcFuture<'_, Value> {
+    fn migrate_upgrade<'a>(
+        &'a self,
+        mut task: UpgradeTask,
+        r: Action,
+        owner: tokio::sync::MutexGuard<'a, ()>,
+    ) -> RpcFuture<'a, Value> {
         Box::pin(async move {
             if r.environment_id.is_empty() {
                 return Err(Error::Invalid("environment_id required".into()));
@@ -2821,6 +2966,15 @@ impl CoordinatorRpc {
                     .is_none_or(|node| !node.v1 || node.migration_target)
             {
                 return Err(Error::Conflict);
+            }
+            if self
+                .0
+                .upgrade_pauses
+                .lock()
+                .map_err(|_| Error::Unavailable("upgrade pause registry unavailable".into()))?
+                .contains_key(&(task.task_id.clone(), r.operation_id.clone()))
+            {
+                return Err(Error::Unavailable("source pause in progress".into()));
             }
             let session = self.upgrade_session().await;
             // A Deferred receipt describes a settled attempt and also replays
@@ -3018,11 +3172,11 @@ impl CoordinatorRpc {
                 return Err(Error::Conflict);
             }
             match self
-                .continue_migration(task, r, session, stored, op, replaying)
+                .continue_migration((task, op), r, session, stored, replaying, owner)
                 .await?
             {
                 MigrationStep::Finished(value) => Ok(value),
-                MigrationStep::Deferred(pending) => {
+                MigrationStep::Deferred(pending, _owner) => {
                     let (mut task, id, op) = *pending;
                     self.finish_migration_deferral(&mut task, &id, &op, None)
                         .await
@@ -3033,19 +3187,19 @@ impl CoordinatorRpc {
 
     // Deferral replay commits the restored execution. Keep the separate
     // pause and transfer workflow off that nested RPC's poll stack.
-    fn continue_migration(
-        &self,
-        mut task: UpgradeTask,
+    fn continue_migration<'a>(
+        &'a self,
+        (mut task, mut op): (UpgradeTask, UpgradeOperation),
         r: Action,
         session: Session,
         mut stored: StoredEnvironment,
-        mut op: UpgradeOperation,
         replaying: bool,
-    ) -> RpcFuture<'_, MigrationStep> {
+        mut owner: tokio::sync::MutexGuard<'a, ()>,
+    ) -> RpcFuture<'a, MigrationStep<'a>> {
         Box::pin(async move {
             let scoped = !task.source_daemonset_uid.is_empty();
             if stored.assignment.node_id == op.source_node_id {
-                if task.phase != "Active" {
+                if task.phase != "Active" || op.phase != "Prepared" {
                     return Err(Error::Conflict);
                 }
                 let source_node = self.migration_source_node(&task, &r).await?;
@@ -3108,24 +3262,34 @@ impl CoordinatorRpc {
                         .map(MigrationStep::Finished);
                 }
                 if source.state == EnvironmentState::Running {
-                    let paused = self
-                        .checked_node(&source_node, "")
+                    let grace = task.disconnect_streams_after_seconds.unwrap_or(0);
+                    let mut client = self.checked_node(&source_node, "", 600 + grace).await?.0;
+                    let request = pb::PauseEnvironmentRequest {
+                        disconnect_streams_after_seconds: task.disconnect_streams_after_seconds,
+                        assignment: Some(stored.assignment.clone().try_into()?),
+                        caller: Some(pb::CallerContext {
+                            tenant_id: stored.spec.tenant_id.clone(),
+                            administrator: true,
+                        }),
+                        operation_id: format!("task:{}:{}", task.task_id, r.operation_id),
+                        expected_revision: op.source_revision,
+                        node_session_id: op.source_session_id.clone(),
+                        timeout_seconds: 300,
+                        retention: Some(adx_core::lifecycle::RetentionPolicy::Forever.into()),
+                    };
+                    let flight = SourcePause::register(
+                        &self.0.upgrade_pauses,
+                        (task.task_id.clone(), r.operation_id.clone()),
+                    )?;
+                    drop(owner);
+                    let paused = Box::pin(client.pause_environment(request)).await;
+                    owner = self.0.upgrade_lock.lock().await;
+                    // All task mutations after the unlocked RPC use Redis's
+                    // current task, including concurrent abort/control revisions.
+                    task = Box::pin(self.upgrade_session().await.upgrade_task())
                         .await?
-                        .0
-                        .pause_environment(pb::PauseEnvironmentRequest {
-                            assignment: Some(stored.assignment.clone().try_into()?),
-                            caller: Some(pb::CallerContext {
-                                tenant_id: stored.spec.tenant_id.clone(),
-                                administrator: true,
-                            }),
-                            operation_id: format!("task:{}:{}", task.task_id, r.operation_id),
-                            expected_revision: op.source_revision,
-                            node_session_id: op.source_session_id.clone(),
-                            timeout_seconds: 300,
-                            retention: Some(adx_core::lifecycle::RetentionPolicy::Forever.into()),
-                        })
-                        .await
-                        .map_err(adx_protocol::dependency_status);
+                        .ok_or(Error::NotFound)?;
+                    let paused = paused.map_err(adx_protocol::dependency_status);
                     let paused = match paused {
                         Ok(response) => response.into_inner(),
                         Err(Error::UnsupportedCapability(
@@ -3156,7 +3320,17 @@ impl CoordinatorRpc {
                         return Err(Error::Conflict);
                     }
                     self.commit(record, op.source_session_id.clone()).await?;
+                    // A successful pause still belongs in durable source state
+                    // after freeze; rollback must see it, never transfer it.
+                    task.fence(&r.task_id, r.epoch)?;
+                    if task.phase != "Active"
+                        || task.operations.get(&r.operation_id) != Some(&op)
+                        || op.phase != "Prepared"
+                    {
+                        return Err(Error::Conflict);
+                    }
                     stored = session.get(&r.environment_id).await?;
+                    drop(flight);
                 }
                 let paused = stored.result.as_ref().ok_or(Error::Conflict)?;
                 if paused.state != EnvironmentState::Paused || paused.resources_held {
@@ -3371,11 +3545,11 @@ impl CoordinatorRpc {
                     )
                     .await?;
                     drop(publication);
-                    return Ok(MigrationStep::Deferred(Box::new((
-                        task,
-                        r.operation_id,
-                        op,
-                    ))));
+                    // Keep the upgrade serialized until the caller finishes deferral.
+                    return Ok(MigrationStep::Deferred(
+                        Box::new((task, r.operation_id, op)),
+                        owner,
+                    ));
                 }
             }
             if !op.owns_transfer(&stored) {
@@ -3462,13 +3636,13 @@ impl CoordinatorRpc {
                 async {
                     match source {
                         Some(source) => self
-                            .checked_node(&source, &assignment.environment_id)
+                            .checked_node(&source, &assignment.environment_id, 600)
                             .await
                             .map(Some),
                         None => Ok(None),
                     }
                 },
-                self.checked_node(&target, &assignment.environment_id),
+                self.checked_node(&target, &assignment.environment_id, 600),
             )?;
             let source_ready = source.as_ref().is_none_or(|(_, view)| {
                 !view.unknown
@@ -3763,6 +3937,69 @@ pub(super) fn registration_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropped_source_pause_cleans_registration_and_notifies_late_waiters() {
+        let flights = PauseFlights::default();
+        let key = ("task".into(), "pause".into());
+        let flight = SourcePause::register(&flights, key.clone()).unwrap();
+        assert!(matches!(SourcePause::register(&flights, key.clone()),
+            Err(Error::Unavailable(message)) if message == "source pause in progress"));
+        let mut completion = flights.lock().unwrap()[&key].clone();
+        drop(flight);
+        // No lost notification if cancellation precedes the abort waiter.
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            completion.wait_for(|done| *done),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(flights.lock().unwrap().is_empty());
+        let retry = SourcePause::register(&flights, key).unwrap();
+        drop(retry);
+    }
+
+    #[tokio::test]
+    async fn cancelled_migrate_future_drops_source_pause_registration() {
+        let flights = Arc::new(PauseFlights::default());
+        let pending = flights.clone();
+        let (registered, registration) = oneshot::channel();
+        let request = tokio::spawn(async move {
+            let _flight = SourcePause::register(&pending, ("task".into(), "pause".into())).unwrap();
+            registered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        registration.await.unwrap();
+        let mut completion = flights.lock().unwrap().values().next().unwrap().clone();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        completion.wait_for(|done| *done).await.unwrap();
+        assert!(flights.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn evidence_reports_observed_pod_uid_independently_of_task_binding() {
+        let inspection = pb::NodeUpgradeInspection {
+            observed_pod_uid: "pod-current".into(),
+            ..Default::default()
+        };
+        let unbound = evidence(&inspection, None, "node");
+        assert_eq!(unbound["observed_pod_uid"], "pod-current");
+        assert!(unbound["pod_uid"].is_null());
+
+        let binding = UpgradeNode {
+            pod_uid: "pod-bound".into(),
+            ..Default::default()
+        };
+        let bound = evidence(&inspection, Some(&binding), "node");
+        assert_eq!(bound["observed_pod_uid"], "pod-current");
+        assert_eq!(bound["pod_uid"], "pod-bound");
+
+        let missing = evidence(&pb::NodeUpgradeInspection::default(), None, "node");
+        assert_eq!(missing.get("observed_pod_uid"), Some(&json!("")));
+        assert!(missing["pod_uid"].is_null());
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated Redis"]

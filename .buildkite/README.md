@@ -279,6 +279,10 @@ enabled. The Platform component runs the lease and standby groups explicitly
 with `--ignored --test-threads=1`, using the pinned Redis binary in its build
 image. Evidence is saved under `out/buildkite/logs/redis-lease-standby`.
 
+The shared fixture defaults to `redis-server` on `PATH`; setting
+`ADX_TEST_REDIS_SERVER` overrides that path, and a real Redis binary is still
+required.
+
 The complete Redis storage suite is available through
 `ADX_TEST_REDIS_SERVER=/path/to/redis-server python3 build/ci/run.py storage`.
 Buildkite retains the timing exclusions listed below.

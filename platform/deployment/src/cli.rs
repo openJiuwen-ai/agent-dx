@@ -46,6 +46,16 @@ pub enum Command {
     Run,
     /// Query the running deployment supervisor.
     Status,
+    /// Remove unused executable artifacts from the running supervisor's cache.
+    Artifacts {
+        #[command(subcommand)]
+        command: ArtifactsCommand,
+    },
+    /// Replace the local standalone adxlet through its running supervisor.
+    UpgradeAdxlet {
+        #[command(subcommand)]
+        command: crate::upgrade_adxlet::Command,
+    },
     /// Stop supervised services using the running supervisor's shutdown mode.
     Stop {
         /// Override the shutdown mode for this stop request only.
@@ -82,6 +92,14 @@ pub enum ConfigCommand {
     Dump,
 }
 
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum ArtifactsCommand {
+    Gc {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 impl Cli {
     pub async fn execute(self) -> Result<()> {
         let config_path = self.config;
@@ -101,6 +119,24 @@ impl Cli {
             }
             Command::Status => {
                 print_supervisor_response(&config_path, Request::Status).await?;
+            }
+            Command::Artifacts {
+                command: ArtifactsCommand::Gc { dry_run },
+            } => {
+                let deployment = load_deployment(&config_path)?;
+                let response = supervisor::request(
+                    &deployment.state_dir,
+                    Request::ArtifactsGc { dry_run },
+                    std::time::Duration::from_secs(120),
+                )
+                .await?;
+                println!("{response}");
+            }
+            Command::UpgradeAdxlet { command } => {
+                let deployment = load_deployment(&config_path)?;
+                let response =
+                    crate::upgrade_adxlet::request(&deployment.state_dir, command).await?;
+                println!("{response}");
             }
             Command::Stop { mode } => {
                 print_supervisor_response(&config_path, Request::Stop { mode }).await?;
@@ -192,4 +228,30 @@ fn load_deployment(path: &Path) -> Result<Deployment> {
         .into());
     }
     Deployment::load(path)
+}
+
+#[cfg(test)]
+mod artifact_cli_tests {
+    use super::*;
+    #[test]
+    fn sources_are_exclusive() {
+        assert!(Cli::try_parse_from(["adxctl", "artifacts", "gc", "--dry-run"]).is_ok());
+        let args = [
+            "adxctl",
+            "upgrade-adxlet",
+            "apply",
+            "--task-id",
+            "task",
+            "--attempt",
+            "1",
+            "--sha256",
+            &"AB".repeat(32),
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        let mut http = args.to_vec();
+        http.extend(["--binary-url", "http://example.test/artifact"]);
+        assert!(Cli::try_parse_from(http.clone()).is_ok());
+        http.extend(["--binary", "/tmp/binary"]);
+        assert!(Cli::try_parse_from(http).is_err());
+    }
 }

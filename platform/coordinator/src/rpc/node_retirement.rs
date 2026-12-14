@@ -117,7 +117,7 @@ impl CoordinatorRpc {
             return Err(Status::failed_precondition("node session replaced"));
         }
         drop(state);
-        self.invalidate_node_off_state(&r.node_id, true, false, Some(&r.session_id))
+        self.invalidate_node_off_state(&r.node_id, true, false, Some(&r.session_id), None)
             .await
             .map_err(status)?;
         {

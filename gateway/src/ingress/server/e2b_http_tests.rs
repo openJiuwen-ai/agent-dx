@@ -155,7 +155,7 @@ async fn e2b_http_opt_in_preserves_envd_and_private_port_authentication() {
         .await,
         401
     );
-    // Correct authorization reaches the deliberately absent Relay, returning502.
+    // Correct authorization reaches the deliberately absent Relay, returning503.
     assert_eq!(
         request(
             ingress.clone(),
@@ -163,7 +163,7 @@ async fn e2b_http_opt_in_preserves_envd_and_private_port_authentication() {
             &format!("{envd}X-Access-Token: envd-token\r\n")
         )
         .await,
-        502
+        503
     );
     assert_eq!(
         request(
@@ -183,7 +183,7 @@ async fn e2b_http_opt_in_preserves_envd_and_private_port_authentication() {
             &format!("{private}E2b-Traffic-Access-Token: traffic-token\r\n")
         )
         .await,
-        502
+        503
     );
 }
 

@@ -77,6 +77,12 @@ pub(super) struct Catalog {
     skipped: u64,
 }
 
+impl Catalog {
+    pub(super) fn node_is_dirty(&self, id: &str) -> bool {
+        !self.dirty.is_empty() && self.dirty.contains(&format!("node:{id}"))
+    }
+}
+
 /// Redis bytes confirmed by a successful lifecycle write. A subsequent CAS
 /// must still compare the object and its counter before accepting a mutation.
 pub(super) struct LifecycleFacts {
@@ -211,6 +217,14 @@ impl Drop for PublicationWrite {
                         for field in &self.fields {
                             if let Some(id) = field.strip_prefix("environment:") {
                                 retired.extend(catalog.lifecycle_facts.remove(id));
+                            } else if let Some(id) = field.strip_prefix("node:") {
+                                // A lost write reply leaves the previous control state untrusted.
+                                self.store
+                                    .connection
+                                    .live_nodes
+                                    .write()
+                                    .expect("node overlay invariant")
+                                    .remove(id);
                             }
                         }
                         self.store

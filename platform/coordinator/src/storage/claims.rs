@@ -131,10 +131,8 @@ impl Session {
                 ])
                 .await?;
             let header = self.header(&header_value)?;
-            let mut node = self.get_node(&candidate.node_id).await?;
-            // A heartbeat overlay can lag the durable pause that supplied this fence.
-            let durable: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
-            node.scheduling_paused |= durable.scheduling_paused;
+            let node =
+                self.node_with_heartbeat(decode(node_value.as_deref().ok_or(Error::NotFound)?)?);
             if node.node.id != candidate.node_id
                 || node.shard_id >= header.shards
                 || node
@@ -327,9 +325,7 @@ impl Session {
                 let Some(value) = by_field.remove(field).flatten() else {
                     continue;
                 };
-                let durable: StoredNode = decode(&value)?;
-                let mut node = self.get_node(&durable.node.id).await?;
-                node.scheduling_paused |= durable.scheduling_paused;
+                let node = self.node_with_heartbeat(decode(&value)?);
                 nodes.insert(node.node.id.clone(), node);
             }
             let snapshot_ids: BTreeSet<_> = claims
@@ -532,11 +528,23 @@ mod tests {
             )
             .await
             .unwrap();
-        let [fence] = store.fields(["claim-fence".into()]).await.unwrap();
         // The candidate already passed admission. Its exact claim command was
         // delayed until after the caller observed the stored pause.
-        for _ in 0..2 {
-            session.set_node_scheduling("n", true, false).await.unwrap();
+        for maintenance in [false, true] {
+            let [fence] = store.fields(["claim-fence".into()]).await.unwrap();
+            if maintenance {
+                session
+                    .prepare_process_maintenance(
+                        "owner".into(),
+                        "n".into(),
+                        "pod".into(),
+                        Some("boot"),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                session.set_node_scheduling("n", true, false).await.unwrap();
+            }
             let mut delayed = redis::cmd("EVAL");
             delayed
                 .arg(membership::script(CLAIM_BATCH))
@@ -550,7 +558,7 @@ mod tests {
                 .arg("")
                 .arg(fence.as_deref().unwrap_or("0"))
                 .arg("environment:delayed")
-                .arg("unexpected-late-assignment")
+                .arg(r#"{"assignment":{"node_id":"n"}}"#)
                 .arg(1)
                 .arg("node-session:n")
                 .arg("boot")
@@ -558,6 +566,9 @@ mod tests {
                 .arg("")
                 .arg(0);
             assert_eq!(store.query::<u8>(delayed).await.unwrap(), 0);
+            if !maintenance {
+                session.set_node_scheduling("n", false, true).await.unwrap();
+            }
         }
     }
 }

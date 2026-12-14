@@ -767,6 +767,7 @@ async fn healthy_lifecycle_and_new_allocations_do_not_wait_for_a_peers_publicati
                 .environment(healthy.spec, healthy.assignment)
                 .unwrap()
                 .pause(PauseRequest {
+                    disconnect_streams_after_seconds: None,
                     operation_id: "pause-during-peer-recovery".into(),
                     expected_revision: healthy.revision,
                     retention: adx_core::lifecycle::RetentionPolicy::Forever,

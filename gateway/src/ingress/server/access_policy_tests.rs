@@ -74,7 +74,7 @@ fn published_route(public: Option<bool>, native_private: bool, instance_id: &str
         tenant_id: "tenant-a".into(),
         environment_id: "runtime-a".into(),
         environment_ip: "192.0.2.1".into(),
-        // Reaching this unavailable Relay returns 502. Authorization failures
+        // Reaching this unavailable Relay returns 503. Authorization failures
         // must instead be returned before any Relay connection is attempted.
         relay_address: "127.0.0.1:0".into(),
         tunnel_security_mode: Default::default(),
@@ -190,7 +190,7 @@ async fn configured_http_listener_keeps_authentication_and_denies_unlisted_route
         (
             "/sandbox-a/8080/hello",
             "Authorization: Bearer native-key\r\n",
-            502,
+            503,
         ),
     ] {
         assert_eq!(
@@ -248,7 +248,7 @@ async fn private_dynamic_port_has_identical_policy_across_http_addresses() {
                 "E2b-Traffic-Access-Token: traffic\r\n"
             )
             .await,
-            502,
+            503,
             "authorized request must reach the unavailable Relay: {path} {host}"
         );
     }
@@ -282,11 +282,11 @@ async fn native_envd_paths_and_control_ports_cannot_bypass_policy() {
             "X-Access-Token: envd\r\n"
         )
         .await,
-        502
+        503
     );
     assert_eq!(
         request(ingress, "/sandbox-a/8080/", "localhost", "").await,
-        502
+        503
     );
 }
 
@@ -299,7 +299,7 @@ async fn native_routes_without_service_policy_keep_anonymous_port_access() {
     ] {
         assert_eq!(
             request(ingress.clone(), path, host, "").await,
-            502,
+            503,
             "a native anonymous port must still reach its Relay: {path} {host}"
         );
     }
@@ -421,7 +421,7 @@ async fn native_private_ports_keep_native_key_and_tenant_authorization() {
                 "Authorization: Bearer native-key\r\n"
             )
             .await,
-            502,
+            503,
             "native private access must accept its original key without a traffic token"
         );
     }
@@ -466,7 +466,7 @@ async fn connect_cannot_carry_unchecked_requests_to_protected_services() {
             "Authorization: Bearer native-key\r\n"
         )
         .await,
-        502
+        503
     );
 }
 
@@ -502,7 +502,7 @@ async fn native_execd_entry_keeps_platform_key_authorization_on_e2b_sandbox() {
             "Authorization: Bearer native-key\r\n"
         )
         .await,
-        502
+        503
     );
 }
 
@@ -558,7 +558,7 @@ async fn numeric_native_host_keeps_native_authentication_with_e2b_enabled_or_dis
                     "Authorization: Bearer native-key\r\n"
                 )
                 .await,
-                502
+                503
             );
         }
     }
@@ -578,7 +578,7 @@ async fn overlapping_host_defaults_to_native_target_and_keeps_its_service_policy
             "E2b-Traffic-Access-Token: traffic\r\n"
         )
         .await,
-        502
+        503
     );
     assert_eq!(
         request(
@@ -588,7 +588,7 @@ async fn overlapping_host_defaults_to_native_target_and_keeps_its_service_policy
             "E2b-Sandbox-Id: app-8080\r\nE2b-Sandbox-Port: 123\r\n"
         )
         .await,
-        502,
+        503,
         "consistent explicit selectors choose the public E2B target"
     );
     for headers in [
@@ -618,7 +618,7 @@ async fn overlapping_host_requires_consistent_headers_to_select_e2b_target() {
             &format!("{selector}E2b-Traffic-Access-Token: traffic\r\n")
         )
         .await,
-        502
+        503
     );
 }
 
@@ -644,7 +644,7 @@ async fn disabled_e2b_does_not_select_header_targets() {
             "Authorization: Bearer native-key\r\nE2b-Sandbox-Port: invalid\r\n"
         )
         .await,
-        502,
+        503,
         "disabled E2B selectors must not intercept authenticated native traffic"
     );
 }
@@ -709,7 +709,7 @@ async fn native_clone_private_service_cannot_be_forwarded_without_protocol_polic
     );
     assert_eq!(
         request(ingress, "/native-clone/8080/hello", "localhost", "").await,
-        502
+        503
     );
 }
 

@@ -625,6 +625,7 @@ impl Rig {
             channel(&source.report.node_address, Principal::ApiServer).await,
         );
         node.pause_environment(pb::PauseEnvironmentRequest {
+            disconnect_streams_after_seconds: None,
             assignment: record.assignment,
             caller: caller(),
             operation_id: "pause-original".into(),
@@ -2964,6 +2965,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
     );
     let paused = node
         .pause_environment(pb::PauseEnvironmentRequest {
+            disconnect_streams_after_seconds: None,
             node_session_id: String::new(),
             assignment: created.assignment,
             caller: caller(),

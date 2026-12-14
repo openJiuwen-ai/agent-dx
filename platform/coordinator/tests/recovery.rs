@@ -79,6 +79,7 @@ fn saved() -> StoredSnapshot {
                 session: None,
                 scheduling_paused: false,
                 upgrade_pause: None,
+                process_maintenance: None,
                 checkpoint_scopes: Default::default(),
                 checkpoint_gc_fenced: false,
             },

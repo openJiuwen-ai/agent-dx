@@ -87,6 +87,7 @@ impl RelayService {
             tls,
         } = self;
         let (stop, stopped) = watch::channel(false);
+        let health_stopping = stopped.clone();
         let mut services = JoinSet::<Result<(), ServiceError>>::new();
         let route_gateway = gateway.clone();
         let mut route_stop = stopped.clone();
@@ -99,13 +100,18 @@ impl RelayService {
         });
         let health_gateway = gateway.clone();
         services.spawn(async move {
-            serve_health(health_gateway, health, stopped).await?;
+            serve_health(health_gateway, health, health_stopping).await?;
             Ok(())
         });
-        let path = std::path::Path::new(config.activity_uds_dir.as_ref().unwrap())
-            .join("adxlet.sock")
-            .to_string_lossy()
-            .into_owned();
+        let path = std::path::Path::new(
+            config
+                .activity_uds_dir
+                .as_ref()
+                .ok_or("Relay control socket directory required")?,
+        )
+        .join("adxlet.sock")
+        .to_string_lossy()
+        .into_owned();
         let mut activity_stop = stop.subscribe();
         services.spawn(async move {
             tokio::select! {_=super::run_activity_publisher(tracker,path,config.activity_interval)=>{},_=activity_stop.changed()=>{}}
@@ -116,6 +122,7 @@ impl RelayService {
         tracing::info!(bind=%listener.local_addr()?,health=%config.health_bind,"Relay serving");
         let failure = loop {
             tokio::select! {
+                biased;
                 _=&mut shutdown=>break None,
                 ended=services.join_next()=>break Some(format!("Relay background service stopped: {ended:?}")),
                 // Reap finished connection tasks while the service is running.
@@ -144,10 +151,14 @@ impl RelayService {
                 }
             }
         };
+        drop(listener);
         gateway.start_drain();
         let deadline = tokio::time::Instant::now() + config.drain_timeout;
         while gateway.active_streams() > 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + std::time::Duration::from_millis(10)).min(deadline),
+            )
+            .await;
         }
         connections.shutdown().await;
         let _ = stop.send(true);
@@ -158,11 +169,11 @@ impl RelayService {
             Ok::<(), ServiceError>(())
         };
         // A stuck local RPC must not keep its owning process alive indefinitely.
-        tokio::time::timeout(
-            config.drain_timeout.max(std::time::Duration::from_secs(1)),
-            joined,
-        )
-        .await??;
+        let cleanup = tokio::time::timeout(std::time::Duration::from_secs(1), joined).await;
+        // Await cancellation too: embedded owners must not inherit detached
+        // control or publisher tasks after a bounded shutdown fails.
+        services.shutdown().await;
+        cleanup??;
         if let Some(error) = failure {
             return Err(error.into());
         }
@@ -181,4 +192,173 @@ fn load_tls_acceptor(
         (!mtls_client_ca.is_empty()).then(|| PathBuf::from(mtls_client_ca)),
         vec![b"h2".to_vec()],
     )
+}
+
+#[cfg(all(test, feature = "mock-e2e"))]
+mod tests {
+    use super::*;
+    use crate::common::protocol::ConnectTarget;
+    use crate::ingress::{DataPlaneL4Connector, H2PoolConfig};
+    use crate::node::route_control::proto::{self as pb, relay_service_client::RelayServiceClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpStream, UnixStream};
+    use tokio::time::{timeout, Duration, Instant};
+
+    #[tokio::test]
+    async fn external_shutdown_preserves_configured_drain_timeout() {
+        let root = tempfile::Builder::new()
+            .prefix("adx-drain-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let config = RelayConfig {
+            transfer_observation: Default::default(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            advertise_address: String::new(),
+            health_bind: "127.0.0.1:0".parse().unwrap(),
+            allowed_target_networks: vec!["127.0.0.0/8".parse().unwrap()],
+            allowed_ingress_networks: vec![],
+            allow_any_ingress: true,
+            max_streams: 32,
+            ingress_security_mode: IngressNodeSecurityMode::Network,
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            mtls_client_ca: String::new(),
+            activity_uds_dir: Some(root.path().to_string_lossy().into_owned()),
+            activity_interval: Duration::from_secs(30),
+            gateway_epoch: "drain-test".into(),
+            drain_timeout: Duration::from_millis(250),
+        };
+        let mut service = RelayService::bind(config).await.unwrap();
+        service.gateway = Arc::new(
+            Relay::new(GatewayPolicy::for_local_mock(vec!["127.0.0.0/8"
+                .parse()
+                .unwrap()]))
+            .with_route_enforcement()
+            .with_activity_tracker(service.tracker.clone()),
+        );
+        let gateway = service.gateway.clone();
+        let address = service.local_addr().unwrap();
+        let health = service.health.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(service.serve(async {
+            let _ = stopped.await;
+        }));
+        let path = root.path().join("route.sock");
+        let channel = tonic::transport::Endpoint::from_static("http://local")
+            .connect_with_connector(tower::service_fn(move |_| {
+                let path = path.clone();
+                async move {
+                    UnixStream::connect(path)
+                        .await
+                        .map(hyper_util::rt::TokioIo::new)
+                }
+            }))
+            .await
+            .unwrap();
+        let mut client = RelayServiceClient::new(channel);
+        let state = client
+            .get_binding_state(pb::GetBindingStateRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let state = client.begin_bindings(state).await.unwrap().into_inner();
+        client
+            .replace_bindings(pb::BindingSnapshot {
+                proxy_session_id: state.proxy_session_id.clone(),
+                sync_epoch: state.sync_epoch,
+                bindings: vec![pb::UpdateBindingRequest {
+                    proxy_session_id: state.proxy_session_id,
+                    sync_epoch: state.sync_epoch,
+                    environment_id: "env".into(),
+                    ownership_generation: 1,
+                    binding_revision: 1,
+                    binding: Some(pb::update_binding_request::Binding::Active(
+                        pb::RuntimeTarget {
+                            runtime_id: "runtime".into(),
+                            ip: "127.0.0.1".into(),
+                        },
+                    )),
+                }],
+            })
+            .await
+            .unwrap();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_address = backend.local_addr().unwrap();
+        let connector = DataPlaneL4Connector::new(H2PoolConfig {
+            connections_per_node: 1,
+            max_connections_per_node: 1,
+            ..Default::default()
+        });
+        let (_cancel, cancelled) = watch::channel(false);
+        let mut stream = connector
+            .connect_stream(
+                &address.to_string(),
+                &ConnectTarget {
+                    instance_id: "env".into(),
+                    workload_id: "runtime".into(),
+                    target_ip: backend_address.ip(),
+                    target_port: backend_address.port(),
+                    request_id: "drain".into(),
+                },
+                cancelled,
+            )
+            .await
+            .unwrap();
+        let (_backend_stream, _) = backend.accept().await.unwrap();
+        let mut activity = client
+            .watch_activity(pb::GetBindingStateRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        activity.message().await.unwrap().unwrap();
+        let started = Instant::now();
+        stop.send(()).unwrap();
+        timeout(Duration::from_millis(200), async {
+            while gateway.ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for (path, status) in [("healthz", "200"), ("readyz", "503"), ("metrics", "200")] {
+            let mut probe = TcpStream::connect(health).await.unwrap();
+            probe
+                .write_all(
+                    format!("GET /{path} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            timeout(
+                Duration::from_millis(200),
+                probe.read_to_string(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+        }
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("Relay failed to exit")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        timeout(Duration::from_millis(200), async {
+            while gateway.active_streams() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drain leaked active streams");
+        assert!(matches!(
+            stream.read_to_end(&mut Vec::new()).await,
+            Ok(0) | Err(_)
+        ));
+        assert!(activity.message().await.unwrap().is_none());
+    }
 }

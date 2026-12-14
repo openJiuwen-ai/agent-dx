@@ -10,6 +10,9 @@ pub(super) struct PendingLocalCreate {
 impl NodeRpc {
     /// Retry idle, unconfirmed holds with the original identity and deadline.
     pub async fn retry_local_claims(&self) {
+        if self.manager.is_stopping() {
+            return;
+        }
         let pending: Vec<_> = {
             let holds = self
                 .manager
@@ -59,6 +62,13 @@ impl NodeRpc {
         mut request: pb::LocalEnvironmentCreateRequest,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
+        let _action = self.manager.preserve_actions.read().await;
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
         if request.node_session_id != self.session_id {
             return Err(Status::failed_precondition("entry node session changed"));
         }

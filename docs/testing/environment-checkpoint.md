@@ -41,7 +41,7 @@ adxlet 配置增加可选的 `checkpoint_dir`，例如：
 
 统一部署配置中填写到 `role: adxlet` 的 `config`。也可设置互斥的 `checkpoint_storage` 选择本地或 S3；两者均未设置时不启用暂停／恢复。该目录必须是 adxlet 与 sandboxd 都可读写、以相同绝对路径访问的节点目录；本地制品需在 adxlet 重启后保留。不要将该目录用作其他组件的文件仓库。
 
-每个 `adxlet` 的 `max_concurrent_checkpoints` 默认 100，可按部署的快照大小和本地盘性能调低。Pause 在准备工作负载或关闭路由前取得名额，排队计入请求的捕获预算。排队到期返回 `Unavailable`，运行中的 Environment 与路由保留原状。
+每个 `adxlet` 的 `max_concurrent_checkpoints` 默认 100，可按部署的快照大小和本地盘性能调低。普通 Pause 在准备工作负载或关闭路由前取得名额，排队计入请求的捕获预算。计划升级的空闲／断流宽限等待不占名额，等待结束后才申请；排队仍沿用同一个总截止时间，取得名额后重新确认任务授权和运行时活动。排队到期返回 `Unavailable`；计划升级若已关闭路由准入，会按原有恢复流程重新开放，实例继续运行。
 
 sandboxd 必须支持 checkpoint／restore，并通过 runtime capabilities 提供 Execd 的 checkpoint handoff 和 restore environment 路径。adxlet 从能力信息注入这两个路径。Firecracker 的 Linux/KVM、guest kernel、initrd 和网络条件由运行环境提供；本阶段不会替部署环境启动 sandboxd。
 
