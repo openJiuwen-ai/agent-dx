@@ -249,6 +249,8 @@ The SDK distribution is `adx-environment`, its Python import is `adx_environment
 
 ## 📚 Learn more
 
+- [Sandbox capacity and memory planning](docs/performance/sandbox-capacity.md)
+- [Troubleshooting by operation and component](docs/deployment/troubleshooting.md)
 - [Architecture and repository layout](docs/architecture/repository-layout.md)
 - [Agent recipe](recipes/adx-run/README.md) and [Agent Helm chart](recipes/adx-run/deploy/helm/README.md)
 - [Core Helm chart](deploy/helm/README.md)
