@@ -7,14 +7,23 @@ pub const RECOVERY_OCI_ROOTFS: &str = "ADX_RECOVERY_OCI_ROOTFS";
 /// Node advertises support for verifying OCI rootfs evidence before restoring.
 pub const RECOVERY_OCI_NODE: &str = "ADX_RECOVERY_OCI";
 
+pub const RECOVERY_BOOTSTRAP_SHA256: &str = "ADX_RECOVERY_BOOTSTRAP_SHA256";
+
+pub fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Session label for one measured bootstrap version, allowing multiple retained versions.
+pub fn bootstrap_label(digest: &str) -> String {
+    format!("ADX_RECOVERY_BOOTSTRAP_{digest}")
+}
+
 /// Validate the SHA-256 digest spelling used in immutable OCI references.
 pub fn is_oci_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    value.strip_prefix("sha256:").is_some_and(is_sha256)
 }
 
 /// Effective OCI image supplied to the runtime, if content-addressed.
@@ -26,7 +35,12 @@ pub fn immutable_oci_rootfs(spec: &crate::EnvironmentSpec) -> Option<&str> {
         Some(_) => return None,
     };
     let (repository, digest) = image.split_once('@')?;
-    (!repository.is_empty() && is_oci_digest(digest)).then_some(image)
+    (!repository.is_empty()
+        && !repository.starts_with('/')
+        && !repository.contains("://")
+        && !repository.chars().any(char::is_whitespace)
+        && is_oci_digest(digest))
+    .then_some(image)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

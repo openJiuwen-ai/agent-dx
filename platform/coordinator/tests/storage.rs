@@ -818,6 +818,7 @@ async fn startup_atomically_retires_deleted_legacy_capsule() {
             readonly: true,
         },
         bootstrap: adx_core::runtime_profile::Bootstrap {
+            sha256: None,
             r#type: "erofs".into(),
             root: "/opt/adx/image/rootfs.erofs".into(),
             image: String::new(),

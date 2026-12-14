@@ -247,6 +247,11 @@ impl Jiuwenbox {
         }
         if let Some(profile) = &launch.runtime_profile {
             if profile.bootstrap.r#type != "erofs"
+                || profile
+                    .bootstrap
+                    .sha256
+                    .as_ref()
+                    .is_some_and(|digest| digest != &config.bootstrap.sha256)
                 || Path::new(&profile.bootstrap.root) != config.bootstrap.image
                 || profile.bootstrap.target != config.bootstrap.target
                 || profile.bootstrap.entrypoint != config.bootstrap.command
@@ -541,6 +546,15 @@ impl Jiuwenbox {
         }) {
             return Err(Error::Invalid(
                 "Jiuwenbox requires a writable image binding for the workload filesystem".into(),
+            ));
+        }
+        // This backend mounts one already-prepared deployment image. Only sandboxd
+        // can select an older EROFS for an individual execution.
+        if spec.runtime_profile.as_ref().map(|p| &p.bootstrap)
+            != self.launch.runtime_profile.as_ref().map(|p| &p.bootstrap)
+        {
+            return Err(Error::Invalid(
+                "Jiuwenbox bootstrap differs from its prepared image".into(),
             ));
         }
         let mut common = self.launch.clone();

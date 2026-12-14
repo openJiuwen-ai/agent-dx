@@ -50,7 +50,7 @@ fn spec() -> EnvironmentSpec {
         id: "sleep".into(),
         tenant_id: "tenant".into(),
         image: "image".into(),
-        runtime_class: "test-runtime".into(),
+        runtime_class: "runsc".into(),
         resources: Resources {
             cpu_millis: 100,
             memory_bytes: 128,
@@ -92,6 +92,7 @@ struct Backend {
     fail_inventory: AtomicBool,
     unsupported_checkpoint: AtomicBool,
     missing_recovery_profile: AtomicBool,
+    missing_retained_bootstrap: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -104,6 +105,17 @@ struct Backend {
 }
 #[async_trait]
 impl RuntimeDriver for Backend {
+    fn bootstrap_inventory(&self) -> Result<adxlet::BootstrapInventory> {
+        Ok(adxlet::BootstrapInventory {
+            current: "c".repeat(64),
+            artifacts: if self.missing_retained_bootstrap.load(Ordering::SeqCst) {
+                vec!["c".repeat(64)]
+            } else {
+                vec!["c".repeat(64), "e".repeat(64)]
+            },
+            runsc: "b".repeat(64),
+        })
+    }
     fn runtime_rootfs_identity(&self) -> Option<adxlet::RuntimeRootfsIdentity> {
         Some(adxlet::RuntimeRootfsIdentity {
             path: "/runtime/rootfs".into(),
@@ -114,7 +126,24 @@ impl RuntimeDriver for Backend {
         if self.missing_recovery_profile.load(Ordering::SeqCst) {
             return Ok(BTreeMap::new());
         }
-        Ok(recovery_profile::qualify(&mut spec.clone()))
+        let mut profile = recovery_profile::qualify(&mut spec.clone());
+        if let Some(image) = adx_core::checkpoint::immutable_oci_rootfs(spec) {
+            profile.insert(
+                adx_core::checkpoint::RECOVERY_OCI_ROOTFS.into(),
+                image.into(),
+            );
+            if let Some(digest) = spec
+                .runtime_profile
+                .as_ref()
+                .and_then(|p| p.bootstrap.sha256.clone())
+            {
+                profile.insert(
+                    adx_core::checkpoint::RECOVERY_BOOTSTRAP_SHA256.into(),
+                    digest,
+                );
+            }
+        }
+        Ok(profile)
     }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {
         if self.fail_inventory.load(Ordering::SeqCst) {
@@ -474,11 +503,15 @@ async fn worker_with_gate(
             node_address: address.to_string(),
             proxy_address: format!("{id}:9002"),
             capacity: Some(spec().resources.into()),
-            runtime_classes: vec!["test-runtime".into()],
+            runtime_classes: vec!["runsc".into()],
             checkpoint_scopes: vec!["test-shared".into()],
             labels: recovery_profile::qualify(&mut spec())
                 .into_iter()
                 .chain([
+                    (
+                        adx_core::checkpoint::bootstrap_label(&"e".repeat(64)),
+                        "1".into(),
+                    ),
                     ("ADX_CHECKPOINT_STORAGE".into(), "obs".into()),
                     ("ADX_CHECKPOINT_SCOPE".into(), "test-shared".into()),
                 ])
@@ -1215,7 +1248,7 @@ async fn coordinator_autoscaling_http_queries_authoritative_node_ownership_witho
                         assert_eq!(queue["instanceInfos"][0]["resources"]["cpu"], "100m");
                         assert_eq!(
                             queue["instanceInfos"][0]["schedulingRequirements"],
-                            serde_json::json!({"runtimeClass": "test-runtime"})
+                            serde_json::json!({"runtimeClass": "runsc"})
                         );
                         assert!(queue["instanceInfos"][0]["waitDurationMs"].is_string());
                         break;

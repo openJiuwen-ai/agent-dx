@@ -277,10 +277,14 @@ the [deployment preparation steps](../../../build/config/examples/README.md)
 before updating Coordinator.
 `runtime_rootfs_identity:true` exposes the deployment default EROFS file's actual
 `runtime_rootfs_sha256` and `runtime_rootfs_path` through node inspection. Operators
-must not replace runtime inputs during the process lifetime. This flow currently
-accepts only the deployment default local rootfs, including a persisted matching
-RuntimeProfile; custom image/rootfs overrides are rejected. Matching rootfs bytes
-alone is insufficient: the common recovery profile and backend checks also apply.
+must not replace runtime inputs during the process lifetime. The `bootstrap_recovery:true` capability enables per-execution migration checks.
+Inspection measures the current `runtime_bootstrap_sha256`, the eligible digest
+array `bootstrap_artifacts` and `runtime_runsc_sha256` in the bound session.
+Default-root executions use the full rootfs and have no mounted bootstrap requirement.
+An explicitly digest-pinned OCI execution requires the same captured image reference
+and the measured bootstrap version on both nodes. Planned migration checks the live
+execution profile on both nodes before Pause. An older node with missing inspection
+fields cannot authorize this migration. Restore verifies the checkpoint profile again.
 
 Whole-node `strict_empty` requires closed admission, no Controllers, holds,
 authority work, runtime executions or ledger allocations, and a current

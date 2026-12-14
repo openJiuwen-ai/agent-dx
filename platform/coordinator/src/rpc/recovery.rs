@@ -70,7 +70,11 @@ fn checkpoint_placement(
             "cross-node recovery requires a verified shared checkpoint backend".into(),
         ));
     }
-    let mut required = crate::storage::checkpoint_requirements(&stored.spec, profile)?;
+    let mut required = if checkpoint.is_some() {
+        crate::storage::checkpoint_requirements(&stored.spec, profile)?
+    } else {
+        crate::storage::planned_checkpoint_requirements(&stored.spec, profile)?
+    };
     required.insert("ADX_CHECKPOINT_STORAGE".into(), alias.clone());
     required.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
     let mut spec = stored.spec.clone();
@@ -509,6 +513,44 @@ mod tests {
             .unwrap()
             .push('0');
         assert!(checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).is_err());
+    }
+
+    #[test]
+    fn split_oci_requires_the_execution_digest_on_both_nodes_but_default_root_does_not() {
+        use adx_core::checkpoint::{
+            bootstrap_label, RECOVERY_BOOTSTRAP_SHA256, RECOVERY_OCI_ROOTFS,
+        };
+        let (mut stored, mut point, mut target) = fixture();
+        let digest = "e".repeat(64);
+        let runtime = stored.spec.runtime_profile.as_mut().unwrap();
+        runtime.bootstrap.root = "/bootstrap/previous.img".into();
+        runtime.bootstrap.sha256 = Some(digest.clone());
+        let required =
+            checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).unwrap();
+        assert!(required.scheduling.matches_node(&target.labels));
+        stored.spec.image = format!("registry/image@sha256:{}", "d".repeat(64));
+        point
+            .recovery_profile
+            .insert(RECOVERY_OCI_ROOTFS.into(), stored.spec.image.clone());
+        assert!(checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).is_err());
+        point
+            .recovery_profile
+            .insert(RECOVERY_BOOTSTRAP_SHA256.into(), "f".repeat(64));
+        assert!(checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).is_err());
+        point
+            .recovery_profile
+            .insert(RECOVERY_BOOTSTRAP_SHA256.into(), digest.clone());
+        let required =
+            checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).unwrap();
+        assert!(!required.scheduling.matches_node(&target.labels));
+        assert!(
+            crate::storage::planned_checkpoint_requirements(&stored.spec, &target.labels).is_err()
+        );
+        target.labels.insert(bootstrap_label(&digest), "1".into());
+        assert!(required.scheduling.matches_node(&target.labels));
+        assert!(
+            crate::storage::planned_checkpoint_requirements(&stored.spec, &target.labels).is_ok()
+        );
     }
 
     #[test]

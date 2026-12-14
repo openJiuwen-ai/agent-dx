@@ -95,6 +95,8 @@ struct Config {
     #[serde(default)]
     checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,
     #[serde(default)]
+    bootstrap_artifacts: BTreeMap<String, PathBuf>,
+    #[serde(default)]
     execd_command: Vec<String>,
     #[serde(default)]
     execd_env: HashMap<String, String>,
@@ -407,6 +409,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_config = RuntimeConfig {
         runtime_profile: config.runtime_profile,
         checkpoint_runtime_binaries: config.checkpoint_runtime_binaries,
+        bootstrap_artifacts: config.bootstrap_artifacts,
         command: config.execd_command,
         env,
         cwd: "/".into(),

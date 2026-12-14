@@ -557,8 +557,8 @@ async fn scoped_v1_defers_running_workload_without_captured_compatibility() {
     let period = Duration::from_secs(60);
     let (address, server, mut migrate) =
         prepare_scoped_v1_migration(&rig, original.generation, running.revision, period).await;
-    // The advertised worker evidence preflights successfully, but an explicit
-    // non-default runtime profile can omit cross-node evidence at capture.
+    // Per-execution evidence can disappear after registration. The coordinator
+    // must defer before dispatching a new Pause.
     rig.source
         .backend
         .missing_recovery_profile
@@ -573,8 +573,8 @@ async fn scoped_v1_defers_running_workload_without_captured_compatibility() {
     assert_eq!(stored.assignment, original);
     let restored = stored.result.unwrap();
     assert_eq!(restored.state, adx_core::EnvironmentState::Running);
-    assert!(restored.checkpoint.unwrap().recovery_profile.is_empty());
-    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 2);
+    assert_eq!(restored.revision, running.revision);
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
 
     rig.source
@@ -585,6 +585,59 @@ async fn scoped_v1_defers_running_workload_without_captured_compatibility() {
     migrate["expected_source_revision"] = restored.revision.into();
     retry_after_capacity(&mut rig, address, migrate, period).await;
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_pinned_image_checks_retained_bootstrap_before_pause() {
+    let mut specification = spec();
+    specification.image = format!("registry.example/app@sha256:{}", "a".repeat(64));
+    let bootstrap = &mut specification.runtime_profile.as_mut().unwrap().bootstrap;
+    bootstrap.sha256 = Some("e".repeat(64));
+    bootstrap.root = "/runtime/bootstrap/previous.img".into();
+    let mut rig = Rig::with_spec(Duration::from_secs(4), 3600, specification).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) = prepare_scoped_v1_migration(
+        &rig,
+        running.assignment.unwrap().generation,
+        running.revision,
+        period,
+    )
+    .await;
+    let capabilities = upgrade_request(address, "GET", "capabilities", String::new()).await;
+    assert_eq!(capabilities["bootstrap_recovery"], true);
+    let inspected = upgrade_request(address, "GET", "nodes/b/inspect", String::new()).await;
+    assert_eq!(inspected["runtime_bootstrap_sha256"], "c".repeat(64));
+    assert_eq!(inspected["runtime_runsc_sha256"], "b".repeat(64));
+    assert_eq!(
+        inspected["bootstrap_artifacts"],
+        json!(["c".repeat(64), "e".repeat(64)])
+    );
+    // Registration still advertises the old image when live inspection loses it.
+    rig.target
+        .backend
+        .missing_retained_bootstrap
+        .store(true, Ordering::SeqCst);
+    let deferred = post_upgrade(address, MIGRATE_PATH, migrate.clone()).await;
+    assert_eq!(deferred["outcome"], "deferred");
+    let source = rig.session.get("sleep").await.unwrap().result.unwrap();
+    assert_eq!(source.state, adx_core::EnvironmentState::Running);
+    assert_eq!(source.revision, running.revision);
+    rig.target
+        .backend
+        .missing_retained_bootstrap
+        .store(false, Ordering::SeqCst);
+    migrate["operation_id"] = "move-with-retained-bootstrap".into();
+    finish_capacity_retry(&mut rig, address, migrate, period).await;
+    let restored = rig.session.get("sleep").await.unwrap().result.unwrap();
+    assert_eq!(restored.state, adx_core::EnvironmentState::Running);
+    assert_eq!(
+        restored.checkpoint.unwrap().recovery_profile
+            [adx_core::checkpoint::RECOVERY_BOOTSTRAP_SHA256],
+        "e".repeat(64)
+    );
     server.abort();
 }
 

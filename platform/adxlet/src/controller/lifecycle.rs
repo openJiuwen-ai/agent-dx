@@ -1017,15 +1017,31 @@ impl Controller {
             origin.environment_id == self.record.spec.id
                 && origin.ownership_generation != self.record.assignment.generation
         });
-        if (transferred || !cp.recovery_profile.is_empty())
-            && (cp.recovery_profile.is_empty()
-                || self.services.runtime.recovery_profile(&self.record.spec)?
-                    != cp.recovery_profile)
-        {
-            return Err(Error::Invalid(
-                "checkpoint recovery profile is unavailable or incompatible".into(),
-            )
-            .into());
+        if transferred || !cp.recovery_profile.is_empty() {
+            let mut observed = self.services.runtime.recovery_profile(&self.record.spec)?;
+            let key = adx_core::checkpoint::RECOVERY_BOOTSTRAP_SHA256;
+            // Old same-source captures already measured the exact mounted EROFS as rootfs.
+            if !cp.recovery_profile.contains_key(key)
+                && self.record.spec.runtime_profile.as_ref().is_some_and(|p| {
+                    p.bootstrap.sha256.is_none()
+                        && p.bootstrap.r#type == "erofs"
+                        && p.bootstrap.root == p.rootfs.path
+                })
+                && cp
+                    .recovery_profile
+                    .contains_key(adx_core::checkpoint::RECOVERY_OCI_ROOTFS)
+                && observed.get(key).is_some_and(|d| {
+                    Some(d) == cp.recovery_profile.get("ADX_RECOVERY_ROOTFS_SHA256")
+                })
+            {
+                observed.remove(key);
+            }
+            if cp.recovery_profile.is_empty() || observed != cp.recovery_profile {
+                return Err(Error::Invalid(
+                    "checkpoint recovery profile is unavailable or incompatible".into(),
+                )
+                .into());
+            }
         }
         let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
         let resume_started = Instant::now();

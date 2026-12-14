@@ -30,6 +30,7 @@ pub struct Config {
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     /// Exact backend executable paths configured in sandboxd; never inferred from PATH.
     pub checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,
+    pub bootstrap_artifacts: BTreeMap<String, PathBuf>,
     pub command: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: String,
@@ -47,6 +48,7 @@ impl Default for Config {
         Self {
             runtime_profile: None,
             checkpoint_runtime_binaries: BTreeMap::new(),
+            bootstrap_artifacts: BTreeMap::new(),
             command: vec!["/usr/local/bin/adx-execd".into()],
             env: HashMap::from([("EXECD_HTTP_PORT".into(), "50090".into())]),
             cwd: "/".into(),
@@ -75,6 +77,7 @@ pub struct Sandboxd {
     client: SandboxServiceClient<Channel>,
     config: Config,
     rootfs_identity: Option<crate::RuntimeRootfsIdentity>,
+    published_bootstraps: crate::BootstrapInventory,
     recovery_profiles: BTreeMap<String, BTreeMap<String, String>>,
     starts: Arc<Mutex<BTreeMap<String, Cell>>>,
     backend_ids: Arc<Mutex<BTreeMap<String, String>>>,
@@ -153,12 +156,19 @@ fn prepared_overlaybd_rootfs_uses_existing_local_rpc_contract() {
 fn rootfs_identity(
     profile: Option<&adx_core::runtime_profile::RuntimeProfile>,
 ) -> Result<Option<crate::RuntimeRootfsIdentity>> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
     let Some(profile) = profile.filter(|profile| profile.rootfs.r#type == "local") else {
         return Ok(None);
     };
-    let mut file = std::fs::File::open(&profile.rootfs.path).map_err(unavailable)?;
+    Ok(Some(crate::RuntimeRootfsIdentity {
+        path: profile.rootfs.path.clone(),
+        sha256: file_digest(Path::new(&profile.rootfs.path))?,
+    }))
+}
+
+fn file_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(unavailable)?;
     if !file.metadata().map_err(unavailable)?.is_file() {
         return Err(Error::Invalid(
             "runtime rootfs must be a regular file".into(),
@@ -173,10 +183,7 @@ fn rootfs_identity(
         }
         digest.update(&buffer[..count]);
     }
-    Ok(Some(crate::RuntimeRootfsIdentity {
-        path: profile.rootfs.path.clone(),
-        sha256: format!("{:x}", digest.finalize()),
-    }))
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn unavailable(error: impl std::fmt::Display) -> Error {
@@ -221,7 +228,17 @@ impl Sandboxd {
             .flat_map(|profile| profile.clone())
             .collect();
         if !labels.is_empty() {
-            labels.insert(adx_core::checkpoint::RECOVERY_OCI_NODE.into(), "1".into());
+            for digest in &self.published_bootstraps.artifacts {
+                labels.insert(adx_core::checkpoint::bootstrap_label(digest), "1".into());
+            }
+            if self
+                .rootfs_identity
+                .as_ref()
+                .is_some_and(|root| self.published_bootstraps.artifacts.contains(&root.sha256))
+            {
+                // Older coordinators interpret this as same-source OCI recovery support.
+                labels.insert(adx_core::checkpoint::RECOVERY_OCI_NODE.into(), "1".into());
+            }
         }
         labels
     }
@@ -262,27 +279,8 @@ impl Sandboxd {
         }
         if let Some(e) = &config.runtime_profile {
             e.validate()?;
-            let paths = if e.rootfs.r#type == "local" {
-                vec![&e.rootfs.path, &e.bootstrap.root]
-            } else {
-                vec![]
-            };
-            for path in paths {
-                let metadata = std::fs::metadata(path)
-                    .map_err(|error| Error::Invalid(format!("runtime artifact {path}: {error}")))?;
-                if !metadata.is_file() {
-                    return Err(Error::Invalid(
-                        "runtime artifact must be a regular EROFS file".into(),
-                    ));
-                }
-                use std::io::{Read, Seek, SeekFrom};
-                let mut f = std::fs::File::open(path).map_err(unavailable)?;
-                let mut magic = [0; 4];
-                f.seek(SeekFrom::Start(1024)).map_err(unavailable)?;
-                f.read_exact(&mut magic).map_err(unavailable)?;
-                if magic != [0xe2, 0xe1, 0xf5, 0xe0] {
-                    return Err(Error::Invalid("runtime artifact is not EROFS".into()));
-                }
+            if e.rootfs.r#type == "local" {
+                recovery::validate_erofs(Path::new(&e.rootfs.path))?;
             }
         }
         if let Some(policy) = &config.runtime_logs {
@@ -293,19 +291,21 @@ impl Sandboxd {
         }
         // Deployment rootfs files must remain immutable for the process lifetime.
         // Hash bytes once off the async executor; a changed image requires a new session.
-        let profile = config.runtime_profile.clone();
+        let deployment = config.clone();
         let binaries = config.checkpoint_runtime_binaries.clone();
-        let (rootfs_identity, recovery_profiles) = tokio::task::spawn_blocking(move || {
-            let identity = rootfs_identity(profile.as_ref())?;
-            let default_root = profile.as_ref().is_some_and(|profile| {
-                profile.bootstrap.r#type == "erofs" && profile.bootstrap.root == profile.rootfs.path
-            });
-            let profiles =
-                recovery::profiles(identity.as_ref().filter(|_| default_root), &binaries)?;
-            Ok::<_, Error>((identity, profiles))
-        })
-        .await
-        .map_err(unavailable)??;
+        let (rootfs_identity, recovery_profiles, published_bootstraps) =
+            tokio::task::spawn_blocking(move || {
+                let identity = rootfs_identity(deployment.runtime_profile.as_ref())?;
+                let profiles = recovery::profiles(identity.as_ref(), &binaries)?;
+                let inventory = recovery::bootstrap_inventory(
+                    &deployment,
+                    identity.as_ref(),
+                    profiles.get("runsc"),
+                )?;
+                Ok::<_, Error>((identity, profiles, inventory))
+            })
+            .await
+            .map_err(unavailable)??;
         let channel = Endpoint::from_static("http://localhost")
             .connect_timeout(config.rpc_timeout)
             .connect_with_connector(service_fn(move |_| {
@@ -322,6 +322,7 @@ impl Sandboxd {
             config,
             rootfs_identity,
             recovery_profiles,
+            published_bootstraps,
             starts: Arc::default(),
             backend_ids: Arc::default(),
             overlaybd_connector,
@@ -396,7 +397,30 @@ impl Sandboxd {
                     .insert("ADX_ENV_FILE".into(), info.restore_env_path);
             }
         }
-        let mut request = start_request(spec, runtime_id, generation, devices, &config)?;
+        let mut request = if spec
+            .runtime_profile
+            .as_ref()
+            .is_some_and(|p| p.bootstrap.r#type == "erofs")
+            && (!spec.image.is_empty() || spec.execution.rootfs.is_some())
+        {
+            // Mounted EROFS verification can read a full legacy image. Keep disk IO off the RPC executor.
+            let spec = spec.clone();
+            let id = runtime_id.to_owned();
+            let devices = devices.to_vec();
+            let root = self.rootfs_identity.clone();
+            tokio::task::spawn_blocking(move || {
+                if let (Some(profile), Some(root)) = (&spec.runtime_profile, root) {
+                    if profile.bootstrap.sha256.is_none() && profile.bootstrap.root == root.path {
+                        recovery::verify_bootstrap(Path::new(&root.path), &root.sha256)?;
+                    }
+                }
+                start_request(&spec, &id, generation, &devices, &config)
+            })
+            .await
+            .map_err(unavailable)??
+        } else {
+            start_request(spec, runtime_id, generation, devices, &config)?
+        };
         crate::managed_mounts::prepare(spec).await?;
         runsc_mounts::normalize(&mut request).await?;
         Ok(self.request(request))
@@ -907,27 +931,25 @@ pub(crate) fn build_start_request(
         .iter()
         .map(environment_mount)
         .collect::<Result<Vec<_>>>()?;
-    if custom_rootfs {
-        mounts.extend(environment.map_or_else(Vec::new, |e| {
-            vec![proto::Mount {
-                r#type: if e.bootstrap.r#type == "image" {
-                    "bind".into()
-                } else {
-                    e.bootstrap.r#type.clone()
-                },
-                target: e.bootstrap.target.clone(),
-                options: if e.bootstrap.r#type == "image" {
-                    vec!["ro".into(), "rbind".into()]
-                } else {
-                    vec!["ro".into()]
-                },
-                source: Some(if e.bootstrap.r#type == "image" {
-                    proto::mount::Source::ImageUrl(e.bootstrap.image.clone())
-                } else {
-                    proto::mount::Source::HostPath(e.bootstrap.root.clone())
-                }),
-            }]
-        }));
+    if let Some(e) = environment.filter(|_| custom_rootfs) {
+        mounts.push(proto::Mount {
+            r#type: if e.bootstrap.r#type == "image" {
+                "bind".into()
+            } else {
+                e.bootstrap.r#type.clone()
+            },
+            target: e.bootstrap.target.clone(),
+            options: if e.bootstrap.r#type == "image" {
+                vec!["ro".into(), "rbind".into()]
+            } else {
+                vec!["ro".into()]
+            },
+            source: Some(if e.bootstrap.r#type == "image" {
+                proto::mount::Source::ImageUrl(e.bootstrap.image.clone())
+            } else {
+                proto::mount::Source::HostPath(trusted_bootstrap_path(e, config)?.to_owned())
+            }),
+        });
     }
     // Kata's default OCI spec mounts /dev as tmpfs but omits devpts. Execd
     // allocates terminals inside the guest, without CAP_SYS_ADMIN to mount it.
@@ -1099,7 +1121,15 @@ fn deployment_environment_accepts(
             // deployment. The caller may select the runtime and read-only
             // behavior, but cannot redirect the deployment-owned source,
             // bootstrap executable, or environment.
-            requested.bootstrap == configured.bootstrap
+            let a = &requested.bootstrap;
+            let b = &configured.bootstrap;
+            let compatible = a == b
+                || (a.r#type == "erofs"
+                    && b.r#type == "erofs"
+                    && a.target == b.target
+                    && a.entrypoint == b.entrypoint
+                    && a.image_process_config == b.image_process_config);
+            compatible
                 && requested.env == configured.env
                 && requested.rootfs.r#type == configured.rootfs.r#type
                 && requested.rootfs.path == configured.rootfs.path
@@ -1107,6 +1137,48 @@ fn deployment_environment_accepts(
         }
         _ => false,
     }
+}
+
+/// Resolve through node-owned paths even when a persisted profile names a different host path.
+fn trusted_bootstrap_path<'a>(
+    requested: &adx_core::runtime_profile::RuntimeProfile,
+    config: &'a Config,
+) -> Result<&'a str> {
+    let deployment = config
+        .runtime_profile
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("missing deployment bootstrap".into()))?;
+    let active = &deployment.bootstrap;
+    let digest = requested.bootstrap.sha256.as_deref();
+    if active.sha256.as_deref() == digest && requested.bootstrap.root == active.root {
+        if let Some(expected) = digest {
+            recovery::verify_bootstrap(Path::new(&active.root), expected)?;
+        }
+        return Ok(&active.root);
+    }
+    let legacy;
+    let expected = match digest {
+        Some(value) => value,
+        None if requested.bootstrap.root == deployment.rootfs.path => {
+            legacy = file_digest(Path::new(&deployment.rootfs.path))?;
+            &legacy
+        }
+        None => return Err(Error::Invalid("unrecognized local bootstrap".into())),
+    };
+    let path = if active.sha256.as_deref() == Some(expected) {
+        Path::new(&active.root)
+    } else if let Some(retained) = config.bootstrap_artifacts.get(expected) {
+        retained.as_path()
+    } else if active.sha256.is_none() && active.root == deployment.rootfs.path {
+        Path::new(&active.root)
+    } else {
+        return Err(Error::Invalid(
+            "bootstrap digest is not available on this node".into(),
+        ));
+    };
+    recovery::verify_bootstrap(path, expected)?;
+    path.to_str()
+        .ok_or_else(|| Error::Invalid("invalid bootstrap path".into()))
 }
 
 fn environment_s3(value: &adx_core::execution::S3Source) -> proto::S3Config {
@@ -1438,10 +1510,11 @@ impl RuntimeDriver for Sandboxd {
     fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
         let image = adx_core::checkpoint::immutable_oci_rootfs(spec);
         if ((!spec.image.is_empty() || spec.execution.rootfs.is_some()) && image.is_none())
-            || spec
-                .runtime_profile
-                .as_ref()
-                .is_some_and(|profile| Some(profile) != self.config.runtime_profile.as_ref())
+            || (spec.runtime_profile.is_some()
+                && !deployment_environment_accepts(
+                    spec.runtime_profile.as_ref(),
+                    self.config.runtime_profile.as_ref(),
+                ))
         {
             return Ok(BTreeMap::new());
         }
@@ -1458,12 +1531,48 @@ impl RuntimeDriver for Sandboxd {
         }
         let mut profile = published.clone();
         if let Some(image) = image {
+            if let Some(runtime) = &spec.runtime_profile {
+                trusted_bootstrap_path(runtime, &self.config)?;
+                let digest = runtime
+                    .bootstrap
+                    .sha256
+                    .as_deref()
+                    .unwrap_or(&published["ADX_RECOVERY_ROOTFS_SHA256"]);
+                if !self
+                    .published_bootstraps
+                    .artifacts
+                    .iter()
+                    .any(|value| value == digest)
+                {
+                    return Err(Error::Invalid("unverified mounted bootstrap".into()));
+                }
+                profile.insert(
+                    adx_core::checkpoint::RECOVERY_BOOTSTRAP_SHA256.into(),
+                    digest.into(),
+                );
+            }
             profile.insert(
                 adx_core::checkpoint::RECOVERY_OCI_ROOTFS.into(),
                 image.into(),
             );
         }
         Ok(profile)
+    }
+
+    fn bootstrap_inventory(&self) -> Result<crate::BootstrapInventory> {
+        let root = rootfs_identity(self.config.runtime_profile.as_ref())?;
+        let observed = recovery::profiles(root.as_ref(), &self.config.checkpoint_runtime_binaries)?;
+        let inventory =
+            recovery::bootstrap_inventory(&self.config, root.as_ref(), observed.get("runsc"))?;
+        if root != self.rootfs_identity
+            || observed != self.recovery_profiles
+            || inventory != self.published_bootstraps
+        {
+            return Err(unavailable(
+                "node recovery artifacts changed since registration",
+            ));
+        }
+        Ok(inventory)
     }
 
     async fn sandbox_id(&self, runtime_id: &str) -> Option<String> {

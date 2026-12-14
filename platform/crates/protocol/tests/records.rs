@@ -178,7 +178,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
         compatibility: None,
         runtime_profile: Some(serde_json::from_value(serde_json::json!({
             "rootfs": {"runtime_class": "runc", "type": "local", "path": "/opt/adx/runtime/rootfs.img", "readonly": false},
-            "bootstrap": {"type": "erofs", "root": "/opt/adx/runtime/rootfs.img", "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
+            "bootstrap": {"type": "erofs", "root": "/opt/adx/runtime/bootstrap.img", "sha256": "d".repeat(64), "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
             "env": {"PATH": "/bin:/usr/bin"}
         })).unwrap()),
         snapshot_id: None,

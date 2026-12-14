@@ -136,6 +136,19 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
         if relative.is_absolute() or ".." in relative.parts or sha256(root / relative) != digest:
             raise ValueError(f"package integrity check failed: {name}")
 
+    bootstrap = "runtime/adx-runtime-bootstrap"
+    if any(name.startswith(bootstrap + ".") for name in expected):
+        if not {bootstrap + ".img", bootstrap + ".json"} <= expected:
+            raise ValueError("incomplete bootstrap image")
+        metadata = json.loads((root / (bootstrap + ".json")).read_text())
+        binaries = {"adx-execd": files["runtime/adx-execd"]}
+        if envd_artifacts:
+            envd = json.loads((root / "runtime/envd/manifest.json").read_text())
+            binaries["envd"] = envd["sha256"]
+        if (metadata.get("target") != target or metadata.get("sha256") != files[bootstrap + ".img"]
+                or metadata.get("binaries") != binaries):
+            raise ValueError("bootstrap image provenance mismatch")
+
     if "runtime/adx-runtime-rootfs.img" in expected:
         provenance = json.loads((root / "runtime/adx-runtime-rootfs.json").read_text())
         pin = json.loads((root / "third_party/runtime-rootfs/source.json").read_text())

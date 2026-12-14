@@ -322,6 +322,41 @@ impl pb::node_service_server::NodeService for NodeRpc {
             )
             .await
             .map_err(status)?;
+        if request.measure_recovery {
+            let runtime = self.manager.services.runtime.clone();
+            let spec = request
+                .recovery_spec
+                .map(adx_core::EnvironmentSpec::try_from)
+                .transpose()
+                .map_err(status)?;
+            let class = spec
+                .as_ref()
+                .map_or("runsc", |spec| spec.runtime_class.as_str());
+            let supported = runtime.checkpoint_supported(class).await;
+            // General inventory remains available on nodes without a recovery backend.
+            // An execution-specific probe always propagates the failure to its migration.
+            if spec.is_some() || supported.is_ok() {
+                supported.map_err(status)?;
+                let (inventory, profile) = tokio::task::spawn_blocking(move || {
+                    let inventory = runtime.bootstrap_inventory()?;
+                    let profile = spec
+                        .as_ref()
+                        .map(|spec| runtime.recovery_profile(spec))
+                        .transpose()?
+                        .unwrap_or_default();
+                    Ok::<_, adx_core::Error>((inventory, profile))
+                })
+                .await
+                .map_err(|_| Status::unavailable("node measurement interrupted"))?
+                .map_err(status)?;
+                if !inventory.runsc.is_empty() {
+                    actual.runtime_bootstrap_sha256 = inventory.current;
+                    actual.bootstrap_artifacts = inventory.artifacts;
+                    actual.runtime_runsc_sha256 = inventory.runsc;
+                    actual.execution_recovery_profile = profile.into_iter().collect();
+                }
+            }
+        }
         let probe = request.task_id.is_empty() && request.epoch == 0;
         if !probe && (actual.task_id != request.task_id || actual.epoch != request.epoch) {
             return Err(Status::failed_precondition(

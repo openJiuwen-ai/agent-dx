@@ -105,6 +105,12 @@ class PackageTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(runsc.read_bytes())
             target = "x86_64-unknown-linux-gnu"
+            bootstrap = binaries / "adx-runtime-bootstrap.img"
+            bootstrap.write_bytes(b"minimal EROFS fixture")
+            bootstrap.with_suffix(".json").write_text(json.dumps({
+                "target": target, "sha256": pkg.sha(bootstrap),
+                "binaries": {"adx-execd": pkg.sha(binaries / "adx-execd")},
+            }))
             rootfs_source = json.loads((pkg.ROOT / "third_party/runtime-rootfs/source.json").read_text())
             rootfs_pin = rootfs_source["artifacts"][target]
             rootfs_provenance = {

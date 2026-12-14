@@ -420,4 +420,5 @@ message RuntimeBootstrap {
   repeated string entrypoint = 4;
   string image = 5;
   string image_process_config = 6;
+  optional string sha256 = 7;
 }

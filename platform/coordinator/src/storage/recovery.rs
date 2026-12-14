@@ -1,6 +1,9 @@
 //! Atomic ownership transfer after the source execution has been invalidated.
 use super::*;
-use adx_core::checkpoint::{immutable_oci_rootfs, RECOVERY_OCI_NODE, RECOVERY_OCI_ROOTFS};
+use adx_core::checkpoint::{
+    bootstrap_label, immutable_oci_rootfs, RECOVERY_BOOTSTRAP_SHA256, RECOVERY_OCI_NODE,
+    RECOVERY_OCI_ROOTFS,
+};
 use std::borrow::Cow;
 
 /// Operator-audited capture facts for one immutable shared artifact.
@@ -69,12 +72,7 @@ pub(crate) fn recovery_profile_requirements(
             .ok_or_else(|| {
                 Error::Invalid("checkpoint recovery compatibility evidence is missing".into())
             })?;
-        if key != "ADX_RECOVERY_ROOTFS_PATH"
-            && (value.len() != 64
-                || !value
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        {
+        if key != "ADX_RECOVERY_ROOTFS_PATH" && !adx_core::checkpoint::is_sha256(value) {
             return Err(Error::Invalid(
                 "invalid checkpoint recovery fingerprint".into(),
             ));
@@ -100,7 +98,7 @@ pub(crate) fn checkpoint_requirements(
             || runtime.rootfs.r#type != "local"
             || runtime.rootfs.path != *path
             || runtime.bootstrap.r#type != "erofs"
-            || runtime.bootstrap.root != *path
+            || (runtime.bootstrap.sha256.is_none() && runtime.bootstrap.root != *path)
     }) {
         return Err(Error::Invalid(
             "checkpoint recovery requires a verified execution rootfs".into(),
@@ -115,9 +113,66 @@ pub(crate) fn checkpoint_requirements(
                 "checkpoint OCI rootfs evidence does not match the execution image".into(),
             ));
         }
-        required.insert(RECOVERY_OCI_NODE.into(), "1".into());
+        let runtime = spec
+            .runtime_profile
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("missing OCI bootstrap profile".into()))?;
+        let digest = runtime
+            .bootstrap
+            .sha256
+            .as_ref()
+            .unwrap_or(&required["ADX_RECOVERY_ROOTFS_SHA256"]);
+        match profile.get(RECOVERY_BOOTSTRAP_SHA256) {
+            Some(captured) if adx_core::checkpoint::is_sha256(captured) && captured == digest => {
+                required.insert(bootstrap_label(captured), "1".into());
+            }
+            None if runtime.bootstrap.sha256.is_none() && runtime.bootstrap.root == *path => {
+                // Legacy OCI capability promised a same-source deployment root at this path.
+                required.insert(RECOVERY_OCI_NODE.into(), "1".into());
+            }
+            _ => {
+                return Err(Error::Invalid(
+                    "missing or incompatible captured bootstrap digest".into(),
+                ))
+            }
+        }
+    } else if profile.contains_key(RECOVERY_BOOTSTRAP_SHA256)
+        || profile.contains_key(RECOVERY_OCI_ROOTFS)
+    {
+        return Err(Error::Invalid(
+            "unexpected mounted image evidence on default root".into(),
+        ));
     }
     Ok(required)
+}
+
+/// A running execution has no checkpoint yet. Derive prospective requirements from
+/// its persisted spec and the source's measured capabilities; do not treat a node
+/// capability map as capture-time evidence.
+pub(crate) fn planned_checkpoint_requirements(
+    spec: &EnvironmentSpec,
+    labels: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut evidence = recovery_profile_requirements(&spec.runtime_class, labels)?;
+    if let Some(image) = immutable_oci_rootfs(spec) {
+        let runtime = spec
+            .runtime_profile
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("missing OCI bootstrap profile".into()))?;
+        let digest = runtime
+            .bootstrap
+            .sha256
+            .as_ref()
+            .unwrap_or(&evidence["ADX_RECOVERY_ROOTFS_SHA256"]);
+        if labels.get(&bootstrap_label(digest)).map(String::as_str) != Some("1") {
+            return Err(Error::Invalid(
+                "source lacks measured bootstrap capability".into(),
+            ));
+        }
+        evidence.insert(RECOVERY_BOOTSTRAP_SHA256.into(), digest.clone());
+        evidence.insert(RECOVERY_OCI_ROOTFS.into(), image.into());
+    }
+    checkpoint_requirements(spec, &evidence)
 }
 
 pub(crate) fn validate_checkpoint_target(

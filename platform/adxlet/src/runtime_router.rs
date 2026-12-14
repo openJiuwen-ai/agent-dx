@@ -90,6 +90,14 @@ impl RuntimeDriver for RuntimeRouter {
         self.class(&spec.runtime_class)?.recovery_profile(spec)
     }
 
+    fn bootstrap_inventory(&self) -> Result<crate::BootstrapInventory> {
+        self.sandboxd
+            .as_ref()
+            .map(RuntimeDriver::bootstrap_inventory)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.sandboxd
             .as_ref()

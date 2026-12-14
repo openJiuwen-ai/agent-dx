@@ -498,6 +498,8 @@ message NodeUpgradeInspectRequest {
   uint64 epoch = 2;
   string node_session_id = 3;
   string environment_id = 4;
+  bool measure_recovery = 5;
+  EnvironmentSpec recovery_spec = 6;
 }
 message NodeRecoveryAdmissionRequest {
   string task_id = 1;
@@ -531,4 +533,8 @@ message NodeUpgradeInspection {
   // Explicit maintenance protocol, including DeleteEnvironmentRequest field allocation.
   uint32 protocol_version = 17;
   bool guarded_resume = 18;
+  string runtime_bootstrap_sha256 = 19;
+  repeated string bootstrap_artifacts = 20;
+  string runtime_runsc_sha256 = 21;
+  map<string,string> execution_recovery_profile = 22;
 }

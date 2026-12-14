@@ -147,8 +147,19 @@ pub struct RuntimeRootfsIdentity {
     pub sha256: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootstrapInventory {
+    pub current: String,
+    pub artifacts: Vec<String>,
+    pub runsc: String,
+}
+
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
+    /// Return live measurements only while they agree with this session's published identity.
+    fn bootstrap_inventory(&self) -> Result<BootstrapInventory> {
+        Ok(Default::default())
+    }
     /// Unknown or non-local defaults cannot establish cross-node rootfs compatibility.
     fn runtime_rootfs_identity(&self) -> Option<RuntimeRootfsIdentity> {
         None

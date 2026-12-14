@@ -34,6 +34,8 @@ pub struct Bootstrap {
     pub root: String,
     #[serde(default)]
     pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub target: String,
     pub entrypoint: Vec<String>,
     #[serde(default = "default_image_process_config")]
@@ -64,8 +66,13 @@ impl RuntimeProfile {
             _ => false,
         };
         let matching_sources = match (self.rootfs.r#type.as_str(), self.bootstrap.r#type.as_str()) {
-            ("local", "erofs") => self.rootfs.path == self.bootstrap.root,
-            ("image", "image") => self.rootfs.image == self.bootstrap.image,
+            ("local", "erofs") => match &self.bootstrap.sha256 {
+                Some(digest) => crate::checkpoint::is_sha256(digest),
+                None => self.rootfs.path == self.bootstrap.root,
+            },
+            ("image", "image") => {
+                self.bootstrap.sha256.is_none() && self.rootfs.image == self.bootstrap.image
+            }
             _ => false,
         };
         if !rootfs_source
@@ -85,7 +92,7 @@ impl RuntimeProfile {
                 .iter()
                 .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
         {
-            return Err(Error::Invalid("runtime profile requires one matching local/EROFS or OCI image source, an absolute target and an entrypoint beneath it".into()));
+            return Err(Error::Invalid("runtime profile requires a same-source or digest-pinned local EROFS bootstrap, or matching OCI sources, an absolute target and an entrypoint beneath it".into()));
         }
         Ok(())
     }

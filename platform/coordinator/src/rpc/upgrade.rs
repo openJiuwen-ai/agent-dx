@@ -252,6 +252,8 @@ fn evidence(i: &pb::NodeUpgradeInspection, node: Option<&UpgradeNode>, id: &str)
         "authority_tasks":i.authority_tasks,"unknown":i.unknown,"strict_empty":node.is_some() && i.strict_empty,
         "may_have_executed":i.may_have_executed,"permit_id":node.and_then(|n| n.permit_id.as_ref()),
         "runtime_rootfs_sha256":i.runtime_rootfs_sha256,"runtime_rootfs_path":i.runtime_rootfs_path,
+        "runtime_bootstrap_sha256":i.runtime_bootstrap_sha256,"bootstrap_artifacts":i.bootstrap_artifacts,
+        "runtime_runsc_sha256":i.runtime_runsc_sha256,
         "protocol_version":i.protocol_version,"guarded_resume":i.guarded_resume})
 }
 
@@ -306,12 +308,27 @@ impl CoordinatorRpc {
         pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
         pb::NodeUpgradeInspection,
     )> {
+        self.inspect_node(node, environment, false, None).await
+    }
+
+    async fn inspect_node(
+        &self,
+        node: &StoredNode,
+        environment: &str,
+        measure_recovery: bool,
+        spec: Option<&EnvironmentSpec>,
+    ) -> Result<(
+        pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
+        pb::NodeUpgradeInspection,
+    )> {
         let mut client = self.upgrade_node_client(node).await?;
         let session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
         let view = client
             .inspect_node_upgrade(pb::NodeUpgradeInspectRequest {
                 node_session_id: session.clone(),
                 environment_id: environment.into(),
+                measure_recovery,
+                recovery_spec: spec.cloned().map(Into::into),
                 ..Default::default()
             })
             .await
@@ -473,7 +490,7 @@ impl CoordinatorRpc {
         let node = self.upgrade_node(id).await?;
         let session = node.session.as_ref().ok_or(Error::Conflict)?.id.clone();
         let task = self.upgrade_session().await.upgrade_task().await?;
-        let inspection = self.node_view(&node, "").await?;
+        let inspection = self.inspect_node(&node, "", true, None).await?.1;
         let bound = task
             .as_ref()
             .filter(|task| {
@@ -517,7 +534,7 @@ impl CoordinatorRpc {
                 return Ok(
                     json!({"version":2,"node_protocol_version":3,"planned_migration":true,"paused_transfer":true,
                 "quiesce":true,"drain":true,"guarded_resume":true,"migrate_deferral":true,
-                "session_isolation":true,"session_rebind":true,"scoped_registration":true,"scoped_retirement":true,"dual_pool_v1_migration":true,"recovery_compatibility":true,"runtime_rootfs_identity":true}),
+                "session_isolation":true,"session_rebind":true,"scoped_registration":true,"scoped_retirement":true,"dual_pool_v1_migration":true,"recovery_compatibility":true,"runtime_rootfs_identity":true,"bootstrap_recovery":true}),
                 );
             }
             if method == hyper::Method::GET {
@@ -2256,11 +2273,24 @@ impl CoordinatorRpc {
         &self,
         source: &StoredNode,
         target: &StoredNode,
-        spec: Option<&EnvironmentSpec>,
+        spec: &EnvironmentSpec,
     ) -> Result<()> {
-        let (source, target) =
-            tokio::try_join!(self.node_view(source, ""), self.node_view(target, ""))?;
-        matching_rootfs(&source, &target, spec)
+        let ((_, source_view), (_, target_view)) = tokio::try_join!(
+            self.inspect_node(source, "", true, Some(spec)),
+            self.inspect_node(target, "", true, Some(spec))
+        )?;
+        require_verified_node(source, &source_view)?;
+        require_verified_node(target, &target_view)?;
+        for (node, view) in [(source, &source_view), (target, &target_view)] {
+            if node.node.labels.get("ADX_RECOVERY_RUNTIME_runsc")
+                != Some(&view.runtime_runsc_sha256)
+            {
+                return Err(Error::Invalid(
+                    "runsc inspection differs from the registered session".into(),
+                ));
+            }
+        }
+        matching_rootfs(&source_view, &target_view, spec)
     }
 
     async fn migration_target_node(&self, op: &UpgradeOperation) -> Result<StoredNode> {
@@ -2920,9 +2950,11 @@ impl CoordinatorRpc {
                     )
                     .await?;
                 let target_node = self.upgrade_node(&target).await?;
-                self.require_matching_rootfs(&source_node, &target_node, Some(&stored.spec))
-                    .await?;
                 let was_running = source.state == EnvironmentState::Running;
+                if !was_running {
+                    self.require_matching_rootfs(&source_node, &target_node, &stored.spec)
+                        .await?;
+                }
                 task.operations.insert(
                     r.operation_id.clone(),
                     UpgradeOperation {
@@ -3062,15 +3094,12 @@ impl CoordinatorRpc {
                         .await?;
                 }
                 let defer_on_capacity = draining || r.defer_on_capacity;
-                if !scoped && !op.automatic_target {
-                    if draining
-                        && !task.drain_target_eligible(&op.target_node_id, &op.target_session_id)
-                    {
-                        return Err(Error::Conflict);
-                    }
-                    let target_node = self.migration_target_node(&op).await?;
-                    self.require_matching_rootfs(&source_node, &target_node, Some(&stored.spec))
-                        .await?;
+                if !scoped
+                    && !op.automatic_target
+                    && draining
+                    && !task.drain_target_eligible(&op.target_node_id, &op.target_session_id)
+                {
+                    return Err(Error::Conflict);
                 }
                 let source = stored.result.clone().ok_or(Error::Conflict)?;
                 if stored.assignment.generation != op.source_generation {
@@ -3108,6 +3137,27 @@ impl CoordinatorRpc {
                         .map(MigrationStep::Finished);
                 }
                 if source.state == EnvironmentState::Running {
+                    let target = self.migration_target_node(&op).await?;
+                    match self
+                        .require_matching_rootfs(&source_node, &target, &stored.spec)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(Error::Invalid(_) | Error::UnsupportedCapability(_)) if scoped => {
+                            return self
+                                .defer_running_migration(
+                                    &mut task,
+                                    &r.operation_id,
+                                    &source_node,
+                                    &stored.assignment,
+                                    Some(source.revision),
+                                    false,
+                                )
+                                .await
+                                .map(MigrationStep::Finished);
+                        }
+                        Err(error) => return Err(error),
+                    }
                     let paused = self
                         .checked_node(&source_node, "")
                         .await?
@@ -3190,12 +3240,23 @@ impl CoordinatorRpc {
                 let mut defer = user_paused;
                 let mut retry_target_admission = false;
                 let candidate = if scoped {
+                    // Preserve guarded source fallback if the receiver's artifacts changed after Pause.
+                    let verified = match self.migration_target_node(&op).await {
+                        Ok(node) => {
+                            self.require_matching_rootfs(&source_node, &node, &stored.spec)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if verified.is_err() {
+                        defer = true;
+                    }
                     None
                 } else if op.automatic_target {
                     match self.migration_target(&task, &stored, None, "").await {
                         Ok(target) => {
                             let node = self.upgrade_node(&target).await?;
-                            self.require_matching_rootfs(&source_node, &node, Some(&stored.spec))
+                            self.require_matching_rootfs(&source_node, &node, &stored.spec)
                                 .await?;
                             Some((target, node.session.ok_or(Error::Conflict)?.id))
                         }
@@ -3206,7 +3267,9 @@ impl CoordinatorRpc {
                         Err(error) => return Err(error),
                     }
                 } else {
-                    self.migration_target_node(&op).await?;
+                    let node = self.migration_target_node(&op).await?;
+                    self.require_matching_rootfs(&source_node, &node, &stored.spec)
+                        .await?;
                     None
                 };
                 let mut publication = Some(
@@ -3702,35 +3765,50 @@ fn migration_pause_matches(
 fn matching_rootfs(
     source: &pb::NodeUpgradeInspection,
     target: &pb::NodeUpgradeInspection,
-    spec: Option<&EnvironmentSpec>,
+    spec: &EnvironmentSpec,
 ) -> Result<()> {
-    let digest = &source.runtime_rootfs_sha256;
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        || digest != &target.runtime_rootfs_sha256
+    use adx_core::checkpoint::{is_sha256, RECOVERY_BOOTSTRAP_SHA256};
+    if spec.runtime_class != "runsc"
+        || !is_sha256(&source.runtime_rootfs_sha256)
+        || source.runtime_rootfs_sha256 != target.runtime_rootfs_sha256
         || !std::path::Path::new(&source.runtime_rootfs_path).is_absolute()
         || source.runtime_rootfs_path != target.runtime_rootfs_path
+        || !is_sha256(&source.runtime_runsc_sha256)
+        || source.runtime_runsc_sha256 != target.runtime_runsc_sha256
+        || source.execution_recovery_profile != target.execution_recovery_profile
     {
         return Err(Error::Invalid(
-            "migration requires matching verified default runtime rootfs bytes and paths".into(),
+            "migration requires matching verified execution recovery profiles".into(),
         ));
     }
-    if spec.is_some_and(|spec| {
-        !spec.image.is_empty()
-            || spec.execution.rootfs.is_some()
-            || spec.runtime_profile.as_ref().is_some_and(|profile| {
-                profile.rootfs.r#type != "local"
-                    || profile.rootfs.path != source.runtime_rootfs_path
-                    || profile.bootstrap.r#type != "erofs"
-                    || profile.bootstrap.root != source.runtime_rootfs_path
-            })
-    }) {
-        return Err(Error::Invalid(
-            "planned migration rootfs preflight supports only the deployment default local rootfs"
-                .into(),
-        ));
+    let captured = source
+        .execution_recovery_profile
+        .clone()
+        .into_iter()
+        .collect();
+    crate::storage::checkpoint_requirements(spec, &captured)?;
+    for view in [source, target] {
+        if view.unknown
+            || !is_sha256(&view.runtime_bootstrap_sha256)
+            || !view
+                .bootstrap_artifacts
+                .contains(&view.runtime_bootstrap_sha256)
+            || view
+                .bootstrap_artifacts
+                .iter()
+                .any(|digest| !is_sha256(digest))
+            || captured.get("ADX_RECOVERY_ROOTFS_SHA256") != Some(&view.runtime_rootfs_sha256)
+            || captured.get("ADX_RECOVERY_ROOTFS_PATH") != Some(&view.runtime_rootfs_path)
+            || captured.get("ADX_RECOVERY_RUNTIME_runsc") != Some(&view.runtime_runsc_sha256)
+            || (adx_core::checkpoint::immutable_oci_rootfs(spec).is_some()
+                && captured
+                    .get(RECOVERY_BOOTSTRAP_SHA256)
+                    .is_none_or(|digest| !view.bootstrap_artifacts.contains(digest)))
+        {
+            return Err(Error::Invalid(
+                "node lacks live recovery evidence for this execution".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -3763,6 +3841,55 @@ pub(super) fn registration_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_probes_both_sessions_for_the_execution_bootstrap() {
+        use adx_core::checkpoint::{RECOVERY_BOOTSTRAP_SHA256, RECOVERY_OCI_ROOTFS};
+        let digest = "b".repeat(64);
+        let mut spec: EnvironmentSpec = serde_json::from_value(json!({
+            "id":"demo", "tenant_id":"tenant", "runtime_class":"runsc", "priority":0,
+            "resources":{"cpu_millis":100,"memory_bytes":1024,"disk_bytes":0},
+            "image":format!("registry/app@sha256:{}", "d".repeat(64)),
+            "runtime_profile":{"rootfs":{"runtime_class":"runsc","type":"local","path":"/system.img"},
+                "bootstrap":{"root":"/old.img","type":"erofs","target":"/__adx","entrypoint":["/__adx/execd"],"sha256":digest}}
+        })).unwrap();
+        let mut source = pb::NodeUpgradeInspection {
+            runtime_bootstrap_sha256: digest.clone(),
+            runtime_rootfs_sha256: "a".repeat(64),
+            runtime_rootfs_path: "/system.img".into(),
+            runtime_runsc_sha256: "c".repeat(64),
+            bootstrap_artifacts: vec![digest.clone()],
+            execution_recovery_profile: [
+                ("ADX_RECOVERY_ROOTFS_SHA256".into(), "a".repeat(64)),
+                ("ADX_RECOVERY_ROOTFS_PATH".into(), "/system.img".into()),
+                ("ADX_RECOVERY_RUNTIME_runsc".into(), "c".repeat(64)),
+                (RECOVERY_OCI_ROOTFS.into(), spec.image.clone()),
+                (RECOVERY_BOOTSTRAP_SHA256.into(), digest.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let mut target = source.clone();
+        target.runtime_bootstrap_sha256 = "f".repeat(64);
+        target
+            .bootstrap_artifacts
+            .push(target.runtime_bootstrap_sha256.clone());
+        assert!(matching_rootfs(&source, &target, &spec).is_ok());
+        target.bootstrap_artifacts.remove(0);
+        assert!(matching_rootfs(&source, &target, &spec).is_err());
+        assert!(matching_rootfs(&target, &source, &spec).is_err());
+        spec.image.clear();
+        for view in [&mut target, &mut source] {
+            view.execution_recovery_profile
+                .remove(RECOVERY_BOOTSTRAP_SHA256);
+            view.execution_recovery_profile.remove(RECOVERY_OCI_ROOTFS);
+        }
+        assert!(matching_rootfs(&source, &target, &spec).is_ok());
+        target.runtime_runsc_sha256.clear();
+        assert!(matching_rootfs(&source, &target, &spec).is_err());
+        assert!(matching_rootfs(&source, &Default::default(), &spec).is_err());
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated Redis"]

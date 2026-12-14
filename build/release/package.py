@@ -84,6 +84,10 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
         inputs["runtime/adx-runtime-rootfs.json"] = runtime_root.with_suffix(".json")
         for name in ("source.json", "NOTICE"):
             inputs[f"third_party/runtime-rootfs/{name}"] = ROOT / "third_party/runtime-rootfs" / name
+    bootstrap = binary_dir / "adx-runtime-bootstrap.img"
+    if bootstrap.exists() or bootstrap.with_suffix(".json").exists():
+        inputs["runtime/adx-runtime-bootstrap.img"] = bootstrap
+        inputs["runtime/adx-runtime-bootstrap.json"] = bootstrap.with_suffix(".json")
     inputs["bin/redis-server"] = redis
     inputs["bin/redis-cli"] = redis_cli
     inputs["install.sh"] = ROOT / "build/release/install.sh"

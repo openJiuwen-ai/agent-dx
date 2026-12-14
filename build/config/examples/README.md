@@ -175,13 +175,33 @@ of two concurrent operations. Each downloaded file is verified against its SHA-2
 
 Configure matching `checkpoint_reclaimers` on Coordinator for every shared storage alias. Coordinator deletes shared objects/directories; adxlet only manages local files and cache eviction. AFS requires the same DFS namespace mounted on Coordinator and workers.
 
-Cross-node Resume/Recover and planned migration require capture-time recovery evidence. In the Adxlet service's `config`, explicitly set `checkpoint_runtime_binaries: {runsc: /absolute/path/to/runsc}` to the executable actually configured in sandboxd. An empty map allows local checkpoint use but leaves new captures without a cross-node recovery profile. This opt-in qualifies the deployment default-rootfs runsc profile and digest-pinned OCI rootfs executions using that profile. Each node measures executable bytes and rootfs identity and publishes reserved `ADX_RECOVERY_*` and `ADX_CHECKPOINT_SCOPE` labels. Host kernel release, CPU model and `/proc/cpuinfo` flags are not exact-match placement requirements; runsc validates the checkpoint's required CPU features during restore. Keep the measured inputs immutable throughout the node session. For OCI recovery, the capture must also contain the exact immutable image reference used by the Env, and targets must publish `ADX_RECOVERY_OCI=1`. Tagged OCI executions, other custom rootfs sources and other runtimes do not qualify. The runtime checks the checkpoint during restore.
+Cross-node Resume/Recover and planned migration require capture-time recovery evidence. In the Adxlet service's `config`, explicitly set `checkpoint_runtime_binaries: {runsc: /absolute/path/to/runsc}` to the executable actually configured in sandboxd. An empty map allows local checkpoint use but leaves new captures without a cross-node recovery profile. This opt-in qualifies the deployment default-rootfs runsc profile and digest-pinned OCI rootfs executions using that profile. Each node measures executable bytes and rootfs identity and publishes reserved `ADX_RECOVERY_*` and `ADX_CHECKPOINT_SCOPE` labels. Host kernel release, CPU model and `/proc/cpuinfo` flags are not exact-match placement requirements; runsc validates the checkpoint's required CPU features during restore. Keep the measured inputs immutable throughout the node session. For OCI recovery, the capture must also contain the exact immutable image reference used by the Env, and the measured bootstrap digest must match an eligible version on the target. Older same-source captures use the measured deployment root as evidence when their persisted profile explicitly selects it. Tagged OCI executions, other custom rootfs sources and other runtimes do not qualify. The runtime checks the checkpoint during restore.
 
 Prepare the recovery pool before updating Coordinator:
 
 1. Stage compatible adxlet targets with enough reserved capacity outside the old Coordinator's scheduling pool. Keep the old compatible pool available during preparation. In staging, check the registered `ADX_RECOVERY_RUNTIME_runsc`, `ADX_RECOVERY_ROOTFS_SHA256`, `ADX_RECOVERY_ROOTFS_PATH`, and `ADX_CHECKPOINT_SCOPE` against the approved capture profile and storage namespace. The old Coordinator's wire schema discards `recovery_profile`. Its scheduler can send legacy artifacts to an updated target that rejects them.
 2. Inventory every shared checkpoint that must survive an immediate source loss. Use audited records of the original capture to establish its runtime binary, rootfs, and backend namespace. Supply missing fields through Coordinator's `legacy_checkpoint_proofs` list, matching the recorded alias, location, size, runtime class and source runtime ID. If the original capture cannot be verified, resume on the original compatible source and recapture under independently verified conditions while the old pool remains available. Record that capture's evidence separately for the transition proof because the old Coordinator cannot persist its profile. Keep the existing deployment while any checkpoint that requires continuity still lacks reliable evidence. Measurements from newly registered targets only qualify those targets.
 3. Update Coordinator with the verified proofs, then register and admit the measured targets. Verify that newly captured points persist their profile and scope. Exercise recovery with the source unavailable before expanding the rollout. Proofs qualify only ordinary cross-node Resume/Recover. Planned migration still requires evidence in its source restore point. Remove transition proofs as their restore points are replaced or retired. A legacy point without capture evidence or a matching proof still requires its original compatible owner.
+
+### Separate EROFS bootstrap for sandboxd
+
+Build with `python3 build/runtime/bootstrap.py --binary /path/to/static/adx-execd --output-dir out/bootstrap`.
+Add `--envd-binary /path/to/static/envd` when using envd. The directory contains
+`adx-runtime-bootstrap.img` and `adx-runtime-bootstrap.json`. With the same
+static binaries, target and erofs-utils build, repeated builds produce identical bytes.
+The full deployment rootfs remains the default execution root.
+
+Install the image read-only on every participating node. Set `runtime_profile.bootstrap.root` to the
+installed absolute path, `type` to `erofs` and `sha256` to the manifest's 64 lowercase hex digits.
+For example, use `/opt/adx/runtime/bootstrap/<sha256>.img`, target `/__adx` and entrypoint
+`["/__adx/usr/local/bin/adx-execd"]`. Set `checkpoint_runtime_binaries.runsc` in the adxlet
+service config to the actual sandboxd executable (e.g. `/usr/local/bin/runsc`).
+During a rolling update, add `bootstrap_artifacts: {"<previous-sha256>": "/absolute/previous.img"}`
+to that config and retain the corresponding immutable files for the lifetime of dependent
+checkpoints. This includes the full rootfs digest for earlier same-source OCI executions.
+The node checks configured files before registration and checks the selected bytes again for
+execution and recovery. Changed files require a new registration session.
+Tag-only images and arbitrary local roots remain ineligible for migration.
 
 `node-jiuwenbox.json` 是 Jiuwenbox／Conch 的 adxlet 配置示例；替换 EROFS SHA256、Conch socket、镜像绑定和证书路径后使用。Linux 前置条件、配置语义及未完成的运行时验收见 [Jiuwenbox P0](../../../docs/testing/jiuwenbox-runtime.md)。
 

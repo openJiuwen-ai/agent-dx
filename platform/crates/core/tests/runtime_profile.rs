@@ -17,6 +17,7 @@ fn runtime_profile(
             readonly: false,
         },
         bootstrap: Bootstrap {
+            sha256: None,
             r#type: bootstrap_type.into(),
             root: root.into(),
             image: bootstrap_image.into(),
@@ -88,4 +89,25 @@ fn rejects_relative_image_process_config_path() {
     );
     value.bootstrap.image_process_config = "run/image-process.json".into();
     assert!(value.validate().is_err());
+}
+
+#[test]
+fn split_erofs_requires_a_lowercase_digest() {
+    let value = runtime_profile("local", "/system.img", "", "erofs", "/bootstrap.img", "");
+    let mut json = serde_json::to_value(value).unwrap();
+    assert!(serde_json::from_value::<RuntimeProfile>(json.clone())
+        .unwrap()
+        .validate()
+        .is_err());
+    for digest in [
+        "a".repeat(64),
+        "A".repeat(64),
+        "b".repeat(63),
+        format!("sha256:{}", "c".repeat(64)),
+    ] {
+        json["bootstrap"]["sha256"] = digest.clone().into();
+        let result = serde_json::from_value::<RuntimeProfile>(json.clone())
+            .and_then(|p| p.validate().map_err(serde::de::Error::custom));
+        assert_eq!(result.is_ok(), digest == "a".repeat(64));
+    }
 }

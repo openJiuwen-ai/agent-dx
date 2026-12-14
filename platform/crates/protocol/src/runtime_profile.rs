@@ -16,6 +16,7 @@ impl From<RuntimeProfile> for pb::RuntimeProfile {
             bootstrap: Some(pb::RuntimeBootstrap {
                 r#type: v.bootstrap.r#type,
                 root: v.bootstrap.root,
+                sha256: v.bootstrap.sha256,
                 target: v.bootstrap.target,
                 entrypoint: v.bootstrap.entrypoint,
                 image: v.bootstrap.image,
@@ -45,6 +46,7 @@ impl TryFrom<pb::RuntimeProfile> for RuntimeProfile {
             bootstrap: Bootstrap {
                 r#type: b.r#type,
                 root: b.root,
+                sha256: b.sha256,
                 image: b.image,
                 target: b.target,
                 entrypoint: b.entrypoint,

@@ -74,6 +74,15 @@ done
 python3 build/release/component.py rootfs-metadata \
   --directory out/buildkite/components/execd --output "$stage/adx-runtime-rootfs.json"
 
+# Compose the standalone mount from the verified guest binaries without
+# repacking the full rootfs or changing the reusable Execd component archive.
+bootstrap_args=(--binary "$stage/adx-execd" --output-dir "$stage" --target "$ADX_RELEASE_TARGET")
+if [[ -f "$stage/envd-manifest.json" ]]; then
+  dump.erofs --cat --path=/usr/local/bin/envd "$stage/adx-runtime-rootfs.img" > "$stage/bootstrap-envd"
+  bootstrap_args+=(--envd-binary "$stage/bootstrap-envd")
+fi
+python3 build/runtime/bootstrap.py "${bootstrap_args[@]}"
+
 echo "--- :python: Consume tested Environment SDK candidate"
 if [[ ${ADX_CANDIDATE_LOCAL:-0} != 1 ]]; then
   buildkite-agent artifact download 'out/buildkite/sdk/*' . --step sdk-package

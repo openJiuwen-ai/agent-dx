@@ -608,6 +608,7 @@ impl crate::Adxlet {
             may_have_executed: self.services.upgrade.may_have_executed()?,
             grants: control.grants,
             environment: None,
+            ..Default::default()
         })
     }
 }
