@@ -53,15 +53,16 @@ impl Adxlet {
                 devices: hold.devices.clone(),
             });
         }
-        // Local-first claims have no assignment yet; node upgrade isolation
-        // still applies to their tentative reservation.
+        // Persist before taking admission. Isolation can change while we wait.
         self.services.upgrade.record_action(&spec.id, 0, "create")?;
         let mut admission = self
             .services
             .admission
             .lock()
             .expect("shared state lock poisoned");
-        let devices = select_devices(&spec.scheduling.devices, &admission.devices.available())?;
+        let devices = select_devices(&spec.scheduling.devices, &admission.devices.available());
+        let _upgrade = self.services.upgrade.guard_local_create(&spec.id)?;
+        let devices = devices?;
         let token = format!("local-claim:{}", uuid::Uuid::new_v4());
         admission.reserve(
             &token,

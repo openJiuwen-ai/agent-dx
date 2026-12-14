@@ -429,11 +429,13 @@ impl ResourceLedger {
 
     /// Return NotFound without releasing either side if one entry is missing.
     pub fn release_with_devices(&mut self, devices: &mut DeviceLedger, id: &str) -> Result<()> {
-        if !self.contains(id) {
-            return Err(Error::NotFound);
+        let (owner, resources) = self.reservations.remove_entry(id).ok_or(Error::NotFound)?;
+        if let Err(error) = devices.release(id) {
+            self.reservations.insert(owner, resources);
+            return Err(error);
         }
-        devices.release(id)?;
-        self.release(id)
+        self.used = self.used.saturating_sub(resources);
+        Ok(())
     }
 
     /// Move a local hold to its runtime without re-admission. Missing holds or

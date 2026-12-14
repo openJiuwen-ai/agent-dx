@@ -430,7 +430,7 @@ impl DeviceLedger {
         if allocated.iter().any(|a| {
             !available
                 .iter()
-                .any(|d| d.id == a.id && d.kind == a.kind && d.model == a.model)
+                .any(|d| d.healthy && d.id == a.id && d.kind == a.kind && d.model == a.model)
         }) {
             return Err(Error::NoCapacity);
         }
@@ -444,14 +444,15 @@ impl DeviceLedger {
         allocated: &[DeviceAllocation],
     ) -> Result<()> {
         let existing = self.held(id);
-        let available = if existing.is_some() || allocated.is_empty() {
-            Vec::new()
-        } else {
-            self.available()
-        };
-        Self::check_reservation(requests, allocated, existing, &available)?;
+        Self::check_reservation(requests, allocated, existing, &self.inventory)?;
         if existing.is_some() {
             return Ok(());
+        }
+        if allocated
+            .iter()
+            .any(|d| self.busy.contains_key(&(d.kind, d.id)))
+        {
+            return Err(Error::NoCapacity);
         }
         self.busy
             .extend(allocated.iter().map(|d| ((d.kind, d.id), d.clone())));
@@ -545,9 +546,22 @@ mod tests {
         }];
         let allocated = select_devices(&requests, &cards).unwrap();
         let mut ledger = DeviceLedger::default();
+        let mut unhealthy = cards.clone();
+        unhealthy[0].healthy = false;
+        ledger.update(unhealthy.clone()).unwrap();
+        assert_eq!(
+            ledger.reserve("a", &requests, &allocated),
+            Err(Error::NoCapacity)
+        );
+        assert!(ledger.held("a").is_none());
         ledger.update(cards.clone()).unwrap();
         ledger.reserve("a", &requests, &allocated).unwrap();
-        assert!(ledger.reserve("b", &requests, &allocated).is_err());
+        assert_eq!(
+            ledger.reserve("b", &requests, &allocated),
+            Err(Error::NoCapacity)
+        );
+        ledger.update(unhealthy).unwrap();
+        ledger.reserve("a", &requests, &allocated).unwrap();
         ledger.update(vec![]).unwrap();
         ledger.update(cards).unwrap();
         assert!(ledger.available().is_empty());
