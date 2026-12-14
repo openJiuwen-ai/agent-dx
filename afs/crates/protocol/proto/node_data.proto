@@ -349,6 +349,8 @@ service OwnerFiles {
   rpc Link(OwnerLinkRequest) returns (OwnerLinkReply);
   // Optional HIXL read-ahead windows for read-only remote opens.
   rpc NegotiateHixl(OwnerNegotiateHixlRequest) returns (OwnerNegotiateHixlReply);
+  // The authenticated Home initiates the one-sided transfer.
+  rpc ReverseHixl(OwnerReverseHixlRequest) returns (OwnerReverseHixlReply);
   rpc PrepareReadHixl(OwnerPrepareReadHixlRequest) returns (OwnerPrepareReadHixlReply);
   rpc ReleaseHixlRead(OwnerReleaseHixlReadRequest) returns (OwnerReleaseHixlReadReply);
   rpc CloseHixl(OwnerCloseHixlRequest) returns (OwnerCloseHixlReply);
@@ -784,6 +786,11 @@ message OwnerNegotiateHixlRequest {
   repeated HixlSlotChecksumAlgorithm slot_checksum_algorithms = 10;
   // Fabric Host requires HCCS, zero pool dimensions and a verified domain.
   HixlMemoryKind memory_kind = 11;
+  bool reverse_reads = 12;
+  bool reverse_writes = 13;
+  // Index of the client engine. Home binds reverse transfers to its matching lane.
+  uint32 lane_id = 14;
+  bool snapshot_profile = 15;
 }
 
 // A negotiated session supports buffered reads and writes; each operation still
@@ -804,6 +811,37 @@ message OwnerNegotiateHixlReply {
   reserved "write_checksum_negotiated";
   bool buffered_write_supported = 12;
   HixlMemoryKind memory_kind = 13;
+  bool reverse_reads = 14;
+  bool reverse_writes = 15;
+  bool snapshot_profile = 16;
+}
+
+// The initiating peer owns the advertised export group until completion is attested.
+message OwnerReverseHixlRequest {
+  uint64 session_id = 1;
+  string operation_id = 2;
+  RootAccess access = 3;
+  OwnerHandle handle = 4;
+  uint64 offset = 5;
+  bool file_write = 6;
+  uint64 length = 7;
+  uint64 client_engine_generation = 8;
+  repeated OwnerHixlSlot slots = 9;
+  bytes checksum = 10;
+  bool kill_suidgid = 11;
+  uint32 timeout_ms = 12;
+  // Must match the lane bound to session_id during negotiation.
+  uint32 lane_id = 13;
+  // Snapshot read on a session that acknowledged the private FabricMem profile.
+  bool snapshot_profile = 14;
+}
+
+message OwnerReverseHixlReply {
+  string operation_id = 1;
+  uint64 engine_generation = 2;
+  uint64 count = 3;
+  bytes checksum = 4;
+  uint32 lane_id = 5;
 }
 
 // read_id is reader-generated and stays identical across transport retries of

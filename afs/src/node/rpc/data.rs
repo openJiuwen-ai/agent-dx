@@ -2172,7 +2172,21 @@ impl OwnerFiles for OwnerFilesService {
         &self,
         request: Request<afs_protocol::node_data::OwnerNegotiateHixlRequest>,
     ) -> Result<Response<afs_protocol::node_data::OwnerNegotiateHixlReply>, Status> {
+        let hello = request.get_ref();
+        if hello.reverse_reads || hello.reverse_writes {
+            owner_hixl::validate_reverse_endpoint(
+                &hello.client_engine_id,
+                afs_transport::grpc::peer_node_id(&request).as_deref(),
+            )?;
+        }
         owner_hixl_rpc!(self, request, "OwnerFiles.NegotiateHixl", negotiate)
+    }
+
+    async fn reverse_hixl(
+        &self,
+        request: Request<afs_protocol::node_data::OwnerReverseHixlRequest>,
+    ) -> Result<Response<afs_protocol::node_data::OwnerReverseHixlReply>, Status> {
+        owner_hixl_rpc!(self, request, "OwnerFiles.ReverseHixl", reverse_io)
     }
 
     async fn prepare_read_hixl(

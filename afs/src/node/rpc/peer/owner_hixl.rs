@@ -14,6 +14,7 @@ mod lane_sessions;
 use lane_sessions::LaneSessions;
 
 mod read_session;
+mod reverse;
 mod write;
 mod write_budget;
 pub(super) use read_session::{OwnerReadSession, WindowRead};
@@ -96,6 +97,7 @@ pub struct OwnerHixlPolicy {
 #[derive(Clone, Copy)]
 enum LeaseUse<'a> {
     Read,
+    Reverse,
     Write(Option<&'a OwnerHandle>),
 }
 
@@ -104,6 +106,10 @@ pub struct OwnerHixlReader {
     // Most nodes never see an indeterminate write; keep their read hot path lock-free here.
     uncertain_files: std::sync::OnceLock<StdMutex<UncertainFiles>>,
     native: Arc<dyn TransferRuntime>,
+    reverse_exports: Option<Arc<dyn crate::node::data_plane::hixl::ExportProvider>>,
+    reverse_reads: bool,
+    reverse_writes: bool,
+    snapshot_profile: bool,
     node_id: String,
     policy: OwnerHixlPolicy,
     timeout: Duration,
@@ -162,7 +168,10 @@ impl OwnerHixlReader {
         policy: OwnerHixlPolicy,
         timeout: Duration,
     ) -> afs_error::Result<Self> {
-        Self::from_runtime(native, node_id, policy, timeout)
+        let exports = crate::node::data_plane::hixl::runtime_export_provider(native.clone());
+        let mut reader = Self::from_runtime(native, node_id, policy, timeout)?;
+        reader.reverse_exports = Some(exports);
+        Ok(reader)
     }
 
     pub(super) fn from_runtime(
@@ -189,6 +198,10 @@ impl OwnerHixlReader {
         }
         Ok(Self {
             native,
+            reverse_exports: None,
+            reverse_reads: false,
+            reverse_writes: false,
+            snapshot_profile: false,
             uncertain_files: Default::default(),
             node_id,
             budget: Arc::new(WindowBudget::new(policy.host_budget_bytes)),
@@ -202,6 +215,17 @@ impl OwnerHixlReader {
             metrics: None,
             owner_metrics: None,
         })
+    }
+
+    pub(crate) fn with_snapshot_profile(mut self, enabled: bool) -> Self {
+        self.snapshot_profile = enabled && self.native.info().transport.is_fabric_mem();
+        self
+    }
+
+    pub(crate) fn with_reverse_policy(mut self, reads: bool, writes: bool) -> Self {
+        self.reverse_reads = reads;
+        self.reverse_writes = writes;
+        self
     }
 
     fn operation_deadline(&self) -> afs_error::Result<Instant> {
@@ -397,13 +421,25 @@ impl OwnerHixlReader {
         deadline: Instant,
         lane: usize,
     ) -> afs_error::Result<Option<HomeSession>> {
-        let info = self.native.info();
+        let reverse = self.reverse_reads || self.reverse_writes;
+        let info = if reverse {
+            self.native
+                .infos()
+                .into_iter()
+                .nth(lane)
+                .ok_or_else(|| protocol_error("reverse HIXL lane is absent"))?
+        } else {
+            self.native.info()
+        };
         let parameters = engine_transport_parameters(&info)?;
         let lane_count = u32::try_from(self.native.lane_count())
             .map_err(|_| protocol_error("OwnerFs HIXL lane count overflow"))?;
         let mut request = afs_tracing::request_with_current_context(OwnerNegotiateHixlRequest {
             access: Some(access.clone()),
             client_engine_id: info.engine_id.clone(),
+            reverse_reads: self.reverse_reads,
+            reverse_writes: self.reverse_writes,
+            snapshot_profile: self.offers_snapshot_profile(&info),
             client_engine_generation: info.generation,
             protocol_version: parameters.protocol_version,
             transport: parameters.transport as i32,
@@ -412,6 +448,8 @@ impl OwnerHixlReader {
             buffer_pool_size_mib: parameters.buffer_pool_size_mib,
             hccs_domain_id: parameters.hccs_domain_id,
             lane_count,
+            lane_id: u32::try_from(if reverse { lane } else { 0 })
+                .map_err(|_| protocol_error("OwnerFs HIXL lane ID overflow"))?,
             slot_checksum_algorithms: SlotChecksum::OFFER
                 .iter()
                 .map(|algorithm| algorithm.wire() as i32)
@@ -433,6 +471,7 @@ impl OwnerHixlReader {
         // Home registered this session when it answered; every failure from
         // here on must close it instead of leaving it to the Home TTL.
         let session = HomeSession {
+            local_generation: info.generation,
             write_budget: write_budget::WriteTicketBudget::default(),
             lane,
             last_home_activity: StdMutex::new(started),
@@ -489,6 +528,13 @@ impl OwnerHixlReader {
         connected
     }
 
+    fn offers_snapshot_profile(&self, info: &afs_transport::hixl::EngineInfo) -> bool {
+        self.snapshot_profile
+            && self.reverse_reads
+            && self.policy.snapshot_reads
+            && info.transport.is_fabric_mem()
+    }
+
     fn validate_negotiation(
         &self,
         reply: &OwnerNegotiateHixlReply,
@@ -496,7 +542,13 @@ impl OwnerHixlReader {
     ) -> afs_error::Result<()> {
         let local = self.native.infos();
         let parameters = engine_transport_parameters(&self.native.info())?;
-        if reply.session_id == 0
+        if reply.reverse_reads != self.reverse_reads
+            || reply.reverse_writes != self.reverse_writes
+            || (reply.snapshot_profile
+                && (!self.offers_snapshot_profile(&self.native.info())
+                    || SlotChecksum::from_reply(reply.slot_checksum_algorithm)
+                        != Some(SlotChecksum::Crc32c)))
+            || reply.session_id == 0
             || !parameters.matches_wire(
                 reply.protocol_version,
                 reply.transport,
@@ -578,8 +630,24 @@ impl OwnerHixlReader {
         budget: Option<BudgetLease>,
     ) -> afs_error::Result<Fetched> {
         let deadline = request.deadline;
+        let reverse = self.reverse_reads
+            && matches!(
+                request.purpose,
+                FetchPurpose::Demand | FetchPurpose::ProfileSnapshot
+            );
+        let purpose = if reverse {
+            LeaseUse::Reverse
+        } else {
+            LeaseUse::Read
+        };
         let Some(mut lease) = self
-            .acquire(&request.home, &request.client, &request.access, deadline)
+            .acquire_for(
+                &request.home,
+                &request.client,
+                &request.access,
+                deadline,
+                purpose,
+            )
             .await?
         else {
             return Ok(Fetched::Fallback);
@@ -589,6 +657,11 @@ impl OwnerHixlReader {
         let length = request.size.min(capacity);
         if length == 0 {
             return Err(protocol_error("OwnerFs HIXL window capacity is empty"));
+        }
+        let profile = request.purpose == FetchPurpose::ProfileSnapshot
+            && lease.session.reply.snapshot_profile;
+        if reverse && (request.purpose != FetchPurpose::ProfileSnapshot || profile) {
+            return self.fetch_reverse(request, length, budget, lease).await;
         }
         let prepare = OwnerPrepareReadHixlRequest {
             session_id: lease.session.reply.session_id,
@@ -635,6 +708,7 @@ impl OwnerHixlReader {
                 offset: request.offset,
                 bytes: Bytes::new(),
                 eof: true,
+                profile: None,
             }));
         }
         let eof = reply.eof;
@@ -657,6 +731,7 @@ impl OwnerHixlReader {
                 None => bytes.into(),
             },
             eof,
+            profile: None,
         }))
     }
 
@@ -994,6 +1069,7 @@ fn window_slots(remote_export_slots: usize, receive_slots: usize, windows: usize
 }
 
 struct HomeSession {
+    local_generation: u64,
     write_budget: write_budget::WriteTicketBudget,
     last_home_activity: StdMutex<Instant>,
     lane: usize,
@@ -1034,6 +1110,7 @@ impl HomeSession {
 /// window may stay parked for the next Prepare. The guard unlocks before the
 /// permit returns.
 struct HomeLease {
+    reverse_credit: Option<write_budget::WriteTicketReservation>,
     session: Arc<HomeSession>,
     guard: OwnedMutexGuard<HomeSlot>,
     flush: ParkedFlush,
@@ -1171,7 +1248,16 @@ impl ParkedFlush {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchPurpose {
+    Demand,
+    ProfileSnapshot,
+    Snapshot,
+    Prefetch,
+}
+
 struct FetchRequest {
+    purpose: FetchPurpose,
     home: String,
     client: OwnerFilesClient<Channel>,
     access: RootAccess,
@@ -1181,10 +1267,17 @@ struct FetchRequest {
     deadline: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct SnapshotCapacity {
+    slot: usize,
+    limit: usize,
+}
+
 struct FetchedWindow {
     offset: u64,
     bytes: Bytes,
     eof: bool,
+    profile: Option<SnapshotCapacity>,
 }
 
 enum Fetched {

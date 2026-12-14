@@ -25,11 +25,17 @@ use afs_protocol::node_data::{
     OwnerReadRequest, OwnerWriteReply, OwnerWriteRequest, owner_files_server::OwnerFilesServer,
 };
 use afs_transport::hixl::{
-    EngineInfo, HixlError, HixlErrorKind, HixlPhase, HixlReadOutcome, HixlReadTiming,
+    EngineInfo, HixlError, HixlErrorKind, HixlPhase, HixlReadOutcome, HixlReadTiming, TransferRole,
 };
 use std::ffi::OsStr;
 use std::sync::atomic::AtomicUsize;
 use tokio_stream::wrappers::TcpListenerStream;
+
+#[path = "tests/demand_routes.rs"]
+mod demand_routes;
+
+#[path = "tests/push_pipeline.rs"]
+mod push_pipeline;
 
 #[path = "tests/lane_isolation.rs"]
 mod lane_isolation;
@@ -83,6 +89,7 @@ impl TransferLane for MemoryReader {
 
     fn read_batch_timed_into(
         &self,
+        _role: TransferRole,
         peer: &str,
         windows: &[(u64, usize)],
         mut output: Vec<u8>,
@@ -136,6 +143,7 @@ impl TransferLane for MemoryReader {
 
     fn write_batch(
         &self,
+        _role: TransferRole,
         peer: &str,
         windows: &[(u64, usize)],
         mut bytes: Vec<u8>,
@@ -316,6 +324,7 @@ struct ReadReleaseProbe {
 }
 
 struct Fixture {
+    channel: Channel,
     reject_next_negotiation: Arc<AtomicBool>,
     reject_next_read_prepare: Arc<AtomicBool>,
     read_release_probe: Arc<StdMutex<Option<ReadReleaseProbe>>>,
@@ -326,6 +335,7 @@ struct Fixture {
     reader: Arc<OwnerHixlReader>,
     handler: Arc<FileHandler>,
     write_prepares: Arc<AtomicUsize>,
+    push_probe: Arc<StdMutex<Option<Arc<push_pipeline::PushProbe>>>>,
     lost_read_prepare_replies: Arc<AtomicUsize>,
     lost_read_releases: Arc<AtomicUsize>,
     stalled_release_session: Arc<AtomicU64>,
@@ -642,6 +652,8 @@ async fn fixture_with_runtime(
     let reject_read_prepare = reject_next_read_prepare.clone();
     let read_release_probe = Arc::new(StdMutex::new(None::<ReadReleaseProbe>));
     let probe_read_release = read_release_probe.clone();
+    let push_probe = Arc::new(StdMutex::new(None::<Arc<push_pipeline::PushProbe>>));
+    let reverse_probe = push_probe.clone();
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .layer(tower::layer::layer_fn(
@@ -656,6 +668,7 @@ async fn fixture_with_runtime(
                     let pause_open_reply = pause_open_reply.clone();
                     let probe_read_release = probe_read_release.clone();
                     let reject_negotiation = reject_negotiation.clone();
+                    let reverse_probe = reverse_probe.clone();
                     let reject_read_prepare = reject_read_prepare.clone();
                     tower::service_fn(move |request: axum::http::Request<tonic::body::Body>| {
                         use tower::ServiceExt;
@@ -695,6 +708,10 @@ async fn fixture_with_runtime(
                         let probe_read_release = probe_read_release.clone();
                         let inspect_release = probe_read_release.lock().unwrap().is_some();
                         let path = request.uri().path();
+                        let reverse = (path.ends_with("/ReverseHixl")
+                            || path.ends_with("/NegotiateHixl"))
+                        .then(|| reverse_probe.lock().unwrap().clone())
+                        .flatten();
                         let negotiation_refused = path.ends_with("/NegotiateHixl")
                             && reject_negotiation.swap(false, Ordering::SeqCst);
                         let prepare_refused = path.ends_with("/PrepareReadHixl")
@@ -716,6 +733,9 @@ async fn fixture_with_runtime(
                                     code, message,
                                 )
                                 .into_http());
+                            }
+                            if let Some(probe) = reverse {
+                                return Ok(probe.respond(request).await);
                             }
                             let request = if (stall_release != 0
                                 || lose_release_session != 0
@@ -861,13 +881,14 @@ async fn fixture_with_runtime(
             .with_metrics(HixlMetrics::register(&registry).unwrap()),
     );
     let client = owner_files_client_from_channel_with_runtime_and_metrics(
-        channel,
+        channel.clone(),
         tokio::runtime::Handle::current(),
         None,
     )
     .with_data_transport(policy.mode, None, Duration::from_secs(5))
     .with_hixl(reader.clone(), "node-a".to_owned());
     Fixture {
+        channel,
         client: Arc::new(client),
         reject_next_negotiation,
         reject_next_read_prepare,
@@ -878,6 +899,7 @@ async fn fixture_with_runtime(
         reader,
         handler,
         write_prepares,
+        push_probe,
         lost_read_prepare_replies,
         lost_read_releases,
         stalled_release_session,
@@ -1043,6 +1065,7 @@ async fn eight_windows_on_one_wire_split_a_128_slot_export_pool() {
     fixture.native.hold_read.store(true, Ordering::SeqCst);
     for _ in 0..WINDOWS {
         let request = FetchRequest {
+            purpose: FetchPurpose::Demand,
             home: "node-a".to_owned(),
             client: client.clone(),
             access: access.clone(),
@@ -1271,6 +1294,7 @@ async fn one_wire_with_eight_admissions_can_prepare_a_128_mib_group() {
         .with_client(move |client| open(&client, libc::O_RDONLY))
         .await;
     let request = FetchRequest {
+        purpose: FetchPurpose::Demand,
         home: "node-a".to_owned(),
         client: fixture.client.cloned_client().unwrap(),
         access: root_access(&grant()),
@@ -1785,6 +1809,7 @@ async fn dropping_the_fetch_waiter_keeps_exports_until_the_native_read_finishes(
             .await
     };
     let request = FetchRequest {
+        purpose: FetchPurpose::Demand,
         home: "node-a".to_owned(),
         client: fixture.client.cloned_client().unwrap(),
         access: root_access(&grant()),
@@ -2308,6 +2333,7 @@ async fn lost_read_prepare_replies_release_window_and_batch_without_native_reads
         .await;
     let rpc = fixture.client.cloned_client().unwrap();
     let window_request = || FetchRequest {
+        purpose: FetchPurpose::Demand,
         home: "node-a".to_owned(),
         client: rpc.clone(),
         access: root_access(&grant()),
@@ -2400,6 +2426,7 @@ async fn unsupported_batch_leaves_the_session_available_for_a_window() {
         .clone()
         .fetch(
             FetchRequest {
+                purpose: FetchPurpose::Demand,
                 home: "node-a".to_owned(),
                 client: rpc,
                 access: root_access(&grant()),
@@ -3945,4 +3972,67 @@ async fn batch_prepare_transport_error_does_not_fall_back_to_grpc() {
     assert_eq!(error.kind(), afs_error::ErrorKind::Unavailable);
     assert_eq!(fixture.grpc_reads(), 0);
     assert_eq!(fixture.native_read_batches(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_session_waits_for_its_last_inflight_lease_before_rotating() {
+    let mut config = policy(DataMode::Hixl);
+    config.sessions_per_home = 2;
+    let fixture = fixture(config, true).await;
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let acquire = || fixture.reader.acquire("node-a", &client, &access, deadline);
+    let last = acquire().await.unwrap().unwrap();
+    let old_id = last.session.reply.session_id;
+    for _ in 0..write_budget::MAX_SESSION_WRITE_TICKETS {
+        last.session.write_budget.try_reserve().unwrap().mark_sent();
+    }
+    let mut next = std::pin::pin!(acquire());
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(last);
+    let next = next.await.unwrap().unwrap();
+    assert_ne!(next.session.reply.session_id, old_id);
+    assert_eq!(fixture.negotiations(), 2);
+    assert_eq!(operations(&fixture.registry, "close"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_admission_owns_the_last_credit_and_refunds_an_unsent_request() {
+    let mut config = policy(DataMode::Hixl);
+    config.sessions_per_home = 2;
+    let fixture = fixture(config, true).await;
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let acquire = || {
+        fixture
+            .reader
+            .acquire_for("node-a", &client, &access, deadline, LeaseUse::Reverse)
+    };
+    let last = acquire().await.unwrap().unwrap();
+    let old_id = last.session.reply.session_id;
+    for _ in 1..write_budget::MAX_SESSION_WRITE_TICKETS {
+        last.session.write_budget.try_reserve().unwrap().mark_sent();
+    }
+    assert!(last.session.write_budget.is_full());
+    let mut next = std::pin::pin!(acquire());
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(last); // Never dispatched: the last credit is reusable on this grant.
+    let mut next = next.await.unwrap().unwrap();
+    assert_eq!(next.session.reply.session_id, old_id);
+    next.reverse_credit.as_mut().unwrap().mark_sent();
+    drop(next);
+    let successor = acquire().await.unwrap().unwrap();
+    assert_ne!(successor.session.reply.session_id, old_id);
+    assert_eq!(fixture.negotiations(), 2);
+}
+
+#[test]
+fn profile_window_respects_eof_and_never_expands_random_reads() {
+    let m = 1024 * 1024;
+    assert_eq!(profile_window_size(m, 4 * m, 16 * m, true), 4 * m);
+    assert_eq!(profile_window_size(m, 8 * m, 12 * m, true), 8 * m);
+    assert_eq!(profile_window_size(m, 16 * m, 4 * m, true), 4 * m);
+    assert_eq!(profile_window_size(m, 16 * m, 16 * m, false), m);
 }

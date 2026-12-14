@@ -45,6 +45,7 @@ async fn a_writer_uses_the_same_wire_while_another_window_is_reading() {
     let pause = lane_isolation::PauseFirstRead::new(&fixture.native);
     let read_task = tokio::spawn(fixture.reader.clone().fetch(
         FetchRequest {
+            purpose: FetchPurpose::Demand,
             home: "node-a".to_owned(),
             client: fixture.client.cloned_client().unwrap(),
             access: root_access(&grant()),
