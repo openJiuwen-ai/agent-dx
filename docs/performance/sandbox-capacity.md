@@ -22,7 +22,12 @@ the target rate is reported separately from the achieved rate.
 
 Measurement conditions, 2026-12-05:
 
-- Source build `a2c6de86aa43b277599aec91edeb78057aa5c746`.
+- Coordinator source `a2c6de86aa43b277599aec91edeb78057aa5c746`; API,
+  adxlet and Ingress reused verified release binaries from
+  `1dbd3db35bacdc722112214a9988a429d37d72f7`.
+- SDK `adx-environment 0.1.0rc3`, sandboxd
+  `69e38e113025fd88722c758c70da8d9c6ab5015e`.
+- Coordinator used System/glibc 2.39 with periodic reclamation enabled at 60 s.
 - Same-AZ `ac9.8xlarge.2` nodes, HCE3 kernel
   `6.6.0-72.0.0.76.r1561_118.hce3.x86_64`, cgroup v2.
 - Central scheduling, hot local EROFS, network ACL disabled.

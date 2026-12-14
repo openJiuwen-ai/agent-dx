@@ -1,5 +1,9 @@
 # ADX troubleshooting
 
+AI agents can start with the [ADX troubleshooting skill](../../.agent/skill/adx-troubleshooting/SKILL.md),
+which selects evidence and verification steps for the reported operation. This
+guide provides the detailed command and component reference.
+
 Start from the failing operation and follow the component that owns its result.
 Correlate the public request with authoritative lifecycle state, runtime state
 and measured resource pressure before changing configuration or restarting a
