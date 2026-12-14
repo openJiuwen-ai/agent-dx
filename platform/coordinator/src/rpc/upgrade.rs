@@ -311,35 +311,40 @@ impl CoordinatorRpc {
         self.inspect_node(node, environment, false, None).await
     }
 
-    async fn inspect_node(
-        &self,
-        node: &StoredNode,
-        environment: &str,
+    fn inspect_node<'a>(
+        &'a self,
+        node: &'a StoredNode,
+        environment: &'a str,
         measure_recovery: bool,
-        spec: Option<&EnvironmentSpec>,
-    ) -> Result<(
-        pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
-        pb::NodeUpgradeInspection,
-    )> {
-        let mut client = self.upgrade_node_client(node).await?;
-        let session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
-        let view = client
-            .inspect_node_upgrade(pb::NodeUpgradeInspectRequest {
-                node_session_id: session.clone(),
-                environment_id: environment.into(),
-                measure_recovery,
-                recovery_spec: spec.cloned().map(Into::into),
-                ..Default::default()
-            })
-            .await
-            .map_err(adx_protocol::dependency_status)?
-            .into_inner();
-        if view.protocol_version != 3 || &view.node_session_id != session {
-            return Err(Error::Invalid(
-                "node upgrade protocol version 3 and matching process session required".into(),
-            ));
-        }
-        Ok((client, view))
+        spec: Option<&'a EnvironmentSpec>,
+    ) -> RpcFuture<
+        'a,
+        (
+            pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
+            pb::NodeUpgradeInspection,
+        ),
+    > {
+        Box::pin(async move {
+            let mut client = self.upgrade_node_client(node).await?;
+            let session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
+            let view = client
+                .inspect_node_upgrade(pb::NodeUpgradeInspectRequest {
+                    node_session_id: session.clone(),
+                    environment_id: environment.into(),
+                    measure_recovery,
+                    recovery_spec: spec.cloned().map(|value| Box::new(value.into())),
+                    ..Default::default()
+                })
+                .await
+                .map_err(adx_protocol::dependency_status)?
+                .into_inner();
+            if view.protocol_version != 3 || &view.node_session_id != session {
+                return Err(Error::Invalid(
+                    "node upgrade protocol version 3 and matching process session required".into(),
+                ));
+            }
+            Ok((client, view))
+        })
     }
 
     pub(super) async fn check_migration_admission(
@@ -2269,28 +2274,35 @@ impl CoordinatorRpc {
         ))
     }
 
-    async fn require_matching_rootfs(
-        &self,
-        source: &StoredNode,
-        target: &StoredNode,
-        spec: &EnvironmentSpec,
-    ) -> Result<()> {
-        let ((_, source_view), (_, target_view)) = tokio::try_join!(
-            self.inspect_node(source, "", true, Some(spec)),
-            self.inspect_node(target, "", true, Some(spec))
-        )?;
-        require_verified_node(source, &source_view)?;
-        require_verified_node(target, &target_view)?;
-        for (node, view) in [(source, &source_view), (target, &target_view)] {
-            if node.node.labels.get("ADX_RECOVERY_RUNTIME_runsc")
-                != Some(&view.runtime_runsc_sha256)
-            {
-                return Err(Error::Invalid(
-                    "runsc inspection differs from the registered session".into(),
-                ));
+    fn require_matching_rootfs<'a>(
+        &'a self,
+        source: &'a StoredNode,
+        target: &'a StoredNode,
+        spec: &'a EnvironmentSpec,
+    ) -> RpcFuture<'a, ()> {
+        Box::pin(async move {
+            let ((_, source_view), (_, target_view)) =
+                tokio::time::timeout(self.0.timeout, async {
+                    tokio::try_join!(
+                        self.inspect_node(source, "", true, Some(spec)),
+                        self.inspect_node(target, "", true, Some(spec))
+                    )
+                })
+                .await
+                .map_err(|_| Error::Unavailable("node recovery inspection timed out".into()))??;
+            require_verified_node(source, &source_view)?;
+            require_verified_node(target, &target_view)?;
+            for (node, view) in [(source, &source_view), (target, &target_view)] {
+                if node.node.labels.get("ADX_RECOVERY_RUNTIME_runsc")
+                    != Some(&view.runtime_runsc_sha256)
+                {
+                    return Err(Error::Invalid(
+                        "runsc inspection differs from the registered session".into(),
+                    ));
+                }
             }
-        }
-        matching_rootfs(&source_view, &target_view, spec)
+            matching_rootfs(&source_view, &target_view, spec)
+        })
     }
 
     async fn migration_target_node(&self, op: &UpgradeOperation) -> Result<StoredNode> {
@@ -3248,8 +3260,10 @@ impl CoordinatorRpc {
                         }
                         Err(error) => Err(error),
                     };
-                    if verified.is_err() {
+                    if let Err(error) = verified {
                         defer = true;
+                        retry_target_admission =
+                            matches!(error, Error::Unavailable(_) | Error::DeadlineExceeded(_));
                     }
                     None
                 } else if op.automatic_target {

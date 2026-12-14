@@ -326,7 +326,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
             let runtime = self.manager.services.runtime.clone();
             let spec = request
                 .recovery_spec
-                .map(adx_core::EnvironmentSpec::try_from)
+                .map(|spec| adx_core::EnvironmentSpec::try_from(*spec))
                 .transpose()
                 .map_err(status)?;
             let class = spec
