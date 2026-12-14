@@ -641,6 +641,89 @@ async fn scoped_v1_pinned_image_checks_retained_bootstrap_before_pause() {
     server.abort();
 }
 
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_target_reports_only_a_measured_missing_bootstrap() {
+    let mut specification = spec();
+    specification.image = format!("registry.example/app@sha256:{}", "a".repeat(64));
+    let digest = "e".repeat(64);
+    let bootstrap = &mut specification.runtime_profile.as_mut().unwrap().bootstrap;
+    bootstrap.sha256 = Some(digest.clone());
+    bootstrap.root = "/runtime/bootstrap/previous.img".into();
+    let mut rig = Rig::with_spec(Duration::from_secs(4), 3600, specification).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    rig.target
+        .report
+        .labels
+        .remove(&adx_core::checkpoint::bootstrap_label(&digest));
+    let period = Duration::from_secs(60);
+    report(&mut rig.target, &rig.address, period).await.unwrap();
+    let (address, server, migrate) = prepare_scoped_v1_migration(
+        &rig,
+        running.assignment.unwrap().generation,
+        running.revision,
+        period,
+    )
+    .await;
+    let request =
+        |body: serde_json::Value| upgrade_response(address, "POST", MIGRATE_PATH, body.to_string());
+    // A missing registration label alone cannot prove the file is absent.
+    let (status, body) = request(migrate.clone()).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["error"]["message"], "capacity unavailable");
+    rig.target
+        .backend
+        .missing_retained_bootstrap
+        .store(true, Ordering::SeqCst);
+    let (status, body) = request(migrate.clone()).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["error"]["code"], "ResourceExhausted");
+    assert_eq!(
+        body["error"]["message"],
+        format!("target b lacks required bootstrap SHA-256 {digest}")
+    );
+    let mut unknown = migrate.clone();
+    unknown["target_node_id"] = "unknown".into();
+    let (status, body) = request(unknown).await;
+    assert_eq!(status, 429);
+    assert_eq!(body["error"]["message"], "capacity unavailable");
+    // With an independent resource shortfall the placement error remains generic.
+    let capacity = spec().resources;
+    let reduced = Resources {
+        cpu_millis: 50,
+        memory_bytes: 64,
+        disk_bytes: 0,
+    };
+    rig.target.manager.update_capacity(reduced, period).unwrap();
+    rig.target.report.capacity = Some(reduced.into());
+    report(&mut rig.target, &rig.address, period).await.unwrap();
+    let (status, body) = request(migrate.clone()).await;
+    assert_eq!(status, 429);
+    assert_eq!(body["error"]["message"], "capacity unavailable");
+    rig.target
+        .manager
+        .update_capacity(capacity, period)
+        .unwrap();
+    rig.target.report.capacity = Some(capacity.into());
+    report(&mut rig.target, &rig.address, period).await.unwrap();
+    rig.target.task.abort();
+    let (status, body) = request(migrate).await;
+    assert_eq!(status, 429);
+    assert_eq!(body["error"]["message"], "capacity unavailable");
+    let current = rig.session.get("sleep").await.unwrap().result.unwrap();
+    assert_eq!(current.state, adx_core::EnvironmentState::Running);
+    assert_eq!(current.revision, running.revision);
+    assert!(rig
+        .session
+        .upgrade_task()
+        .await
+        .unwrap()
+        .unwrap()
+        .operations
+        .is_empty());
+    server.abort();
+}
+
 async fn save_prepared_v1_move(rig: &Rig, generation: u64, source_revision: u64) {
     // Persist the intent before delivering the migration RPC to adxlet.
     let mut task = rig.session.upgrade_task().await.unwrap().unwrap();

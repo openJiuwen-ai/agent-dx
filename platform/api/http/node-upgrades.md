@@ -285,6 +285,11 @@ An explicitly digest-pinned OCI execution requires the same captured image refer
 and the measured bootstrap version on both nodes. Planned migration checks the live
 execution profile on both nodes before Pause. An older node with missing inspection
 fields cannot authorize this migration. Restore verifies the checkpoint profile again.
+A scoped migration to a named receiver returns HTTP 429 with code `ResourceExhausted`
+when placement rejects the receiver. If its only unmatched placement requirement is
+the execution's explicitly pinned bootstrap and the receiver's current session
+confirms that digest is absent, the error message names the receiver and digest.
+The source keeps its current state and the coordinator creates no migration operation.
 
 Whole-node `strict_empty` requires closed admission, no Controllers, holds,
 authority work, runtime executions or ledger allocations, and a current

@@ -3632,6 +3632,36 @@ impl CoordinatorRpc {
             "durability":"Published","resources_held":stored.resources_held(),"outcome":"completed","completed":true}),
         )
     }
+    async fn target_lacks_bootstrap(
+        &self,
+        target: &StoredNode,
+        task: &UpgradeTask,
+        digest: &str,
+    ) -> bool {
+        use adx_core::checkpoint::is_sha256;
+        let Ok(Ok((_, view))) =
+            tokio::time::timeout(self.0.timeout, self.inspect_node(target, "", true, None)).await
+        else {
+            return false;
+        };
+        let Some(binding) = task.nodes.get(&target.node.id) else {
+            return false;
+        };
+        require_verified_node(target, &view).is_ok()
+            && view.guarded_resume
+            && view.task_id == task.task_id
+            && view.epoch == task.epoch
+            && view.revision == binding.control_revision
+            && view.phase == binding.phase
+            && is_sha256(&view.runtime_runsc_sha256)
+            && target.node.labels.get("ADX_RECOVERY_RUNTIME_runsc")
+                == Some(&view.runtime_runsc_sha256)
+            && verified_bootstrap_inventory(&view)
+            && !view
+                .bootstrap_artifacts
+                .iter()
+                .any(|artifact| artifact == digest)
+    }
     async fn migration_target(
         &self,
         task: &UpgradeTask,
@@ -3703,13 +3733,56 @@ impl CoordinatorRpc {
                         live.expired
                             || !live.inspected
                             || live.report.reconciling
+                            || node
+                                .session
+                                .as_ref()
+                                .is_none_or(|session| session.id != live.session)
                             || live.last_seen.elapsed() >= self.0.heartbeat_timeout
                     })
-            }) || !state.scheduler.migration_candidate(&spec, id)?
-            {
+            }) {
                 return Err(Error::NoCapacity);
             }
-            return Ok(id.into());
+            if state.scheduler.migration_candidate(&spec, id)? {
+                return Ok(id.into());
+            }
+            // Only diagnose an explicit mounted version after normal placement has rejected it.
+            let digest = stored
+                .spec
+                .runtime_profile
+                .as_ref()
+                .and_then(|p| p.bootstrap.sha256.as_deref())
+                .filter(|_| {
+                    stored.spec.runtime_class == "runsc"
+                        && adx_core::checkpoint::immutable_oci_rootfs(&stored.spec).is_some()
+                })
+                .ok_or(Error::NoCapacity)?;
+            let label = adx_core::checkpoint::bootstrap_label(digest);
+            let receiver = state.nodes.get(id).ok_or(Error::NoCapacity)?;
+            if receiver.node.labels.contains_key(&label) {
+                return Err(Error::NoCapacity);
+            }
+            let mut diagnostic = spec;
+            for selector in &mut diagnostic.scheduling.required_node {
+                // Remove only the generated requirement, preserving tenant predicates.
+                let index = selector
+                    .expressions
+                    .iter()
+                    .rposition(|rule| rule.key == label)
+                    .ok_or(Error::NoCapacity)?;
+                selector.expressions.remove(index);
+            }
+            if !state.scheduler.migration_candidate(&diagnostic, id)? {
+                return Err(Error::NoCapacity);
+            }
+            let receiver = receiver.clone();
+            drop(state);
+            if Box::pin(self.target_lacks_bootstrap(&receiver, task, digest)).await {
+                return Err(Error::BackendFailure {
+                    code: adx_core::BackendFailureCode::ResourceExhausted,
+                    message: format!("target {id} lacks required bootstrap SHA-256 {digest}"),
+                });
+            }
+            return Err(Error::NoCapacity);
         }
         let excluded = if task
             .nodes
@@ -3774,6 +3847,18 @@ fn migration_pause_matches(
     })
 }
 
+fn verified_bootstrap_inventory(view: &pb::NodeUpgradeInspection) -> bool {
+    use adx_core::checkpoint::is_sha256;
+    is_sha256(&view.runtime_bootstrap_sha256)
+        && view
+            .bootstrap_artifacts
+            .contains(&view.runtime_bootstrap_sha256)
+        && view
+            .bootstrap_artifacts
+            .iter()
+            .all(|digest| is_sha256(digest))
+}
+
 // This admission check covers the deployment-owned local EROFS root only.
 // Other roots need their own artifact compatibility contract before planned migration.
 fn matching_rootfs(
@@ -3803,14 +3888,7 @@ fn matching_rootfs(
     crate::storage::checkpoint_requirements(spec, &captured)?;
     for view in [source, target] {
         if view.unknown
-            || !is_sha256(&view.runtime_bootstrap_sha256)
-            || !view
-                .bootstrap_artifacts
-                .contains(&view.runtime_bootstrap_sha256)
-            || view
-                .bootstrap_artifacts
-                .iter()
-                .any(|digest| !is_sha256(digest))
+            || !verified_bootstrap_inventory(view)
             || captured.get("ADX_RECOVERY_ROOTFS_SHA256") != Some(&view.runtime_rootfs_sha256)
             || captured.get("ADX_RECOVERY_ROOTFS_PATH") != Some(&view.runtime_rootfs_path)
             || captured.get("ADX_RECOVERY_RUNTIME_runsc") != Some(&view.runtime_runsc_sha256)
