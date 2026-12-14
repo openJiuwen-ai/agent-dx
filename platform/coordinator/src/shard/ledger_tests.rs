@@ -94,6 +94,7 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
                 retirement: None,
                 last_incident_id: None,
                 upgrade_pause: None,
+                process_maintenance: None,
             },
         );
         for i in 0..count {

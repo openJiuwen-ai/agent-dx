@@ -12,14 +12,30 @@ use clap::Parser;
 async fn http_adxlet_upgrade_stages_into_shared_cache_and_keeps_status_responsive() {
     let mut fixture = Fixture::new(0, false, true).await;
     let bytes = fs::read(fixture.args.binary.as_ref().unwrap()).unwrap();
-    let (url, server) =
-        crate::artifacts::tests::server(crate::artifacts::tests::response("200 OK", &bytes));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     fixture.args.binary = None;
-    fixture.args.binary_url = Some(url);
+    fixture.args.binary_url = Some(format!(
+        "http://{}/private?secret-query",
+        listener.local_addr().unwrap()
+    ));
     fixture.args.sha256 = fixture.args.sha256.to_uppercase();
+    let response = crate::artifacts::tests::response("200 OK", &bytes);
+    let serve = async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let _ = stream.read(&mut request).await.unwrap();
+        stream.write_all(&response).await.unwrap();
+    };
     assert_eq!(fixture.apply().await["status"], "in_progress");
-    let view = fixture.terminal().await;
-    server.join().unwrap();
+    // The terminal deadline also bounds accept if validation fails before download.
+    let view = {
+        let terminal = fixture.terminal();
+        tokio::pin!(terminal);
+        tokio::select! {
+            view = &mut terminal => view,
+            () = serve => terminal.await,
+        }
+    };
     assert_eq!(view["status"], "succeeded", "{view}");
     assert!(Path::new(view["running_binary"].as_str().unwrap())
         .starts_with(fixture.state().join("artifacts")));
