@@ -1394,6 +1394,7 @@ async fn create_paused_on_late_original(
     );
     let paused = node
         .pause_environment(pb::PauseEnvironmentRequest {
+            disconnect_streams_after_seconds: None,
             assignment: Some(assignment.clone()),
             caller: caller(),
             operation_id: "late-user-pause".into(),

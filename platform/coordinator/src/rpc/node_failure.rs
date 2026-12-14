@@ -1,5 +1,6 @@
 //! Per-node failure work never retains State across a storage operation.
 use super::*;
+use crate::storage::NodeLoss;
 
 impl CoordinatorRpc {
     pub(super) async fn invalidate_node_off_state(
@@ -8,15 +9,23 @@ impl CoordinatorRpc {
         departed: bool,
         only_expired: bool,
         expected: Option<&str>,
+        maintenance_owner: Option<&str>,
     ) -> Result<bool> {
         let service = self.clone();
         let id = id.to_owned();
         let expected = expected.map(str::to_owned);
+        let maintenance_owner = maintenance_owner.map(str::to_owned);
         // Once admission is stopped, caller cancellation cannot abandon a page
         // between its durable commit and scheduler publication.
         match tokio::spawn(async move {
             service
-                .invalidate_node_task(&id, departed, only_expired, expected.as_deref())
+                .invalidate_node_task(
+                    &id,
+                    departed,
+                    only_expired,
+                    expected.as_deref(),
+                    maintenance_owner.as_deref(),
+                )
                 .await
         })
         .await
@@ -36,6 +45,7 @@ impl CoordinatorRpc {
         departed: bool,
         only_expired: bool,
         expected: Option<&str>,
+        maintenance_owner: Option<&str>,
     ) -> Result<bool> {
         let _node = self.create_guard(format!("node-failure:{id}")).await;
         let (session, session_id, recovery, transport) = {
@@ -71,6 +81,16 @@ impl CoordinatorRpc {
             {
                 return Ok(false);
             }
+            // A live process maintenance owns the node: heartbeat loss is not
+            // evidence until it expires or a planned departure/Pod replacement
+            // names the maintenance owner.
+            if !departed
+                && maintenance_owner.is_none()
+                && !state.pending_failures.contains_key(id)
+                && state.in_process_maintenance(id)
+            {
+                return Ok(false);
+            }
             let Some(mut node) = state.nodes.get(id).cloned() else {
                 return Ok(false);
             };
@@ -98,9 +118,16 @@ impl CoordinatorRpc {
             .acquire()
             .await
             .map_err(|_| Error::Unavailable("node failure workers closed".into()))?;
+        let loss = match maintenance_owner {
+            Some(owner) => NodeLoss::PodReplacement {
+                maintenance_owner: owner,
+            },
+            None if departed => NodeLoss::Unregistered,
+            None => NodeLoss::Heartbeat,
+        };
         let result = async {
             session
-                .close_node_session(id, &session_id, departed)
+                .close_node_session_for(id, &session_id, loss)
                 .await?;
             let mut after = None;
             loop {

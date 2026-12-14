@@ -15,7 +15,7 @@ impl Redis {
 
     pub async fn new() -> Self {
         let binary = std::env::var_os("ADX_TEST_REDIS_SERVER")
-            .expect("set ADX_TEST_REDIS_SERVER to an actual redis-server executable")
+            .unwrap_or_else(|| "redis-server".into())
             .into();
         // Keep Unix socket paths under the macOS/Linux sockaddr_un limit.
         let dir = tempfile::Builder::new()
@@ -38,6 +38,7 @@ impl Redis {
         let _ = std::fs::remove_file(&socket);
         self.child = Some(
             Command::new(&self.binary)
+                .env("LC_ALL", "C")
                 .args([
                     "--port",
                     "0",
@@ -57,14 +58,16 @@ impl Redis {
                 .arg("--logfile")
                 .arg(self.dir.path().join("redis.log"))
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::inherit())
                 .spawn()
                 .unwrap(),
         );
         for _ in 0..200 {
+            let status = self.child.as_mut().unwrap().try_wait().unwrap();
             assert!(
-                self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
-                "Redis exited before readiness"
+                status.is_none(),
+                "Redis exited before readiness ({status:?}): {}",
+                std::fs::read_to_string(self.dir.path().join("redis.log")).unwrap_or_default()
             );
             if RedisStore::connect(&self.url, "probe", Duration::from_millis(100))
                 .await

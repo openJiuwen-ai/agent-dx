@@ -27,6 +27,63 @@ The Node runtime uses `images.node` or its `images.adx-node` override. Helm rend
 
 To add the Agent recipe (`adx-activator` and `adx-run-ingress`), install [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml) as a separate release using the same namespace.
 
+## Node upgrades
+
+Defaults remain `node.mode: embedded` and `node.update_strategy: RollingUpdate`.
+For controlled Pod rollout or adxlet process upgrades, select `OnDelete` and pin
+`images.node` (or `images.adx-node`) to an image digest. Process upgrades also
+require `standalone`, which runs adxlet and Relay as separate supervisor services:
+
+```yaml
+images:
+  node: registry.example/adx-node@sha256:0000000000000000000000000000000000000000000000000000000000000000
+node:
+  mode: standalone
+  update_strategy: OnDelete
+  artifacts:
+    adxlet:
+      url: https://artifacts.example/adxlet
+      sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+```
+
+Replace the image, URL and SHA placeholders before use. `node.artifacts` is
+optional; when present, Helm writes `artifacts.yaml` into the existing immutable
+ConfigMap and sets the supervisor's `artifacts_file`. An optional `relay` entry
+has the same URL/SHA fields and applies on Pod startup. Relay changes use Pod
+rollout. Switching an existing embedded deployment to standalone also requires
+a Pod rollout before process upgrades can run.
+
+Publish the adxlet executable, update the Helm URL/SHA declaration, then run
+`build/release/node_rollout.py apply-adxlet`. The script reads the target
+StatefulSet's ConfigMap; the runtime image can stay unchanged. Old Pods retain
+their original ConfigMap, while new Pods use the new declaration. `ADX_POD_UID`
+enables same-Pod supervisor restart recovery of the committed adxlet version.
+For a full release rollback, restore the Helm declaration as well as the running
+version; see [Deployment upgrades](../../platform/deployment/README.md).
+
+Node startup removes the previous resolved configuration, then uses `adxctl config dump`
+to atomically publish `/work/deployment.yaml` with mode `0600` before starting sandboxd.
+Normal shutdown removes this file; files left by a forced exit are removed at the
+next startup. This resolved configuration also
+serves independent `kubectl exec` calls from rollout, using its default config
+path without inheriting the startup script's private environment.
+
+## Coordinator management listener
+
+Coordinator exposes an optional plain-HTTP management listener for the external
+autoscaler and node rollout. The chart defaults `coordinator.autoscaling_listen`
+to `127.0.0.1:19092`, so it binds loopback inside the Coordinator Pod; set a
+different address to override it, or an empty string to disable it. This listener has no authentication, so keep
+it on loopback and reach it through a port-forward:
+
+```bash
+kubectl -n YOUR_NAMESPACE port-forward deployment/coordinator 19092:19092
+```
+
+Pass `--coordinator http://127.0.0.1:19092` to `build/release/node_rollout.py`.
+The existing Coordinator `Service` ports and internal RPC transport are
+unchanged; this listener is not exposed through the Service.
+
 ## Transport and tenant
 
 `internal_security: mtls` is the default. It uses HTTPS on `service/ingress:8443` and TLS for internal RPC and Relay traffic.

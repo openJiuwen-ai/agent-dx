@@ -52,6 +52,7 @@ impl Prepared {
         lifecycle: &lifecycle::Lifecycle,
         session: &Session,
         placement: Placement,
+        heartbeat_timeout: Duration,
         owners: BTreeMap<String, Option<adx_core::volumes::Occupancy>>,
     ) -> Result<Self> {
         let current = lifecycle.environments.snapshot();
@@ -90,17 +91,13 @@ impl Prepared {
         }
         let mut scheduler = Coordinator::restore(&saved, placement)?;
         scheduler.use_generation_source(session.clone());
-        for node in saved.nodes.values() {
-            let mut candidate = node.node.clone();
-            candidate.available &= inputs.live.get(&candidate.id).is_some_and(|live| {
-                !live.expired
-                    && live.inspected
-                    && node
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.id == live.session && s.routable)
-            });
-            scheduler.register(candidate)?;
+        for (id, node) in &mut saved.nodes {
+            // A maintenance receipt can predate a heartbeat that closed admission.
+            node.node.available &= inputs
+                .live
+                .get(id)
+                .is_some_and(|live| live.confirms_admission(node, heartbeat_timeout));
+            scheduler.register(node.node.clone())?;
         }
         let mut specs = BTreeMap::new();
         for spec in inputs.specs.values().filter(|spec| {
@@ -221,10 +218,19 @@ impl Inner {
             let input = Arc::clone(&inputs);
             let catalog = Arc::clone(&lifecycle);
             let storage = session.clone();
+            let heartbeat_timeout = self.heartbeat_timeout;
             #[cfg(test)]
             let pause = self.recovery_build_pause.lock().unwrap().take();
             let prepared = tokio::task::spawn_blocking(move || {
-                let result = Prepared::build(saved, &input, &catalog, &storage, placement, owners);
+                let result = Prepared::build(
+                    saved,
+                    &input,
+                    &catalog,
+                    &storage,
+                    placement,
+                    heartbeat_timeout,
+                    owners,
+                );
                 #[cfg(test)]
                 if let Some(pause) = pause {
                     pause.wait();

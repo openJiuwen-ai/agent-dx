@@ -3,6 +3,12 @@ use super::create_recovery::ReconciliationEvidence;
 use super::*;
 use crate::storage::ResumeAdmission;
 
+#[derive(Debug)]
+enum ResumeDrive {
+    Running(Box<pb::GetEnvironmentResponse>),
+    Idle,
+}
+
 // Own the complete publication interval independently of the caller's timeout.
 // A cancelled caller must not leave an acknowledged resume CAS unsynchronized.
 enum ResumeMutation {
@@ -65,6 +71,21 @@ impl CoordinatorRpc {
                 .await?;
             let (session, evidence, lifetime) = {
                 let state = service.0.state.lock().await;
+                let state = if state.needs_recovery
+                    && matches!(
+                        mutation,
+                        ResumeMutation::Admit {
+                            only_pending: true,
+                            ..
+                        }
+                    ) {
+                    drop(state);
+                    Box::pin(service.0.recovered_state())
+                        .await
+                        .map_err(status)?
+                } else {
+                    state
+                };
                 let evidence = ReconciliationEvidence::capture(&state, &id).map_err(status)?;
                 let lifetime = state
                     .lifecycle
@@ -150,6 +171,9 @@ impl CoordinatorRpc {
                     only_pending: true, ..
                 } if before.resume.is_none() => Ok(ResumeAdmission::Demanded(before)),
                 ResumeMutation::Admit {
+                    only_pending: true, ..
+                } => session.admit_existing_resume(&id, now).await,
+                ResumeMutation::Admit {
                     expected_runtime_id,
                     run_timeout_seconds,
                     ..
@@ -182,7 +206,7 @@ impl CoordinatorRpc {
                 ResumeAdmission::Demanded(stored) | ResumeAdmission::Running(stored) => {
                     Some(stored)
                 }
-                ResumeAdmission::Upgrading => None,
+                ResumeAdmission::Idle | ResumeAdmission::Upgrading => None,
             };
             if !inspection_ready
                 || !evidence.valid(&state, &id, stored)
@@ -223,6 +247,22 @@ impl CoordinatorRpc {
         }
     }
 
+    fn resume_lock(&self, id: &str) -> Result<Arc<Mutex<()>>> {
+        let mut locks = self
+            .0
+            .resume_locks
+            .lock()
+            .map_err(|_| Error::Unavailable("resume registry unavailable".into()))?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        Ok(match locks.get(id).and_then(std::sync::Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(id.into(), Arc::downgrade(&lock));
+                lock
+            }
+        })
+    }
     pub(super) async fn retire_dormant(
         &self,
         request: pb::RetireDormantRequest,
@@ -297,24 +337,6 @@ impl CoordinatorRpc {
         }
         Ok(completed)
     }
-    fn resume_lock(&self, id: &str) -> Result<Arc<Mutex<()>>> {
-        Ok({
-            let mut locks = self
-                .0
-                .resume_locks
-                .lock()
-                .map_err(|_| Error::Unavailable("resume registry unavailable".into()))?;
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            match locks.get(id).and_then(std::sync::Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(Mutex::new(()));
-                    locks.insert(id.to_owned(), Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        })
-    }
 
     pub(super) async fn ensure_running(
         &self,
@@ -330,9 +352,7 @@ impl CoordinatorRpc {
                 "resume timeout exceeds 3600 seconds",
             ));
         }
-        let lock = self
-            .resume_lock(&request.environment_id)
-            .map_err(|_| Status::internal("resume registry unavailable"))?;
+        let lock = self.resume_lock(&request.environment_id).map_err(status)?;
         // Keep the restore payload off the caller's poll frame: background
         // recovery also drives this path on the default Tokio test/thread stack.
         tokio::time::timeout(
@@ -357,12 +377,15 @@ impl CoordinatorRpc {
                         let stored = match &admission {
                             ResumeAdmission::Running(stored)
                             | ResumeAdmission::Demanded(stored) => Some(stored),
-                            ResumeAdmission::Upgrading => None,
+                            ResumeAdmission::Idle | ResumeAdmission::Upgrading => None,
                         };
                         if !evidence.valid(&state, &request.environment_id, stored) {
                             continue;
                         }
                         match admission {
+                            ResumeAdmission::Idle => {
+                                return Err(Status::aborted("resume intent disappeared"))
+                            }
                             ResumeAdmission::Upgrading => true,
                             ResumeAdmission::Running(stored) => {
                                 let node = state
@@ -392,7 +415,10 @@ impl CoordinatorRpc {
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {},
                     }
                 }
-                self.drive_resume(&request.environment_id, true).await
+                match self.drive_resume(&request.environment_id, true).await? {
+                    ResumeDrive::Running(response) => Ok(*response),
+                    ResumeDrive::Idle => Err(Status::aborted("resume intent disappeared")),
+                }
             }),
         )
         .await
@@ -405,7 +431,7 @@ impl CoordinatorRpc {
         &self,
         id: &str,
         wait_for_ready: bool,
-    ) -> std::result::Result<pb::GetEnvironmentResponse, Status> {
+    ) -> std::result::Result<ResumeDrive, Status> {
         let mut rounds = 0;
         loop {
             // Maintenance completes issued mutations before yielding this
@@ -435,6 +461,12 @@ impl CoordinatorRpc {
             let work = {
                 let mut state = self.0.state.lock().await;
                 let mut stored = match admission {
+                    ResumeAdmission::Idle => {
+                        if evidence.valid(&state, id, None) {
+                            return Ok(ResumeDrive::Idle);
+                        }
+                        continue;
+                    }
                     ResumeAdmission::Demanded(stored) | ResumeAdmission::Running(stored) => stored,
                     ResumeAdmission::Upgrading => {
                         drop(state);
@@ -446,9 +478,10 @@ impl CoordinatorRpc {
                     continue;
                 }
                 let coordinator_epoch = state.session.epoch();
-                if stored
-                    .resume_point(recovery::now().map_err(status)?)
-                    .is_some()
+                if stored.resume.is_some()
+                    && stored
+                        .resume_point(recovery::now().map_err(status)?)
+                        .is_some()
                 {
                     // Only an absent execution or a definitive admission rejection
                     // permits transfer. An ambiguous RPC never enters this branch.
@@ -564,6 +597,17 @@ impl CoordinatorRpc {
                     // Read that current owner rather than reinstalling pre-I/O data.
                     stored = current.as_ref().clone();
                 }
+                if stored.resume.is_none()
+                    && (stored.invalidated
+                        || stored.result.as_ref().is_none_or(|record| {
+                            record.state != EnvironmentState::Running
+                                || !record.resources_held
+                                || record.runtime.ip.is_none()
+                                || record.restart_pending
+                        }))
+                {
+                    return Ok(ResumeDrive::Idle);
+                }
                 let record = stored
                     .result
                     .clone()
@@ -618,11 +662,11 @@ impl CoordinatorRpc {
                     && !stored.invalidated
                 {
                     drop(state);
-                    return Ok(pb::GetEnvironmentResponse {
+                    return Ok(ResumeDrive::Running(Box::new(pb::GetEnvironmentResponse {
                         record: Some((&stored).try_into().map_err(status)?),
                         node_address: node.address,
                         relay_address: node.proxy_address,
-                    });
+                    })));
                 }
                 if stored.invalidated
                     && record
@@ -634,7 +678,8 @@ impl CoordinatorRpc {
                         "local restore point is unavailable on another node",
                     ));
                 }
-                let resume_allowed = if node.scheduling_paused {
+                let resume_allowed = if node.scheduling_paused || node.process_maintenance.is_some()
+                {
                     let evidence = ReconciliationEvidence::capture(&state, id).map_err(status)?;
                     let session = state.session.clone();
                     drop(state);
@@ -772,7 +817,9 @@ impl CoordinatorRpc {
                         ResumeAdmission::Demanded(stored) | ResumeAdmission::Running(stored) => {
                             stored
                         }
-                        ResumeAdmission::Upgrading => return Err(status(Error::Conflict)),
+                        ResumeAdmission::Idle | ResumeAdmission::Upgrading => {
+                            return Err(status(Error::Conflict))
+                        }
                     };
                     {
                         let state = self.0.state.lock().await;
@@ -831,10 +878,10 @@ impl CoordinatorRpc {
             };
             // Skip a busy publication before starting. Join issued metadata
             // work so another tick cannot start a duplicate mutation.
-            if Box::pin(self.drive_resume(&stored.spec.id, false))
-                .await
-                .is_ok()
-            {
+            if matches!(
+                Box::pin(self.drive_resume(&stored.spec.id, false)).await,
+                Ok(ResumeDrive::Running(_))
+            ) {
                 count += 1;
             }
         }
@@ -851,3 +898,253 @@ impl CoordinatorRpc {
 #[cfg(test)]
 #[path = "resume_publication_tests.rs"]
 mod publication_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn fixture() -> (
+        crate::rpc::cancellation_test_redis::Redis,
+        Session,
+        CoordinatorRpc,
+    ) {
+        let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"resume", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
+            "priority":0, "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+        }))
+        .unwrap();
+        session
+            .register_session(
+                Node {
+                    id: "node".into(),
+                    capacity: spec.resources,
+                    available: true,
+                    labels: Default::default(),
+                    devices: vec![],
+                    runtime_classes: vec!["runsc".into()],
+                },
+                "127.0.0.1:1".into(),
+                "127.0.0.1:2".into(),
+                Some(NodeSession {
+                    id: "boot".into(),
+                    sequence: 1,
+                    routable: true,
+                }),
+            )
+            .await
+            .unwrap();
+        let stored = session
+            .reserve(
+                spec,
+                adx_core::Assignment {
+                    environment_id: "resume".into(),
+                    node_id: "node".into(),
+                    shard_id: 0,
+                    generation: 1,
+                    devices: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let mut record = stored.effective_record();
+        record.state = EnvironmentState::Paused;
+        record.revision = 1;
+        record.resources_held = false;
+        record.checkpoint = Some(adx_core::RestorePoint {
+            id: "point".into(),
+            source_runtime_id: "resume-1".into(),
+            artifact: adx_core::CheckpointArtifact {
+                storage: "local".into(),
+                scope: String::new(),
+                location: "point".into(),
+                size_bytes: 1,
+            },
+            expires_at_unix_seconds: None,
+            recovery_profile: Default::default(),
+            origin: None,
+        });
+        session.commit(record).await.unwrap();
+        let rpc = CoordinatorRpc::new(
+            session.clone(),
+            Placement::Pack,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        (redis, session, rpc)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn resume_drive_without_intent_exits_immediately() {
+        let (_redis, session, rpc) = fixture().await;
+        let result =
+            tokio::time::timeout(Duration::from_millis(100), rpc.drive_resume("resume", true))
+                .await;
+        assert!(
+            matches!(result, Ok(Ok(ResumeDrive::Idle))),
+            "absent intent must exit Idle, not wait or fail: {result:?}"
+        );
+        assert!(session.get("resume").await.unwrap().resume.is_none());
+        assert!(!rpc.0.state.lock().await.needs_recovery);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn resume_pending_stale_scan_does_not_create_demand() {
+        let (_redis, session, rpc) = fixture().await;
+        {
+            let mut stale = session.get("resume").await.unwrap();
+            stale.resume = Some(crate::storage::ResumeIntent {
+                operation_id: "stale".into(),
+                run_timeout_seconds: None,
+                local_rejected: false,
+                rejected_nodes: Default::default(),
+                retry_after_unix_seconds: 0,
+            });
+            rpc.0.state.lock().await.remember_environment(stale);
+        }
+        assert_eq!(rpc.resume_pending().await.unwrap(), 0);
+        assert!(
+            session.get("resume").await.unwrap().resume.is_none(),
+            "background scan created a new wake"
+        );
+        assert!(!rpc.0.state.lock().await.needs_recovery);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn resume_admission_reread_missing_intent_is_idle_but_new_intent_is_joined() {
+        let (_redis, session, rpc) = fixture().await;
+        let old = session.request_resume("resume", 1).await.unwrap();
+        let mut paused = old.result.clone().unwrap();
+        let mut running = paused.clone();
+        running.revision += 1;
+        running.state = EnvironmentState::Running;
+        running.resources_held = true;
+        running.runtime.ip = Some("10.0.0.2".parse().unwrap());
+        running.runtime.id = "resume-1-r2".into();
+        running.last_operation = Some(adx_core::CompletedOperation {
+            id: old.resume.as_ref().unwrap().operation_id.clone(),
+            kind: adx_core::LifecycleKind::Resume,
+            expected_revision: paused.revision,
+        });
+        session.commit(running).await.unwrap();
+        paused.revision += 2;
+        // A completed wake followed by pause makes the old driver snapshot stale.
+        session.commit(paused).await.unwrap();
+        assert!(session.get("resume").await.unwrap().resume.is_none());
+        assert!(matches!(
+            session.admit_existing_resume("resume", 2).await.unwrap(),
+            ResumeAdmission::Idle
+        ));
+        assert!(session.get("resume").await.unwrap().resume.is_none());
+        let new = session.request_resume("resume", 3).await.unwrap();
+        assert_ne!(new.resume, old.resume);
+        match session.admit_existing_resume("resume", 4).await.unwrap() {
+            ResumeAdmission::Demanded(joined) => assert_eq!(joined.resume, new.resume),
+            _ => panic!("new legitimate demand must remain admitted"),
+        }
+        rpc.0.state.lock().await.remember_environment(new.clone());
+        let mut running = new.result.clone().unwrap();
+        running.revision += 1;
+        running.state = EnvironmentState::Running;
+        running.resources_held = true;
+        running.runtime.ip = Some("10.0.0.2".parse().unwrap());
+        running.runtime.id = "resume-1-r4".into();
+        running.last_operation = Some(adx_core::CompletedOperation {
+            id: new.resume.as_ref().unwrap().operation_id.clone(),
+            kind: adx_core::LifecycleKind::Resume,
+            expected_revision: new.result.as_ref().unwrap().revision,
+        });
+        session.commit(running).await.unwrap();
+        assert!(matches!(
+            rpc.drive_resume("resume", true).await.unwrap(),
+            ResumeDrive::Running(_)
+        ));
+        // A restart recovery reload must also retain the legitimate idle result.
+        rpc.0.state.lock().await.set_recovery(true);
+        assert!(matches!(
+            rpc.drive_resume("resume", true).await.unwrap(),
+            ResumeDrive::Running(_)
+        ));
+        assert!(!rpc.0.state.lock().await.needs_recovery);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn resume_external_ensure_still_creates_demand() {
+        let (_redis, session, rpc) = fixture().await;
+        let result = rpc
+            .ensure_running(pb::EnsureRunningRequest {
+                environment_id: "resume".into(),
+                timeout_seconds: 1,
+                caller: Some(pb::CallerContext {
+                    tenant_id: "tenant".into(),
+                    administrator: false,
+                }),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+        assert!(session.get("resume").await.unwrap().resume.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn resume_pending_lock_wait_is_bounded_and_keeps_rotation() {
+        let (_redis, session, rpc) = fixture().await;
+        let demanded = session.request_resume("resume", 1).await.unwrap();
+        rpc.0
+            .state
+            .lock()
+            .await
+            .remember_environment(demanded.clone());
+        // One more candidate than the scan budget makes cursor rotation observable.
+        for n in 0..16 {
+            let mut stale = demanded.clone();
+            stale.spec.id = format!("stale-{n}");
+            stale.assignment.environment_id.clone_from(&stale.spec.id);
+            rpc.0.state.lock().await.remember_environment(stale);
+        }
+        let view = rpc.0.lifecycle.recovery_view().unwrap();
+        let page = || {
+            rpc.maintenance_candidates(
+                maintenance::Cursor::Resume,
+                view.epoch,
+                view.generation,
+                |e| e.resume.is_some(),
+            )
+        };
+        let first = page().await.unwrap();
+        assert_eq!(first.len(), 16);
+        rpc.0
+            .lifecycle
+            .environments
+            .reset_scan(maintenance::Cursor::Resume);
+        let locked_id = first
+            .iter()
+            .find(|e| e.spec.id == "resume")
+            .unwrap_or(&first[0])
+            .spec
+            .id
+            .as_str();
+        let lock = rpc.resume_lock(locked_id).unwrap();
+        assert!(Arc::ptr_eq(&lock, &rpc.resume_lock(locked_id).unwrap()));
+        let _guard = lock.lock().await;
+        let count = tokio::time::timeout(Duration::from_secs(2), rpc.resume_pending())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 0);
+        let next = page().await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert!(first.iter().all(|e| e.spec.id != next[0].spec.id));
+        assert!(!rpc.0.state.lock().await.needs_recovery);
+        assert_eq!(session.get("resume").await.unwrap().resume, demanded.resume);
+    }
+}

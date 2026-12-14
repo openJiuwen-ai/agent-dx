@@ -184,6 +184,7 @@ async fn authority_cycles_are_silent_until_cleanup_failure_or_state_change() {
 
     let paused = handle
         .pause(PauseRequest {
+            disconnect_streams_after_seconds: None,
             operation_id: "pause-trace".into(),
             expected_revision: running.revision,
             retention: adx_core::lifecycle::RetentionPolicy::Forever,

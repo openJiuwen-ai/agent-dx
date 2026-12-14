@@ -205,3 +205,71 @@ async fn missing_configuration_points_to_the_initializer() {
     assert!(error.to_string().contains("config init"));
     assert!(error.to_string().contains(path.to_str().unwrap()));
 }
+
+#[tokio::test]
+async fn adxlet_cli_stays_async() {
+    use serde_json::{json, Value};
+    use std::{fs, process::Command};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let root = tempfile::Builder::new()
+        .prefix("adx-adxlet-cli-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let state = root.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let config = root.path().join("deployment.yaml");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "schema_version":1,"package_dir":root.path(),"state_dir":state,
+            "redis_url":"redis://localhost:6379/","namespace":"test",
+            "restart_delay_ms":20,"stop_timeout_seconds":1,
+            "services":[{"id":"node","role":"adxlet","config":{"proxy_mode":"standalone"}}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let listener = tokio::net::UnixListener::bind(state.join("supervisor.sock")).unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let view = json!({"task_id":"task","attempt":"1","status":"rolled_back"});
+        reader
+            .get_mut()
+            .write_all(format!("{view}\n").as_bytes())
+            .await
+            .unwrap();
+        reader.get_mut().shutdown().await.unwrap();
+    });
+    let adxlet_out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_adxctl"))
+            .arg("--config")
+            .arg(config)
+            .args([
+                "upgrade-adxlet",
+                "apply",
+                "--task-id",
+                "task",
+                "--attempt",
+                "1",
+                "--binary",
+                "/tmp/adxlet",
+                "--sha256",
+                &"a".repeat(64),
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        adxlet_out.status.success(),
+        "upgrade-adxlet apply must preserve async exit-0 contract: {}",
+        String::from_utf8_lossy(&adxlet_out.stderr)
+    );
+    let view: Value = serde_json::from_slice(&adxlet_out.stdout).unwrap();
+    assert_eq!(view["status"], "rolled_back");
+    server.await.unwrap();
+}

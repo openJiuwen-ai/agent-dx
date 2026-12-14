@@ -1,7 +1,5 @@
 //! Inspection must not keep State while a response builder is queued or running.
-#[path = "../../tests/common/inspection.rs"]
-mod inspection;
-pub(super) use inspection::inspect as receive_inspection;
+pub(super) use super::inspection::inspect as receive_inspection;
 async fn inspect(
     rpc: &CoordinatorRpc,
     request: Request<pb::InspectNodeRequest>,

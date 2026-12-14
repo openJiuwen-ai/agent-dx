@@ -283,6 +283,18 @@ impl pb::node_admin_service_server::NodeAdminService for NodeAdmin {
             deleted_environments: 1,
         }))
     }
+    async fn inspect(
+        &self,
+        _: tonic::Request<pb::InspectRequest>,
+    ) -> Result<tonic::Response<pb::InspectResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("fixture inspect"))
+    }
+    async fn begin_exit(
+        &self,
+        _: tonic::Request<pb::BeginExitRequest>,
+    ) -> Result<tonic::Response<pb::BeginExitResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("fixture begin_exit"))
+    }
 }
 
 #[tokio::test]
@@ -597,7 +609,7 @@ async fn afs_stop_timeout_fails_without_stopping_meta_or_restarting_node() {
     install_test_binary(
         root,
         "afs-node",
-        "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n",
+        "#!/usr/bin/env python3\nimport signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nopen(__file__+'.ready','w').write('ready')\nwhile True:time.sleep(.02)\n",
     );
     let meta_config = root.join("meta.toml");
     let node_config = root.join("node.toml");
@@ -613,6 +625,8 @@ async fn afs_stop_timeout_fails_without_stopping_meta_or_restarting_node() {
     let state_directory = deployment.state_dir.clone();
     let supervisor_task = tokio::spawn(supervisor::run(deployment));
     wait_until_ready(&state_directory).await;
+    // Wait until the real child has installed its TERM behavior.
+    wait_for_graceful_services(root, &["afs-node"]).await;
 
     let stop_error = supervisor::request(
         &state_directory,
@@ -652,7 +666,7 @@ async fn afs_node_exit_124_on_sigterm_fails_stop_and_keeps_meta_running() {
     install_test_binary(
         root,
         "afs-node",
-        "#!/bin/sh\ntrap 'exit 124' TERM\nwhile :; do sleep 1; done\n",
+        "#!/usr/bin/env python3\nimport signal,time\nsignal.signal(signal.SIGTERM,lambda *_:exit(124))\nopen(__file__+'.ready','w').write('ready')\nwhile True:time.sleep(.02)\n",
     );
     let meta_config = root.join("meta.toml");
     let node_config = root.join("node.toml");
@@ -668,6 +682,8 @@ async fn afs_node_exit_124_on_sigterm_fails_stop_and_keeps_meta_running() {
     let state_directory = deployment.state_dir.clone();
     let supervisor_task = tokio::spawn(supervisor::run(deployment));
     wait_until_ready(&state_directory).await;
+    // Wait until the real child has installed its TERM behavior.
+    wait_for_graceful_services(root, &["afs-node"]).await;
 
     let stop_error = supervisor::request(
         &state_directory,

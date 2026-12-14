@@ -715,6 +715,7 @@ async fn lifecycle_rpc_scenario() {
         tonic::Code::PermissionDenied
     );
     let mut pause = pb::PauseEnvironmentRequest {
+        disconnect_streams_after_seconds: None,
         node_session_id: String::new(),
         assignment: Some(assignment.clone()),
         caller: caller(),

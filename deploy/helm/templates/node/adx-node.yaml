@@ -44,6 +44,11 @@ spec:
             fieldRef:
               apiVersion: v1
               fieldPath: metadata.uid
+        - name: ADX_POD_UID
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.uid
         imagePullPolicy: IfNotPresent
         name: runtime
         readinessProbe:
@@ -109,9 +114,11 @@ spec:
         secret:
           defaultMode: 256
   updateStrategy:
+    type: {{ .Values.node.update_strategy }}
+    {{- if eq .Values.node.update_strategy "RollingUpdate" }}
     rollingUpdate:
       partition: 0
-    type: RollingUpdate
+    {{- end }}
   volumeClaimTemplates:
   - apiVersion: v1
     kind: PersistentVolumeClaim
