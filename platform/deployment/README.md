@@ -98,6 +98,10 @@ when its original adxlet is still healthy and has not begun exiting. A rejected
 apply with `begin_exit_started:false` uses the same maintenance abort path.
 An uncertain or already exiting process retains maintenance for recovery;
 resume the original plan to query its outcome. An aborted plan cannot resume.
+Once the original binary is healthy and maintenance release is confirmed,
+a rollback stops the batch with exit code 1 and records `journal.phase` as
+`rolled_back`. Reopening the plan reports the same failure. Start a new plan
+to retry with a corrected binary.
 Maintenance expires after 30 minutes; expiry restores allocation only after a
 fresh, reconciled heartbeat and preserves an administrator's scheduling pause.
 See [process maintenance](../api/http/node-upgrades.md#process-maintenance).

@@ -633,6 +633,7 @@ class AdxletRolloutTests(unittest.TestCase):
                 self.cluster.rolled_back = True
                 self.cluster.admin_paused = paused
                 self.assertEqual(self.create("--batch-size", "2"), 1)
+                self.assertEqual(json.loads(self.path.read_text())["journal"]["phase"], "rolled_back")
                 self.assertEqual(len(self.releases()), 1)
                 self.assertEqual(self.releases()[0][2]["expected_session_id"], "rollback-adx-node-2")
                 self.assertEqual(len(self.cluster.applies), 1)
@@ -647,6 +648,7 @@ class AdxletRolloutTests(unittest.TestCase):
                 self.assertEqual(len(self.releases()), 1)
                 self.assertEqual(len(self.cluster.applies), 1)
                 plan = json.loads(self.path.read_text())
+                self.assertEqual(plan["journal"]["phase"], "rolled_back")
                 self.assertEqual(plan["journal"]["current_batch"], 0)
                 self.assertEqual(set(plan["journal"]["nodes"]["adx-node-2"]),
                                  rollout.ADXLET_JOURNAL_FIELDS)
@@ -662,6 +664,7 @@ class AdxletRolloutTests(unittest.TestCase):
         self.assertEqual(len(self.cluster.applies), 1)
         self.assertEqual(len(self.releases()), 1)
         self.assertIn("rolled back", self.output.getvalue())
+        self.assertEqual(json.loads(self.path.read_text())["journal"]["phase"], "rolled_back")
 
     def test_invalid_rollback_evidence_never_releases(self):
         cases = [("rollback_alive", False), ("rollback_spawn_count", 0),

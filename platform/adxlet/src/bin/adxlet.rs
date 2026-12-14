@@ -321,13 +321,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .tls
         .load_rpc(adx_protocol::auth::Principal::Node(config.node_id.clone()))?;
     let timeout = Duration::from_secs(config.rpc_timeout_seconds);
+    let period = Duration::from_secs(config.report_interval_seconds);
+    // A stale Coordinator must not hold up rediscovery for a full business RPC timeout.
+    let report_timeout = timeout.min(period);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let discovery = match (&config.coordinator_address, &config.discovery) {
         (Some(_), None) => None,
         (None, Some(d)) => Some(adx_discovery::RedisDiscovery::new(
             &d.redis_url,
             &d.namespace,
-            timeout,
+            report_timeout,
         )?),
         _ => return Err("configure exactly one of coordinator_address and discovery".into()),
     };
@@ -344,13 +347,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(found) => break found.address,
             Err(_) => {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(config.report_interval_seconds)) => {}
+                    _ = tokio::time::sleep(period) => {}
                     _ = shutdown() => return Ok(()),
                 }
             }
         }
     };
-    let channel = coordinator_channel(&client_tls, &endpoint, timeout)?;
+    let channel = coordinator_channel(&client_tls, &endpoint, report_timeout)?;
     let session_id = uuid::Uuid::new_v4().to_string();
     // Leave part of the operation deadline for a durable fallback after RPC timeout.
     let commit_timeout = if config.degradation_journal.is_some() {
@@ -425,7 +428,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(socket) => Some(tokio::select! {
             result = connect_when_ready(socket, runtime_config,
                 Duration::from_secs(config.runtime_ready_timeout_seconds),
-                Duration::from_secs(config.report_interval_seconds)) => result?,
+                period) => result?,
             _ = shutdown() => return Ok(()),
         }),
         None => None,
@@ -507,7 +510,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => {
                 adx_observability::warn!("waiting for first valid capacity observation: {error}");
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(config.report_interval_seconds)) => {}
+                    _ = tokio::time::sleep(period) => {}
                     _ = shutdown() => return Ok(()),
                 }
             }
@@ -570,8 +573,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node_rpc = NodeRpc::new(manager.clone(), peers, session_id.clone())
         .with_local_creation((*sink).clone());
     let claim_retries = async {
-        let mut interval =
-            tokio::time::interval(Duration::from_secs(config.report_interval_seconds));
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
@@ -596,18 +598,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     };
-    let period = Duration::from_secs(config.report_interval_seconds);
-    let sample_timeout = timeout.min(period);
     // Seed registration with measured capabilities. The durable session identity
     // must contain the first inventory before periodic, memory-only reports begin.
     let (observed, latest) = tokio::sync::watch::channel(observations::Snapshot::new(o));
     manager.update_runtime_classes(vec![])?;
     let (mounts, classes) =
-        sample_capabilities(&runtime, config.storage_mounts.clone(), sample_timeout).await;
+        sample_capabilities(&runtime, config.storage_mounts.clone(), report_timeout).await;
     observations::publish_capabilities(&manager, &observed, mounts, classes)?;
     let capacity_samples = observations::observe(
         period,
-        || source.sample(sample_timeout),
+        || source.sample(report_timeout),
         |result| {
             if let Ok((capacity, valid)) = result {
                 manager.update_capacity(capacity.capacity, valid)?;
@@ -619,7 +619,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let capability_samples = observations::observe(
         period,
-        || sample_capabilities(&runtime, config.storage_mounts.clone(), sample_timeout),
+        || sample_capabilities(&runtime, config.storage_mounts.clone(), report_timeout),
         |(mounts, classes)| {
             observations::publish_capabilities(&manager, &observed, mounts, classes)
         },
@@ -629,7 +629,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             observations::observe(
                 period,
                 || async {
-                    tokio::time::timeout(sample_timeout, runtime.check_health())
+                    tokio::time::timeout(report_timeout, runtime.check_health())
                         .await
                         .map_err(|_| {
                             adx_core::Error::Unavailable("sandboxd health check timed out".into())
@@ -692,22 +692,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (*manager).clone(),
         coordinator.clone(),
         registration.clone(),
-        timeout,
+        report_timeout,
         period,
     )?;
     let mut reporting_tasks = tokio::task::JoinSet::new();
     reporting_tasks
         .spawn(reporting_task.run(move |registration| latest.borrow().apply(registration)));
     let reconciliation = async {
-        let mut interval =
-            tokio::time::interval(Duration::from_secs(config.report_interval_seconds));
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             manager.wait_for_reconciliation(&mut interval).await;
             if let Some(discovery) = &discovery {
                 match discovery.lookup().await {
                     Ok(found) if found.address != endpoint => {
-                        let channel = coordinator_channel(&client_tls, &found.address, timeout)?;
+                        let channel =
+                            coordinator_channel(&client_tls, &found.address, report_timeout)?;
                         sink.reconnect(channel.clone())?;
                         coordinator =
                             pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
@@ -725,8 +725,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &reporting,
                 &manager,
                 journal.as_deref(),
-                timeout,
-                Duration::from_secs(config.report_interval_seconds),
+                report_timeout,
+                period,
             )
             .await
             {

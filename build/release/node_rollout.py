@@ -1144,7 +1144,7 @@ def abort_adxlet_node(plan, name, record):
 
 def abort_adxlet(plan, path):
     journal = plan["journal"]
-    if journal["phase"] in ("completed", "aborted"):
+    if journal["phase"] in ("completed", "aborted", "rolled_back"):
         return 0
     journal["phase"] = "aborting"
     save(path, plan)
@@ -1232,6 +1232,7 @@ def upgrade_adxlet_node(plan, name):
                 if (coordinator_ready and isinstance(paused, bool)
                         and record.get("accepting_allocations") is (not paused)):
                     if rolled_back:
+                        plan["journal"]["phase"] = "rolled_back"
                         raise RolloutError(f"{name}: rolled back to {view['old_sha256']}; "
                                            f"target failed: {view.get('target_error')}; maintenance released")
                     return
@@ -1263,6 +1264,8 @@ def execute_adxlet(plan, path, proceed):
     journal = plan["journal"]
     if journal["phase"] == "completed":
         return
+    if journal["phase"] == "rolled_back":
+        raise RolloutError(journal["last_error"])
     if journal["phase"] in ("aborting", "aborted"):
         raise RolloutError("aborted process plan cannot be resumed")
     if not resume_confirmation(plan, path, proceed):
