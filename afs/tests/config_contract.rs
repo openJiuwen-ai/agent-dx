@@ -621,14 +621,14 @@ fn meta_log_tail_rollback_defaults_on_and_follows_the_backend() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("meta.toml");
     let resolve = |text: &str| {
-        std::fs::write(&path, text).unwrap();
+        write_config(&path, text).unwrap();
         Config::resolve(
             Role::Meta,
             Cli::parse_from(["afs-meta", "--config", path.to_str().unwrap()]),
         )
     };
 
-    let default = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+    let default = Config::resolve(Role::Meta, local_file_cli()).unwrap();
     assert!(
         default.meta_log_tail_rollback,
         "the local log rolls a damaged tail back by default"
