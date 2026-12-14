@@ -467,8 +467,12 @@ impl Session {
             let maintenance = node.process_maintenance.take().ok_or(Error::Conflict)?;
             let session = node.session.as_ref().ok_or(Error::Conflict)?;
             let now = adx_core::observation::now_millis()?;
-            let confirmed =
-                heartbeat.filter(|(observed, _)| *observed == session && session.routable);
+            let confirmed = heartbeat.filter(|(observed, _)| {
+                observed.id == session.id
+                    && observed.routable
+                    && session.routable
+                    && observed.sequence <= session.sequence
+            });
             if maintenance.owner != owner || expected.is_some_and(|expected| expected != session.id)
             {
                 return Err(Error::Conflict);
