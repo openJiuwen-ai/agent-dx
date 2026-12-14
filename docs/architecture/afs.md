@@ -1251,6 +1251,20 @@ Home 默认清除只读句柄的 `O_DIRECT`，允许使用本地页缓存。远�
 设置 `ownerfs_peer_forward_o_direct = true` 可恢复只读透传。可写句柄始终保留
 请求中的 `O_DIRECT`。实际直接 I/O 行为和对齐要求由底层文件系统决定。
 
+访问节点按 Home 节点、节点 epoch 和端点复用一组 OwnerFiles 连接
+（`ownerfs_peer_connections`，默认 5，范围 1..=16）。连接按需建立，复用 Node 的 Tokio 运行时。
+
+- 只有普通 gRPC 读请求轮流使用组内连接。同组 workspace 共享轮询游标。
+  遇到传输断连时，在原时限内最多换路一次。故障连接退避 250 ms 后可由后续读请求重新尝试。
+- 打开、写入、同步和命名空间变更走主连接。结果未知的变更不会自动重放。
+- 文件和目录关闭优先走主连接，断连时可改用同组已读成功的连接。
+  后台和队列满时的同步关闭共用一次总超时，最多发送 4 次。
+  最终失败时记录 `ownerfs.release_failed`，并增加 `afs_ownerfiles_release_failures_total`。
+
+OwnerFiles 和 DFS 共用 64 个缓存槽，每组 OwnerFiles 连接占一槽。连接组被淘汰后，
+只要仍有 workspace 持有它，新 workspace 就能通过弱引用复用同一组连接。
+节点 epoch 前进后，连接池拒绝以旧 epoch 获取连接。
+
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录
 的原子判空是唯一的决策点：非空返回 `ENOTEMPTY`，已封闭的准入会恢复、已卸载的 egress bind
