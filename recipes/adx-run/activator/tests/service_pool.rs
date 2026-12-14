@@ -169,7 +169,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     use adx_agent_core::{
         activator::AliasRequest,
         service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
-        session::{ReceiptUpdate, ReceiptUpdateKind},
+        session::ReceiptUpdateKind,
     };
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let platform = Arc::new(Platform::default());
@@ -189,14 +189,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     let receipt = reserve(&state, &request, deadline).await;
     for kind in [ReceiptUpdateKind::Forwarding, ReceiptUpdateKind::Suspect] {
         state
-            .transition_receipt(
-                &ReceiptUpdate {
-                    request: request.clone(),
-                    admission_id: receipt.admission_id.clone(),
-                    kind,
-                },
-                deadline,
-            )
+            .transition_receipt(&receipt, kind, deadline)
             .await
             .unwrap();
     }
@@ -537,8 +530,7 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
     use std::sync::atomic::AtomicU64;
     let clock = Arc::new(AtomicU64::new(1000));
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
-    let platform = Arc::new(Platform::default());
-    let service = Arc::new(Activator::new(state.clone(), platform.clone()));
+    let service = Activator::new(state.clone(), Arc::new(Platform::default()));
     let draft = shared_draft(4000);
     state.publish("tenant", &draft).await.unwrap();
     let mut update = alias("prod", 1);
@@ -554,17 +546,6 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
         .observe_service_member(&member, ServiceMemberPhase::Ready, Some("runtime"))
         .await
         .unwrap();
-    platform.records.lock().unwrap().insert(
-        member.environment_id.clone(),
-        EnvironmentObservation {
-            id: member.environment_id,
-            tenant: "tenant".into(),
-            phase: EnvironmentPhase::Running,
-            ready: true,
-            runtime_id: Some("runtime".into()),
-            message: None,
-        },
-    );
     let request = |id: String| call(&id, "s1", Some(120));
     let original = request("admitted-0".into());
     let receipt = reserve(&state, &original, 10_000).await;
@@ -572,9 +553,9 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
         reserve(&state, &request(format!("admitted-{index}")), 10_000).await;
     }
     let wait = |req: AdmissionRequest| {
-        let service = service.clone();
+        let state = state.clone();
         tokio::spawn(async move {
-            service
+            state
                 .admit_service(&req, 10_000, &RequestProgress::default())
                 .await
         })
@@ -618,7 +599,7 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
     ));
     clock.store(2000, Ordering::SeqCst);
     assert!(matches!(
-        service
+        state
             .admit_service(&expired, 10_000, &RequestProgress::default())
             .await,
         Err(adx_activator::Error::AdmissionWaitTimeout)

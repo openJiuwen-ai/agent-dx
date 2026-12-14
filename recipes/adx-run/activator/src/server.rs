@@ -147,8 +147,6 @@ pub fn router_with_readiness(
         .route("/internal/adx/v1/pools/query", post(query_service_pool))
         .route("/internal/adx/v1/pools/settings", post(pool_settings))
         .route("/internal/adx/v1/pools/command", post(command_service_pool))
-        .route("/internal/adx/v1/sessions/admit", post(admit_service))
-        .route("/internal/adx/v1/sessions/receipt", post(update_receipt))
         .route("/internal/adx/v1/sessions/member", post(service_member))
         .route("/internal/adx/v1/bindings/get", post(binding))
         .route("/internal/adx/v1/bindings/list", post(bindings))
@@ -250,25 +248,6 @@ async fn command_service_pool(
             .await
             .map_err(Error::from),
     )
-}
-
-async fn admit_service(
-    Extension(activator): Extension<Arc<Activator>>,
-    Extension(progress): Extension<Arc<RequestProgress>>,
-    Extension(deadline): Extension<u64>,
-    Json(request): Json<adx_agent_core::session::AdmissionRequest>,
-) -> Response {
-    reply(activator.admit_service(&request, deadline, &progress).await)
-}
-
-async fn update_receipt(
-    Extension(activator): Extension<Arc<Activator>>,
-    Extension(progress): Extension<Arc<RequestProgress>>,
-    Extension(deadline): Extension<u64>,
-    Json(request): Json<adx_agent_core::session::ReceiptUpdate>,
-) -> Response {
-    progress.start_write();
-    reply(activator.update_receipt(&request, deadline).await)
 }
 
 async fn service_member(

@@ -8,8 +8,8 @@ use crate::{
 use adx_agent_core::{
     limits,
     session::{
-        Admission, AdmissionRequest, Receipt, ReceiptPhase, ReceiptUpdate, ReceiptUpdateKind,
-        Session, SessionMapping, SessionPhase, SessionScope,
+        Admission, AdmissionRequest, Receipt, ReceiptPhase, ReceiptUpdateKind, Session,
+        SessionMapping, SessionPhase, SessionScope,
     },
 };
 
@@ -113,7 +113,7 @@ impl AgentState {
     }
 
     /// Make one admission decision. Deadline and idle cutoffs are enforced by Store time at commit.
-    pub async fn try_admit_service_with_progress(
+    pub(crate) async fn try_admit_service_with_progress(
         &self,
         request: &AdmissionRequest,
         deadline: u64,
@@ -308,7 +308,6 @@ impl AgentState {
                 if let Some(w) = queue.items.iter().find(|w| w.matches(request)) {
                     return Ok(Admission::Full { until: w.until });
                 }
-                let before = queue.sequence;
                 let group_size = queue
                     .items
                     .iter()
@@ -341,9 +340,6 @@ impl AgentState {
                 let tx = Transaction::new(checks, writes)?.with_time_bounds(None, Some(until));
                 if !self.store.commit(&tx).await? {
                     continue;
-                }
-                if before != queue.sequence {
-                    let _ = self.pool_wake.send(scope.pool_key());
                 }
                 return Ok(Admission::Full { until });
             };
@@ -815,8 +811,18 @@ impl AgentState {
         }
     }
 
-    pub async fn transition_receipt(&self, update: &ReceiptUpdate, deadline: u64) -> Result<()> {
-        let request = &update.request;
+    pub async fn transition_receipt(
+        &self,
+        admitted: &Receipt,
+        kind: ReceiptUpdateKind,
+        deadline: u64,
+    ) -> Result<()> {
+        let request = &admitted.request;
+        if matches!(kind, ReceiptUpdateKind::Complete) {
+            return self
+                .complete_service_request(request, &admitted.admission_id)
+                .await;
+        }
         request.validate().map_err(Error::Invalid)?;
         let key = receipt_key(&request.scope, &request.request_id)?;
         for _ in 0..limits::CAS_ATTEMPTS {
@@ -824,7 +830,8 @@ impl AgentState {
                 .load::<Receipt>(&key)
                 .await?
                 .ok_or_else(|| Error::Conflict("receipt missing".into()))?;
-            if receipt.admission_id != update.admission_id || receipt.request.owner != request.owner
+            if receipt.admission_id != admitted.admission_id
+                || receipt.request.owner != request.owner
             {
                 return Err(Error::Conflict(
                     "receipt identity or ownership changed".into(),
@@ -833,7 +840,7 @@ impl AgentState {
             let now = self.store.time_ms().await?;
             let mut cutoff = deadline;
             let mut checks = vec![check(&key, &record)];
-            match (update.kind, receipt.phase) {
+            match (kind, receipt.phase) {
                 (ReceiptUpdateKind::Forwarding, ReceiptPhase::Reserved) => {
                     let member_key = mapped_member_key(&request.scope, &receipt.mapping)?;
                     let (member_record, member) = self

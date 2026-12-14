@@ -143,16 +143,7 @@ pub enum Admission {
 }
 
 /// Gateway updates only the receipt it owns, with the exact admitted operation identity.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReceiptUpdate {
-    pub request: AdmissionRequest,
-    pub admission_id: String,
-    pub kind: ReceiptUpdateKind,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy)]
 pub enum ReceiptUpdateKind {
     Forwarding,
     Renew,

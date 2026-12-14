@@ -116,7 +116,7 @@ mod tests {
 use adx_agent_api::request::RequestContext;
 use adx_agent_core::{
     activator::ServiceSelector,
-    session::{AdmissionRequest, Receipt, ReceiptUpdate, ReceiptUpdateKind},
+    session::{AdmissionRequest, Receipt, ReceiptUpdateKind},
     target::Target,
     TemplateRef,
 };
@@ -177,15 +177,10 @@ impl AgentApi {
             }
             TemplateRef::Alias(alias) => alias,
         };
-        let shared = match self
+        let shared = self
             .managed
-            .alias_config(&context, tenant, name, alias)
-            .await
-        {
-            Ok(snapshot) => snapshot.service_pool.is_some(),
-            Err(Error::NotFound | Error::Unsupported(_)) => false,
-            Err(error) => return Err(error),
-        };
+            .shared_alias(&context, tenant, name, alias)
+            .await?;
         if !shared {
             if directed.is_some() {
                 return Err(Error::Invalid(
@@ -361,16 +356,16 @@ impl AgentApi {
                 }
             }
         };
-        let scope = receipt.request.scope.clone();
+        let receipt = Arc::new(receipt);
+        let scope = &receipt.request.scope;
         let protocol = receipt.request.service.protocol;
-        let start_update = receipt_update(&receipt, ReceiptUpdateKind::Forwarding);
         let (forwarding, forwarded) = oneshot::channel();
-        // Own settlement before starting the RPC. A dropped frontend can lose
+        // Own settlement before the Redis write. A dropped frontend can lose
         // the Forwarding reply even though no upstream request was sent.
-        let observer = self.observe_session(receipt, forwarded);
+        let observer = self.observe_session(receipt.clone(), forwarded);
         if let Err(error) = self
             .managed
-            .update_receipt(&prepared.context, &start_update)
+            .update_receipt(&prepared.context, &receipt, ReceiptUpdateKind::Forwarding)
             .await
         {
             return agent_response::session_error_response(error);
@@ -403,11 +398,7 @@ impl AgentApi {
 
     async fn report_session(&self, receipt: &Receipt, kind: ReceiptUpdateKind) {
         let ctx = RequestContext::new(Duration::from_secs(3));
-        if let Err(error) = self
-            .managed
-            .update_receipt(&ctx, &receipt_update(receipt, kind))
-            .await
-        {
+        if let Err(error) = self.managed.update_receipt(&ctx, receipt, kind).await {
             tracing::warn!(
                 %error, request_id = %receipt.request.request_id, %receipt.admission_id,
                 ?kind, "Shared request receipt update was not confirmed"
@@ -417,7 +408,7 @@ impl AgentApi {
 
     fn observe_session(
         self: &Arc<Self>,
-        receipt: Receipt,
+        receipt: Arc<Receipt>,
         forwarded: oneshot::Receiver<()>,
     ) -> ForwardObserver {
         let (cancel, cancelled) = watch::channel(false);
@@ -436,7 +427,7 @@ impl AgentApi {
                         result = &mut completion => break result.ok(),
                         _ = renew.tick() => {
                             let context = RequestContext::new(Duration::from_secs(3));
-                            if api.managed.update_receipt(&context, &receipt_update(&receipt, ReceiptUpdateKind::Renew)).await.is_err() {
+                            if api.managed.update_receipt(&context, &receipt, ReceiptUpdateKind::Renew).await.is_err() {
                                 break completion.try_recv().ok();
                             }
                         }
@@ -467,12 +458,4 @@ impl AgentApi {
 fn same_request(receipt: &Receipt, input: &AdmissionRequest) -> bool {
     let saved = &receipt.request;
     saved.request_id == input.request_id && saved.scope == input.scope && saved.owner == input.owner
-}
-
-fn receipt_update(receipt: &Receipt, kind: ReceiptUpdateKind) -> ReceiptUpdate {
-    ReceiptUpdate {
-        request: receipt.request.clone(),
-        admission_id: receipt.admission_id.clone(),
-        kind,
-    }
 }

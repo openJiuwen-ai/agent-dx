@@ -13,6 +13,7 @@ workspace = true
 test-memory = []
 
 [dependencies]
+tracing = "0.1"
 adx-agent-core = { path = "../core" }
 async-trait = "0.1"
 base64 = "0.22"

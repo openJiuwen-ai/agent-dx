@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-pub async fn redis_clients() -> (Arc<dyn Repository>, Arc<dyn Repository>) {
+pub async fn redis_clients() -> (Arc<RedisRepository>, Arc<RedisRepository>) {
     let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
     let namespace = format!("pool-test-{}", uuid::Uuid::new_v4());
     let connect = async || {

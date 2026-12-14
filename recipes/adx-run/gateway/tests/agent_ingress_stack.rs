@@ -128,6 +128,16 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let token = "agent-ingress-stack-test-token-32-bytes";
             let timeout = Duration::from_secs(5);
             let app = adx_activator::server::router(activator, token, timeout).unwrap();
+            let (offline, stopped) = tokio::sync::watch::channel(false);
+            let app = app.layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
+                let down = *stopped.borrow();
+                async move {
+                    if down {
+                        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(next.run(req).await)
+                }
+            }));
             let act_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let act_url = format!("http://{}", act_listener.local_addr().unwrap());
             let act_server = tokio::spawn(async move {
@@ -142,7 +152,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 .await
                 .unwrap();
             let api = Arc::new(AgentApi {
-                managed: Arc::new(ManagedService::new(control)),
+                managed: Arc::new(ManagedService::new(control).with_sessions(state.clone())),
                 request_timeout: timeout,
             });
             adx_transport::install_crypto_provider();
@@ -305,6 +315,14 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let rejected = sender.send_request(bypass).await.unwrap();
             assert_eq!(rejected.status(), hyper::StatusCode::FORBIDDEN);
             let _ = http_body_util::BodyExt::collect(rejected.into_body()).await.unwrap();
+            let direct = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:1&sessionId=S2")
+                .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
+                .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
+            let response = sender.send_request(direct).await.unwrap();
+            assert_eq!(response.status(), hyper::StatusCode::BAD_REQUEST);
+
+            // Pool traffic, including queue timeout and settlement, survives a control outage.
+            offline.send(true).unwrap();
             for protocol in ["http", "ws"] {
                 let mut request = hyper::Request::get(format!("/agent/{protocol}/chat?target=urn:adx:template:chat:prod&sessionId=S1"))
                     .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
@@ -327,12 +345,6 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let session = state.session(&scope).await.unwrap().unwrap();
             assert_eq!(session.effective_ttl_seconds, 120);
             assert_eq!(session.in_flight, 8);
-            let direct = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:1&sessionId=S2")
-                .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
-                .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
-            let response = sender.send_request(direct).await.unwrap();
-            assert_eq!(response.status(), hyper::StatusCode::BAD_REQUEST);
-
             if let Some(port) = spring_port {
                 for (request, receipt) in occupied {
                     state.complete_service_request(&request, &receipt.admission_id).await.unwrap();

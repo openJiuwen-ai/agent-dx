@@ -8,7 +8,7 @@
 | --- | --- |
 | `adx-apiserver` | 提供公开的 `/api/environment/v1/environments` 接口，负责注入 `RuntimeProfile`、准备快照与卷以及鉴权。Activator 直接访问该接口。Core 继续使用其部署配置指定的入口模式。 |
 | `adx-activator` | 独立运行，通过 `adx-agent-store` 把模板和绑定保存到 Redis，并调用 Environment HTTP 接口。 |
-| `adx-run-ingress` | 在共享数据面中装配 `AgentExtension`，处理 `/api/agent/v2/*`、`/agent/*` 和可选的 SSH 终端连接，并将业务流量转发至工作节点。设置 `ADX_SSH_CONFIG` 后启用 SSH。 |
+| `adx-run-ingress` | 在共享数据面中装配 `AgentExtension`，处理 `/api/agent/v2/*`、`/agent/*` 和可选的 SSH 终端连接，并将业务流量转发至工作节点。共享请求由该进程直接读写 Redis 完成准入、排队和结算。设置 `ADX_SSH_CONFIG` 后启用 SSH。 |
 
 ## 业务网关接入
 
@@ -33,6 +33,11 @@
 ```json
 {
   "timeout_seconds": 120,
+  "session_store": {
+    "redis_url": "redis://redis:6379/",
+    "redis_password_env": "ADX_RUN_SESSION_REDIS_PASSWORD",
+    "namespace": "agent"
+  },
   "activator": {
     "urls": ["http://activator-1:18091"],
     "token_env": "ADX_ACTIVATOR_SERVICE_TOKEN",
@@ -40,6 +45,10 @@
   }
 }
 ```
+
+共享池入口必须连接到与 Activator 相同的 Redis 数据库和 namespace。静态地址部署使用上面的 `session_store`，通过 Secret 注入密码。仅使用普通绑定时可省略。动态发现部署默认复用 `activator.discovery` 的 Redis 连接参数，Helm 默认采用此方式。可显式设置 `session_store` 使用独立凭据。启用 Redis 键空间通知 `K$g` 并允许入口订阅 `service-member` 的变更，可在其他副本释放名额时立即唤醒本地队首。订阅失效期间由 150 ms 周期检查兜底。仅有注册目录读取权限的账号无法执行准入事务，需允许产品 schema 检查、模板和池状态读取，以及会话、收据、队列、成员计数和关联索引的原子读写。上线前验证该身份的权限。
+
+从经 Activator 准入的版本升级时，先更新全部 Run Ingress 并排空旧连接，再更新 Activator。旧入口依赖已删除的内部准入和收据接口。回退时反向操作。升级期间保留原 Redis 数据。
 
 `adx-activator` 在私有网络上监听 HTTP（`0.0.0.0:18091`）。如果入口和 Activator 之间需要 TLS，可在 Activator 前配置 TLS 反向代理，并设置 `ca_path` 和 `allow_plaintext: false`。
 
@@ -180,7 +189,7 @@ CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 
 ### Redis 连续性中断与回退
 
-观测到 Redis 可能丢写时，先关闭受影响的业务入口。停止使用该 Redis 的 Activator，冻结新准入与容量操作，并保留原有运行代次及请求身份。使用持久化存储并保留恢复前后的 Redis 持久化证据。共享同一 Redis 的部署应按使用范围安排停写窗口。
+观测到 Redis 可能丢写时，先关闭受影响的业务入口。停止使用该 Redis 的 Run Ingress 和 Activator，冻结新准入与容量操作，并保留原有运行代次及请求身份。使用持久化存储并保留恢复前后的 Redis 持久化证据。共享同一 Redis 的部署应按使用范围安排停写窗口。
 
 恢复后，检查 Coordinator 的发现租约和节点注册，再在受限的私有入口启动兼容当前状态的组件。同一请求沿原 `X-Request-Id` 查询收据，按原 Environment ID 和 runtime ID 核对会话映射及运行状态。Redis 回档后的缺失记录须结合持久化证据、旧运行代次隔离和业务对账判断。保持业务入口关闭，直到写入连续性确认或遗留结果完成对账。
 

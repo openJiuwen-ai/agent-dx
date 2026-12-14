@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent_config: AgentConfig = serde_json::from_slice(&std::fs::read(agent_path)?)
         .map_err(|_| "invalid Agent configuration")?;
     let activator_token = agent_config.activator_token()?;
-    let agent_api = Arc::new(AgentApi::new(agent_config).map_err(local_error)?);
+    let agent_api = Arc::new(AgentApi::new(agent_config).await.map_err(local_error)?);
     let extension = AgentExtension::new(agent_api.clone())
         .with_activator_auth(&activator_token)
         .map_err(local_error)?;

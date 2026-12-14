@@ -1,4 +1,4 @@
-//! Gateway product facade. Product state and Environment lifecycle stay behind the Activator.
+//! Gateway product facade. Session traffic uses shared state directly. Lifecycle stays behind the Activator.
 use crate::request::RequestContext;
 use crate::{activator::ActivatorClient, Error, Result};
 use adx_agent_core::cache::BoundedCache;
@@ -17,12 +17,14 @@ struct ActivationInput<'a> {
 
 pub struct ManagedService {
     control: Arc<ActivatorClient>,
+    sessions: Option<adx_agent_store::AgentState>,
     templates: Mutex<BoundedCache<TemplateKey, Arc<OnceCell<TemplateVersion>>>>,
 }
 impl ManagedService {
     pub fn new(control: Arc<ActivatorClient>) -> Self {
         Self {
             control,
+            sessions: None,
             templates: Mutex::new(BoundedCache::new(1024)),
         }
     }
@@ -61,25 +63,64 @@ impl ManagedService {
             .await
     }
 
+    pub fn with_sessions(mut self, state: adx_agent_store::AgentState) -> Self {
+        self.sessions = Some(state);
+        self
+    }
+
+    fn session_state(&self) -> Result<&adx_agent_store::AgentState> {
+        self.sessions
+            .as_ref()
+            .ok_or_else(|| Error::Unavailable("Session Redis is not configured".into()))
+    }
+
+    pub async fn shared_alias(
+        &self,
+        ctx: &RequestContext,
+        tenant: &str,
+        template: &str,
+        alias: &str,
+    ) -> Result<bool> {
+        if let Some(state) = &self.sessions {
+            return ctx
+                .run(async { Ok(state.service_pool(tenant, template, alias).await?.is_some()) })
+                .await;
+        }
+        // Static control endpoints without a Session store still serve ordinary aliases.
+        match self.alias_config(ctx, tenant, template, alias).await {
+            Ok(snapshot) => Ok(snapshot.service_pool.is_some()),
+            Err(Error::NotFound | Error::Unsupported(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn admit_service(
         &self,
         ctx: &RequestContext,
         request: &session::AdmissionRequest,
     ) -> Result<session::Receipt> {
-        request.validate().map_err(Error::Invalid)?;
-        self.control
-            .request(ctx, "sessions/admit", request, true, None)
-            .await
+        ctx.run(
+            self.session_state()?
+                .admit_service(request, ctx.deadline_unix_ms(), &ctx.progress),
+        )
+        .await
     }
 
     pub async fn update_receipt(
         &self,
         ctx: &RequestContext,
-        update: &session::ReceiptUpdate,
+        receipt: &session::Receipt,
+        kind: session::ReceiptUpdateKind,
     ) -> Result<()> {
-        self.control
-            .request(ctx, "sessions/receipt", update, true, None)
-            .await
+        let state = self.session_state()?;
+        ctx.run(async {
+            ctx.start_write();
+            state
+                .transition_receipt(receipt, kind, ctx.deadline_unix_ms())
+                .await?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn is_service_environment(

@@ -175,6 +175,42 @@ async fn alias_sessions_with_two_independent_redis_clients() {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable Redis with notify-keyspace-events K$g"]
+async fn ingress_and_planner_wake_across_redis_connections() {
+    let (writer, planner) = redis_clients().await;
+    let ingress = AgentState::ingress(writer);
+    ready_pool(&ingress, "tenant", "prod").await;
+    let mut changes = planner.subscribe_changes().await.unwrap();
+    let peer = AgentState::new(planner);
+    let deadline = ingress.service_time_ms().await.unwrap() + 5000;
+    let active = |n: usize| request("tenant", "prod", "active", &n.to_string(), None);
+    let held = reserve(&peer, &active(0), deadline).await;
+    for n in 1..8 {
+        reserve(&peer, &active(n), deadline).await;
+    }
+    let next = request("tenant", "prod", "new", "waiting", None);
+    assert!(matches!(
+        ingress.try_admit_service(&next, deadline).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), changes.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        adx_agent_store::MetadataChange::Pool(["tenant".into(), "chat".into(), "prod".into()])
+    );
+    // The slot is released by another replica. The queue head must wake before the 150 ms fallback.
+    let waiting = ingress.wait_for_slot(&next);
+    tokio::pin!(waiting);
+    tokio::select! { biased; _ = &mut waiting => panic!(), _ = tokio::task::yield_now() => {} }
+    complete(&peer, &held.request, &held).await;
+    tokio::time::timeout(Duration::from_millis(120), waiting)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn ttl_uses_latest_admission_and_store_time() {
     let (a, time) = timed_pool(1000).await;
     let one = request("tenant", "prod", "S1", "one", Some(120));
@@ -358,18 +394,13 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
 
 #[tokio::test]
 async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
-    use adx_agent_core::session::{ReceiptUpdate, ReceiptUpdateKind};
+    use adx_agent_core::session::ReceiptUpdateKind;
     let (a, time) = timed_pool(1000).await;
     let one = request("tenant", "prod", "reserve", "one", Some(0));
     let two = request("tenant", "prod", "forward", "two", Some(0));
     let first = reserve(&a, &one, 200_000).await;
     let second = reserve(&a, &two, 200_000).await;
-    let forwarding = |request: &AdmissionRequest, receipt: &Receipt| ReceiptUpdate {
-        request: request.clone(),
-        admission_id: receipt.admission_id.clone(),
-        kind: ReceiptUpdateKind::Forwarding,
-    };
-    a.transition_receipt(&forwarding(&two, &second), 200_000)
+    a.transition_receipt(&second, ReceiptUpdateKind::Forwarding, 200_000)
         .await
         .unwrap();
     let member = member_for(&a, &second).await;
@@ -377,9 +408,9 @@ async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
     a.sweep_service_activity(&member).await.unwrap();
     assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closed);
     assert_eq!(saved_session(&a, &two).await.in_flight, 1);
-    for (request, receipt) in [(&one, &first), (&two, &second)] {
+    for receipt in [&first, &second] {
         assert!(a
-            .transition_receipt(&forwarding(request, receipt), 200_000)
+            .transition_receipt(receipt, ReceiptUpdateKind::Forwarding, 200_000)
             .await
             .is_err());
     }
@@ -863,7 +894,6 @@ async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
 #[tokio::test]
 async fn waiting_is_scoped_and_only_the_next_request_retries() {
     let (state, clock) = timed_pool(10000).await;
-    let mut changes = state.pool_changes();
     let holder = |n: usize| request("tenant", "prod", "active", &n.to_string(), None);
     let held = reserve(&state, &holder(0), 30000).await;
     for n in 1..8 {
@@ -877,8 +907,6 @@ async fn waiting_is_scoped_and_only_the_next_request_retries() {
             Admission::Full { until: 12000 }
         ));
     }
-    assert_eq!(changes.try_recv().unwrap(), ["tenant", "chat", "prod"]);
-    assert!(changes.try_recv().is_err());
     let a = state.wait_for_slot(&first);
     let b = state.wait_for_slot(&second);
     tokio::pin!(a, b);

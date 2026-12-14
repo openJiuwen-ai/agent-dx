@@ -26,9 +26,13 @@ HTTP 和 WebSocket 入口与 Agent v2 管理端点共用监听地址和租户鉴
 
 ### 共享别名的 Session 请求
 
+Run Ingress 直接在共享 Redis 中检查会话归属、请求身份、排队顺序和成员容量，并原子提交绑定与并发名额。请求体保留在收到请求的 Ingress。转发前核对路由、运行代次和收据，长连接续租和结束结算也由该入口提交。Redis 不可用时禁止按本地缓存放行。
+
+Activator 负责创建、回收、资源采样和故障查证。它暂时不可用时，已就绪且路由有效的成员仍可接收共享请求，前提是鉴权、Redis 和数据面可用。新增容量和故障改投需等待控制面恢复，等待期限照常生效。
+
 HTTP 或 WebSocket 请求访问已开启共享池的别名并携带一个 `sessionId` 时，走共享池准入。同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并把会话置于关闭中。每次成功准入更新有效 TTL，最后一项活动确认结束后再启动空闲计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
 
-空闲 TTL 到期后，Activator 删除会话映射和活跃索引，并扣减原成员的会话数。使用同一 Session ID 和新请求 ID 的后续请求按当前别名重新准入。映射清理后，Session 查询返回 404，已结算的请求收据继续保留 24 小时。
+空闲 TTL 到期后，Run Ingress 在重新准入时或 Activator 在后台清理时删除会话映射和活跃索引，并扣减原成员的会话数。使用同一 Session ID 和新请求 ID 的后续请求按当前别名重新准入。映射清理后，Session 查询返回 404，已结算的请求收据继续保留 24 小时。
 
 ```http
 POST /agent/http/chat?target=urn:adx:template:chat:prod&sessionId=S1
@@ -372,11 +376,11 @@ Gateway 与 Activator 都缓存不可变模板，按 tenant/name/version 隔离�
 }
 ```
 
-Activator 在相同 Redis namespace 注册实例 ID 和可直达地址。Gateway 启动后立即异步读取成员列表，默认随后约每 5 秒刷新（±20% 抖动），`refresh_seconds` 范围 1–300。请求仅使用本地快照，不同步查 Redis。刷新失败保留上次快照；成功读取空列表则停止选路；首次尚无列表时受管请求返回 Unavailable。Gateway 仅使用 Store 的注册发现客户端，不读取或修改 Template/AgentBinding 元数据。
+Activator 在相同 Redis namespace 注册实例 ID 和可直达地址。Gateway 启动后立即异步读取成员列表，默认随后约每 5 秒刷新（±20% 抖动），`refresh_seconds` 范围 1–300。选择 Activator 地址时只使用本地成员快照。共享 Session 准入另行访问 Redis。刷新失败保留上次快照；成功读取空列表则停止选路；首次尚无列表时受管请求返回 Unavailable。Gateway 仅使用 Store 的注册发现客户端，不读取或修改 Template/AgentBinding 元数据。
 
 完整逻辑 AgentBinding scope（tenant/template/template_ref/binding_id）按固定 SHA-256 Rendezvous Hash 排序实例。所有 Gateway 使用相同成员集合时选择相同实例，成员顺序不影响结果；静态模式用规范化地址作实例 ID。resolve、bypass、单 AgentBinding 查询和删除使用相同选择规则，generation、当前实际版本和 EnvID 不参与选路。成员变更只重新分配受影响的 AgentBinding；短暂列表差异允许重复缓存，身份隔离仍由权威元数据和 generation 保证。只有连接失败且请求未发送时才尝试排名第二的实例，共用原 deadline，最多两个地址；响应超时或结果未知不自动重放。无单个 AgentBinding 的模板管理/列表请求仍轮询实例。
 
-`adx-activator` 的请求亲和使用 Redis 注册发现；配置 `registration` 后自动启动注册续租、变更监听与后台收敛，无需单独配置 `reconciliation`；省略 registration 时只按请求处理。配置组合见 [Activator 收敛配置](activator/README.md#别名收敛配置)。成员分工不构成排他锁，仍由 CAS 与 Platform 幂等保护副作用。注册发现不改变 Platform 的发现机制。普通 HTTP/WS/SSH 的 scope 解析、别名选版及服务协议/端口校验统一由 Activator 完成，Gateway 不读取 Alias 权重或自行选版；数字版本和 Alias 全热 resolve 均为 **1 次 Gateway→Activator、0 次 Agent Redis、0 次 Environment API**；后台成员刷新与实例续租单独计费，不属于单次解析访问。
+`adx-activator` 的请求亲和使用 Redis 注册发现；配置 `registration` 后自动启动注册续租、变更监听与后台收敛，无需单独配置 `reconciliation`；省略 registration 时只按请求处理。配置组合见 [Activator 收敛配置](activator/README.md#别名收敛配置)。成员分工不构成排他锁，仍由 CAS 与 Platform 幂等保护副作用。注册发现不改变 Platform 的发现机制。普通 HTTP/WS/SSH 的 scope 解析、别名选版及服务协议/端口校验统一由 Activator 完成，普通绑定的 Gateway 路径不读取 Alias 权重或自行选版；数字版本和 Alias 全热 resolve 均为 **1 次 Gateway→Activator、0 次 Agent Redis、0 次 Environment API**；后台成员刷新与实例续租单独计费，不属于单次解析访问。
 
 ## 创建重试与删除
 

@@ -222,6 +222,7 @@ async fn run(
         tokio::select! {
             event=changes.recv()=>match event? {
                 MetadataChange::Alias{tenant,template,alias}=>scan(activator,id,members,&mut pending,Some((&tenant,&template,&alias))).await?,
+                MetadataChange::Pool(key)=>activator.state.wake_capacity_planner(key),
                 MetadataChange::Binding(scope)=>{
                     activator.invalidate(&scope).await;
                     if owns(&scope,id,members) { pending.insert(scope,Instant::now()); }

@@ -379,7 +379,7 @@ async fn agent_configuration_builds_client_and_validates_deadline() {
     });
     let config: AgentConfig = serde_json::from_value(settings.clone()).unwrap();
     assert_eq!(config.timeout_seconds, 60);
-    let api = AgentApi::new(config).unwrap();
+    let api = AgentApi::new(config).await.unwrap();
     assert!(matches!(
         api.managed
             .template(&control_context(), "tenant", "demo", "1")
@@ -390,7 +390,7 @@ async fn agent_configuration_builds_client_and_validates_deadline() {
         let mut value = settings.clone();
         value["timeout_seconds"] = serde_json::json!(timeout);
         let config = serde_json::from_value(value).unwrap();
-        let error = AgentApi::new(config).err().unwrap();
+        let error = AgentApi::new(config).await.err().unwrap();
         assert!(matches!(
             error.downcast_ref::<adx_agent_api::Error>(),
             Some(adx_agent_api::Error::Invalid(_))
@@ -2043,17 +2043,6 @@ async fn shared_alias_uses_session_only_when_requested() {
         .unwrap()
         .unwrap();
     let runtime = format!("{}-runtime", member.environment_id);
-    backend.0.lock().unwrap().insert(
-        ("tenant".into(), member.environment_id.clone()),
-        EnvironmentObservation {
-            id: member.environment_id.clone(),
-            tenant: "tenant".into(),
-            phase: EnvironmentPhase::Running,
-            ready: true,
-            runtime_id: Some(runtime.clone()),
-            message: None,
-        },
-    );
     state
         .observe_service_member(
             &member,
@@ -2062,10 +2051,12 @@ async fn shared_alias_uses_session_only_when_requested() {
         )
         .await
         .unwrap();
+    let client = remote_control(adx_activator::Activator::new(state.clone(), backend)).await;
     let extension = AgentExtension::new(Arc::new(AgentApi {
-        managed: Arc::new(adx_agent_api::managed::ManagedService::new(Arc::new(
-            remote_control(adx_activator::Activator::new(state.clone(), backend)).await,
-        ))),
+        managed: Arc::new(
+            adx_agent_api::managed::ManagedService::new(Arc::new(client))
+                .with_sessions(state.clone()),
+        ),
         request_timeout: std::time::Duration::from_secs(3),
     }));
 

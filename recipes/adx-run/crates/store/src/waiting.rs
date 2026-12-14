@@ -1,7 +1,11 @@
 //! The bounded queue is one CAS record per alias. Session ownership changes and
 //! removal from this queue commit in the same transaction as the receipt.
 use crate::{state::put, AgentState, Check, Error, Key, PoolIntent, Result, Transaction};
-use adx_agent_core::session::AdmissionRequest;
+use adx_agent_core::{
+    error::Error as AdmissionError,
+    session::{Admission, AdmissionRequest, Receipt},
+    transport::RequestProgress,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -97,7 +101,135 @@ impl Queue {
         self.items.extend(same);
     }
 }
+struct CancelWait<'a> {
+    state: &'a AgentState,
+    request: Option<&'a AdmissionRequest>,
+}
+impl Drop for CancelWait<'_> {
+    fn drop(&mut self) {
+        if let Some(request) = self.request.take() {
+            let state = self.state.clone();
+            let request = request.clone();
+            tokio::spawn(async move {
+                if let Err(e) = state.cancel_wait(&request).await {
+                    tracing::warn!(%e,"wait cancellation not confirmed");
+                }
+            });
+        }
+    }
+}
+
 impl AgentState {
+    /// A remote completion or newly ready member may unblock a local queue head.
+    /// One subscription per Ingress watches all pools. The lease timer covers missed events.
+    pub fn ingress(store: Arc<crate::RedisRepository>) -> Self {
+        let state = Self::new(store.clone());
+        let waiters = Arc::downgrade(&state.waiters);
+        tokio::spawn(async move {
+            while waiters.strong_count() > 0 {
+                if let Ok(mut events) = store.subscribe_keys(&["service-member"]).await {
+                    loop {
+                        let event =
+                            tokio::time::timeout(Duration::from_secs(30), events.recv()).await;
+                        let Some(local) = waiters.upgrade() else {
+                            return;
+                        };
+                        match event {
+                            Ok(Ok(crate::MetadataChange::Pool(key))) => {
+                                if let Some(queue) = local.lock().await.get(&key) {
+                                    queue.wake.notify_one();
+                                }
+                            }
+                            Ok(_) => break,
+                            Err(_) => continue,
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        state
+    }
+
+    /// Wait at the Ingress that owns the request body. A retry retains the original deadline.
+    pub async fn admit_service(
+        &self,
+        request: &AdmissionRequest,
+        request_deadline: u64,
+        progress: &RequestProgress,
+    ) -> adx_agent_core::error::Result<Receipt> {
+        request.validate().map_err(AdmissionError::Invalid)?;
+        if request.retry_of.is_some() {
+            self.prepare_unsent_retry(request).await?;
+        }
+        let mut wait_deadline = None;
+        let mut cancellation = CancelWait {
+            state: self,
+            request: None,
+        };
+        let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 20);
+        loop {
+            let deadline = wait_deadline.unwrap_or(request_deadline);
+            match self
+                .try_admit_service_with_progress(request, deadline, Some(progress))
+                .await?
+            {
+                Admission::Reserved(receipt) => {
+                    cancellation.request = None;
+                    return Ok(receipt);
+                }
+                Admission::QueueFull => return Err(AdmissionError::AdmissionQueueFull),
+                Admission::Duplicate(receipt) => {
+                    if request.retry_of.as_deref() == Some(receipt.admission_id.as_str())
+                        && receipt.phase == adx_agent_core::session::ReceiptPhase::Reserved
+                    {
+                        return Err(AdmissionError::NotReady(
+                            "waiting for old runtime evidence".into(),
+                        ));
+                    }
+                    return Err(AdmissionError::Conflict(format!(
+                        "request already has an admission receipt in phase {:?}",
+                        receipt.phase
+                    )));
+                }
+                Admission::DeadlineElapsed { until } => {
+                    if until >= request_deadline {
+                        return Err(AdmissionError::Unavailable(
+                            "admission deadline elapsed".into(),
+                        ));
+                    }
+                    let removed = self.cancel_wait(request).await?;
+                    cancellation.request = None;
+                    if !removed && self.has_service_receipt(request).await? {
+                        return Err(AdmissionError::OutcomeUnknown(
+                            "admission raced timeout".into(),
+                        ));
+                    }
+                    return Err(AdmissionError::AdmissionWaitTimeout);
+                }
+                Admission::WaitingForReplacement => {
+                    let remaining = deadline.saturating_sub(self.service_time_ms().await?);
+                    if remaining == 0 {
+                        return Err(AdmissionError::Unavailable(
+                            "replacement deadline elapsed".into(),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis((100 + jitter).min(remaining))).await;
+                }
+                Admission::Full { until } => {
+                    cancellation.request.get_or_insert(request);
+                    let stop = *wait_deadline.get_or_insert(until);
+                    let remaining = stop.saturating_sub(self.service_time_ms().await?);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(remaining),
+                        self.wait_for_slot(request),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     pub(crate) async fn queue_snapshot(
         &self,
         tenant: &str,
@@ -162,6 +294,9 @@ impl AgentState {
     pub(crate) async fn notify_pool(&self, tenant: &str, template: &str, alias: &str) {
         let key = [tenant.to_owned(), template.to_owned(), alias.to_owned()];
         self.wake_waiters(&key).await;
+        self.wake_capacity_planner(key);
+    }
+    pub fn wake_capacity_planner(&self, key: PoolKey) {
         let _ = self.pool_wake.send(key);
     }
     pub(crate) async fn wake_waiters(&self, key: &PoolKey) {
