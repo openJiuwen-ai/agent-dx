@@ -250,9 +250,15 @@ pub(super) async fn assemble(
                 disk,
                 remote_factory,
                 egress_root,
+                cfg.ownerfs_peer_forward_o_direct,
             )
         } else {
-            vfs::ownerfs::OwnerFs::new_local_with_remote(roots, disk, remote_factory)
+            vfs::ownerfs::OwnerFs::new_local_with_remote(
+                roots,
+                disk,
+                remote_factory,
+                cfg.ownerfs_peer_forward_o_direct,
+            )
         };
         let owner = Arc::new(owner.with_workspace_defaults(cfg.workspace_default_identity()?));
         outlet_control = Some(super::outlet::OutletControl {
