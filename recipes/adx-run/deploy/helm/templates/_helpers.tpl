@@ -1,3 +1,14 @@
+{{- define "adxrun.nodeAffinity" -}}
+{{- if .kubernetes_scheduling.node_names -}}
+{{- $terms := list -}}
+{{- range $name := .kubernetes_scheduling.node_names -}}
+{{- $field := dict "key" "metadata.name" "operator" "In" "values" (list $name) -}}
+{{- $terms = append $terms (dict "matchFields" (list $field)) -}}
+{{- end -}}
+{{- dict "nodeAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (dict "nodeSelectorTerms" $terms)) | toYaml -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "adxrun.workload" -}}
 {{- $root := .root -}}
 {{- $v := .config -}}
@@ -36,13 +47,8 @@ data: {{ $data | toJson }}
 {{- $pod := $spec.template.spec -}}
 {{- $_ := set $pod "serviceAccountName" $sa -}}
 {{- $_ := set $pod "imagePullSecrets" (list (dict "name" $v.secrets.registry)) -}}
-{{- if $v.kubernetes_scheduling.node_names -}}
-{{- $terms := list -}}
-{{- range $name := $v.kubernetes_scheduling.node_names -}}
-{{- $field := dict "key" "metadata.name" "operator" "In" "values" (list $name) -}}
-{{- $terms = append $terms (dict "matchFields" (list $field)) -}}
-{{- end -}}
-{{- $_ := set $pod "affinity" (dict "nodeAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (dict "nodeSelectorTerms" $terms))) -}}
+{{- with include "adxrun.nodeAffinity" $v -}}
+{{- $_ := set $pod "affinity" (. | fromYaml) -}}
 {{- end -}}
 {{- $c := first $pod.containers -}}
 {{- $_ := set $c "image" (index $v.images $role) -}}

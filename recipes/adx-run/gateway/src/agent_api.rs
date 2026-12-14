@@ -121,10 +121,41 @@ struct ResolveInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AliasInput {
+    #[serde(default, deserialize_with = "present_rules")]
+    rules: Option<Vec<adx_agent_core::alias::Rule>>,
     seed: String,
     versions: Vec<adx_agent_core::alias::VersionWeight>,
     expected_revision: Option<String>,
 }
+fn present_rules<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<adx_agent_core::alias::Rule>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+fn alias_response(
+    snapshot: adx_agent_core::activator::AliasSnapshot,
+) -> Result<serde_json::Value, Error> {
+    let compiled = snapshot.config.compile().map_err(Error::Invalid)?;
+    let mut buckets: std::collections::BTreeMap<_, usize> = snapshot
+        .config
+        .versions
+        .iter()
+        .map(|entry| (entry.version.as_str(), 0))
+        .collect();
+    for i in 0..adx_agent_core::alias::BUCKETS {
+        if let Some(version) = compiled.bucket_version(i) {
+            *buckets.entry(version).or_default() += 1;
+        }
+    }
+    Ok(serde_json::json!({"alias":snapshot,"effective_buckets":buckets}))
+}
+
+fn rollout(policy: &adx_agent_core::alias::CompiledAlias, id: &str) -> serde_json::Value {
+    let (target, rule) = policy.selection(id);
+    serde_json::json!({"binding_id":id,"target_version":target,"matched_rule":rule})
+}
+
 fn segment(value: &str) -> Result<String, Error> {
     let value = percent_encoding::percent_decode_str(value)
         .decode_utf8()
@@ -217,8 +248,24 @@ impl AgentApi {
                     _ => return Err(Error::Invalid("unknown pagination parameter".into())),
                 }
             }
-            return serde_json::to_value(managed.list_bindings(ctx, &query).await?)
-                .map_err(|_| Error::Unavailable("AgentBinding page serialization failed".into()));
+            let page = managed.list_bindings(ctx, &query).await?;
+            let mut response = serde_json::to_value(&page)
+                .map_err(|_| Error::Unavailable("AgentBinding page serialization failed".into()))?;
+            if let adx_agent_core::TemplateRef::Alias(alias) = &query.template_ref {
+                let policy = managed
+                    .alias_config(ctx, tenant, &query.template, alias)
+                    .await?
+                    .config
+                    .compile()
+                    .map_err(Error::Invalid)?;
+                response["rollouts"] = serde_json::Value::Array(
+                    page.bindings
+                        .iter()
+                        .map(|b| rollout(&policy, &b.scope.binding_id))
+                        .collect(),
+                );
+            }
+            return Ok(response);
         }
         if rest.is_empty() && parts.method == http::Method::PUT {
             let adx_agent_core::TemplateRef::Alias(alias) = &template_ref else {
@@ -226,7 +273,9 @@ impl AgentApi {
             };
             let input: AliasInput = decode_body(body).await?;
             let request = adx_agent_core::activator::AliasUpdate {
+                rules_omitted: input.rules.is_none(),
                 config: adx_agent_core::alias::AliasConfig {
+                    rules: input.rules.unwrap_or_default(),
                     tenant: tenant.into(),
                     template: name,
                     alias: alias.clone(),
@@ -235,16 +284,16 @@ impl AgentApi {
                 },
                 expected_revision: input.expected_revision,
             };
-            return Ok(serde_json::json!({"alias":managed.update_alias(ctx, &request).await?}));
+            return alias_response(managed.update_alias(ctx, &request).await?);
         }
         if rest.is_empty() && parts.method == http::Method::GET {
             return match &template_ref {
                 adx_agent_core::TemplateRef::Version(version) => Ok(
                     serde_json::json!({"template":managed.template_view(ctx, tenant,&name,version).await?}),
                 ),
-                adx_agent_core::TemplateRef::Alias(alias) => Ok(
-                    serde_json::json!({"alias":managed.alias_config(ctx,tenant,&name,alias).await?}),
-                ),
+                adx_agent_core::TemplateRef::Alias(alias) => {
+                    alias_response(managed.alias_config(ctx, tenant, &name, alias).await?)
+                }
             };
         }
         let ["bindings", binding, action @ ..] = rest else {
@@ -259,7 +308,18 @@ impl AgentApi {
         scope.validate().map_err(Error::Invalid)?;
         match (parts.method, action) {
             (http::Method::GET, []) => {
-                Ok(serde_json::json!({"binding":managed.binding(ctx, &scope).await?}))
+                let binding = managed.binding(ctx, &scope).await?;
+                let mut response = serde_json::json!({"binding":binding});
+                if let adx_agent_core::TemplateRef::Alias(alias) = &scope.template_ref {
+                    let policy = managed
+                        .alias_config(ctx, tenant, &scope.template, alias)
+                        .await?
+                        .config
+                        .compile()
+                        .map_err(Error::Invalid)?;
+                    response["rollout"] = rollout(&policy, &scope.binding_id);
+                }
+                Ok(response)
             }
             (http::Method::DELETE, []) => {
                 managed.delete_binding(ctx, &scope).await?;
@@ -384,4 +444,27 @@ async fn read_body(body: hyper::body::Incoming) -> Result<Bytes, Error> {
 struct SelectionRetry {
     selection: crate::agent_service::ServiceSelection,
     backend_uri: http::Uri,
+}
+
+#[cfg(test)]
+mod alias_input_tests {
+    use super::*;
+    #[test]
+    fn distinguishes_omitted_clear_and_invalid_null() {
+        let mut value =
+            serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":1}]});
+        assert!(serde_json::from_value::<AliasInput>(value.clone())
+            .unwrap()
+            .rules
+            .is_none());
+        value["rules"] = serde_json::json!([]);
+        assert_eq!(
+            serde_json::from_value::<AliasInput>(value.clone())
+                .unwrap()
+                .rules,
+            Some(vec![])
+        );
+        value["rules"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<AliasInput>(value).is_err());
+    }
 }

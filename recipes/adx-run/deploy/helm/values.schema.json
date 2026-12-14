@@ -5,7 +5,7 @@
   "properties": {
     "deployment_component": {
       "type": "string",
-      "enum": ["all", "activator", "run-ingress"]
+      "enum": ["all", "activator", "run-ingress", "index-rebuild"]
     },
     "images": {
       "type": "object",

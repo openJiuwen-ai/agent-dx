@@ -27,19 +27,21 @@ impl Repository for MemoryRepository {
         }
         for put in &tx.puts {
             state.records.insert(put.key.0.clone(), put.record.clone());
-            for index in &put.key.1 {
-                state
-                    .indexes
-                    .entry(index.clone())
-                    .or_default()
-                    .insert(put.key.0.clone());
-            }
         }
         for key in &tx.deletes {
             state.records.remove(&key.0);
-            for index in &key.1 {
-                if let Some(members) = state.indexes.get_mut(index) {
-                    members.remove(&key.0);
+        }
+        for edit in &tx.indexes {
+            if edit.add {
+                state
+                    .indexes
+                    .entry(edit.index.clone())
+                    .or_default()
+                    .insert(edit.member.clone());
+            } else if let Some(set) = state.indexes.get_mut(&edit.index) {
+                set.remove(&edit.member);
+                if set.is_empty() {
+                    state.indexes.remove(&edit.index);
                 }
             }
         }

@@ -31,6 +31,14 @@ bootstrap:
   enabled: true
 
 components:
+  index-rebuild:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
   activator:
     replicas: 1
     resources:

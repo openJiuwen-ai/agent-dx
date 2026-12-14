@@ -13,6 +13,26 @@ async fn subscription_observes_alias_and_binding_updates() {
             .unwrap(),
     );
     let mut changes = store.subscribe_changes().await.unwrap();
+    let mut admin = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut binary_key = format!("adx:v2:{namespace}:binding:").into_bytes();
+    binary_key.push(255);
+    redis::pipe()
+        .cmd("SET")
+        .arg(binary_key)
+        .arg("{}")
+        .ignore()
+        .cmd("SET")
+        .arg(format!("adx:v2:{namespace}:alias:xx"))
+        .arg("{}")
+        .ignore()
+        .query_async::<()>(&mut admin)
+        .await
+        .unwrap();
+
     let state = AgentState::new(store);
     let template=serde_json::from_value(serde_json::json!({"name":"agent","version":"1","image":"agent:v1","isolation_runtime":"runsc","resources":{"cpu_millis":1000,"memory_mib":512}})).unwrap();
     state
@@ -20,6 +40,7 @@ async fn subscription_observes_alias_and_binding_updates() {
         .await
         .unwrap();
     let config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "agent".into(),
         alias: "production".into(),

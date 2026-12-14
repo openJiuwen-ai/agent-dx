@@ -54,6 +54,7 @@ impl PublishedTemplate {
 
 #[derive(Serialize, Deserialize)]
 struct PageCursor {
+    shard: usize,
     scope: [String; 3],
     after: String,
 }
@@ -75,6 +76,13 @@ pub(crate) fn binding_key(scope: &Scope) -> Result<Key> {
             &scope.binding_id,
         ],
     )
+}
+pub(crate) fn decode_binding(scope: &Scope, record: &Record) -> Result<AgentBinding> {
+    let binding: AgentBinding = record.decode()?;
+    if &binding.scope != scope {
+        return Err(Error::Corrupt("Binding scope mismatch".into()));
+    }
+    Ok(binding)
 }
 pub(crate) fn check(key: &Key, record: &Record) -> Check {
     Check {
@@ -306,12 +314,17 @@ impl AgentState {
         self.store
             .get(&binding_key(scope)?)
             .await?
-            .map(|r| r.decode())
+            .map(|record| decode_binding(scope, &record))
             .transpose()
     }
     pub async fn list_bindings(&self, query: &BindingList) -> Result<BindingPage> {
         query.validate().map_err(Error::Invalid)?;
-        let index = Index::bindings(&query.tenant, &query.template, &query.template_ref)?;
+        let bounds = adx_agent_core::alias::binding_range(
+            &query.tenant,
+            &query.template,
+            &query.template_ref,
+            "",
+        );
         let scope = [
             query.tenant.clone(),
             query.template.clone(),
@@ -321,7 +334,7 @@ impl AgentState {
                 query.template_ref.name()
             ),
         ];
-        let after = query
+        let cursor = query
             .page_token
             .as_ref()
             .map(|raw| {
@@ -330,25 +343,33 @@ impl AgentState {
                     .map_err(|_| Error::Invalid("invalid page token".into()))?;
                 let token: PageCursor = serde_json::from_slice(&bytes)
                     .map_err(|_| Error::Invalid("invalid page token".into()))?;
-                if token.scope != scope || !token.after.starts_with("binding:") {
+                if token.scope != scope || token.after < bounds.0 || token.after >= bounds.1 {
                     return Err(Error::Invalid(
                         "page token does not match query scope".into(),
                     ));
                 }
-                Ok(token.after)
+                Ok(token)
             })
             .transpose()?;
         let mut records = self
             .store
-            .page(&index, after.as_deref(), query.page_size + 1)
+            .binding_page(
+                &BindingRange::new(
+                    cursor.as_ref().map_or(0, |c| c.shard)..adx_agent_core::alias::SHARDS,
+                    bounds,
+                )?,
+                cursor.as_ref().map(|c| c.after.as_str()),
+                query.page_size + 1,
+            )
             .await?;
         let has_next = records.len() > query.page_size;
         records.truncate(query.page_size);
         let next_page_token = if has_next {
             records
                 .last()
-                .map(|(key, _)| {
+                .map(|(shard, key, _)| {
                     serde_json::to_vec(&PageCursor {
+                        shard: *shard,
                         scope,
                         after: key.clone(),
                     })
@@ -361,7 +382,7 @@ impl AgentState {
         };
         let bindings = records
             .into_iter()
-            .map(|(key, record)| {
+            .map(|(_, key, record)| {
                 let value: AgentBinding = record.decode()?;
                 if value.scope.tenant != query.tenant
                     || value.scope.template != query.template
@@ -469,7 +490,7 @@ impl AgentState {
                 };
             }
         }
-        let (version, alias_check) = self.desired_version(&scope).await?;
+        let (version, alias_check, seed) = self.desired_version(&scope).await?;
         if selected_version.is_some_and(|selected| selected != version) {
             return Err(Error::Conflict(
                 "selected template version changed; retry activation".into(),
@@ -525,7 +546,11 @@ impl AgentState {
         writes.extend(extra_puts);
         if self
             .store
-            .commit(&Transaction::new(checks, writes)?)
+            .commit(&Transaction::new(checks, writes)?.index_binding(
+                &value.scope,
+                seed.as_deref(),
+                true,
+            )?)
             .await?
         {
             return Ok(Some((value, true)));
@@ -599,15 +624,25 @@ impl AgentState {
                 writes.push(put(&history, &Option::<Scope>::None)?);
             }
         }
-        let mut deletes = vec![key];
-        let progress_key = crate::aliases::rollout_key(&binding.scope)?;
-        if let Some(progress) = self.store.get(&progress_key).await? {
-            checks.push(check(&progress_key, &progress));
-            deletes.push(progress_key);
-        }
+        let seed = match &current.scope.template_ref {
+            adx_agent_core::TemplateRef::Alias(name) => Some(
+                self.alias(&current.scope.tenant, &current.scope.template, name)
+                    .await?
+                    .ok_or_else(|| Error::Corrupt("missing Alias on deletion".into()))?
+                    .1
+                    .seed,
+            ),
+            adx_agent_core::TemplateRef::Version(_) => None,
+        };
         if self
             .store
-            .commit(&Transaction::with_deletes(checks, writes, deletes)?)
+            .commit(
+                &Transaction::with_deletes(checks, writes, vec![key])?.index_binding(
+                    &current.scope,
+                    seed.as_deref(),
+                    false,
+                )?,
+            )
             .await?
         {
             Ok(())

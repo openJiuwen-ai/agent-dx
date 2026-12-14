@@ -66,17 +66,27 @@ pub fn ranked_endpoints(scope: &Scope, endpoints: &[ActivatorEndpoint]) -> Vec<A
     ]);
     let mut ranked: Vec<_> = endpoints
         .iter()
-        .map(|endpoint| {
-            let mut hash = Sha256::new();
-            hash.update(key.as_bytes());
-            hash.update([0]);
-            hash.update(endpoint.id.as_bytes());
-            (hash.finalize(), endpoint)
-        })
+        .map(|endpoint| (score(&key, endpoint), endpoint))
         .collect();
     ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
     ranked
         .into_iter()
         .map(|(_, endpoint)| endpoint.clone())
         .collect()
+}
+
+/// Only background work is assigned by shard. Foreground affinity stays Scope-based.
+pub fn shard_owner(shard: usize, endpoints: &[ActivatorEndpoint]) -> Option<&ActivatorEndpoint> {
+    let key = crate::encode_key(&["binding-shard", &shard.to_string()]);
+    endpoints
+        .iter()
+        .max_by_key(|e| (score(&key, e), std::cmp::Reverse(&e.id)))
+}
+
+fn score(key: &str, endpoint: &ActivatorEndpoint) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(key.as_bytes());
+    hash.update([0]);
+    hash.update(endpoint.id.as_bytes());
+    hash.finalize().into()
 }

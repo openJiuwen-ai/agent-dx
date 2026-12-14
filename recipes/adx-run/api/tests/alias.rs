@@ -96,6 +96,7 @@ async fn alias_service_validation_uses_current_version_and_prewrite_retry_uses_n
             .unwrap();
     }
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "agent".into(),
         alias: "production".into(),

@@ -1,0 +1,64 @@
+{{- if eq .Values.deployment_component "index-rebuild" -}}
+{{- $v := include "adxrun.config" . | fromYaml -}}
+{{- $files := include "adxrun.runtime.activatorFiles" (dict "config" $v) | fromJson -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adx-run-index-rebuild
+  namespace: {{ $v.namespace }}
+immutable: true
+data: {{ $files | toJson }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: adx-run-index-rebuild
+  namespace: {{ $v.namespace }}
+spec:
+  backoffLimit: 0
+  parallelism: 1
+  completions: 1
+  template:
+    spec:
+      {{- with include "adxrun.nodeAffinity" $v }}
+      affinity:
+        {{- . | nindent 8 }}
+      {{- end }}
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      imagePullSecrets:
+      - name: {{ $v.secrets.registry }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: rebuild
+        image: {{ $v.images.activator | quote }}
+        command: ["/opt/adx/bin/adx-activator"]
+        args: ["index", "rebuild"]
+        resources: {{ (index $v.components "index-rebuild").resources | toJson }}
+        env:
+        - name: ADX_ACTIVATOR_CONFIG
+          value: /etc/adx-iac/activator.json
+        - name: ADX_REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ $v.secrets.core }}
+              key: redis-key
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: configuration
+          mountPath: /etc/adx-iac
+          readOnly: true
+      volumes:
+      - name: configuration
+        configMap:
+          name: adx-run-index-rebuild
+{{- end }}

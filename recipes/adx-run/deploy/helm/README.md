@@ -21,3 +21,24 @@ helm template adx-run recipes/adx-run/deploy/helm -f recipes/adx-run/deploy/helm
 ```
 
 最小配置使用同一命名空间内 Core 的默认 Service 名称和运行时 Secret。安装前替换镜像占位值。如果 Core 使用其他连接配置，通过 `core` 和 `secrets` 覆盖默认值。[最小 values 示例](examples/minimal/values.yaml)
+
+## 存量 Binding 索引升级
+
+空库按正常方式部署。已有 Binding 的集群首次切换到 250 个查询分片和 1,000 个灰度桶时，先结束所有 Alias 灰度，确认每个 Alias 已收敛到单一版本。备份 Agent Store，冻结配置，停流并排空请求，暂停可能拉起旧进程的控制器，将全部旧 Activator 缩到 0。保留 Redis、已有 Environment 和旧索引。普通启动不会补建或校验索引。
+
+在仓库根目录使用与新版部署一致的命名空间、镜像、Redis 连接和凭据。设置 `NAMESPACE` 与 `RUN_VALUES`，后者为正式 adx-run values 文件路径。以下命令单独创建重建 Job 及其 ConfigMap。请勿把 `index-rebuild` 作为现有服务 release 的升级参数。
+
+```sh
+helm template adx-run recipes/adx-run/deploy/helm -n "$NAMESPACE" -f "$RUN_VALUES" \
+  --set deployment_component=index-rebuild | kubectl -n "$NAMESPACE" create -f -
+kubectl -n "$NAMESPACE" wait --for=condition=complete --timeout=30m job/adx-run-index-rebuild
+kubectl -n "$NAMESPACE" logs job/adx-run-index-rebuild
+```
+
+Job 与 Activator 共用 `kubernetes_scheduling.node_names` 节点限制。指定节点时，确认其中至少一个节点能拉取镜像并访问 Redis。Job 使用新版镜像中的 `adx-activator index rebuild`，从正文遍历并校验。确保目标索引为空且只有一个重建进程。离线校验在内存中对完整记录键去重，按实际键长度与数量预留内存。Job 默认请求 100m CPU 和 128Mi 内存，上限为 500m CPU 和 1Gi 内存。可在 values 中独立调整 `components.index-rebuild.resources`，并核对命名空间配额。默认内存上限不保证能容纳任意数量的 Binding。大库应先用代表性的键长和数据量测量重建峰值内存。
+
+当前 Chart 使用 `redis://` 和密码。Core 的 mTLS 设置不会给 Redis 连接配置证书。需要 Redis 双向 TLS 时，需先为服务和 Job 配置 `rediss://`、证书卷及 `ADX_REDIS_TLS_CA`、`ADX_REDIS_TLS_CERT`、`ADX_REDIS_TLS_KEY`，当前 Chart 没有提供这套配置。确认 Job 成功、命名空间与计数正确后，再按正式 values 启动新版并验收。Alias 内部请求增加了规则字段，分开部署组件时要同步升级 adx-run-ingress 和 Activator，确认两端均为新版后再开放接口。检查列表、单条访问、创建删除及灰度再恢复流量。保留日志后可删除这个 Job 和同名 ConfigMap。
+
+失败时保持停写。运维命令均使用相同的 `ADX_ACTIVATOR_CONFIG` 和 Redis 凭据。先排除正文、Alias 或凭据问题，确认 Job 已退出。执行 `adx-activator index verify` 可只读核查。重跑前确认范围，再用 `adx-activator index clear current` 清理两类新索引。只调整查询分片数时用 `index clear shards` 和 `index rebuild shards`。桶数变化须重建两类索引。
+
+新版还未写入业务数据时，可确认旧索引完整后恢复旧版。新版已有写入后，回退需要先恢复旧版可读的正文及匹配的旧索引，并核对新增写入。验收完成且确认无需直接回退时，由运维使用独立的临时脚本核对并清理旧索引。Activator 的清理命令只处理当前查询分片和灰度桶。详见[升级与回退](../../../../docs/development/agent-binding-targeted-rollout-design.md#存量集群升级)。
