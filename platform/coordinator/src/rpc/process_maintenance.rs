@@ -18,33 +18,35 @@ mod tests {
 
     #[tokio::test]
     async fn process_maintenance_http_expiry_reconciliation_and_release() {
+        use crate::rpc::node_failure_tests::{redis_proxy::Proxy, report};
+        use pb::coordinator_service_server::CoordinatorService;
+
         let redis = cancellation_test_redis::Redis::new().await;
+        let proxy = Proxy::new(&redis.url).await;
         let store = crate::storage::RedisStore::connect(
-            &redis.url,
+            &proxy.url,
             "maintenance_http",
             Duration::from_secs(5),
         )
         .await
         .unwrap();
         let session = store.begin(1).await.unwrap();
-        let node: Node = serde_json::from_value(json!({
-            "id":"node", "capacity":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0},
-            "available":true,"labels":{},"devices":[],"runtime_classes":["runsc"]
-        }))
-        .unwrap();
-        session
-            .register_session(
-                node.clone(),
-                "localhost:1".into(),
-                "localhost:2".into(),
-                Some(NodeSession {
-                    id: "old".into(),
-                    sequence: 1,
-                    routable: true,
-                }),
-            )
-            .await
-            .unwrap();
+        for id in ["node", "peer"] {
+            let request = report(id);
+            session
+                .register_session(
+                    Node::try_from(request.clone()).unwrap(),
+                    request.node_address,
+                    request.proxy_address,
+                    Some(NodeSession {
+                        id: request.session_id,
+                        sequence: 1,
+                        routable: true,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
         let rpc = CoordinatorRpc::new(
             session.clone(),
             Placement::Pack,
@@ -54,49 +56,52 @@ mod tests {
         )
         .await
         .unwrap();
-        let saved = session
-            .register_session(
-                node.clone(),
-                "localhost:1".into(),
-                "localhost:2".into(),
-                Some(NodeSession {
-                    id: "old".into(),
-                    sequence: 2,
-                    routable: true,
-                }),
-            )
-            .await
-            .unwrap();
-        rpc.0.state.lock().await.nodes.insert("node".into(), saved);
-        rpc.0.state.lock().await.live.insert(
-            "node".into(),
-            LiveNode {
-                create_channel: Default::default(),
-                session: "old".into(),
-                sequence: 2,
-                expired: false,
-                inspected: true,
-                last_seen: tokio::time::Instant::now(),
-                report: pb::RegisterNodeRequest {
-                    node_id: "node".into(),
-                    session_id: "old".into(),
-                    heartbeat_sequence: 2,
-                    accepting_allocations: true,
-                    ..Default::default()
+        let heartbeat = |id: &str, heartbeat_sequence| {
+            node_request(
+                id,
+                pb::RegisterNodeRequest {
+                    heartbeat_sequence,
+                    ..report(id)
                 },
-            },
-        );
+            )
+        };
+        rpc.register_node(heartbeat("peer", 2)).await.unwrap();
+        let generation = rpc.0.state.lock().await.recovery_generation;
         let prepare = json!({"owner":"owner","node_id":"node","pod_uid":"pod"});
-        let value = rpc
-            .process_maintenance_http(
+        // Hold the committed prepare reply while a peer or the target heartbeats.
+        for (request, sequence) in [
+            (
+                json!({"owner":"peer-owner","node_id":"peer","pod_uid":"peer-pod"}),
+                2,
+            ),
+            (prepare.clone(), 3),
+        ] {
+            proxy.hold_matching_response(b"local owner_node=");
+            let pending = rpc.process_maintenance_http(
                 &hyper::Method::POST,
                 "/v1/node-process-maintenance/prepare",
-                prepare.clone(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(value["state"], "active");
-        assert_eq!(value["accepting_allocations"], false);
+                request,
+            );
+            let (value, ()) = tokio::join!(pending, async {
+                tokio::time::timeout(Duration::from_secs(2), proxy.gate.reached.notified())
+                    .await
+                    .unwrap();
+                rpc.register_node(heartbeat("node", sequence))
+                    .await
+                    .unwrap();
+                proxy.release();
+            });
+            let value = value.unwrap();
+            assert_eq!(value["state"], "active");
+            assert_eq!(value["accepting_allocations"], false);
+            let state = rpc.0.state.lock().await;
+            assert_eq!(state.recovery_generation, generation);
+            assert!(state.healthy().is_ok());
+            let current = &state.nodes["node"];
+            assert_eq!(current.session.as_ref().unwrap().sequence, sequence);
+            assert_eq!(session.observed_node("node").as_ref(), Some(current));
+        }
+        let node = Node::try_from(report("node")).unwrap();
         let restarted = CoordinatorRpc::new(
             session.clone(),
             Placement::Pack,
@@ -717,16 +722,47 @@ struct MaintenanceWrite {
 impl MaintenanceWrite {
     fn publish<T>(self, state: &mut State, result: Result<(T, Option<StoredNode>)>) -> Result<T> {
         let (value, node) = result?;
-        if let Some(node) = node {
-            // Redis commits off State; never overwrite a registration or control change.
+        if let Some(mut node) = node {
+            let current = state.nodes.get(&node.node.id);
+            let mut expected = self.node;
+            let mut refresh = false;
+            // Prepare runs off State. A heartbeat can see either side of its Redis commit.
+            if let (Some(snapshot), Some(live), Some(saved)) =
+                (expected.as_mut(), current, node.session.as_mut())
+            {
+                match (&mut snapshot.session, &live.session) {
+                    (Some(before), Some(now))
+                        if node.process_maintenance.is_some()
+                            && now.id == saved.id
+                            && now.sequence > before.sequence =>
+                    {
+                        before.sequence = now.sequence;
+                        if snapshot.process_maintenance.is_none()
+                            && live.process_maintenance == node.process_maintenance
+                        {
+                            snapshot
+                                .process_maintenance
+                                .clone_from(&node.process_maintenance);
+                            snapshot.node.available = node.node.available;
+                        }
+                        refresh = now.sequence > saved.sequence;
+                        saved.sequence = saved.sequence.max(now.sequence);
+                    }
+                    _ => {}
+                }
+            }
             if state.needs_recovery
                 || state.recovery_generation != self.recovery
                 || state.session.epoch() != self.session.epoch()
                 || self.session.transport_generation() != self.transport
-                || state.nodes.get(&node.node.id) != self.node.as_ref()
+                || current != expected.as_ref()
             {
                 state.set_recovery(true);
                 return Err(Error::Conflict);
+            }
+            if refresh {
+                // The Redis reply replaced the heartbeat in the publication catalog.
+                self.session.observe_node(node.clone());
             }
             state.apply_maintenance_node(node)?;
         }
