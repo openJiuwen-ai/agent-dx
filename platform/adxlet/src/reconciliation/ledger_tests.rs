@@ -1,32 +1,14 @@
-use super::{node, record};
-use adx_core::{
-    scheduling::{Device, DeviceAllocation, DeviceKind, DeviceRequest},
-    EnvironmentRecord, Resources,
-};
+use super::{card, gpu_record, node_with_capacity, record, Adxlet};
+use adx_core::{EnvironmentRecord, Resources};
 use std::time::{Duration, Instant};
 
-fn gpu_record() -> EnvironmentRecord {
-    let mut r = record(1, true);
-    r.spec.scheduling.devices.push(DeviceRequest {
-        kind: DeviceKind::Gpu,
-        model: None,
-        count: 1,
-    });
-    r.assignment.devices.push(DeviceAllocation {
-        kind: DeviceKind::Gpu,
-        id: 0,
-        model: "card".into(),
-    });
-    r
-}
-
-fn card() -> Device {
-    Device {
-        kind: DeviceKind::Gpu,
-        id: 0,
-        model: "card".into(),
-        healthy: true,
-    }
+fn gpu_fixture(capacity: u64) -> (Adxlet, EnvironmentRecord) {
+    let (n, _) = node_with_capacity(capacity);
+    let card = card();
+    let r = gpu_record(1, &card);
+    n.update_devices(vec![card], Duration::from_secs(3600))
+        .unwrap();
+    (n, r)
 }
 
 #[test]
@@ -34,23 +16,13 @@ fn card() -> Device {
 fn ledger_scale() {
     let count = std::env::var("ADX_LEDGER_HELD").map_or(100, |v| v.parse::<u64>().unwrap());
     let gpu = std::env::var("ADX_LEDGER_GPU").is_ok_and(|v| v == "1");
-    let (n, _) = node();
-    let r = if gpu { gpu_record() } else { record(1, true) };
+    let (n, r) = if gpu {
+        gpu_fixture(count + 1)
+    } else {
+        (node_with_capacity(count + 1).0, record(1, true))
+    };
     let spec = &r.spec;
     let a = &r.assignment;
-    let ttl = Duration::from_secs(3600);
-    n.update_capacity(
-        Resources {
-            cpu_millis: count + 1,
-            memory_bytes: count + 1,
-            disk_bytes: 0,
-        },
-        ttl,
-    )
-    .unwrap();
-    if gpu {
-        n.update_devices(vec![card()], ttl).unwrap();
-    }
     let admission = &n.services.admission;
     {
         let mut guard = admission.lock().unwrap();
@@ -107,10 +79,7 @@ fn ledger_scale() {
 #[test]
 fn failed_adoption_preserves_token_and_fallback_releases_only_the_hold() {
     use adx_core::Error;
-    let (n, _) = node();
-    let r = gpu_record();
-    n.update_devices(vec![card()], Duration::from_secs(60))
-        .unwrap();
+    let (n, r) = gpu_fixture(2);
     let hold = n.reserve_local(&r.spec).unwrap();
     let token = hold.token.as_ref().unwrap();
     let admission = &n.services.admission;
@@ -151,11 +120,9 @@ fn failed_adoption_preserves_token_and_fallback_releases_only_the_hold() {
 #[test]
 fn simultaneous_local_claims_cannot_share_one_card() {
     use std::sync::Barrier;
-    let (n, _) = node();
-    n.update_devices(vec![card()], Duration::from_secs(60))
-        .unwrap();
+    let (n, r) = gpu_fixture(2);
     let start = Barrier::new(2);
-    let mut a = gpu_record().spec;
+    let mut a = r.spec;
     let b = a.clone();
     a.id = "peer".into();
     let results = std::thread::scope(|scope| {
@@ -199,11 +166,9 @@ fn check_upgrade_during_admission(replace_task: bool) {
         .build()
         .unwrap();
     let root = tempfile::tempdir().unwrap();
-    let (n, _) = node();
+    let (n, r) = gpu_fixture(2);
     let n = n
         .with_upgrade_control(root.path().join("gate.json"), "s".into())
-        .unwrap();
-    n.update_devices(vec![card()], Duration::from_secs(60))
         .unwrap();
     let mut control = NodeControl {
         task_id: "upgrade".into(),
@@ -215,7 +180,7 @@ fn check_upgrade_during_admission(replace_task: bool) {
     };
     let gate = &n.services.upgrade;
     rt.block_on(gate.apply(control.clone())).unwrap();
-    let spec = gpu_record().spec;
+    let spec = r.spec;
     std::thread::scope(|scope| {
         let ledger = n.services.admission.lock().unwrap();
         let create = scope.spawn(|| n.reserve_local(&spec));

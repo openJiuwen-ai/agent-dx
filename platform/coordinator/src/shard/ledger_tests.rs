@@ -32,6 +32,14 @@ fn worker(id: &str, gpu: bool) -> Node {
     }
 }
 
+fn allocation(id: u32) -> DeviceAllocation {
+    DeviceAllocation {
+        id,
+        kind: DeviceKind::Gpu,
+        model: "card".into(),
+    }
+}
+
 fn request(card: Option<u32>) -> (EnvironmentSpec, Assignment) {
     let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
         "id":"probe","tenant_id":"t","image":"i","runtime_class":"runc","priority":0,
@@ -50,14 +58,7 @@ fn request(card: Option<u32>) -> (EnvironmentSpec, Assignment) {
         node_id: "n0".into(),
         shard_id: 0,
         generation: 1,
-        devices: card
-            .map(|id| DeviceAllocation {
-                id,
-                kind: DeviceKind::Gpu,
-                model: "card".into(),
-            })
-            .into_iter()
-            .collect(),
+        devices: card.into_iter().map(allocation).collect(),
     };
     (spec, assignment)
 }
@@ -71,7 +72,8 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
         environments: BTreeMap::new(),
     };
     let plain = request(None);
-    let occupied = request(Some(0));
+    let occupied = gpu.then(|| request(Some(0)));
+    let first = occupied.as_ref().unwrap_or(&plain);
     for n in 0..nodes {
         let node = format!("n{n}");
         saved.nodes.insert(
@@ -95,7 +97,7 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
             },
         );
         for i in 0..count {
-            let (mut spec, mut assignment) = if gpu && i == 0 { &occupied } else { &plain }.clone();
+            let (mut spec, mut assignment) = if i == 0 { first } else { &plain }.clone();
             spec.id = format!("{node}-{i:06}");
             assignment.environment_id.clone_from(&spec.id);
             assignment.node_id.clone_from(&node);
@@ -138,10 +140,9 @@ fn ledger_scale() {
         "{mode} nodes={nodes} held={count} gpu={gpu} prep={:?}",
         start.elapsed()
     );
-    let mut c = Coordinator::new(1, Placement::Pack).unwrap();
-    if mode == "full" {
+    let mut c = if mode == "full" {
         let t = Instant::now();
-        c = Coordinator::restore(&saved, Placement::Pack).unwrap();
+        let c = Coordinator::restore(&saved, Placement::Pack).unwrap();
         eprintln!("full={:?}", t.elapsed());
         assert_eq!(c.snapshot.environments().len(), saved.environments.len());
         for (id, env) in &saved.environments {
@@ -151,51 +152,47 @@ fn ledger_scale() {
                 env.assignment.node_id
             );
         }
+        c
     } else {
+        assert!(matches!(mode.as_str(), "shard" | "single"));
+        let mut c = Coordinator::new(1, Placement::Pack).unwrap();
         for n in saved.nodes.values() {
             c.register(n.node.clone()).unwrap();
         }
+        // Both modes populate the shard without building historical snapshot placements.
         let shard = &mut c.shards[0];
+        let t = Instant::now();
+        for env in saved.environments.values() {
+            shard.restore(&env.spec, &env.assignment).unwrap();
+        }
         if mode == "shard" {
-            let t = Instant::now();
-            for env in saved.environments.values() {
-                shard.restore(&env.spec, &env.assignment).unwrap();
-            }
             eprintln!("shard={:?}", t.elapsed());
-        } else {
-            // Populate only the node ledgers for steady-state samples, so a slow
-            // rebuild cannot hide the cost of a single claim at 100k.
-            assert_eq!(mode, "single");
-            for (id, env) in &saved.environments {
-                let mut r = shard.nodes[&env.assignment.node_id].resources();
-                r.scalar.restore(id, env.spec.resources).unwrap();
-                r.devices.restore(id, &env.assignment.devices).unwrap();
-                r.generations.insert(id.clone(), env.assignment.generation);
-                shard.assigned.insert(id.clone(), env.assignment.clone());
-            }
-            let (spec, mut a) = request(gpu.then_some(1));
-            a.generation = saved.generation + 1;
-            for _ in 0..21 {
-                let t = Instant::now();
-                assert!(c.local_candidate(&spec, "n0", &a.devices).unwrap());
-                let candidate = t.elapsed();
-                let t = Instant::now();
-                c.accept_claim(&spec, &a).unwrap();
-                let claim = t.elapsed();
-                c.release(&a).unwrap();
-                let t = Instant::now();
-                c.submit(spec.clone()).unwrap();
-                let central = c.schedule(0).unwrap().unwrap();
-                let schedule = t.elapsed();
-                assert_eq!(central.devices, a.devices);
-                c.release(&central).unwrap();
-                eprintln!(
-                    "ns candidate={} claim={} central={}",
-                    candidate.as_nanos(),
-                    claim.as_nanos(),
-                    schedule.as_nanos()
-                );
-            }
+        }
+        c
+    };
+    if mode == "single" {
+        let (spec, mut a) = request(gpu.then_some(1));
+        a.generation = saved.generation + 1;
+        for _ in 0..21 {
+            let t = Instant::now();
+            assert!(c.local_candidate(&spec, "n0", &a.devices).unwrap());
+            let candidate = t.elapsed();
+            let t = Instant::now();
+            c.accept_claim(&spec, &a).unwrap();
+            let claim = t.elapsed();
+            c.release(&a).unwrap();
+            let t = Instant::now();
+            c.submit(spec.clone()).unwrap();
+            let central = c.schedule(0).unwrap().unwrap();
+            let schedule = t.elapsed();
+            assert_eq!(central.devices, a.devices);
+            c.release(&central).unwrap();
+            eprintln!(
+                "ns candidate={} claim={} central={}",
+                candidate.as_nanos(),
+                claim.as_nanos(),
+                schedule.as_nanos()
+            );
         }
     }
     let shard = &c.shards[0];
@@ -263,7 +260,7 @@ fn candidate_is_read_only_and_stale_release_cannot_free_a_replacement() {
     assert!(before.environments().is_empty());
     assert!(c.local_candidate(&spec, "n0", &a.devices).unwrap());
     assert_eq!(
-        c.local_candidate(&spec, "n0", &request(Some(1)).1.devices),
+        c.local_candidate(&spec, "n0", &[allocation(1)]),
         Err(Error::Conflict)
     );
     let mut other = spec.clone();
@@ -319,7 +316,7 @@ fn policy_rejection_precedes_invalid_device_assignment() {
     let mut n = worker("n0", true);
     n.available = false;
     let (spec, a) = request(None);
-    let invalid = request(Some(1)).1.devices;
+    let invalid = [allocation(1)];
     c.register(n.clone()).unwrap();
     assert!(!c.local_candidate(&spec, &a.node_id, &invalid).unwrap());
     n.available = true;
