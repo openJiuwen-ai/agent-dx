@@ -32,17 +32,22 @@ typedef struct afs_hixl_batch_window {
 
 #define AFS_HIXL_MAX_BATCH_WINDOWS 64U
 
-/* Bridge status for a permanently retained Fabric generation. No operation,
+/* Bridge status for a permanently retained Fabric or UB CTP generation. No operation,
  * including shutdown, may retry SDK work on this generation. */
 #define AFS_HIXL_QUARANTINED UINT32_MAX
 
 #define AFS_HIXL_TRANSPORT_ROCE 1U
 #define AFS_HIXL_TRANSPORT_HCCS 2U
 #define AFS_HIXL_TRANSPORT_HCCS_FABRIC 3U
+#define AFS_HIXL_TRANSPORT_UB_CTP 4U
+#define AFS_HIXL_LINK_DEFAULT 0U
+#define AFS_HIXL_LINK_PEER2NET 1U
+#define AFS_HIXL_LINK_PEER2PEER 2U
 
 /* Increment when changing an exported signature, shared layout or mode contract. */
-#define AFS_HIXL_ABI_VERSION 3U
-uint32_t afs_hixl_abi_version(void);
+#define AFS_HIXL_ABI_VERSION 1U
+/* A distinct probe keeps incompatible pre-release modules from matching ABI 1. */
+uint32_t afs_hixl_module_abi_version(void);
 
 /* All fields use UNSET for omission. Unfold is 0 for Host, 1 for AICPU. */
 #define AFS_HIXL_FABRIC_OPTION_UNSET UINT32_MAX
@@ -54,7 +59,10 @@ typedef struct afs_hixl_fabric_options {
     uint32_t max_transfer_count_per_batch;
 } afs_hixl_fabric_options_t;
 
-/* Pool dimensions are both zero for direct RoCE and HCCS FabricMem, or both
+/* UB CTP requires zero listener and zero pool dimensions.
+ * Only UB CTP accepts a non-default link priority.
+ * On success, out_hccs_domain_id holds the ACL super-pod ID for HCCS and UB CTP.
+ * Pool dimensions are both zero for direct RoCE and HCCS FabricMem, or both
  * positive for relay. HCCS FabricMem requires device_listen_port = 0.
  * fabric_options must be NULL outside FabricMem. NULL keeps all SDK defaults.
  * RoCE relay requires HCCL_INTRA_ROCE_ENABLE=1,
@@ -71,12 +79,13 @@ uint32_t afs_hixl_start(int32_t device_id,
                         size_t buffer_pool_count,
                         size_t buffer_pool_size_mib,
                         const afs_hixl_fabric_options_t *fabric_options,
+                        uint32_t link_priority,
                         uint64_t *out_hccs_domain_id,
                         void **out_runtime,
                         char *error,
                         size_t error_len);
 
-/* AFS_HIXL_QUARANTINED means the Fabric connection outcome was uncertain or
+/* AFS_HIXL_QUARANTINED means the Fabric or UB CTP connection outcome was uncertain or
  * the generation was already quarantined. Other failures do not carry this
  * meaning. */
 uint32_t afs_hixl_connect(void *runtime,
@@ -84,6 +93,14 @@ uint32_t afs_hixl_connect(void *runtime,
                           uint32_t timeout_ms,
                           char *error,
                           size_t error_len);
+
+/* UB CTP only. An absent peer is already closed. Any SDK failure retains
+ * the peer and generation and returns AFS_HIXL_QUARANTINED. */
+uint32_t afs_hixl_disconnect(void *runtime,
+                             const char *peer,
+                             uint32_t timeout_ms,
+                             char *error,
+                             size_t error_len);
 
 /* Pins a free export slot without copying into it and returns its address.
  * The caller owns the first `len` bytes until afs_hixl_release_export; the slot
@@ -141,7 +158,7 @@ uint32_t afs_hixl_release_receives(void *runtime,
                                    char *error,
                                    size_t error_len);
 
-/* AFS_HIXL_QUARANTINED permanently blocks Fabric cleanup. Other failures may
+/* AFS_HIXL_QUARANTINED permanently blocks Fabric or UB CTP cleanup. Other failures may
  * be retried after pending work drains or a retryable cleanup error clears. */
 uint32_t afs_hixl_shutdown(void *runtime, char *error, size_t error_len);
 

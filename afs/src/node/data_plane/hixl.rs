@@ -33,6 +33,7 @@ pub(crate) fn runtime_error(error: HixlError) -> afs_error::Error {
 /// Native calls are the only replaceable boundary in the reader control path.
 pub(crate) trait TransferLane: Send + Sync {
     fn connect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError>;
+    fn disconnect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError>;
     /// Allocates the private output for one native multi-window batch.
     fn prepare_read_batch_buffer(&self, length: usize) -> Result<Vec<u8>, HixlError>;
     /// Submits every window through one native SDK batch call and returns the
@@ -93,6 +94,10 @@ impl TransferRuntime for HixlRuntimeGroup {
 }
 
 impl TransferLane for HixlRuntime {
+    fn disconnect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
+        HixlRuntime::disconnect(self, peer, deadline)
+    }
+
     fn connect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
         HixlRuntime::connect(self, peer, deadline)
     }

@@ -42,7 +42,7 @@ constexpr size_t kMaxWindowBytes = 4U * 1024U * 1024U;
 constexpr size_t kMaxPoolBytes = 512U * 1024U * 1024U;
 // Mirrors MAX_HOST_SLOTS_PER_POOL in the Rust runtime.
 constexpr size_t kMaxHostSlotsPerPool = 4096;
-// Only ordinary direct RoCE registers each individual Host slot.
+// Direct RoCE and UB CTP register each individual Host slot.
 constexpr size_t kMaxDirectRegistrations = 4000;
 
 constexpr uint32_t kUnset = AFS_HIXL_FABRIC_OPTION_UNSET;
@@ -116,6 +116,7 @@ struct Runtime {
     bool clean = false;
     bool relay = false;
     bool fabric = false;
+    bool ub_ctp = false;
     bool shutting_down = false;
     FabricSlab fabric_receive;
     FabricSlab fabric_export;
@@ -318,6 +319,7 @@ bool startup_cleanup(Runtime *runtime) noexcept try {
                 if (slot.registered && runtime->engine_initialized) {
                     const hixl::Status status = runtime->engine.DeregisterMem(slot.handle);
                     if (status != kSuccess) {
+                        if (runtime->ub_ctp) { return false; }
                         clean = false;
                         continue;
                     }
@@ -327,6 +329,7 @@ bool startup_cleanup(Runtime *runtime) noexcept try {
                 if (!slot.registered && slot.address != nullptr) {
                     const aclError status = aclrtFreeHost(slot.address);
                     if (status != ACL_SUCCESS) {
+                        if (runtime->ub_ctp) { return false; }
                         clean = false;
                         continue;
                     }
@@ -447,6 +450,9 @@ uint32_t register_pool(Runtime *runtime,
     for (HostSlot &slot : pool) {
         afs_hixl_numa::ScopedPreference preference(numa_node.id);
         const aclError status = aclrtMallocHost(&slot.address, runtime->window_bytes);
+        if (runtime->ub_ctp && status != ACL_SUCCESS && slot.address != nullptr) {
+            runtime->poisoned = true;
+        }
         if (status == ACL_SUCCESS) {
             slot.length = runtime->window_bytes;
             // First-touch receive pages under the preference too. Exports must
@@ -470,13 +476,17 @@ uint32_t register_pool(Runtime *runtime,
         // RegisterMem has no access-mode flags. The MEM_HOST registration
         // serves both remote READ exports and remote WRITE destinations.
         hixl::MemDesc descriptor{reinterpret_cast<uintptr_t>(slot.address), slot.length};
+        // A failed endpoint rollback can leave a device mapping even without a handle.
+        runtime->poisoned = runtime->ub_ctp;
         const hixl::Status register_status =
             runtime->engine.RegisterMem(descriptor, hixl::MEM_HOST, slot.handle);
-        if (register_status != kSuccess) {
-            write_error(error, error_len, "HIXL RegisterMem(MEM_HOST) failed");
-            return register_status;
+        if (register_status != kSuccess || (runtime->ub_ctp && slot.handle == nullptr)) {
+            write_error(error, error_len, runtime->ub_ctp ? "UB CTP Host mapping uncertain; generation retained" :
+                                                           "HIXL RegisterMem(MEM_HOST) failed");
+            return register_status == kSuccess ? kFailed : register_status;
         }
         slot.registered = true;
+        runtime->poisoned = false;
     }
     return kSuccess;
 }
@@ -581,9 +591,28 @@ void pinned_addresses(const Runtime *runtime, const std::vector<size_t> &slot_id
     }
 }
 
+uint32_t disconnect_ub_peer(Runtime *runtime, std::set<std::string>::iterator peer,
+                            int32_t timeout_ms, char *error, size_t error_len) {
+    // Keep the peer and all registrations on any non-success, including exceptions.
+    runtime->poisoned = true;
+    const auto status = runtime->engine.Disconnect(hixl::AscendString(peer->c_str()), timeout_ms);
+    if (status != kSuccess) {
+        write_error(error, error_len, "UB CTP Disconnect outcome unknown");
+        return AFS_HIXL_QUARANTINED;
+    }
+    runtime->peers.erase(peer);
+    runtime->poisoned = false;
+    return kSuccess;
+}
+
 uint32_t disconnect_peers(Runtime *runtime, char *error, size_t error_len) {
     while (!runtime->peers.empty()) {
         const auto peer = runtime->peers.begin();
+        if (runtime->ub_ctp) {
+            const auto status = disconnect_ub_peer(runtime, peer, 1000, error, error_len);
+            if (status != kSuccess) { return status; }
+            continue;
+        }
         const hixl::Status status = runtime->engine.Disconnect(hixl::AscendString(peer->c_str()), 1000);
         // NOT_CONNECTED confirms the SDK no longer has this local link.
         if (status != kSuccess && status != kNotConnected) {
@@ -602,7 +631,7 @@ uint32_t disconnect_peers(Runtime *runtime, char *error, size_t error_len) {
 
 }  // namespace
 
-extern "C" uint32_t afs_hixl_abi_version(void) {
+extern "C" uint32_t afs_hixl_module_abi_version(void) {
     return AFS_HIXL_ABI_VERSION;
 }
 
@@ -616,6 +645,7 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
                                     size_t buffer_pool_count,
                                     size_t buffer_pool_size_mib,
                                     const afs_hixl_fabric_options_t *fabric_options,
+                                    uint32_t link_priority,
                                     uint64_t *out_hccs_domain_id,
                                     void **out_runtime,
                                     char *error,
@@ -626,6 +656,12 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
     if (out_hccs_domain_id != nullptr) {
         *out_hccs_domain_id = 0;
     }
+    const bool ub_ctp = transport == AFS_HIXL_TRANSPORT_UB_CTP;
+    if ((ub_ctp && (device_listen_port != 0 || buffer_pool_count != 0 || link_priority > AFS_HIXL_LINK_PEER2PEER)) ||
+        (!ub_ctp && link_priority != AFS_HIXL_LINK_DEFAULT)) {
+        write_error(error, error_len, "invalid HIXL UB CTP pool, listener or link priority");
+        return kParamInvalid;
+    }
     const bool fabric = transport == AFS_HIXL_TRANSPORT_HCCS_FABRIC;
     const bool hccs = transport == AFS_HIXL_TRANSPORT_HCCS || fabric;
     const bool relay = buffer_pool_count != 0 && buffer_pool_size_mib != 0;
@@ -635,7 +671,7 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         receive_slots > kMaxHostSlotsPerPool || export_slots > kMaxHostSlotsPerPool ||
         receive_slots > std::numeric_limits<size_t>::max() - export_slots ||
         (receive_slots + export_slots) > std::numeric_limits<size_t>::max() / window_bytes ||
-        (transport != AFS_HIXL_TRANSPORT_ROCE && !hccs) ||
+        (transport != AFS_HIXL_TRANSPORT_ROCE && !hccs && !ub_ctp) ||
         ((buffer_pool_count == 0) != (buffer_pool_size_mib == 0)) ||
         (transport == AFS_HIXL_TRANSPORT_HCCS && !relay) || (fabric && relay) ||
         (relay && (buffer_pool_count > 64 || buffer_pool_size_mib > 64 ||
@@ -656,7 +692,13 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         write_error(error, error_len, "HIXL direct Host pool exceeds 4000 SDK registrations");
         return kResourceExhausted;
     }
-    if (hccs) {
+    if (ub_ctp) {
+        const char *intra_roce = std::getenv("HCCL_INTRA_ROCE_ENABLE");
+        if (intra_roce != nullptr && std::strcmp(intra_roce, "0") != 0) {
+            write_error(error, error_len, "UB CTP conflicts with HCCL_INTRA_ROCE_ENABLE; unset it or set 0");
+            return kParamInvalid;
+        }
+    } else if (hccs) {
         const char *inter_hccs_disable = std::getenv("HCCL_INTER_HCCS_DISABLE");
         if (inter_hccs_disable != nullptr && std::strcmp(inter_hccs_disable, "FALSE") != 0) {
             write_error(error, error_len, "HCCS requires HCCL_INTER_HCCS_DISABLE unset or FALSE");
@@ -689,6 +731,7 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         runtime->device_id = device_id;
         runtime->relay = relay;
         runtime->fabric = fabric;
+        runtime->ub_ctp = ub_ctp;
         runtime->window_bytes = window_bytes;
         runtime->receive.resize(receive_slots);
         runtime->exports.resize(export_slots);
@@ -696,6 +739,19 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         if (status != kSuccess) {
             cleanup_failed_start(holder, out_runtime);
             return status;
+        }
+        if (ub_ctp) {
+            const char *soc = aclrtGetSocName();
+            std::fprintf(stderr, "AFS_HIXL_UB_CTP device=%d soc=%s\n", device_id,
+                         soc != nullptr && *soc != '\0' ? soc : "unknown");
+            constexpr char family[] = "Ascend950";
+            constexpr size_t length = sizeof(family) - 1;
+            if (soc == nullptr || std::strncmp(soc, family, length) != 0 ||
+                (soc[length] >= '0' && soc[length] <= '9')) {
+                write_error(error, error_len, "UB CTP requires an Ascend950 series device");
+                cleanup_failed_start(holder, out_runtime);
+                return kUnsupported;
+            }
         }
         if (hccs) {
             // These are the A3 SoCs recognized by the paired HIXL generation.
@@ -709,10 +765,15 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
                 cleanup_failed_start(holder, out_runtime);
                 return kUnsupported;
             }
+        }
+        if (hccs || ub_ctp) {
             int64_t domain = -1;
             const aclError domain_status = aclrtGetDeviceInfo(static_cast<uint32_t>(device_id), ACL_DEV_ATTR_SUPER_POD_ID, &domain);
-            if (domain_status != ACL_SUCCESS || domain < 0) {
-                write_error(error, error_len, "HCCS cannot verify the device super-pod identity");
+            // HIXL builds UB CTP net_instance_id as superpod_<uint32 ID>.
+            if (domain_status != ACL_SUCCESS || domain < 0 ||
+                (ub_ctp && domain > std::numeric_limits<uint32_t>::max())) {
+                write_error(error, error_len, ub_ctp ? "UB CTP cannot verify the device super-pod identity" :
+                                                       "HCCS cannot verify the device super-pod identity");
                 cleanup_failed_start(holder, out_runtime);
                 return kUnsupported;
             }
@@ -761,7 +822,17 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
             // which implements direct transfer and cannot perform this relay.
         } else {
             options.emplace(hixl::AscendString(hixl::OPTION_BUFFER_POOL), hixl::AscendString("0:0"));
-            if (device_listen_port == 0) {
+            if (ub_ctp) {
+                std::string json = R"({"comm_resource_config.protocol_desc":["ub_ctp:device"])";
+                if (link_priority != AFS_HIXL_LINK_DEFAULT) {
+                    json += R"(,"comm_resource_config.link_priority":")";
+                    json += link_priority == AFS_HIXL_LINK_PEER2NET ? "PEER2NET" : "PEER2PEER";
+                    json += '"';
+                }
+                json += '}';
+                options.emplace(hixl::AscendString(hixl::OPTION_GLOBAL_RESOURCE_CONFIG),
+                                hixl::AscendString(json.c_str()));
+            } else if (device_listen_port == 0) {
                 options.emplace(hixl::AscendString(hixl::OPTION_GLOBAL_RESOURCE_CONFIG),
                                 hixl::AscendString("{\"comm_resource_config.protocol_desc\":[\"roce:device\"]}"));
             } else {
@@ -773,13 +844,14 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
             }
         }
         const hixl::AscendString local_engine(engine_id);
-        // For Fabric, a throw from Initialize does not prove the engine is idle.
-        runtime->poisoned = fabric;
+        // For mapped windows, a throw from Initialize does not prove the engine is idle.
+        runtime->poisoned = fabric || ub_ctp;
         status = runtime->engine.Initialize(local_engine, options);
-        // A timed-out Fabric initialization may still own device resources.
-        runtime->poisoned = fabric && status == kTimeout;
+        // A timed-out initialization of a mapped transport may still own device resources.
+        runtime->poisoned = (fabric && status == kTimeout) || (ub_ctp && status != kSuccess);
         if (status != kSuccess) {
-            write_error(error, error_len, fabric || relay ? "HIXL Initialize failed" :
+            write_error(error, error_len, ub_ctp ? "HIXL ub_ctp:device Initialize failed" :
+                fabric || relay ? "HIXL Initialize failed" :
                 "HIXL roce:device Initialize failed; check CANN/HIXL CS kernel package and deployment");
             cleanup_failed_start(holder, out_runtime);
             return status;
@@ -843,7 +915,7 @@ extern "C" uint32_t afs_hixl_connect(void *opaque,
     auto *runtime = static_cast<Runtime *>(opaque);
     try {
         uint32_t status = check_runtime(runtime, error, error_len);
-        if (runtime != nullptr && runtime->fabric && runtime->poisoned) { return AFS_HIXL_QUARANTINED; }
+        if (runtime != nullptr && (runtime->fabric || runtime->ub_ctp) && runtime->poisoned) { return AFS_HIXL_QUARANTINED; }
         if (status != kSuccess || peer == nullptr || peer[0] == '\0' || timeout_ms == 0 ||
             timeout_ms > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
             if (status == kSuccess) {
@@ -859,12 +931,13 @@ extern "C" uint32_t afs_hixl_connect(void *opaque,
         // Once the SDK has been entered, only a recorded successful Connect
         // gives shutdown a peer it can safely disconnect. A failed call does
         // not prove that no link was established or slab mappings exchanged.
-        runtime->poisoned = runtime->fabric;
+        runtime->poisoned = runtime->fabric || runtime->ub_ctp;
         status = runtime->engine.Connect(remote, static_cast<int32_t>(timeout_ms));
         if (status != kSuccess) {
-            if (runtime->fabric) {
+            if (runtime->fabric || runtime->ub_ctp) {
                 if (error != nullptr && error_len != 0) {
-                    std::snprintf(error, error_len, "HIXL FabricMem Connect outcome is uncertain (SDK status %llu)",
+                    std::snprintf(error, error_len, "HIXL %s Connect outcome is uncertain (SDK status %llu)",
+                                  runtime->ub_ctp ? "ub_ctp:device" : "FabricMem",
                                   static_cast<unsigned long long>(status));
                 }
                 return AFS_HIXL_QUARANTINED;
@@ -881,7 +954,37 @@ extern "C" uint32_t afs_hixl_connect(void *opaque,
     } catch (...) {
         write_error(error, error_len, "unknown exception while connecting HIXL");
     }
-    return runtime != nullptr && runtime->fabric && runtime->poisoned ? AFS_HIXL_QUARANTINED : kFailed;
+    return runtime != nullptr && (runtime->fabric || runtime->ub_ctp) && runtime->poisoned ? AFS_HIXL_QUARANTINED : kFailed;
+}
+
+extern "C" uint32_t afs_hixl_disconnect(void *opaque,
+                                         const char *peer,
+                                         uint32_t timeout_ms,
+                                         char *error,
+                                         size_t error_len) {
+    auto *runtime = static_cast<Runtime *>(opaque);
+    const auto status = check_runtime(runtime, error, error_len);
+    if (status != kSuccess) {
+        return runtime != nullptr && runtime->poisoned ? AFS_HIXL_QUARANTINED : status;
+    }
+    if (!runtime->ub_ctp) {
+        write_error(error, error_len, "per-peer Disconnect requires UB CTP");
+        return kUnsupported;
+    }
+    if (peer == nullptr || peer[0] == '\0' || timeout_ms == 0 ||
+        timeout_ms > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        write_error(error, error_len, "invalid HIXL disconnect arguments");
+        return kParamInvalid;
+    }
+    try {
+        const auto found = runtime->peers.find(peer);
+        if (found == runtime->peers.end()) { return kSuccess; }
+        return disconnect_ub_peer(runtime, found, static_cast<int32_t>(timeout_ms), error, error_len);
+    } catch (...) {
+        runtime->poisoned = true;
+        write_error(error, error_len, "exception during UB CTP Disconnect; resources retained");
+        return AFS_HIXL_QUARANTINED;
+    }
 }
 
 static uint32_t pin_export_slot(Runtime *runtime,
@@ -1198,8 +1301,9 @@ extern "C" uint32_t afs_hixl_shutdown(void *opaque, char *error, size_t error_le
             write_error(error, error_len, "invalid HIXL runtime for shutdown");
             return kParamInvalid;
         }
-        if (runtime->fabric && runtime->poisoned) {
-            write_error(error, error_len, "HIXL FabricMem generation is quarantined; resources retained");
+        if ((runtime->fabric || runtime->ub_ctp) && runtime->poisoned) {
+            write_error(error, error_len, runtime->ub_ctp ? "UB CTP generation quarantined; resources retained" :
+                                                           "HIXL FabricMem generation is quarantined; resources retained");
             return AFS_HIXL_QUARANTINED;
         }
         if (runtime->poisoned ||
@@ -1224,7 +1328,9 @@ extern "C" uint32_t afs_hixl_shutdown(void *opaque, char *error, size_t error_le
                     }
                     slot.registered = false;
                 }
-                if (slot.address != nullptr) {
+                // UB server channels may still be retiring after the reader's
+                // Disconnect. Keep storage alive through the server join below.
+                if (!runtime->ub_ctp && slot.address != nullptr) {
                     const aclError status = aclrtFreeHost(slot.address);
                     if (status != ACL_SUCCESS) {
                         return acl_status(status, error, error_len, free_operation);
@@ -1243,11 +1349,28 @@ extern "C" uint32_t afs_hixl_shutdown(void *opaque, char *error, size_t error_le
             }
         }
         if (status != kSuccess) {
+            if (runtime->ub_ctp) {
+                runtime->poisoned = true;
+                return AFS_HIXL_QUARANTINED;
+            }
             return status;
         }
         if (runtime->engine_initialized) {
             runtime->engine.Finalize();
             runtime->engine_initialized = false;
+        }
+        if (runtime->ub_ctp) {
+            for (auto *pool : {&runtime->receive, &runtime->exports}) {
+                for (auto &slot : *pool) {
+                    if (slot.address == nullptr) { continue; }
+                    if (aclrtFreeHost(slot.address) != ACL_SUCCESS) {
+                        runtime->poisoned = true;
+                        write_error(error, error_len, "UB CTP Host release failed after Finalize");
+                        return AFS_HIXL_QUARANTINED;
+                    }
+                    slot.address = nullptr;
+                }
+            }
         }
         if (runtime->context_created) {
             const aclError acl_result = aclrtDestroyContext(runtime->context);
@@ -1268,7 +1391,7 @@ extern "C" uint32_t afs_hixl_shutdown(void *opaque, char *error, size_t error_le
     } catch (...) {
         write_error(error, error_len, "unknown exception shutting down HIXL");
     }
-    if (runtime != nullptr && runtime->fabric) {
+    if (runtime != nullptr && (runtime->fabric || runtime->ub_ctp)) {
         runtime->poisoned = true;
         return AFS_HIXL_QUARANTINED;
     }

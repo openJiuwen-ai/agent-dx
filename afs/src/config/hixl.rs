@@ -24,6 +24,16 @@ pub enum HixlTransport {
     #[default]
     Roce,
     Hccs,
+    UbCtp,
+}
+
+/// Local preference among available Device UB CTP links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HixlLinkPriority {
+    #[serde(rename = "PEER2NET")]
+    Peer2Net,
+    #[serde(rename = "PEER2PEER")]
+    Peer2Peer,
 }
 
 /// One HIXL lane's device identity and administrator-managed endpoints.
@@ -33,8 +43,8 @@ pub struct HixlDeviceConfig {
     pub device_id: i32,
     #[serde(default, deserialize_with = "explicit_engine_id")]
     pub engine_id: String,
-    /// Optional listener override for classic HIXL; unsupported for FabricMem.
-    /// If unset on a classic lane, the port is derived from its engine port.
+    /// Optional listener override for classic HIXL; unsupported for FabricMem or UB CTP.
+    /// If unset on a RoCE or HCCS relay lane, the port is derived from its engine port.
     pub device_listen_port: Option<u16>,
 }
 
@@ -62,6 +72,7 @@ pub enum HixlFabricMemUnfold {
 #[serde(default, deny_unknown_fields)]
 pub struct HixlConfig {
     pub transport: HixlTransport,
+    pub link_priority: Option<HixlLinkPriority>,
     /// Local lanes in configured order; an empty list disables the Auto candidate.
     pub devices: Vec<HixlDeviceConfig>,
     /// Address reachable by peers when a device does not override its engine ID.
@@ -142,6 +153,7 @@ impl Default for HixlConfig {
         let budget = GroupHostBudget::default();
         Self {
             transport: HixlTransport::Roce,
+            link_priority: None,
             devices: Vec::new(),
             engine_ip: None,
             engine_base_port: 20_000,
@@ -185,6 +197,10 @@ struct HixlDeployment {
 }
 
 impl HixlConfig {
+    fn uses_device_listener(&self) -> bool {
+        !self.fabric_mem && self.transport != HixlTransport::UbCtp
+    }
+
     pub(crate) fn enabled(&self, mode: DataMode, ownerfs: bool) -> bool {
         mode == DataMode::Hixl || (mode == DataMode::Auto && ownerfs && !self.devices.is_empty())
     }
@@ -200,6 +216,7 @@ impl HixlConfig {
         if self.engine_base_port == 0 {
             return Err(invalid("hixl.engine_base_port must be nonzero"));
         }
+        let uses_listener = self.uses_device_listener();
         for device in &mut self.devices {
             if device.engine_id.is_empty() {
                 let ip = match (self.engine_ip, advertised) {
@@ -235,7 +252,7 @@ impl HixlConfig {
                 };
                 device.engine_id = SocketAddr::new(ip, port).to_string();
             }
-            if !self.fabric_mem && device.device_listen_port.is_none() {
+            if uses_listener && device.device_listen_port.is_none() {
                 let port = device
                     .engine_id
                     .parse::<SocketAddr>()
@@ -271,7 +288,7 @@ impl HixlConfig {
                 "hixl.export_slots_per_session ({}) times ownerfs_sessions_per_home ({}) must be in 1..={MAX_OWNERFS_HIXL_SLOTS_PER_POOL} per lane",
                 self.export_slots_per_session, self.ownerfs_sessions_per_home
             )))?;
-        if self.transport == HixlTransport::Roce
+        if matches!(self.transport, HixlTransport::Roce | HixlTransport::UbCtp)
             && !self.buffer_pool
             && self.receive_slots + export_slots > MAX_DIRECT_REGISTRATIONS
         {
@@ -293,6 +310,15 @@ impl HixlConfig {
             mutual_tls,
             bound_peers,
         } = deployment;
+        if self.transport == HixlTransport::UbCtp {
+            if data_mode != DataMode::Hixl || self.buffer_pool || self.fabric_mem {
+                return Err(invalid(
+                    "ub-ctp requires data_mode = hixl, buffer_pool = false and fabric_mem = false",
+                ));
+            }
+        } else if self.link_priority.is_some() {
+            return Err(invalid("hixl.link_priority requires transport = ub-ctp"));
+        }
         if self.fabric_mem && (self.transport != HixlTransport::Hccs || self.buffer_pool) {
             return Err(invalid(
                 "hixl.fabric_mem requires transport = hccs and buffer_pool = false",
@@ -438,6 +464,9 @@ impl HixlConfig {
                     "hixl device at index {index} listener port must be in 1..=65535"
                 )));
             }
+            if self.transport == HixlTransport::UbCtp && device.device_listen_port.is_some() {
+                return Err(invalid("UB CTP does not support device_listen_port"));
+            }
             if self.fabric_mem && device.device_listen_port.is_some() {
                 return Err(invalid(
                     "HIXL FabricMem does not support device_listen_port",
@@ -446,7 +475,7 @@ impl HixlConfig {
             let unresolved = !enabled && device.engine_id.is_empty();
             if !unresolved
                 && multiple_devices
-                && !self.fabric_mem
+                && self.uses_device_listener()
                 && device.device_listen_port.is_none()
             {
                 return Err(invalid(
@@ -523,11 +552,16 @@ impl HixlConfig {
             export_slots,
             transport: match self.transport {
                 HixlTransport::Roce => afs_transport::hixl::ReadTransport::Roce,
+                HixlTransport::UbCtp => afs_transport::hixl::ReadTransport::UbCtp,
                 HixlTransport::Hccs if self.fabric_mem => {
                     afs_transport::hixl::ReadTransport::HccsFabric
                 }
                 HixlTransport::Hccs => afs_transport::hixl::ReadTransport::Hccs,
             },
+            link_priority: self.link_priority.map(|priority| match priority {
+                HixlLinkPriority::Peer2Net => afs_transport::hixl::LinkPriority::Peer2Net,
+                HixlLinkPriority::Peer2Peer => afs_transport::hixl::LinkPriority::Peer2Peer,
+            }),
             fabric_mem_options: self.fabric_mem_options(),
             buffer_pool: self.buffer_pool,
             buffer_pool_count: self.buffer_pool_count,

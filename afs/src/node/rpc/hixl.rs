@@ -77,6 +77,10 @@ pub(super) fn transport_parameters(info: &EngineInfo) -> Result<TransportParamet
     }
     use HixlMemoryKind::{ClassicHost, FabricHost};
     let (transport, memory_kind) = match (info.transport, info.hccs_domain_id) {
+        (ReadTransport::UbCtp, Some(_)) if count == 0 => (HixlTransport::UbCtp, ClassicHost),
+        (ReadTransport::UbCtp, _) => {
+            return Err("HIXL UB CTP requires zero pool dimensions and a verified super-pod ID");
+        }
         (ReadTransport::Roce, None) => (HixlTransport::Roce, ClassicHost),
         (ReadTransport::Hccs, Some(_)) if count > 0 => (HixlTransport::Hccs, ClassicHost),
         // The native runtime obtained the domain from the device. Zero is
@@ -117,6 +121,23 @@ mod tests {
 
     #[cfg(feature = "ownerfs")]
     #[test]
+    fn ub_ctp_is_classic_v1_and_rejects_other_modes() {
+        let mut info = super::test_support::engine("192.0.2.1:7920", 1, 4096);
+        info.transport = ReadTransport::UbCtp;
+        assert!(super::transport_parameters(&info).is_err());
+        info.hccs_domain_id = Some(0);
+        let ub = super::transport_parameters(&info).unwrap();
+        assert!(ub.matches_wire(1, 3, 1, 0, 0, Some(0)));
+        assert!(!ub.matches_wire(1, 3, 1, 0, 0, Some(1)));
+        assert!(!ub.matches_wire(1, 3, 1, 0, 0, None));
+        assert!(!ub.matches_wire(1, 3, 2, 0, 0, Some(0)));
+        info.buffer_pool_count = 4;
+        info.buffer_pool_size_mib = 8;
+        assert!(super::transport_parameters(&info).is_err());
+    }
+
+    #[cfg(feature = "ownerfs")]
+    #[test]
     fn roce_relay_is_distinct_from_direct_and_requires_matching_pool_dimensions() {
         let mut info = super::test_support::engine("192.0.2.1:7920", 1, 4096);
         let direct = super::transport_parameters(&info).unwrap();
@@ -153,6 +174,14 @@ mod tests {
                 None,
                 &[0x20, 1, 0x28, 1, 0x58, 1][..],
                 &[0x18, 1, 0x20, 1, 0x68, 1][..],
+            ),
+            (
+                HixlTransport::UbCtp,
+                0,
+                0,
+                Some(7),
+                &[0x20, 1, 0x28, 3, 0x40, 7, 0x58, 1][..],
+                &[0x18, 1, 0x20, 3, 0x38, 7, 0x68, 1][..],
             ),
             (
                 HixlTransport::Hccs,
