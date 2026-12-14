@@ -1771,6 +1771,9 @@ impl Session {
             return;
         }
         let id = node.node.id.clone();
+        if catalog.node_is_dirty(&id) {
+            return;
+        }
         let Some(current) = catalog.nodes.get(&id) else {
             return;
         };

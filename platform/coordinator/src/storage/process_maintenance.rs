@@ -22,7 +22,9 @@ mod tests {
     #[tokio::test]
     async fn process_maintenance_redis_receipts_restart_and_admin_pause() {
         let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
-        let store = RedisStore::connect(&redis.url, "maintenance", Duration::from_secs(5))
+        let proxy =
+            crate::rpc::node_failure_tests::redis_proxy::Proxy::all_connections(&redis.url).await;
+        let store = RedisStore::connect(&proxy.url, "maintenance", Duration::from_secs(5))
             .await
             .unwrap();
         let session = store.begin(1).await.unwrap();
@@ -56,10 +58,32 @@ mod tests {
                 .unwrap_err(),
             Error::Conflict
         );
+        let disconnect = async || {
+            tokio::time::timeout(Duration::from_secs(2), proxy.gate.reached.notified())
+                .await
+                .unwrap();
+            for task in proxy.tasks.lock().unwrap().drain(..) {
+                task.abort();
+            }
+            proxy.release();
+        };
+        proxy.hold_matching_response(b"local owner_node=");
+        let _ = tokio::join!(
+            session.prepare_process_maintenance(
+                "owner".into(),
+                "node".into(),
+                "pod".into(),
+                Some("old")
+            ),
+            disconnect()
+        );
+        let restored = session.recovered_publication_snapshot().await.unwrap();
         let active = session
             .prepare_process_maintenance("owner".into(), "node".into(), "pod".into(), Some("old"))
             .await
             .unwrap();
+        assert_eq!(restored.nodes["node"], active);
+        assert_eq!(session.get_node("node").await.unwrap(), active);
         assert!(!active.scheduling_paused && !active.node.available);
         let task = UpgradeTask {
             protocol_version: 3,
@@ -129,6 +153,17 @@ mod tests {
             .unwrap();
         let registered = session.get_node("node").await.unwrap();
         let heartbeat = registered.session.as_ref().map(|session| (session, true));
+        proxy.hold_matching_response(b"redis.call('HDEL',KEYS[3],ARGV[6])");
+        let _ = tokio::join!(
+            session.finish_process_maintenance(
+                "owner",
+                "node",
+                MaintenanceEnd::Release("new"),
+                heartbeat
+            ),
+            disconnect()
+        );
+        let restored = session.recovered_publication_snapshot().await.unwrap();
         let (receipt, _) = session
             .finish_process_maintenance("owner", "node", MaintenanceEnd::Release("new"), heartbeat)
             .await
@@ -148,6 +183,7 @@ mod tests {
             Error::Conflict
         );
         let released = session.get_node("node").await.unwrap();
+        assert_eq!(restored.nodes["node"], released);
         assert!(released.scheduling_paused && released.process_maintenance.is_none());
         session.snapshot().await.unwrap();
         session.save_upgrade(task, None).await.unwrap();
@@ -262,7 +298,7 @@ impl Session {
         Ok(())
     }
 
-    fn maintenance_node(&self, stored: StoredNode) -> StoredNode {
+    pub(super) fn node_with_heartbeat(&self, stored: StoredNode) -> StoredNode {
         self.observed_node(&stored.node.id)
             .filter(|live| {
                 live.process_maintenance == stored.process_maintenance
@@ -343,7 +379,7 @@ impl Session {
                 .await?;
             let header = self.header(&header_value)?;
             let mut node =
-                self.maintenance_node(decode(node_value.as_deref().ok_or(Error::NotFound)?)?);
+                self.node_with_heartbeat(decode(node_value.as_deref().ok_or(Error::NotFound)?)?);
             if let Some(existing) = &node.process_maintenance {
                 if existing.owner == owner
                     && existing.pod_uid == pod_uid
@@ -391,6 +427,7 @@ impl Session {
                 if redis.call('HEXISTS',KEYS[2],ARGV[7]) ~= 0 then return 2 end
                 local owner_node=redis.call('HGET',KEYS[3],ARGV[7])
                 if owner_node and owner_node ~= ARGV[8] then return 2 end
+                redis.call('HINCRBY',KEYS[1],'claim-fence',1)
                 redis.call('HSET',KEYS[1],'header',ARGV[2],ARGV[3],ARGV[5])
                 redis.call('HSET',KEYS[3],ARGV[7],ARGV[8])
                 return 1
@@ -463,7 +500,7 @@ impl Session {
             }
             let node_value = node_value.ok_or(Error::NotFound)?;
             let stored: StoredNode = decode(&node_value)?;
-            let mut node = self.maintenance_node(stored);
+            let mut node = self.node_with_heartbeat(stored);
             let maintenance = node.process_maintenance.take().ok_or(Error::Conflict)?;
             let session = node.session.as_ref().ok_or(Error::Conflict)?;
             let now = adx_core::observation::now_millis()?;

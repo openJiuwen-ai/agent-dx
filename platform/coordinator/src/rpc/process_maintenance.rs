@@ -74,6 +74,7 @@ mod tests {
             .await
             .unwrap();
         let prepare = json!({"owner":"owner","node_id":"node","pod_uid":"pod"});
+        let expire_on_abort = hold_commit && !draining;
         let status = || {
             rpc.process_maintenance_http(
                 &hyper::Method::GET,
@@ -99,6 +100,18 @@ mod tests {
                     tokio::time::timeout(Duration::from_secs(2), proxy.gate.reached.notified())
                         .await
                         .unwrap();
+                    if expire_on_abort && action == "abort" {
+                        rpc.0
+                            .state
+                            .lock()
+                            .await
+                            .live
+                            .get_mut("node")
+                            .unwrap()
+                            .last_seen -= rpc.0.heartbeat_timeout;
+                        proxy.release();
+                        return;
+                    }
                     let mut request = heartbeat("node", session_id, sequence, disk_bytes);
                     if drain {
                         request.get_mut().accepting_allocations = false;
@@ -116,6 +129,10 @@ mod tests {
                 assert_eq!(state.recovery_generation, generation);
                 state.healthy().unwrap();
                 let current = &state.nodes["node"];
+                if expire_on_abort && action == "abort" {
+                    assert_eq!(value["accepting_allocations"], current.node.available);
+                    return value;
+                }
                 assert_eq!(current.session.as_ref().unwrap().sequence, sequence);
                 assert_eq!(current.node.capacity.disk_bytes, disk_bytes);
                 assert_eq!(session.observed_node("node").as_ref(), Some(current));
@@ -224,6 +241,31 @@ mod tests {
             .await
             .unwrap();
         let released = during_heartbeat("release", release.clone(), "new", 3, 768).await;
+        assert_eq!(released["state"], "released");
+        assert_eq!(released["released_session_id"], "new");
+        let replay = rpc.process_maintenance_http(
+            &hyper::Method::POST,
+            "/v1/node-process-maintenance/release",
+            release,
+        );
+        if draining {
+            proxy.stall(1);
+            let (result, ()) = tokio::join!(replay, async {
+                proxy.gate.reached.notified().await;
+                let pause = session.pause_publication_recovery();
+                rpc.0.state.lock().await.set_recovery(true);
+                let (recovered, ()) = tokio::join!(biased; rpc.0.recovered_state(), async {
+                    proxy.release();
+                    pause.read.notified().await;
+                    pause.resume.notify_one();
+                });
+                drop(recovered.unwrap());
+            });
+            assert_eq!(result.unwrap(), released);
+        } else {
+            assert_eq!(replay.await.unwrap(), released);
+        }
+        assert_eq!(status().await.unwrap(), released);
         let spec = serde_json::from_value(json!({
             "id":"placement", "tenant_id":"tenant", "image":"img", "runtime_class":"runc",
             "priority":0, "resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0}
@@ -240,19 +282,6 @@ mod tests {
             );
             shard
         };
-        assert_eq!(released["state"], "released");
-        assert_eq!(released["released_session_id"], "new");
-        assert_eq!(
-            rpc.process_maintenance_http(
-                &hyper::Method::POST,
-                "/v1/node-process-maintenance/release",
-                release
-            )
-            .await
-            .unwrap(),
-            released
-        );
-        assert_eq!(status().await.unwrap(), released);
         if draining {
             rpc.register_node(heartbeat("node", "new", 4, 768))
                 .await
@@ -278,7 +307,7 @@ mod tests {
             512,
         )
         .await;
-        assert_eq!(aborted["accepting_allocations"], true);
+        assert_eq!(aborted["accepting_allocations"], !expire_on_abort);
         assert_eq!(aborted["state"], "aborted");
         assert!(rpc.0.state.lock().await.nodes["node"]
             .process_maintenance
@@ -763,11 +792,18 @@ impl MaintenanceWrite {
     }
 
     fn publish<T>(self, state: &mut State, result: Result<(T, Option<StoredNode>)>) -> Result<T> {
-        let (value, node) = result?;
+        let (value, node) = result.inspect_err(|error| {
+            if matches!(error, Error::Unavailable(_)) {
+                state.set_recovery(true);
+            }
+        })?;
         if let Some(mut node) = node {
             let current = state.nodes.get(&node.node.id);
             let mut expected = self.node;
-            let mut refresh = false;
+            let admission = state.maintenance_admission(&node.node.id, self.timeout);
+            // Even an unchanged heartbeat can expire while Redis is committing.
+            let mut refresh = node.node.available && admission != Some(true);
+            node.node.available &= admission == Some(true);
             // A heartbeat can see either side of the maintenance commit.
             if let (Some(snapshot), Some(live), Some(saved)) =
                 (expected.as_mut(), current, node.session.as_mut())
@@ -776,8 +812,7 @@ impl MaintenanceWrite {
                     (Some(before), Some(now))
                         if now.id == saved.id
                             && now.sequence > before.sequence
-                            && state.maintenance_admission(&live.node.id, self.timeout)
-                                == self.accepting =>
+                            && admission == self.accepting =>
                     {
                         before.sequence = now.sequence;
                         // Capacity is sampled with each heartbeat, including free disk space.
@@ -1035,7 +1070,7 @@ impl CoordinatorRpc {
                         write.heartbeat(),
                     )
                     .await;
-                state = self.0.state.lock().await;
+                state = self.0.recovered_state().await?;
                 let receipt = write.publish(&mut state, result)?;
                 self.0.changed.notify_waiters();
                 return Ok(terminal_status(&state, receipt, self.0.heartbeat_timeout));

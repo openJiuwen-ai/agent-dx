@@ -35,7 +35,7 @@ mod node_failure;
 #[cfg(test)]
 mod node_failure_batch_tests;
 #[cfg(test)]
-mod node_failure_tests;
+pub(crate) mod node_failure_tests;
 mod node_retirement;
 #[cfg(test)]
 mod observability_latency_tests;
