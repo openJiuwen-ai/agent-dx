@@ -208,6 +208,10 @@ dfs_write_buffer_idle_bytes = 134217728
 # Match transport, memory mode, pool enablement, and enabled pool sizing on
 # both nodes. Drain and restart both nodes when switching.
 # transport = "roce" # default; "hccs" requires supported A3s in one super-pod
+# A5 OwnerFs: both nodes must use Ascend950 devices in the same super-pod.
+# transport = "ub-ctp" # requires explicit data_mode = "hixl" and both pools off
+# link_priority = "PEER2PEER" # optional preference: PEER2PEER or PEER2NET (requires HIXL 9.3.0 with link_priority support)
+# Do not set device_listen_port or fabric_mem_*; use the matching libafs_hixl.so.
 # buffer_pool = false # default; required true for non-Fabric HCCS
 # fabric_mem = false # true requires HCCS and buffer_pool = false
 # For Fabric, place libafs_hixl_fabric.so beside libafs_hixl.so. Minimum software baseline:
@@ -237,8 +241,8 @@ dfs_write_buffer_idle_bytes = 134217728
 # engine_ip = "192.0.2.10"
 
 # Uncomment the header and device_id for each device (up to 16). The optional
-# engine_id overrides the full engine address. Fabric uses only this engine
-# address and rejects device_listen_port. For non-Fabric devices, the
+# engine_id overrides the full engine address. Fabric and UB CTP use only this engine
+# address and reject device_listen_port. For other modes, the
 # SDK listen port defaults to engine port + 10000 (use -10000 if +10000 exceeds
 # 65535). Override with device_listen_port if needed; port conflicts are rejected.
 # [[hixl.devices]]

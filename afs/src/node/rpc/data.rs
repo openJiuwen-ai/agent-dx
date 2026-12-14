@@ -2168,6 +2168,13 @@ macro_rules! owner_hixl_rpc {
 #[tonic::async_trait]
 #[cfg(feature = "ownerfs")]
 impl OwnerFiles for OwnerFilesService {
+    async fn control_hixl_link(
+        &self,
+        request: Request<afs_protocol::node_data::OwnerHixlLinkRequest>,
+    ) -> Result<Response<afs_protocol::node_data::OwnerHixlLinkReply>, Status> {
+        owner_hixl_rpc!(self, request, "OwnerFiles.ControlHixlLink", control_link)
+    }
+
     async fn negotiate_hixl(
         &self,
         request: Request<afs_protocol::node_data::OwnerNegotiateHixlRequest>,

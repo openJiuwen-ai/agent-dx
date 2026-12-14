@@ -47,6 +47,7 @@ fn actual_mode(status: &RuntimeStatus) -> &'static str {
     match status.transport {
         ReadTransport::Roce if status.relay_hbm_budget_bytes != 0 => "roce_relay",
         ReadTransport::Roce => "roce_direct",
+        ReadTransport::UbCtp => "ub_ctp_direct",
         ReadTransport::Hccs => "hccs_relay",
         ReadTransport::HccsFabric => "hccs_fabric",
     }
@@ -60,6 +61,30 @@ fn protocol_version(status: Option<&RuntimeStatus>) -> Option<u32> {
 #[cfg(not(feature = "ownerfs"))]
 fn protocol_version(_: Option<&RuntimeStatus>) -> Option<u32> {
     None
+}
+
+fn set_topology(
+    body: &mut serde_json::Value,
+    status: Option<&RuntimeStatus>,
+    info: Option<&afs_transport::hixl::EngineInfo>,
+    configured: crate::config::HixlTransport,
+) {
+    let transport = status
+        .map(|s| s.transport)
+        .or_else(|| info.map(|i| i.transport));
+    let is_ub = transport.map_or(configured == crate::config::HixlTransport::UbCtp, |t| {
+        t == ReadTransport::UbCtp
+    });
+    // The runtime stores both topology identifiers in the same field.
+    let id = status
+        .and_then(|s| s.hccs_domain_id)
+        .or_else(|| info.and_then(|i| i.hccs_domain_id));
+    if is_ub {
+        body["ub_super_pod_id"] = json!(id);
+        body["hccs_domain_id"] = serde_json::Value::Null;
+    } else {
+        body["hccs_domain_id"] = json!(id);
+    }
 }
 
 fn hixl_check(
@@ -89,10 +114,7 @@ fn hixl_check(
             let engine_id = info
                 .map(|info| info.engine_id.as_str())
                 .or_else(|| device.map(|device| device.engine_id.as_str()));
-            let hccs_domain_id = lane_status
-                .and_then(|status| status.hccs_domain_id)
-                .or_else(|| info.and_then(|info| info.hccs_domain_id));
-            json!({
+            let mut lane = json!({
                 "lane_id": index,
                 "device_id": device.map(|device| device.device_id),
                 "device_listen_port": device.and_then(|device| device.device_listen_port),
@@ -108,33 +130,36 @@ fn hixl_check(
                 "quarantined_bytes": lane_status.map_or(0, |status| status.quarantined_bytes),
                 "receive_slots_in_use": lane_status.map_or(0, |status| status.receive_slots_in_use),
                 "export_slots_in_use": lane_status.map_or(0, |status| status.export_slots_in_use),
-                "hccs_domain_id": hccs_domain_id
-            })
+            });
+            set_topology(&mut lane, lane_status, info, config.transport);
+            lane
         })
         .collect::<Vec<_>>();
+    let mut body = json!({
+        "configured": configured, "ready": ready, "data_mode": data_mode,
+        "configured_link_priority": config.link_priority,
+        "transport": config.transport, "buffer_pool": config.buffer_pool,
+        "relay_hbm_budget_bytes": status.map_or(0, |status| status.relay_hbm_budget_bytes),
+        "lane_count": lane_count,
+        "actual_mode": status.map(actual_mode),
+        "fabric_mem": status.is_some_and(|status| status.transport.is_fabric_mem()),
+        "internal_protocol_version": protocol_version(status),
+        "lanes": lanes,
+        "state": status
+            .map(|status| status.state.to_string())
+            .unwrap_or_else(|| if configured {"unsupported"} else {"off"}.into()),
+        "startup_fallback": startup_fallback,
+        "engine_generation": status.map(|status| status.generation),
+        "allocated_bytes": status.map_or(0, |status| status.allocated_bytes),
+        "quarantined_bytes": status.map_or(0, |status| status.quarantined_bytes),
+        "receive_slots_in_use": status.map_or(0, |status| status.receive_slots_in_use),
+        "export_slots_in_use": status.map_or(0, |status| status.export_slots_in_use)
+    });
+    set_topology(&mut body, status, None, config.transport);
     CheckResult {
         configured,
         ready,
-        body: json!({
-            "configured": configured, "ready": ready, "data_mode": data_mode,
-            "transport": config.transport, "buffer_pool": config.buffer_pool,
-            "relay_hbm_budget_bytes": status.map_or(0, |status| status.relay_hbm_budget_bytes),
-            "hccs_domain_id": status.and_then(|status| status.hccs_domain_id),
-            "lane_count": lane_count,
-            "actual_mode": status.map(actual_mode),
-            "fabric_mem": status.is_some_and(|status| status.transport.is_fabric_mem()),
-            "internal_protocol_version": protocol_version(status),
-            "lanes": lanes,
-            "state": status
-                .map(|status| status.state.to_string())
-                .unwrap_or_else(|| if configured {"unsupported"} else {"off"}.into()),
-            "startup_fallback": startup_fallback,
-            "engine_generation": status.map(|status| status.generation),
-            "allocated_bytes": status.map_or(0, |status| status.allocated_bytes),
-            "quarantined_bytes": status.map_or(0, |status| status.quarantined_bytes),
-            "receive_slots_in_use": status.map_or(0, |status| status.receive_slots_in_use),
-            "export_slots_in_use": status.map_or(0, |status| status.export_slots_in_use)
-        }),
+        body,
     }
 }
 
@@ -226,6 +251,8 @@ mod hixl_health_tests {
         assert_eq!(check.body["relay_hbm_budget_bytes"], 64 * MIB);
         assert_eq!(check.body["allocated_bytes"], 32 * MIB);
         assert_eq!(check.body["hccs_domain_id"], 7);
+        assert!(check.body.get("ub_super_pod_id").is_none());
+        assert!(check.body["lanes"][0].get("ub_super_pod_id").is_none());
     }
 
     #[test]
@@ -359,6 +386,63 @@ mod hixl_health_tests {
     }
 
     #[test]
+    fn ub_ctp_reports_direct_mode_and_super_pod_instead_of_hccs_domain() {
+        let status = RuntimeStatus {
+            transport: ReadTransport::UbCtp,
+            hccs_domain_id: Some(42),
+            relay_hbm_budget_bytes: 0,
+            ..hccs_status()
+        };
+        let config = HixlConfig {
+            transport: HixlTransport::UbCtp,
+            link_priority: Some(crate::config::HixlLinkPriority::Peer2Peer),
+            ..Default::default()
+        };
+        let check = hixl_check(
+            &config,
+            DataMode::Hixl,
+            true,
+            Some(&status),
+            1,
+            &[],
+            std::slice::from_ref(&status),
+        );
+        assert_eq!(check.body["transport"], "ub-ctp");
+        assert_eq!(check.body["configured_link_priority"], "PEER2PEER");
+        assert!(check.body.get("link_priority").is_none());
+        assert_eq!(check.body["actual_mode"], "ub_ctp_direct");
+        for entry in [&check.body, &check.body["lanes"][0]] {
+            assert_eq!(entry["ub_super_pod_id"], 42);
+            assert_eq!(entry.get("hccs_domain_id"), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[test]
+    fn ub_ctp_lane_uses_engine_super_pod_when_status_is_missing() {
+        let info = EngineInfo {
+            engine_id: "127.0.0.1:7920".into(),
+            generation: 1,
+            window_bytes: 4 * MIB,
+            transport: ReadTransport::UbCtp,
+            buffer_pool_count: 0,
+            buffer_pool_size_mib: 0,
+            hccs_domain_id: Some(42),
+        };
+        let check = hixl_check(
+            &HixlConfig::default(),
+            DataMode::Hixl,
+            true,
+            None,
+            1,
+            &[info],
+            &[],
+        );
+        let lane = &check.body["lanes"][0];
+        assert_eq!(lane["ub_super_pod_id"], 42);
+        assert_eq!(lane.get("hccs_domain_id"), Some(&serde_json::Value::Null));
+    }
+
+    #[test]
     fn off_health_has_zero_runtime_lanes_with_default_configuration() {
         let check = hixl_check(
             &HixlConfig::default(),
@@ -372,6 +456,11 @@ mod hixl_health_tests {
 
         assert!(check.ready);
         assert_eq!(check.body["lane_count"], 0);
+        assert_eq!(
+            check.body.get("configured_link_priority"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(check.body.get("link_priority").is_none());
         assert!(check.body["internal_protocol_version"].is_null());
         assert_eq!(check.body["lanes"].as_array().unwrap().len(), 0);
         assert!(check.body["actual_mode"].is_null());

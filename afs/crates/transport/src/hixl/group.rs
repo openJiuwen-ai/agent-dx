@@ -1,8 +1,6 @@
-#[cfg(test)]
-use super::ReadTransport;
 use super::{
     EngineInfo, HIXL_RESOURCE_EXHAUSTED, HixlError, HixlErrorKind, HixlPhase, HixlRuntime,
-    RuntimeOptions, RuntimeState, RuntimeStatus, validate_options,
+    ReadTransport, RuntimeOptions, RuntimeState, RuntimeStatus, validate_options,
 };
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -204,7 +202,7 @@ impl HixlRuntimeGroup {
                 Err(start_error) => return Err(rollback_start(&lanes, start_error)),
             }
         }
-        if lanes[0].info().transport.is_hccs() {
+        if lanes[0].info().transport.requires_super_pod_id() {
             let expected_domain = lanes[0].info().hccs_domain_id;
             if expected_domain.is_none()
                 || lanes
@@ -216,7 +214,7 @@ impl HixlRuntimeGroup {
                     HixlPhase::Start,
                     HixlErrorKind::InvalidArgument,
                     None,
-                    "HCCS HIXL lanes must report the same verified device domain",
+                    "HCCS and UB CTP lanes must report the same verified super-pod ID",
                 );
                 return Err(rollback_start(&lanes, error));
             }
@@ -267,7 +265,12 @@ pub fn validate_group_options(
                 lane.engine_id
             )));
         }
-        if options.len() > 1 && !lane.transport.is_fabric_mem() && lane.device_listen_port.is_none()
+        if options.len() > 1
+            && !matches!(
+                lane.transport,
+                ReadTransport::HccsFabric | ReadTransport::UbCtp
+            )
+            && lane.device_listen_port.is_none()
         {
             return Err(group_option_error(
                 "multi-device HIXL requires an explicit listener port per lane",
@@ -284,10 +287,11 @@ pub fn validate_group_options(
             || lane.receive_slots != first.receive_slots
             || lane.export_slots != first.export_slots
             || lane.transport != first.transport
+            || lane.link_priority != first.link_priority
             || lane.buffer_pool_dims() != first.buffer_pool_dims()
         {
             return Err(group_option_error(
-                "HIXL lanes must share window, slots, transport, and BufferPool dimensions",
+                "HIXL lanes must share window, slots, transport, link priority and BufferPool dimensions",
             ));
         }
     }

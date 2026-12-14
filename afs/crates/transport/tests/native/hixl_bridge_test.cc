@@ -27,6 +27,15 @@ static_assert(sizeof(afs_hixl_batch_window_t) == 3 * sizeof(uint64_t),
 namespace {
 size_t allocations = 0;
 bool device_roce = false;
+bool ub_ctp_mode = false;
+uint32_t ub_priority = 0;
+bool ub_null_handle = false;
+bool ub_disconnect_error = false;
+bool ub_disconnect_throw = false;
+std::set<std::string> ub_live_peers;
+bool ub_deregister_error = false;
+size_t ub_disconnects = 0;
+size_t ub_deregistrations = 0;
 bool write_mode = false;
 std::set<uintptr_t> registered_addresses;
 size_t registrations = 0;
@@ -300,6 +309,13 @@ Status Hixl::Initialize(const AscendString &, const std::map<AscendString, Ascen
     const auto pool = std::string(options.at(AscendString(OPTION_BUFFER_POOL)).GetString());
     assert(pool == (relay_mode ? "4:8" : "0:0"));
     auto global = options.find(AscendString(OPTION_GLOBAL_RESOURCE_CONFIG));
+    if (ub_ctp_mode) {
+        const std::string expected = ub_priority == 0 ? R"({"comm_resource_config.protocol_desc":["ub_ctp:device"]})" :
+            ub_priority == 1 ? R"({"comm_resource_config.protocol_desc":["ub_ctp:device"],"comm_resource_config.link_priority":"PEER2NET"})" :
+                               R"({"comm_resource_config.protocol_desc":["ub_ctp:device"],"comm_resource_config.link_priority":"PEER2PEER"})";
+        assert(options.size() == 3 && global != options.end() && global->second.GetString() == expected);
+        return fail_host_initialize ? FAILED : SUCCESS;
+    }
     // protocol_desc would select HixlCS, whose async/direct path cannot relay.
     if (relay_mode) {
         const auto *inter = std::getenv("HCCL_INTER_HCCS_DISABLE");
@@ -329,6 +345,10 @@ Status Hixl::Initialize(const AscendString &, const std::map<AscendString, Ascen
     return fail_host_initialize ? FAILED : SUCCESS;
 }
 void Hixl::Finalize() {
+    if (ub_ctp_mode && ub_disconnects > 0) {
+        assert(ub_live_peers.empty() && registered_addresses.empty());
+        assert(allocations == 2 && "UB Host storage must survive server channel teardown");
+    }
     assert(fabric_allocations.empty() && fabric_registrations.empty());
     ++finalizations;
 }
@@ -337,6 +357,7 @@ Status Hixl::RegisterMem(const MemDesc &desc, MemType type, MemHandle &handle) {
     ++registrations;
     assert(!relay_mode);
     if (retain_failed_start && registrations == 2) { return UNSUPPORTED; }
+    if (ub_null_handle && registrations == 2) { handle = nullptr; return SUCCESS; }
     assert(type == MEM_HOST); assert(desc.addr != 0);
     if (fabric_mode) {
         assert(!fabric_connected);
@@ -353,6 +374,12 @@ Status Hixl::RegisterMem(const MemDesc &desc, MemType type, MemHandle &handle) {
     handle = reinterpret_cast<void *>(desc.addr); return SUCCESS;
 }
 Status Hixl::DeregisterMem(MemHandle handle) {
+    if (ub_ctp_mode) {
+        assert(ub_live_peers.empty());
+        ++ub_deregistrations;
+        if (ub_deregister_error) { return FAILED; }
+        assert(registered_addresses.erase(reinterpret_cast<uintptr_t>(handle)) == 1);
+    }
     if (fabric_mode) {
         assert(!fabric_connected);
         ++fabric_deregister_attempts;
@@ -363,6 +390,7 @@ Status Hixl::DeregisterMem(MemHandle handle) {
     return retain_failed_start ? FAILED : SUCCESS;
 }
 Status Hixl::Connect(const AscendString &peer, int32_t) {
+    if (ub_ctp_mode && !fail_host_connect) { assert(ub_live_peers.insert(peer.GetString()).second); }
     if (fabric_mode) {
         assert(fabric_registrations.size() == 2);
         ++fabric_connect_calls;
@@ -373,7 +401,14 @@ Status Hixl::Connect(const AscendString &peer, int32_t) {
     }
     return fail_host_connect ? TIMEOUT : SUCCESS;
 }
-Status Hixl::Disconnect(const AscendString &peer, int32_t) {
+Status Hixl::Disconnect(const AscendString &peer, int32_t timeout) {
+    if (ub_ctp_mode) {
+        ++ub_disconnects;
+        assert(timeout == 123 || timeout == 1000);
+        if (ub_disconnect_throw) { throw std::runtime_error("uncertain UB disconnect"); }
+        if (ub_disconnect_error) { return TIMEOUT; }
+        if (!ub_live_peers.erase(peer.GetString())) { return NOT_CONNECTED; }
+    }
     if (fabric_mode) {
         ++fabric_disconnect_calls;
         if (fabric_disconnect_timeout) { return TIMEOUT; }
@@ -475,6 +510,139 @@ int main(int argc, char **argv) {
     void *runtime = nullptr;
     uint64_t actual_domain = 0;
     const std::string scenario(argv[1]);
+    if (scenario.rfind("ub-", 0) == 0) {
+        ub_ctp_mode = true;
+        soc_name = scenario == "ub-net" ? "Ascend950PR" : "Ascend950DT_9574";
+        auto start_ub = [&](uint32_t priority, uint32_t port, size_t pool) {
+            ub_priority = priority;
+            return afs_hixl_start(0, "127.0.0.1:7920", port, 4096, 1, 1, AFS_HIXL_TRANSPORT_UB_CTP,
+                pool, pool, nullptr, priority, &actual_domain, &runtime, error, sizeof(error));
+        };
+        if (scenario == "ub-invalid") {
+            assert(start_ub(3, 0, 0) == hixl::PARAM_INVALID);
+            assert(start_ub(0, 1, 0) == hixl::PARAM_INVALID);
+            assert(start_ub(0, 0, 1) == hixl::PARAM_INVALID);
+            assert(setenv("HCCL_INTRA_ROCE_ENABLE", "1", 1) == 0);
+            assert(start_ub(0, 0, 0) == hixl::PARAM_INVALID);
+            assert(unsetenv("HCCL_INTRA_ROCE_ENABLE") == 0);
+            for (const char *bad : {"", "Ascend910_9391", "Unknown", "Ascend9500", static_cast<const char *>(nullptr)}) {
+                soc_name = bad;
+                assert(start_ub(0, 0, 0) == hixl::UNSUPPORTED);
+                assert(runtime == nullptr && allocations == 0 && registrations == 0);
+            }
+            return 0;
+        }
+        if (scenario == "ub-unknown-domain" || scenario == "ub-negative-domain" || scenario == "ub-overflow-domain") {
+            fail_domain = scenario == "ub-unknown-domain";
+            if (scenario == "ub-negative-domain") { domain_id = -1; }
+            if (scenario == "ub-overflow-domain") { domain_id = int64_t{1} << 32; }
+            actual_domain = 42;
+            assert(start_ub(0, 0, 0) == hixl::UNSUPPORTED);
+            assert(runtime == nullptr && actual_domain == 0 && allocations == 0 && registrations == 0);
+            return 0;
+        }
+        if (scenario == "ub-initialize") {
+            fail_host_initialize = true;
+            assert(start_ub(0, 0, 0) == hixl::FAILED);
+            assert(runtime != nullptr && registrations == 0 && allocations == 0);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            return 0;
+        }
+        if (scenario == "ub-allocate") {
+            fail_host_alloc_at = 2;
+            assert(start_ub(0, 0, 0) != hixl::SUCCESS);
+            assert(runtime == nullptr && allocations == 0 && registrations == 1);
+            assert(ub_deregistrations == 1 && finalizations == 1);
+            return 0;
+        }
+        ub_null_handle = scenario == "ub-null-handle";
+        retain_failed_start = scenario == "ub-register";
+        const auto status = start_ub(scenario == "ub-p2p" ? 2 : scenario == "ub-net" ? 1 : 0, 0, 0);
+        assert(runtime != nullptr && registrations == 2 && allocations == 2);
+        if (retain_failed_start || ub_null_handle) {
+            assert(actual_domain == 0);
+            assert(status == (ub_null_handle ? hixl::FAILED : hixl::UNSUPPORTED));
+            assert(ub_deregistrations == 0 && finalizations == 0);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            return 0;
+        }
+        assert(status == hixl::SUCCESS && actual_domain == 7);
+        if (scenario == "ub-connect-timeout") {
+            fail_host_connect = true;
+            assert(afs_hixl_connect(runtime, "127.0.0.1:7921", 1000, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            assert(std::strstr(error, "ub_ctp:device") != nullptr);
+            assert(std::strstr(error, "Connect outcome is uncertain") != nullptr);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            return 0;
+        }
+        constexpr char peer[] = "127.0.0.1:7921";
+        assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == hixl::SUCCESS);
+        if (scenario == "ub-roundtrip" || scenario == "ub-read-timeout" || scenario == "ub-write-timeout") {
+            constexpr uint8_t payload[]{0x01, 0x80, 0xff, 0x00, 0xa5};
+            afs_hixl_window_t exported{};
+            assert(afs_hixl_reserve_export(runtime, 0, 1, sizeof(payload), &exported, error, sizeof(error)) == 0);
+            const afs_hixl_batch_window_t window{0, exported.address, sizeof(payload)};
+            uint32_t dispatched = 0;
+            uint64_t sdk_ns = 0, copy_ns = 0;
+            uint8_t output[sizeof(payload)]{};
+            auto transfer = [&]() {
+                if (write_mode) {
+                    return afs_hixl_write_batch(runtime, peer, &window, 1, payload, sizeof(payload), 123,
+                                                &dispatched, error, sizeof(error));
+                }
+                return read_sync_into(runtime, peer, &window, 1, output, sizeof(output), 123,
+                                      &dispatched, &sdk_ns, &copy_ns, error, sizeof(error));
+            };
+            write_mode = scenario != "ub-read-timeout";
+            if (scenario != "ub-roundtrip") {
+                sync_status = hixl::TIMEOUT;
+                assert(transfer() == hixl::TIMEOUT && dispatched == 1 && sync_calls == 1);
+                assert(transfer() != 0 && dispatched == 0 && sync_calls == 1);
+                assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+                assert(ub_disconnects == 0 && ub_deregistrations == 0 && allocations == 2);
+                return 0;
+            }
+            assert(transfer() == 0 && dispatched == 1);
+            assert(std::memcmp(reinterpret_cast<void *>(exported.address), payload, sizeof(payload)) == 0);
+            write_mode = false;
+            assert(transfer() == 0 && dispatched == 1 && sync_calls == 2);
+            assert(std::memcmp(output, payload, sizeof(payload)) == 0);
+            assert(afs_hixl_release_export(runtime, 0, 1, error, sizeof(error)) == 0);
+        }
+        if (scenario == "ub-roundtrip") {
+            constexpr char other[] = "127.0.0.1:7922";
+            assert(afs_hixl_connect(runtime, other, 1000, error, sizeof(error)) == 0);
+            assert(afs_hixl_disconnect(runtime, peer, 123, error, sizeof(error)) == 0);
+            assert(afs_hixl_disconnect(runtime, peer, 123, error, sizeof(error)) == 0);
+            assert(ub_disconnects == 1 && ub_live_peers.count(other) == 1 && ub_deregistrations == 0);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == 0);
+            assert(ub_disconnects == 2 && ub_deregistrations == 2 && allocations == 0 && finalizations == 1);
+            afs_hixl_destroy(runtime);
+            return 0;
+        }
+        ub_disconnect_error = scenario == "ub-disconnect";
+        ub_disconnect_throw = scenario == "ub-disconnect-throw";
+        if (scenario == "ub-disconnect-missing") { ub_live_peers.clear(); }
+        if (ub_disconnect_error || ub_disconnect_throw || scenario == "ub-disconnect-missing") {
+            assert(afs_hixl_disconnect(runtime, peer, 123, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            assert(afs_hixl_disconnect(runtime, peer, 123, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            assert(afs_hixl_connect(runtime, peer, 123, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            ub_disconnect_error = true;
+        }
+        ub_deregister_error = scenario == "ub-deregister";
+        if (ub_disconnect_error || ub_deregister_error) {
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+                assert(ub_disconnects == 1 && ub_deregistrations == (ub_disconnect_error ? 0U : 1U));
+                assert(allocations == 2 && finalizations == 0);
+            }
+            return 0;
+        }
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+        assert(allocations == 0 && finalizations == 1 && ub_disconnects == 1 && ub_deregistrations == 2);
+        afs_hixl_destroy(runtime);
+        return 0;
+    }
     fabric_mode = scenario.find("fabric-") == 0;
     if (fabric_mode) {
         if (argc > 2) {
@@ -495,7 +663,7 @@ int main(int argc, char **argv) {
             CPU_SET(320, &fabric_local_mask);
             CPU_SET(324, &fabric_local_mask);
         }
-        assert(afs_hixl_abi_version() == 3);
+        assert(afs_hixl_module_abi_version() == 1);
         assert(AFS_HIXL_TRANSPORT_HCCS_FABRIC == 3);
         if (scenario == "fabric-unsupported-soc") { soc_name = "Ascend910B2"; }
         if (scenario == "fabric-unknown-domain") { fail_domain = true; }
@@ -537,7 +705,7 @@ int main(int argc, char **argv) {
         }
         const int device_id = fabric_affinity_case.empty() ? 0 : numa_user_id;
         const auto status = afs_hixl_start(device_id, "127.0.0.1:7920", port, 4, slots, slots,
-            AFS_HIXL_TRANSPORT_HCCS_FABRIC, pool, pool, fabric_options, &actual_domain, &runtime, error, sizeof(error));
+            AFS_HIXL_TRANSPORT_HCCS_FABRIC, pool, pool, fabric_options, 0, &actual_domain, &runtime, error, sizeof(error));
         assert(allocations == 0 && host_alloc_policies.empty());
         if (!fabric_affinity_case.empty()) {
             assert(fabric_alloc_attempts == 2);
@@ -726,7 +894,7 @@ int main(int argc, char **argv) {
     if (scenario == "roce-default-slot-count") {
         const size_t slots = 256;
         const auto status = afs_hixl_start(0, "127.0.0.1:7920", 0, 4, slots, slots,
-            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, &actual_domain, &runtime, error, sizeof(error));
+            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
         assert(status == hixl::SUCCESS && registrations == 2 * slots);
         assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
         afs_hixl_destroy(runtime);
@@ -773,7 +941,7 @@ int main(int argc, char **argv) {
 
         const auto status = afs_hixl_start(numa_user_id, "127.0.0.1:7920", 0, 4, 1, 1,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
-            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, &actual_domain, &runtime, error, sizeof(error));
+            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
         if (fail_host_alloc_at != 0) {
             assert(status != 0 && runtime == nullptr && allocations == 0);
             assert(std::strstr(error, "aclrtMallocHost") != nullptr);
@@ -817,7 +985,7 @@ int main(int argc, char **argv) {
     auto start = [&](size_t count = 4, size_t size_mib = 8) {
         return afs_hixl_start(0, "127.0.0.1:7920", expected_listen_port, 4, 1, 1,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
-            relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, &actual_domain, &runtime, error, sizeof(error));
+            relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
     };
     if (scenario == "roce-initialize-failure" || scenario == "roce-pool-initialize-failure") {
         fail_host_initialize = true;
@@ -845,7 +1013,7 @@ int main(int argc, char **argv) {
         const auto unset = AFS_HIXL_FABRIC_OPTION_UNSET;
         const afs_hixl_fabric_options_t tuning{unset, unset, unset, 0, unset};
         assert(afs_hixl_start(0, "127.0.0.1:7920", 0, 4, 1, 1,
-            AFS_HIXL_TRANSPORT_ROCE, 0, 0, &tuning, &actual_domain, &runtime, error, sizeof(error)) ==
+            AFS_HIXL_TRANSPORT_ROCE, 0, 0, &tuning, 0, &actual_domain, &runtime, error, sizeof(error)) ==
             hixl::PARAM_INVALID);
         assert(runtime == nullptr && acl_init_calls == 0);
         return 0;
@@ -853,7 +1021,7 @@ int main(int argc, char **argv) {
     auto start_on = [&](int32_t device_id, const char *engine_id, uint32_t listen_port, void **out) {
         expected_listen_port = listen_port;
         return afs_hixl_start(device_id, engine_id, listen_port, 4, 1, 1,
-            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, &actual_domain, out, error, sizeof(error));
+            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &actual_domain, out, error, sizeof(error));
     };
     if (scenario == "hccs-direct" || scenario == "hccs-partial-pool" || scenario == "roce-pool-partial") {
         assert(start(scenario == "hccs-direct" ? 0 : 4, 0) == hixl::PARAM_INVALID);
@@ -877,7 +1045,7 @@ int main(int argc, char **argv) {
     if (scenario == "hccs-host-slot-pool-limit") {
         auto start_pool = [&](size_t receive, size_t exports) {
             return afs_hixl_start(0, "127.0.0.1:7920", 0, 4, receive, exports,
-                AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, &actual_domain, &runtime, error, sizeof(error));
+                AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
         };
         assert(start_pool(4097, 1) == hixl::PARAM_INVALID);
         assert(runtime == nullptr && allocations == 0 && acl_init_calls == 0);
@@ -895,7 +1063,7 @@ int main(int argc, char **argv) {
         // the direct SDK limit without allocating the full pool in this test.
         fail_host_alloc_at = 2;
         assert(afs_hixl_start(0, "127.0.0.1:7920", 0, 4 * 1024 * 1024, 2001, 2000,
-            AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, &actual_domain, &runtime, error, sizeof(error)) != 0);
+            AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, 0, &actual_domain, &runtime, error, sizeof(error)) != 0);
         assert(runtime == nullptr && allocations == 0 && acl_init_calls == 1);
         assert(registrations == 0 && acl_finalize_calls == 1);
         assert(std::strstr(error, "aclrtMallocHost") != nullptr);
@@ -904,7 +1072,7 @@ int main(int argc, char **argv) {
     if (scenario == "roce-host-pool-limit" || scenario == "large-host-pool-alloc-failure") {
         auto start_pool = [&](size_t window_bytes, size_t receive, size_t exports) {
             return afs_hixl_start(0, "127.0.0.1:7920", 0, window_bytes, receive, exports,
-                AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, &actual_domain, &runtime, error, sizeof(error));
+                AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
         };
         if (scenario == "large-host-pool-alloc-failure") {
             // The dimensions exceed 1 GiB, but the second allocation fails.
@@ -1054,7 +1222,7 @@ int main(int argc, char **argv) {
         constexpr char peer[] = "127.0.0.1:7921";
         assert(afs_hixl_start(0, "127.0.0.1:7920", 0, 4, 2, 2,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
-            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, &actual_domain, &runtime, error, sizeof(error)) == 0);
+            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error)) == 0);
         assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == 0);
         afs_hixl_window_t exports[2]{};
         assert(afs_hixl_reserve_export(runtime, 0, 1, 3, &exports[0], error, sizeof(error)) == 0);
@@ -1103,7 +1271,7 @@ int main(int argc, char **argv) {
         constexpr size_t total_bytes = window_count * window_bytes;
         assert(afs_hixl_start(0, "127.0.0.1:7920", expected_listen_port, window_bytes, window_count, 1,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
-            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, &actual_domain, &runtime, error, sizeof(error)) == 0);
+            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error)) == 0);
         assert(allocations == window_count + 1);
         assert(afs_hixl_connect(runtime, "127.0.0.1:7921", 1000, error, sizeof(error)) == 0);
 

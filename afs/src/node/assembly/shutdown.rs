@@ -39,6 +39,8 @@ use std::sync::{Arc, atomic::Ordering};
 
 /// What the sequence closes, consumed step by step.
 pub(super) struct ShutdownResources<'a> {
+    #[cfg(feature = "ownerfs")]
+    pub(super) reader: Option<std::sync::Arc<crate::node::rpc::peer::owner_hixl::OwnerHixlReader>>,
     pub(super) state: &'a Node,
     pub(super) backends: Backends,
     pub(super) mounts: FuseMounts,
@@ -54,6 +56,8 @@ pub(super) async fn serve_until_shutdown(
     on_shutdown: impl FnOnce() -> std::time::Instant,
 ) -> Result<(), BoxError> {
     let ShutdownResources {
+        #[cfg(feature = "ownerfs")]
+        reader,
         state,
         backends,
         mounts,
@@ -68,6 +72,30 @@ pub(super) async fn serve_until_shutdown(
         let home_deadline = deadline
             .checked_sub(Services::STOP_BUDGET)
             .unwrap_or_else(std::time::Instant::now);
+        #[cfg(feature = "ownerfs")]
+        if let Some(reader) = reader
+            && reader.uses_ub_ctp()
+        {
+            // UB must also wait for remote device owners. Share the process
+            // deadline, reserving seven seconds for service and native cleanup.
+            let home_deadline = deadline
+                .checked_sub(std::time::Duration::from_secs(7))
+                .unwrap_or_else(std::time::Instant::now);
+            // Keep gRPC serving both directions until all Disconnect receipts arrive.
+            let (home, outgoing) = tokio::join!(
+                grpc.drain_home(home_deadline),
+                reader.drain_links(home_deadline)
+            );
+            if home.is_err() || outgoing.is_err() {
+                if let Some(runtime) = &state.hixl_runtime {
+                    let runtime = runtime.clone();
+                    tokio::task::spawn_blocking(move || runtime.quarantine()).await??;
+                }
+                home?;
+                outgoing?;
+            }
+            return Ok(());
+        }
         grpc.drain_home(home_deadline).await
     };
     let mut shutdown_error = {

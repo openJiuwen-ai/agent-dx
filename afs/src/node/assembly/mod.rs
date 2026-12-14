@@ -235,6 +235,8 @@ async fn assemble_and_serve(
     ownerfs::start_workspace_bind_root_commands(&mut backends.ownerfs, &mut services);
     // 14.
     let resources = shutdown::ShutdownResources {
+        #[cfg(feature = "ownerfs")]
+        reader: hixl.reader(),
         state: &state,
         backends,
         mounts,
