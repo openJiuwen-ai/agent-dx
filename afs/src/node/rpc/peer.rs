@@ -47,7 +47,6 @@ use crate::{
         },
     },
 };
-#[cfg(any(feature = "ownerfs", feature = "dfs", feature = "rdma", test))]
 use std::sync::Arc;
 #[cfg(feature = "rdma")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -272,7 +271,7 @@ struct PrefetchedOwnerReads {
 /// 复用 diagnostics `NodeData` 会话。
 #[cfg(feature = "ownerfs")]
 pub struct OwnerPeerClient {
-    client: StdMutex<OwnerFilesClient<Channel>>,
+    channels: Arc<pool::PeerChannels>,
     lock_control: afs_protocol::node_control::owner_control_client::OwnerControlClient<Channel>,
     long_lock_control:
         Option<afs_protocol::node_control::owner_control_client::OwnerControlClient<Channel>>,
@@ -326,22 +325,11 @@ pub fn owner_files_client_from_channel(channel: Channel) -> OwnerPeerClient {
 /// existing Node/test wiring contract.
 #[cfg(feature = "ownerfs")]
 pub fn owner_files_client_from_channel_result(channel: Channel) -> PeerResult<OwnerPeerClient> {
-    Ok(OwnerPeerClient {
-        lock_control: afs_protocol::node_control::owner_control_client::OwnerControlClient::new(
-            channel.clone(),
-        ),
-        long_lock_control: None,
-        client: StdMutex::new(OwnerFilesClient::new(channel)),
-        runtime: OwnerRuntime::current_or_new("OwnerFiles client")?,
-        prefetched_reads: StdMutex::default(),
-        pending_releases: Arc::new(AtomicUsize::new(0)),
-        rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
-        metrics: None,
-        data_mode: DataMode::Grpc,
-        rdma_device: None,
-        timeout: Duration::from_secs(5),
-        read_session: None,
-    })
+    Ok(OwnerPeerClient::from_channels(
+        Arc::new(pool::PeerChannels::single(channel)),
+        OwnerRuntime::current_or_new("OwnerFiles client")?,
+        None,
+    ))
 }
 
 /// Production wiring passes the Node runtime so read-only CLOSE can be sent
@@ -361,26 +349,38 @@ pub fn owner_files_client_from_channel_with_runtime_and_metrics(
     runtime: tokio::runtime::Handle,
     metrics: Option<super::OwnerRpcMetrics>,
 ) -> OwnerPeerClient {
-    OwnerPeerClient {
-        lock_control: afs_protocol::node_control::owner_control_client::OwnerControlClient::new(
-            channel.clone(),
-        ),
-        long_lock_control: None,
-        client: StdMutex::new(OwnerFilesClient::new(channel)),
-        runtime: OwnerRuntime::Existing(runtime),
-        prefetched_reads: StdMutex::default(),
-        pending_releases: Arc::new(AtomicUsize::new(0)),
-        rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
+    OwnerPeerClient::from_channels(
+        Arc::new(pool::PeerChannels::single(channel)),
+        OwnerRuntime::Existing(runtime),
         metrics,
-        data_mode: DataMode::Grpc,
-        rdma_device: None,
-        timeout: Duration::from_secs(5),
-        read_session: None,
-    }
+    )
 }
 
 #[cfg(feature = "ownerfs")]
 impl OwnerPeerClient {
+    pub(crate) fn from_channels(
+        channels: Arc<pool::PeerChannels>,
+        runtime: OwnerRuntime,
+        metrics: Option<super::OwnerRpcMetrics>,
+    ) -> Self {
+        Self {
+            lock_control: afs_protocol::node_control::owner_control_client::OwnerControlClient::new(
+                channels.primary.clone(),
+            ),
+            long_lock_control: None,
+            channels,
+            runtime,
+            prefetched_reads: StdMutex::default(),
+            pending_releases: Arc::new(AtomicUsize::new(0)),
+            rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
+            metrics,
+            data_mode: DataMode::Grpc,
+            rdma_device: None,
+            timeout: Duration::from_secs(5),
+            read_session: None,
+        }
+    }
+
     fn acknowledge_lock_wait(
         &self,
         grant: &RootGrant,
@@ -464,49 +464,29 @@ impl OwnerPeerClient {
     }
 
     fn cloned_client(&self) -> PeerResult<OwnerFilesClient<Channel>> {
-        Ok(self
-            .client
-            .lock()
-            .map_err(|_| {
-                PeerError::coded(
-                    afs_error::CLIENT_WORKER_FAILED,
-                    "OwnerFiles client lock poisoned",
-                )
-            })?
-            .clone())
+        Ok(self.channels.client(0))
     }
 
-    /// Keeps a Home-side close in a bounded background job so a transient
-    /// transport failure does not leak the Home handle. `Ok` only means the
-    /// job took the close; after the last retry the Home reclaims the handle
-    /// with the peer session.
+    /// Background submission acknowledges the job, not the Home close.
+    /// A full queue runs the same bounded close on the caller.
     fn submit_release(&self, request: OwnerRelease) -> afs_error::Result<()> {
+        let close = release_with_retry(
+            self.channels.clone(),
+            request,
+            self.metrics.clone(),
+            self.timeout,
+        );
         if let OwnerRuntime::Existing(runtime) = &self.runtime
             && reserve_release_slot(&self.pending_releases)
         {
-            let mut client = match self.cloned_client() {
-                Ok(client) => client,
-                Err(error) => {
-                    self.pending_releases.fetch_sub(1, AtomicOrdering::AcqRel);
-                    return Err(error.0);
-                }
-            };
             let pending = self.pending_releases.clone();
-            let metrics = self.metrics.clone();
             runtime.spawn(async move {
-                let _ = release_with_retry(&mut client, request, metrics).await;
+                let _ = close.await;
                 pending.fetch_sub(1, AtomicOrdering::AcqRel);
             });
             return Ok(());
         }
-        let mut client = self.cloned_client().map_err(|error| error.0)?;
-        self.runtime
-            .block_on(release_with_retry(
-                &mut client,
-                request,
-                self.metrics.clone(),
-            ))
-            .map_err(Into::into)
+        self.runtime.block_on(close).map_err(Into::into)
     }
 
     #[cfg(feature = "rdma")]
@@ -933,9 +913,9 @@ impl OwnerPeerClient {
         offset: u64,
         length: usize,
     ) -> PeerResult<prost::bytes::Bytes> {
-        let mut client = self.cloned_client()?;
-        let reply = self.runtime.block_on(async move {
-            client
+        let read = |index| async move {
+            self.channels
+                .client(index)
                 .read(request_with_current_context(OwnerReadRequest {
                     access: Some(root_access(grant)),
                     handle: Some(file_handle(file)),
@@ -944,8 +924,33 @@ impl OwnerPeerClient {
                     plane: Some(grpc_plane()),
                 }))
                 .await
-                .map_err(PeerError::from)
-                .map(|reply| reply.into_inner())
+        };
+        let reply = self.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + self.timeout;
+            let mut index = self.channels.next_read();
+            let mut retried = false;
+            loop {
+                let result = tokio::time::timeout_at(deadline, read(index))
+                    .await
+                    .map_err(|_| tonic::Status::deadline_exceeded("OwnerFiles read timed out"))?;
+                match result {
+                    Ok(reply) => {
+                        self.channels.read_succeeded(index);
+                        return Ok::<_, PeerError>(reply.into_inner());
+                    }
+                    Err(status) => {
+                        if is_connection_failure(&status)
+                            && let Some(other) = self.channels.disconnected(index)
+                            && !retried
+                        {
+                            retried = true;
+                            index = other;
+                            continue;
+                        }
+                        return Err(status.into());
+                    }
+                }
+            }
         })?;
         #[cfg(test)]
         let reply = tests::on_owner_read_decoded(reply);
@@ -2024,45 +2029,81 @@ fn reserve_release_slot(pending: &AtomicUsize) -> bool {
 }
 
 #[cfg(feature = "ownerfs")]
-async fn release_with_retry(
-    client: &mut OwnerFilesClient<Channel>,
-    request: OwnerRelease,
-    metrics: Option<super::OwnerRpcMetrics>,
-) -> PeerResult<()> {
-    let mut backoff = RELEASE_INITIAL_BACKOFF;
-    for attempt in 1..=RELEASE_MAX_ATTEMPTS {
-        let started = Instant::now();
-        let result = request.send(client).await.map_err(PeerError::from);
-        if let Some(metrics) = &metrics {
-            metrics.observe("client", request.method(), started.elapsed());
-        }
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error) if is_idempotent_release_success(&error) => return Ok(()),
-            Err(error) if attempt < RELEASE_MAX_ATTEMPTS && is_transient_release_error(&error) => {
-                tokio::time::sleep(backoff).await;
-                backoff = backoff.saturating_mul(2).min(RELEASE_MAX_BACKOFF);
-            }
-            Err(error) => {
-                // Log here so the inline path is visible even when the caller
-                // only attempts the close.
-                afs_logging::warn!(
-                    "ownerfs.release_failed";
-                    "method" => request.method(),
-                    "error" => error.to_string(),
-                    "code" => error.code().to_string()
-                );
-                return Err(error);
-            }
-        }
-    }
-    unreachable!("release retry loop always returns from its final attempt")
+fn is_connection_failure(status: &tonic::Status) -> bool {
+    // A status received from Home (including cancellation or denial) has
+    // no local error source. Inspect it before converting to PeerError.
+    status.details().is_empty()
+        && std::error::Error::source(status).is_some()
+        && matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::Unknown
+        )
 }
 
 #[cfg(feature = "ownerfs")]
-fn is_idempotent_release_success(error: &PeerError) -> bool {
-    error.code() == afs_error::NODE_OWNER_STALE_HANDLE
-        || error.kind() == afs_error::ErrorKind::NotFound
+async fn release_with_retry(
+    channels: Arc<pool::PeerChannels>,
+    request: OwnerRelease,
+    metrics: Option<super::OwnerRpcMetrics>,
+    timeout: Duration,
+) -> PeerResult<()> {
+    let close = async {
+        let mut index = 0;
+        let mut backoff = RELEASE_INITIAL_BACKOFF;
+        let mut attempts = 0;
+        let mut lost_reply = false;
+        loop {
+            attempts += 1;
+            let started = Instant::now();
+            let result = request.send(&mut channels.client(index)).await;
+            if let Some(metrics) = &metrics {
+                metrics.observe("client", request.method(), started.elapsed());
+            }
+            let Err(status) = result else { return Ok(()) };
+            let disconnected = is_connection_failure(&status);
+            let error = PeerError::from(status);
+            // Home already returns OK for an absent file. Only a repeated
+            // directory close after a lost reply can report an absent handle
+            // as stale. A first-call stale error can mean a mismatched grant.
+            if lost_reply
+                && matches!(request, OwnerRelease::Directory(_))
+                && error.code() == afs_error::NODE_OWNER_STALE_HANDLE
+            {
+                return Ok(());
+            }
+            if disconnected {
+                lost_reply = true;
+                index = channels.disconnected(index).unwrap_or(0);
+            }
+            if attempts >= RELEASE_MAX_ATTEMPTS
+                || !(disconnected || is_transient_release_error(&error))
+            {
+                return Err(error);
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = backoff.saturating_mul(2).min(RELEASE_MAX_BACKOFF);
+        }
+    };
+    let result = tokio::time::timeout(timeout, close)
+        .await
+        .unwrap_or_else(|_| {
+            Err(tonic::Status::deadline_exceeded("OwnerFiles release timed out").into())
+        });
+    if let Err(error) = &result {
+        if let Some(metrics) = &metrics {
+            metrics
+                .release_failures_total
+                .with_label_values(&[request.method()])
+                .inc();
+        }
+        afs_logging::warn!(
+            "ownerfs.release_failed";
+            "method" => request.method(),
+            "error" => error.to_string(),
+            "code" => error.code().to_string()
+        );
+    }
+    result
 }
 
 #[cfg(feature = "ownerfs")]

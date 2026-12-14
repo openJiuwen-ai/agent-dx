@@ -8945,6 +8945,10 @@ mod tests {
         include!("ownerfs/official_fuser_tests.rs");
     }
 
+    mod remote_handle_lifecycle {
+        include!("ownerfs/remote_handle_lifecycle_tests.rs");
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::{env, process::Command};

@@ -19,6 +19,8 @@ data_mode = "grpc"
 data_dir = "/opt/adx/data/afs/node-a"
 uds_path = "/opt/adx/run/afs/node-a.sock"
 # ownerfs_mount = "/mnt/adx/ownerfs"
+# OwnerFiles connections to each Home node (default 5, range 1..=16).
+# ownerfs_peer_connections = 5
 # dfs_mount = "/mnt/adx/dfs"
 # FUSE receive/executor settings shared by OwnerFs and DFS.
 # fuse_threads = 4
