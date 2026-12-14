@@ -2012,3 +2012,102 @@ fn not_submitted_request(session_id: u64, read_id: &str) -> OwnerReleaseHixlRead
         content_validated: false,
     }
 }
+
+#[test]
+fn ub_ctp_refuses_mixed_peers_before_creating_a_session() {
+    use afs_protocol::node_data::{HixlMemoryKind, HixlTransport};
+    use afs_transport::hixl::ReadTransport;
+
+    let mut info = crate::node::rpc::hixl::test_support::engine("127.0.0.1:7930", 7, SLOT);
+    info.transport = ReadTransport::UbCtp;
+    info.hccs_domain_id = Some(7);
+    let exports = Arc::new(MemoryExports::with_info(info, 4));
+    let service = OwnerHixlService::from_parts(
+        exports.clone(),
+        Arc::new(MemorySource::new(patterned(SLOT, 0), 3000)),
+    );
+    let mut request = negotiate_request("root-a");
+    let error = service
+        .negotiate_blocking("node-b", request.clone())
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(service.lock_registry().unwrap().sessions.is_empty());
+    assert_eq!(exports.active(), 0);
+    request.transport = HixlTransport::UbCtp as i32;
+    let (classic, _, _) = fixture(SLOT, 4);
+    let error = classic
+        .negotiate_blocking("node-b", request.clone())
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(classic.lock_registry().unwrap().sessions.is_empty());
+    request.hccs_domain_id = Some(8);
+    assert!(
+        service
+            .negotiate_blocking("node-b", request.clone())
+            .is_err()
+    );
+    assert!(service.lock_registry().unwrap().sessions.is_empty());
+    request.hccs_domain_id = Some(7);
+    let reply = service.negotiate_blocking("node-b", request).unwrap();
+    assert_eq!(reply.transport, 3);
+    assert_eq!(reply.protocol_version, 1);
+    assert_eq!(reply.memory_kind, HixlMemoryKind::ClassicHost as i32);
+    assert_eq!(reply.hccs_domain_id, Some(7));
+    assert_eq!(
+        (reply.buffer_pool_count, reply.buffer_pool_size_mib),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn ub_ctp_idle_grant_does_not_prove_reader_disconnect() {
+    use afs_protocol::node_data::{OwnerHixlLinkRequest, owner_hixl_link_request::Action};
+    let mut info = crate::node::rpc::hixl::test_support::engine("127.0.0.1:7930", 7, SLOT);
+    info.transport = afs_transport::hixl::ReadTransport::UbCtp;
+    info.hccs_domain_id = Some(7);
+    let exports = Arc::new(MemoryExports::with_info(info, 4));
+    let service = OwnerHixlService::from_parts(
+        exports.clone(),
+        Arc::new(MemorySource::new(patterned(SLOT, 0), 3000)),
+    );
+    let mut request = negotiate_request("root-a");
+    request.transport = afs_protocol::node_data::HixlTransport::UbCtp as i32;
+    request.hccs_domain_id = Some(7);
+    let reply = service.negotiate_blocking("node-b", request).unwrap();
+    let mut link = OwnerHixlLinkRequest {
+        action: Action::Pin as i32,
+        session_id: reply.session_id,
+        lane_id: 0,
+        engine_generation: 7,
+        home_session_id: reply.home_session_id,
+    };
+    service
+        .control_link("node-b".into(), link.clone())
+        .await
+        .unwrap();
+    service.expire_drained_sessions_for_test();
+    link.action = Action::Disconnected as i32;
+    assert!(
+        service
+            .control_link("node-c".into(), link.clone())
+            .await
+            .is_err()
+    );
+    link.engine_generation += 1;
+    assert!(service.control_link("node-b".into(), link).await.is_err());
+    assert!(service.drain(Duration::ZERO).await.is_err());
+    assert_eq!(exports.quarantines.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn ub_ctp_requires_a_verified_domain_before_connect() {
+    let mut info = crate::node::rpc::hixl::test_support::engine("127.0.0.1:7930", 7, SLOT);
+    info.transport = afs_transport::hixl::ReadTransport::UbCtp;
+    let service = OwnerHixlService::from_parts(
+        Arc::new(MemoryExports::with_info(info, 4)),
+        Arc::new(MemorySource::new(patterned(SLOT, 0), 3000)),
+    );
+    let mut request = negotiate_request("root-a");
+    request.transport = afs_protocol::node_data::HixlTransport::UbCtp as i32;
+    assert!(service.negotiate_blocking("node-b", request).is_err());
+}

@@ -11,6 +11,7 @@
 
 mod batch;
 mod lane_sessions;
+mod links;
 use lane_sessions::LaneSessions;
 
 mod read_session;
@@ -112,6 +113,7 @@ pub struct OwnerHixlReader {
     /// Homes with a background warm in flight; a second warm of one is skipped.
     warming: StdMutex<HashSet<String>>,
     engines: StdMutex<HashMap<SocketAddr, (String, u64)>>,
+    links: links::Outbound,
     next_read: AtomicU64,
     release_park: Duration,
     metrics: Option<HixlMetrics>,
@@ -197,6 +199,7 @@ impl OwnerHixlReader {
             homes: StdMutex::new(HashMap::new()),
             warming: StdMutex::new(HashSet::new()),
             engines: StdMutex::new(HashMap::new()),
+            links: links::Outbound::default(),
             next_read: AtomicU64::new(1),
             release_park: RELEASE_PARK,
             metrics: None,
@@ -444,7 +447,14 @@ impl OwnerHixlReader {
             retired: AtomicBool::new(false),
         };
         if let Err(error) = self
-            .admit_negotiated(home, &session.reply, access, deadline, lane)
+            .admit_negotiated(
+                home,
+                &session.reply,
+                access,
+                deadline,
+                lane,
+                Some(&session.client),
+            )
             .await
         {
             session.poisoned.store(true, Ordering::Release);
@@ -462,6 +472,7 @@ impl OwnerHixlReader {
         access: &RootAccess,
         deadline: Instant,
         lane: usize,
+        client: Option<&OwnerFilesClient<Channel>>,
     ) -> afs_error::Result<()> {
         self.validate_negotiation(reply, access)?;
         let remote = reply
@@ -478,13 +489,21 @@ impl OwnerHixlReader {
             MAX_OWNER_HIXL_ENGINES,
         )?;
         let started = Instant::now();
-        let connected = connect_lane(
-            self.native.clone(),
-            lane,
-            remote.engine_id.clone(),
-            deadline,
-        )
-        .await;
+        let connected = if self.native.info().transport == afs_transport::hixl::ReadTransport::UbCtp
+        {
+            let client = client.ok_or_else(|| protocol_error("missing UB CTP link control"))?;
+            self.links
+                .connect(self.native.clone(), client.clone(), reply, lane, deadline)
+                .await
+        } else {
+            connect_lane(
+                self.native.clone(),
+                lane,
+                remote.engine_id.clone(),
+                deadline,
+            )
+            .await
+        };
         self.observe(Operation::Connect, started.elapsed(), connected.is_ok());
         connected
     }
@@ -517,7 +536,8 @@ impl OwnerHixlReader {
         let mut endpoints = HashSet::new();
         for (index, lane) in reply.lanes.iter().enumerate() {
             let windows = self.windows_per_lane(index, reply.lanes.len());
-            if !lane_is_valid(lane, index, &mut endpoints)
+            if engine_transport_parameters(&local[index])? != parameters
+                || !lane_is_valid(lane, index, &mut endpoints)
                 || u64::from(lane.export_slots) < windows as u64
             {
                 return Err(protocol_error(

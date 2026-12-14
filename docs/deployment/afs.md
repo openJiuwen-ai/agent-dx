@@ -1346,7 +1346,7 @@ uid/gid/mode。
 
 部署 HIXL 需要开启 `hixl` feature 的 `afs-node`、配套的 `libafs_hixl.so` 和 CANN 运行环境。
 模块默认从 `afs-node` 实际二进制所在目录加载，也可用进程环境变量 `AFS_HIXL_MODULE` 指定绝对路径。
-Fabric 模式使用每条 lane 唯一的 `engine_id` 监听地址，请勿设置 `device_listen_port`。Fabric 另需 `libafs_hixl_fabric.so`；运行时从 `libafs_hixl.so` 所在目录加载这个 provider，即使主模块是用 `AFS_HIXL_MODULE` 指定的。请将模块和 CANN 库放在受部署方管理的目录。主程序可在普通 Linux 上编译，只有构建模块需要 CANN SDK。
+Fabric 和 UB CTP 模式使用每条 lane 唯一的 `engine_id` 监听地址，请勿设置 `device_listen_port`。Fabric 另需 `libafs_hixl_fabric.so`；运行时从 `libafs_hixl.so` 所在目录加载这个 provider，即使主模块是用 `AFS_HIXL_MODULE` 指定的。请将模块和 CANN 库放在受部署方管理的目录。主程序可在普通 Linux 上编译，只有构建模块需要 CANN SDK。
 配置 gRPC 时不加载模块。配置显式 HIXL 时，缺模块或缺运行库会报出缺失信息。
 Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不匹配、符号损坏和本机初始化失败仍会报错。
 
@@ -1408,6 +1408,11 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 | `"roce"` | `true` | `false` | RoCE，经中转池 |
 | `"hccs"` | `true` | `false` | HCCS，经中转池 |
 | `"hccs"` | `false` | `true` | HCCS FabricMem 直传 |
+| `"ub-ctp"` | `false` | `false` | A5 Device UB CTP，普通 Host 槽 |
+
+UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `data_mode = "hixl"`，使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。使用缓冲写时，两端均须开启 `ownerfs_buffered_writes`。
+
+`link_priority` 仅用于 UB CTP，可省略或设为 `PEER2NET`、`PEER2PEER`。显式配置时，部署方须确认实际加载的 HIXL 9.3.0 系列 SDK 支持该选项，Node 不检测此能力。健康检查的 `ub_super_pod_id` 表示硬件域，`configured_link_priority` 仅表示本地配置偏好。首选链路不可用时，SDK 可选择其他链路，实际选路以 SDK 匹配日志为准。切换前排空并停止两端 Node，同步更新二进制、模块和配置。
 
 两种 HCCS 模式均要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。两端须匹配链路、内存模式、中转池开关，以及启用中转池时的 `buffer_pool_count` 和 `buffer_pool_size_mib`。启动后用 Node 健康状态核对实际窗口内存模式。
 
@@ -1518,7 +1523,7 @@ device_id = 1
   `advertise_endpoint` 时才从 `grpc_listen` 取 IP。关闭 HIXL 时可保留未解析的设备地址；启用 HIXL 且无法从发布地址或监听地址推导可达 IP 时，请显式配置 `engine_ip` 或该卡的 `engine_id`。
 - 未覆盖 `engine_id` 时，引擎端口为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`。
   结果必须在 `1..=65535` 内，超出范围时拒绝配置。
-- Fabric 模式只使用引擎地址，不配置独立的 SDK 监听端口。其他模式未覆盖 `device_listen_port` 时，SDK 设备监听端口为实际引擎端口加 `10000`；若结果超过 `65535`，
+- Fabric 和 UB CTP 模式只使用引擎地址，不配置独立的 SDK 监听端口。其他模式未覆盖 `device_listen_port` 时，SDK 设备监听端口为实际引擎端口加 `10000`；若结果超过 `65535`，
   则从实际引擎端口减 `10000`。例如，引擎端口 `60000` 对应 SDK 监听端口 `50000`。单卡和多卡
   都使用这个规则；推导值和显式值一样参与冲突检查，端口冲突会被拒绝。
 - 中转池参数 `buffer_pool_count` 和 `buffer_pool_size_mib` 放在共用的 `[hixl]` 表中。

@@ -281,7 +281,8 @@ mod lifecycle {
         RuntimeOptions {
             device_id,
             engine_id: format!("127.0.0.1:{}", 7920 + device_id),
-            device_listen_port: (!transport.is_fabric_mem()).then_some(27000 + device_id as u16),
+            device_listen_port: matches!(transport, ReadTransport::Roce | ReadTransport::Hccs)
+                .then_some(27000 + device_id as u16),
             transport,
             buffer_pool: transport == ReadTransport::Hccs,
             ..RuntimeOptions::default()
@@ -507,18 +508,25 @@ mod lifecycle {
 
     #[test]
     fn fabric_mem_requires_every_lane_in_the_same_verified_domain() {
+        check_lane_domains(ReadTransport::HccsFabric);
+    }
+
+    #[test]
+    fn ub_ctp_requires_every_lane_in_the_same_verified_domain() {
+        check_lane_domains(ReadTransport::UbCtp);
+    }
+
+    fn check_lane_domains(transport: ReadTransport) {
         for (domains, valid) in [
             ([Some(7), Some(7)], true),
             ([Some(7), Some(8)], false),
             ([Some(7), None], false),
             ([None, Some(7)], false),
+            ([None, None], false),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let result = HixlRuntimeGroup::start_with(
-                vec![
-                    options(0, ReadTransport::HccsFabric),
-                    options(1, ReadTransport::HccsFabric),
-                ],
+                vec![options(0, transport), options(1, transport)],
                 GroupHostBudget::default(),
                 |options| {
                     Ok(fake_runtime(
@@ -539,7 +547,7 @@ mod lifecycle {
                 group.shutdown().unwrap();
             } else {
                 let Err(error) = result else {
-                    panic!("accepted invalid FabricMem domains: {domains:?}");
+                    panic!("accepted invalid {transport:?} domains: {domains:?}");
                 };
                 assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
             }
@@ -630,6 +638,7 @@ mod lifecycle {
             ReadTransport::Roce,
             ReadTransport::Hccs,
             ReadTransport::HccsFabric,
+            ReadTransport::UbCtp,
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let group = HixlRuntimeGroup::start_with(
@@ -638,7 +647,7 @@ mod lifecycle {
                 {
                     let calls = Arc::clone(&calls);
                     move |options| {
-                        let domain = transport.is_hccs().then_some(7);
+                        let domain = (transport != ReadTransport::Roce).then_some(7);
                         Ok(fake_runtime(&options, domain, None, Arc::clone(&calls)))
                     }
                 },
@@ -706,4 +715,22 @@ mod lifecycle {
         assert_eq!(status.export_slots, 512);
         assert_eq!(status.state, RuntimeState::Running);
     }
+}
+
+#[test]
+fn ub_ctp_requires_direct_slots_without_listener_overrides() {
+    let mut lanes = [options(0, 27000), options(1, 27001)];
+    for lane in &mut lanes {
+        lane.transport = ReadTransport::UbCtp;
+        lane.device_listen_port = None;
+        lane.link_priority = Some(crate::hixl::LinkPriority::Peer2Peer);
+    }
+    validate_group_options(&lanes).unwrap();
+    lanes[1].device_listen_port = Some(27001);
+    assert!(validate_group_options(&lanes).is_err());
+    lanes[1].device_listen_port = None;
+    lanes[1].buffer_pool = true;
+    assert!(validate_group_options(&lanes).is_err());
+    lanes[0].transport = ReadTransport::Roce;
+    assert!(validate_group_options(&lanes[..1]).is_err());
 }
