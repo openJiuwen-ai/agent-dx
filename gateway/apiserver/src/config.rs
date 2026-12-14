@@ -31,6 +31,9 @@ pub enum IngressMode {
     Embedded,
     Standalone,
 }
+const fn default_true() -> bool {
+    true
+}
 fn workspace_affinity_timeout() -> u64 {
     3
 }
@@ -48,6 +51,8 @@ pub enum WorkspaceAffinityErrorPolicy {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceAffinity {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Directory prefix that contains one child directory per Workspace owner.
     pub root: PathBuf,
     /// Workspace directory endpoints, tried in order. Empty selects the local node.

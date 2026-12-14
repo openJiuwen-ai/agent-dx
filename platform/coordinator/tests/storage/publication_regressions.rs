@@ -317,3 +317,16 @@ async fn environment_identity_precedes_new_snapshot_normalization() {
     assert_eq!(record.creation_request_id, "first-request");
     assert_eq!(record.spec.unwrap().snapshot_id, None);
 }
+
+#[test]
+fn committed_environment_public_fields_round_trip() {
+    use adx_coordinator::storage::CommittedEnvironment;
+    let record = running();
+    let accepted = CommittedEnvironment {
+        result: record.clone(),
+        stored: None,
+    };
+    let CommittedEnvironment { result, stored } = accepted;
+    assert_eq!(result, record);
+    assert!(stored.is_none());
+}

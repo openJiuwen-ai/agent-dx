@@ -125,7 +125,7 @@ async fn startup_does_not_validate_unused_paused_checkpoint() {
 }
 
 #[tokio::test]
-async fn recovery_limits_new_allocations_without_blocking_healthy_control_or_holding_the_gate() {
+async fn recovery_allows_new_allocations_and_healthy_control_while_cleanup_runs() {
     let backend = Arc::new(Backend::default());
     backend.block_remove.store(true, Ordering::SeqCst);
     backend.actual.lock().unwrap().push(observed("orphan"));
@@ -166,7 +166,10 @@ async fn recovery_limits_new_allocations_without_blocking_healthy_control_or_hol
         rpc.get_environment_control(request),
     )
     .await;
-    assert!(!node.accepting_allocations());
+    assert!(node.accepting_allocations());
+    let fresh = record("fresh", EnvironmentState::Pending);
+    let reservation = node.reserve_local(&fresh.spec).unwrap();
+    node.release_local(&fresh.spec.id, &reservation).unwrap();
     backend.block_remove.store(false, Ordering::SeqCst);
     backend.remove_release.notify_one();
     recovery.await.unwrap().unwrap();

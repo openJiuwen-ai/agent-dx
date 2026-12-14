@@ -1,10 +1,23 @@
 use super::*;
 use adx_coordinator::storage::{BusinessCounters, RedisStore};
 
+const COUNTER_TIMEOUT: Duration = Duration::from_secs(5);
+
 // These are state/convergence tests, with synchronous AOF enabled. Allow fsync
 // on a shared CI filesystem without turning its latency into a storage failure.
 async fn counter_store(rig: &common::Redis) -> RedisStore {
-    RedisStore::connect(&rig.url, "test", std::time::Duration::from_secs(5))
+    RedisStore::connect(&rig.url, "test", COUNTER_TIMEOUT)
+        .await
+        .unwrap()
+}
+
+async fn counter_seed_connection(rig: &common::Redis) -> redis::aio::MultiplexedConnection {
+    // The 1000-object seed transactions also fsync. Use the store's bounded
+    // budget instead of the driver's 500 ms default for these durable writes.
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let config = redis::AsyncConnectionConfig::new().set_response_timeout(Some(COUNTER_TIMEOUT));
+    client
+        .get_multiplexed_async_connection_with_config(&config)
         .await
         .unwrap()
 }
@@ -539,8 +552,7 @@ async fn summary_reads_are_fixed_and_reconciliation_repairs_missed_notifications
     let session = store.begin(1).await.unwrap();
     register(&session, "node").await;
     let record = create(&session, "live", 1).await;
-    let client = redis::Client::open(rig.url.as_str()).unwrap();
-    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let mut connection = counter_seed_connection(&rig).await;
     // Inject 100k durable active facts, simulating a recovered large journal.
     let value = serde_json::to_string(&BusinessCounters {
         creations: [1, 0, 0],
@@ -657,8 +669,7 @@ async fn summary_reads_are_fixed_and_reconciliation_repairs_missed_notifications
 async fn measure_counter_summary_and_pending_index_read_volume() {
     let rig = common::Redis::new().await;
     let session = counter_store(&rig).await.begin(1).await.unwrap();
-    let client = redis::Client::open(rig.url.as_str()).unwrap();
-    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let mut connection = counter_seed_connection(&rig).await;
     let value = serde_json::to_string(&BusinessCounters {
         creations: [1, 0, 0],
         ..Default::default()
@@ -742,8 +753,7 @@ async fn reconciliation_progresses_while_lifecycle_commits_continue() {
     let session = counter_store(&rig).await.begin(1).await.unwrap();
     register(&session, "node").await;
     let mut live = create(&session, "live", 1).await;
-    let client = redis::Client::open(rig.url.as_str()).unwrap();
-    let mut admin = client.get_multiplexed_async_connection().await.unwrap();
+    let mut admin = counter_seed_connection(&rig).await;
     let business = "adx:{test}:control:v1:business";
     let value = serde_json::to_string(&BusinessCounters {
         creations: [1, 0, 0],

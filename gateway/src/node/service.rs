@@ -126,6 +126,10 @@ impl RelayService {
                             reason="source_outside_allowed_cidrs", "Relay peer denied");
                         continue
                     }
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::warn!(%peer, %error, "Relay TCP_NODELAY configuration failed");
+                        continue;
+                    }
                     let gateway=gateway.clone();let tls=tls.clone();
                     connections.spawn(async move {
                         let result=match tls {

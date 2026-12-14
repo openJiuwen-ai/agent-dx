@@ -468,15 +468,12 @@ steps:
   timeout_in_minutes: 20
   artifact_paths:
   - out/buildkite/logs/**/*
-  - out/buildkite/adx-release.tar.gz
   - out/buildkite/adx-release.tar.gz.sha256
-  - out/buildkite/backend.tar.gz
   - out/buildkite/release-manifest.json
   - out/buildkite/build-manifest.json
   - out/buildkite/obs/*.json
   - out/buildkite/obs/urls.txt
   - out/buildkite/admin/**/*
-  - out/buildkite/adx-execd.tar.gz
   - out/buildkite/adx-execd.tar.gz.sha256
   - out/buildkite/sdk/**/*
   env:
@@ -544,7 +541,9 @@ steps:
   command: bash .buildkite/step.sh obs-amd64 bash .buildkite/publish-amd-package.sh
   timeout_in_minutes: 20
   artifact_paths:
-  - out/buildkite/obs/*
+  - out/buildkite/obs/*.json
+  - out/buildkite/obs/*.txt
+  - out/buildkite/obs/*.sha256
   - out/buildkite/logs/**/*
   env:
     BUILDKITE_AGENT_NAME: agent-stack-k8s
@@ -563,7 +562,9 @@ steps:
   command: bash .buildkite/step.sh obs-arm64 bash .buildkite/publish-arm-package.sh
   timeout_in_minutes: 20
   artifact_paths:
-  - out/buildkite/arm64/obs/*
+  - out/buildkite/arm64/obs/*.json
+  - out/buildkite/arm64/obs/*.txt
+  - out/buildkite/arm64/obs/*.sha256
   - out/buildkite/logs/**/*
   env:
     BUILDKITE_AGENT_NAME: agent-stack-k8s

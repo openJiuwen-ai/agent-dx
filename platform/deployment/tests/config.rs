@@ -398,6 +398,29 @@ fn api_profiles_render_wildcard_host_paths_and_preserve_explicit_overrides() {
     }
 }
 
+#[test]
+fn ingress_api_only_renders_workspace_switch_when_explicitly_set() {
+    for enabled in [None, Some(false), Some(true)] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("deployment.yaml");
+        let mut yaml = String::from("schema_version: 1\nprofile: ingress-api\n");
+        if let Some(enabled) = enabled {
+            yaml.push_str(&format!(
+                "service_overrides:\n  apiserver:\n    config:\n      workspace_affinity:\n        enabled: {enabled}\n"
+            ));
+        }
+        std::fs::write(&path, yaml).unwrap();
+        let output = root.path().join("rendered");
+        Deployment::load(&path).unwrap().render(&output).unwrap();
+        let bytes = std::fs::read(output.join("apiserver.json")).unwrap();
+        let api: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let affinity = &api["workspace_affinity"];
+        assert_eq!(affinity["root"], "/home/agentos/users");
+        let expected = enabled.map(serde_json::Value::Bool);
+        assert_eq!(affinity.get("enabled"), expected.as_ref());
+    }
+}
+
 fn host_of(address: &str) -> &str {
     let address = address
         .trim_start_matches("https://")

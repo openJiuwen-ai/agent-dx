@@ -151,7 +151,7 @@ impl Prepared {
             specs,
             nodes: saved.nodes,
             failed,
-            environments: lifecycle::EnvironmentCatalog::build(saved.environments),
+            environments: lifecycle.environments.build(saved.environments),
             metrics,
             waiters,
         })

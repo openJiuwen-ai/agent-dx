@@ -12,6 +12,32 @@ impl Controller {
 
     async fn tick_inner(&mut self) -> Result<()> {
         let demand = self.sync_demand();
+        if self.held && self.record.resources_held {
+            let mut admission = self
+                .services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned");
+            let missing = !admission.ledger.contains(&self.record.runtime.id);
+            admission
+                .ledger
+                .restore(&self.record.runtime.id, self.record.spec.resources)?;
+            if let Err(error) = admission
+                .devices
+                .restore(&self.record.runtime.id, &self.record.assignment.devices)
+            {
+                // Device restore validates before mutation. Roll back only the
+                // scalar entry inserted here, under the same admission lock.
+                // Healthy ticks need no whole-node ledger clones.
+                if missing {
+                    admission.ledger.release(&self.record.runtime.id)?;
+                }
+                return Err(error);
+            }
+            if missing {
+                adx_observability::warn!(environment_id=%self.record.spec.id, "restored missing execution reservation");
+            }
+        }
         let failed_cleanup =
             self.record.state == EnvironmentState::Failed && !self.record.restart_pending;
         if self.durability == Some(crate::Durability::Journaled) && !failed_cleanup {

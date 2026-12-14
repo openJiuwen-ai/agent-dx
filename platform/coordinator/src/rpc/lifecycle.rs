@@ -10,15 +10,18 @@ pub(super) use node_index::{EnvironmentCatalog, ObservationSummary};
 
 const SHARDS: usize = 16;
 
-/// One bounded round over all shards. Inserts before a shard's cursor are
+/// Each shard stops at its initial last key. Later arrivals beyond it are
 /// observed next round; callers must revalidate candidates before mutation.
 #[derive(Default)]
+#[cfg(test)]
 pub(super) struct ScanCursor {
     after: [Option<String>; SHARDS],
+    end: [Option<String>; SHARDS],
     finished: u16,
     next_shard: usize,
 }
 
+#[cfg(test)]
 pub(super) struct ScanPage<T> {
     pub(super) values: Vec<Arc<T>>,
     pub(super) complete: bool,
@@ -150,7 +153,9 @@ impl<T> Catalog<T> {
     /// Clone at most `limit` candidate handles, rotating shards after every
     /// candidate so a busy shard cannot starve another. No directory snapshot
     /// or payload clone is needed. `complete` ends a round; the next call starts
-    /// a fresh round. A page visits at most `limit + SHARDS` shard successors.
+    /// a fresh round. A page visits at most `limit + SHARDS` shard successors
+    /// and reads at most one end key per newly visited shard.
+    #[cfg(test)]
     pub(super) fn scan(&self, cursor: &mut ScanCursor, limit: usize) -> ScanPage<T> {
         if cursor.finished == u16::MAX {
             *cursor = ScanCursor::default();
@@ -166,12 +171,14 @@ impl<T> Catalog<T> {
             #[cfg(test)]
             self.successor_visits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let next = match cursor.after[index].as_deref() {
-                Some(after) => shard
-                    .range::<str, _>((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
-                    .next(),
-                None => shard.first_key_value(),
-            };
+            if cursor.after[index].is_none() {
+                cursor.end[index] = shard.last_key_value().map(|(id, _)| id.clone());
+            }
+            let next = cursor.end[index].as_deref().and_then(|end| {
+                use std::ops::Bound::{Excluded, Included, Unbounded};
+                let lower = cursor.after[index].as_deref().map_or(Unbounded, Excluded);
+                shard.range::<str, _>((lower, Included(end))).next()
+            });
             if let Some((id, value)) = next {
                 cursor.after[index] = Some(id.clone());
                 values.push(Arc::clone(value));
@@ -654,6 +661,25 @@ mod tests {
         }
         assert_eq!(seen.len(), 10_000);
         assert_eq!(catalog.scan(&mut cursor, 16).values.len(), 16);
+    }
+
+    #[test]
+    fn catalog_scan_wraps_despite_steady_arrivals_in_one_shard() {
+        let catalog = Catalog::default();
+        let mut cursor = ScanCursor::default();
+        let mut keys = (0..)
+            .map(|i| format!("{i:05}"))
+            .filter(|k| catalog.hash.hash_one(k) % SHARDS as u64 == 0);
+        catalog.insert(keys.next().unwrap(), 0);
+        assert_eq!(*catalog.scan(&mut cursor, 1).values[0], 0);
+        for i in 1..=64 {
+            catalog.insert(keys.next().unwrap(), i);
+            if catalog.scan(&mut cursor, 1).complete {
+                assert_eq!(*catalog.scan(&mut cursor, 1).values[0], 0);
+                return;
+            }
+        }
+        panic!("arrivals prevented the cursor from wrapping");
     }
 
     #[test]

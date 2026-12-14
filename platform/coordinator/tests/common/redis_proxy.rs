@@ -1,6 +1,6 @@
-//! Connection-scoped real Redis fault fixture. Later connections remain healthy.
+//! Real Redis fault fixture; gates only the first connection unless opted in.
 use std::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -19,7 +19,10 @@ pub struct Gate {
     // Hide an upstream close until the next command reaches the old socket.
     pub hold_disconnect: AtomicBool,
     pub commands: Mutex<Vec<Vec<u8>>>,
+    pub eval_times: Mutex<Vec<std::time::Instant>>,
     pub reached: Notify,
+    pub mutations: Mutex<Vec<Vec<Vec<u8>>>>,
+    pub response_bytes: AtomicU64,
 }
 pub struct Proxy {
     pub url: String,
@@ -44,6 +47,10 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             Ok(size) => size,
         };
+        if direction == 1 {
+            gate.response_bytes
+                .fetch_add(size as u64, Ordering::Relaxed);
+        }
         if gate.mode.load(Ordering::Acquire) == direction
             && gate.mutation_seen.load(Ordering::Acquire)
         {
@@ -61,6 +68,7 @@ async fn forward_commands<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: R,
     mut writer: W,
     gate: Arc<Gate>,
+    argument_limit: usize,
 ) {
     let mut reader = BufReader::new(reader);
     loop {
@@ -71,13 +79,17 @@ async fn forward_commands<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let count: usize = header.strip_prefix('*').unwrap().trim().parse().unwrap();
         let mut frame = header.into_bytes();
         let mut eval = false;
+        let mut arguments = Vec::with_capacity(count);
         for index in 0..count {
             let mut header = String::new();
             if reader.read_line(&mut header).await.is_err() {
                 return;
             }
             let size: usize = header.strip_prefix('$').unwrap().trim().parse().unwrap();
-            assert!(size < 1024 * 1024);
+            assert!(
+                size <= argument_limit,
+                "Redis fixture argument exceeds configured limit"
+            );
             let mut bytes = vec![0; size + 2];
             if reader.read_exact(&mut bytes).await.is_err() {
                 return;
@@ -86,8 +98,16 @@ async fn forward_commands<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 eval = &bytes[..size] == b"EVAL";
                 gate.commands.lock().unwrap().push(bytes[..size].to_vec());
             }
+            arguments.push(bytes[..size].to_vec());
             frame.extend_from_slice(header.as_bytes());
             frame.extend_from_slice(&bytes);
+        }
+        if eval {
+            gate.eval_times
+                .lock()
+                .unwrap()
+                .push(std::time::Instant::now());
+            gate.mutations.lock().unwrap().push(arguments);
         }
         gate.hold_disconnect.store(false, Ordering::Release);
         if eval
@@ -112,7 +132,21 @@ async fn forward_commands<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 impl Proxy {
+    #[allow(dead_code)] // Individual test targets use different connection scopes.
     pub async fn new(upstream: &str) -> Self {
+        Self::new_with_argument_limit(upstream, 1024 * 1024 - 1).await
+    }
+    #[allow(dead_code)] // Individual test targets use different argument limits.
+    pub async fn new_with_argument_limit(upstream: &str, argument_limit: usize) -> Self {
+        Self::connect(upstream, argument_limit, false).await
+    }
+    /// Process tests have separate lease, storage and monitoring connections.
+    /// Share the selected-command gate across them without gating other commands.
+    #[allow(dead_code)] // Only the process ST uses the shared connection scope.
+    pub async fn all_connections(upstream: &str) -> Self {
+        Self::connect(upstream, 1024 * 1024 - 1, true).await
+    }
+    async fn connect(upstream: &str, argument_limit: usize, all_connections: bool) -> Self {
         let socket = upstream.strip_prefix("redis+unix://").unwrap().to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("redis://{}/", listener.local_addr().unwrap());
@@ -125,7 +159,7 @@ impl Proxy {
             loop {
                 let (client, _) = listener.accept().await.unwrap();
                 let server = UnixStream::connect(&socket).await.unwrap();
-                let gate = if first {
+                let gate = if first || all_connections {
                     first_gate.clone()
                 } else {
                     Arc::new(Gate::default())
@@ -138,6 +172,7 @@ impl Proxy {
                     client_read,
                     server_write,
                     gate.clone(),
+                    argument_limit,
                 )));
                 tasks.push(tokio::spawn(forward(server_read, client_write, gate, 1)));
             }
@@ -149,6 +184,7 @@ impl Proxy {
             tasks,
         }
     }
+    #[allow(dead_code)] // Individual test targets use different fault modes.
     pub fn stall(&self, direction: u8) {
         self.gate
             .mutation_seen
@@ -158,6 +194,11 @@ impl Proxy {
     pub fn stall_mutation(&self, direction: u8) {
         self.gate.mutation_seen.store(false, Ordering::Release);
         self.gate.mode.store(direction, Ordering::Release);
+    }
+    #[allow(dead_code)] // Only process takeover tests gate a specific outgoing EVAL.
+    pub fn hold_matching_command(&self, fragment: &'static [u8]) {
+        *self.gate.mutation_filter.lock().unwrap() = Some(fragment);
+        self.stall_mutation(2);
     }
     /// Hold the reply to the first EVAL containing this argument fragment.
     pub fn hold_matching_response(&self, fragment: &'static [u8]) {

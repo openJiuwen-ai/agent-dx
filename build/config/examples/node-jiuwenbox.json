@@ -19,6 +19,8 @@
   "proxy_mode": "standalone",
   "proxy_socket": "/opt/adx/run/route.sock",
   "report_interval_seconds": 5,
+  "reconciliation_full_interval_seconds": 60,
+  "reconciliation_batch_size": 128,
   "rpc_timeout_seconds": 30,
   "execd_port": 50090,
   "runtime_control": {

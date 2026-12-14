@@ -118,6 +118,7 @@ async fn resume_admission_releases_state_fences_replacement_and_survives_cancell
                         run_timeout_seconds: Some(30),
                         only_pending: false,
                     },
+                    true,
                     Some(&pb::CallerContext {
                         tenant_id: "tenant".into(),
                         administrator: false,

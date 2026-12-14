@@ -15,6 +15,8 @@ mod dormancy;
 mod lease;
 #[path = "storage/master_upgrade.rs"]
 mod master_upgrade;
+#[path = "storage/node_failure.rs"]
+mod node_failure;
 #[path = "storage/node_retirement.rs"]
 mod node_retirement;
 #[path = "storage/observability.rs"]
@@ -1432,8 +1434,8 @@ async fn expired_executions_remain_invalid_after_redis_and_coordinator_restart()
         Err(Error::Conflict)
     );
     let failed = session.invalidate_node("lost", "boot").await.unwrap();
-    assert!(failed.nodes["lost"].checkpoint_gc_fenced);
-    assert_eq!(failed.routes().unwrap().len(), 1);
+    assert!(failed.node.checkpoint_gc_fenced);
+    assert_eq!(session.snapshot().await.unwrap().routes().unwrap().len(), 1);
     for id in ["running", "pending"] {
         let environment = &failed.environments[id];
         assert!(environment.invalidated);
@@ -1442,7 +1444,8 @@ async fn expired_executions_remain_invalid_after_redis_and_coordinator_restart()
         assert!(!result.resources_held && !result.restart_pending);
         assert!(result.runtime.ip.is_none());
     }
-    assert!(!failed.environments["kept"].invalidated);
+    assert!(!failed.environments.contains_key("kept"));
+    assert!(!session.get("kept").await.unwrap().invalidated);
     assert_eq!(
         session
             .invalidate_node("lost", "boot")

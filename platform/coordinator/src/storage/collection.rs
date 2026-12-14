@@ -56,6 +56,8 @@ impl Session {
                 .result
                 .as_ref()
                 .is_some_and(|record| record.checkpoint.is_some())
+            // Keep the assignment until the returning worker proves teardown of this runtime.
+            || self.has_pending_runtime_deletion(&stored).await?
         {
             return Err(Error::Conflict);
         }
@@ -65,6 +67,9 @@ impl Session {
         deleted.runtime.ip = None;
         deleted.checkpoint = None;
         deleted.last_operation = None;
-        self.commit(deleted).await
+        Ok(self
+            .commit_expected_retirement(deleted, expected)
+            .await?
+            .result)
     }
 }

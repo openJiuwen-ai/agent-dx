@@ -153,3 +153,53 @@ async fn volume_preparation_releases_state_and_rejects_changed_spec() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires real Redis; run control-rpc suite"]
+async fn expired_volume_initialization_does_not_wait_for_node_failure_workers() {
+    for (expired, pending) in [
+        (false, None),
+        (true, None),
+        (false, Some("boot")),
+        (false, Some("predecessor")),
+    ] {
+        let (_rig, rpc) = inspect_node_tests::fixture(false).await;
+        let record = {
+            let mut state = rpc.0.state.lock().await;
+            if expired {
+                state.live.get_mut("node").unwrap().last_seen -= Duration::from_secs(61);
+            }
+            if let Some(pending) = pending {
+                state.pending_failures.insert("node".into(), pending.into());
+            }
+            state
+                .lifecycle
+                .environments
+                .get("own")
+                .unwrap()
+                .effective_record()
+        };
+        let _workers = rpc.0.node_failure_slots.acquire_many(2).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            rpc.initialization_session(&record, "boot"),
+        )
+        .await
+        .expect("volume initialization must not join the failure worker queue");
+        if expired || pending == Some("boot") {
+            assert!(matches!(result, Err(Error::Conflict)));
+        } else {
+            assert!(result.is_ok());
+        }
+        let state = rpc.0.state.lock().await;
+        assert_eq!(
+            state
+                .lifecycle
+                .environments
+                .get("own")
+                .unwrap()
+                .effective_record(),
+            record
+        );
+    }
+}

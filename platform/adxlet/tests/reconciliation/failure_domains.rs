@@ -194,17 +194,24 @@ async fn orphan_cleanup_failure(accounted: bool) {
         }
         *backend.recovery_fault.lock().unwrap() = Some("remove");
         let _ = authority.cycle(&node).await;
-        assert_eq!(
+        assert!(
             node.accepting_allocations(),
-            accounted,
-            "{mode}: only an unaccounted orphan must fence new allocations"
+            "{mode}: orphan cleanup is independent of allocation admission"
         );
+        assert!(authority.registration.accepting_allocations);
         let candidate = record("other", EnvironmentState::Pending);
-        if !accounted {
-            assert!(node
-                .environment(candidate.spec.clone(), candidate.assignment.clone())
-                .is_err());
-        }
+        let reservation = node.reserve_local(&candidate.spec).unwrap();
+        node.release_local(&candidate.spec.id, &reservation)
+            .unwrap();
+        backend.allow_start.store(true, Ordering::SeqCst);
+        let fresh = node
+            .environment(candidate.spec.clone(), candidate.assignment.clone())
+            .unwrap();
+        assert_eq!(
+            fresh.create().await.unwrap().record.state,
+            EnvironmentState::Running
+        );
+        fresh.delete().await.unwrap();
         control(&node, &healthy)
             .await
             .expect("an unaccounted orphan must not fence healthy control");
@@ -230,14 +237,15 @@ async fn orphan_cleanup_failure(accounted: bool) {
         );
         assert!(backend.actual.lock().unwrap().is_empty());
         assert_eq!(node.used(), Resources::default());
+        let final_candidate = record("after-cleanup", EnvironmentState::Pending);
         assert!(node
-            .environment(candidate.spec, candidate.assignment)
+            .environment(final_candidate.spec, final_candidate.assignment)
             .is_ok());
     }
 }
 
 #[tokio::test]
-async fn unknown_orphan_blocks_only_new_allocations_until_cleanup_converges() {
+async fn orphan_cleanup_retries_preserve_allocation_admission() {
     orphan_cleanup_failure(false).await;
 }
 

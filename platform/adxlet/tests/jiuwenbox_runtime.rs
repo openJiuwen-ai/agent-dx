@@ -65,6 +65,7 @@ struct Backend {
     errored_create_phase: AtomicBool,
     legacy_create_error: AtomicBool,
     reject_delete: AtomicBool,
+    reject_delete_id: Mutex<Option<String>>,
     block_delete: AtomicBool,
     delete_entered: Semaphore,
     delete_release: Semaphore,
@@ -85,6 +86,7 @@ impl Backend {
             errored_create_phase: AtomicBool::new(false),
             legacy_create_error: AtomicBool::new(false),
             reject_delete: AtomicBool::new(false),
+            reject_delete_id: Mutex::new(None),
             block_delete: AtomicBool::new(false),
             delete_entered: Semaphore::new(0),
             delete_release: Semaphore::new(0),
@@ -179,7 +181,9 @@ impl Backend {
                     self.delete_entered.add_permits(1);
                     self.delete_release.acquire().await.unwrap().forget();
                 }
-                if self.reject_delete.load(Ordering::SeqCst) {
+                if self.reject_delete.load(Ordering::SeqCst)
+                    || self.reject_delete_id.lock().unwrap().as_deref() == Some(id)
+                {
                     code = StatusCode::SERVICE_UNAVAILABLE;
                     json!({})
                 } else {
@@ -1552,7 +1556,8 @@ async fn orphan_delete_failure_is_retried_by_later_reconciliation() {
         .unwrap()
         .insert("adx-orphan".into(), json!({"sandboxID":"adx-orphan"}));
     fixture.native.reject_delete.store(true, Ordering::SeqCst);
-    assert!(driver.reconcile_inventory(&[]).await.is_err());
+    assert!(driver.reconcile_inventory(&[]).await.unwrap().is_empty());
+    assert!(driver.inventory().await.is_err());
     assert_eq!(fixture.native.physical.lock().unwrap().len(), 1);
     fixture.native.reject_delete.store(false, Ordering::SeqCst);
     assert!(driver.reconcile_inventory(&[]).await.unwrap().is_empty());
@@ -1629,7 +1634,7 @@ async fn policy_updates_use_jiuwenbox_api_and_reject_unsupported_before_mutation
 }
 
 #[tokio::test]
-async fn recovery_reaps_late_supervisor_and_conch_without_local_records() {
+async fn native_orphan_cleanup_retries_without_a_session_restart() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
         let driver = fixture.driver().await;
@@ -1638,33 +1643,16 @@ async fn recovery_reaps_late_supervisor_and_conch_without_local_records() {
         let mut authority = authority::Fixture::new().await;
         authority.cycle(&node).await.unwrap();
         let id = format!("adx-late-{class}");
-        let physical = json!({"id":id,"phase":"ready","sandbox_runtime":if class=="conch" {"conch"} else {"bwrap"},"ip_address":"192.0.2.2"});
-        fixture
-            .backend
-            .refs
-            .lock()
-            .unwrap()
-            .insert(id.clone(), physical.clone());
-        if class == "conch" {
-            fixture
-                .native
-                .physical
-                .lock()
-                .unwrap()
-                .insert(id.clone(), physical);
-        } else {
-            fixture.host.supervisors.lock().unwrap().push(id);
-            fixture.host.process_alive.store(true, Ordering::SeqCst);
-        }
-        // Unidentified native executions still require quiescent recovery.
-        // Unknown occupancy blocks new allocations and preserves the backend.
+        inject_native_orphan(&fixture, class, &id);
+        fixture.backend.reject_delete.store(true, Ordering::SeqCst);
         assert!(authority.cycle(&node).await.is_err());
-        assert!(!node.accepting_allocations());
-        assert!(!authority.registration.accepting_allocations);
-        assert!(!fixture.backend.refs.lock().unwrap().is_empty(), "{class}");
-        // A new recovery handshake performs complete orphan cleanup.
-        authority.registration.reconciling = true;
-        authority.cycle(&node).await.unwrap();
+        assert!(node.accepting_allocations());
+        assert!(authority.registration.accepting_allocations);
+        assert!(fixture.backend.refs.lock().unwrap().contains_key(&id));
+        fixture.backend.reject_delete.store(false, Ordering::SeqCst);
+        for _ in 0..6 {
+            let _ = authority.cycle(&node).await;
+        }
         assert!(fixture.backend.refs.lock().unwrap().is_empty(), "{class}");
         assert!(
             fixture.native.physical.lock().unwrap().is_empty(),
@@ -1675,17 +1663,7 @@ async fn recovery_reaps_late_supervisor_and_conch_without_local_records() {
             "{class}"
         );
         assert!(node.accepting_allocations());
-        assert!(
-            authority
-                .authority
-                .reports
-                .lock()
-                .unwrap()
-                .last()
-                .unwrap()
-                .accepting_allocations
-        );
-        assert!(!fixture.config.state_dir.join("ownership.sqlite").exists());
+        assert!(!authority.registration.reconciling);
     }
 }
 
@@ -2071,4 +2049,311 @@ async fn supervisor_creation_uses_policy_environment() {
 #[tokio::test]
 async fn conch_creation_uses_policy_environment() {
     check_creation_uses_policy_environment("conch").await;
+}
+
+fn inject_native_orphan(fixture: &Fixture, class: &str, id: &str) {
+    let physical = json!({"id":id,"phase":"ready","sandbox_runtime":if class=="conch" {"conch"} else {"bwrap"},"ip_address":"192.0.2.2"});
+    fixture
+        .backend
+        .refs
+        .lock()
+        .unwrap()
+        .insert(id.into(), physical.clone());
+    if class == "conch" {
+        fixture
+            .native
+            .physical
+            .lock()
+            .unwrap()
+            .insert(id.into(), physical);
+    } else {
+        fixture.host.supervisors.lock().unwrap().push(id.into());
+        fixture.host.process_alive.store(true, Ordering::SeqCst);
+    }
+}
+#[tokio::test]
+async fn native_orphan_budget_progresses_past_a_failed_delete() {
+    let fixture = Fixture::new();
+    let driver = fixture.driver().await;
+    let node = authority::manager(Arc::new(driver))
+        .with_reconciliation_policy(Duration::from_secs(60), 1)
+        .unwrap();
+    let mut authority = authority::Fixture::new().await;
+    authority.cycle(&node).await.unwrap();
+    for id in ["adx-a", "adx-b", "adx-c"] {
+        inject_native_orphan(&fixture, "conch", id);
+    }
+    *fixture.backend.reject_delete_id.lock().unwrap() = Some("adx-a".into());
+    let _ = authority.cycle(&node).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.backend.count("DELETE", "/api/v1/sandboxes/adx-a") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture
+            .backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .count(),
+        1
+    );
+    assert!(node.accepting_allocations());
+    for _ in 0..3 {
+        let _ = authority.cycle(&node).await;
+    }
+    let remaining: Vec<_> = fixture
+        .backend
+        .refs
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(remaining, vec!["adx-a"]);
+    *fixture.backend.reject_delete_id.lock().unwrap() = None;
+    for _ in 0..4 {
+        let _ = authority.cycle(&node).await;
+    }
+    assert!(fixture.backend.refs.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn native_orphan_waits_for_a_complete_authority_transfer() {
+    use adx_protocol::control as pb;
+    let fixture = Fixture::new();
+    let driver = fixture.driver().await;
+    let node = authority::manager(Arc::new(driver));
+    let mut authority = authority::Fixture::new().await;
+    authority.cycle(&node).await.unwrap();
+    inject_native_orphan(&fixture, "conch", "adx-wait");
+    *authority.authority.inspection_pages.lock().unwrap() = vec![pb::InspectNodeResponse {
+        references_version: "0/1/1".into(),
+        ..Default::default()
+    }];
+    assert!(authority.cycle(&node).await.is_err());
+    assert!(fixture
+        .backend
+        .refs
+        .lock()
+        .unwrap()
+        .contains_key("adx-wait"));
+    assert!(!fixture
+        .backend
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(method, _, _)| method == "DELETE"));
+    assert!(node.accepting_allocations());
+    authority.authority.inspection_pages.lock().unwrap().clear();
+    for _ in 0..4 {
+        let _ = authority.cycle(&node).await;
+    }
+    assert!(fixture.backend.refs.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn native_orphan_collection_serializes_with_creation_of_the_same_backend_id() {
+    let fixture = Fixture::new();
+    let driver = fixture.driver_with_timeout(Duration::from_secs(2)).await;
+    let node = authority::manager(Arc::new(driver.clone()));
+    let mut authority = authority::Fixture::new().await;
+    authority.cycle(&node).await.unwrap();
+    let runtime_id = "tenant-agent-1";
+    let backend_id = driver.sandbox_id(runtime_id).await.unwrap();
+    inject_native_orphan(&fixture, "conch", &backend_id);
+    fixture.backend.block_delete.store(true, Ordering::SeqCst);
+    let reconciling = tokio::spawn({
+        let node = node.clone();
+        async move {
+            let result = authority.cycle(&node).await;
+            (authority, result)
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.backend.delete_entered.acquire(),
+    )
+    .await
+    .expect("native orphan cleanup did not start")
+    .unwrap()
+    .forget();
+    let creating = tokio::spawn({
+        let driver = driver.clone();
+        async move {
+            driver
+                .start_with_deadline(
+                    &spec("conch"),
+                    "tenant-agent-1",
+                    1,
+                    &[],
+                    Instant::now() + CREATE_BUDGET,
+                )
+                .await
+        }
+    });
+    let early_registration = tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            if driver.owns(runtime_id).await.unwrap() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        early_registration.is_err(),
+        "creation must wait for this backend ID's orphan cleanup"
+    );
+    assert_eq!(fixture.backend.entered.available_permits(), 0);
+    fixture.backend.block_delete.store(false, Ordering::SeqCst);
+    fixture.backend.delete_release.add_permits(1);
+    creating.await.unwrap().unwrap();
+    let (_authority, _) = reconciling.await.unwrap();
+    assert!(fixture
+        .native
+        .physical
+        .lock()
+        .unwrap()
+        .contains_key(&backend_id));
+    assert!(node.accepting_allocations());
+}
+
+#[tokio::test]
+async fn native_orphan_terminal_catalog_entry_is_reclaimed_without_a_local_identity_record() {
+    let fixture = Fixture::new();
+    let driver = fixture.driver().await;
+    let node = authority::manager(Arc::new(driver.clone()));
+    let mut authority = authority::Fixture::new().await;
+    authority.cycle(&node).await.unwrap();
+    let mut terminal = running_record("conch");
+    terminal.state = EnvironmentState::Deleted;
+    terminal.resources_held = false;
+    terminal.runtime.ip = None;
+    let backend_id = driver.sandbox_id(&terminal.runtime.id).await.unwrap();
+    *authority.authority.records.lock().unwrap() = vec![terminal.try_into().unwrap()];
+    inject_native_orphan(&fixture, "conch", &backend_id);
+    for _ in 0..6 {
+        let _ = authority.cycle(&node).await;
+    }
+    assert!(fixture.backend.refs.lock().unwrap().is_empty());
+    assert!(fixture.native.physical.lock().unwrap().is_empty());
+    assert!(node.accepting_allocations());
+}
+
+#[tokio::test]
+async fn native_orphan_cleanup_error_keeps_only_that_backend_id_pending_until_confirmed_absent() {
+    let fixture = Fixture::new();
+    let driver = fixture.driver().await;
+    let node = authority::manager(Arc::new(driver.clone()));
+    let mut authority = authority::Fixture::new().await;
+    authority.cycle(&node).await.unwrap();
+    let id = driver.sandbox_id("tenant-agent-1").await.unwrap();
+    inject_native_orphan(&fixture, "conch", &id);
+    *fixture.backend.reject_delete_id.lock().unwrap() = Some(id.clone());
+    let _ = authority.cycle(&node).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture
+            .backend
+            .count("DELETE", &format!("/api/v1/sandboxes/{id}"))
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(driver
+        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .await
+        .is_err());
+    assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);
+    assert!(node.accepting_allocations());
+    // The backend can complete a failed/transport-uncertain deletion later.
+    fixture.backend.refs.lock().unwrap().remove(&id);
+    fixture.native.physical.lock().unwrap().remove(&id);
+    *fixture.backend.reject_delete_id.lock().unwrap() = None;
+    for _ in 0..4 {
+        let _ = authority.cycle(&node).await;
+    }
+    driver
+        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .await
+        .unwrap();
+    assert!(fixture.native.physical.lock().unwrap().contains_key(&id));
+    assert!(node.accepting_allocations());
+}
+
+#[tokio::test]
+async fn native_orphan_startup_cleanup_failure_allows_admission_and_eventual_reclamation() {
+    for class in ["supervisor", "conch"] {
+        let fixture = Fixture::new();
+        inject_native_orphan(&fixture, class, "adx-startup-orphan");
+        *fixture.backend.reject_delete_id.lock().unwrap() = Some("adx-startup-orphan".into());
+        let driver = fixture.driver().await;
+        let node = authority::manager(Arc::new(driver));
+        let mut authority = authority::Fixture::new().await;
+        authority.cycle(&node).await.unwrap();
+        assert!(node.accepting_allocations());
+        assert!(fixture
+            .backend
+            .refs
+            .lock()
+            .unwrap()
+            .contains_key("adx-startup-orphan"));
+        *fixture.backend.reject_delete_id.lock().unwrap() = None;
+        for _ in 0..4 {
+            let _ = authority.cycle(&node).await;
+        }
+        assert!(fixture.backend.refs.lock().unwrap().is_empty());
+        assert!(fixture.native.physical.lock().unwrap().is_empty());
+        assert!(fixture.host.supervisors.lock().unwrap().is_empty());
+        assert!(node.accepting_allocations());
+    }
+}
+
+#[tokio::test]
+async fn native_orphan_pending_cleanup_finishes_after_delete_installs_a_local_fence() {
+    for already_absent in [false, true] {
+        let fixture = Fixture::new();
+        let driver = fixture.driver().await;
+        let node = authority::manager(Arc::new(driver.clone()));
+        let mut authority = authority::Fixture::new().await;
+        authority.cycle(&node).await.unwrap();
+        let id = driver.sandbox_id("tenant-agent-1").await.unwrap();
+        inject_native_orphan(&fixture, "conch", &id);
+        *fixture.backend.reject_delete_id.lock().unwrap() = Some(id.clone());
+        let _ = authority.cycle(&node).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fixture
+                .backend
+                .count("DELETE", &format!("/api/v1/sandboxes/{id}"))
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        driver.remove("tenant-agent-1").await.unwrap();
+        if already_absent {
+            fixture.backend.refs.lock().unwrap().remove(&id);
+            fixture.native.physical.lock().unwrap().remove(&id);
+        }
+        *fixture.backend.reject_delete_id.lock().unwrap() = None;
+        for _ in 0..4 {
+            let _ = authority.cycle(&node).await;
+        }
+        assert!(fixture.backend.refs.lock().unwrap().is_empty());
+        assert!(fixture.native.physical.lock().unwrap().is_empty());
+        assert!(
+            driver.inventory().await.unwrap().is_empty(),
+            "confirmed cleanup must retire the pending physical ID"
+        );
+        assert!(node.accepting_allocations());
+    }
 }

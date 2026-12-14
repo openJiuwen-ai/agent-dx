@@ -3,11 +3,32 @@
 use super::*;
 use adx_core::snapshots::{Reference, Snapshot, SnapshotState};
 
+#[derive(Default)]
 struct SourceFence<'a> {
-    environment_field: &'a str,
-    environment_value: &'a str,
+    owners: Vec<(String, Option<String>)>,
     node_session_field: &'a str,
     node_session_id: &'a str,
+}
+
+impl StoredEnvironment {
+    pub(crate) fn consumed_restore(&self, snapshot: &Snapshot) -> bool {
+        self.spec.snapshot_id.as_deref() == Some(&snapshot.id)
+            && self.result.as_ref().is_some_and(|record| {
+                !record.execution_artifacts.contains(&snapshot.artifact)
+                    && record
+                        .snapshot_source
+                        .as_ref()
+                        .is_none_or(|p| p.artifact != snapshot.artifact)
+                    && (record
+                        .checkpoint
+                        .as_ref()
+                        .is_some_and(|cp| cp.artifact != snapshot.artifact)
+                        || record.state == EnvironmentState::Deleted
+                        // Quota retirement retains the name and failure evidence
+                        // even after giving up all execution and recovery inputs.
+                        || (self.invalidated && self.quota_failed_retirement_settled()))
+            })
+    }
 }
 
 impl Session {
@@ -22,16 +43,24 @@ impl Session {
         self.store.query(command).await
     }
     async fn snapshot_cas(&self, id: &str, old: Option<&str>, next: &mut Snapshot) -> Result<bool> {
-        self.snapshot_cas_with_source(id, old, next, None).await
+        self.snapshot_cas_with_source(id, old, next, SourceFence::default())
+            .await
     }
     async fn snapshot_cas_with_source(
         &self,
         id: &str,
         old: Option<&str>,
         next: &mut Snapshot,
-        source: Option<SourceFence<'_>>,
+        source: SourceFence<'_>,
     ) -> Result<bool> {
         next.validate()?;
+        let updates_volumes = volumes::has_volumes(&next.template)
+            && (old.is_none() || next.state == SnapshotState::Deleted);
+        let _volumes = if updates_volumes {
+            Some(Box::pin(self.volume_publication(&next.template)).await?)
+        } else {
+            None
+        };
         let _access = if next.state == SnapshotState::Ready {
             Some(
                 self.store
@@ -46,9 +75,7 @@ impl Session {
         // Volume writes must be derived from the same fresh catalog as their
         // compared header. Replacing only the header of a queued catalog could
         // overwrite snapshot holds committed by an earlier writer.
-        let catalog = if volumes::has_volumes(&next.template)
-            && (old.is_none() || next.state == SnapshotState::Deleted)
-        {
+        let catalog = if updates_volumes {
             let mut catalog = self.volume_slice([&next.template], []).await?;
             if old.is_none() {
                 catalog.protect_snapshot(next)?;
@@ -74,15 +101,23 @@ impl Session {
             if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
             if ARGV[6] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[6] then return 0 end
             if ARGV[7] ~= '' and redis.call('HGET',KEYS[1],ARGV[7]) ~= ARGV[8] then return 0 end
-            if ARGV[9] ~= '' and redis.call('HGET',KEYS[1],ARGV[9]) ~= ARGV[10] then return 0 end
+            local cursor = 10
+            for _ = 1, tonumber(ARGV[9]) do
+                -- Empty expected bytes require an absent owner (HGET returns false).
+                local value = ARGV[cursor + 1]
+                local expected = value ~= '' and value
+                if redis.call('HGET',KEYS[1],ARGV[cursor]) ~= expected then return 0 end
+                cursor = cursor + 2
+            end
             local old = redis.call('HGET', KEYS[2], ARGV[2])
             if ARGV[3] == '' then
                 if old then return 0 end
             elseif old ~= ARGV[3] then return 0 end
             redis.call('HSET', KEYS[2], ARGV[2], ARGV[4])
             if ARGV[5] ~= '' then redis.call('HSET', KEYS[1], 'header', ARGV[5]) end
-            local cursor = 12
-            for _ = 1, tonumber(ARGV[11]) do
+            local writes = tonumber(ARGV[cursor])
+            cursor = cursor + 1
+            for _ = 1, writes do
                 local key = ARGV[cursor]
                 local value = ARGV[cursor + 1]
                 if value == '' then redis.call('HDEL', KEYS[3], key)
@@ -107,10 +142,12 @@ impl Session {
                     .map_or("", |catalog| catalog.header_value.as_str()),
             );
         command
-            .arg(source.as_ref().map_or("", |f| f.environment_field))
-            .arg(source.as_ref().map_or("", |f| f.environment_value))
-            .arg(source.as_ref().map_or("", |f| f.node_session_field))
-            .arg(source.as_ref().map_or("", |f| f.node_session_id));
+            .arg(source.node_session_field)
+            .arg(source.node_session_id)
+            .arg(source.owners.len());
+        for (field, owner) in source.owners {
+            command.arg(field).arg(owner.unwrap_or_default());
+        }
         if let Some(catalog) = catalog.as_ref() {
             catalog.append_writes(&mut command)?;
         } else {
@@ -134,10 +171,7 @@ impl Session {
         }
         match outcome {
             Ok(1) => {
-                let next_snapshot = next.clone();
-                inventory_write
-                    .finish(true, |inventory| inventory.put_snapshot(next_snapshot))
-                    .await;
+                inventory_write.finish_snapshot(next.clone()).await;
                 if let (Some(header), Some(catalog)) = (header, catalog) {
                     self.store.notify_committed_change(
                         header.revision,
@@ -186,7 +220,7 @@ impl Session {
             ));
         }
         let node_session_field = format!("node-session:{}", record.source_node_id);
-        for _ in 0..ATTEMPTS {
+        for attempt in 0..ATTEMPTS {
             if let Some((assignment, session_id)) = publisher {
                 let [current_session] = self.store.fields([node_session_field.clone()]).await?;
                 if assignment.node_id != record.source_node_id
@@ -230,16 +264,21 @@ impl Session {
                     &record.id,
                     None,
                     &mut next,
-                    source.as_deref().map(|raw| SourceFence {
-                        environment_field: source_field.as_str(),
-                        environment_value: raw,
-                        node_session_field: node_session_field.as_str(),
-                        node_session_id: publisher.map_or("", |(_, id)| id),
-                    }),
+                    match publisher {
+                        Some((_, session_id)) => SourceFence {
+                            owners: vec![(source_field, source)],
+                            node_session_field: &node_session_field,
+                            node_session_id: session_id,
+                        },
+                        None => SourceFence::default(),
+                    },
                 )
                 .await?
             {
                 return Ok(next);
+            }
+            if volumes::has_volumes(&next.template) && attempt + 1 < ATTEMPTS {
+                volumes::retry_catalog(attempt).await;
             }
         }
         Err(Error::Unavailable("snapshot publication contention".into()))
@@ -320,7 +359,7 @@ impl Session {
         id: &str,
         change: impl Fn(&mut Snapshot) -> Result<()>,
     ) -> Result<Snapshot> {
-        for _ in 0..ATTEMPTS {
+        for attempt in 0..ATTEMPTS {
             let raw = self.snapshot_raw(id).await?.ok_or(Error::NotFound)?;
             let mut next: Snapshot = decode(&raw)?;
             next.validate()?;
@@ -331,6 +370,12 @@ impl Session {
             }
             if self.snapshot_cas(id, Some(&raw), &mut next).await? {
                 return Ok(next);
+            }
+            if next.state == SnapshotState::Deleted
+                && volumes::has_volumes(&next.template)
+                && attempt + 1 < ATTEMPTS
+            {
+                volumes::retry_catalog(attempt).await;
             }
         }
         Err(Error::Unavailable("snapshot reference contention".into()))
@@ -368,71 +413,72 @@ impl Session {
     pub async fn release_snapshot(&self, id: &str, reference: Reference) -> Result<Snapshot> {
         self.mutate_snapshot(id, |s| s.release(&reference)).await
     }
-    /// Release a consumed input only while its exact durable owner is unchanged.
-    /// Maintenance can therefore wait for storage without the scheduler mutex.
-    pub(crate) async fn release_consumed_snapshot(
+    /// The active primary guards memory-only owners for up to sixteen references.
+    /// Before admission, startup can reconcile all orphan pins of one Snapshot.
+    pub(crate) async fn release_restore_group(
         &self,
-        id: &str,
-        expected: &StoredEnvironment,
-    ) -> Result<bool> {
-        let field = format!("environment:{}", expected.spec.id);
-        for _ in 0..ATTEMPTS {
-            let [owner] = self.store.fields([field.clone()]).await?;
-            let Some(owner) = owner else { return Ok(false) };
-            let current: StoredEnvironment = decode(&owner)?;
-            current.validate()?;
-            if current != *expected {
-                return Ok(false);
-            }
-            let Some(raw) = self.snapshot_raw(id).await? else {
-                return Ok(false);
-            };
-            let mut next: Snapshot = decode(&raw)?;
-            next.validate()?;
-            if expected.spec.snapshot_id.as_deref() != Some(id)
-                || !expected.result.as_ref().is_some_and(|record| {
-                    !record.execution_artifacts.contains(&next.artifact)
-                        && record
-                            .snapshot_source
-                            .as_ref()
-                            .is_none_or(|p| p.artifact != next.artifact)
-                        && (record
-                            .checkpoint
-                            .as_ref()
-                            .is_some_and(|p| p.artifact != next.artifact)
-                            || record.state == EnvironmentState::Deleted)
+        snapshot: &Snapshot,
+        candidates: &[(&str, Option<Arc<StoredEnvironment>>)],
+    ) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let fields: Vec<_> = candidates
+            .iter()
+            .map(|(id, _)| format!("environment:{id}"))
+            .collect();
+        let owners = self.store.fields_vec(&fields).await?;
+        let Some(raw) = self.snapshot_raw(&snapshot.id).await? else {
+            return Ok(());
+        };
+        let mut next: Snapshot = decode(&raw)?;
+        next.validate()?;
+        let mut source = SourceFence::default();
+        let mut failure = None;
+        for ((id, expected), (field, owner)) in
+            candidates.iter().zip(fields.into_iter().zip(owners))
+        {
+            let current = match owner
+                .as_deref()
+                .map(|raw| {
+                    let record: StoredEnvironment = decode(raw)?;
+                    record.validate()?;
+                    Ok(record)
                 })
+                .transpose()
             {
-                return Ok(false);
-            }
-            let revision = next.revision;
-            next.release(&Reference::Restore {
-                environment_id: expected.spec.id.clone(),
-            })?;
-            if next.revision == revision {
-                return Ok(true);
-            }
-            if self
-                .snapshot_cas_with_source(
-                    id,
-                    Some(&raw),
-                    &mut next,
-                    Some(SourceFence {
-                        environment_field: &field,
-                        environment_value: &owner,
-                        node_session_field: "",
-                        node_session_id: "",
-                    }),
-                )
-                .await?
-            {
-                return Ok(true);
+                Ok(record) => record,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            let releasable = match expected {
+                Some(previous) => {
+                    current.as_ref() == Some(previous.as_ref()) && previous.consumed_restore(&next)
+                }
+                None => current
+                    .as_ref()
+                    .is_none_or(|e| e.spec.snapshot_id.as_deref() != Some(&snapshot.id)),
+            };
+            if releasable {
+                let revision = next.revision;
+                next.release(&Reference::Restore {
+                    environment_id: (*id).into(),
+                })?;
+                if revision != next.revision {
+                    source.owners.push((field, owner));
+                }
             }
         }
-        Err(Error::Unavailable(
-            "consumed snapshot owner changed; retry maintenance".into(),
-        ))
+        if !source.owners.is_empty() {
+            // A changed owner, Snapshot or epoch leaves the group indexed for retry.
+            self.snapshot_cas_with_source(&snapshot.id, Some(&raw), &mut next, source)
+                .await?;
+        }
+        failure.map_or(Ok(()), Err)
     }
+
     pub async fn delete_snapshot(&self, id: &str, tenant: &str) -> Result<Snapshot> {
         self.mutate_snapshot(id, |s| s.delete(tenant)).await
     }
@@ -443,5 +489,24 @@ impl Session {
     /// Call only after the storage backend confirms physical deletion.
     pub async fn finish_snapshot_deletion(&self, id: &str, revision: u64) -> Result<Snapshot> {
         self.mutate_snapshot(id, |s| s.deleted(revision)).await
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    pub(crate) async fn seed_restore_references_for_test(&self, id: &str, count: usize) -> usize {
+        let raw = self.snapshot_raw(id).await.unwrap().unwrap();
+        let mut next: Snapshot = decode(&raw).unwrap();
+        for i in 0..count {
+            next.acquire(
+                "tenant",
+                Reference::Restore {
+                    environment_id: format!("orphan-{i:06}"),
+                },
+            )
+            .unwrap();
+        }
+        assert!(self.snapshot_cas(id, Some(&raw), &mut next).await.unwrap());
+        encode(&next).unwrap().len()
     }
 }

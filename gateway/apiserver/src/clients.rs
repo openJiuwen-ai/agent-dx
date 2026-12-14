@@ -95,7 +95,7 @@ impl Clients {
         // start. An unreadable token keeps the resolver so every affected create
         // still follows the configured error policy instead of silently
         // scheduling without affinity.
-        let workspace = config.workspace_affinity.clone().map(|affinity| {
+        let workspace = config.workspace_affinity.as_ref().filter(|a| a.enabled).cloned().map(|affinity| {
             let resolver = WorkspaceAffinityResolver::new(affinity);
             if let Some(error) = resolver.init_error() {
                 adx_observability::warn!(
@@ -105,6 +105,10 @@ impl Clients {
             }
             resolver
         });
+        adx_observability::info!(
+            enabled = workspace.is_some(),
+            "Workspace owner affinity configured"
+        );
         let clients = Arc::new(Self {
             config,
             workspace,
