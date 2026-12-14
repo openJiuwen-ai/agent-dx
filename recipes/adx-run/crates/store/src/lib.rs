@@ -5,14 +5,17 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, fmt};
 
+mod maintenance;
+pub use maintenance::{IndexSet, IndexStats};
+mod indexes;
+pub use indexes::BindingRange;
 mod redis_store;
-pub use redis_store::RedisRepository;
+pub use redis_store::{BindingScanPage, RedisRepository};
 mod notifications;
 pub use notifications::{MetadataChange, RedisChanges};
 mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
-pub use aliases::RolloutProgress;
 #[cfg(feature = "test-memory")]
 mod memory;
 mod prewarm;
@@ -39,27 +42,20 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Key(String, Vec<Index>);
+pub struct Key(String);
 
 /// Derived ordered index; updated with its records in the same transaction.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Index(String);
 impl Index {
-    pub fn bindings(
-        tenant: &str,
-        template: &str,
-        reference: &adx_agent_core::TemplateRef,
-    ) -> Result<Self> {
-        for value in [tenant, template, reference.name()] {
-            adx_agent_core::identifier(value, "index scope").map_err(Error::Invalid)?;
-        }
-        Ok(Self(format!(
-            "bindings:{}",
-            adx_agent_core::encode_key(&[tenant, template, reference.kind(), reference.name()])
-        )))
+    pub fn shard(shard: usize) -> Self {
+        Self(format!("binding-index:{shard}"))
     }
-    pub fn all_bindings() -> Self {
-        Self("all-bindings".into())
+    fn bucket(tenant: &str, template: &str, alias: &str, bucket: usize) -> Self {
+        Self(format!(
+            "binding-bucket:{}:{bucket}",
+            adx_agent_core::encode_key(&[tenant, template, alias])
+        ))
     }
     pub(crate) fn snapshot_preparations() -> Self {
         Self("pending-snapshot-preparations".into())
@@ -73,7 +69,6 @@ impl Key {
                 | "template-sequence"
                 | "binding"
                 | "binding-launch"
-                | "binding-rollout"
                 | "alias"
                 | "binding-history"
                 | "snapshot-preparation"
@@ -84,25 +79,10 @@ impl Key {
         {
             return Err(Error::Invalid("invalid record key".into()));
         }
-        let mut indexes = Vec::new();
-        if kind == "snapshot-preparation" {
-            indexes.push(Index::snapshot_preparations());
-        }
-        if kind == "binding" {
-            indexes.push(Index::all_bindings());
-            if parts.len() == 5 {
-                let reference = match parts[2] {
-                    "version" => adx_agent_core::TemplateRef::Version(parts[3].into()),
-                    "alias" => adx_agent_core::TemplateRef::Alias(parts[3].into()),
-                    _ => return Err(Error::Invalid("invalid Binding template reference".into())),
-                };
-                indexes.push(Index::bindings(parts[0], parts[1], &reference)?);
-            }
-        }
-        Ok(Self(
-            format!("{kind}:{}", adx_agent_core::encode_key(parts)),
-            indexes,
-        ))
+        Ok(Self(format!(
+            "{kind}:{}",
+            adx_agent_core::encode_key(parts)
+        )))
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -134,12 +114,15 @@ impl Revision {
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub revision: Revision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_revision: Option<Revision>,
     pub value: Value,
 }
 impl Record {
     pub fn new<T: Serialize>(value: &T) -> Result<Self> {
         Ok(Self {
             revision: Revision::new(),
+            previous_revision: None,
             value: serde_json::to_value(value).map_err(|e| Error::Invalid(e.to_string()))?,
         })
     }
@@ -166,6 +149,7 @@ pub struct Transaction {
     checks: Vec<Check>,
     puts: Vec<Put>,
     deletes: Vec<Key>,
+    indexes: Vec<indexes::Mutation>,
 }
 impl Transaction {
     pub fn new(checks: Vec<Check>, puts: Vec<Put>) -> Result<Self> {
@@ -206,7 +190,15 @@ impl Transaction {
                 ));
             }
         }
+        let indexes = puts
+            .iter()
+            .map(|p| (&p.key, true))
+            .chain(deletes.iter().map(|key| (key, false)))
+            .filter(|(key, _)| key.as_str().starts_with("snapshot-preparation:"))
+            .map(|(key, add)| indexes::Mutation::ordered(Index::snapshot_preparations(), key, add))
+            .collect();
         Ok(Self {
+            indexes,
             checks,
             puts,
             deletes,
@@ -214,9 +206,76 @@ impl Transaction {
     }
 }
 
+/// Background scan results. Invalid entries still count toward the cursor.
+pub struct IndexScanPage {
+    pub records: Vec<(String, Record)>,
+    pub next: Option<Vec<u8>>,
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
     async fn get(&self, key: &Key) -> Result<Option<Record>>;
+    /// Read a scoped range in shard order. Redis batches sparse shards.
+    async fn binding_page(
+        &self,
+        range: &BindingRange,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(usize, String, Record)>> {
+        let mut rows = Vec::new();
+        for shard in range.shards.clone() {
+            let mut cursor = if shard == range.shards.start {
+                after.map(str::to_owned)
+            } else {
+                None
+            };
+            loop {
+                let page = self
+                    .page(&Index::shard(shard), cursor.as_deref(), limit)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                let mut done = false;
+                for (key, record) in page {
+                    if key >= range.end {
+                        done = true;
+                        break;
+                    }
+                    cursor = Some(key.clone());
+                    if key >= range.start {
+                        rows.push((shard, key, record));
+                    }
+                    if rows.len() == limit {
+                        return Ok(rows);
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
+    }
+    /// Scan a page of an index in its native ordering. The cursor is opaque.
+    async fn scan_index_page(
+        &self,
+        index: &Index,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<IndexScanPage> {
+        let after = after
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|_| Error::Invalid("invalid index scan cursor".into()))?;
+        let records = self.page(index, after, limit).await?;
+        let next = if records.len() == limit {
+            records.last().map(|(key, _)| key.as_bytes().to_vec())
+        } else {
+            None
+        };
+        Ok(IndexScanPage { records, next })
+    }
     /// False means a definite conflict with no writes. Errors may mean unknown outcome.
     async fn commit(&self, transaction: &Transaction) -> Result<bool>;
     /// Exclusive lexicographic cursor. Reads at most `limit` records from one index.

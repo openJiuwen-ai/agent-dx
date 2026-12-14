@@ -319,18 +319,6 @@ pub fn pause_operation_id(tenant: &str, id: &str) -> Result<String, EnvironmentE
     Ok(format!("pause-activator-{:x}", Sha256::digest(identity)))
 }
 
-pub(crate) fn pause_attempt_operation_id(
-    tenant: &str,
-    id: &str,
-    attempt: Option<u8>,
-) -> Result<String, EnvironmentError> {
-    let id = pause_operation_id(tenant, id)?;
-    Ok(match attempt {
-        Some(attempt) => format!("{id}-a{attempt}"),
-        None => id,
-    })
-}
-
 /// Time after capture for checkpoint and Paused publication to settle.
 pub(crate) const PAUSE_PUBLICATION_GRACE_SECONDS: u64 = 15;
 

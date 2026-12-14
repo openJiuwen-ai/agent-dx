@@ -13,8 +13,8 @@ if ARGV[1] == 'list' then
   local result = {}
   for _, id in ipairs(ids) do
     local record = redis.call('HGET', KEYS[2], id)
-    if not record then return redis.error_reply('missing registry member') end
-    table.insert(result, record)
+    table.insert(result, id)
+    table.insert(result, record or '')
   end
   return result
 end
@@ -129,22 +129,28 @@ impl RedisRegistry {
     /// Return only unexpired members with their condition. An empty successful
     /// snapshot is authoritative.
     pub async fn members(&self) -> Result<Vec<Member>> {
-        let values: Vec<String> = self.store.execute(self.command("list"), false).await?;
-        values
-            .into_iter()
-            .map(|value| {
-                let registration: Registration = serde_json::from_str(&value)
-                    .map_err(|_| Error::Corrupt("invalid Activator registration".into()))?;
-                registration
-                    .endpoint
-                    .validate(true)
-                    .map_err(Error::Corrupt)?;
-                Ok(Member {
-                    endpoint: registration.endpoint,
-                    condition: registration.condition,
-                })
-            })
-            .collect()
+        let values: Vec<(Vec<u8>, Vec<u8>)> =
+            self.store.execute(self.command("list"), false).await?;
+        let mut members = Vec::with_capacity(values.len());
+        for (id, value) in values {
+            let Ok(registration) = serde_json::from_slice::<Registration>(&value) else {
+                tracing::warn!("Skipping missing or malformed Activator registration");
+                continue;
+            };
+            if registration.endpoint.id.as_bytes() != id
+                || registration.endpoint.validate(true).is_err()
+                || registration.incarnation.is_empty()
+                || registration.incarnation.len() > 128
+            {
+                tracing::warn!("Skipping invalid Activator registration endpoint");
+                continue;
+            }
+            members.push(Member {
+                endpoint: registration.endpoint,
+                condition: registration.condition,
+            });
+        }
+        Ok(members)
     }
 
     /// Best-effort notification that this member's registration changed. Called

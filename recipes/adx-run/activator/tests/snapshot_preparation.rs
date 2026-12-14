@@ -61,9 +61,8 @@ impl Repository for DigitalMateRepository {
         after: Option<&str>,
         limit: usize,
     ) -> adx_agent_store::Result<Vec<(String, Record)>> {
-        assert_ne!(
-            index,
-            &Index::all_bindings(),
+        assert!(
+            !(0..adx_agent_core::alias::SHARDS).any(|n| index == &Index::shard(n)),
             "subject binding must not scan Binding records"
         );
         self.inner.page(index, after, limit).await
@@ -653,9 +652,9 @@ async fn transient_preparation_error_retries_until_its_persisted_deadline() {
         Some(SnapshotPreparation::Pending)
     ));
 
-    let mut jobs = state.preparation_jobs(None).await.unwrap();
+    let (mut jobs, _) = state.preparation_jobs(None).await.unwrap();
     assert_eq!(jobs.len(), 1);
-    let (_, mut job) = jobs.pop().unwrap();
+    let mut job = jobs.pop().unwrap();
     let key = Key::new(
         "snapshot-preparation",
         &["tenant", "digitalmate", &pending.version],
@@ -683,7 +682,7 @@ async fn transient_preparation_error_retries_until_its_persisted_deadline() {
 
     let restarted = Activator::new(state.clone(), platform.clone());
     restarted.reconcile_snapshot_preparations().await.unwrap();
-    assert_eq!(state.preparation_jobs(None).await.unwrap().len(), 1);
+    assert_eq!(state.preparation_jobs(None).await.unwrap().0.len(), 1);
     assert!(matches!(
         restarted.template("tenant", "digitalmate", &pending.version).await.unwrap().snapshot_preparation,
         Some(SnapshotPreparation::Failed { reason }) if reason.contains("deadline")
@@ -702,7 +701,7 @@ async fn transient_preparation_error_retries_until_its_persisted_deadline() {
     platform
         .unknown_reference_response
         .store(false, Ordering::Relaxed);
-    assert_eq!(state.preparation_jobs(None).await.unwrap().len(), 1);
+    assert_eq!(state.preparation_jobs(None).await.unwrap().0.len(), 1);
     restarted.reconcile_snapshot_preparations().await.unwrap();
     let jobs = platform.calls.lock().await;
     assert_eq!(jobs.len(), 3);
@@ -712,7 +711,7 @@ async fn transient_preparation_error_retries_until_its_persisted_deadline() {
         .lock()
         .await
         .contains(&SnapshotChange::Retire));
-    assert!(state.preparation_jobs(None).await.unwrap().is_empty());
+    assert!(state.preparation_jobs(None).await.unwrap().0.is_empty());
     assert!(matches!(
         restarted.template("tenant", "digitalmate", &pending.version).await.unwrap().snapshot_preparation,
         Some(SnapshotPreparation::Failed { reason }) if reason.contains("deadline")
@@ -788,6 +787,7 @@ async fn digitalmate_first_binding(inner: Arc<dyn Repository>) {
     let mut aliases = Vec::new();
     for binding in &scopes {
         let alias = AliasConfig {
+            rules: Vec::new(),
             tenant: binding.tenant.clone(),
             template: binding.template.clone(),
             alias: binding.template_ref.name().into(),
@@ -1002,7 +1002,7 @@ async fn version_two_preparation_keeps_protection_without_new_golden_allocations
     let platform = Arc::new(Platform::default());
     let activator = Activator::new(state.clone(), platform.clone());
     let published = activator.publish("tenant", &draft(true)).await.unwrap();
-    let (_, mut job) = state.preparation_jobs(None).await.unwrap().pop().unwrap();
+    let mut job = state.preparation_jobs(None).await.unwrap().0.pop().unwrap();
     // Reproduce the durable job written before the phase-free contract upgrade.
     job.recipe.handoff_contract_version = "2".into();
     job.recipe.restore_profile_digest = version_two_digest(&published);
@@ -1251,6 +1251,7 @@ async fn alias_upgrade_uses_the_selected_versions_golden_and_keeps_the_workspace
         }));
     activator.reconcile_snapshot_preparations().await.unwrap();
     let mut alias = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "digitalmate".into(),
         alias: "production".into(),
@@ -1544,4 +1545,71 @@ async fn deleted_binding_cannot_retry_a_fenced_delayed_admission() {
         1
     );
     assert!(platform.creations.lock().await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable ADX_TEST_REDIS_URL"]
+async fn golden_queue_continues_after_a_full_page_of_corrupt_members() {
+    let url = std::env::var("ADX_TEST_REDIS_URL").unwrap();
+    let namespace = format!("bad-golden-jobs-{}", uuid::Uuid::new_v4());
+    let repo = RedisRepository::connect(&url, &namespace, std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
+    let state = AgentState::new(Arc::new(repo));
+    let platform = Arc::new(Platform::default());
+    let activator = Activator::new(state.clone(), platform.clone());
+    activator.publish("tenant", &draft(true)).await.unwrap();
+    let job = state.preparation_jobs(None).await.unwrap().0.pop().unwrap();
+    let mut redis = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut pipeline = redis::pipe();
+    let index = format!("adx:v2:{namespace}:pending-snapshot-preparations");
+    // Sort an entire page of bad rows before the genuine job's hex-encoded key.
+    for i in 0..64 {
+        let mut key = format!("adx:v2:{namespace}:snapshot-preparation:00{i:03}").into_bytes();
+        match i % 5 {
+            0 => {
+                pipeline.cmd("SET").arg(&key).arg("{").ignore();
+            }
+            1 => {
+                pipeline.cmd("SADD").arg(&key).arg("wrong type").ignore();
+            }
+            2 => {
+                pipeline
+                    .cmd("SET")
+                    .arg(&key)
+                    .arg(r#"{"revision":"bad","value":{}}"#)
+                    .ignore();
+            }
+            3 if i != 63 => {
+                let record = Record::new(&job).unwrap();
+                pipeline
+                    .cmd("SET")
+                    .arg(&key)
+                    .arg(serde_json::to_vec(&record).unwrap())
+                    .ignore();
+            }
+            _ if i == 63 => key.push(255),
+            _ => {}
+        }
+        pipeline.cmd("ZADD").arg(&index).arg(0).arg(key).ignore();
+    }
+    pipeline.query_async::<()>(&mut redis).await.unwrap();
+
+    activator.reconcile_snapshot_preparations().await.unwrap();
+
+    let calls = platform.calls.lock().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, job.id);
+    assert_eq!(
+        redis::cmd("ZCARD")
+            .arg(&index)
+            .query_async::<usize>(&mut redis)
+            .await
+            .unwrap(),
+        65
+    );
 }

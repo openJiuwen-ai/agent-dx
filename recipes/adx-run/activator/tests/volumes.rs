@@ -249,6 +249,7 @@ async fn alias_upgrade_preserves_volume_uid_and_releases_only_the_retired_owner(
         .await
         .unwrap();
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "app".into(),
         alias: "production".into(),

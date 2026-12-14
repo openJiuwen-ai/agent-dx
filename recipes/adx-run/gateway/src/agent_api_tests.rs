@@ -1671,7 +1671,9 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
     assert_eq!(first.version, "1");
     assert_eq!(second.version, "2");
     let alias = |version: &str| AliasUpdate {
+        rules_omitted: false,
         config: AliasConfig {
+            rules: Vec::new(),
             tenant: "tenant".into(),
             template: "versions".into(),
             alias: "live".into(),
@@ -1877,7 +1879,27 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
     assert_eq!(response.status(), StatusCode::OK);
     json(response).await;
     let path = "/api/agent/v2/templates/agent/aliases/production";
+    let response = client
+        .send_request(request(
+            "GET",
+            &format!("{path}/bindings"),
+            "tenant",
+            "trace",
+            serde_json::Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    response.collect().await.unwrap();
     let body = serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":1}]});
+    let mut invalid = body.clone();
+    invalid["rules"] = serde_json::json!([{"pattern":"^(alice|alice)$","version":"1"}]);
+    let response = client
+        .send_request(request("PUT", path, "tenant", "trace", invalid))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    response.collect().await.unwrap();
     let response = client
         .send_request(request("PUT", path, "invalid", "trace", body.clone()))
         .await
@@ -1932,6 +1954,68 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
             .versions[0]
             .weight,
         3
+    );
+    let (revision, _) = state
+        .alias("tenant", "agent", "production")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut update = serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":3}],
+        "expected_revision":revision.as_str(),"rules":[{"pattern":"^alice$","version":"1"}]});
+    let response = client
+        .send_request(request("PUT", path, "tenant", "trace", update.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = json(response).await;
+    assert_eq!(saved["effective_buckets"]["1"], 1000);
+    update["expected_revision"] = saved["alias"]["revision"].clone();
+    update.as_object_mut().unwrap().remove("rules");
+    let response = client
+        .send_request(request("PUT", path, "tenant", "trace", update.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    json(response).await;
+    state
+        .create_binding(adx_agent_core::Scope {
+            tenant: "tenant".into(),
+            template: "agent".into(),
+            template_ref: adx_agent_core::TemplateRef::Alias("production".into()),
+            binding_id: "alice".into(),
+        })
+        .await
+        .unwrap();
+    for (suffix, field) in [("/bindings/alice", "rollout"), ("/bindings", "rollouts")] {
+        let response = client
+            .send_request(request(
+                "GET",
+                &format!("{path}{suffix}"),
+                "tenant",
+                "trace",
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let view = json(response).await;
+        let decision = if field == "rollouts" {
+            &view[field][0]
+        } else {
+            &view[field]
+        };
+        assert_eq!(decision["matched_rule"], 1);
+        assert_eq!(decision["target_version"], "1");
+    }
+    update["rules"] = serde_json::json!([]);
+    let response = client
+        .send_request(request("PUT", path, "tenant", "trace", update))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json(response).await["alias"]["config"]["rules"],
+        serde_json::json!([])
     );
     serving.abort();
     connection.abort();

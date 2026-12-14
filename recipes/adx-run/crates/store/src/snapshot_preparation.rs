@@ -51,14 +51,32 @@ fn result_key(tenant: &str, template: &str, version: &str) -> Result<Key> {
 impl AgentState {
     pub async fn preparation_jobs(
         &self,
-        after: Option<&str>,
-    ) -> Result<Vec<(String, PreparationJob)>> {
-        self.store
-            .page(&Index::snapshot_preparations(), after, 64)
-            .await?
+        after: Option<&[u8]>,
+    ) -> Result<(Vec<PreparationJob>, Option<Vec<u8>>)> {
+        let page = self
+            .store
+            .scan_index_page(&Index::snapshot_preparations(), after, 64)
+            .await?;
+        let jobs = page
+            .records
             .into_iter()
-            .map(|(key, record)| Ok((key, record.decode()?)))
-            .collect()
+            .filter_map(|(key, record)| {
+                let job = record.decode::<PreparationJob>().and_then(|job| {
+                    if pending_key(&job)?.as_str() != key {
+                        return Err(Error::Corrupt("Golden preparation job key mismatch".into()));
+                    }
+                    Ok(job)
+                });
+                match job {
+                    Ok(job) => Some(job),
+                    Err(_) => {
+                        tracing::warn!(%key, "Skipping corrupt Golden preparation job");
+                        None
+                    }
+                }
+            })
+            .collect();
+        Ok((jobs, page.next))
     }
 
     pub async fn reserve_recipe_owner(

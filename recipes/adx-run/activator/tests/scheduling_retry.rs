@@ -119,6 +119,7 @@ impl Fixture {
                 .unwrap();
         }
         let mut alias = AliasConfig {
+            rules: Vec::new(),
             tenant: "tenant".into(),
             template: "agent".into(),
             alias: "live".into(),

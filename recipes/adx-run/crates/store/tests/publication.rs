@@ -273,37 +273,3 @@ async fn publication_does_not_replay_an_ambiguous_commit() {
         .unwrap()
         .is_none());
 }
-
-#[tokio::test]
-#[ignore = "requires a disposable ADX_AGENT_TEST_REDIS_URL"]
-async fn redis_old_schema_is_rejected_without_migration() {
-    let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
-    let namespace = format!("old-publication-{}", uuid::Uuid::new_v4());
-    let mut connection = redis::Client::open(url.as_str())
-        .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
-    let key = format!("adx:v2:{namespace}:schema");
-    redis::cmd("SET")
-        .arg(&key)
-        .arg("binding-alias-current-v2")
-        .query_async::<()>(&mut connection)
-        .await
-        .unwrap();
-    assert!(matches!(
-        adx_agent_store::RedisRepository::connect(
-            &url,
-            &namespace,
-            std::time::Duration::from_secs(3)
-        )
-        .await,
-        Err(adx_agent_store::Error::Invalid(_))
-    ));
-    let marker: String = redis::cmd("GET")
-        .arg(&key)
-        .query_async(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(marker, "binding-alias-current-v2");
-}

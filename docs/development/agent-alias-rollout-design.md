@@ -2,15 +2,17 @@
 
 状态：已实现。本文描述当前数字版本、Alias 目标态、AgentBinding 双 Environment 引用和 Activator 后台收敛的实现；管理页面与 Platform 优雅退出不在已完成范围。接口和部署配置分别见 [Agent README](../../recipes/adx-run/README.md) 与 [Activator README](../../recipes/adx-run/activator/README.md)。
 
+分桶算法、定向规则和存量升级见[百万级 Binding 的定向灰度与无状态 Activator 分工](agent-binding-targeted-rollout-design.md)。
+
 ## 1 职责与目标态
 
-Alias 保存最新的完整版本分布。管理端调整权重后，Activator 主动推进现有 Binding 的版本切换，不需要提交发布任务、执行命令或确认切换。当前管理页面尚未提供，配置通过 Ingress 的租户鉴权 API 读写。
+Alias 保存最新的版本分布和有序定向规则。管理端调整规则或权重后，Activator 主动推进现有 Binding 的版本切换，不需要提交发布任务、执行命令或确认切换。当前管理页面尚未提供，配置通过 Ingress 的租户鉴权 API 读写。
 
 | 层 | 已实现职责 |
 | --- | --- |
 | Ingress / Gateway | 公开模板、Alias 和 Binding API；鉴权、逻辑 Binding 身份选择、解析结果校验；HTTP/WS/SSH 及文件转发 |
 | Agent / Activator | 模板发布、Alias 选版、服务协议/端口校验、Binding 持久化；候选准备、current 切换和旧 Env 清理 |
-| Agent Store | Template/AliasConfig/AgentBinding 元数据、revision CAS、引用索引、恢复索引、注册目录和变更订阅 |
+| Agent Store | Template/AliasConfig/AgentBinding 元数据、revision CAS、查询分片、灰度桶、注册目录和变更订阅 |
 | Platform | Environment 创建、调度、运行与暂停恢复、Volume 准入、路由发布和实际删除 |
 
 Activator 通过 API Server 提供的公共 Environment HTTP 接口访问生命周期；用户业务流和文件正文使用共享 Gateway/Relay 数据面，不经过 Activator，也不读取 Platform 私有存储。
@@ -34,7 +36,7 @@ X-ADX-Binding-Id: <binding_id>
 
 ## 3 Alias 配置与稳定选择
 
-AliasConfig 保存 tenant、template、alias、seed 和 versions；存储 revision 放在返回的 AliasSnapshot 外层。示例：
+AliasConfig 保存 tenant、template、alias、seed、versions 和 rules；存储 revision 放在返回的 AliasSnapshot 外层。示例：
 
 ```json
 {
@@ -42,6 +44,7 @@ AliasConfig 保存 tenant、template、alias、seed 和 versions；存储 revisi
   "template": "orbit",
   "alias": "production",
   "seed": "stable",
+  "rules": [{"pattern":"^internal-.*$","version":"2"}],
   "versions": [
     {"version": "1", "weight": 9},
     {"version": "2", "weight": 1}
@@ -51,7 +54,7 @@ AliasConfig 保存 tenant、template、alias、seed 和 versions；存储 revisi
 
 所有版本必须已发布且不能重复。weight 为非负 u64，允许单项为 0；总和必须为正且不能溢出 u64，不要求等于 100 或 10000。各版本的目标比例为 `weight / sum(weights)`。
 
-选择使用 tenant/template/alias/seed/binding_id 的稳定 SHA-256 值，按数字版本排序后映射到累计权重区间。revision 不参与选择；列表重排和权重同比缩放不改变分配。seed 在同一 Alias 生命周期内不可修改，避免意外重新分组。灰度单位是 Binding，不逐请求随机抽样，也不保证实际请求流量与权重精确相等。
+最多 100 条有序规则，仅支持精确、枚举和前缀。第一条命中优先，可定向至零权重版本。其余 ID 使用 tenant/template/alias/seed/binding_id 的稳定 SHA-256 值映射到 1,000 个桶，按数字版本排序后将累计权重比例四舍五入到桶边界。revision 不参与选择；列表重排和权重同比缩放不改变分配。seed 在同一 Alias 生命周期内不可修改，避免意外重新分组。灰度单位是 Binding，不逐请求随机抽样，也不保证实际请求流量与权重精确相等。
 
 公开管理接口为：
 
@@ -60,7 +63,7 @@ AliasConfig 保存 tenant、template、alias、seed 和 versions；存储 revisi
 | 读取 Alias | `GET /api/agent/v2/templates/{template}/aliases/{alias}` |
 | 创建或更新 Alias | `PUT /api/agent/v2/templates/{template}/aliases/{alias}` |
 
-PUT 请求体只包含 seed、versions 和可选 expected_revision。Ingress 从认证确定 tenant，从 URL 确定 template/alias，不允许请求体覆盖身份。创建时 expected_revision 为空，更新必须传上次读取的 revision；并发冲突返回 409，需要重读后编辑。
+PUT 请求体包含 seed、versions 及可选 rules、expected_revision。已有非空规则时必须提供 rules，显式空数组才会清空规则。Ingress 从认证确定 tenant，从 URL 确定 template/alias，不允许请求体覆盖身份。创建时 expected_revision 为空，更新必须传上次读取的 revision；并发冲突返回 409，需要重读后编辑。
 
 内部 `aliases/put` 仅承担 Gateway 到独立 Activator 的服务间 RPC，配置工具不需要直连该端点或 Redis。写入成功表示目标态已持久化，不表示全部 Binding 已完成切换。
 
@@ -110,26 +113,26 @@ HTTP 使用 `/agent/http`，WS 使用 `/agent/ws`；SSH 使用相同 template �
 
 提升候选要求 Platform 观察为 ready Running，或已初始化的 Paused。切换 CAS 同时检查 Binding generation/Active/current/secondary 和最新 Alias revision，防止提升过时目标；切换后失效本地激活缓存，Binding 通知使其他副本失效缓存。
 
-目标连续变化时，先退役不再需要的 secondary，再根据最新目标准备下一候选，不分配第三个槽位。回退通过更新 Alias 权重表达，使用相同状态转换；已标记 retiring 的旧 Env 不会重新提升，需要时准备新的 Env。generation 和已保存初始化参数不随版本切换而变化。
+目标连续变化时，先退役不再需要的 secondary，再根据最新目标准备下一候选，不分配第三个槽位。回退通过更新 Alias 规则和权重表达，使用相同状态转换；已标记 retiring 的旧 Env 不会重新提升，需要时准备新的 Env。generation 和已保存初始化参数不随版本切换而变化。
 
 新 Env 删除或清理只有在 Platform 确认 Deleted 或明确 NotFound 后，才释放其卷关联并清空相应引用。超时、断连或结果未知保留引用，后续沿用同一身份重试。该过程不删除仍被引用的 current，也不因普通进度变化将有效 Env 当作迟到结果清理。
 
 ## 7 事件、成员与恢复
 
-`adx-activator` 配置 registration 后，自动启动成员注册/续租、Redis 订阅及后台收敛；没有单独的 reconciliation 部署开关。省略 registration 时只按请求处理，不具备后台主动升级与成员接管。默认后台并发 8，单次工作期限 60 秒，成员刷新间隔 5 秒，均为内部默认值。
+`adx-activator` 配置 registration 后，自动启动成员注册/续租、Redis 订阅及后台收敛；没有单独的 reconciliation 部署开关。省略 registration 时只按请求处理，不具备后台主动升级与成员接管。默认后台并发 8，默认请求预算 120 秒，成员刷新间隔 5 秒，均为内部默认值。
 
 Redis 使用 Keyspace Notifications，部署需开启 `notify-keyspace-events 'K$g'`，或包含所需事件的更大集合。Activator 检查配置但不自动修改 Redis；使用独立订阅连接，先确认订阅再恢复扫描。通知只负责唤醒，最新持久化状态始终是权威来源，不依赖消息逐条可靠送达。
 
 | 触发 | 读取与处理范围 |
 | --- | --- |
-| Alias 变更 | 分页读取该 tenant/template/alias 的 Binding 引用索引，再按 owner 分工 |
+| Alias 变更 | 按负责分片扫描变化桶或前缀区间，精确及枚举按 ID 点查。增量不连续时补扫该 Alias |
 | Binding 变更 | 失效该 Binding 的本地缓存，仅将该对象交给 owner 入队 |
-| 启动、订阅重连 | 全量恢复扫描持久化 Binding |
-| 成员列表变化、租约过期、缩容 | 重新分配 owner，失效缓存并进行恢复扫描 |
+| 启动、订阅重连 | 后台只恢复当前负责分片，页内跳过已收敛的 Binding |
+| 成员列表变化、租约过期、缩容 | 保留热缓存，停止派发移出分片，只恢复新接管的分片 |
 
-没有周期全量 Binding 扫描、每 Binding 工作租约或全局主节点。成员列表定期刷新，正在处理的对象按结果短暂退避继续推进。订阅恢复期间 readiness 返回 503，Alias 热缓存不作为最新状态使用。
+没有周期全量 Binding 扫描、每 Binding 工作租约或全局主节点。成员列表定期刷新，正在处理的对象按结果短暂退避继续推进。断线期间订阅就绪检查失败。重新订阅并清空旧缓存后即可就绪，无需等待恢复扫描完成。
 
-owner 按完整逻辑 scope 和共同成员集合做 Rendezvous Hash 分配，用于减少多个副本重复触发操作；正确性仍依赖 Redis CAS 和 Platform 幂等。请求也按 scope 做亲和路由到选定 `adx-activator` 实例。
+后台按查询分片号和可选成员集合做 Rendezvous Hash 分配。正确性仍依赖 Redis CAS 和 Platform 幂等。前台按完整 scope 做亲和路由到选定 `adx-activator` 实例。
 
 ## 8 异常与删除意图
 
@@ -139,7 +142,8 @@ owner 按完整逻辑 scope 和共同成员集合做 Rendezvous Hash 分配，�
 | Preparing 候选的模板缺失 | 记录 scope、版本和 EnvID 的错误；CAS 标记 retiring，清理候选 Env/卷关联，确认后清空 secondary，保留 current |
 | 候选清理失败或结果未知 | 保留 retiring 引用继续重试，不把模板 NotFound 当作已完成 |
 | 候选尚未就绪 | 保留 preparing，后续继续核对 |
-| 候选 Failed/Deleted、并发 CAS 冲突 | 返回错误并记录，重试或根据最新目标继续收敛，不强制提升 |
+| 候选 Failed/Deleted 或暂停被拒后确认候选不存在 | 退役并清理候选。同一 generation 和目标版本的重建退避从清理完成起按 5、10、20、40、60 秒递增，60 秒封顶，仅在 Activator 内存中计时 |
+| 并发 CAS 冲突 | 重新读取 Binding 和最新目标后继续收敛 |
 | 用户删除 Binding | 先保存 deleting，清理 current 和 secondary；确认清理后条件删除元数据与索引 |
 | 前台删除失败或结果未知 | 已持久化 deleting 时，owner 接续后台删除；未保存意图时不能认为删除已提交 |
 | 暂时故障、冲突、未知结果 | 默认约 5 秒后重试；尚需下一步时约 1 秒继续 |
