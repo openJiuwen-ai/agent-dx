@@ -43,7 +43,10 @@ async fn http_adxlet_upgrade_stages_into_shared_cache_and_keeps_status_responsiv
             .await
             .unwrap();
         started.send(()).unwrap();
-        stream.read_to_end(&mut Vec::new()).await.unwrap();
+        // Cancelling a partial download can close the socket with FIN or RST.
+        if let Err(error) = stream.read_to_end(&mut Vec::new()).await {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
     });
     fixture.apply().await;
     tokio::time::timeout(Duration::from_secs(2), downloading)
