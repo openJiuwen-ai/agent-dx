@@ -2048,3 +2048,41 @@ async fn quota_termination_never_schedules_a_restart() {
         1
     );
 }
+
+#[tokio::test]
+async fn failed_local_create_returns_the_card_and_late_release_cannot_take_it_back() {
+    use adx_core::scheduling::{Device, DeviceKind, DeviceRequest};
+    let deps = Dependencies::new(false);
+    let manager = node(&deps);
+    manager
+        .update_devices(
+            vec![Device {
+                id: 0,
+                model: "gpu".into(),
+                kind: DeviceKind::Gpu,
+                healthy: true,
+            }],
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    let mut request = spec("failed");
+    request.scheduling.devices.push(DeviceRequest {
+        kind: DeviceKind::Gpu,
+        model: None,
+        count: 1,
+    });
+    let hold = manager.reserve_local(&request).unwrap();
+    let mut owner = assignment(&request.id);
+    owner.devices.clone_from(&hold.devices);
+    let handle = manager.environment(request.clone(), owner).unwrap();
+    *deps.fail_at.lock().unwrap() = Some("ready".into());
+    assert!(handle.create().await.is_err());
+    assert_eq!(manager.used(), Resources::default());
+    request.id = "replacement".into();
+    let next = manager.reserve_local(&request).unwrap();
+    assert_eq!(next.devices, hold.devices);
+    manager.release_local("failed", &hold).unwrap();
+    assert_eq!(manager.used(), resources());
+    manager.release_local(&request.id, &next).unwrap();
+    assert_eq!(manager.used(), Resources::default());
+}

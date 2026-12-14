@@ -552,22 +552,25 @@ impl Admission {
         if !spec.scheduling.devices.is_empty() && self.devices_valid_until.is_none() {
             return Err(Error::NoCapacity);
         }
-        let mut scalar = self.ledger.clone();
-        let mut devices = self.devices.clone();
-        scalar.reserve(id, spec.resources)?;
-        devices.reserve(id, &spec.scheduling.devices, &assignment.devices)?;
-        self.ledger = scalar;
-        self.devices = devices;
-        Ok(())
+        self.ledger.reserve_with_devices(
+            &mut self.devices,
+            id,
+            spec.resources,
+            &spec.scheduling.devices,
+            &assignment.devices,
+        )
     }
     fn release(&mut self, id: &str) -> Result<()> {
-        let mut scalar = self.ledger.clone();
-        let mut devices = self.devices.clone();
-        scalar.release(id)?;
-        devices.release(id)?;
-        self.ledger = scalar;
-        self.devices = devices;
-        Ok(())
+        self.ledger.release_with_devices(&mut self.devices, id)
+    }
+
+    fn restore(&mut self, id: &str, record: &EnvironmentRecord) -> Result<()> {
+        self.ledger.restore_with_devices(
+            &mut self.devices,
+            id,
+            record.spec.resources,
+            &record.assignment.devices,
+        )
     }
 }
 

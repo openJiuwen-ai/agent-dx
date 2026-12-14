@@ -792,3 +792,6 @@ async fn failed_live_comparison_retries_selected_ids_without_a_new_version() {
     let state = n.live_reconciliation.lock().await;
     assert_eq!(state.received, state.applied);
 }
+
+#[path = "ledger_tests.rs"]
+mod ledger_tests;

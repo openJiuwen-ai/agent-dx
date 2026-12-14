@@ -60,18 +60,11 @@ impl Adxlet {
     }
 
     fn restore_execution(&self, record: &EnvironmentRecord, runtime_id: &str) -> Result<()> {
-        let mut admission = self
-            .services
+        self.services
             .admission
             .lock()
-            .expect("shared state lock poisoned");
-        let mut ledger = admission.ledger.clone();
-        let mut devices = admission.devices.clone();
-        ledger.restore(runtime_id, record.spec.resources)?;
-        devices.restore(runtime_id, &record.assignment.devices)?;
-        admission.ledger = ledger;
-        admission.devices = devices;
-        Ok(())
+            .expect("shared state lock poisoned")
+            .restore(runtime_id, record)
     }
 
     /// Called only with a Coordinator-authorized, unreferenced deletion record.
