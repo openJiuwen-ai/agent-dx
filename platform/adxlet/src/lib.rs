@@ -160,6 +160,18 @@ pub trait RuntimeDriver: Send + Sync {
     fn bootstrap_inventory(&self) -> Result<BootstrapInventory> {
         Ok(Default::default())
     }
+    /// Measure inventory and the optional execution in the same live probe.
+    fn inspect_recovery(
+        &self,
+        spec: Option<&EnvironmentSpec>,
+    ) -> Result<(BootstrapInventory, BTreeMap<String, String>)> {
+        let inventory = self.bootstrap_inventory()?;
+        let profile = spec
+            .map(|spec| self.recovery_profile(spec))
+            .transpose()?
+            .unwrap_or_default();
+        Ok((inventory, profile))
+    }
     /// Unknown or non-local defaults cannot establish cross-node rootfs compatibility.
     fn runtime_rootfs_identity(&self) -> Option<RuntimeRootfsIdentity> {
         None

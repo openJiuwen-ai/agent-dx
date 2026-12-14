@@ -117,3 +117,38 @@ async fn upgrade_pause_idle_race_reopens_without_aborting_another_checkpoint() {
         .iter()
         .any(|event| event == "abort" || event == "checkpoint"));
 }
+
+#[tokio::test]
+async fn upgrade_measurement_deadline_leaves_source_serving() {
+    let (temp, backend, _node, handle, mut request) = planned_fixture().await;
+    request.timeout_seconds = 1;
+    *backend.recovery_measurement_delay.lock().unwrap() = Duration::from_millis(1400);
+    let before = handle.sync().await.unwrap().record;
+    let store_entries = std::fs::read_dir(temp.path()).unwrap().count();
+    let pausing = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.pause(request).await }
+    });
+    backend.measurement_entered.notified().await;
+    // This test uses the single-thread executor; it must still schedule during hashing.
+    assert!(!backend
+        .measurement_finished
+        .load(std::sync::atomic::Ordering::Acquire));
+    let error = pausing.await.unwrap().unwrap_err();
+    assert!(matches!(error, Error::Unavailable(message) if message.contains("measurement")));
+    let after = handle.sync().await.unwrap().record;
+    assert_eq!(after, before);
+    assert_eq!(
+        std::fs::read_dir(temp.path()).unwrap().count(),
+        store_entries
+    );
+    assert_eq!(after.state, EnvironmentState::Running);
+    assert!(backend.running.lock().unwrap().contains(&after.runtime.id));
+    assert!(backend.prepare_ids.lock().unwrap().is_empty());
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e.as_str(), "quiesce" | "retire" | "abort" | "checkpoint")));
+}

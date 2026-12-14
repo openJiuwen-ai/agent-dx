@@ -337,18 +337,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
             // An execution-specific probe always propagates the failure to its migration.
             if spec.is_some() || supported.is_ok() {
                 supported.map_err(status)?;
-                let (inventory, profile) = tokio::task::spawn_blocking(move || {
-                    let inventory = runtime.bootstrap_inventory()?;
-                    let profile = spec
-                        .as_ref()
-                        .map(|spec| runtime.recovery_profile(spec))
-                        .transpose()?
-                        .unwrap_or_default();
-                    Ok::<_, adx_core::Error>((inventory, profile))
-                })
-                .await
-                .map_err(|_| Status::unavailable("node measurement interrupted"))?
-                .map_err(status)?;
+                let (inventory, profile) =
+                    tokio::task::spawn_blocking(move || runtime.inspect_recovery(spec.as_ref()))
+                        .await
+                        .map_err(|_| Status::unavailable("node measurement interrupted"))?
+                        .map_err(status)?;
                 if !inventory.runsc.is_empty() {
                     actual.runtime_bootstrap_sha256 = inventory.current;
                     actual.bootstrap_artifacts = inventory.artifacts;

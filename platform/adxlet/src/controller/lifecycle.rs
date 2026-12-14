@@ -35,7 +35,30 @@ impl From<Error> for ResumeFailure {
     }
 }
 
+struct PauseAdmission {
+    deadline: tokio::time::Instant,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    idle_revision: Option<u64>,
+    recovery_profile: std::collections::BTreeMap<String, String>,
+}
+
 impl Controller {
+    // Keep a timed-out measurement's slot until its blocking file reads finish.
+    pub(super) async fn measure_recovery_profile<T: Send + 'static>(
+        &self,
+        guard: T,
+    ) -> Result<(std::collections::BTreeMap<String, String>, T)> {
+        let runtime = self.services.runtime.clone();
+        let spec = self.record.spec.clone();
+        tokio::task::spawn_blocking(move || {
+            runtime
+                .recovery_profile(&spec)
+                .map(|profile| (profile, guard))
+        })
+        .await
+        .map_err(|_| Error::Unavailable("recovery measurement interrupted".into()))?
+    }
+
     pub(super) async fn auto_pause(
         &mut self,
         request: PauseRequest,
@@ -43,7 +66,9 @@ impl Controller {
         demand: u64,
         origin: super::PauseOrigin,
     ) -> Result<()> {
-        let admission = self.checkpoint_admission(request.timeout_seconds).await?;
+        let admission = self
+            .checkpoint_admission(request.timeout_seconds, false)
+            .await?;
         if !self
             .services
             .routes
@@ -323,7 +348,7 @@ impl Controller {
     async fn pause_with_admission(
         &mut self,
         request: PauseRequest,
-        admission: Option<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)>,
+        admission: Option<PauseAdmission>,
     ) -> Result<OperationResult> {
         let intent = self.pause_intent();
         let services = self.services.clone();
@@ -340,7 +365,7 @@ impl Controller {
     async fn pause_inner(
         &mut self,
         request: PauseRequest,
-        admission: Option<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)>,
+        admission: Option<PauseAdmission>,
     ) -> Result<OperationResult> {
         if request.operation_id.starts_with("task:") {
             self.services.upgrade.management_grant(
@@ -362,25 +387,15 @@ impl Controller {
         }
         let execution = self.services.execution(&self.record, "pause").await?;
         request.retention.validate()?;
-        let (deadline, permit) = match admission {
-            Some(admission) => admission,
-            None => self.checkpoint_admission(request.timeout_seconds).await?,
-        };
         let planned = request.operation_id.starts_with("task:");
-        let idle_revision = if planned {
-            match self.wait_upgrade_idle(deadline).await {
-                Ok(revision) => Some(revision),
-                Err(error) => {
-                    self.services.reopen_route(&self.record).await?;
-                    return Err(error);
-                }
+        let admission = match admission {
+            Some(admission) => admission,
+            None => {
+                self.checkpoint_admission(request.timeout_seconds, planned)
+                    .await?
             }
-        } else {
-            None
         };
-        let result =
-            Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await;
-        drop(permit);
+        let result = Box::pin(self.pause_checkpoint(request, &execution, admission)).await;
         let result = match result {
             Ok(Some(result)) => Ok(result),
             Ok(None) => Box::pin(self.publish_paused_checkpoint()).await,
@@ -395,39 +410,83 @@ impl Controller {
     async fn checkpoint_admission(
         &self,
         timeout_seconds: u64,
-    ) -> Result<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)> {
+        planned: bool,
+    ) -> Result<PauseAdmission> {
         if !(1..=3600).contains(&timeout_seconds) {
             return Err(Error::Invalid(
                 "positive checkpoint TTL and timeout (at most 3600 seconds) required".into(),
             ));
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
-        let permit = tokio::time::timeout_at(
+        let mut permit = tokio::time::timeout_at(
             deadline,
             self.services.checkpoint_slots.clone().acquire_owned(),
         )
         .await
         .map_err(|_| Error::Unavailable("pause timed out waiting for a checkpoint slot".into()))?
         .map_err(|_| Error::Unavailable("checkpoint admission is closed".into()))?;
-        Ok((deadline, permit))
+        loop {
+            let idle = if planned {
+                Some(self.wait_upgrade_idle(deadline).await?)
+            } else {
+                None
+            };
+            let (recovery_profile, returned_permit) = tokio::time::timeout_at(deadline, async {
+                self.services
+                    .runtime
+                    .checkpoint_supported(&self.record.spec.runtime_class)
+                    .await?;
+                self.measure_recovery_profile(permit).await
+            })
+            .await
+            .map_err(|_| Error::Unavailable("pause recovery measurement timed out".into()))??;
+            permit = returned_permit;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Unavailable(
+                    "pause recovery measurement timed out".into(),
+                ));
+            }
+            let idle_revision = if let Some((session, revision, runtime_revision)) = idle {
+                let quiesce = self
+                    .services
+                    .routes
+                    .quiesce(&self.record, &session, revision);
+                match tokio::time::timeout_at(deadline, quiesce)
+                    .await
+                    .map_err(|_| Error::Unavailable("upgrade quiesce timed out".into()))
+                    .and_then(|result| result)
+                {
+                    Ok(true) => Some(runtime_revision),
+                    Ok(false) => continue,
+                    Err(error) => {
+                        self.services.reopen_route(&self.record).await?;
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
+            return Ok(PauseAdmission {
+                deadline,
+                permit,
+                recovery_profile,
+                idle_revision,
+            });
+        }
     }
 
-    async fn wait_upgrade_idle(&mut self, deadline: tokio::time::Instant) -> Result<u64> {
+    async fn wait_upgrade_idle(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(String, u64, u64)> {
         tokio::time::timeout_at(deadline, async {
             loop {
                 let (runtime_revision, requests) =
                     self.services.readiness.activity(&self.record).await?;
                 let (session, revision, streams) =
                     self.services.routes.activity(&self.record).await?;
-                if requests == 0
-                    && streams == 0
-                    && self
-                        .services
-                        .routes
-                        .quiesce(&self.record, &session, revision)
-                        .await?
-                {
-                    return Ok(runtime_revision);
+                if requests == 0 && streams == 0 {
+                    return Ok((session, revision, runtime_revision));
                 }
                 // Observe without closing admission: long-running clients and
                 // reusable CONNECTs must not block unrelated new requests.
@@ -444,15 +503,19 @@ impl Controller {
         &mut self,
         request: PauseRequest,
         execution: &ExecutionLease,
-        deadline: tokio::time::Instant,
-        idle_revision: Option<u64>,
+        admission: PauseAdmission,
     ) -> Result<Option<OperationResult>> {
+        let PauseAdmission {
+            deadline,
+            permit: _permit,
+            idle_revision,
+            recovery_profile,
+        } = admission;
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Unavailable(
                 "pause deadline exceeded before capture".into(),
             ));
         }
-        let recovery_profile = self.services.runtime.recovery_profile(&self.record.spec)?;
         let expires_at = request.retention.expires_at(now()?)?;
         let services = self
             .services
@@ -469,10 +532,6 @@ impl Controller {
             .storage;
         let storage = request.resolve_storage(spec_storage)?;
         services.store.validate_policy(storage)?;
-        self.services
-            .runtime
-            .checkpoint_supported(&self.record.spec.runtime_class)
-            .await?;
         let staged = self
             .capture_directory(
                 services.store.as_ref(),
@@ -481,6 +540,13 @@ impl Controller {
                 LifecycleKind::Pause,
             )
             .await?;
+        if tokio::time::Instant::now() >= deadline {
+            services.store.discard_staged(&staged).await?;
+            self.capture_preparation = None;
+            return Err(Error::Unavailable(
+                "pause deadline exceeded before preparation".into(),
+            ));
+        }
         // Preparation errors can be ambiguous: abort is valid only before the backend call.
         let idle_revision =
             idle_revision.or_else(|| self.auto_pause_guard.as_ref().map(|guard| guard.stamp.2));
@@ -585,20 +651,21 @@ impl Controller {
         }
         self.capture_preparation = None;
         self.transition(Event::Pause)?;
-        let retired = self
-            .services
-            .routes
-            .retire(&self.record)
-            .await
-            .and_then(|()| {
-                if tokio::time::Instant::now() >= deadline {
-                    Err(Error::Unavailable(
-                        "pause deadline exceeded before checkpoint".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            });
+        let check_deadline = || {
+            if tokio::time::Instant::now() >= deadline {
+                Err(Error::Unavailable(
+                    "pause deadline exceeded before checkpoint".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let retired = async {
+            check_deadline()?;
+            self.services.routes.retire(&self.record).await?;
+            check_deadline()
+        }
+        .await;
         if let Err(error) = retired {
             let abort = services
                 .cooperation
@@ -1018,7 +1085,7 @@ impl Controller {
                 && origin.ownership_generation != self.record.assignment.generation
         });
         if transferred || !cp.recovery_profile.is_empty() {
-            let mut observed = self.services.runtime.recovery_profile(&self.record.spec)?;
+            let (mut observed, ()) = self.measure_recovery_profile(()).await?;
             let key = adx_core::checkpoint::RECOVERY_BOOTSTRAP_SHA256;
             // Old same-source captures already measured the exact mounted EROFS as rootfs.
             if !cp.recovery_profile.contains_key(key)

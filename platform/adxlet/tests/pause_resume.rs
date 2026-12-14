@@ -67,6 +67,9 @@ struct Backend {
     activity: Mutex<Option<(u64, u64)>>,
     proxy_activity: Mutex<(u64, u64, bool)>,
     idle_race: Mutex<bool>,
+    recovery_measurement_delay: Mutex<Duration>,
+    measurement_entered: tokio::sync::Notify,
+    measurement_finished: std::sync::atomic::AtomicBool,
     recovery_profile: Mutex<Option<BTreeMap<String, String>>>,
     fail_prepare: Mutex<bool>,
     fail_abort: Mutex<bool>,
@@ -97,6 +100,13 @@ impl Backend {
 #[async_trait]
 impl RuntimeDriver for Backend {
     fn recovery_profile(&self, _: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+        let delay = *self.recovery_measurement_delay.lock().unwrap();
+        if !delay.is_zero() {
+            self.measurement_entered.notify_one();
+            std::thread::sleep(delay);
+            self.measurement_finished
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         Ok(self
             .recovery_profile
             .lock()
@@ -419,6 +429,7 @@ impl Routes for Backend {
         if session != "proxy" || revision != activity.0 + 1 || activity.1 != 0 {
             return Ok(false);
         }
+        self.event("quiesce");
         activity.2 = true;
         if std::mem::take(&mut *self.idle_race.lock().unwrap()) {
             let mut runtime = self.activity.lock().unwrap();

@@ -98,6 +98,24 @@ impl RuntimeDriver for RuntimeRouter {
             .map(Option::unwrap_or_default)
     }
 
+    fn inspect_recovery(
+        &self,
+        spec: Option<&EnvironmentSpec>,
+    ) -> Result<(
+        crate::BootstrapInventory,
+        std::collections::BTreeMap<String, String>,
+    )> {
+        match spec {
+            Some(spec) if matches!(spec.runtime_class.as_str(), "supervisor" | "conch") => {
+                Ok((self.bootstrap_inventory()?, self.recovery_profile(spec)?))
+            }
+            Some(spec) => self
+                .class(&spec.runtime_class)?
+                .inspect_recovery(Some(spec)),
+            None => Ok((self.bootstrap_inventory()?, Default::default())),
+        }
+    }
+
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.sandboxd
             .as_ref()

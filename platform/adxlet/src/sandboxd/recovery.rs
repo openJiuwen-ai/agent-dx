@@ -35,18 +35,41 @@ pub(super) fn validate_erofs(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn verify_bootstrap(path: &Path, expected: &str) -> Result<()> {
-    validate_erofs(path)?;
-    if super::file_digest(path)? != expected {
-        return Err(Error::Invalid("bootstrap digest mismatch".into()));
+/// File observations belong to one synchronous probe. A later phase starts a fresh one.
+#[derive(Default)]
+pub(super) struct ArtifactDigests(BTreeMap<PathBuf, String>);
+
+impl ArtifactDigests {
+    pub(super) fn with_root(root: Option<&RuntimeRootfsIdentity>) -> Self {
+        Self(
+            root.into_iter()
+                .map(|r| (PathBuf::from(&r.path), r.sha256.clone()))
+                .collect(),
+        )
     }
-    Ok(())
+
+    pub(super) fn digest(&mut self, path: &Path) -> Result<&str> {
+        use std::collections::btree_map::Entry;
+        Ok(match self.0.entry(path.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(super::file_digest(path)?),
+        })
+    }
+
+    pub(super) fn verify(&mut self, path: &Path, expected: &str) -> Result<()> {
+        validate_erofs(path)?;
+        if self.digest(path)? != expected {
+            return Err(Error::Invalid("bootstrap digest mismatch".into()));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn bootstrap_inventory(
     config: &super::Config,
     rootfs: Option<&RuntimeRootfsIdentity>,
     backend: Option<&BTreeMap<String, String>>,
+    digests: &mut ArtifactDigests,
 ) -> Result<crate::BootstrapInventory> {
     let Some(profile) = config
         .runtime_profile
@@ -57,7 +80,7 @@ pub(super) fn bootstrap_inventory(
     };
     let current = match &profile.bootstrap.sha256 {
         Some(digest) => {
-            verify_bootstrap(Path::new(&profile.bootstrap.root), digest)?;
+            digests.verify(Path::new(&profile.bootstrap.root), digest)?;
             digest.clone()
         }
         None => rootfs
@@ -70,7 +93,7 @@ pub(super) fn bootstrap_inventory(
         if !adx_core::checkpoint::is_sha256(digest) || !path.is_absolute() {
             return Err(Error::Invalid("invalid bootstrap artifact mapping".into()));
         }
-        verify_bootstrap(path, digest)?;
+        digests.verify(path, digest)?;
         inventory.push(digest.clone());
     }
     inventory.sort();
@@ -288,9 +311,13 @@ mod tests {
         let identity = sandboxd::rootfs_identity(config.runtime_profile.as_ref()).unwrap();
         let recovery_profiles =
             profiles(identity.as_ref(), &config.checkpoint_runtime_binaries).unwrap();
-        let published_bootstraps =
-            bootstrap_inventory(&config, identity.as_ref(), recovery_profiles.get("runsc"))
-                .unwrap();
+        let published_bootstraps = bootstrap_inventory(
+            &config,
+            identity.as_ref(),
+            recovery_profiles.get("runsc"),
+            &mut ArtifactDigests::with_root(identity.as_ref()),
+        )
+        .unwrap();
         let driver = Sandboxd {
             client: sandboxd::proto::sandbox_service_client::SandboxServiceClient::new(
                 tonic::transport::Endpoint::from_static("http://localhost").connect_lazy(),
@@ -327,13 +354,17 @@ mod tests {
             driver.recovery_profile(&spec).unwrap()[RECOVERY_BOOTSTRAP_SHA256],
             old_hash
         );
+        let (measured, profile) = driver.inspect_recovery(Some(&spec)).unwrap();
+        assert_eq!(measured, inventory);
+        assert_eq!(profile[RECOVERY_BOOTSTRAP_SHA256], old_hash);
         spec.image = "repo/image:latest".into();
         assert!(driver.recovery_profile(&spec).unwrap().is_empty());
         // Another well-formed EROFS header still cannot satisfy the previous digest.
         std::fs::copy(&active, &old).unwrap();
         assert!(
-            matches!(verify_bootstrap(&old, &old_hash), Err(Error::Invalid(message)) if message.contains("digest mismatch"))
+            matches!(ArtifactDigests::default().verify(&old, &old_hash), Err(Error::Invalid(message)) if message.contains("digest mismatch"))
         );
+        assert!(driver.inspect_recovery(Some(&spec)).is_err());
         assert!(driver.bootstrap_inventory().is_err());
         assert!(sandboxd::start_request(&spec, "demo-1", 1, &[], &driver.config).is_err());
         std::fs::remove_file(&old).unwrap();
@@ -357,6 +388,23 @@ mod tests {
             driver.recovery_profile(&spec).unwrap()[RECOVERY_BOOTSTRAP_SHA256],
             root_hash
         );
+    }
+
+    #[test]
+    fn a_shared_path_still_has_to_match_each_declared_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bootstrap.img");
+        let mut bytes = vec![0; 4096];
+        bytes[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = super::super::file_digest(&path).unwrap();
+        let mut digests = ArtifactDigests::default();
+        digests.verify(&path, &expected).unwrap();
+        assert!(digests.verify(&path, &"0".repeat(64)).is_err());
+        let other = directory.path().join("previous.img");
+        bytes[0] = 1;
+        std::fs::write(&other, bytes).unwrap();
+        assert!(digests.verify(&other, &expected).is_err());
     }
 
     #[test]

@@ -301,6 +301,7 @@ impl Sandboxd {
                     &deployment,
                     identity.as_ref(),
                     profiles.get("runsc"),
+                    &mut recovery::ArtifactDigests::with_root(identity.as_ref()),
                 )?;
                 Ok::<_, Error>((identity, profiles, inventory))
             })
@@ -411,7 +412,8 @@ impl Sandboxd {
             tokio::task::spawn_blocking(move || {
                 if let (Some(profile), Some(root)) = (&spec.runtime_profile, root) {
                     if profile.bootstrap.sha256.is_none() && profile.bootstrap.root == root.path {
-                        recovery::verify_bootstrap(Path::new(&root.path), &root.sha256)?;
+                        recovery::ArtifactDigests::default()
+                            .verify(Path::new(&root.path), &root.sha256)?;
                     }
                 }
                 start_request(&spec, &id, generation, &devices, &config)
@@ -947,7 +949,9 @@ pub(crate) fn build_start_request(
             source: Some(if e.bootstrap.r#type == "image" {
                 proto::mount::Source::ImageUrl(e.bootstrap.image.clone())
             } else {
-                proto::mount::Source::HostPath(trusted_bootstrap_path(e, config)?.to_owned())
+                proto::mount::Source::HostPath(
+                    trusted_bootstrap_path(e, config, &mut Default::default())?.to_owned(),
+                )
             }),
         });
     }
@@ -1143,6 +1147,7 @@ fn deployment_environment_accepts(
 fn trusted_bootstrap_path<'a>(
     requested: &adx_core::runtime_profile::RuntimeProfile,
     config: &'a Config,
+    digests: &mut recovery::ArtifactDigests,
 ) -> Result<&'a str> {
     let deployment = config
         .runtime_profile
@@ -1152,7 +1157,7 @@ fn trusted_bootstrap_path<'a>(
     let digest = requested.bootstrap.sha256.as_deref();
     if active.sha256.as_deref() == digest && requested.bootstrap.root == active.root {
         if let Some(expected) = digest {
-            recovery::verify_bootstrap(Path::new(&active.root), expected)?;
+            digests.verify(Path::new(&active.root), expected)?;
         }
         return Ok(&active.root);
     }
@@ -1160,7 +1165,9 @@ fn trusted_bootstrap_path<'a>(
     let expected = match digest {
         Some(value) => value,
         None if requested.bootstrap.root == deployment.rootfs.path => {
-            legacy = file_digest(Path::new(&deployment.rootfs.path))?;
+            legacy = digests
+                .digest(Path::new(&deployment.rootfs.path))?
+                .to_owned();
             &legacy
         }
         None => return Err(Error::Invalid("unrecognized local bootstrap".into())),
@@ -1176,7 +1183,7 @@ fn trusted_bootstrap_path<'a>(
             "bootstrap digest is not available on this node".into(),
         ));
     };
-    recovery::verify_bootstrap(path, expected)?;
+    digests.verify(path, expected)?;
     path.to_str()
         .ok_or_else(|| Error::Invalid("invalid bootstrap path".into()))
 }
@@ -1505,34 +1512,36 @@ fn runtime_control_peer(config: &Config) -> Result<Option<proto::NetworkEndpoint
     }))
 }
 
-#[async_trait]
-impl RuntimeDriver for Sandboxd {
-    fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
-        let image = adx_core::checkpoint::immutable_oci_rootfs(spec);
-        if ((!spec.image.is_empty() || spec.execution.rootfs.is_some()) && image.is_none())
-            || (spec.runtime_profile.is_some()
-                && !deployment_environment_accepts(
+impl Sandboxd {
+    fn measurable_execution(&self, spec: &EnvironmentSpec) -> bool {
+        self.recovery_profiles.contains_key(&spec.runtime_class)
+            && ((spec.image.is_empty() && spec.execution.rootfs.is_none())
+                || adx_core::checkpoint::immutable_oci_rootfs(spec).is_some())
+            && (spec.runtime_profile.is_none()
+                || deployment_environment_accepts(
                     spec.runtime_profile.as_ref(),
                     self.config.runtime_profile.as_ref(),
                 ))
-        {
-            return Ok(BTreeMap::new());
-        }
+    }
+
+    fn execution_recovery_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        observed: &BTreeMap<String, BTreeMap<String, String>>,
+        digests: &mut recovery::ArtifactDigests,
+    ) -> Result<BTreeMap<String, String>> {
         let Some(published) = self.recovery_profiles.get(&spec.runtime_class) else {
             return Ok(BTreeMap::new());
         };
-        let rootfs = rootfs_identity(self.config.runtime_profile.as_ref())?;
-        let observed =
-            recovery::profiles(rootfs.as_ref(), &self.config.checkpoint_runtime_binaries)?;
         if observed.get(&spec.runtime_class) != Some(published) {
             return Err(Error::Unavailable(
                 "recovery backend or rootfs changed; a new node session is required".into(),
             ));
         }
         let mut profile = published.clone();
-        if let Some(image) = image {
+        if let Some(image) = adx_core::checkpoint::immutable_oci_rootfs(spec) {
             if let Some(runtime) = &spec.runtime_profile {
-                trusted_bootstrap_path(runtime, &self.config)?;
+                trusted_bootstrap_path(runtime, &self.config, digests)?;
                 let digest = runtime
                     .bootstrap
                     .sha256
@@ -1558,12 +1567,40 @@ impl RuntimeDriver for Sandboxd {
         }
         Ok(profile)
     }
+}
 
-    fn bootstrap_inventory(&self) -> Result<crate::BootstrapInventory> {
+#[async_trait]
+impl RuntimeDriver for Sandboxd {
+    fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+        if !self.measurable_execution(spec) {
+            return Ok(Default::default());
+        }
         let root = rootfs_identity(self.config.runtime_profile.as_ref())?;
         let observed = recovery::profiles(root.as_ref(), &self.config.checkpoint_runtime_binaries)?;
-        let inventory =
-            recovery::bootstrap_inventory(&self.config, root.as_ref(), observed.get("runsc"))?;
+        self.execution_recovery_profile(
+            spec,
+            &observed,
+            &mut recovery::ArtifactDigests::with_root(root.as_ref()),
+        )
+    }
+
+    fn bootstrap_inventory(&self) -> Result<crate::BootstrapInventory> {
+        Ok(self.inspect_recovery(None)?.0)
+    }
+
+    fn inspect_recovery(
+        &self,
+        spec: Option<&EnvironmentSpec>,
+    ) -> Result<(crate::BootstrapInventory, BTreeMap<String, String>)> {
+        let root = rootfs_identity(self.config.runtime_profile.as_ref())?;
+        let observed = recovery::profiles(root.as_ref(), &self.config.checkpoint_runtime_binaries)?;
+        let mut digests = recovery::ArtifactDigests::with_root(root.as_ref());
+        let inventory = recovery::bootstrap_inventory(
+            &self.config,
+            root.as_ref(),
+            observed.get("runsc"),
+            &mut digests,
+        )?;
         if root != self.rootfs_identity
             || observed != self.recovery_profiles
             || inventory != self.published_bootstraps
@@ -1572,7 +1609,12 @@ impl RuntimeDriver for Sandboxd {
                 "node recovery artifacts changed since registration",
             ));
         }
-        Ok(inventory)
+        let profile = spec
+            .filter(|spec| self.measurable_execution(spec))
+            .map(|spec| self.execution_recovery_profile(spec, &observed, &mut digests))
+            .transpose()?
+            .unwrap_or_default();
+        Ok((inventory, profile))
     }
 
     async fn sandbox_id(&self, runtime_id: &str) -> Option<String> {
