@@ -80,8 +80,7 @@ impl NodeResources {
         if self.generations.get(id) != Some(&assignment.generation) {
             return Err(Error::Conflict);
         }
-        self.scalar.release(id)?;
-        self.devices.release(id)?;
+        self.scalar.release_with_devices(&mut self.devices, id)?;
         self.generations.remove(id);
         if !assignment.devices.is_empty() {
             self.free_devices = self.devices.available().into();
@@ -429,16 +428,17 @@ impl ShardScheduler {
         if resources.generations.contains_key(&spec.id) {
             return Err(Error::Conflict);
         }
-        let mut scalar = resources.scalar.clone();
-        let mut devices = resources.devices.clone();
-        scalar.restore(&spec.id, spec.resources)?;
-        devices.restore(&spec.id, &assignment.devices)?;
-        resources.scalar = scalar;
-        resources.devices = devices;
-        resources.free_devices = resources.devices.available().into();
+        let NodeResources {
+            scalar, devices, ..
+        } = &mut *resources;
+        scalar.restore_with_devices(devices, &spec.id, spec.resources, &assignment.devices)?;
+        if !assignment.devices.is_empty() {
+            resources.free_devices = resources.devices.available().into();
+        }
         resources
             .generations
             .insert(spec.id.clone(), assignment.generation);
+        drop(resources);
         self.assigned.insert(spec.id.clone(), assignment.clone());
         Ok(())
     }
@@ -467,12 +467,12 @@ impl ShardScheduler {
         let Some(state) = self.nodes.get(node) else {
             return Ok(false);
         };
-        let (available, free_devices, mut cards) = {
+        let (available, free_devices, existing) = {
             let resources = state.resources();
             (
                 resources.scalar.available(),
                 Arc::clone(&resources.free_devices),
-                resources.devices.clone(),
+                resources.devices.held(&spec.id).map(ToOwned::to_owned),
             )
         };
         let prepared = Prepared::new(spec, snapshot);
@@ -492,7 +492,12 @@ impl ShardScheduler {
         )? {
             return Ok(false);
         }
-        match cards.reserve(&spec.id, &spec.scheduling.devices, devices) {
+        match DeviceLedger::check_reservation(
+            &spec.scheduling.devices,
+            devices,
+            existing.as_deref(),
+            &free_devices,
+        ) {
             Ok(()) => Ok(true),
             Err(adx_core::Error::NoCapacity) => Ok(false),
             Err(e) => Err(e),
@@ -779,14 +784,16 @@ impl ShardScheduler {
                 return Err(Error::Conflict);
             }
             let allocations = select_devices(&r.scheduling.devices, &resources.free_devices)?;
-            resources.scalar.reserve(&r.id, r.resources)?;
-            if let Err(e) = resources
-                .devices
-                .reserve(&r.id, &r.scheduling.devices, &allocations)
-            {
-                resources.scalar.release(&r.id).expect("just reserved");
-                return Err(e);
-            }
+            let NodeResources {
+                scalar, devices, ..
+            } = &mut *resources;
+            scalar.reserve_with_devices(
+                devices,
+                &r.id,
+                r.resources,
+                &r.scheduling.devices,
+                &allocations,
+            )?;
             if !allocations.is_empty() {
                 resources.free_devices = resources.devices.available().into();
             }
@@ -1034,3 +1041,6 @@ mod metrics_snapshot_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod ledger_tests;
