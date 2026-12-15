@@ -13,6 +13,45 @@
 - `core.internal_security` 须与 Core 的 `internal_security` 一致。默认 `mtls` 模式在 `service/run-ingress:8443` 使用 Core 的入口证书，并默认连接 `https://apiserver:8888`。`network` 模式在 `service/run-ingress:8080` 提供 HTTP，默认连接 `http://apiserver:8888`，并通过明文连接 Coordinator 和 Relay。
 - 在 `mtls` 模式下，可设置 `secrets.ingress_cert_key` 和 `secrets.ingress_private_key`，以使用 `secrets.core` 中的独立证书和私钥。将 Core 的 `secrets.ingress_der_key` 设为对应的 DER 格式叶证书。确认证书覆盖 Service 主机名，并支持服务端和客户端认证。
 
+## 沙箱出站规则
+
+启用 `sandbox_network.enabled` 后，Activator 在创建 Environment 时合并平台与模板的出站规则。优先级越高，规则越先匹配。已有 Environment 的规则保持不变。
+
+通过 `sandbox_network.priorities` 覆盖下表中的任意字段，取值为 1 到 4294967294 的整数。未指定的字段使用表中默认值。
+
+| 字段 | 规则 | 默认值 |
+| --- | --- | ---: |
+| `platform_allow` | `egress_allow` 中的平台放行，例如 DNS | 400 |
+| `sandbox_deny` | 拒绝访问 `sandbox_cidrs` | 300 |
+| `internal_deny` | 拒绝访问 `internal_cidrs`，例如节点网段 | 300 |
+| `template` | 模板的 `network.egress` 规则 | 200 |
+| `reserved_deny` | 私网及保留地址的兜底拒绝 | 100 |
+| `public_allow` | 开启 `public_egress` 后的 IPv4 兜底放行 | 50 |
+
+下面的 `values.yaml` 片段使用与 [Activator 示例](../../activator/README.md#模板沙箱网络隔离)相同的沙箱、节点和 DNS 地址。请按实际网络替换这些地址。`priorities` 列出了全部默认值，可以整段省略。
+
+```yaml
+sandbox_network:
+  enabled: true
+  sandbox_cidrs: ["10.233.16.0/20"]
+  internal_cidrs: ["192.168.0.0/16"]
+  public_egress: false
+  egress_allow:
+    - {cidr: "10.233.16.1/32", protocol: udp, ports: {first: 53, last: 53}}
+    - {cidr: "10.233.16.1/32", protocol: tcp, ports: {first: 53, last: 53}}
+  priorities:
+    platform_allow: 400
+    sandbox_deny: 300
+    internal_deny: 300
+    template: 200
+    reserved_deny: 100
+    public_allow: 50
+```
+
+在这个示例中，DNS 放行规则优先于沙箱网段拒绝规则。模板可以放行 `10.247.149.23:4000/TCP`，因为模板优先级 200 高于 `10.0.0.0/8` 的兜底拒绝优先级 100。`public_egress` 为 `false`，因此不会生成优先级 50 的公网放行规则。
+
+**升级提示**　从 0.1.2 起，默认模板规则优先于私网及保留地址的兜底拒绝。升级前请检查模板放行范围，将需要隔离的节点和沙箱网段分别列入 `internal_cidrs` 和 `sandbox_cidrs`。`internal_cidrs` 默认为空。当其中的网段与内置保留网段完全相同时，只生成一条拒绝规则，使用 `internal_deny`。
+
 ## 渲染与检查
 
 ```bash

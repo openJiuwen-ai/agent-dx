@@ -110,6 +110,7 @@
     },
     "sandbox_network": {
       "type": "object",
+      "required": ["priorities"],
       "properties": {
         "enabled": {
           "type": "boolean"
@@ -127,6 +128,18 @@
         },
         "egress_allow": {
           "type": "array"
+        },
+        "priorities": {
+          "type": "object",
+          "required": ["platform_allow", "sandbox_deny", "internal_deny", "reserved_deny", "template", "public_allow"],
+          "propertyNames": {
+            "enum": ["platform_allow", "sandbox_deny", "internal_deny", "reserved_deny", "template", "public_allow"]
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967294
+          }
         }
       }
     },
