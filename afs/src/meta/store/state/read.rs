@@ -486,6 +486,23 @@ impl State {
                 },
             });
         }
+        // A lossy rollback can leave the revision number equal to (or even
+        // greater than) an old cursor, so checking only against `revision`
+        // misses the fork. The persisted range is the authority.
+        if let Some(fork) = state
+            .history_forks
+            .iter()
+            .find(|fork| after_revision > fork.from && after_revision <= fork.to)
+        {
+            return Ok(WatchBatch::Compacted {
+                requested_after: after_revision,
+                compacted_to: fork.to,
+                recovery: super::super::RecoveryCursor {
+                    resume_after: state.revision,
+                    reason: super::super::RecoveryReason::HistoryRolledBack,
+                },
+            });
+        }
         // Select against owned bytes before cloning. Binary-search the
         // retained COW vector instead of visiting its old prefix on every poll.
         let start = state.events.after(after_revision);

@@ -9,12 +9,71 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    os::unix::process::ExitStatusExt,
+    os::unix::{fs::MetadataExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+/// One-shot I/O faults for recovery tests. Keyed by path (open) or inode
+/// (existing descriptor) so parallel tests cannot poison each other.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IoOp {
+    Open,
+    Sync,
+    Read,
+}
+
+enum FaultKey {
+    Path(PathBuf),
+    Inode(u64),
+}
+
+struct IoFault {
+    key: FaultKey,
+    op: IoOp,
+    kind: std::io::ErrorKind,
+}
+
+static IO_FAULTS: Mutex<Vec<IoFault>> = Mutex::new(Vec::new());
+
+fn inode(path: &Path) -> u64 {
+    fs::metadata(path)
+        .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
+        .ino()
+}
+
+pub(super) fn inject_open_fault(path: &Path, kind: std::io::ErrorKind) {
+    IO_FAULTS.lock().unwrap().push(IoFault {
+        key: FaultKey::Path(path.to_owned()),
+        op: IoOp::Open,
+        kind,
+    });
+}
+
+pub(super) fn inject_file_fault(path: &Path, op: IoOp, kind: std::io::ErrorKind) {
+    IO_FAULTS.lock().unwrap().push(IoFault {
+        key: FaultKey::Inode(inode(path)),
+        op,
+        kind,
+    });
+}
+
+fn take(predicate: impl Fn(&IoFault) -> bool) -> Option<std::io::ErrorKind> {
+    let mut faults = IO_FAULTS.lock().unwrap();
+    let index = faults.iter().position(predicate)?;
+    Some(faults.remove(index).kind)
+}
+
+pub(super) fn take_open_fault(path: &Path) -> Option<std::io::ErrorKind> {
+    take(|fault| fault.op == IoOp::Open && matches!(&fault.key, FaultKey::Path(key) if key == path))
+}
+
+pub(super) fn take_file_fault(file: &File, op: IoOp) -> Option<std::io::ErrorKind> {
+    let inode = file.metadata().ok()?.ino();
+    take(|fault| fault.op == op && matches!(fault.key, FaultKey::Inode(key) if key == inode))
+}
 
 const CHILD: &str = "AFS_P3_PRIVATE_CRASH_CHILD";
 const POINT: &str = "AFS_P3_PRIVATE_CRASH_POINT";
@@ -386,6 +445,7 @@ fn checkpoint_log_limits() -> LocalLogOptions {
         wal_max_bytes: 128 * 1024,
         segment_bytes: 4608,
         segments_max: 32,
+        ..Default::default()
     }
 }
 

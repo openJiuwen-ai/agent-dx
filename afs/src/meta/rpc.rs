@@ -349,6 +349,9 @@ fn command_from_record(record: RootCommandRecord, revision: StoreRevision) -> Ro
 fn recovery_reason_to_wire(reason: RecoveryReason) -> RootCommandRecoveryReason {
     match reason {
         RecoveryReason::WatchCompacted => RootCommandRecoveryReason::WatchCompacted,
+        // Both mean "your cursor is unusable; rescan authority". The wire enum
+        // stays unchanged so older clients keep resynchronising.
+        RecoveryReason::HistoryRolledBack => RootCommandRecoveryReason::WatchCompacted,
         RecoveryReason::NodeSessionRestarted => RootCommandRecoveryReason::NodeSessionRestarted,
         RecoveryReason::BackendLeaderChanged => RootCommandRecoveryReason::BackendLeaderChanged,
     }

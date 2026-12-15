@@ -184,6 +184,9 @@ pub(super) struct State {
     /// in the business image.
     pub(super) log_cursor: super::journal::LogCursor,
     pub(super) revision: StoreRevision,
+    /// Persisted lossy-rollback boundaries. A watcher whose cursor lies inside
+    /// one of these ranges observed revisions that no longer exist.
+    pub(super) history_forks: Vec<super::journal::HistoryFork>,
     pub(super) entities: SharedMap<MetaKey, VersionedEntity>,
     pub(super) requests: SharedMap<RequestKey, RequestOutcome>,
     pub(super) request_completion: SharedMap<RequestKey, RequestCompletion>,

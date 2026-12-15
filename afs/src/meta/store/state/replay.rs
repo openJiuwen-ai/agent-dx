@@ -41,6 +41,26 @@ fn append_entities(events: &[WatchEvent]) -> Option<(&LayoutRoot, &FileVersion, 
 
 // Prepare privately; only Store publishes after its selected log acknowledges.
 impl State {
+    /// Bridge the revision jump a lossy tail rollback left in the log.
+    ///
+    /// Only the exact persisted boundary is accepted; every other gap still
+    /// fails in `replay_record`, so a damaged record cannot fabricate one.
+    pub(in crate::meta::store) fn bridge_history_fork(
+        &mut self,
+        before: StoreRevision,
+        forks: &[super::super::journal::HistoryFork],
+    ) {
+        if before <= self.revision {
+            return;
+        }
+        if forks
+            .iter()
+            .any(|fork| fork.from == self.revision && fork.to == before)
+        {
+            self.revision = before;
+        }
+    }
+
     pub(in crate::meta::store) fn replay_record(
         &self,
         record: &super::super::log::Record,
