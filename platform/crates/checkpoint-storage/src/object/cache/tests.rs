@@ -177,6 +177,16 @@ async fn lru_excludes_live_inputs_from_both_limits() {
     }
     let live = store.protect_execution(&points[0]).await.unwrap();
     drop(store.prepare_restore(&points[1]).await.unwrap());
+    // The two idle copies fit exactly. Charging the live one would evict a copy.
+    let budget = {
+        let cache = store.cache.lock().await;
+        points[1..]
+            .iter()
+            .map(|p| cache.entries[&p.location].resident.bytes)
+            .sum()
+    };
+    Cache::trim(&store.cache, budget, usize::MAX).await.unwrap();
+    assert_eq!(store.cache.lock().await.entries.len(), 3);
     Cache::trim(&store.cache, u64::MAX, 1).await.unwrap();
     {
         let cache = store.cache.lock().await;

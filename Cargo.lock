@@ -292,7 +292,6 @@ dependencies = [
  "data-plane-gateway",
  "flate2",
  "futures-util",
- "hashlink",
  "http-body-util",
  "hyper",
  "hyper-util",

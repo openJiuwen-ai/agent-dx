@@ -370,53 +370,6 @@ impl pb::node_service_server::NodeService for NodeRpc {
         Ok(Response::new(actual))
     }
 
-    async fn prepare_execd(
-        &self,
-        request: Request<pb::PrepareExecdRequest>,
-    ) -> std::result::Result<Response<pb::PrepareExecdResponse>, Status> {
-        if !self
-            .peers
-            .authenticate(&request)?
-            .satisfies(&Principal::Coordinator)
-        {
-            return Err(Status::permission_denied("Coordinator identity required"));
-        }
-        let r = request.into_inner();
-        if self.session_id.is_empty()
-            || self.session_id != r.node_session_id
-            || r.environment_id.is_empty()
-            || r.checkpoint_id.is_empty()
-            || r.source_generation == 0
-            || r.generation == 0
-        {
-            return Err(Status::failed_precondition(
-                "invalid Execd preparation identity",
-            ));
-        }
-        self.fence_coordinator_epoch(r.coordinator_epoch)?;
-        let services = &self.manager.services;
-        let history = services
-            .runtime
-            .execd_history()
-            .ok_or_else(|| status(Error::Conflict))?;
-        let bind = history.bind(&r.sha256).map_err(status)?;
-        if bind.root != r.bind_root {
-            return Err(Status::failed_precondition("Execd bind root differs"));
-        }
-        let _pin = history.pin(&bind);
-        let tree = history
-            .prepare_restore(services, &bind, &r.storage, &r.scope, None)
-            .await
-            .map_err(status)?;
-        self.fence_coordinator_epoch(r.coordinator_epoch)?;
-        let valid_until_unix_seconds = history
-            .prepared_until(&r.environment_id, r.generation, tree)
-            .map_err(status)?;
-        Ok(Response::new(pb::PrepareExecdResponse {
-            valid_until_unix_seconds,
-        }))
-    }
-
     async fn check_node_recovery_admission(
         &self,
         request: Request<pb::NodeRecoveryAdmissionRequest>,

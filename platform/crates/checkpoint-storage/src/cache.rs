@@ -1,26 +1,68 @@
-//! Cache accounting under the caller's metadata lock. No filesystem operations.
-pub struct Usage<'a, T> {
+//! Shared pin and LRU accounting. The caller owns the metadata lock and
+//! performs any filesystem work after releasing it.
+use adx_core::{Error, Result};
+use std::sync::Arc;
+
+#[derive(Default)]
+pub struct Resident {
     pub bytes: u64,
-    pub entries: usize,
-    pub oldest: Option<(&'a str, T)>,
+    pub(crate) pin: Arc<()>,
 }
 
-/// Scan once without allocating a list under the metadata lock. Pass only
-/// chargeable entries. None charges bytes but excludes the entry from LRU.
-pub fn usage<'a, T: Ord>(entries: impl Iterator<Item = (&'a str, u64, Option<T>)>) -> Usage<'a, T> {
-    let mut usage = Usage {
-        bytes: 0,
-        entries: 0,
-        oldest: None,
-    };
-    for (id, bytes, used) in entries {
-        usage.bytes = usage.bytes.saturating_add(bytes);
-        usage.entries += 1;
-        if let Some(used) = used {
-            if usage.oldest.as_ref().is_none_or(|(_, time)| used < *time) {
-                usage.oldest = Some((id, used));
-            }
+impl Resident {
+    pub fn new(bytes: u64) -> Self {
+        Self {
+            bytes,
+            ..Self::default()
         }
     }
-    usage
+
+    pub fn pin(&self) -> Arc<()> {
+        self.pin.clone()
+    }
+
+    pub fn idle(&self) -> bool {
+        Arc::strong_count(&self.pin) == 1
+    }
+}
+
+pub enum Budget {
+    /// Only unpinned, committed checkpoint copies count towards either limit.
+    Reusable { bytes: u64, entries: usize },
+    /// Execd downloads reserve space before installation, including pinned bytes.
+    Total { limit: u64, target: u64 },
+}
+
+impl Budget {
+    /// None for the access time excludes an entry from eviction. A hard
+    /// reservation fails when the remaining entries cannot be reclaimed.
+    pub fn victim<'a, T: Ord>(
+        self,
+        entries: impl Iterator<Item = (&'a str, &'a Resident, Option<T>)>,
+    ) -> Result<Option<(&'a str, T)>> {
+        let (mut bytes, mut count) = (0u64, 0usize);
+        let mut oldest = None;
+        for (id, entry, used) in entries {
+            if let Some(time) = used.filter(|_| entry.idle()) {
+                if oldest.as_ref().is_none_or(|(_, previous)| time < *previous) {
+                    oldest = Some((id, time));
+                }
+            } else if matches!(self, Self::Reusable { .. }) {
+                continue;
+            }
+            bytes = bytes.saturating_add(entry.bytes);
+            count += 1;
+        }
+        match self {
+            Self::Reusable {
+                bytes: max,
+                entries,
+            } if bytes <= max && count <= entries => Ok(None),
+            Self::Total { target, .. } if bytes <= target => Ok(None),
+            Self::Total { limit, .. } if bytes > limit && oldest.is_none() => {
+                Err(Error::Unavailable("cache pinned or full".into()))
+            }
+            _ => Ok(oldest),
+        }
+    }
 }

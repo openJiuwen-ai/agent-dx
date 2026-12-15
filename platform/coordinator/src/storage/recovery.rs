@@ -6,35 +6,6 @@ use adx_core::checkpoint::{
 };
 use std::borrow::Cow;
 
-/// Ephemeral preparation is valid only for the receiver session compared by the CAS.
-pub(crate) struct PreparedExecd {
-    pub session: String,
-    pub until: u64,
-}
-
-impl PreparedExecd {
-    pub(super) fn guard(
-        &self,
-        target: &StoredNode,
-        checks: &mut Vec<(String, Option<String>)>,
-    ) -> Result<()> {
-        self.check(target)?;
-        checks.push(("@valid-until".into(), Some(self.until.to_string())));
-        Ok(())
-    }
-    pub(crate) fn check(&self, target: &StoredNode) -> Result<()> {
-        if self.until <= collection::now()?
-            || target
-                .session
-                .as_ref()
-                .is_none_or(|s| !s.routable || s.id != self.session)
-        {
-            return Err(Error::Conflict);
-        }
-        Ok(())
-    }
-}
-
 /// Operator-audited capture facts for one immutable shared artifact.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -304,7 +275,7 @@ impl Session {
         replacement: Assignment,
         now: u64,
     ) -> Result<StoredEnvironment> {
-        Box::pin(self.transfer_checkpoint(previous, replacement, now, None, None, None)).await
+        Box::pin(self.transfer_checkpoint(previous, replacement, now, None, None)).await
     }
 
     /// Planned transfer requires a published, stopped source; it never simulates node failure.
@@ -323,19 +294,17 @@ impl Session {
             now,
             Some(resume),
             Some((expected_source_session, expected_target_session)),
-            None,
         ))
         .await
     }
 
-    pub(crate) async fn transfer_checkpoint(
+    async fn transfer_checkpoint(
         &self,
         previous: &Assignment,
         replacement: Assignment,
         now: u64,
         planned_resume: Option<bool>,
         expected_sessions: Option<(&str, &str)>,
-        prepared: Option<&PreparedExecd>,
     ) -> Result<StoredEnvironment> {
         let (planned, resume) = (planned_resume.is_some(), planned_resume.unwrap_or(true));
         if previous.environment_id != replacement.environment_id
@@ -402,18 +371,17 @@ impl Session {
                     "planned migration of managed Volumes is not supported".into(),
                 ));
             }
-            let committed: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
             if let Some((source_session, target_session)) = expected_sessions {
                 let source: StoredNode =
                     decode(source_node_value.as_deref().ok_or(Error::NotFound)?)?;
-
+                let target: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
                 if source_session.is_empty()
                     || target_session.is_empty()
                     || source
                         .session
                         .as_ref()
                         .is_none_or(|s| s.id != source_session)
-                    || committed
+                    || target
                         .session
                         .as_ref()
                         .is_none_or(|s| s.id != target_session)
@@ -470,10 +438,9 @@ impl Session {
                 self.ordinary_recovery_point(&stored_environment.spec, point)
                     .into_owned()
             };
-            let observed = self.observed_node(&replacement.node_id);
-            let target = observed.as_ref().unwrap_or(&committed);
-            target.node.validate()?;
-            validate_checkpoint_target(&stored_environment.spec, &checkpoint, target)?;
+            node_value.as_deref().ok_or(Error::NotFound)?;
+            let target = self.get_node(&replacement.node_id).await?;
+            validate_checkpoint_target(&stored_environment.spec, &checkpoint, &target)?;
             if planned {
                 let source: StoredNode =
                     decode(source_node_value.as_deref().ok_or(Error::NotFound)?)?;
@@ -494,9 +461,10 @@ impl Session {
                     task.scoped_registration && !task.source_daemonset_uid.is_empty()
                 });
             let available = if scoped {
+                let committed: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
                 upgrade.as_ref().is_some_and(|task| {
                     scoped_migration_receiver(task, &committed)
-                        && scoped_migration_receiver(task, target)
+                        && scoped_migration_receiver(task, &target)
                 })
             } else {
                 target.node.available
@@ -570,29 +538,11 @@ impl Session {
                 if Some(&catalog.header_value) != header_value.as_ref() {
                     continue;
                 }
-                catalog.reserve(&stored_environment, target)?;
+                catalog.reserve(&stored_environment, &target)?;
                 Some(catalog)
             } else {
                 None
             };
-
-            let mut checks = vec![
-                (UPGRADE.into(), upgrade_value.clone()),
-                (
-                    format!("node:{}", previous.node_id),
-                    source_node_value.clone(),
-                ),
-                (format!("node:{}", replacement.node_id), node_value.clone()),
-            ];
-            if let Some(proof) = prepared {
-                proof.guard(&committed, &mut checks)?;
-            } else if stored_environment
-                .spec
-                .execd_bind()
-                .is_some_and(|bind| !bind.matches_execd(&committed.node.labels))
-            {
-                return Err(Error::Conflict);
-            }
 
             if Box::pin(self.assignment_cas_checked(
                 &header,
@@ -600,7 +550,14 @@ impl Session {
                 &stored_environment,
                 catalog.as_ref(),
                 None,
-                &checks,
+                &[
+                    (UPGRADE.into(), upgrade_value.clone()),
+                    (
+                        format!("node:{}", previous.node_id),
+                        source_node_value.clone(),
+                    ),
+                    (format!("node:{}", replacement.node_id), node_value.clone()),
+                ],
             ))
             .await?
             {
@@ -610,33 +567,5 @@ impl Session {
         Err(Error::Unavailable(
             "concurrent recovery assignment; retry".into(),
         ))
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
-#[ignore = "requires isolated Redis; run control-rpc suite"]
-async fn execd_deadline_checked_inside_redis_write() {
-    let redis = transport_test_redis::Redis::new().await;
-    let db = redis.store().await;
-    let session = db.begin(1).await.unwrap();
-    let [raw] = db.fields([HEADER.into()]).await.unwrap();
-    let header = session.header(&raw).unwrap();
-    let field = "node-departed:receipt-test";
-    for (until, accepted) in [(1, false), (collection::now().unwrap() + 60, true)] {
-        let wrote = db
-            .object_cas_checked(
-                &header,
-                Some((field, None, "1".into())),
-                None,
-                &[("@valid-until".into(), Some(until.to_string()))],
-            )
-            .await
-            .unwrap();
-        assert_eq!(wrote, accepted);
-        assert_eq!(
-            db.fields([field.into()]).await.unwrap()[0].is_some(),
-            accepted
-        );
     }
 }

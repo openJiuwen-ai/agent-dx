@@ -207,12 +207,6 @@ impl pb::node_service_server::NodeService for SourceNode {
             ..Default::default()
         }))
     }
-    async fn prepare_execd(
-        &self,
-        _: Request<pb::PrepareExecdRequest>,
-    ) -> Result<Response<pb::PrepareExecdResponse>, Status> {
-        Err(Status::unimplemented("unused upgrade fixture RPC"))
-    }
     async fn check_node_recovery_admission(
         &self,
         _: Request<pb::NodeRecoveryAdmissionRequest>,

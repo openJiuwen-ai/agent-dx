@@ -1133,9 +1133,15 @@ impl Controller {
         if cp.expired(now()?) {
             return Err(Error::Invalid("checkpoint expired".into()).into());
         }
-        self.verify_restore(&cp)
-            .await
-            .map_err(ResumeFailure::admission)?;
+        self.verify_restore(&cp).await.map_err(|error| {
+            // Only bind deployments can need a transient Execd fetch. Keep
+            // existing checkpoint and runtime failures on their original path.
+            if self.record.spec.execd_bind().is_some() {
+                ResumeFailure::admission(error)
+            } else {
+                error.into()
+            }
+        })?;
         let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
         let resume_started = Instant::now();
         let prepare_started = Instant::now();

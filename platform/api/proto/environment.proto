@@ -57,8 +57,7 @@ service NodeService {
   // Coordinator-only maintenance fencing. Grants are scoped to one process session.
   rpc ApplyNodeUpgradeControl(NodeUpgradeControl) returns (NodeUpgradeInspection);
   rpc InspectNodeUpgrade(NodeUpgradeInspectRequest) returns (NodeUpgradeInspection);
-  // Prepare an immutable dependency only. Never grants execution or ownership.
-  rpc PrepareExecd(PrepareExecdRequest) returns (PrepareExecdResponse);
+  // Read-only admission of an immediate restore on a bound upgrade receiver.
   rpc CheckNodeRecoveryAdmission(NodeRecoveryAdmissionRequest) returns (NodeRecoveryAdmissionResponse);
   // Wake the ordinary authority comparison after a durable ownership transfer.
   // A reply acknowledges the wake only, not a change in Environment ownership.
@@ -499,22 +498,6 @@ message NodeUpgradeInspectRequest {
   uint64 epoch = 2;
   string node_session_id = 3;
   string environment_id = 4;
-}
-message PrepareExecdRequest {
-  string node_session_id = 1;
-  uint64 coordinator_epoch = 2;
-  string storage = 3;
-  string scope = 4;
-  string sha256 = 5;
-  string environment_id = 6;
-  uint64 generation = 7;
-  string checkpoint_id = 8;
-  uint64 source_generation = 9;
-  string bind_root = 10;
-}
-message PrepareExecdResponse {
-  reserved 1;
-  uint64 valid_until_unix_seconds = 2;
 }
 message NodeRecoveryAdmissionRequest {
   string task_id = 1;

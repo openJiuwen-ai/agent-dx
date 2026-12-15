@@ -1310,7 +1310,6 @@ impl Controller {
                         bind,
                         &cp.artifact.storage,
                         &cp.artifact.scope,
-                        Some(&self.record.assignment),
                     )
                     .await?,
             );

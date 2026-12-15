@@ -2594,8 +2594,14 @@ async fn shared_recovery_fixture() -> (
 }
 
 #[tokio::test]
-async fn recovery_retries_transient_dependency_failure_before_start() {
-    let (_temp, backend, node, seed, _) = shared_recovery_fixture().await;
+async fn recovery_retries_transient_execd_failure_before_start() {
+    let (_temp, backend, node, mut seed, _) = shared_recovery_fixture().await;
+    seed.spec.runtime_class = "runsc".into();
+    seed.spec.runtime_profile = Some(serde_json::from_value(serde_json::json!({
+        "rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/root.img"},
+        "bootstrap":{"type":"bind","target":"/__adx","root":format!("/opt/execd/{}", "a".repeat(64)),
+            "entrypoint":["/__adx_init/adx-init"]}
+    })).unwrap());
     let error = Error::Unavailable("dependency preparation timed out".into());
     *backend.measurement_error.lock().unwrap() = Some(error.clone());
     assert_eq!(node.recover_environment(seed.clone()).await, Err(error));
@@ -2699,6 +2705,7 @@ async fn recovery_non_retryable_failures_settle_failed_without_repeating_restore
     use object_store::{ObjectStore, ObjectStoreExt};
     #[derive(Clone, Copy, Debug)]
     enum Failure {
+        Measurement,
         MissingManifest,
         MissingData,
         Backend,
@@ -2706,6 +2713,7 @@ async fn recovery_non_retryable_failures_settle_failed_without_repeating_restore
         AdmissionDenied,
     }
     for failure in [
+        Failure::Measurement,
         Failure::MissingManifest,
         Failure::MissingData,
         Failure::Backend,
@@ -2720,6 +2728,10 @@ async fn recovery_non_retryable_failures_settle_failed_without_repeating_restore
             node
         };
         match failure {
+            Failure::Measurement => {
+                *backend.measurement_error.lock().unwrap() =
+                    Some(Error::Unavailable("profile".into()));
+            }
             Failure::MissingManifest | Failure::MissingData => {
                 let objects: Vec<_> = remote.list(None).try_collect().await.unwrap();
                 let object = objects

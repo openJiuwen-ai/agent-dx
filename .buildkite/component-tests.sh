@@ -33,7 +33,7 @@ cargo test --locked -j "${JOBS:-4}" "${args[@]}"
 if [[ $component == platform ]]; then
   echo '--- :test_tube: Execd checkpoint history'
   cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --lib -- --ignored --test-threads=1 \
-    rpc::recovery::tests::history_tests execd_deadline_checked_inside_redis_write
+    rpc::recovery::tests::
   bash build/release/tests/execd_history.sh
   echo '--- :test_tube: Redis lease and standby ST'
   lease_args=(--ignored --test-threads=1)

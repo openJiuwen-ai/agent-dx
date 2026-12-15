@@ -189,8 +189,7 @@ class PipelineContracts(unittest.TestCase):
             commands = [json.loads(line) for line in calls.read_text().splitlines()]
             self.assertTrue((Path(tmp) / "history-ran").is_file())
             self.assertTrue(any(
-                "rpc::recovery::tests::history_tests" in cmd and "execd_deadline_checked_inside_redis_write" in cmd
-                and "--ignored" in cmd for cmd in commands
+                "rpc::recovery::tests::" in cmd and "--ignored" in cmd for cmd in commands
             ))
             for suite in ("lease::", "standby::"):
                 selected = [command for command in commands if suite in command]

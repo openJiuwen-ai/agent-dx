@@ -706,6 +706,8 @@ mod tests {
         for (resume, fault) in [
             (false, "none"),
             (true, "none"),
+            (false, "history"),
+            (true, "history"),
             (false, "capacity"),
             (true, "capacity"),
             (false, "abort"),
@@ -715,9 +717,15 @@ mod tests {
             let (_rig, session, rpc, original, mut task) = {
                 let rig = crate::rpc::cancellation_test_redis::Redis::new().await;
                 let session = rig.store().await.begin(2).await.unwrap();
-                let (stored, point, target) = fixture();
-                for id in ["source", "target"] {
+                let (mut stored, mut point, target) = fixture();
+                if fault == "history" {
+                    history_tests::bind(&mut stored, &mut point, "a");
+                }
+                for (id, version) in [("source", "a"), ("target", "b")] {
                     let mut node = target.clone();
+                    if fault == "history" {
+                        history_tests::deploy(&mut node, version);
+                    }
                     node.id = id.into();
                     node.labels.insert("NODE_ID".into(), id.into());
                     session
@@ -847,8 +855,16 @@ mod tests {
             }
             let mut state = rpc.0.state.lock().await;
             let current = session.get("move").await.unwrap();
-            if fault == "none" {
+            if matches!(fault, "none" | "history") {
                 assert_eq!(current.assignment.node_id, "target");
+                let moved = current
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .checkpoint
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(moved.recovery_profile, point.recovery_profile);
                 assert!(current.assignment.generation > original.generation);
                 assert_eq!(current.recovery.as_ref().unwrap().pending, resume);
                 if resume {

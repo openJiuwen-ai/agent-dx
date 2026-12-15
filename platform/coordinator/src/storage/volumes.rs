@@ -914,9 +914,10 @@ impl Session {
         }
         let _access = self.store.lock_artifacts(&references)?;
         let mut command = redis::cmd("EVAL");
-        command.arg(format!("{}{}{}{}{}", maintenance::LUA, membership::LUA, business_summary::APPLY, CHECK_CONTROL, r#"
+        command.arg(format!("{}{}{}{}", maintenance::LUA, membership::LUA, business_summary::APPLY, r#"
             if redis.call('HGET',KEYS[1],'header') ~= ARGV[1] then return 0 end
-            if not control_matches(ARGV[3]) then return 0 end
+            local expected=cjson.decode(ARGV[3])
+            for field,value in pairs(expected) do if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end end
             local facts=cjson.decode(ARGV[4])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[4],facts[1]) or '') ~= facts[2] then return 0 end
             business_apply(KEYS[4],facts)

@@ -367,12 +367,6 @@ mod tests {
                 ..Default::default()
             }))
         }
-        async fn prepare_execd(
-            &self,
-            _: Request<pb::PrepareExecdRequest>,
-        ) -> std::result::Result<Response<pb::PrepareExecdResponse>, Status> {
-            Err(Status::unimplemented("fixture"))
-        }
         async fn check_node_recovery_admission(
             &self,
             _: Request<pb::NodeRecoveryAdmissionRequest>,

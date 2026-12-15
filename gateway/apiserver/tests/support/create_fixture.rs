@@ -861,7 +861,6 @@ service_impl!(pb::node_service_server::NodeService, {
     update_environment_control(NodeUpdateEnvironmentControlRequest) -> EnvironmentControlRecord,
     apply_node_upgrade_control(NodeUpgradeControl) -> NodeUpgradeInspection,
     inspect_node_upgrade(NodeUpgradeInspectRequest) -> NodeUpgradeInspection,
-    prepare_execd(PrepareExecdRequest) -> PrepareExecdResponse,
     check_node_recovery_admission(NodeRecoveryAdmissionRequest) -> NodeRecoveryAdmissionResponse,
     wake_node_reconciliation(WakeNodeReconciliationRequest) -> WakeNodeReconciliationResponse,
     recover_environment(RecoverEnvironmentRequest) -> EnvironmentResult,

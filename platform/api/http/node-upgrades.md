@@ -285,8 +285,11 @@ shared filesystems are rejected. Captures record measured runtime binary and
 the fingerprints of the assets actually mounted in `recovery_profile`.
 A runsc default root requires the local EROFS path and SHA256. A bind
 deployment additionally requires the original Execd path and SHA256.
-A history-enabled node can prepare the captured ELF from the original
-checkpoint storage scope before accepting ownership.
+The Coordinator checks the receiver's history capability during placement.
+After assignment, the receiver fetches a missing ELF from the original checkpoint
+storage scope and verifies it before restoring. A paused transfer defers this
+step until Resume. A transient fetch failure can be retried on the receiver
+and does not transfer ownership back to the source.
 A custom bind capture requires the original
 tree path and Execd SHA256 instead, with an immutable OCI root for cross-node
 recovery. Such captures cannot use legacy proofs or planned migration. Ordinary
