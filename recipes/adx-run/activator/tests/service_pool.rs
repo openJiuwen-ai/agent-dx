@@ -853,6 +853,10 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
     update.operation_id = Some("switch".into());
     update.config.versions[0].version = "2".into();
     service.update_alias(&update).await.unwrap();
+    state
+        .plan_service_capacity(&prod_pool(&state).await)
+        .await
+        .unwrap();
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(
         environment_phase(&state, &old).await,

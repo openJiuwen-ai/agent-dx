@@ -3,7 +3,7 @@
 use crate::{state::put, AgentState, Check, Error, Key, PoolIntent, Result, Transaction};
 use adx_agent_core::{
     error::Error as AdmissionError,
-    session::{Admission, AdmissionRequest, Receipt},
+    session::{Admission, AdmissionRequest, Receipt, Session, SessionPhase, SessionScope},
     transport::RequestProgress,
 };
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,20 @@ impl Queue {
         let n = self.items.len();
         self.items.retain(|w| w.until > now && w.live_until > now);
         n != self.items.len()
+    }
+    // A detached mapping no longer has a member sweeper. Bound its retention
+    // by the last request deadline even if the waiting Ingress disappears.
+    pub(crate) fn detached_deadline(&self, session: &Session, now: u64) -> Result<u64> {
+        let last_wait = self
+            .items
+            .iter()
+            .filter(|w| w.session == session.scope.session)
+            .map(|w| w.until)
+            .max()
+            .unwrap_or(now);
+        last_wait
+            .checked_add(u64::from(session.effective_ttl_seconds) * 1000)
+            .ok_or_else(|| Error::Corrupt("session deadline overflow".into()))
     }
     pub fn pinned_counts(&self) -> BTreeMap<&str, u32> {
         let mut counts = BTreeMap::new();
@@ -276,18 +290,54 @@ impl AgentState {
             if removed.pinned.is_none() && !q.items.iter().any(|w| w.session == removed.session) {
                 q.changed(now);
             }
-            let write = put(&check.key, &q)?;
-            if self
-                .store
-                .commit(&Transaction::new(vec![check], vec![write])?)
-                .await?
-            {
+            let tx = self
+                .cancel_wait_transaction(check, &q, s, removed.pinned.as_deref(), now)
+                .await?;
+            if self.store.commit(&tx).await? {
                 self.notify_pool(&s.tenant, &s.template, &s.alias).await;
                 return Ok(true);
             }
         }
         Err(Error::Conflict("wait cancellation contention".into()))
     }
+
+    async fn cancel_wait_transaction(
+        &self,
+        queue_check: Check,
+        queue: &Queue,
+        scope: &SessionScope,
+        pinned: Option<&str>,
+        now: u64,
+    ) -> Result<Transaction> {
+        let mut writes = vec![put(&queue_check.key, queue)?];
+        let mut checks = vec![queue_check];
+        let Some(id) = pinned else {
+            return Transaction::new(checks, writes);
+        };
+        let key = crate::session::session_key(scope)?;
+        let Some((record, mut session)) = self.load::<Session>(&key).await? else {
+            return Transaction::new(checks, writes);
+        };
+        // Race with detachment in either order: the loser must re-read both records.
+        checks.push(crate::state::check(&key, &record));
+        if !session.member_detached
+            || session.mapping.member_id != id
+            || session.phase != SessionPhase::RecoveryRequired
+        {
+            return Transaction::new(checks, writes);
+        }
+        let deadline = queue.detached_deadline(&session, now)?;
+        if session
+            .idle_deadline_unix_ms
+            .is_some_and(|old| old <= deadline)
+        {
+            return Transaction::new(checks, writes);
+        }
+        session.idle_deadline_unix_ms = Some(deadline);
+        writes.push(put(&key, &session)?);
+        Transaction::new(checks, writes)?.expire_at(&key, deadline)
+    }
+
     pub fn pool_changes(&self) -> tokio::sync::broadcast::Receiver<PoolKey> {
         self.pool_wake.subscribe()
     }

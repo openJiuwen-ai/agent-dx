@@ -4,6 +4,8 @@
 
 Run Ingress 使用独立的 AgentState 连接执行共享请求的准入和结算。会话、排队记录、成员并发和收据采用与 Activator 相同的条件事务。Redis 的 `service-waiters` 键空间通知用于唤醒容量计算，Activator 每秒对账。Run Ingress 订阅 `service-member` 的变更唤醒本地队首，并定期复查队列。
 
+故障成员的运行代次确认停止且在途请求结清后，AgentState 可以在同一 Session 仍有请求排队时解除成员占用。计算映射过期时间的事务同时校验队列和 Session 版本。详见[共享池说明](../../reference.md)。
+
 AgentState 为不可变模板提供最多 1024 条 FIFO 本地缓存，键包括 tenant/name/version；克隆 AgentState 共享该缓存，同键在途加载合并。不存在和错误结果不缓存，模板发布仍执行原权威条件写。AgentBinding 查询始终访问 Repository，不使用模板缓存作为存储故障降级；Activator 自身可缓存已验证的成功激活绑定，见 [Activator](../../activator/README.md#激活缓存)。
 
 AgentBinding scope 包含 tenant、template、template_ref、binding_id。template_ref 是 version 或 alias 的显式引用。首次条件写提交 generation 和 current（真实 version、environment_id），并发创建返回胜出的同一记录。产品 Active/Deleting 不代表 Environment 运行状态。删除在平台确认 Deleted 或明确返回 NotFound 后按 revision 条件清理Binding 及其 parameters，旧 generation 的清理不能影响同名新环境；超时、鉴权失败和未知结果不触发最终清理。

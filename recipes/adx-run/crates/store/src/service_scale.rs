@@ -131,14 +131,12 @@ impl AgentState {
         }
         let bound = queue.pinned_counts();
         let concurrency = pool.policy.target_concurrency;
-        let mut active = BTreeMap::<String, u32>::new();
         for m in &members {
             let version = m.binding.template_ref.name().to_string();
-            let cap = capacity.entry(version.clone()).or_default();
+            let cap = capacity.entry(version).or_default();
             if matches!(m.phase, Phase::Draining | Phase::Deleting) {
                 continue;
             }
-            *active.entry(version).or_default() += 1;
             if m.phase == Phase::Ready && m.route_ready {
                 cap.ready += 1;
                 cap.free = cap
@@ -148,6 +146,20 @@ impl AgentState {
                 || (m.phase == Phase::Unknown && m.ready_ms.is_none() && !m.old_runtime_stopped())
             {
                 cap.pending += 1;
+            }
+        }
+        // Short waits alone cannot justify scaling an existing fleet, but without
+        // a first start this version can never collect another startup sample.
+        for w in queue.items.iter().filter(|w| w.pinned.is_none()) {
+            if !demand.contains_key(&w.version)
+                && capacity
+                    .get(&w.version)
+                    .is_some_and(|cap| cap.ready == 0 && cap.pending == 0)
+            {
+                demand.insert(w.version.clone(), 1);
+                first.insert(w.version.clone(), w.since);
+                let cutoff = w.until.min(w.live_until);
+                earliest = Some(earliest.map_or(cutoff, |t| t.min(cutoff)));
             }
         }
         let cooled = |last: Option<u64>, seconds: u32| {
@@ -166,7 +178,9 @@ impl AgentState {
         )
         .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
         let mut cancelled_tasks = false;
-        let mut targets = active;
+        // Only positive-weight versions have targets. Retiring members still
+        // count against the physical budget until deletion is confirmed.
+        let mut targets = BTreeMap::new();
         let mut traffic = Vec::new();
         let mut added = 0;
         for (v, base) in &floor {
@@ -175,7 +189,8 @@ impl AgentState {
                 .saturating_sub(cap.ready)
                 .saturating_sub(cap.pending)
                 .min(budget);
-            *targets.entry(v.clone()).or_default() += baseline;
+            let target = pool.active_members(v).saturating_add(baseline).max(*base);
+            targets.insert(v.clone(), target);
             budget -= baseline;
             added += baseline;
             let traffic_capacity = Capacity {
@@ -226,7 +241,11 @@ impl AgentState {
         let mut remaining = capacity.clone();
         for mut m in members {
             let v = m.binding.template_ref.name().to_owned();
-            let base = floor.get(&v).copied().unwrap_or(0);
+            // The lifecycle reconciler drains removed versions regardless of
+            // the idle window. Autoscaling must not restore their targets.
+            let Some(&base) = floor.get(&v) else {
+                continue;
+            };
             let Some(cap) = remaining.get_mut(&v) else {
                 continue;
             };

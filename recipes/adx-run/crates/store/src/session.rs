@@ -716,9 +716,21 @@ impl AgentState {
             {
                 continue;
             }
-            let deadline = session
-                .idle_deadline_unix_ms
-                .ok_or_else(|| Error::Corrupt("settled session has no idle deadline".into()))?;
+            let deadline = if let Some(deadline) = session.idle_deadline_unix_ms {
+                deadline
+            } else {
+                // Settlement defers idle expiry while this session has waiters.
+                // Fence their deadlines with the same CAS as member detachment.
+                let (qcheck, mut queue) = self
+                    .queue_snapshot(&scope.tenant, &scope.template, &scope.alias)
+                    .await?;
+                let now = self.store.time_ms().await?;
+                queue.prune(now);
+                checks.push(qcheck);
+                let deadline = queue.detached_deadline(&session, now)?;
+                session.idle_deadline_unix_ms = Some(deadline);
+                deadline
+            };
             session.phase = SessionPhase::RecoveryRequired;
             session.member_detached = true;
             let tx = Transaction::with_deletes(

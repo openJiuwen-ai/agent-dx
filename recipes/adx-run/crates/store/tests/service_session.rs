@@ -787,8 +787,7 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
     assert_eq!(p.control.capacity["1"].pending, 129);
 }
 
-#[tokio::test]
-async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts() {
+async fn slow_pool() -> (AgentState, Arc<AtomicU64>) {
     let (state, clock) = timed_pool(10_000).await;
     let get = || read_pool(&state, "prod");
     let mut pool = get().await;
@@ -801,6 +800,13 @@ async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts
         clock.fetch_add(3000, Ordering::SeqCst);
         mark_ready(&state, &m, &format!("runtime{i}")).await;
     }
+    (state, clock)
+}
+
+#[tokio::test]
+async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts() {
+    let (state, clock) = slow_pool().await;
+    let get = || read_pool(&state, "prod");
     for i in 0..6 {
         let r = request("tenant", "prod", &format!("s{i}"), "req", None);
         let result = state.try_admit_service(&r, 100_000).await.unwrap();
@@ -927,4 +933,227 @@ async fn waiting_is_scoped_and_only_the_next_request_retries() {
         state.try_admit_service(&second, 30000).await.unwrap(),
         Admission::Full { until: 12000 }
     ));
+}
+
+async fn full_pool_cutover(state: &AgentState, planner: &AgentState, plan_first: bool) {
+    ready_pool(state, "tenant", "prod").await;
+    state.publish("tenant", &shared_draft(3000)).await.unwrap();
+    let get = || read_pool(planner, "prod");
+    let mut pool = get().await;
+    let old = state
+        .service_members(&pool.config, None, 1)
+        .await
+        .unwrap()
+        .remove(0)
+        .1;
+    pool.config.versions =
+        serde_json::from_value(json!([{"version":"1","weight":0},{"version":"2","weight":1}]))
+            .unwrap();
+    let alias = apply_pool(state, pool, "switch").await;
+    if plan_first {
+        planner.plan_service_capacity(&get().await).await.unwrap();
+    }
+    let draining = state
+        .set_service_member_draining(&old, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(draining.phase, ServiceMemberPhase::Draining);
+    planner.plan_service_capacity(&get().await).await.unwrap();
+    let planned = get().await;
+    assert_eq!(planned.target_by_version, [("2".into(), 1)].into());
+    assert_eq!(planned.physical_members(), 1);
+    let (_, deleting) = state
+        .begin_service_member_delete(&draining)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(allocate(planner, &alias, "2").await.is_none());
+    state.finish_service_member_delete(&deleting).await.unwrap();
+    assert!(allocate(planner, &alias, "1").await.is_none());
+    let new = allocate(planner, &alias, "2").await.unwrap();
+    mark_ready(state, &new, "new-runtime").await;
+    assert_eq!(get().await.physical_members(), 1);
+}
+
+#[tokio::test]
+async fn full_pool_cutover_in_either_reconciliation_order() {
+    for plan_first in [true, false] {
+        let state = AgentState::new(Arc::new(MemoryRepository::default()));
+        full_pool_cutover(&state, &state, plan_first).await;
+    }
+}
+
+async fn stopped_with_waiter(
+    ingress: &AgentState,
+    controller: &AgentState,
+) -> (AdmissionRequest, ServiceMember, u64) {
+    ready_pool(ingress, "tenant", "prod").await;
+    let mut pool = read_pool(ingress, "prod").await;
+    pool.policy.target_concurrency = 1;
+    apply_pool(ingress, pool, "single").await;
+    let one = request("tenant", "prod", "s", "active", Some(1));
+    let waiting = request("tenant", "prod", "s", "queued", Some(120));
+    let deadline = ingress.service_time_ms().await.unwrap() + 10_000;
+    let receipt = reserve(ingress, &one, deadline).await;
+    let old = member_for(controller, &receipt).await;
+    let Admission::Full { until } = ingress.try_admit_service(&waiting, deadline).await.unwrap()
+    else {
+        panic!("second request should queue")
+    };
+    controller
+        .mark_service_runtime_failed(&old, RuntimeFailureEvidence::RuntimeStopped)
+        .await
+        .unwrap();
+    let stopped = controller
+        .set_service_member_draining(&old, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.phase, ServiceMemberPhase::Draining);
+    controller.sweep_service_activity(&stopped).await.unwrap();
+    let saved = saved_session(ingress, &one).await;
+    assert!(saved.member_detached);
+    assert_eq!(saved.phase, SessionPhase::RecoveryRequired);
+    assert_eq!(saved.idle_deadline_unix_ms, Some(until + 1000));
+    let member = member_for(controller, &receipt).await;
+    assert_eq!((member.running_requests, member.sessions), (0, 0));
+    (waiting, member, until)
+}
+
+#[tokio::test]
+async fn stopped_member_is_released_on_waiter_cancellation_or_timeout() {
+    for cancel in [true, false] {
+        let clock = Arc::new(AtomicU64::new(10_000));
+        let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+        let (waiter, member, until) = stopped_with_waiter(&state, &state).await;
+        let end = if cancel {
+            clock.store(10_100, Ordering::SeqCst);
+            assert!(state.cancel_wait(&waiter).await.unwrap());
+            10_100
+        } else {
+            clock.store(until, Ordering::SeqCst);
+            assert!(matches!(
+                state.try_admit_service(&waiter, until).await.unwrap(),
+                Admission::DeadlineElapsed { until: t } if t == until
+            ));
+            until
+        };
+        state.sweep_service_activity(&member).await.unwrap();
+        assert!(state
+            .begin_service_member_delete(&member)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            saved_session(&state, &waiter).await.idle_deadline_unix_ms,
+            Some(end + 1000)
+        );
+        clock.store(end + 1000, Ordering::SeqCst);
+        assert!(state.session(&waiter.scope).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
+async fn full_pool_cutover_and_stopped_waiter_across_redis_clients() {
+    for plan_first in [true, false] {
+        let (a, b) = redis_clients().await;
+        full_pool_cutover(&AgentState::new(a), &AgentState::new(b), plan_first).await;
+    }
+    let (a, b) = redis_clients().await;
+    let ingress = AgentState::new(a);
+    let controller = AgentState::new(b);
+    let (waiter, member, until) = stopped_with_waiter(&ingress, &controller).await;
+    assert!(ingress.cancel_wait(&waiter).await.unwrap());
+    assert!(
+        saved_session(&controller, &waiter)
+            .await
+            .idle_deadline_unix_ms
+            .unwrap()
+            < until + 1000
+    );
+    assert!(controller
+        .begin_service_member_delete(&member)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn slow_start_history_allows_one_cold_start_without_extending_the_wait() {
+    use adx_agent_core::service_pool::{PoolAction, PoolCommand};
+    let (state, clock) = slow_pool().await;
+    let get = || read_pool(&state, "prod");
+    let mut pool = get().await;
+    pool.policy.reserved_replicas = 0;
+    let alias = apply_pool(&state, pool, "no-reserve").await;
+    for target in [Some(0), None] {
+        state
+            .command_service_pool(&PoolCommand {
+                scope: prod_scope(),
+                operation_id: if target.is_some() { "manual" } else { "auto" }.into(),
+                expected_revision: get().await.scale_revision,
+                action: PoolAction::Scale { target },
+            })
+            .await
+            .unwrap();
+        if target.is_some() {
+            for (_, m) in state
+                .service_members(&alias.config, None, 20)
+                .await
+                .unwrap()
+            {
+                let m = state
+                    .set_service_member_draining(&m, true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (_, deleting) = state
+                    .begin_service_member_delete(&m)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                state.finish_service_member_delete(&deleting).await.unwrap();
+            }
+        }
+    }
+    assert_eq!(get().await.physical_members(), 0);
+    assert_eq!(
+        get().await.control.startup_ms["1"],
+        [0, 3000, 3000, 3000, 3000]
+    );
+    let now = clock.load(Ordering::SeqCst);
+    let until = now + 2000;
+    let input = |session| request("tenant", "prod", session, "req", None);
+    for id in ["first", "second", "third"] {
+        assert!(matches!(
+            state.try_admit_service(&input(id), now + 10_000).await.unwrap(),
+            Admission::Full { until: t } if t == until
+        ));
+    }
+    clock.fetch_add(100, Ordering::SeqCst);
+    for _ in 0..2 {
+        state.plan_service_capacity(&get().await).await.unwrap();
+        assert_eq!(get().await.physical_members(), 1);
+    }
+    let first = allocate(&state, &alias, "1").await.unwrap();
+    assert!(state
+        .mark_service_creation_started(&first, &Default::default())
+        .await
+        .unwrap());
+    state.plan_service_capacity(&get().await).await.unwrap();
+    assert_eq!(get().await.physical_members(), 1);
+    clock.store(until, Ordering::SeqCst);
+    assert!(matches!(
+        state.try_admit_service(&input("first"), until).await.unwrap(),
+        Admission::DeadlineElapsed { until: t } if t == until
+    ));
+    state.plan_service_capacity(&get().await).await.unwrap();
+    clock.store(now + 3100, Ordering::SeqCst);
+    mark_ready(&state, &first, "cold-runtime").await;
+    let later = input("later");
+    let receipt = reserve(&state, &later, now + 5000).await;
+    assert_eq!(receipt.mapping.runtime_id, "cold-runtime");
+    complete(&state, &later, &receipt).await;
 }
