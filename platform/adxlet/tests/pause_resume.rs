@@ -3597,6 +3597,8 @@ async fn unsupported_pause_does_not_stop_source_or_allocate_capture() {
     let h = node.environment(spec, assignment).unwrap();
     let created = h.create().await.unwrap();
     *backend.unsupported_checkpoint.lock().unwrap() = true;
+    // Unsupported runtimes must fail before preparing checkpoint dependencies.
+    *backend.measurement_error.lock().unwrap() = Some(Error::Conflict);
     assert_eq!(
         h.pause(pause(created.record.revision)).await.unwrap_err(),
         Error::UnsupportedCapability(UnsupportedCapability::CheckpointRestore),

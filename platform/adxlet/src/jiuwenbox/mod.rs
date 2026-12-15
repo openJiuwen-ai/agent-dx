@@ -84,7 +84,8 @@ fn empty_object() -> Value {
 pub struct Config {
     pub socket: PathBuf,
     pub state_dir: PathBuf,
-    pub bootstrap: Bootstrap,
+    /// Only the EROFS deployment needs a separate image and checksum.
+    pub bootstrap: Option<Bootstrap>,
     pub classes: BTreeMap<String, Class>,
     #[serde(default)]
     pub conch_socket: Option<PathBuf>,
@@ -131,30 +132,22 @@ fn conch_reserved_target(path: &Path) -> bool {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
-        if !absolute(&self.socket)
-            || !absolute(&self.state_dir)
-            || !absolute(&self.bootstrap.image)
-            || self.bootstrap.sha256.len() != 64
-            || !self
-                .bootstrap
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || !absolute(Path::new(&self.bootstrap.target))
-            || self.bootstrap.command.is_empty()
-            || !Path::new(&self.bootstrap.command[0]).starts_with(&self.bootstrap.target)
-            || self.bootstrap.command.iter().any(|v| v.contains('\0'))
-            || self.classes.is_empty()
-        {
-            return Err(Error::Invalid(
-                "Jiuwenbox requires absolute paths, pinned EROFS SHA256 and bootstrap command"
-                    .into(),
-            ));
+        if !absolute(&self.socket) || !absolute(&self.state_dir) || self.classes.is_empty() {
+            return Err(Error::Invalid("invalid Jiuwenbox paths or classes".into()));
         }
-        if self.classes.contains_key("conch")
-            && conch_reserved_target(Path::new(&self.bootstrap.target))
-        {
-            return Err(Error::Invalid("Conch bootstrap target is reserved".into()));
+        if let Some(b) = &self.bootstrap {
+            if !absolute(&b.image)
+                || !adx_core::checkpoint::is_sha256(&b.sha256)
+                || !absolute(Path::new(&b.target))
+                || b.command.is_empty()
+                || !Path::new(&b.command[0]).starts_with(&b.target)
+                || b.command.iter().any(|v| v.contains('\0'))
+            {
+                return Err(Error::Invalid("invalid Jiuwenbox EROFS bootstrap".into()));
+            }
+            if self.classes.contains_key("conch") && conch_reserved_target(Path::new(&b.target)) {
+                return Err(Error::Invalid("Conch bootstrap target is reserved".into()));
+            }
         }
         for (name, class) in &self.classes {
             if !matches!(name.as_str(), "supervisor" | "conch")
@@ -242,17 +235,28 @@ impl Jiuwenbox {
         if let Some(policy) = &launch.runtime_logs {
             crate::runtime_logs::RuntimeLogs::new(policy.clone()).map_err(unavailable)?;
         }
-        if launch.command.is_empty() {
-            launch.command = config.bootstrap.command.clone();
-        }
-        if let Some(profile) = &launch.runtime_profile {
-            if profile.bootstrap.r#type != "erofs"
-                || Path::new(&profile.bootstrap.root) != config.bootstrap.image
-                || profile.bootstrap.target != config.bootstrap.target
-                || profile.bootstrap.entrypoint != config.bootstrap.command
+        match (&config.bootstrap, &launch.runtime_profile) {
+            (None, Some(profile)) if profile.bootstrap.r#type == "bind" => {
+                profile.validate()?;
+                let bind = profile.bootstrap.clone();
+                tokio::task::spawn_blocking(move || sandboxd::recovery::verify_execd(&bind))
+                    .await
+                    .map_err(unavailable)??;
+                launch.command = vec![adx_core::runtime_profile::EXECD_ENTRY.into()];
+            }
+            (Some(b), profile)
+                if profile.as_ref().is_none_or(|p| {
+                    p.bootstrap.r#type == "erofs"
+                        && Path::new(&p.bootstrap.root) == b.image
+                        && p.bootstrap.target == b.target
+                        && p.bootstrap.entrypoint == b.command
+                }) =>
             {
+                launch.command.clone_from(&b.command)
+            }
+            _ => {
                 return Err(Error::Invalid(
-                    "Jiuwenbox bootstrap must match the deployment RuntimeProfile EROFS".into(),
+                    "Jiuwenbox requires matching EROFS settings or bind without jiuwenbox.bootstrap".into(),
                 ));
             }
         }
@@ -356,16 +360,22 @@ impl Jiuwenbox {
             .cloned()
             .ok_or_else(|| unavailable("invalid Jiuwenbox inventory"))
     }
+    pub(crate) fn add_execd_labels(&self, labels: &mut BTreeMap<String, String>) {
+        self.launch.add_execd_labels(labels);
+    }
+
     fn root(&self) -> PathBuf {
+        if let (None, Some(profile)) = (&self.config.bootstrap, &self.launch.runtime_profile) {
+            return PathBuf::from(&profile.bootstrap.root);
+        }
         self.config.state_dir.join("bootstrap").join("current")
     }
     async fn prepare_bootstrap(&self) -> Result<PathBuf> {
+        let Some(bootstrap) = &self.config.bootstrap else {
+            return Ok(self.root());
+        };
         self.bootstrap_root
-            .get_or_try_init(|| async {
-                self.host
-                    .prepare(&self.config.bootstrap, &self.root())
-                    .await
-            })
+            .get_or_try_init(|| async { self.host.prepare(bootstrap, &self.root()).await })
             .await
             .cloned()
     }
@@ -544,6 +554,14 @@ impl Jiuwenbox {
             ));
         }
         let mut common = self.launch.clone();
+        if let Some(profile) = &mut common.runtime_profile {
+            profile.select_runtime(&spec.runtime_class);
+        }
+        let target = self
+            .config
+            .bootstrap
+            .as_ref()
+            .map_or("/__adx", |b| b.target.as_str());
         if spec.runtime_class == "conch" {
             common.runtime_logs = None;
         }
@@ -553,8 +571,7 @@ impl Jiuwenbox {
         request.envs.remove("ADX_CHECKPOINT_HANDOFF_FILE");
         request.envs.remove("ADX_ENV_FILE");
         request.envs.remove("ADX_EXECD_CONTROL_SOCKET_PATH");
-        let mut mounts =
-            vec![json!({"host_path":root,"sandbox_path":self.config.bootstrap.target,"mode":"ro"})];
+        let mut mounts = vec![json!({"host_path":root,"sandbox_path":target,"mode":"ro"})];
         if spec.execution.inherit_entrypoint {
             if image.process.is_none() {
                 return Err(Error::Invalid(
@@ -583,8 +600,8 @@ impl Jiuwenbox {
                     .options
                     .iter()
                     .any(|s| !matches!(s.as_str(), "ro" | "rw" | "rbind"))
-                || Path::new(&mount.target).starts_with(&self.config.bootstrap.target)
-                || Path::new(&self.config.bootstrap.target).starts_with(&mount.target)
+                || Path::new(&mount.target).starts_with(target)
+                || Path::new(target).starts_with(&mount.target)
                 || Path::new(&mount.target).starts_with("/__adx_launch")
                 || Path::new("/__adx_launch").starts_with(&mount.target)
             {
@@ -699,7 +716,7 @@ impl Jiuwenbox {
             body["stdout"] = json!(request.stdout);
             body["stderr"] = json!(request.stderr);
         }
-        let exec = json!({"job_id":"adx-execd","command":self.config.bootstrap.command,"workdir":request.cwd,"env":request.envs});
+        let exec = json!({"job_id":"adx-execd","command":self.launch.command,"workdir":request.cwd,"env":request.envs});
         Ok((body, exec))
     }
 

@@ -10,7 +10,7 @@ Install this verified ADX release package on the current Linux host.
 Options:
   --prefix DIR       ADX installation root (default: /opt/adx)
   --bin-dir DIR      Directory exposed through PATH (default: /usr/local/bin)
-  --execd-bind       Prepare a minimal digest-addressed Execd tree for runsc
+  --execd-bind       Prepare a minimal digest-addressed Execd tree for runsc or Jiuwenbox
   --replace          Replace the same release if it is already installed
   -h, --help         Show this help
 USAGE

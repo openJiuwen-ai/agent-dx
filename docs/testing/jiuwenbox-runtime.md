@@ -24,15 +24,33 @@ ADX 通过现有 `/api/v1/timeout` 验证 idle reaper 已关闭，不修改其�
 
 同一节点的 Jiuwenbox/conchd 实例及其 `adx-*` 资源必须由本 ADXlet 独占管理，不能让
 其他节点或另一个 ADXlet 共用这些后端。非 ADX 前缀实例不参与孤儿回收。
-节点上安装 mount、iproute2。Supervisor 支持 cgroup v1（需要 Linux pidfd 系统调用）或
+节点上安装 iproute2。使用 EROFS 后端时还需安装 mount 并允许 ADXlet 只读挂载 EROFS。Supervisor 支持 cgroup v1（需要 Linux pidfd 系统调用）或
 支持 `cgroup.kill` 的 cgroup v2；两种模式均需 memory、cpu、pids controller。Jiuwenbox/Conch
-自身所需的防火墙工具由其部署提供。ADXlet 需要只读 EROFS 挂载、读取和清理 supervisor
+自身所需的防火墙工具由其部署提供。ADXlet 需要读取和清理 supervisor
 cgroup/netns/veth 的权限；其宿主挂载、网络和 PID/cgroup 视图须与
 Jiuwenbox/conchd 一致。容器部署还需要正确的挂载传播，不能仅在 adxlet 私有命名空间
 看到 bootstrap。Conch guest 必须包含现有 virtiofs volume 支持。
 
-bootstrap.image 是独立 Execd EROFS，sha256 必须替换为安装产物的真实摘要，不能使用
-示例中的零值。启动入口必须位于 bootstrap.target 下。Jiuwenbox 驱动初始化时检查
+**使用节点发布包中的 Execd（示例默认配置）**
+
+1. 在节点执行 `sudo ./install.sh --prefix /opt/adx --execd-bind`。将示例中
+   `runtime_profile.bootstrap.root` 末尾的 64 个零替换为发布包 `manifest.json`
+   中 `runtime/adx-execd` 的 SHA256。使用 `type: bind` 时省略 `jiuwenbox.bootstrap`。
+2. 仅使用 Jiuwenbox 时，默认运行时选 `supervisor` 或 `conch`，入口为
+   `/__adx/usr/local/bin/adx-execd`。创建时指定已绑定的业务镜像。
+   `rootfs.path` 是统一配置要求的本地路径，Jiuwenbox 使用业务镜像作为根，不挂载该文件。
+   与 runsc 混部时使用 [runsc 的配置](../deployment/runtime-environment.md#runsc-独立挂载-execd-和-init)，
+   API Server 按请求的运行时选择入口。
+3. ADXlet 启动时校验 Execd 目录和摘要。Supervisor 和 Conch 将同一目录只读挂载到
+   `/__adx`，直接启动 Execd，无需挂载 init。继承镜像入口时仍单独挂载 `/__adx_launch`。
+   升级时更新节点和 API Server 的部署配置，旧沙箱退出前保留对应目录。
+   Jiuwenbox 不使用 `execd_cache_bytes`，不支持快照恢复。
+
+**沿用 EROFS 部署**
+
+保留 `jiuwenbox.bootstrap`，将 `image` 和 `sha256` 设为独立 Execd EROFS 的路径和真实摘要。
+`command` 的入口必须位于 `target` 下。若同时配置 `runtime_profile`，其 bootstrap 类型须为
+`erofs`，路径、目标和命令须一致。Jiuwenbox 驱动初始化时检查
 当前镜像的内容摘要和 EROFS magic，再准备只读挂载并转换为 supervisor bind 或 Conch volume。
 已有 EROFS 挂载按实际挂载设备的内容摘要判断能否复用，不要求 backing file 与当前发布包
 位于同一路径。内容不一致时，先正常卸载再挂载当前镜像；卸载失败（包括 target is busy）
@@ -103,7 +121,7 @@ ADXlet 不另建宿主过滤链。创建与更新使用相同的保守映射，�
 
 ## 生命周期和故障边界
 
-`state_dir` 放置进程文件锁、Execd 入口配置和共享 EROFS 挂载目录，不保存额外的
+`state_dir` 放置进程文件锁、Execd 入口配置和可选的共享 EROFS 挂载目录，不保存额外的
 所有权数据库或恢复日志。文件锁防止同一目录由两个 ADXlet 同时使用；挂载及入口文件
 在使用期间不可清空。内存记录只协调当前进程的重复请求、创建与删除，并不作为恢复权威。
 后端 ID 是完整 runtime ID 的固定摘要（`adx-` 加 28 位 SHA256 十六进制，总长 32）。
@@ -143,7 +161,7 @@ RestartPolicy；保持 Environment ID/assignment，使用新 runtime ID，沿用
 
 `platform/adxlet/tests/jiuwenbox_runtime.rs` 使用真实 HTTP/UDS，替换特权 host 边界，
 覆盖挂载请求、身份注入、重复创建、deadline 晚到、删除失败、后端重启清理、未知状态
-和删除屏障。它不启动 bubblewrap/VM，也不证明 virtiofs、EROFS 或内核网络运行成功。
+和删除屏障。在一次性 Linux 容器中以 root 运行 `bash build/release/tests/execd_history.sh` 可补测两种运行时的只读 bind 和混部节点。它不启动 bubblewrap/VM，也不证明 virtiofs、EROFS 或内核网络运行成功。
 
 ```sh
 cargo test -p adxlet --test jiuwenbox_policy --test jiuwenbox_runtime --test jiuwenbox_network -j 2

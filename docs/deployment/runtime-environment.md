@@ -95,7 +95,7 @@ runtime_profile:
     image_process_config: /etc/adx-image-process.json
 ```
 
-默认根和自定义根均从 `/__adx_init` 和 `/__adx` 两个只读目录启动。PID 1 将自身复制到 sealed memfd，启动 `/__adx/usr/local/bin/adx-execd`，转发信号并回收孤儿进程。Execd 从文件运行。禁止覆盖挂载点及其子路径。Firecracker、Jiuwenbox、需要额外服务的自定义根和使用 `managedRuntimeProfile` 的部署继续使用完整运行环境。
+默认根和自定义根均从 `/__adx_init` 和 `/__adx` 两个只读目录启动。PID 1 将自身复制到 sealed memfd，启动 `/__adx/usr/local/bin/adx-execd`，转发信号并回收孤儿进程。Execd 从文件运行。禁止覆盖挂载点及其子路径。[Jiuwenbox 的 Supervisor 和 Conch](../testing/jiuwenbox-runtime.md#启动和配置) 可共用同一份 Execd 目录，直接启动 Execd，无需挂载 init。Firecracker、需要额外服务的自定义根和使用 `managedRuntimeProfile` 的部署继续使用完整运行环境。
 
 安装器按摘要安装独立副本。节点注册时核对目录、权限、架构和摘要。运行中保持目录不可变，升级时排空旧节点，随新节点部署当前版本。新建使用节点自带版本。恢复和再次拍快照沿用原实例版本。旧入口的快照需保留原恢复池。验证见 [E2E 说明](../../build/e2e/README.md)。
 

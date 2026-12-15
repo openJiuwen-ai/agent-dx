@@ -45,6 +45,17 @@ pub struct Config {
     pub platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
 }
 
+impl Config {
+    pub(crate) fn add_execd_labels(&self, labels: &mut BTreeMap<String, String>) {
+        if let Some(bootstrap) = self.runtime_profile.as_ref().map(|p| &p.bootstrap) {
+            if let Some(digest) = bootstrap.execd_digest() {
+                labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
+                labels.insert(RECOVERY_EXECD_SHA256.into(), digest.into());
+            }
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -234,12 +245,7 @@ impl Sandboxd {
         if !labels.is_empty() {
             labels.insert(adx_core::checkpoint::RECOVERY_OCI_NODE.into(), "1".into());
         }
-        if let Some(bootstrap) = self.config.runtime_profile.as_ref().map(|p| &p.bootstrap) {
-            if let Some(digest) = bootstrap.execd_digest() {
-                labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
-                labels.insert(RECOVERY_EXECD_SHA256.into(), digest.into());
-            }
-        }
+        self.config.add_execd_labels(&mut labels);
         labels
     }
 
@@ -976,7 +982,7 @@ pub(crate) fn build_start_request(
             }]
         }));
     }
-    if let Some(bind) = spec.execd_bind() {
+    if let Some(bind) = spec.execd_bind().filter(|_| spec.runtime_class == "runsc") {
         let init = bind
             .runtime_dir()
             .ok_or_else(|| Error::Invalid("missing init root".into()))?

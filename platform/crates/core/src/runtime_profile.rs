@@ -52,6 +52,15 @@ fn absolute(value: &str) -> bool {
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 pub const INIT_ENTRY: &str = "/__adx_init/adx-init";
+pub const EXECD_ENTRY: &str = "/__adx/usr/local/bin/adx-execd";
+
+fn bind_entry(runtime: &str) -> Option<&'static str> {
+    match runtime {
+        "runsc" => Some(INIT_ENTRY),
+        "supervisor" | "conch" => Some(EXECD_ENTRY),
+        _ => None,
+    }
+}
 
 impl Bootstrap {
     pub fn runtime_dir(&self) -> Option<&Path> {
@@ -69,6 +78,10 @@ impl Bootstrap {
 
     /// Historical trees must be materialized under the exact capture prefix.
     pub fn history_compatible(&self, labels: &BTreeMap<String, String>) -> bool {
+        // Only runsc snapshots use the init entrypoint and archived Execd trees.
+        if self.entrypoint != [INIT_ENTRY] {
+            return false;
+        }
         self.runtime_dir()
             .and_then(Path::to_str)
             .is_some_and(|root| {
@@ -89,6 +102,16 @@ impl Bootstrap {
 }
 
 impl RuntimeProfile {
+    /// The deployment owns the digest. The selected runtime determines its launcher.
+    pub fn select_runtime(&mut self, runtime: &str) {
+        self.rootfs.runtime_class = runtime.into();
+        if self.bootstrap.r#type == "bind" {
+            if let Some(entry) = bind_entry(runtime) {
+                self.bootstrap.entrypoint = vec![entry.into()];
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         let rootfs_source = match self.rootfs.r#type.as_str() {
             "local" => absolute(&self.rootfs.path) && self.rootfs.image.is_empty(),
@@ -101,14 +124,15 @@ impl RuntimeProfile {
                     && self.bootstrap.execd_digest().is_some()
                     && self.bootstrap.image.is_empty()
                     && self.bootstrap.target == "/__adx"
-                    && self.bootstrap.entrypoint == [INIT_ENTRY]
+                    && bind_entry(&self.rootfs.runtime_class)
+                        .is_some_and(|entry| self.bootstrap.entrypoint == [entry])
             }
             "erofs" => absolute(&self.bootstrap.root) && self.bootstrap.image.is_empty(),
             "image" => self.bootstrap.root.is_empty() && valid_image(&self.bootstrap.image),
             _ => false,
         };
         let matching_sources = match (self.rootfs.r#type.as_str(), self.bootstrap.r#type.as_str()) {
-            ("local", "bind") => self.rootfs.runtime_class == "runsc",
+            ("local", "bind") => true,
             ("local", "erofs") => self.rootfs.path == self.bootstrap.root,
             ("image", "image") => self.rootfs.image == self.bootstrap.image,
             _ => false,
@@ -130,7 +154,7 @@ impl RuntimeProfile {
                 .iter()
                 .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
         {
-            return Err(Error::Invalid("runtime profile requires matching local/EROFS, runsc local/Execd bind or OCI image sources, an absolute target and an entrypoint beneath it".into()));
+            return Err(Error::Invalid("runtime profile requires matching local/EROFS, runsc or Jiuwenbox local/Execd bind or OCI image sources, an absolute target and an entrypoint beneath it".into()));
         }
         Ok(())
     }

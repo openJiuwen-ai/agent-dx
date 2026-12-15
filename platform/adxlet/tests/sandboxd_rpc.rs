@@ -2522,8 +2522,24 @@ async fn execd_bind_create_restore_and_session_measurements() {
     environment.runtime_profile = config.runtime_profile.clone();
     environment.image = format!("app@sha256:{}", "d".repeat(64));
     let server = Server::default();
+    let backend = serde_json::from_value(serde_json::json!({
+        "socket":tmp.path().join("j.sock"),"state_dir":tmp.path().join("jiu"),
+        "classes":{"supervisor":{"images":{"agent:v1":{}}}}
+    }))
+    .unwrap();
+    let jiuwenbox = adxlet::jiuwenbox::Jiuwenbox::with_host(
+        backend,
+        config.clone(),
+        Arc::new(adxlet::jiuwenbox::host::LinuxHost),
+    )
+    .await
+    .unwrap();
     let (adapter, _harness) = connect_config(server.clone(), config).await;
     let labels = adapter.recovery_labels();
+    let mixed =
+        adxlet::runtime_router::RuntimeRouter::new(Some(adapter.clone()), Some(jiuwenbox)).unwrap();
+    assert_eq!(mixed.recovery_labels(), labels);
+    assert!(mixed.checkpoint_supported("supervisor").await.is_err());
     assert!(!labels.contains_key("ADX_RECOVERY_EXECD_HISTORY"));
     assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
     assert!(labels.contains_key("ADX_RECOVERY_ROOTFS_SHA256"));

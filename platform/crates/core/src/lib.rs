@@ -313,8 +313,8 @@ impl EnvironmentSpec {
         if let Some(environment) = &self.runtime_profile {
             environment.validate()?;
             if environment.bootstrap.r#type == "bind" {
-                if self.runtime_class != "runsc" {
-                    return Err(Error::Invalid("Execd bind requires runsc".into()));
+                if self.runtime_class != environment.rootfs.runtime_class {
+                    return Err(Error::Invalid("Execd bind runtime mismatch".into()));
                 }
                 if self.custom_rootfs() && self.required_services().next().is_some() {
                     return Err(Error::Invalid(

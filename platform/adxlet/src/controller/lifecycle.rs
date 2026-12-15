@@ -392,6 +392,10 @@ impl Controller {
                 .unwrap_or_default()
                 .storage,
         )?;
+        self.services
+            .runtime
+            .checkpoint_supported(&self.record.spec.runtime_class)
+            .await?;
         let profile = tokio::time::timeout_at(deadline, self.capture_profile(storage))
             .await
             .map_err(|_| Error::Unavailable("pause timed out preparing Execd".into()))??;
@@ -589,10 +593,6 @@ impl Controller {
             .checkpoint
             .clone()
             .ok_or_else(|| Error::Invalid("checkpoint storage is not configured".into()))?;
-        self.services
-            .runtime
-            .checkpoint_supported(&self.record.spec.runtime_class)
-            .await?;
         let staged = self
             .capture_directory(
                 services.store.as_ref(),

@@ -500,7 +500,7 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
 async fn inherited_workload_overrides_reach_execd_for_both_jiuwenbox_runtimes() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
-        let bootstrap = &fixture.config.bootstrap;
+        let bootstrap = fixture.config.bootstrap.as_ref().unwrap();
         let profile = serde_json::from_value(json!({
             "rootfs":{"runtime_class":class,"type":"local","path":bootstrap.image},
             "bootstrap":{"type":"erofs","root":bootstrap.image,"target":bootstrap.target,
@@ -1005,6 +1005,80 @@ async fn backend_epoch_change_is_cleaned_during_session_recovery() {
     assert!(node.accepting_allocations());
     assert!(fixture.native.physical.lock().unwrap().is_empty());
     assert!(driver.inventory().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires root and ADX_EXECD_FIXTURE"]
+async fn jiuwenbox_bind_mounts_the_deployed_tree_without_erofs_or_init() {
+    let root = PathBuf::from(std::env::var("ADX_EXECD_FIXTURE").unwrap()).join("A");
+    let digest = std::fs::read_to_string(root.join("digest")).unwrap();
+    let tree = root.join("execd").join(&digest);
+    let fixture = Fixture::new();
+    let mut raw = serde_json::to_value(&fixture.config).unwrap();
+    raw.as_object_mut().unwrap().remove("bootstrap");
+    let launch = LaunchConfig {
+        runtime_profile: Some(serde_json::from_value(json!({
+            "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
+            "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
+        })).unwrap()),
+        ..Default::default()
+    };
+    let config = serde_json::from_value(raw).unwrap();
+    let driver = Jiuwenbox::with_host(config, launch.clone(), fixture.host.clone())
+        .await
+        .unwrap();
+    let router = adxlet::runtime_router::RuntimeRouter::new(None, Some(driver)).unwrap();
+    let labels = router.recovery_labels();
+    assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
+    assert!(!labels.contains_key("ADX_RECOVERY_EXECD_HISTORY"));
+    fixture.backend.release.add_permits(1);
+    for (class, id, generation) in [
+        ("supervisor", "tenant-agent-1", 1),
+        ("conch", "tenant-agent-2", 2),
+    ] {
+        let mut wanted = spec(class);
+        let mut profile = launch.runtime_profile.clone().unwrap();
+        profile.rootfs.runtime_class = class.into();
+        profile.bootstrap.entrypoint = vec!["/__adx/usr/local/bin/adx-execd".into()];
+        wanted.runtime_profile = Some(profile);
+        let mut wrong = wanted.clone();
+        wrong.runtime_profile.as_mut().unwrap().bootstrap.root = format!("/else/execd/{digest}");
+        assert!(router.start(&wrong, id, generation, &[]).await.is_err());
+        router.start(&wanted, id, generation, &[]).await.unwrap();
+        {
+            let calls = fixture.backend.calls.lock().unwrap();
+            let body = &calls
+                .iter()
+                .rev()
+                .find(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes")
+                .unwrap()
+                .2;
+            let policy = if class == "conch" {
+                &body["policy"]["conch"]
+            } else {
+                &body["policy"]
+            };
+            let mounts = policy["filesystem_policy"]["bind_mounts"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                mounts[0],
+                json!({"host_path":tree,"sandbox_path":"/__adx","mode":"ro"})
+            );
+            assert_eq!(mounts.len(), 2);
+            assert_eq!(mounts[1]["sandbox_path"], "/__adx_launch");
+            let exec = &calls
+                .iter()
+                .rev()
+                .find(|(_, p, _)| p.ends_with("/exec_background"))
+                .unwrap()
+                .2;
+            assert_eq!(exec["command"], json!(["/__adx/usr/local/bin/adx-execd"]));
+        }
+        assert!(router.checkpoint_supported(class).await.is_err());
+        router.remove(id).await.unwrap();
+    }
+    assert_eq!(fixture.host.prepares.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -17,10 +17,14 @@ pub struct RuntimeRouter {
 }
 impl RuntimeRouter {
     pub fn recovery_labels(&self) -> std::collections::BTreeMap<String, String> {
-        self.sandboxd
-            .as_ref()
-            .map(Sandboxd::recovery_labels)
-            .unwrap_or_default()
+        if let Some(runtime) = &self.sandboxd {
+            return runtime.recovery_labels();
+        }
+        let mut labels = std::collections::BTreeMap::new();
+        if let Some(runtime) = &self.jiuwenbox {
+            runtime.add_execd_labels(&mut labels);
+        }
+        labels
     }
 
     pub fn new(sandboxd: Option<Sandboxd>, jiuwenbox: Option<Jiuwenbox>) -> Result<Self> {

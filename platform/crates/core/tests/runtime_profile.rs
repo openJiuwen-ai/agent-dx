@@ -91,7 +91,7 @@ fn rejects_relative_image_process_config_path() {
 }
 
 #[test]
-fn bind_is_specific_to_the_digest_tree_and_runsc_entrypoint() {
+fn bind_is_specific_to_the_digest_tree_and_runtime_entrypoint() {
     let root = format!("/opt/adx/runtime/execd/{}", "a".repeat(64));
     let mut value = runtime_profile("local", "/root.img", "", "bind", &root, "");
     assert!(value.validate().is_err());
@@ -102,6 +102,20 @@ fn bind_is_specific_to_the_digest_tree_and_runsc_entrypoint() {
     );
     value.bootstrap.entrypoint = vec!["/__adx_init/adx-init".into()];
     value.validate().unwrap();
+    let history = [(
+        adx_core::checkpoint::RECOVERY_EXECD_HISTORY.into(),
+        "/opt/adx/runtime".into(),
+    )]
+    .into();
+    assert!(value.bootstrap.history_compatible(&history));
+    for class in ["supervisor", "conch"] {
+        let mut direct = value.clone();
+        direct.rootfs.runtime_class = class.into();
+        assert!(direct.validate().is_err());
+        direct.select_runtime(class);
+        direct.validate().unwrap();
+        assert!(!direct.bootstrap.history_compatible(&history));
+    }
     for invalid in [
         "/etc",
         "/execd/current",

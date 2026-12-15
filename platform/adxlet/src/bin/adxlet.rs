@@ -1003,7 +1003,12 @@ mod tests {
         )))
         .unwrap();
         assert!(config.sandboxd_socket.is_none());
-        config.jiuwenbox.as_ref().unwrap().validate().unwrap();
+        let backend = config.jiuwenbox.as_ref().unwrap();
+        backend.validate().unwrap();
+        assert!(backend.bootstrap.is_none());
+        let profile = config.runtime_profile.unwrap();
+        profile.validate().unwrap();
+        assert_eq!(profile.bootstrap.r#type, "bind");
         assert!(matches!(
             config.resource_source,
             Some(ResourceSource::Auto { .. })
