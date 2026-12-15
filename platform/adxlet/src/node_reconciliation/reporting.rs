@@ -299,6 +299,13 @@ impl NodeReporting {
                 let response = response.into_inner();
                 self.manager
                     .observe_coordinator_epoch(response.coordinator_epoch);
+                if let Some(policy) = response.execd_policy {
+                    self.manager
+                        .services
+                        .execd_policy
+                        .update(policy, self.interval.saturating_mul(3))
+                        .map_err(status)?;
+                }
                 // Coordinator validates whether this node session can continue.
                 // Its primary epoch alone does not withdraw node admission.
                 Ok(match response.upgrade_control {

@@ -28,13 +28,14 @@ pub(crate) use maintenance::{
 mod node_retirement;
 mod observability;
 use observability::CounterUpdate;
+mod execd_policy;
 mod recovery;
 pub use observability::{
     BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
 };
-pub(crate) use recovery::scoped_migration_receiver;
 pub(crate) use recovery::validate_checkpoint_target;
 pub(crate) use recovery::{checkpoint_requirements, recovery_profile_requirements};
+pub(crate) use recovery::{scoped_migration_receiver, PreparedExecd};
 pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
 mod checkpoint_contention_tests;
@@ -76,6 +77,18 @@ pub use volumes::{
 const HEADER: &str = "header";
 const UPGRADE: &str = "node-upgrade";
 const UPGRADE_VERSION: &str = "node-upgrade-version";
+// Shared by both assignment writes. The deadline is a condition only, never
+// a stored field. Redis checks its own clock after any queuing or retries.
+const CHECK_CONTROL: &str = r#"
+local function control_matches(encoded)
+    for field,value in pairs(cjson.decode(encoded)) do
+        if field == '@valid-until' then
+            if tonumber(redis.call('TIME')[1]) >= tonumber(value) then return false end
+        elseif (redis.call('HGET',KEYS[1],field) or '') ~= value then return false end
+    end
+    return true
+end
+"#;
 // Both epoch changes and discovery writes must check Redis TIME and the
 // holder in the write itself. A delayed command can outlive any earlier renew.
 // Standalone storage users without election use the empty holder.
@@ -1130,7 +1143,7 @@ impl RedisStore {
             String::new()
         };
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(format!("{}{}{}{}",maintenance::LUA,membership::LUA,business_summary::APPLY,r#"
+        cmd.arg(format!("{}{}{}{}{}",maintenance::LUA,membership::LUA,business_summary::APPLY,CHECK_CONTROL,r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
             local old = redis.call('HGET',KEYS[1],ARGV[2])
             if ARGV[3] == '' then if old then return 0 end
@@ -1139,10 +1152,7 @@ impl RedisStore {
             local facts = cjson.decode(ARGV[7])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
             if ARGV[8] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[8] then return 0 end
-            local checks = cjson.decode(ARGV[10])
-            for field,value in pairs(checks) do
-                if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end
-            end
+            if not control_matches(ARGV[10]) then return 0 end
             business_apply(KEYS[3],facts)
             environment_put(ARGV[2],ARGV[4])
             if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[9]) end
@@ -1525,6 +1535,8 @@ fn snapshot_until(
             out.nodes.insert(id.into(), decode(value)?);
         } else if let Some(id) = key.strip_prefix("environment:") {
             out.environments.insert(id.into(), decode(value)?);
+        } else if key == execd_policy::FIELD {
+            execd_policy::validate(&decode(value)?)?;
         } else if key == UPGRADE {
             decode::<UpgradeTask>(value)?.validate()?;
         } else if key != HEADER
@@ -2423,6 +2435,17 @@ impl Session {
         assignment: Assignment,
         request_id: &str,
     ) -> Result<StoredEnvironment> {
+        self.reserve_prepared(spec, assignment, request_id, None)
+            .await
+    }
+
+    pub(crate) async fn reserve_prepared(
+        &self,
+        spec: EnvironmentSpec,
+        assignment: Assignment,
+        request_id: &str,
+        prepared: Option<&PreparedExecd>,
+    ) -> Result<StoredEnvironment> {
         self.pin_volumes(&spec).await?;
         if let Some(id) = &spec.snapshot_id {
             let snapshot = self.get_snapshot(id).await?;
@@ -2491,19 +2514,23 @@ impl Session {
                 None
             };
 
+            let mut checks = vec![
+                (UPGRADE.into(), upgrade_value.clone()),
+                (
+                    format!("node:{}", record.assignment.node_id),
+                    node_value.clone(),
+                ),
+            ];
+            if let Some(proof) = prepared {
+                proof.guard(&node, &mut checks)?;
+            }
             if Box::pin(self.assignment_cas_checked(
                 &header,
                 None,
                 &record,
                 catalog.as_ref(),
                 None,
-                &[
-                    (UPGRADE.into(), upgrade_value.clone()),
-                    (
-                        format!("node:{}", record.assignment.node_id),
-                        node_value.clone(),
-                    ),
-                ],
+                &checks,
             ))
             .await?
             {
@@ -2723,6 +2750,7 @@ impl Session {
                 .get_snapshot(result.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?)
                 .await?;
             if snapshot.template.tenant_id != result.spec.tenant_id
+                || snapshot.recovery_profile != source.recovery_profile
                 || snapshot.artifact != source.artifact
                 || source.origin.as_ref() != Some(&snapshot.origin()?)
                 || !snapshot

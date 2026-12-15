@@ -61,16 +61,18 @@ def reuse_image(stage, url, digest, expected):
     component = stage / 'previous-execd'
     component.mkdir()
     payload = {'manifest.json', 'adx-execd', 'adx-runtime-rootfs.img', 'envd-manifest.json', 'envd-LICENSE'}
+    optional = {'adx-init', 'adx-split-rootfs.img', 'adx-split-rootfs.json'}
     with tarfile.open(archive, 'r:gz') as source:
         for member in source:
             path = PurePosixPath(member.name)
             if path == PurePosixPath('.') and member.isdir():
                 continue
-            if path.as_posix() not in payload or not member.isfile():
+            if path.as_posix() not in payload | optional or not member.isfile():
                 raise ValueError('unexpected previous Execd archive member')
             with source.extractfile(member) as stream, (component / path).open('xb') as target:
                 shutil.copyfileobj(stream, target)
-            payload.remove(path.as_posix())
+            payload.discard(path.as_posix())
+            optional.discard(path.as_posix())
     if payload:
         raise ValueError('previous Execd archive is incomplete')
 
@@ -211,7 +213,8 @@ def install_envd(root, config):
     }, sort_keys=True) + '\n')
 
 
-def build(binary, output, *, base_archive=None, target=None, envd=None, reuse_url=None, reuse_sha256=None):
+def build(binary, output, *, base_archive=None, target=None, envd=None, reuse_url=None, reuse_sha256=None,
+          split_execd=False):
     if output.exists() or output.with_suffix('.json').exists():
         raise ValueError('output already exists')
     target = target or platform.machine() + '-unknown-linux-gnu'
@@ -224,6 +227,8 @@ def build(binary, output, *, base_archive=None, target=None, envd=None, reuse_ur
         if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', envd.default_user):
             raise ValueError('invalid envd default user')
         static_executable(envd.binary, target)
+    if split_execd and (reuse_url is not None or reuse_sha256 is not None):
+        raise ValueError('cannot reuse an embedded Execd root for a split image')
     if reuse_url is not None or reuse_sha256 is not None:
         url = urlsplit(reuse_url or '')
         valid_host = url.scheme == 'https' and url.hostname and url.username is None
@@ -240,6 +245,10 @@ def build(binary, output, *, base_archive=None, target=None, envd=None, reuse_ur
     metadata = {key: pin[key] for key in ('schema_version', 'distribution', 'version', 'image_reference')}
     metadata.update(target=target, manifest_digest=base['manifest_digest'],
                     base_sha256=base['sha256'], execd_sha256=sha256(binary))
+    if split_execd:
+        # Keep guest identity independent of both standalone executables.
+        del metadata['execd_sha256']
+        metadata['layout'] = 'split-v1'
     provenance = {}
     if envd is not None:
         # The guest metadata stays independent of this release-side reuse fingerprint.
@@ -281,15 +290,24 @@ def build(binary, output, *, base_archive=None, target=None, envd=None, reuse_ur
         executable = root / 'usr/local/bin/adx-execd'
         if executable.is_symlink():
             raise ValueError('Execd output is a symlink')
-        shutil.copyfile(binary, executable)
-        executable.chmod(0o755)
+        if split_execd:
+            directory(root, '__adx_init')
+            if executable.exists():
+                raise ValueError('base image already contains Execd')
+            if any((root / '__adx').iterdir()) or any((root / '__adx_init').iterdir()):
+                raise ValueError('split mountpoints must be empty')
+        else:
+            shutil.copyfile(binary, executable)
+            executable.chmod(0o755)
         if envd is not None:
             install_envd(root, envd)
-        for name in ('usr', 'bin', 'sbin', 'etc', 'home', 'root', 'lib', 'lib64'):
-            (root / '__adx' / name).symlink_to('/' + name)
+        if not split_execd:
+            for name in ('usr', 'bin', 'sbin', 'etc', 'home', 'root', 'lib', 'lib64'):
+                (root / '__adx' / name).symlink_to('/' + name)
         write_file(root / 'etc/adx-runtime-rootfs.json', json.dumps(metadata, sort_keys=True) + '\n')
         image = stage / 'rootfs.img'
-        subprocess.run([mkfs, '-E', 'noinline_data', str(image), str(root)], check=True)
+        options = ['-T', '0', '-U', '00000000-0000-0000-0000-000000000000'] if split_execd else []
+        subprocess.run([mkfs, *options, '-E', 'noinline_data', str(image), str(root)], check=True)
         subprocess.run([_executable('fsck.erofs'), str(image)], check=True)
         metadata['rootfs_sha256'] = sha256(image)
         shutil.copyfile(image, output)
@@ -298,6 +316,7 @@ def build(binary, output, *, base_archive=None, target=None, envd=None, reuse_ur
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--split-execd', action='store_true')
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--envd-binary', type=Path)
     parser.add_argument('--envd-default-user', default='user')
@@ -309,4 +328,5 @@ if __name__ == '__main__':
     args = parser.parse_args()
     envd_config = EnvdConfig(args.envd_binary, args.envd_default_user) if args.envd_binary else None
     build(args.binary, args.output, base_archive=args.base_archive, target=args.target, envd=envd_config,
-          reuse_url=args.reuse_url, reuse_sha256=args.reuse_sha256)
+          reuse_url=args.reuse_url, reuse_sha256=args.reuse_sha256,
+          split_execd=args.split_execd)

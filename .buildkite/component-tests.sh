@@ -31,6 +31,10 @@ cargo test --locked -j "${JOBS:-4}" "${args[@]}"
 
 # These tests need the pinned Redis binary in the CI image and opt in explicitly.
 if [[ $component == platform ]]; then
+  echo '--- :test_tube: Execd checkpoint history'
+  cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --lib -- --ignored --test-threads=1 \
+    rpc::recovery::tests::history_tests execd_deadline_checked_inside_redis_write
+  bash build/release/tests/execd_history.sh
   echo '--- :test_tube: Redis lease and standby ST'
   lease_args=(--ignored --test-threads=1)
   for test in \

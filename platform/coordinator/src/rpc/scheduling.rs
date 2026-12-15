@@ -1,6 +1,8 @@
 //! Stage capacity under State, persist outside it, then revalidate the exact owner.
 use super::*;
-use crate::storage::{scoped_migration_receiver, CreationSummary, UpgradeOperation, UpgradeTask};
+use crate::storage::{
+    scoped_migration_receiver, CreationSummary, PreparedExecd, UpgradeOperation, UpgradeTask,
+};
 use futures_util::{stream, StreamExt};
 use std::sync::atomic::AtomicBool;
 
@@ -12,6 +14,7 @@ struct Reservation {
     spec: EnvironmentSpec,
     assignment: adx_core::Assignment,
     previous: Option<Arc<StoredEnvironment>>,
+    cold_target: Option<StoredNode>,
     request_id: String,
     epoch: u64,
     recovery_generation: u64,
@@ -31,25 +34,147 @@ struct Round {
 }
 
 impl Reservation {
+    async fn prepare_history(
+        &self,
+        service: &CoordinatorRpc,
+        session: &Session,
+    ) -> Result<Option<PreparedExecd>> {
+        let Some(node) = self.cold_target.as_ref() else {
+            return Ok(None);
+        };
+        tokio::time::timeout(service.0.timeout, self.prepare_on(service, session, node))
+            .await
+            .map_err(|_| Error::Unavailable("Execd dependency preparation timed out".into()))?
+            .map(Some)
+    }
+
+    async fn prepare_on(
+        &self,
+        service: &CoordinatorRpc,
+        session: &Session,
+        node: &StoredNode,
+    ) -> Result<PreparedExecd> {
+        let bind = self.spec.execd_bind().ok_or(Error::Conflict)?;
+        let sha256 = bind.execd_digest().ok_or(Error::Conflict)?;
+        let (artifact, evidence, checkpoint_id, source_generation) =
+            if let Some(old) = &self.previous {
+                let record = old.result.as_ref().ok_or(Error::Conflict)?;
+                let point = record
+                    .checkpoint
+                    .as_ref()
+                    .or(record.snapshot_source.as_ref())
+                    .ok_or(Error::Conflict)?;
+                // StoredEnvironment::validate ties an untransferred point to this assignment.
+                let generation = point
+                    .origin
+                    .as_ref()
+                    .map_or(old.assignment.generation, |o| o.ownership_generation);
+                (
+                    point.artifact.clone(),
+                    point.recovery_profile.clone(),
+                    point.id.clone(),
+                    generation,
+                )
+            } else {
+                let snapshot = session
+                    .get_snapshot(self.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?)
+                    .await?;
+                if snapshot.artifact.storage == "local" && snapshot.source_node_id != node.node.id {
+                    return Err(Error::Conflict);
+                }
+                let generation = snapshot.origin()?.ownership_generation;
+                (
+                    snapshot.artifact,
+                    snapshot.recovery_profile,
+                    snapshot.id,
+                    generation,
+                )
+            };
+        if artifact.storage == "local" {
+            if self.previous.is_some() || self.spec.snapshot_id.is_none() {
+                return Err(Error::Conflict);
+            }
+        } else {
+            crate::storage::checkpoint_requirements(&self.spec, &evidence)?;
+        }
+        if artifact.storage != "local"
+            && (artifact.scope.is_empty() || !node.checkpoint_scopes.contains(&artifact.scope))
+        {
+            return Err(Error::Conflict);
+        }
+        let target = &node.session.as_ref().ok_or(Error::Conflict)?.id;
+        let mut client = service.node_rpc_client(node, service.0.timeout).await?;
+        let policy = service.0.execd_policy.borrow().clone();
+        let request = pb::PrepareExecdRequest {
+            policy_revision: policy.as_ref().map_or(0, |p| p.revision),
+            checkpoint_id,
+            source_generation,
+            bind_root: bind.root.clone(),
+            node_session_id: target.clone(),
+            coordinator_epoch: self.epoch,
+            storage: artifact.storage,
+            scope: artifact.scope,
+            sha256: sha256.into(),
+            environment_id: self.spec.id.clone(),
+            generation: self.assignment.generation,
+        };
+        let reply = client
+            .prepare_execd(request.clone())
+            .await
+            .map_err(adx_protocol::dependency_status)?
+            .into_inner();
+        if reply.prepared.as_ref() != Some(&request) {
+            return Err(Error::Conflict);
+        }
+        let prepared = PreparedExecd {
+            policy,
+            session: target.clone(),
+            until: reply.valid_until_unix_seconds,
+        };
+        prepared.check(node)?;
+        Ok(prepared)
+    }
+
     async fn persist_migration(
         &self,
         session: &Session,
         operation: &UpgradeOperation,
         now: u64,
+        prepared: Option<&PreparedExecd>,
     ) -> Result<PublishedReservation> {
-        Box::pin(session.reserve_migration(
+        Box::pin(session.transfer_checkpoint(
             &self.previous.as_ref().ok_or(Error::Conflict)?.assignment,
             self.assignment.clone(),
             now,
-            operation.was_running,
-            &operation.source_session_id,
-            &operation.target_session_id,
+            Some(operation.was_running),
+            Some((&operation.source_session_id, &operation.target_session_id)),
+            prepared,
         ))
         .await
         .map(|record| PublishedReservation {
             record,
             fence_source: false,
         })
+    }
+
+    // Preparation has no durable side effects. Never unwind a replacement placement.
+    fn release_if_owned(&self, state: &mut State, retry: bool) -> Result<()> {
+        if state.session.epoch() == self.epoch
+            && state.recovery_generation == self.recovery_generation
+            && state
+                .scheduler
+                .shards
+                .get(self.assignment.shard_id)
+                .and_then(|shard| shard.assignment(&self.spec.id))
+                == Some(&self.assignment)
+        {
+            if retry {
+                state.scheduler.retry(&self.assignment)?;
+            } else {
+                state.scheduler.release(&self.assignment)?;
+            }
+        }
+        Ok(())
     }
 
     fn valid(&self, state: &State, fenced: &BTreeSet<String>) -> bool {
@@ -90,7 +215,11 @@ impl Reservation {
         })
     }
 
-    async fn persist(&self, session: &Session) -> Result<PublishedReservation> {
+    async fn persist(
+        &self,
+        session: &Session,
+        prepared: Option<&PreparedExecd>,
+    ) -> Result<PublishedReservation> {
         let now = recovery::now()?;
         let recovery = self
             .previous
@@ -114,11 +243,20 @@ impl Reservation {
                 .migration_operation(&old.assignment, &self.assignment)
         });
         if let Some(operation) = migration {
-            return self.persist_migration(session, operation, now).await;
+            return self
+                .persist_migration(session, operation, now, prepared)
+                .await;
         }
         if let Some(old) = recovery {
             return session
-                .reserve_recovery(&old.assignment, self.assignment.clone(), now)
+                .transfer_checkpoint(
+                    &old.assignment,
+                    self.assignment.clone(),
+                    now,
+                    None,
+                    None,
+                    prepared,
+                )
                 .await
                 .map(|record| PublishedReservation {
                     record,
@@ -132,11 +270,12 @@ impl Reservation {
         {
             return Err(Error::Conflict);
         }
-        if crate::storage::has_volumes(&self.spec) {
-            return Box::pin(session.reserve_with_request(
+        if prepared.is_some() || crate::storage::has_volumes(&self.spec) {
+            return Box::pin(session.reserve_prepared(
                 self.spec.clone(),
                 self.assignment.clone(),
                 &self.request_id,
+                prepared,
             ))
             .await
             .map(|record| PublishedReservation {
@@ -251,7 +390,24 @@ impl State {
         let source = previous.as_ref().and_then(|old| {
             create_recovery::WorkerEvidence::capture(self, &old.assignment.node_id)
         });
+        let cold_target = spec.execd_bind().and_then(|bind| {
+            let node = self.nodes.get(&assignment.node_id)?;
+            let labels = &node.node.labels;
+            let digest = bind.execd_digest()?;
+            if (previous.is_some() || spec.snapshot_id.is_some())
+                && bind.history_compatible(labels)
+                && labels
+                    .get(adx_core::checkpoint::RECOVERY_EXECD_SHA256)
+                    .map(String::as_str)
+                    != Some(digest)
+            {
+                Some(node.clone())
+            } else {
+                None
+            }
+        });
         Ok(Reservation {
+            cold_target,
             target: create_recovery::WorkerEvidence::capture(self, &assignment.node_id),
             request_id: self
                 .lifecycle
@@ -297,7 +453,7 @@ impl State {
         };
         let mut fenced = BTreeSet::new();
         for reservation in round.reservations {
-            let result = Box::pin(reservation.persist(&self.session)).await;
+            let result = Box::pin(reservation.persist(&self.session, None)).await;
             reservation.apply(self, result, &mut fenced)?;
         }
         if let Some(error) = round.error {
@@ -373,7 +529,6 @@ impl CoordinatorRpc {
                 }
                 target = current.clone();
             }
-            let now = recovery::now()?;
             let assignment = adx_core::Assignment {
                 environment_id: stored.spec.id.clone(),
                 node_id: target.node.id.clone(),
@@ -395,8 +550,17 @@ impl CoordinatorRpc {
             let service = self.clone();
             drop(state);
             let publish = tokio::spawn(async move {
+                let prepared = reservation.prepare_history(&service, &session).await;
+                {
+                    let mut state = service.0.state.lock().await;
+                    if prepared.is_err() || !reservation.valid(&state, &BTreeSet::new()) {
+                        reservation.release_if_owned(&mut state, false)?;
+                        service.0.changed.notify_waiters();
+                        return Err(prepared.err().unwrap_or(Error::Conflict));
+                    }
+                }
                 let outcome = reservation
-                    .persist_migration(&session, &operation, now)
+                    .persist_migration(&session, &operation, recovery::now()?, prepared?.as_ref())
                     .await;
                 let mut state = service.0.state.lock().await;
                 let result = reservation.apply(&mut state, outcome, &mut BTreeSet::new());
@@ -438,11 +602,14 @@ impl CoordinatorRpc {
         // The capacity ledger is already reserved. Detached completion owns
         // each pending result even when the originating RPC is cancelled.
         let task = tokio::spawn(async move {
-            let _round_guard = round_guard;
+            let (cold, hot): (Vec<_>, Vec<_>) = round
+                .reservations
+                .into_iter()
+                .partition(|r| r.cold_target.is_some());
             let mut error = round.error;
             let fenced = Arc::new(StdMutex::new(BTreeSet::new()));
             let rejected_reserve = Arc::new(AtomicBool::new(false));
-            let results = stream::iter(round.reservations.into_iter().map(|reservation| {
+            let results = stream::iter(hot.into_iter().map(|reservation| {
                 let service = service.clone();
                 let session = session.clone();
                 let fenced = Arc::clone(&fenced);
@@ -461,7 +628,7 @@ impl CoordinatorRpc {
                             return Err(Error::Conflict);
                         }
                     }
-                    let result = Box::pin(reservation.persist(&session)).await;
+                    let result = Box::pin(reservation.persist(&session, None)).await;
                     let mut state = service.0.state.lock().await;
                     let mut fenced = fenced.lock().map_err(|_| {
                         Error::Unavailable("scheduling fence state poisoned".into())
@@ -479,6 +646,43 @@ impl CoordinatorRpc {
             for result in results {
                 if let Err(failure) = result {
                     error.get_or_insert(failure);
+                }
+            }
+            // Staged cold assignments already hold capacity. Do not block unrelated
+            // scheduling rounds or environment publication during remote I/O.
+            drop(round_guard);
+            if !cold.is_empty() {
+                service.0.changed.notify_waiters();
+            }
+            let mut preparations = stream::iter(cold.into_iter().map(|reservation| {
+                let service = &service;
+                let session = &session;
+                async move {
+                    let result = reservation.prepare_history(service, session).await;
+                    (reservation, result)
+                }
+            }))
+            .buffer_unordered(4);
+            while let Some((reservation, prepared)) = preparations.next().await {
+                let _round = service.create_guard("scheduling:round".into()).await;
+                let _publication = service
+                    .create_guard(format!("publication:{}", reservation.spec.id))
+                    .await;
+                {
+                    let mut state = service.0.state.lock().await;
+                    let guard = fenced.lock().map_err(|_| Error::Conflict)?;
+                    let valid = reservation.valid(&state, &guard);
+                    if !valid || prepared.is_err() {
+                        reservation.release_if_owned(&mut state, valid)?;
+                        service.0.changed.notify_waiters();
+                        continue;
+                    }
+                }
+                let result = Box::pin(reservation.persist(&session, prepared?.as_ref())).await;
+                let mut state = service.0.state.lock().await;
+                let mut guard = fenced.lock().map_err(|_| Error::Conflict)?;
+                if let Err(e) = reservation.apply(&mut state, result, &mut guard) {
+                    error.get_or_insert(e);
                 }
             }
             // A no-progress round must not wake its own capacity waiter:

@@ -35,7 +35,35 @@ impl Filter for RuntimeFit {
         "runtime-fit"
     }
     fn filter(&self, r: &EnvironmentSpec, c: &Candidate<'_>) -> Result<bool> {
-        Ok(c.node.runtime_classes.contains(&r.runtime_class))
+        use adx_core::checkpoint::{
+            RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256, RECOVERY_SPLIT_INIT,
+        };
+        if !c.node.runtime_classes.contains(&r.runtime_class) {
+            return Ok(false);
+        }
+        let split = c.node.labels.contains_key(RECOVERY_SPLIT_INIT);
+        let bind = r.execd_bind();
+        if (r.scheduling.recovering || r.snapshot_id.is_some())
+            && bind.is_some_and(|b| b.history_compatible(&c.node.labels))
+        {
+            // NodeAffinity independently checks all user and recovery selectors.
+            return Ok(true);
+        }
+        if split != bind.is_some_and(|b| b.split_init()) && r.runtime_class == "runsc" {
+            return Ok(false);
+        }
+        if !r.custom_rootfs() && bind.is_none() {
+            return Ok(true);
+        }
+        let tree = c.node.labels.get(RECOVERY_EXECD_BIND);
+        Ok(match bind {
+            Some(bootstrap) => {
+                tree == Some(&bootstrap.root)
+                    && c.node.labels.get(RECOVERY_EXECD_SHA256).map(String::as_str)
+                        == bootstrap.execd_digest()
+            }
+            None => tree.is_none(),
+        })
     }
 }
 pub struct NodeAffinity;

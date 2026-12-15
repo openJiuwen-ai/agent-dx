@@ -1,4 +1,4 @@
-//! Conservative evidence for default-rootfs runsc recovery. Backend paths are
+//! Evidence for deployment rootfs and custom-root runsc recovery. Backend paths are
 //! deployment-owned declarations; their actual ELF bytes are measured here.
 //! runsc validates checkpoint CPU requirements when restoring; host release strings
 //! and CPU model equality cannot establish runtime compatibility.
@@ -42,7 +42,69 @@ pub(super) fn profiles(
     Ok(profiles)
 }
 
-fn binary_digest(path: &Path, arch: &str) -> Result<String> {
+pub(super) fn verify_init(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = bootstrap.runtime_dir().ok_or(Error::Conflict)?.join("init");
+    let binary = dir.join("adx-init");
+    if dir.canonicalize().map_err(super::unavailable)? != dir
+        || dir.read_dir().map_err(super::unavailable)?.count() != 1
+    {
+        return Err(Error::Invalid("invalid init tree".into()));
+    }
+    for path in [&dir, &binary] {
+        let info = path.symlink_metadata().map_err(super::unavailable)?;
+        if info.uid() != 0 || info.gid() != 0 || info.mode() & 0o7777 != 0o555 || info.is_symlink()
+        {
+            return Err(Error::Invalid("invalid init permissions".into()));
+        }
+    }
+    binary_digest(&binary, std::env::consts::ARCH)?;
+    Ok(())
+}
+
+/// Called at node preparation and at capture/restore, never on ordinary Create.
+pub(crate) fn verify_execd(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<String> {
+    let path = execd_path(bootstrap)?;
+    let digest = binary_digest(&path, std::env::consts::ARCH)?;
+    if Some(digest.as_str()) != bootstrap.execd_digest() {
+        return Err(Error::Invalid("Execd digest mismatch".into()));
+    }
+    Ok(digest)
+}
+
+pub(crate) fn execd_path(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut path = PathBuf::from(&bootstrap.root);
+    let invalid = || Error::Invalid(format!("invalid Execd bind tree: {}", bootstrap.root));
+    if path.canonicalize().map_err(|_| invalid())? != path {
+        return Err(invalid());
+    }
+    let verify = |path: &Path, directory: bool| {
+        let info = path.symlink_metadata().map_err(|_| invalid())?;
+        let expected_type = if directory {
+            info.is_dir()
+        } else {
+            info.is_file()
+        };
+        if !expected_type || info.uid() != 0 || info.gid() != 0 || info.mode() & 0o7777 != 0o555 {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    for child in ["usr", "local", "bin", "adx-execd"] {
+        verify(&path, true)?;
+        let mut entries = path.read_dir().map_err(|_| invalid())?;
+        let entry = entries.next().ok_or_else(invalid)?.map_err(|_| invalid())?;
+        if entry.file_name() != child || entries.next().is_some() {
+            return Err(invalid());
+        }
+        path.push(child);
+    }
+    verify(&path, false)?;
+    Ok(path)
+}
+
+pub(super) fn binary_digest(path: &Path, arch: &str) -> Result<String> {
     use std::os::unix::fs::PermissionsExt;
     let mut file = std::fs::File::open(path).map_err(super::unavailable)?;
     let before = file.metadata().map_err(super::unavailable)?;
@@ -53,21 +115,7 @@ fn binary_digest(path: &Path, arch: &str) -> Result<String> {
     }
     let mut header = [0; 20];
     file.read_exact(&mut header).map_err(super::unavailable)?;
-    let machine = match arch {
-        "x86_64" => 62,
-        "aarch64" => 183,
-        _ => {
-            return Err(Error::Invalid(
-                "unsupported checkpoint runtime architecture".into(),
-            ))
-        }
-    };
-    if &header[..6] != b"\x7fELF\x02\x01" || u16::from_le_bytes([header[18], header[19]]) != machine
-    {
-        return Err(Error::Invalid(
-            "checkpoint runtime ELF architecture mismatch".into(),
-        ));
-    }
+    adx_core::checkpoint::verify_elf(&header, arch)?;
     let mut digest = Sha256::new();
     digest.update(header);
     let mut buffer = [0; 65536];
@@ -143,6 +191,7 @@ mod tests {
             ]
         );
         let driver = Sandboxd {
+            history: None,
             client: super::super::proto::sandbox_service_client::SandboxServiceClient::new(
                 tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
             ),

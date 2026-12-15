@@ -89,3 +89,25 @@ fn rejects_relative_image_process_config_path() {
     value.bootstrap.image_process_config = "run/image-process.json".into();
     assert!(value.validate().is_err());
 }
+
+#[test]
+fn bind_is_specific_to_the_digest_tree_and_runsc_entrypoint() {
+    let root = format!("/opt/adx/runtime/execd/{}", "a".repeat(64));
+    let mut value = runtime_profile("local", "/root.img", "", "bind", &root, "");
+    assert!(value.validate().is_err());
+    value.rootfs.runtime_class = "runsc".into();
+    value.validate().unwrap();
+    for invalid in [
+        "/etc",
+        "/execd/current",
+        "/execd/abc",
+        &root.replace("/runtime", "/../runtime"),
+        &root.to_uppercase(),
+    ] {
+        value.bootstrap.root = invalid.into();
+        assert!(value.validate().is_err());
+    }
+    value.bootstrap.root = root;
+    value.bootstrap.entrypoint = vec!["/__adx/bin/sh".into()];
+    assert!(value.validate().is_err());
+}

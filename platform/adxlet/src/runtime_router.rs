@@ -8,7 +8,7 @@ use adx_core::{
     Error, Result,
 };
 use async_trait::async_trait;
-use std::{net::IpAddr, path::Path, time::Duration};
+use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub struct RuntimeRouter {
@@ -83,6 +83,16 @@ impl RuntimeRouter {
 
 #[async_trait]
 impl RuntimeDriver for RuntimeRouter {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        self.sandboxd.as_ref()?.execd_history()
+    }
+    fn restore_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        tree: &crate::execd_history::VerifiedTree,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.class(&spec.runtime_class)?.restore_profile(spec, tree)
+    }
     fn recovery_profile(
         &self,
         spec: &EnvironmentSpec,

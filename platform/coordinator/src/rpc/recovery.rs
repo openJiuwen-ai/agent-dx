@@ -37,6 +37,68 @@ pub(super) fn checkpoint_resume_spec(
     )
 }
 
+/// Keep user selectors intact in both alternatives. Only the two platform
+/// Execd predicates may be satisfied by cold preparation on a history node.
+pub(super) fn require_checkpoint(
+    policy: &mut adx_core::scheduling::SchedulingPolicy,
+    mut required: BTreeMap<String, String>,
+    history: Option<&std::path::Path>,
+) {
+    use adx_core::checkpoint::{
+        RECOVERY_EXECD_BIND, RECOVERY_EXECD_HISTORY, RECOVERY_EXECD_SHA256,
+    };
+    let predicate = |key: String, value: String| LabelRequirement {
+        key,
+        op: SelectorOp::In,
+        values: vec![value],
+    };
+    let mut exact = Vec::new();
+    if history.is_some() {
+        for key in [RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256] {
+            if let Some(value) = required.remove(key) {
+                exact.push(predicate(key.into(), value));
+            }
+        }
+    }
+    if policy.required_node.is_empty() {
+        policy.required_node.push(LabelSelector::default());
+    }
+    let mut extra = Vec::new();
+    for selector in &mut policy.required_node {
+        for (k, v) in &required {
+            let expr = predicate(k.clone(), v.clone());
+            if !selector.expressions.contains(&expr) {
+                selector.expressions.push(expr);
+            }
+        }
+        if let Some(root) = history {
+            let cold = predicate(RECOVERY_EXECD_HISTORY.into(), root.display().to_string());
+            if selector.expressions.contains(&cold)
+                || exact.iter().all(|e| selector.expressions.contains(e))
+            {
+                continue;
+            }
+            let mut other = selector.clone();
+            other.expressions.push(cold);
+            extra.push(other);
+            selector.expressions.extend(exact.iter().cloned());
+        }
+    }
+    policy.required_node.extend(extra);
+    if !exact.is_empty() {
+        let hot = WeightedSelector {
+            selector: LabelSelector {
+                expressions: exact,
+                ..Default::default()
+            },
+            weight: 100,
+        };
+        if !policy.preferred_node.contains(&hot) {
+            policy.preferred_node.push(hot);
+        }
+    }
+}
+
 fn checkpoint_placement(
     stored: &StoredEnvironment,
     checkpoint: Option<&adx_core::RestorePoint>,
@@ -70,13 +132,20 @@ fn checkpoint_placement(
             "cross-node recovery requires a verified shared checkpoint backend".into(),
         ));
     }
+    // Node labels are capabilities, never an execution's OCI identity. Planned
+    // migration currently admits only default roots before capture.
+    if checkpoint.is_none() && stored.spec.custom_rootfs() {
+        return Err(Error::Invalid(
+            "planned migration requires a default local rootfs".into(),
+        ));
+    }
     let mut required = crate::storage::checkpoint_requirements(&stored.spec, profile)?;
     required.insert("ADX_CHECKPOINT_STORAGE".into(), alias.clone());
     required.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
     let mut spec = stored.spec.clone();
-    if spec.scheduling.required_node.is_empty() {
-        spec.scheduling.required_node.push(LabelSelector::default());
-    }
+    let history = checkpoint.and_then(|_| stored.spec.execd_bind()?.runtime_dir());
+    spec.scheduling.recovering = history.is_some();
+    require_checkpoint(&mut spec.scheduling, required, history);
     let source_id = &stored.assignment.node_id;
     let mut excluded = excluded.clone();
     if !source_available {
@@ -93,13 +162,6 @@ fn checkpoint_placement(
     }
     let excluded: Vec<_> = excluded.into_iter().collect();
     for selector in &mut spec.scheduling.required_node {
-        selector
-            .expressions
-            .extend(required.iter().map(|(key, value)| LabelRequirement {
-                key: key.clone(),
-                op: SelectorOp::In,
-                values: vec![value.clone()],
-            }));
         if !excluded.is_empty() {
             selector.expressions.push(LabelRequirement {
                 key: "NODE_ID".into(),
@@ -355,6 +417,7 @@ impl CoordinatorRpc {
 
 #[cfg(test)]
 mod tests {
+    mod history_tests;
     use super::*;
 
     fn fixture() -> (StoredEnvironment, adx_core::RestorePoint, Node) {
@@ -479,6 +542,108 @@ mod tests {
         point = fixture().1;
         point.artifact.scope.clear();
         assert!(checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).is_err());
+    }
+
+    #[test]
+    fn bind_checkpoint_matches_original_execd_without_default_root() {
+        let (mut stored, mut point, mut target) = fixture();
+        let runtime = stored.spec.runtime_profile.as_mut().unwrap();
+        let path = format!("/opt/adx/runtime/execd/{}", "a".repeat(64));
+        runtime.bootstrap.r#type = "bind".into();
+        runtime.bootstrap.root = path.clone();
+        runtime.bootstrap.target = "/__adx".into();
+        runtime.bootstrap.entrypoint = vec!["/__adx/usr/local/bin/adx-execd".into()];
+        let place = |stored: &StoredEnvironment, point: &adx_core::RestorePoint| {
+            checkpoint_spec(stored, Some(point), None, &BTreeSet::new(), None)
+        };
+        // A default root has no dependency on the separate Execd tree.
+        assert!(place(&stored, &point)
+            .unwrap()
+            .scheduling
+            .matches_node(&target.labels));
+        stored.spec.image = format!("registry/app@sha256:{}", "d".repeat(64));
+        assert!(place(&stored, &point).is_err());
+        point
+            .recovery_profile
+            .retain(|key, _| !key.starts_with("ADX_RECOVERY_ROOTFS_"));
+        target
+            .labels
+            .retain(|key, _| !key.starts_with("ADX_RECOVERY_ROOTFS_"));
+        for (key, value) in [
+            ("ADX_RECOVERY_EXECD_BIND", path),
+            ("ADX_RECOVERY_EXECD_SHA256", "a".repeat(64)),
+        ] {
+            point.recovery_profile.insert(key.into(), value.clone());
+            target.labels.insert(key.into(), value);
+        }
+        point
+            .recovery_profile
+            .insert("ADX_RECOVERY_OCI_ROOTFS".into(), stored.spec.image.clone());
+        target.labels.insert("ADX_RECOVERY_OCI".into(), "1".into());
+        let filter = place(&stored, &point).unwrap();
+        let mut scheduler = Coordinator::new(1, Placement::Pack).unwrap();
+        let mut old_node = fixture().2;
+        old_node.id = "legacy".into();
+        old_node.labels.insert("NODE_ID".into(), "legacy".into());
+        scheduler.register(old_node).unwrap();
+        assert_eq!(scheduler.recovery_candidate(&stored.spec).unwrap(), None);
+        scheduler.register(target.clone()).unwrap();
+        assert_eq!(
+            scheduler
+                .recovery_candidate(&stored.spec)
+                .unwrap()
+                .as_deref(),
+            Some("target")
+        );
+        let mut old = fixture().0.spec;
+        old.image.clone_from(&stored.spec.image);
+        assert_eq!(
+            scheduler.recovery_candidate(&old).unwrap().as_deref(),
+            Some("legacy")
+        );
+        assert!(filter.scheduling.matches_node(&target.labels));
+        let mut cold = target.labels.clone();
+        cold.insert(
+            "ADX_RECOVERY_EXECD_BIND".into(),
+            format!("/opt/adx/runtime/execd/{}", "b".repeat(64)),
+        );
+        cold.insert("ADX_RECOVERY_EXECD_SHA256".into(), "b".repeat(64));
+        assert!(!filter.scheduling.matches_node(&cold));
+        cold.insert(
+            "ADX_RECOVERY_EXECD_HISTORY".into(),
+            "/opt/adx/runtime".into(),
+        );
+        assert!(filter.scheduling.matches_node(&cold));
+        let mut receiver = target.clone();
+        receiver.labels = cold.clone();
+        let mut only_cold = Coordinator::new(1, Placement::Pack).unwrap();
+        only_cold.register(receiver).unwrap();
+        assert_eq!(
+            only_cold.recovery_candidate(&filter).unwrap().as_deref(),
+            Some("target")
+        );
+        // The same selectors supplied by a fresh create are not restore authority.
+        let wire = pb::EnvironmentSpec::from(filter.clone());
+        let fresh = EnvironmentSpec::try_from(wire).unwrap();
+        assert_eq!(only_cold.recovery_candidate(&fresh).unwrap(), None);
+        cold.remove("ADX_RECOVERY_RUNTIME_runsc");
+        assert!(!filter.scheduling.matches_node(&cold));
+        for key in [
+            "ADX_RECOVERY_EXECD_SHA256",
+            "ADX_RECOVERY_EXECD_BIND",
+            "ADX_RECOVERY_RUNTIME_runsc",
+        ] {
+            let mut bad = point.clone();
+            bad.recovery_profile.remove(key);
+            assert!(place(&stored, &bad).is_err());
+            let mut labels = target.labels.clone();
+            labels.insert(key.into(), "f".repeat(64));
+            assert!(!filter.scheduling.matches_node(&labels));
+        }
+        point
+            .recovery_profile
+            .insert("ADX_RECOVERY_EXECD_SHA256".into(), "b".repeat(64));
+        assert!(place(&stored, &point).is_err());
     }
 
     #[test]

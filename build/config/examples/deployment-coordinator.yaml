@@ -17,6 +17,8 @@ services:
         reclaim_interval_seconds: 0
       placement: pack
       rpc_timeout_seconds: 30
+      # Optional dynamic bind execution policy. Upgrade all readers before activation.
+      # execd_policy_file: /opt/adx/config/execd-policy.json
       # Optional legacy_checkpoint_proofs entries require audited capture facts
       # for a single immutable shared artifact. Keep absent for new deployments.
       # legacy_checkpoint_proofs:

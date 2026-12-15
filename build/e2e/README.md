@@ -1028,3 +1028,35 @@ adxlet thread blocked in `pipe_read` on that file descriptor, then checks a live
 for more than the standard 30-second heartbeat expiry window, the same node session and backend identity, creation through
 the public SDK using expired capacity, observation recovery and physical cleanup.
 It targets sampling isolation; it does not simulate an uninterruptible disk fault.
+
+### Optional runsc Execd bind case
+
+Use a Linux Docker bundle prepared from this checkout with the pinned sandboxd,
+a checkpoint-capable native runsc (`prepare.py --runsc-bin`), local EROFS,
+and a root test image with Python 3 and a shell. Use an isolated Docker host.
+The bundle copies the runsc executable to `/usr/local/bin/runsc`. For builds
+that require companion binaries, include the matching helpers in the node
+runtime base image at the paths expected by that runsc build before preparing
+the bundle. The default-root check starts with UID and GID 1000. For this
+case only, the runner mounts a 512 MiB tmpfs at node1's sandboxd root so
+runsc can stage private overlays without nesting an upper directory inside
+Docker's writable layer.
+
+```sh
+python3 build/e2e/run.py --bundle out/e2e/bundle --output out/e2e/control --case sdk
+python3 build/e2e/run.py --bundle out/e2e/bundle --output out/e2e/bind --case execd-bind
+```
+
+For a package built with `ADX_SPLIT_EXECD=1`, run the second command with
+`ADX_E2E_SPLIT_INIT=1` and a fresh output directory. It expects both read-only
+trees on both roots, checks that the default root has no embedded Execd and
+exercises pause, resume and clone on the default root as well.
+
+The first case retains the runc control. The second prepares the digest tree on
+node1 before starting the services and checks placement, default /tmp, the
+read-only mount and file digest, commands, PTY, files, local pause, resume and
+clone. The standalone guest probe is `python3 execd_tree.py bind "$SHA256"`.
+On the corresponding old custom root use `erofs` to verify the sticky tmp
+directory and EROFS on chown. Run these probes as root only on disposable test
+instances. The probe expects runsc to expose a bind as 9p in mountinfo.
+This case does not run Terminal-Bench or qualify physical cross-node recovery.

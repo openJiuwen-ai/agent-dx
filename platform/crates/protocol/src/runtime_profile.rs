@@ -3,6 +3,17 @@ use adx_core::{
     runtime_profile::{Bootstrap, Rootfs, RuntimeProfile},
     Error, Result,
 };
+impl pb::ExecdExecutionPolicy {
+    pub fn check_execution(&self, digest: &str, restoring: bool) -> Result<()> {
+        if self.denied.iter().any(|d| d == digest)
+            || (!restoring && self.restore_only.iter().any(|d| d == digest))
+        {
+            return Err(Error::Invalid("Execd execution disabled by policy".into()));
+        }
+        Ok(())
+    }
+}
+
 impl From<RuntimeProfile> for pb::RuntimeProfile {
     fn from(v: RuntimeProfile) -> Self {
         Self {
@@ -58,5 +69,34 @@ impl TryFrom<pb::RuntimeProfile> for RuntimeProfile {
         };
         value.validate()?;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_profile_round_trip() {
+        let profile = RuntimeProfile {
+            rootfs: Rootfs {
+                runtime_class: "runsc".into(),
+                r#type: "local".into(),
+                path: "/root.img".into(),
+                image: String::new(),
+                readonly: false,
+            },
+            bootstrap: Bootstrap {
+                r#type: "bind".into(),
+                root: format!("/runtime/execd/{}", "a".repeat(64)),
+                image: String::new(),
+                target: "/__adx".into(),
+                entrypoint: vec!["/__adx/usr/local/bin/adx-execd".into()],
+                image_process_config: "/etc/custom.json".into(),
+            },
+            env: Default::default(),
+        };
+        let wire = pb::RuntimeProfile::from(profile.clone());
+        assert_eq!(RuntimeProfile::try_from(wire).unwrap(), profile);
     }
 }

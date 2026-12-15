@@ -381,6 +381,16 @@ fn inventory(root: &Path) -> Result<FileInventory> {
 }
 #[async_trait]
 impl CheckpointAccess for ObjectCheckpointStore {
+    fn execd_store(&self) -> Result<super::execd::Store> {
+        if self.shared_scope().is_none() {
+            return Err(invalid("Execd archive needs a pinned S3 endpoint"));
+        }
+        Ok(super::execd::Store::Object(
+            self.remote.clone(),
+            self.prefix.clone(),
+        ))
+    }
+
     fn storage_alias(&self) -> &str {
         &self.alias
     }

@@ -1,6 +1,14 @@
 # Environment create ownership
 
 Omit the image and rootfs source to use the deployment-owned default rootfs.
+A deployment can reserve `/__adx` for a read-only Execd bind. Its source
+comes exclusively from the deployment. This profile rejects other runtimes,
+overlapping mounts and managed runtime profiles. Custom roots requesting
+additional guest services require the original full bootstrap.
+The optional split layout also reserves `/__adx_init` for a read-only
+namespace init on both default and custom roots. Historical Execd selection
+is available only during authorized restore. New creates always use the
+deployment version.
 On sandboxd, an explicitly selected rootfs skips the built-in profile's
 `PATH`. An explicit `env.PATH` sets the request value, subject to a node
 override. For an OCI image with no request or node override, sandboxd uses

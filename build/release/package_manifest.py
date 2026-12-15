@@ -7,6 +7,10 @@ import sys
 import hashlib
 import json
 import platform
+import os
+import shutil
+import stat
+import tempfile
 from pathlib import Path
 
 BINARIES = (
@@ -150,6 +154,17 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
         if not base or any(provenance.get(key) != value for key, value in expected_provenance.items()):
             raise ValueError("runtime rootfs provenance mismatch")
 
+    split = {"runtime/adx-init", "runtime/adx-split-rootfs.img", "runtime/adx-split-rootfs.json"}
+    if expected & split:
+        if not split.issubset(expected) or "runtime/adx-runtime-rootfs.img" not in expected:
+            raise ValueError("incomplete split runtime")
+        split_info = json.loads((root / "runtime/adx-split-rootfs.json").read_text())
+        expected_split = {**expected_provenance, "layout": "split-v1",
+                          "rootfs_sha256": files["runtime/adx-split-rootfs.img"]}
+        del expected_split["execd_sha256"]
+        if "execd_sha256" in split_info or any(split_info.get(k) != v for k, v in expected_split.items()):
+            raise ValueError("split runtime rootfs provenance mismatch")
+
     if with_sandboxd:
         backend = json.loads((root / backend_prefix / "manifest.json").read_text())
         pin = json.loads((root / "third_party/sandboxd/source.json").read_text())
@@ -174,13 +189,96 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
     return manifest
 
 
+def _verify_execd_tree(root: Path, digest: str) -> None:
+    current = root
+    for child in ("usr", "local", "bin", "adx-execd", None):
+        info = current.lstat()
+        expected = stat.S_IFDIR if child else stat.S_IFREG
+        if (info.st_uid, info.st_gid, info.st_mode) != (0, 0, expected | 0o555):
+            raise ValueError(f"invalid Execd tree ownership, mode or type: {current}")
+        if child:
+            if list(current.iterdir()) != [current / child]:
+                raise ValueError(f"unexpected Execd tree contents: {current}")
+            current = current / child
+    if sha256(current) != digest:
+        raise ValueError("Execd SHA256 mismatch")
+
+
+def install_execd(prefix: Path, source: Path, digest: str) -> Path:
+    """Publish a private copy outside the verified package, never update a live tree."""
+    if not prefix.is_absolute() or prefix.resolve() != prefix:
+        raise ValueError("Execd prefix must be an absolute physical path")
+    if not stat.S_ISREG(source.lstat().st_mode) or sha256(source) != digest:
+        raise ValueError("invalid Execd package file or digest")
+    parent = prefix
+    for part in ("runtime", "execd"):
+        parent = parent / part
+        parent.mkdir(exist_ok=True)
+        if parent.is_symlink():
+            raise ValueError(f"unexpected symlink: {parent}")
+    root = parent / digest
+    if not os.path.lexists(root):
+        with tempfile.TemporaryDirectory(dir=parent) as staging:
+            tree = Path(staging) / "tree"
+            binary = tree / "usr/local/bin/adx-execd"
+            binary.parent.mkdir(parents=True)
+            shutil.copyfile(source, binary)
+            for path in [tree, *tree.rglob("*")]:
+                os.chown(path, 0, 0)
+                path.chmod(0o555)
+            _verify_execd_tree(tree, digest)
+            try:
+                tree.rename(root)
+            except OSError:
+                if not root.exists():
+                    raise
+    _verify_execd_tree(root, digest)
+    return root
+
+
+def install_split(prefix: Path, package: Path, files: dict) -> None:
+    """Keep the init mount separate from the content-addressed Execd trees."""
+    runtime = prefix / "runtime"
+    init = runtime / "init"
+    if runtime.resolve() != runtime or init.is_symlink():
+        raise ValueError("invalid runtime or init directory")
+    init.mkdir(exist_ok=True)
+    if any(p.name != "adx-init" for p in init.iterdir()):
+        raise ValueError("unexpected init directory contents")
+    init.chmod(0o555)
+    image = files["runtime/adx-split-rootfs.img"]
+    for name, path in (("runtime/adx-init", init / "adx-init"),
+                       ("runtime/adx-split-rootfs.img", runtime / (image + ".erofs"))):
+        if path.is_symlink():
+            raise ValueError("invalid split runtime destination")
+        if path.exists() and sha256(path) == files[name]:
+            continue
+        if path.exists() and path.parent != init:
+            raise ValueError("unexpected split image digest")
+        with tempfile.TemporaryDirectory(dir=runtime) as stage:
+            tmp = Path(stage) / "payload"
+            shutil.copyfile(package / name, tmp)
+            if sha256(tmp) != files[name]:
+                raise ValueError("split runtime digest mismatch")
+            os.chown(tmp, 0, 0)
+            tmp.chmod(0o555 if path.parent == init else 0o444)
+            tmp.replace(path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host-architecture", action="store_true")
+    parser.add_argument("--execd-bind-prefix", type=Path)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
         manifest = verify(args.directory, enforce_host_architecture=args.host_architecture)
+        if args.execd_bind_prefix:
+            name = "runtime/adx-execd"
+            root = install_execd(args.execd_bind_prefix, args.directory / name, manifest["files"][name])
+            if "runtime/adx-init" in manifest["files"]:
+                install_split(args.execd_bind_prefix, args.directory, manifest["files"])
+            sys.stdout.write(f"Execd bind root: {root}\n")
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error
     logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")

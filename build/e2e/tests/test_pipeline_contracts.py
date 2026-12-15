@@ -33,6 +33,13 @@ def _without_afs_environment():
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def _history_fixture_stub(root):
+    # The partition tests replace cargo, so no signing tool is built.
+    script = Path(root) / "build/release/tests/execd_history.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text("touch history-ran\n")
+
+
 def _test_suites_stub(repo):
     for directory in (
         "build/e2e/tests", "build/release/tests", "build/runtime/tests", "build/e2b",
@@ -112,6 +119,7 @@ class PipelineContracts(unittest.TestCase):
         }
         actual = []
         with tempfile.TemporaryDirectory() as tmp:
+            _history_fixture_stub(tmp)
             cargo = Path(tmp) / "cargo"
             cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
             cargo.chmod(0o755)
@@ -122,6 +130,7 @@ class PipelineContracts(unittest.TestCase):
                         str(ROOT / ".buildkite/component-tests.sh"),
                         group,
                     ],
+                    cwd=tmp,
                     env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]),
                     capture_output=True,
                     text=True,
@@ -134,6 +143,7 @@ class PipelineContracts(unittest.TestCase):
 
     def test_process_heavy_component_tests_run_serially(self):
         with tempfile.TemporaryDirectory() as tmp:
+            _history_fixture_stub(tmp)
             cargo = Path(tmp) / "cargo"
             cargo.write_text('#!/bin/sh\nprintf "threads=%s\\n" "$RUST_TEST_THREADS"\n')
             cargo.chmod(0o755)
@@ -142,6 +152,7 @@ class PipelineContracts(unittest.TestCase):
             for group in ("platform", "execd"):
                 result = subprocess.run(
                     [_executable("bash", environment=env), str(ROOT / ".buildkite/component-tests.sh"), group],
+                    cwd=tmp,
                     env=env,
                     capture_output=True,
                     text=True,
@@ -160,6 +171,7 @@ class PipelineContracts(unittest.TestCase):
 
     def test_platform_explicitly_runs_redis_lease_and_standby_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
+            _history_fixture_stub(tmp)
             calls = Path(tmp) / "calls.jsonl"
             cargo = Path(tmp) / "cargo"
             cargo.write_text(
@@ -172,9 +184,14 @@ class PipelineContracts(unittest.TestCase):
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], CARGO_CALLS=str(calls))
             subprocess.run(
                 [_executable("bash", environment=env), str(ROOT / ".buildkite/component-tests.sh"), "platform"],
-                env=env, capture_output=True, text=True, check=True,
+                cwd=tmp, env=env, capture_output=True, text=True, check=True,
             )
             commands = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertTrue((Path(tmp) / "history-ran").is_file())
+            self.assertTrue(any(
+                "rpc::recovery::tests::history_tests" in cmd and "execd_deadline_checked_inside_redis_write" in cmd
+                and "--ignored" in cmd for cmd in commands
+            ))
             for suite in ("lease::", "standby::"):
                 selected = [command for command in commands if suite in command]
                 self.assertEqual(len(selected), 1, commands)

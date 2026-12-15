@@ -1,4 +1,5 @@
 //! Checkpoint data access and authoritative reclamation for node-local, S3, and shared filesystems.
+pub mod execd;
 mod filesystem;
 mod object;
 mod orphans;
@@ -29,6 +30,11 @@ pub fn now() -> Result<u64> {
 }
 #[async_trait]
 pub trait CheckpointAccess: Send + Sync {
+    /// Separate namespace and retention from checkpoint UUIDs.
+    fn execd_store(&self) -> Result<execd::Store> {
+        Err(Error::Invalid("no shared Execd store configured".into()))
+    }
+
     fn storage_alias(&self) -> &str {
         "local"
     }

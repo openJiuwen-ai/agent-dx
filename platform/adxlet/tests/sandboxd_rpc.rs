@@ -287,6 +287,16 @@ async fn connect(server: Server) -> (Sandboxd, Harness) {
     connect_with_env(server, HashMap::new()).await
 }
 async fn connect_with_env(server: Server, env: HashMap<String, String>) -> (Sandboxd, Harness) {
+    connect_config(
+        server,
+        Config {
+            env,
+            ..Default::default()
+        },
+    )
+    .await
+}
+async fn connect_config(server: Server, config: Config) -> (Sandboxd, Harness) {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("rpc.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -300,13 +310,12 @@ async fn connect_with_env(server: Server, env: HashMap<String, String>) -> (Sand
     let adapter = Sandboxd::connect(
         socket,
         Config {
-            env,
             rpc_timeout: Duration::from_secs(2),
             runtime_logs: Some(adxlet::runtime_logs::RuntimeLogPolicy {
                 directory: directory.path().join("runtime-logs"),
                 ..Default::default()
             }),
-            ..Default::default()
+            ..config
         },
     )
     .await
@@ -2473,4 +2482,158 @@ fn source_bounded_execd_replies_survive_policy_replacement() {
         }
     }
     assert_eq!(traffic.rules.len(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root-owned Linux bind tree"]
+async fn execd_bind_create_restore_and_session_measurements() {
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let rootfs = tmp.path().join("root.img");
+    let mut image = vec![0; 1024];
+    image.extend([0xe2, 0xe1, 0xf5, 0xe0]);
+    fs::write(&rootfs, &image).unwrap();
+    let elf = fs::read("/bin/sh").unwrap();
+    let digest = format!("{:x}", Sha256::digest(&elf));
+    let tree = tmp.path().join("execd").join(&digest);
+    let binary = tree.join("usr/local/bin/adx-execd");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, &elf).unwrap();
+    for path in binary.ancestors().take(5) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let config = Config {
+        runtime_profile: Some(serde_json::from_value(serde_json::json!({
+            "rootfs":{"runtime_class":"runsc","type":"local","path":rootfs},
+            "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx/usr/local/bin/adx-execd"]}
+        })).unwrap()),
+        checkpoint_runtime_binaries: [("runsc".into(),"/bin/sh".into())].into(),
+        ..Default::default()
+    };
+    let mut environment = spec();
+    environment.runtime_profile = config.runtime_profile.clone();
+    environment.image = format!("app@sha256:{}", "d".repeat(64));
+    let server = Server::default();
+    let (adapter, _harness) = connect_config(server.clone(), config).await;
+    let labels = adapter.recovery_labels();
+    assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
+    assert!(labels.contains_key("ADX_RECOVERY_ROOTFS_SHA256"));
+    let profile = adapter.recovery_profile(&environment).unwrap();
+    assert_eq!(profile["ADX_RECOVERY_OCI_ROOTFS"], environment.image);
+    assert!(!profile.contains_key("ADX_RECOVERY_ROOTFS_PATH"));
+    adapter
+        .start(&environment, "bind-create", 1, &[])
+        .await
+        .unwrap();
+    adapter.remove("bind-create").await.unwrap();
+    server.release.add_permits(1);
+    adapter
+        .restore(&environment, "bind-restore", 2, &[], tmp.path())
+        .await
+        .unwrap();
+    adapter.remove("bind-restore").await.unwrap();
+    {
+        let starts = server.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[1].checkpoint_info.is_some());
+        for request in starts.iter() {
+            assert_eq!(request.mounts.len(), 1);
+            let mount = &request.mounts[0];
+            assert_eq!(mount.r#type, "bind");
+            assert_eq!(mount.target, "/__adx");
+            assert_eq!(mount.options, ["ro", "bind"]);
+            assert_eq!(
+                mount.source,
+                Some(mount::Source::HostPath(tree.to_str().unwrap().into()))
+            );
+        }
+    }
+    let mut default = environment.clone();
+    default.image.clear();
+    let root = adapter.recovery_profile(&default).unwrap();
+    assert!(!root.contains_key("ADX_RECOVERY_EXECD_BIND"));
+    fs::write(&rootfs, b"different root").unwrap();
+    assert_eq!(adapter.recovery_profile(&environment).unwrap(), profile);
+    assert!(adapter.recovery_profile(&default).is_err());
+    fs::write(&rootfs, image).unwrap();
+    fs::write(tree.join("extra"), b"").unwrap();
+    assert!(adapter.recovery_profile(&environment).is_err());
+    fs::remove_file(tree.join("extra")).unwrap();
+    fs::write(&binary, [&elf[..], b"drift"].concat()).unwrap();
+    assert!(adapter.recovery_profile(&environment).is_err());
+    fs::remove_file(&binary).unwrap();
+    assert!(adapter.recovery_profile(&environment).is_err());
+    assert_eq!(adapter.recovery_profile(&default).unwrap(), root);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root and ADX_SIGNED_FIXTURE with offline release headers"]
+async fn historical_execd_is_restore_only_and_recapture_measures_a() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    let fixture = PathBuf::from(std::env::var("ADX_SIGNED_FIXTURE").unwrap());
+    let root = fixture.join("B");
+    let a = fs::read_to_string(fixture.join("A/digest")).unwrap();
+    let b = fs::read_to_string(root.join("digest")).unwrap();
+    assert_ne!(a, b);
+    let tree = root.join("execd").join(&b);
+    let history = root.join("execd").join(&a);
+    let rootfs = root.join("root.img");
+    let mut image = vec![0; 1024];
+    image.extend([0xe2, 0xe1, 0xf5, 0xe0]);
+    fs::write(&rootfs, image).unwrap();
+    let init = root.join("init/adx-init");
+    fs::create_dir_all(init.parent().unwrap()).unwrap();
+    fs::copy("/bin/true", &init).unwrap();
+    for path in init.ancestors().take(2) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let config = Config {
+        runtime_profile: Some(serde_json::from_value(serde_json::json!({
+            "rootfs":{"runtime_class":"runsc","type":"local","path":rootfs},
+            "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
+        })).unwrap()),
+        checkpoint_runtime_binaries: [("runsc".into(),"/bin/sh".into())].into(),
+        ..Default::default()
+    };
+    let mut current = spec();
+    current.image.clear();
+    current.runtime_profile = config.runtime_profile.clone();
+    let server = Server::default();
+    let (adapter, _harness) = connect_config(server.clone(), config).await;
+    let mut old = current.clone();
+    old.runtime_profile.as_mut().unwrap().bootstrap.root = history.display().to_string();
+    assert_eq!(adapter.recovery_labels()["ADX_RECOVERY_EXECD_SHA256"], b);
+    assert!(adapter.start(&old, "reject", 1, &[]).await.is_err());
+    adapter.start(&current, "new", 1, &[]).await.unwrap();
+    adapter.remove("new").await.unwrap();
+    server.release.add_permits(1);
+    adapter
+        .restore(&old, "restore", 2, &[], &root)
+        .await
+        .unwrap();
+    let measured = adapter.recovery_profile(&old).unwrap();
+    assert_eq!(measured["ADX_RECOVERY_EXECD_SHA256"], a);
+    assert_eq!(measured["ADX_RECOVERY_SPLIT_INIT"], "1");
+    assert_eq!(
+        measured["ADX_RECOVERY_ROOTFS_PATH"],
+        rootfs.to_str().unwrap()
+    );
+    assert_eq!(
+        adapter.recovery_profile(&current).unwrap()["ADX_RECOVERY_EXECD_SHA256"],
+        b
+    );
+    adapter.remove("restore").await.unwrap();
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    for (request, path) in starts.iter().zip([tree, history]) {
+        assert_eq!(request.mounts.len(), 2);
+        assert_eq!(
+            request.mounts[0].source,
+            Some(mount::Source::HostPath(path.display().to_string()))
+        );
+        assert_eq!(request.mounts[1].target, "/__adx_init");
+    }
 }

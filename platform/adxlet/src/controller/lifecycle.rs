@@ -373,15 +373,31 @@ impl Controller {
         let execution = self.services.execution(&self.record, "pause").await?;
         request.retention.validate()?;
         let (deadline, permit) = match admission {
-            Some((deadline, permit)) => (deadline, Some(permit)),
-            None => (
-                Self::checkpoint_deadline(
+            Some(admission) => admission,
+            None => {
+                let deadline = Self::checkpoint_deadline(
                     request.timeout_seconds,
                     request.disconnect_streams_after_seconds.unwrap_or(0),
-                )?,
-                None,
-            ),
+                )?;
+                (deadline, self.checkpoint_admission(deadline).await?)
+            }
         };
+        // A failed archive must not quiesce admission or disconnect existing streams.
+        let storage = request.resolve_storage(
+            self.record
+                .spec
+                .lifecycle
+                .pause
+                .clone()
+                .unwrap_or_default()
+                .storage,
+        )?;
+        let profile = tokio::time::timeout_at(deadline, self.capture_profile(storage))
+            .await
+            .map_err(|_| Error::Unavailable("pause timed out preparing Execd".into()))??;
+        // Release the slot during the passive upgrade grace period. Ordinary
+        // pauses keep their original admission through capture.
+        let permit = (!planned).then_some(permit);
         let mut suspended = false;
         let idle_revision = if planned {
             let idle = async {
@@ -447,7 +463,6 @@ impl Controller {
             None
         };
         let result = async {
-            // Passive grace waits must not occupy another Environment's capture slot.
             let _permit = match permit {
                 Some(permit) => permit,
                 None => self.checkpoint_admission(deadline).await?,
@@ -460,7 +475,15 @@ impl Controller {
                     &request.operation_id,
                 )?;
             }
-            Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await
+            Box::pin(self.pause_checkpoint(
+                request,
+                &execution,
+                deadline,
+                idle_revision,
+                storage,
+                profile,
+            ))
+            .await
         }
         .await;
         let result = match result {
@@ -552,29 +575,20 @@ impl Controller {
         execution: &ExecutionLease,
         deadline: tokio::time::Instant,
         idle_revision: Option<u64>,
+        storage: adx_core::lifecycle::CheckpointStorage,
+        recovery_profile: std::collections::BTreeMap<String, String>,
     ) -> Result<Option<OperationResult>> {
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Unavailable(
                 "pause deadline exceeded before capture".into(),
             ));
         }
-        let recovery_profile = self.services.runtime.recovery_profile(&self.record.spec)?;
         let expires_at = request.retention.expires_at(now()?)?;
         let services = self
             .services
             .checkpoint
             .clone()
             .ok_or_else(|| Error::Invalid("checkpoint storage is not configured".into()))?;
-        let spec_storage = self
-            .record
-            .spec
-            .lifecycle
-            .pause
-            .clone()
-            .unwrap_or_default()
-            .storage;
-        let storage = request.resolve_storage(spec_storage)?;
-        services.store.validate_policy(storage)?;
         self.services
             .runtime
             .checkpoint_supported(&self.record.spec.runtime_class)
@@ -907,6 +921,10 @@ impl Controller {
                 .prepare_execution(&self.record, &previous_runtime_id)
                 .await
                 .map_err(ResumeFailure::admission)?;
+            self.services
+                .execd_policy
+                .admit(&execution, true)
+                .map_err(ResumeFailure::admission)?;
             execution_admitted = true;
             let runtime_started = Instant::now();
             self.record.runtime.ip = Some(
@@ -1119,20 +1137,9 @@ impl Controller {
         if cp.expired(now()?) {
             return Err(Error::Invalid("checkpoint expired".into()).into());
         }
-        let transferred = cp.origin.as_ref().is_some_and(|origin| {
-            origin.environment_id == self.record.spec.id
-                && origin.ownership_generation != self.record.assignment.generation
-        });
-        if (transferred || !cp.recovery_profile.is_empty())
-            && (cp.recovery_profile.is_empty()
-                || self.services.runtime.recovery_profile(&self.record.spec)?
-                    != cp.recovery_profile)
-        {
-            return Err(Error::Invalid(
-                "checkpoint recovery profile is unavailable or incompatible".into(),
-            )
-            .into());
-        }
+        self.verify_restore(&cp)
+            .await
+            .map_err(ResumeFailure::admission)?;
         let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
         let resume_started = Instant::now();
         let prepare_started = Instant::now();

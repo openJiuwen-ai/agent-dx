@@ -177,6 +177,11 @@ Configure matching `checkpoint_reclaimers` on Coordinator for every shared stora
 
 Cross-node Resume/Recover and planned migration require capture-time recovery evidence. In the Adxlet service's `config`, explicitly set `checkpoint_runtime_binaries: {runsc: /absolute/path/to/runsc}` to the executable actually configured in sandboxd. An empty map allows local checkpoint use but leaves new captures without a cross-node recovery profile. This opt-in qualifies the deployment default-rootfs runsc profile and digest-pinned OCI rootfs executions using that profile. Each node measures executable bytes and rootfs identity and publishes reserved `ADX_RECOVERY_*` and `ADX_CHECKPOINT_SCOPE` labels. Host kernel release, CPU model and `/proc/cpuinfo` flags are not exact-match placement requirements; runsc validates the checkpoint's required CPU features during restore. Keep the measured inputs immutable throughout the node session. For OCI recovery, the capture must also contain the exact immutable image reference used by the Env, and targets must publish `ADX_RECOVERY_OCI=1`. Tagged OCI executions, other custom rootfs sources and other runtimes do not qualify. The runtime checks the checkpoint during restore.
 
+For the optional [runsc Execd bind](../../../docs/deployment/runtime-environment.md),
+set the same bootstrap type and installed digest path in the API and node profiles.
+Validate `ADX_RECOVERY_EXECD_BIND` and `ADX_RECOVERY_EXECD_SHA256` on those nodes.
+Keep the full EROFS bootstrap pool for historical custom-root snapshots.
+
 Prepare the recovery pool before updating Coordinator:
 
 1. Stage compatible adxlet targets with enough reserved capacity outside the old Coordinator's scheduling pool. Keep the old compatible pool available during preparation. In staging, check the registered `ADX_RECOVERY_RUNTIME_runsc`, `ADX_RECOVERY_ROOTFS_SHA256`, `ADX_RECOVERY_ROOTFS_PATH`, and `ADX_CHECKPOINT_SCOPE` against the approved capture profile and storage namespace. The old Coordinator's wire schema discards `recovery_profile`. Its scheduler can send legacy artifacts to an updated target that rejects them.

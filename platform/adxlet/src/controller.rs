@@ -529,6 +529,11 @@ fn spawn_controller(
     let cleanup_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metrics_registration = services.metrics.register(&record.spec.id);
     let mut controller = Controller {
+        execd_pin: services
+            .runtime
+            .execd_history()
+            .zip(record.spec.execd_bind())
+            .and_then(|(history, bind)| history.pin(bind)),
         submissions: submissions.clone(),
         run_timer: None,
         timer_sequence: 0,
@@ -1190,6 +1195,7 @@ struct ExecutionReference {
 }
 
 struct Controller {
+    execd_pin: Option<Arc<()>>,
     submissions: Arc<Submissions>,
     run_timer: Option<run_timer::RunTimer>,
     timer_sequence: u64,
@@ -1227,11 +1233,121 @@ struct Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
+        // A controller can disappear before a fenced execution is known to
+        // have stopped. Keep that tree out of this session's eviction set.
+        if self.held && self.execd_pin.is_some() {
+            if let Some((history, bind)) = self
+                .services
+                .runtime
+                .execd_history()
+                .zip(self.record.spec.execd_bind())
+            {
+                let _ = history.retain_uncertain(bind);
+            }
+        }
         self.services.metrics.unregister(&self.metrics_registration);
     }
 }
 
 impl Controller {
+    async fn recovery_profile(
+        &self,
+        tree: Option<crate::execd_history::VerifiedTree>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let runtime = self.services.runtime.clone();
+        let spec = self.record.spec.clone();
+        tokio::task::spawn_blocking(move || match tree {
+            Some(proof) => runtime.restore_profile(&spec, &proof),
+            None => runtime.recovery_profile(&spec),
+        })
+        .await
+        .map_err(|e| Error::Unavailable(format!("measure checkpoint dependencies: {e}")))?
+    }
+
+    async fn capture_profile(
+        &self,
+        policy: adx_core::lifecycle::CheckpointStorage,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let store = &self
+            .services
+            .checkpoint
+            .as_ref()
+            .ok_or(Error::Conflict)?
+            .store;
+        store.validate_policy(policy)?;
+        let profile = self.recovery_profile(None).await?;
+        if let (Some(history), Some(bind)) = (
+            self.services.runtime.execd_history(),
+            self.record.spec.execd_bind(),
+        ) {
+            // The controller already pins the execution and its anonymous point.
+            if policy != adx_core::lifecycle::CheckpointStorage::Local
+                && store.storage_alias() != "local"
+            {
+                history.prepare(Some(store), bind, false).await?;
+            }
+        }
+        Ok(profile)
+    }
+
+    async fn verify_restore(&self, cp: &adx_core::RestorePoint) -> Result<()> {
+        let transferred = cp.origin.as_ref().is_some_and(|origin| {
+            origin.environment_id == self.record.spec.id
+                && origin.ownership_generation != self.record.assignment.generation
+        });
+        let mut tree = None;
+        if let (Some(history), Some(bind)) = (
+            self.services.runtime.execd_history(),
+            self.record.spec.execd_bind(),
+        ) {
+            use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
+            if cp.recovery_profile.get(RECOVERY_EXECD_BIND) != Some(&bind.root)
+                || cp
+                    .recovery_profile
+                    .get(RECOVERY_EXECD_SHA256)
+                    .map(String::as_str)
+                    != bind.execd_digest()
+            {
+                return Err(Error::Invalid("Execd capture identity mismatch".into()));
+            }
+            let store = if cp.artifact.storage != "local" && !cp.artifact.scope.is_empty() {
+                let store = &self
+                    .services
+                    .checkpoint
+                    .as_ref()
+                    .ok_or(Error::Conflict)?
+                    .store;
+                if store.storage_alias() != cp.artifact.storage
+                    || store.shared_scope() != Some(cp.artifact.scope.as_str())
+                {
+                    return Err(Error::Conflict);
+                }
+                Some(store)
+            } else {
+                None
+            };
+            tree = history.take_receipt(history.validate(bind)?, &self.record.assignment);
+            if tree.is_none() {
+                tree = tokio::time::timeout(
+                    self.services.operation_timeout,
+                    history.prepare(store, bind, true),
+                )
+                .await
+                .map_err(|_| Error::Unavailable("Execd restore preparation timed out".into()))??;
+            }
+        }
+        if cp.recovery_profile.is_empty() {
+            if !transferred && self.record.spec.execd_bind().is_none() {
+                return Ok(());
+            }
+        } else if self.recovery_profile(tree).await? == cp.recovery_profile {
+            return Ok(());
+        }
+        Err(Error::Invalid(
+            "checkpoint recovery profile is unavailable or incompatible".into(),
+        ))
+    }
+
     fn publish_view(&self) {
         let eligible = self.record.state == EnvironmentState::Running
             && !self.retired
@@ -1848,6 +1964,7 @@ impl Controller {
                                 .as_ref()
                                 .ok_or(Error::Conflict)?
                                 .store;
+                            self.verify_restore(&cp).await?;
                             let artifact_started = Instant::now();
                             let path = store.prepare_restore(&cp.artifact).await?;
                             adx_observability::info!(
@@ -1859,6 +1976,7 @@ impl Controller {
                             );
                             // Retain through the RPC, including ambiguous failure.
                             self.hold_artifact(cp.artifact.clone(), path);
+                            self.services.execd_policy.admit(&execution,true)?;
                             let result = self
                                 .services
                                 .runtime
@@ -1889,6 +2007,7 @@ impl Controller {
                             }
                             result
                         } else {
+                            self.services.execd_policy.admit(&execution,false)?;
                             self.services
                                 .runtime
                                 .start_with_deadline(

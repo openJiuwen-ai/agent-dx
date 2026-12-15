@@ -196,6 +196,7 @@ impl TryFrom<wire::SchedulingPolicy> for model::SchedulingPolicy {
     fn try_from(v: wire::SchedulingPolicy) -> Result<Self> {
         let value = Self {
             labels: v.labels.into_iter().collect(),
+            recovering: false,
             devices: decode(v.devices)?,
             required_node: decode(v.required_node)?,
             preferred_node: decode(v.preferred_node)?,

@@ -275,6 +275,17 @@ impl EnvironmentSpec {
         expected == *other
     }
 
+    pub fn custom_rootfs(&self) -> bool {
+        self.execution.rootfs.is_some() || !self.image.is_empty()
+    }
+
+    /// Legacy bind profiles use the embedded Execd for default roots.
+    pub fn execd_bind(&self) -> Option<&runtime_profile::Bootstrap> {
+        let bootstrap = &self.runtime_profile.as_ref()?.bootstrap;
+        (bootstrap.split_init() || (self.custom_rootfs() && bootstrap.r#type == "bind"))
+            .then_some(bootstrap)
+    }
+
     /// Required guest services configured for this execution. Service-specific
     /// readiness and version checks belong to the runtime service owner.
     pub fn required_services(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -303,6 +314,29 @@ impl EnvironmentSpec {
         }
         if let Some(environment) = &self.runtime_profile {
             environment.validate()?;
+            if environment.bootstrap.r#type == "bind" {
+                if self.runtime_class != "runsc" {
+                    return Err(Error::Invalid("Execd bind requires runsc".into()));
+                }
+                if self.custom_rootfs() && self.required_services().next().is_some() {
+                    return Err(Error::Invalid(
+                        "Execd-only bind cannot supply additional guest services".into(),
+                    ));
+                }
+                let target = std::path::Path::new(&environment.bootstrap.target);
+                if self.execution.mounts.iter().any(|mount| {
+                    let path = std::path::Path::new(&mount.target);
+                    target.starts_with(path)
+                        || path.starts_with(target)
+                        || (environment.bootstrap.split_init()
+                            && (path.starts_with("/__adx_init")
+                                || std::path::Path::new("/__adx_init").starts_with(path)))
+                }) {
+                    return Err(Error::Invalid(
+                        "mount conflicts with the platform entrypoint under /__adx".into(),
+                    ));
+                }
+            }
         } else if self.image.trim().is_empty() && self.execution.rootfs.is_none() {
             return Err(Error::Invalid(
                 "image or runtime environment is required".into(),

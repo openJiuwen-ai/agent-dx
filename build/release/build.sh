@@ -80,7 +80,7 @@ if [[ "$host" == *-linux-gnu ]]; then
   echo "--- :package: Static EXECD and local EROFS runtime"
   cargo build --locked --release --target "$musl_target" -j "$JOBS" -p adx-execd --bin adx-execd
   cp "$CARGO_TARGET_DIR/$musl_target/release/adx-execd" "$stage/adx-execd"
-  rootfs_args=(--binary "$stage/adx-execd" --target "$host" --output "$stage/adx-runtime-rootfs.img")
+  rootfs_args=(--binary "$stage/adx-execd" --target "$host")
   if [[ -n "${ADX_RUNTIME_ROOTFS_ARCHIVE:-}" ]]; then
     rootfs_args+=(--base-archive "$ADX_RUNTIME_ROOTFS_ARCHIVE")
   fi
@@ -89,7 +89,10 @@ if [[ "$host" == *-linux-gnu ]]; then
     "$PYTHON" build/e2b/build_envd.py --source "$ADX_ENVD_SOURCE" --output "$stage/envd" --jobs "$JOBS"
     rootfs_args+=(--envd-binary "$stage/envd/envd")
   fi
-  "$PYTHON" build/runtime/rootfs.py "${rootfs_args[@]}"
+  "$PYTHON" build/runtime/rootfs.py "${rootfs_args[@]}" --output "$stage/adx-runtime-rootfs.img"
+  if [[ ${ADX_SPLIT_EXECD:-0} == 1 ]]; then
+    PYTHON="$PYTHON" bash build/runtime/build-split.sh "$stage" "${rootfs_args[@]}"
+  fi
 fi
 echo "--- :python: Build Environment SDK wheel"
 PYTHON="$PYTHON" bash platform/sdk/environment/python/build.sh "$stage/sdk"

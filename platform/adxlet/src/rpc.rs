@@ -370,6 +370,80 @@ impl pb::node_service_server::NodeService for NodeRpc {
         Ok(Response::new(actual))
     }
 
+    async fn prepare_execd(
+        &self,
+        request: Request<pb::PrepareExecdRequest>,
+    ) -> std::result::Result<Response<pb::PrepareExecdResponse>, Status> {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
+            return Err(Status::permission_denied("Coordinator identity required"));
+        }
+        let r = request.into_inner();
+        if self.session_id.is_empty()
+            || self.session_id != r.node_session_id
+            || r.environment_id.is_empty()
+            || r.checkpoint_id.is_empty()
+            || r.source_generation == 0
+            || r.generation == 0
+        {
+            return Err(Status::failed_precondition(
+                "invalid Execd preparation identity",
+            ));
+        }
+        self.fence_coordinator_epoch(r.coordinator_epoch)?;
+        let services = &self.manager.services;
+        let history = services
+            .runtime
+            .execd_history()
+            .ok_or_else(|| status(Error::Conflict))?;
+        let check_policy = || {
+            if services.execd_policy.check(&r.sha256, true)? != r.policy_revision {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        };
+        check_policy().map_err(status)?;
+        let bind = history.bind(&r.sha256).map_err(status)?;
+        if bind.root != r.bind_root {
+            return Err(Status::failed_precondition("Execd bind root differs"));
+        }
+        let _pin = history.pin(&bind);
+        let store = if r.storage == "local" {
+            None
+        } else {
+            let store = &services
+                .checkpoint
+                .as_ref()
+                .ok_or_else(|| status(Error::Conflict))?
+                .store;
+            if store.storage_alias() != r.storage || store.shared_scope() != Some(r.scope.as_str())
+            {
+                return Err(status(Error::Conflict));
+            }
+            Some(store)
+        };
+        let tree = tokio::time::timeout(
+            services.operation_timeout,
+            history.prepare(store, &bind, true),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("Execd preparation timeout"))?
+        .map_err(status)?
+        .ok_or_else(|| status(Error::Conflict))?;
+        self.fence_coordinator_epoch(r.coordinator_epoch)?;
+        check_policy().map_err(status)?;
+        let valid_until_unix_seconds = history
+            .prepared_until(&r.environment_id, r.generation, tree)
+            .map_err(status)?;
+        Ok(Response::new(pb::PrepareExecdResponse {
+            prepared: Some(r),
+            valid_until_unix_seconds,
+        }))
+    }
+
     async fn check_node_recovery_admission(
         &self,
         request: Request<pb::NodeRecoveryAdmissionRequest>,

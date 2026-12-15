@@ -126,7 +126,7 @@ finally:
     environment.kill()
 ```
 
-The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
+On ordinary runsc nodes, operators can opt into read-only Execd mounts and a separate namespace init for default and custom roots. The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
 
 ## 🏗️ Deployment options
 

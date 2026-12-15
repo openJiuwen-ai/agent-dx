@@ -167,16 +167,17 @@ impl Controller {
                 .await?;
             return Err(error);
         }
-        let recovery_profile = match self.services.runtime.recovery_profile(&self.record.spec) {
-            Ok(profile) => profile,
-            Err(error) => {
-                services
-                    .cooperation
-                    .finish_workload(&self.record, &id, Some(error.to_string()))
-                    .await?;
-                return Err(error);
-            }
-        };
+        let recovery_profile =
+            match before_deadline(deadline, "Execd archive", self.capture_profile(storage)).await {
+                Ok(profile) => profile,
+                Err(error) => {
+                    services
+                        .cooperation
+                        .finish_workload(&self.record, &id, Some(error.to_string()))
+                        .await?;
+                    return Err(error);
+                }
+            };
         let staged = match before_deadline(
             deadline,
             "checkpoint allocation",

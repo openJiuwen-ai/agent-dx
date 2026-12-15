@@ -72,6 +72,7 @@ struct Backend {
     suspend_keeps_streams: Mutex<bool>,
     idle_race: Mutex<bool>,
     recovery_profile: Mutex<Option<BTreeMap<String, String>>>,
+    measurement_error: Mutex<Option<Error>>,
     fail_prepare: Mutex<bool>,
     fail_abort: Mutex<bool>,
     fail_remove: Mutex<bool>,
@@ -101,6 +102,9 @@ impl Backend {
 #[async_trait]
 impl RuntimeDriver for Backend {
     fn recovery_profile(&self, _: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+        if let Some(error) = self.measurement_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(self
             .recovery_profile
             .lock()
@@ -1598,6 +1602,10 @@ async fn reusable_snapshot_survives_source_deletion_and_retries_without_checkpoi
         timeout_seconds: 60,
     };
     let saved = h.snapshot(request.clone()).await.unwrap();
+    assert_eq!(
+        saved.snapshot.recovery_profile,
+        backend.recovery_profile(&saved.snapshot.template).unwrap()
+    );
     assert_eq!(saved.environment.record.state, EnvironmentState::Running);
     assert_eq!(saved.environment.durability, Durability::Published);
     assert!(saved.environment.record.checkpoint.is_none());
@@ -2209,6 +2217,7 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     assert_eq!(created.record.spec.execution.limits, clone_limits);
     assert!(created.record.checkpoint.is_none());
     let cp = created.record.snapshot_source.as_ref().unwrap();
+    assert_eq!(cp.recovery_profile, snapshot.recovery_profile);
     assert_eq!(cp.artifact, snapshot.artifact);
     assert_eq!(cp.origin.as_ref().unwrap().environment_id, "environment");
     assert_eq!(
@@ -2251,6 +2260,51 @@ async fn clone_borrows_snapshot_and_blocks_deletion_until_it_releases_input() {
 #[tokio::test]
 async fn golden_clone_uses_the_same_restore_references_and_collection() {
     assert_snapshot_clone_lifecycle(adx_core::snapshots::SnapshotKind::Golden).await;
+}
+
+#[tokio::test]
+async fn clone_rechecks_capture_before_loading_artifact_or_starting_runtime() {
+    use adx_core::snapshots::{Reference, SnapshotKind};
+    let (_temp, backend, node, mut spec, mut assignment) = fixture();
+    let source = node.environment(spec.clone(), assignment.clone()).unwrap();
+    let running = source.create().await.unwrap();
+    let mut snapshot = source
+        .snapshot(adxlet::checkpoint::SnapshotRequest {
+            kind: SnapshotKind::Regular,
+            operation_id: "profile-change".into(),
+            expected_revision: running.record.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        })
+        .await
+        .unwrap()
+        .snapshot;
+    source.delete().await.unwrap();
+    spec.id = "clone".into();
+    spec.snapshot_id = Some(snapshot.id.clone());
+    assignment.environment_id = spec.id.clone();
+    snapshot
+        .acquire(
+            "tenant",
+            Reference::Restore {
+                environment_id: spec.id.clone(),
+            },
+        )
+        .unwrap();
+    let clone = node.environment(spec, assignment).unwrap();
+    *backend.recovery_profile.lock().unwrap() = Some(BTreeMap::new());
+    backend.events.lock().unwrap().clear();
+    assert!(clone.create_from_snapshot(snapshot).await.is_err());
+    let failed = clone.sync().await.unwrap().record;
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert!(!failed.resources_held);
+    assert!(failed.execution_artifacts.is_empty());
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e == "restore" || e == "start"));
 }
 
 #[tokio::test]
@@ -2537,6 +2591,36 @@ async fn shared_recovery_fixture() -> (
         restart_pending: false,
     };
     (temp, backend, node, seed, remote)
+}
+
+#[tokio::test]
+async fn recovery_retries_transient_dependency_failure_before_start() {
+    let (_temp, backend, node, seed, _) = shared_recovery_fixture().await;
+    let error = Error::Unavailable("dependency preparation timed out".into());
+    *backend.measurement_error.lock().unwrap() = Some(error.clone());
+    assert_eq!(node.recover_environment(seed.clone()).await, Err(error));
+    let waiting = node
+        .environment(seed.spec.clone(), seed.assignment.clone())
+        .unwrap()
+        .sync()
+        .await
+        .unwrap()
+        .record;
+    assert_eq!(waiting.state, EnvironmentState::Paused);
+    assert_eq!(waiting.checkpoint, seed.checkpoint);
+    assert_eq!(node.used(), Resources::default());
+    let restored = node.recover_environment(waiting).await.unwrap();
+    assert_eq!(restored.record.state, EnvironmentState::Running);
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| *e == "restore")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

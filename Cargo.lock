@@ -58,6 +58,7 @@ dependencies = [
  "futures-util",
  "object_store",
  "reqwest 0.13.5",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

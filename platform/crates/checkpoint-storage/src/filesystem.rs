@@ -215,6 +215,11 @@ pub(crate) fn sync_inventory(
 }
 #[async_trait]
 impl CheckpointAccess for FilesystemCheckpointStore {
+    fn execd_store(&self) -> Result<super::execd::Store> {
+        self.ready()?;
+        Ok(super::execd::Store::Filesystem(self.root.clone()))
+    }
+
     fn storage_alias(&self) -> &str {
         &self.alias
     }

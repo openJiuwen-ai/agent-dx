@@ -379,6 +379,31 @@ async fn upgrade_pause_naturally_idle_during_grace_never_suspends() {
     assert!(events.iter().any(|event| event == "prepare-idle"));
 }
 
+#[tokio::test]
+async fn upgrade_pause_dependency_failure_preserves_active_streams() {
+    let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+    request.disconnect_streams_after_seconds = Some(0);
+    backend.proxy_activity.lock().unwrap().1 = 1;
+    let error = Error::Unavailable("Execd dependency unavailable".into());
+    *backend.measurement_error.lock().unwrap() = Some(error.clone());
+    backend.events.lock().unwrap().clear();
+
+    assert_eq!(handle.pause(request).await.unwrap_err(), error);
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    let (_, streams, closed) = *backend.proxy_activity.lock().unwrap();
+    assert_eq!(streams, 1);
+    assert!(!closed);
+    assert!(!backend.events.lock().unwrap().iter().any(|event| {
+        matches!(
+            event.as_str(),
+            "suspend" | "prepare" | "checkpoint" | "abort"
+        )
+    }));
+}
+
 #[tokio::test(start_paused = true)]
 async fn upgrade_pause_failed_checkpoint_reactivates_suspended_route() {
     let (_temp, backend, _node, handle, mut request) = planned_fixture().await;

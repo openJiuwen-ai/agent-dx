@@ -51,6 +51,10 @@ OPTIONAL_FILE_SETS = {
 
 def valid_files(component, files):
     required = REQUIRED_FILES[component]
+    if component == "execd":
+        split = {"adx-init", "adx-split-rootfs.img", "adx-split-rootfs.json"}
+        if split & files:
+            required = required | split
     optional = OPTIONAL_FILE_SETS.get(component, set())
     return required.issubset(files) and files.issubset(required | optional) and (
         not (files & optional) or optional.issubset(files)

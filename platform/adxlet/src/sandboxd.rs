@@ -2,6 +2,7 @@
 //! cannot race its client task. Failed starts are terminal; ambiguous outcomes
 //! retain targeted cleanup retries until their backend can be removed.
 use crate::RuntimeDriver;
+use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
 use adx_core::{EnvironmentSpec, Error, Result, UnsupportedCapability};
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
@@ -16,7 +17,7 @@ use tonic::{Code, Request};
 use tower::service_fn;
 
 mod overlaybd;
-mod recovery;
+pub(crate) mod recovery;
 mod runsc_mounts;
 use overlaybd::OverlaybdConnector;
 
@@ -72,6 +73,7 @@ type Cell = Arc<tokio::sync::Mutex<StartState>>;
 
 #[derive(Clone)]
 pub struct Sandboxd {
+    history: Option<Arc<crate::execd_history::History>>,
     client: SandboxServiceClient<Channel>,
     config: Config,
     rootfs_identity: Option<crate::RuntimeRootfsIdentity>,
@@ -220,8 +222,23 @@ impl Sandboxd {
             .values()
             .flat_map(|profile| profile.clone())
             .collect();
+        if let Some(history) = &self.history {
+            labels.insert(
+                adx_core::checkpoint::RECOVERY_EXECD_HISTORY.into(),
+                history.root().display().to_string(),
+            );
+        }
         if !labels.is_empty() {
             labels.insert(adx_core::checkpoint::RECOVERY_OCI_NODE.into(), "1".into());
+        }
+        if let Some(bootstrap) = self.config.runtime_profile.as_ref().map(|p| &p.bootstrap) {
+            if bootstrap.split_init() {
+                labels.insert(adx_core::checkpoint::RECOVERY_SPLIT_INIT.into(), "1".into());
+            }
+            if let Some(digest) = bootstrap.execd_digest() {
+                labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
+                labels.insert(RECOVERY_EXECD_SHA256.into(), digest.into());
+            }
         }
         labels
     }
@@ -262,12 +279,8 @@ impl Sandboxd {
         }
         if let Some(e) = &config.runtime_profile {
             e.validate()?;
-            let paths = if e.rootfs.r#type == "local" {
-                vec![&e.rootfs.path, &e.bootstrap.root]
-            } else {
-                vec![]
-            };
-            for path in paths {
+            if e.rootfs.r#type == "local" {
+                let path = &e.rootfs.path;
                 let metadata = std::fs::metadata(path)
                     .map_err(|error| Error::Invalid(format!("runtime artifact {path}: {error}")))?;
                 if !metadata.is_file() {
@@ -295,17 +308,24 @@ impl Sandboxd {
         // Hash bytes once off the async executor; a changed image requires a new session.
         let profile = config.runtime_profile.clone();
         let binaries = config.checkpoint_runtime_binaries.clone();
-        let (rootfs_identity, recovery_profiles) = tokio::task::spawn_blocking(move || {
-            let identity = rootfs_identity(profile.as_ref())?;
-            let default_root = profile.as_ref().is_some_and(|profile| {
-                profile.bootstrap.r#type == "erofs" && profile.bootstrap.root == profile.rootfs.path
-            });
-            let profiles =
-                recovery::profiles(identity.as_ref().filter(|_| default_root), &binaries)?;
-            Ok::<_, Error>((identity, profiles))
-        })
-        .await
-        .map_err(unavailable)??;
+        let (rootfs_identity, recovery_profiles, history) =
+            tokio::task::spawn_blocking(move || {
+                let identity = rootfs_identity(profile.as_ref())?;
+                let history =
+                    if let Some(p) = profile.as_ref().filter(|p| p.bootstrap.r#type == "bind") {
+                        recovery::verify_execd(&p.bootstrap)?;
+                        if p.bootstrap.split_init() {
+                            recovery::verify_init(&p.bootstrap)?;
+                        }
+                        crate::execd_history::History::open(&p.bootstrap)?
+                    } else {
+                        None
+                    };
+                let profiles = recovery::profiles(identity.as_ref(), &binaries)?;
+                Ok::<_, Error>((identity, profiles, history))
+            })
+            .await
+            .map_err(unavailable)??;
         let channel = Endpoint::from_static("http://localhost")
             .connect_timeout(config.rpc_timeout)
             .connect_with_connector(service_fn(move |_| {
@@ -319,6 +339,7 @@ impl Sandboxd {
         }
         Ok(Self {
             client: SandboxServiceClient::new(channel),
+            history,
             config,
             rootfs_identity,
             recovery_profiles,
@@ -371,14 +392,40 @@ impl Sandboxd {
             Err(e) => Err(unavailable(e)),
         }
     }
+    // This adjustment is private to replay and measurement. Ordinary Start
+    // continues to require the complete deployment bootstrap, including B.
+    fn recovery_config(&self, spec: &EnvironmentSpec) -> Result<Config> {
+        let mut config = self.config.clone();
+        if let (Some(history), Some(bind), Some(deployed)) = (
+            &self.history,
+            spec.execd_bind(),
+            &mut config.runtime_profile,
+        ) {
+            history.validate(bind)?;
+            if bind.split_init() && !deployed.bootstrap.split_init() {
+                return Err(Error::Conflict);
+            }
+            deployed.bootstrap.root.clone_from(&bind.root);
+            if spec.custom_rootfs() && !bind.split_init() && deployed.bootstrap.split_init() {
+                deployed.bootstrap.entrypoint = vec![adx_core::runtime_profile::EXECD_ENTRY.into()];
+            }
+        }
+        Ok(config)
+    }
+
     async fn execution_request(
         &self,
         spec: &EnvironmentSpec,
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
+        restoring: bool,
     ) -> Result<Request<proto::StartRequest>> {
-        let mut config = self.config.clone();
+        let mut config = if restoring {
+            self.recovery_config(spec)?
+        } else {
+            self.config.clone()
+        };
         // Runtime capability metadata owns the guest paths. Never inherit caller
         // values that could redirect the privileged checkpoint handoff.
         config
@@ -417,7 +464,7 @@ impl Sandboxd {
             return Err(Error::Invalid("absolute checkpoint path required".into()));
         }
         let mut request = self
-            .execution_request(spec, runtime_id, generation, devices)
+            .execution_request(spec, runtime_id, generation, devices, true)
             .await?;
         if let Some(origin) = origin {
             let context = adx_core::runtime::RuntimeRestore {
@@ -788,18 +835,29 @@ pub(crate) fn build_start_request(
             "resource value exceeds sandboxd numeric precision".into(),
         ));
     }
-    if !deployment_environment_accepts(
-        spec.runtime_profile.as_ref(),
-        config.runtime_profile.as_ref(),
-    ) {
+    if !deployment_environment_accepts(spec, config.runtime_profile.as_ref()) {
         return Err(Error::Invalid(
             "environment runtime environment differs from this node deployment".into(),
+        ));
+    }
+    if spec
+        .runtime_profile
+        .as_ref()
+        .is_some_and(|p| p.bootstrap.r#type == "bind")
+        && !spec.execution.extra_config.is_empty()
+        && serde_json::from_str::<serde_json::Value>(&spec.execution.extra_config)
+            .map_err(|_| Error::Invalid("invalid sandboxd extra_config".into()))?
+            .get("managedRuntimeProfile")
+            .is_some()
+    {
+        return Err(Error::Invalid(
+            "managedRuntimeProfile requires the configured EROFS bootstrap".into(),
         ));
     }
     validate_protected_ingress(spec)?;
     let environment = spec.runtime_profile.as_ref();
     let options = &spec.execution;
-    let custom_rootfs = options.rootfs.is_some() || !spec.image.is_empty();
+    let custom_rootfs = spec.custom_rootfs();
     let mut envs: HashMap<String, String> = spec.env.clone().into_iter().collect();
     if let Some(e) = environment {
         for (key, value) in &e.env {
@@ -907,7 +965,7 @@ pub(crate) fn build_start_request(
         .iter()
         .map(environment_mount)
         .collect::<Result<Vec<_>>>()?;
-    if custom_rootfs {
+    if custom_rootfs || spec.execd_bind().is_some() {
         mounts.extend(environment.map_or_else(Vec::new, |e| {
             vec![proto::Mount {
                 r#type: if e.bootstrap.r#type == "image" {
@@ -916,10 +974,10 @@ pub(crate) fn build_start_request(
                     e.bootstrap.r#type.clone()
                 },
                 target: e.bootstrap.target.clone(),
-                options: if e.bootstrap.r#type == "image" {
-                    vec!["ro".into(), "rbind".into()]
-                } else {
-                    vec!["ro".into()]
+                options: match e.bootstrap.r#type.as_str() {
+                    "image" => vec!["ro".into(), "rbind".into()],
+                    "bind" => vec!["ro".into(), "bind".into()],
+                    _ => vec!["ro".into()],
                 },
                 source: Some(if e.bootstrap.r#type == "image" {
                     proto::mount::Source::ImageUrl(e.bootstrap.image.clone())
@@ -928,6 +986,18 @@ pub(crate) fn build_start_request(
                 }),
             }]
         }));
+    }
+    if let Some(bind) = spec.execd_bind().filter(|b| b.split_init()) {
+        let init = bind
+            .runtime_dir()
+            .ok_or_else(|| Error::Invalid("missing init root".into()))?
+            .join("init");
+        mounts.push(proto::Mount {
+            r#type: "bind".into(),
+            target: "/__adx_init".into(),
+            source: Some(proto::mount::Source::HostPath(init.display().to_string())),
+            options: vec!["ro".into(), "bind".into()],
+        });
     }
     // Kata's default OCI spec mounts /dev as tmpfs but omits devpts. Execd
     // allocates terminals inside the guest, without CAP_SYS_ADMIN to mount it.
@@ -1089,21 +1159,31 @@ pub(crate) fn validate_protected_ingress(spec: &EnvironmentSpec) -> Result<()> {
 }
 
 fn deployment_environment_accepts(
-    requested: Option<&adx_core::runtime_profile::RuntimeProfile>,
+    spec: &EnvironmentSpec,
     configured: Option<&adx_core::runtime_profile::RuntimeProfile>,
 ) -> bool {
-    match (requested, configured) {
+    match (spec.runtime_profile.as_ref(), configured) {
         (None, None) => true,
         (Some(requested), Some(configured)) => {
             // Environment rootfs settings are an overlay on the trusted node
             // deployment. The caller may select the runtime and read-only
             // behavior, but cannot redirect the deployment-owned source,
             // bootstrap executable, or environment.
-            requested.bootstrap == configured.bootstrap
-                && requested.env == configured.env
-                && requested.rootfs.r#type == configured.rootfs.r#type
+            let same_root = requested.rootfs.r#type == configured.rootfs.r#type
                 && requested.rootfs.path == configured.rootfs.path
-                && requested.rootfs.image == configured.rootfs.image
+                && requested.rootfs.image == configured.rootfs.image;
+            let default_runsc = !spec.custom_rootfs()
+                && !requested.bootstrap.split_init()
+                && spec.runtime_class == "runsc"
+                && requested.rootfs.r#type == "local"
+                && requested.bootstrap.entrypoint == configured.bootstrap.entrypoint
+                && requested.bootstrap.target == configured.bootstrap.target
+                && requested.bootstrap.image_process_config
+                    == configured.bootstrap.image_process_config
+                && (requested.bootstrap.r#type == "bind" || configured.bootstrap.r#type == "bind");
+            requested.env == configured.env
+                && (same_root || (spec.custom_rootfs() && spec.execd_bind().is_some()))
+                && (requested.bootstrap == configured.bootstrap || default_runsc)
         }
         _ => false,
     }
@@ -1433,16 +1513,69 @@ fn runtime_control_peer(config: &Config) -> Result<Option<proto::NetworkEndpoint
     }))
 }
 
-#[async_trait]
-impl RuntimeDriver for Sandboxd {
-    fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+impl Sandboxd {
+    fn measured_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        tree: Option<&crate::execd_history::VerifiedTree>,
+    ) -> Result<BTreeMap<String, String>> {
         let image = adx_core::checkpoint::immutable_oci_rootfs(spec);
-        if ((!spec.image.is_empty() || spec.execution.rootfs.is_some()) && image.is_none())
-            || spec
-                .runtime_profile
-                .as_ref()
-                .is_some_and(|profile| Some(profile) != self.config.runtime_profile.as_ref())
-        {
+        if !deployment_environment_accepts(
+            spec,
+            self.recovery_config(spec)?.runtime_profile.as_ref(),
+        ) {
+            return Err(Error::Invalid(
+                "checkpoint runtime deployment differs from this node".into(),
+            ));
+        }
+        if let Some(bootstrap) = spec.execd_bind() {
+            let digest = match tree {
+                Some(proof) => proof.recheck(bootstrap)?,
+                None => recovery::verify_execd(bootstrap)?,
+            };
+            let mut profile = BTreeMap::from([
+                (RECOVERY_EXECD_BIND.into(), bootstrap.root.clone()),
+                (RECOVERY_EXECD_SHA256.into(), digest),
+            ]);
+            if bootstrap.split_init() {
+                profile.insert(adx_core::checkpoint::RECOVERY_SPLIT_INIT.into(), "1".into());
+                if !spec.custom_rootfs() {
+                    let identity = rootfs_identity(self.config.runtime_profile.as_ref())?;
+                    if identity != self.rootfs_identity {
+                        return Err(Error::Unavailable(
+                            "rootfs changed during node session".into(),
+                        ));
+                    }
+                    let root =
+                        identity.ok_or_else(|| Error::Invalid("missing default root".into()))?;
+                    profile.insert("ADX_RECOVERY_ROOTFS_PATH".into(), root.path);
+                    profile.insert("ADX_RECOVERY_ROOTFS_SHA256".into(), root.sha256);
+                }
+            }
+            // Even local-only captures must retain and recheck the original tree.
+            if let Some(path) = self.config.checkpoint_runtime_binaries.get("runsc") {
+                let digest = recovery::binary_digest(path, std::env::consts::ARCH)?;
+                if self
+                    .recovery_profiles
+                    .get("runsc")
+                    .and_then(|published| published.get("ADX_RECOVERY_RUNTIME_runsc"))
+                    != Some(&digest)
+                {
+                    return Err(Error::Unavailable(
+                        "runsc changed; a new node session is required".into(),
+                    ));
+                }
+                profile.insert("ADX_RECOVERY_RUNTIME_runsc".into(), digest);
+            }
+            if let Some(image) = image {
+                profile.insert(
+                    adx_core::checkpoint::RECOVERY_OCI_ROOTFS.into(),
+                    image.into(),
+                );
+            }
+            return Ok(profile);
+        }
+        if spec.custom_rootfs() && image.is_none() {
             return Ok(BTreeMap::new());
         }
         let Some(published) = self.recovery_profiles.get(&spec.runtime_class) else {
@@ -1464,6 +1597,23 @@ impl RuntimeDriver for Sandboxd {
             );
         }
         Ok(profile)
+    }
+}
+#[async_trait]
+impl RuntimeDriver for Sandboxd {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        self.history.as_ref()
+    }
+    fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+        self.measured_profile(spec, None)
+    }
+
+    fn restore_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        tree: &crate::execd_history::VerifiedTree,
+    ) -> Result<BTreeMap<String, String>> {
+        self.measured_profile(spec, Some(tree))
     }
 
     async fn sandbox_id(&self, runtime_id: &str) -> Option<String> {
@@ -1647,7 +1797,7 @@ impl RuntimeDriver for Sandboxd {
         devices: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<IpAddr> {
         let request = self
-            .execution_request(spec, runtime_id, ownership_generation, devices)
+            .execution_request(spec, runtime_id, ownership_generation, devices, false)
             .await?;
         self.execute_start(runtime_id, request, None).await
     }
@@ -1661,7 +1811,7 @@ impl RuntimeDriver for Sandboxd {
         deadline: tokio::time::Instant,
     ) -> Result<IpAddr> {
         let request = self
-            .execution_request(spec, runtime_id, generation, devices)
+            .execution_request(spec, runtime_id, generation, devices, false)
             .await?;
         self.execute_start(runtime_id, request, Some(deadline))
             .await

@@ -13,6 +13,15 @@ spec.loader.exec_module(driver)
 
 
 class AcceptanceGateTests(unittest.TestCase):
+    def test_execd_bind_is_an_isolated_runsc_case(self):
+        self.assertEqual(driver.selected_checks('standalone', 'execd-bind'), ('execd-bind',))
+        flags = ('ADX_E2E_RUNSC_NODE=node1', 'ADX_E2E_EXECD_BIND=1')
+        with mock.patch.dict(driver.os.environ, ADX_E2E_SPLIT_INIT='0'):
+            self.assertEqual(driver.setup_environment('execd-bind'), flags)
+        with mock.patch.dict(driver.os.environ, ADX_E2E_SPLIT_INIT='1'):
+            self.assertEqual(driver.setup_environment('execd-bind'), flags + ('ADX_E2E_SPLIT_INIT=1',))
+            self.assertEqual(driver.setup_environment('sdk'), ())
+
     def test_create_identity_inventory_receives_node_and_prefix(self):
         with tempfile.TemporaryDirectory() as directory:
             run = driver.Run(Path(directory))
@@ -32,7 +41,7 @@ class AcceptanceGateTests(unittest.TestCase):
 
     def test_all_nodes_exist_before_configuration_resolves_peer_addresses(self):
         with tempfile.TemporaryDirectory() as directory:
-            run = driver.Run(Path(directory))
+            run = driver.Run(Path(directory), selected_case='execd-bind')
             created = []
 
             def docker(*args, **_kwargs):
@@ -42,6 +51,7 @@ class AcceptanceGateTests(unittest.TestCase):
                     return json.dumps({'Architecture': 'aarch64'})
                 if args[0] == 'run':
                     created.append(args[args.index('--name') + 1])
+                    self.assertEqual('/tmp/adx-e2e/sandboxd/root:size=512m' in args, len(created) == 1)
                 return ''
 
             def execute(_node, *args, **_kwargs):

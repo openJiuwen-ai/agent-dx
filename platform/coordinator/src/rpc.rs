@@ -703,6 +703,7 @@ struct Inner {
     /// living in `state`: the set is published independently of scheduler
     /// recovery, so a Coordinator that is still reconciling can answer it.
     host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
+    execd_policy: watch::Sender<Option<Arc<pb::ExecdExecutionPolicy>>>,
     changed: Notify,
     node_directory: watch::Sender<Option<node_directory::Published>>,
     closing: watch::Sender<bool>,
@@ -1132,6 +1133,7 @@ impl CoordinatorRpc {
                 commit_apply::RESTORED_DELETION_CAPACITY,
             )),
             host_path_policy,
+            execd_policy: watch::channel(None).0,
             changed: Notify::new(),
             node_directory: watch::channel(None).0,
             closing: watch::channel(false).0,
@@ -1276,6 +1278,38 @@ impl CoordinatorRpc {
         } else {
             Ok(())
         }
+    }
+
+    // Only new work is subject to admission. Existing request IDs must still
+    // replay their committed result after a policy change.
+    fn admit_execd(&self, spec: &EnvironmentSpec) -> Result<()> {
+        if let Some(digest) = spec.execd_bind().and_then(|b| b.execd_digest()) {
+            if let Some(policy) = self.0.execd_policy.borrow().as_ref() {
+                policy.check_execution(digest, spec.snapshot_id.is_some())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load the persisted policy at takeover. A configured file supplies monotonic updates.
+    pub async fn refresh_execd_policy(&self, path: Option<&std::path::Path>) -> Result<()> {
+        let next = if let Some(path) = path {
+            let data = tokio::fs::read(path)
+                .await
+                .map_err(|e| Error::Unavailable(e.to_string()))?;
+            let policy: pb::ExecdExecutionPolicy =
+                serde_json::from_slice(&data).map_err(|e| Error::Invalid(e.to_string()))?;
+            if self.0.execd_policy.borrow().as_deref() == Some(&policy) {
+                return Ok(());
+            }
+            Some(policy)
+        } else {
+            None
+        };
+        let saved = self.0.execd_policy.clone();
+        let policy = self.0.session.execd_policy(next.as_ref()).await?;
+        saved.send_replace(policy.map(Arc::new));
+        Ok(())
     }
 
     pub fn with_reclaimers(self, reclaimers: adx_checkpoint_storage::reclaim::Reclaimers) -> Self {
@@ -1861,6 +1895,9 @@ impl CoordinatorRpc {
         // Resolve replay before normalizing a snapshot request: the source
         // snapshot can already be gone when the same request is retried.
         let spec = cloning::normalize(&session, raw).await.map_err(status)?;
+        if missing {
+            self.admit_execd(&spec).map_err(status)?;
+        }
         *prepared_spec = Some(spec.clone());
         let (inspection, mut schedule_deadline, prepared_dispatch) =
             if missing && spec.snapshot_id.is_none() && !crate::storage::has_volumes(&spec) {
@@ -2926,6 +2963,14 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             Endpoint::from_shared(format!("https://{address}"))
                 .map_err(|_| Status::invalid_argument("invalid advertised address"))?;
         }
+        let execd_policy = if node
+            .labels
+            .contains_key(adx_core::checkpoint::RECOVERY_EXECD_SHA256)
+        {
+            self.0.execd_policy.borrow().as_deref().cloned()
+        } else {
+            None
+        };
         let service = self.clone();
         let release = (!r.reconciling).then(|| (r.node_id.clone(), r.session_id.clone()));
         let register = async move {
@@ -3040,6 +3085,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         // this exact report does not advance its heartbeat age.
                         state.observe_live(&r.node_id);
                         return Ok(Response::new(pb::RegisterNodeResponse {
+                            execd_policy,
                             shard_id: u32::try_from(state.nodes[&r.node_id].shard_id)
                                 .map_err(|_| Status::internal("shard overflow"))?,
                             coordinator_epoch: state.session.epoch(),
@@ -3133,6 +3179,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         state.observe_live(&r.node_id);
                         service.0.changed.notify_waiters();
                         return Ok(Response::new(pb::RegisterNodeResponse {
+                            execd_policy,
                             shard_id,
                             coordinator_epoch: state.session.epoch(),
                             upgrade_control,
@@ -3231,6 +3278,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             state.observe_live(&node_id);
             service.0.changed.notify_waiters();
             Ok(Response::new(pb::RegisterNodeResponse {
+                execd_policy,
                 shard_id: u32::try_from(shard).map_err(|_| Status::internal("shard overflow"))?,
                 coordinator_epoch: state.session.epoch(),
                 upgrade_control,

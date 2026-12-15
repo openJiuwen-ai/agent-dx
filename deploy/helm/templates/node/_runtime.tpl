@@ -17,7 +17,7 @@
 {{- $_ := set $env "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "network" -}}
 {{- $env = omit $env "ADX_DATA_PLANE_RELAY_TLS_CERT" "ADX_DATA_PLANE_RELAY_TLS_KEY" "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA" -}}
 {{- end -}}
-{{- $profile := include "adx.runtime.profile" (dict "payload" $v.runtime_payload_path "execdToken" $execdToken) | fromJson -}}
+{{- $profile := include "adx.runtime.profile" (dict "payload" $v.runtime_payload_path "digest" $v.execd_bind_sha256 "split" $v.execd_split_init "execdToken" $execdToken) | fromJson -}}
 {{- $nodeService := dict "id" "node" "role" "adxlet" "config" $node "env" $env -}}
 {{- $services := list $nodeService -}}
 {{- if eq $n.mode "standalone" -}}

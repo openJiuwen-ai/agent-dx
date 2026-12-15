@@ -1,7 +1,44 @@
 //! Atomic ownership transfer after the source execution has been invalidated.
 use super::*;
-use adx_core::checkpoint::{immutable_oci_rootfs, RECOVERY_OCI_NODE, RECOVERY_OCI_ROOTFS};
+use adx_core::checkpoint::{
+    immutable_oci_rootfs, RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256, RECOVERY_OCI_NODE,
+    RECOVERY_OCI_ROOTFS,
+};
 use std::borrow::Cow;
+
+/// Ephemeral preparation is valid only for the receiver session compared by the CAS.
+pub(crate) struct PreparedExecd {
+    pub policy: Option<Arc<adx_protocol::control::ExecdExecutionPolicy>>,
+    pub session: String,
+    pub until: u64,
+}
+
+impl PreparedExecd {
+    pub(super) fn guard(
+        &self,
+        target: &StoredNode,
+        checks: &mut Vec<(String, Option<String>)>,
+    ) -> Result<()> {
+        self.check(target)?;
+        checks.push((
+            execd_policy::FIELD.into(),
+            self.policy.as_deref().map(encode).transpose()?,
+        ));
+        checks.push(("@valid-until".into(), Some(self.until.to_string())));
+        Ok(())
+    }
+    pub(crate) fn check(&self, target: &StoredNode) -> Result<()> {
+        if self.until <= collection::now()?
+            || target
+                .session
+                .as_ref()
+                .is_none_or(|s| !s.routable || s.id != self.session)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
 
 /// Operator-audited capture facts for one immutable shared artifact.
 #[derive(Deserialize)]
@@ -56,10 +93,24 @@ pub(crate) fn recovery_profile_requirements(
     runtime_class: &str,
     profile: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
+    measured_requirements(
+        runtime_class,
+        profile,
+        "ADX_RECOVERY_ROOTFS_SHA256",
+        "ADX_RECOVERY_ROOTFS_PATH",
+    )
+}
+
+fn measured_requirements(
+    runtime_class: &str,
+    profile: &BTreeMap<String, String>,
+    digest_key: &str,
+    path_key: &str,
+) -> Result<BTreeMap<String, String>> {
     let keys = [
         format!("ADX_RECOVERY_RUNTIME_{runtime_class}"),
-        "ADX_RECOVERY_ROOTFS_SHA256".to_string(),
-        "ADX_RECOVERY_ROOTFS_PATH".to_string(),
+        digest_key.to_string(),
+        path_key.to_string(),
     ];
     let mut required = BTreeMap::new();
     for key in keys {
@@ -69,7 +120,7 @@ pub(crate) fn recovery_profile_requirements(
             .ok_or_else(|| {
                 Error::Invalid("checkpoint recovery compatibility evidence is missing".into())
             })?;
-        if key != "ADX_RECOVERY_ROOTFS_PATH"
+        if key != path_key
             && (value.len() != 64
                 || !value
                     .bytes()
@@ -81,7 +132,7 @@ pub(crate) fn recovery_profile_requirements(
         }
         required.insert(key, value.clone());
     }
-    if !std::path::Path::new(&required["ADX_RECOVERY_ROOTFS_PATH"]).is_absolute() {
+    if !std::path::Path::new(&required[path_key]).is_absolute() {
         return Err(Error::Invalid(
             "invalid checkpoint recovery rootfs path".into(),
         ));
@@ -93,23 +144,61 @@ pub(crate) fn checkpoint_requirements(
     spec: &EnvironmentSpec,
     profile: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
-    let mut required = recovery_profile_requirements(&spec.runtime_class, profile)?;
-    let path = &required["ADX_RECOVERY_ROOTFS_PATH"];
-    if spec.runtime_profile.as_ref().is_some_and(|runtime| {
-        runtime.rootfs.runtime_class != spec.runtime_class
-            || runtime.rootfs.r#type != "local"
-            || runtime.rootfs.path != *path
-            || runtime.bootstrap.r#type != "erofs"
-            || runtime.bootstrap.root != *path
-    }) {
-        return Err(Error::Invalid(
-            "checkpoint recovery requires a verified execution rootfs".into(),
-        ));
+    let invalid =
+        || Error::Invalid("checkpoint recovery requires a verified execution rootfs".into());
+    if let Some(runtime) = &spec.runtime_profile {
+        runtime.validate()?;
+        if runtime.rootfs.runtime_class != spec.runtime_class || runtime.rootfs.r#type != "local" {
+            return Err(invalid());
+        }
     }
-    if !spec.image.is_empty() || spec.execution.rootfs.is_some() {
-        let image = immutable_oci_rootfs(spec).ok_or_else(|| {
-            Error::Invalid("checkpoint recovery requires a verified execution rootfs".into())
-        })?;
+    let mut required = if let Some(bind) = spec.execd_bind() {
+        let measured = measured_requirements(
+            &spec.runtime_class,
+            profile,
+            RECOVERY_EXECD_SHA256,
+            RECOVERY_EXECD_BIND,
+        )?;
+        if measured[RECOVERY_EXECD_BIND] != bind.root
+            || Some(measured[RECOVERY_EXECD_SHA256].as_str()) != bind.execd_digest()
+        {
+            return Err(invalid());
+        }
+        let mut measured = measured;
+        if bind.split_init() {
+            let key = adx_core::checkpoint::RECOVERY_SPLIT_INIT;
+            if profile.get(key).map(String::as_str) != Some("1") {
+                return Err(invalid());
+            }
+            measured.insert(key.into(), "1".into());
+            if !spec.custom_rootfs() {
+                let root = recovery_profile_requirements(&spec.runtime_class, profile)?;
+                if spec
+                    .runtime_profile
+                    .as_ref()
+                    .is_none_or(|p| p.rootfs.path != root["ADX_RECOVERY_ROOTFS_PATH"])
+                {
+                    return Err(invalid());
+                }
+                measured.extend(root);
+            }
+        } else if profile.contains_key(adx_core::checkpoint::RECOVERY_SPLIT_INIT) {
+            return Err(invalid());
+        }
+        measured
+    } else {
+        let measured = recovery_profile_requirements(&spec.runtime_class, profile)?;
+        if spec
+            .runtime_profile
+            .as_ref()
+            .is_some_and(|runtime| runtime.rootfs.path != measured["ADX_RECOVERY_ROOTFS_PATH"])
+        {
+            return Err(invalid());
+        }
+        measured
+    };
+    if spec.custom_rootfs() {
+        let image = immutable_oci_rootfs(spec).ok_or_else(invalid)?;
         if profile.get(RECOVERY_OCI_ROOTFS).map(String::as_str) != Some(image) {
             return Err(Error::Invalid(
                 "checkpoint OCI rootfs evidence does not match the execution image".into(),
@@ -125,8 +214,18 @@ pub(crate) fn validate_checkpoint_target(
     checkpoint: &adx_core::RestorePoint,
     target: &StoredNode,
 ) -> Result<()> {
-    let required = checkpoint_requirements(spec, &checkpoint.recovery_profile)?;
-    if checkpoint.artifact.storage == "local"
+    let mut required = checkpoint_requirements(spec, &checkpoint.recovery_profile)?;
+    if spec
+        .execd_bind()
+        .is_some_and(|bind| bind.history_compatible(&target.node.labels))
+    {
+        required.remove(RECOVERY_EXECD_BIND);
+        required.remove(RECOVERY_EXECD_SHA256);
+    }
+    if (spec.custom_rootfs()
+        && spec.execd_bind().is_none()
+        && target.node.labels.contains_key(RECOVERY_EXECD_BIND))
+        || checkpoint.artifact.storage == "local"
         || checkpoint.artifact.scope.is_empty()
         || target.checkpoint_gc_fenced
         || !target
@@ -215,7 +314,9 @@ impl Session {
         point: &'a adx_core::RestorePoint,
     ) -> Cow<'a, adx_core::RestorePoint> {
         let artifact = &point.artifact;
-        if !artifact.scope.is_empty() && !point.recovery_profile.is_empty() {
+        if spec.execd_bind().is_some()
+            || (!artifact.scope.is_empty() && !point.recovery_profile.is_empty())
+        {
             return Cow::Borrowed(point);
         }
         let Some(proof) = self
@@ -248,7 +349,7 @@ impl Session {
         replacement: Assignment,
         now: u64,
     ) -> Result<StoredEnvironment> {
-        Box::pin(self.transfer_checkpoint(previous, replacement, now, None, None)).await
+        Box::pin(self.transfer_checkpoint(previous, replacement, now, None, None, None)).await
     }
 
     /// Planned transfer requires a published, stopped source; it never simulates node failure.
@@ -267,17 +368,19 @@ impl Session {
             now,
             Some(resume),
             Some((expected_source_session, expected_target_session)),
+            None,
         ))
         .await
     }
 
-    async fn transfer_checkpoint(
+    pub(crate) async fn transfer_checkpoint(
         &self,
         previous: &Assignment,
         replacement: Assignment,
         now: u64,
         planned_resume: Option<bool>,
         expected_sessions: Option<(&str, &str)>,
+        prepared: Option<&PreparedExecd>,
     ) -> Result<StoredEnvironment> {
         let (planned, resume) = (planned_resume.is_some(), planned_resume.unwrap_or(true));
         if previous.environment_id != replacement.environment_id
@@ -344,17 +447,18 @@ impl Session {
                     "planned migration of managed Volumes is not supported".into(),
                 ));
             }
+            let committed: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
             if let Some((source_session, target_session)) = expected_sessions {
                 let source: StoredNode =
                     decode(source_node_value.as_deref().ok_or(Error::NotFound)?)?;
-                let target: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
+
                 if source_session.is_empty()
                     || target_session.is_empty()
                     || source
                         .session
                         .as_ref()
                         .is_none_or(|s| s.id != source_session)
-                    || target
+                    || committed
                         .session
                         .as_ref()
                         .is_none_or(|s| s.id != target_session)
@@ -411,9 +515,10 @@ impl Session {
                 self.ordinary_recovery_point(&stored_environment.spec, point)
                     .into_owned()
             };
-            node_value.as_deref().ok_or(Error::NotFound)?;
-            let target = self.get_node(&replacement.node_id).await?;
-            validate_checkpoint_target(&stored_environment.spec, &checkpoint, &target)?;
+            let observed = self.observed_node(&replacement.node_id);
+            let target = observed.as_ref().unwrap_or(&committed);
+            target.node.validate()?;
+            validate_checkpoint_target(&stored_environment.spec, &checkpoint, target)?;
             if planned {
                 let source: StoredNode =
                     decode(source_node_value.as_deref().ok_or(Error::NotFound)?)?;
@@ -434,10 +539,9 @@ impl Session {
                     task.scoped_registration && !task.source_daemonset_uid.is_empty()
                 });
             let available = if scoped {
-                let committed: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
                 upgrade.as_ref().is_some_and(|task| {
                     scoped_migration_receiver(task, &committed)
-                        && scoped_migration_receiver(task, &target)
+                        && scoped_migration_receiver(task, target)
                 })
             } else {
                 target.node.available
@@ -511,11 +615,32 @@ impl Session {
                 if Some(&catalog.header_value) != header_value.as_ref() {
                     continue;
                 }
-                catalog.reserve(&stored_environment, &target)?;
+                catalog.reserve(&stored_environment, target)?;
                 Some(catalog)
             } else {
                 None
             };
+
+            let mut checks = vec![
+                (UPGRADE.into(), upgrade_value.clone()),
+                (
+                    format!("node:{}", previous.node_id),
+                    source_node_value.clone(),
+                ),
+                (format!("node:{}", replacement.node_id), node_value.clone()),
+            ];
+            if let Some(proof) = prepared {
+                proof.guard(&committed, &mut checks)?;
+            } else if stored_environment.spec.execd_bind().is_some_and(|bind| {
+                committed
+                    .node
+                    .labels
+                    .get(RECOVERY_EXECD_SHA256)
+                    .map(String::as_str)
+                    != bind.execd_digest()
+            }) {
+                return Err(Error::Conflict);
+            }
 
             if Box::pin(self.assignment_cas_checked(
                 &header,
@@ -523,14 +648,7 @@ impl Session {
                 &stored_environment,
                 catalog.as_ref(),
                 None,
-                &[
-                    (UPGRADE.into(), upgrade_value.clone()),
-                    (
-                        format!("node:{}", previous.node_id),
-                        source_node_value.clone(),
-                    ),
-                    (format!("node:{}", replacement.node_id), node_value.clone()),
-                ],
+                &checks,
             ))
             .await?
             {

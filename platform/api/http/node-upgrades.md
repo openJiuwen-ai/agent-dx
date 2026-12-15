@@ -282,7 +282,15 @@ execution authorization and are not yet qualified for planned migration. Scoped
 checkpoint stores must advertise a common exact backend identity; a matching alias
 alone does not qualify different S3 buckets or filesystem directories. Unscoped
 shared filesystems are rejected. Captures record measured runtime binary and
-default rootfs fingerprints in `recovery_profile`. Ordinary
+the fingerprints of the assets actually mounted in `recovery_profile`.
+A runsc default root still uses the local EROFS path and SHA256 even if the
+deployment enables Execd bind. Split default roots additionally require
+the original Execd path, digest and split layout. A history-enabled node
+can prepare the signed digest from the original checkpoint storage scope
+before accepting ownership. This preserves the captured Execd version.
+A custom bind capture requires the original
+tree path and Execd SHA256 instead, with an immutable OCI root for cross-node
+recovery. Such captures cannot use legacy proofs or planned migration. Ordinary
 cross-node recovery and upgrade migration filter against this profile and the
 checkpoint's actual backend scope, then recheck before transferring ownership.
 The destination rechecks the profile before restoring. Host kernel release, CPU

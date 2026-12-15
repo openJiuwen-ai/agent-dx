@@ -127,6 +127,33 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(api["replicas"], 2)
         self.assertEqual(api["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"], "50m")
 
+    def test_opt_in_execd_bind_matches_control_and_node(self):
+        digest = "a" * 64
+        for value in ("", digest):
+            docs = _render_core(extra=["execd_bind_sha256=" + value])
+            profiles = [json.loads(doc["data"]["deployment.yaml"])["runtime_profile"] for doc in docs
+                        if doc["kind"] == "ConfigMap" and "deployment.yaml" in doc["data"]]
+            self.assertGreaterEqual(len(profiles), 3)
+            for profile in profiles:
+                self.assertEqual(profile["rootfs"]["path"], PAYLOAD_PATH)
+                bootstrap = profile["bootstrap"]
+                self.assertEqual(bootstrap["type"], "bind" if value else "erofs")
+                self.assertEqual(bootstrap["root"], "/opt/adx/runtime/execd/" + value if value else PAYLOAD_PATH)
+                self.assertEqual(bootstrap["target"], "/__adx")
+                self.assertEqual(bootstrap["entrypoint"], ["/__adx/usr/local/bin/adx-execd"])
+        with self.assertRaises(AssertionError):
+            _render_core(extra=["execd_bind_sha256=../../etc"])
+
+    def test_split_init_needs_execd_and_matches_control_and_node(self):
+        with self.assertRaises(AssertionError):
+            _render_core(extra=["execd_split_init=true"])
+        docs = _render_core(extra=["execd_bind_sha256=" + "a" * 64, "execd_split_init=true"])
+        profiles = [json.loads(doc["data"]["deployment.yaml"])["runtime_profile"] for doc in docs
+                    if doc["kind"] == "ConfigMap" and "deployment.yaml" in doc["data"]]
+        self.assertGreaterEqual(len(profiles), 3)
+        for profile in profiles:
+            self.assertEqual(profile["bootstrap"]["entrypoint"], ["/__adx_init/adx-init"])
+
     def test_node_only_renders_static_config_without_an_init_image(self):
         image = "example.invalid/adx-node@sha256:" + "3" * 64
         artifacts = {
@@ -214,7 +241,9 @@ class CoreHelmChartTests(unittest.TestCase):
 
     def test_node_rejects_ambiguous_checkpoint_runtime_binary_paths(self):
         for path in ("usr/bin/runsc", "/usr//bin/runsc", "/usr/bin/./runsc", "/usr/bin/../runsc", "/usr/bin/runsc/"):
-            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
+            with self.subTest(path=path), self.assertRaisesRegex(
+                AssertionError, r"checkpoint_runtime_binaries[./]runsc"
+            ):
                 _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
 
     def test_node_workload_is_independent_of_control_image_updates(self):

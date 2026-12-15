@@ -8,6 +8,8 @@ pub mod admin;
 pub mod checkpoint;
 pub mod control_stream;
 mod controller;
+pub mod execd_history;
+mod execd_policy;
 mod local;
 pub use local::LocalReservation;
 pub mod jiuwenbox;
@@ -149,6 +151,10 @@ pub struct RuntimeRootfsIdentity {
 
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        None
+    }
+
     /// Unknown or non-local defaults cannot establish cross-node rootfs compatibility.
     fn runtime_rootfs_identity(&self) -> Option<RuntimeRootfsIdentity> {
         None
@@ -217,6 +223,14 @@ pub trait RuntimeDriver: Send + Sync {
         Err(Error::Invalid(
             "runtime does not support checkpoint/restore".into(),
         ))
+    }
+    /// Reuse a verified Execd file only while checking the original restore dependencies.
+    fn restore_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        _tree: &execd_history::VerifiedTree,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.recovery_profile(spec)
     }
     /// Immutable execution requirements captured before checkpointing. An empty
     /// profile is unknown, not evidence of cross-node restore compatibility.
@@ -593,6 +607,7 @@ pub const DEFAULT_MAX_CONCURRENT_CHECKPOINTS: usize = 100;
 pub(crate) struct Services {
     stopping: Arc<std::sync::atomic::AtomicBool>,
     timer_handoff: Mutex<Option<controller::run_timer::TimerHandoff>>,
+    execd_policy: execd_policy::Gate,
     runtime: Arc<dyn RuntimeDriver>,
     runtime_control: Option<runtime_control::RuntimeControlClient>,
     readiness: Arc<dyn Readiness>,
@@ -721,6 +736,7 @@ impl Adxlet {
             services: Arc::new(Services {
                 stopping: stopping.clone(),
                 timer_handoff: Mutex::new(None),
+                execd_policy: Default::default(),
                 runtime,
                 runtime_control: None,
                 readiness,

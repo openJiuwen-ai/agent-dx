@@ -41,6 +41,7 @@ struct Config {
     checkpoint_reclaimers: Vec<adx_checkpoint_storage::reclaim::ReclaimerConfig>,
     #[serde(default)]
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
+    execd_policy_file: Option<PathBuf>,
     listen: SocketAddr,
     #[serde(default)]
     metrics_listen: Option<SocketAddr>,
@@ -476,6 +477,9 @@ async fn run_primary(
         rpc_restore_us = rpc_restore_started.elapsed().as_micros() as u64,
         "Coordinator RPC authoritative snapshot and indexes restored"
     );
+    let execd_policy_file = config.execd_policy_file.clone();
+    rpc.refresh_execd_policy(execd_policy_file.as_deref())
+        .await?;
     let auth = AuthRpc::with_draining(session.clone(), peers.clone(), rpc.draining_receiver());
     let routes = adx_coordinator::routes::RoutePublisher::new(session.clone(), peers.clone());
     let mut reclaimers = adx_checkpoint_storage::reclaim::Reclaimers::default();
@@ -574,6 +578,11 @@ async fn run_primary(
                     }
                 }
                 _ = tick.tick() => {}
+            }
+            if let Some(path) = execd_policy_file.as_deref() {
+                if let Err(error) = maintenance_rpc.refresh_execd_policy(Some(path)).await {
+                    adx_observability::warn!(%error, "Execd policy refresh rejected; retaining committed policy");
+                }
             }
             if let Err(error) = maintenance_rpc.expire_nodes().await {
                 adx_observability::warn!("node health publication unavailable: {error}");

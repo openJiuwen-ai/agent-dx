@@ -51,6 +51,7 @@ OPTIONAL_CASES = (
     'apiserver-restart',
     'ingress-restart',
     'runtime-affinity',
+    'execd-bind',
     'idle-active',
     'relay-standalone',
     'runtime-exit',
@@ -111,6 +112,9 @@ def setup_environment(selected_case):
         return ('ADX_E2E_RELAY_MODE=standalone',)
     if selected_case in ('sqlite-fallback', 'sqlite-node-restart'):
         return ('ADX_E2E_SQLITE_FALLBACK=1',)
+    if selected_case == 'execd-bind':
+        flags = ('ADX_E2E_RUNSC_NODE=node1', 'ADX_E2E_EXECD_BIND=1')
+        return flags + ('ADX_E2E_SPLIT_INIT=1',) if os.getenv('ADX_E2E_SPLIT_INIT') == '1' else flags
     if selected_case == 'runtime-affinity':
         return ('ADX_E2E_RUNSC_NODE=node2',)
     if selected_case == 'command-registry-capacity':
@@ -406,6 +410,10 @@ class Run:
                 '-v',
                 f'{self.output}:/evidence',
             ]
+            # sandboxd stages a private overlay for runsc. Docker's writable
+            # layer cannot be used as its upper/work filesystem on all hosts.
+            if self.selected_case == 'execd-bind' and node == 'node1':
+                args += ['--tmpfs', '/tmp/adx-e2e/sandboxd/root:size=512m']
             args += ['-v', f'{bundle / "execd.tar"}:/execd.tar:ro']
             if 'workload_probes_archive_sha256' in m:
                 args += ['-v', f'{bundle / "workload-probes.tar"}:/workload-probes.tar:ro']
@@ -500,6 +508,7 @@ class Run:
                 'data-plane',
                 ('Exercise resource discovery, reattach, commands, files, PTY, forwarded ports and reverse tunnel'),
             ),
+            ('execd-bind', 'Verify runsc default and custom roots, read-only Execd and checkpoint restore'),
             ('lifecycle', 'Exercise detached reattach/delete and idle-timeout reclamation'),
         ):
             if scenario in selected:

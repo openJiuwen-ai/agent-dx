@@ -51,6 +51,40 @@ fn absolute(value: &str) -> bool {
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
+pub const INIT_ENTRY: &str = "/__adx_init/adx-init";
+pub const EXECD_ENTRY: &str = "/__adx/usr/local/bin/adx-execd";
+
+impl Bootstrap {
+    /// Only this exact deployment-owned entry enables split mounts on both roots.
+    pub fn split_init(&self) -> bool {
+        self.r#type == "bind" && self.entrypoint == [INIT_ENTRY]
+    }
+
+    pub fn runtime_dir(&self) -> Option<&Path> {
+        self.execd_digest()?;
+        Path::new(&self.root).parent()?.parent()
+    }
+
+    /// Historical trees must be materialized under the exact capture prefix.
+    pub fn history_compatible(&self, labels: &BTreeMap<String, String>) -> bool {
+        use crate::checkpoint::{RECOVERY_EXECD_HISTORY, RECOVERY_SPLIT_INIT};
+        let Some(root) = labels.get(RECOVERY_EXECD_HISTORY) else {
+            return false;
+        };
+        self.runtime_dir().and_then(Path::to_str) == Some(root.as_str())
+            && (!self.split_init() || labels.get(RECOVERY_SPLIT_INIT).is_some_and(|v| v == "1"))
+    }
+
+    /// A bind source is a deployment-owned, content-addressed Execd directory.
+    pub fn execd_digest(&self) -> Option<&str> {
+        let (directory, digest) = self.root.rsplit_once('/')?;
+        (self.r#type == "bind"
+            && directory.ends_with("/execd")
+            && crate::checkpoint::is_sha256(digest))
+        .then_some(digest)
+    }
+}
+
 impl RuntimeProfile {
     pub fn validate(&self) -> Result<()> {
         let rootfs_source = match self.rootfs.r#type.as_str() {
@@ -59,11 +93,19 @@ impl RuntimeProfile {
             _ => false,
         };
         let bootstrap_source = match self.bootstrap.r#type.as_str() {
+            "bind" => {
+                absolute(&self.bootstrap.root)
+                    && self.bootstrap.execd_digest().is_some()
+                    && self.bootstrap.image.is_empty()
+                    && self.bootstrap.target == "/__adx"
+                    && (self.bootstrap.entrypoint == [EXECD_ENTRY] || self.bootstrap.split_init())
+            }
             "erofs" => absolute(&self.bootstrap.root) && self.bootstrap.image.is_empty(),
             "image" => self.bootstrap.root.is_empty() && valid_image(&self.bootstrap.image),
             _ => false,
         };
         let matching_sources = match (self.rootfs.r#type.as_str(), self.bootstrap.r#type.as_str()) {
+            ("local", "bind") => self.rootfs.runtime_class == "runsc",
             ("local", "erofs") => self.rootfs.path == self.bootstrap.root,
             ("image", "image") => self.rootfs.image == self.bootstrap.image,
             _ => false,
@@ -74,18 +116,18 @@ impl RuntimeProfile {
             || self.rootfs.runtime_class.trim().is_empty()
             || !absolute(&self.bootstrap.target)
             || !absolute(&self.bootstrap.image_process_config)
-            || self
-                .bootstrap
-                .entrypoint
-                .first()
-                .is_none_or(|v| !absolute(v) || !Path::new(v).starts_with(&self.bootstrap.target))
+            || self.bootstrap.entrypoint.first().is_none_or(|v| {
+                !absolute(v)
+                    || (!self.bootstrap.split_init()
+                        && !Path::new(v).starts_with(&self.bootstrap.target))
+            })
             || self.bootstrap.entrypoint.iter().any(|v| v.contains('\0'))
             || self
                 .env
                 .iter()
                 .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
         {
-            return Err(Error::Invalid("runtime profile requires one matching local/EROFS or OCI image source, an absolute target and an entrypoint beneath it".into()));
+            return Err(Error::Invalid("runtime profile requires matching local/EROFS, runsc local/Execd bind or OCI image sources, an absolute target and an entrypoint beneath it".into()));
         }
         Ok(())
     }
@@ -98,8 +140,5 @@ fn valid_image(value: &str) -> bool {
     };
     !repository.is_empty()
         && !repository.chars().any(char::is_whitespace)
-        && digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && crate::checkpoint::is_sha256(digest)
 }

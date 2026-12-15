@@ -240,6 +240,27 @@ class RuntimeRootfsTests(unittest.TestCase):
             self.assertEqual(metadata['distribution'], 'openEuler')
             self.assertEqual(metadata['rootfs_sha256'], hashlib.sha256(b'EROFS fixture').hexdigest())
 
+    def test_split_image_does_not_embed_execd_or_its_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            source, archive, binary = fixture(base)
+
+            def inspect_image(command, **_kwargs):
+                if command[0] == '/mock/mkfs.erofs':
+                    root = Path(command[-1])
+                    self.assertFalse((root / 'usr/local/bin/adx-execd').exists())
+                    for mount in ('__adx', '__adx_init'):
+                        self.assertEqual(list((root / mount).iterdir()), [])
+                    metadata = json.loads((root / 'etc/adx-runtime-rootfs.json').read_text())
+                    self.assertNotIn('execd_sha256', metadata)
+                    self.assertEqual(metadata['layout'], 'split-v1')
+                    Path(command[-2]).write_bytes(b'EROFS fixture')
+
+            with patch.object(ROOTFS, 'SOURCE', source), patch.object(ROOTFS, 'static_executable'), \
+                 patch.object(ROOTFS, '_executable', side_effect=lambda name: str(Path('/mock') / name)), \
+                 patch.object(ROOTFS.subprocess, 'run', side_effect=inspect_image):
+                ROOTFS.build(binary, base / 'runtime.img', base_archive=archive, target=TARGET, split_execd=True)
+
     def test_base_checksum_is_checked_before_extracting(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

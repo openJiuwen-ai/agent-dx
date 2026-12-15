@@ -59,6 +59,14 @@ class ComponentManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "rootfs provenance mismatch"):
                 component.verify_manifest(directory)
 
+    def test_split_runtime_is_an_independent_complete_component_group(self):
+        required = component.REQUIRED_FILES["execd"]
+        split = {"adx-init", "adx-split-rootfs.img", "adx-split-rootfs.json"}
+        for files in (required, required | component.OPTIONAL_FILE_SETS["execd"]):
+            self.assertTrue(component.valid_files("execd", files | split))
+            for missing in split:
+                self.assertFalse(component.valid_files("execd", files | (split - {missing})))
+
     def test_execd_component_accepts_complete_optional_envd_provenance(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
