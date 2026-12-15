@@ -86,12 +86,13 @@ impl RuntimeDriver for RuntimeRouter {
     fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
         self.sandboxd.as_ref()?.execd_history()
     }
-    fn restore_profile(
+    fn verified_profile(
         &self,
         spec: &EnvironmentSpec,
         tree: &crate::execd_history::VerifiedTree,
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        self.class(&spec.runtime_class)?.restore_profile(spec, tree)
+        self.class(&spec.runtime_class)?
+            .verified_profile(spec, tree)
     }
     fn recovery_profile(
         &self,

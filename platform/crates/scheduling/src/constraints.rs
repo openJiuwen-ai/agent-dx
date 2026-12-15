@@ -35,9 +35,7 @@ impl Filter for RuntimeFit {
         "runtime-fit"
     }
     fn filter(&self, r: &EnvironmentSpec, c: &Candidate<'_>) -> Result<bool> {
-        use adx_core::checkpoint::{
-            RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256, RECOVERY_SPLIT_INIT,
-        };
+        use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_SPLIT_INIT};
         if !c.node.runtime_classes.contains(&r.runtime_class) {
             return Ok(false);
         }
@@ -55,14 +53,9 @@ impl Filter for RuntimeFit {
         if !r.custom_rootfs() && bind.is_none() {
             return Ok(true);
         }
-        let tree = c.node.labels.get(RECOVERY_EXECD_BIND);
         Ok(match bind {
-            Some(bootstrap) => {
-                tree == Some(&bootstrap.root)
-                    && c.node.labels.get(RECOVERY_EXECD_SHA256).map(String::as_str)
-                        == bootstrap.execd_digest()
-            }
-            None => tree.is_none(),
+            Some(bootstrap) => bootstrap.matches_execd(&c.node.labels),
+            None => !c.node.labels.contains_key(RECOVERY_EXECD_BIND),
         })
     }
 }

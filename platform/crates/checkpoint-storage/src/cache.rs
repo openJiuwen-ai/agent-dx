@@ -1,31 +1,4 @@
 //! Cache accounting under the caller's metadata lock. No filesystem operations.
-use std::sync::Arc;
-
-/// The resident entry owns one reference. Consumers hold a pin for as long as
-/// they need the path, including while a download is being materialized.
-#[derive(Default)]
-pub struct CacheSlot {
-    pub bytes: u64,
-    pub(crate) owner: Arc<()>,
-}
-
-impl CacheSlot {
-    pub fn new(bytes: u64) -> Self {
-        Self {
-            bytes,
-            ..Self::default()
-        }
-    }
-
-    pub fn pin(&self) -> Arc<()> {
-        self.owner.clone()
-    }
-
-    pub fn idle(&self) -> bool {
-        Arc::strong_count(&self.owner) == 1
-    }
-}
-
 pub struct Usage<'a, T> {
     pub bytes: u64,
     pub entries: usize,

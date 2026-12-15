@@ -19,6 +19,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 futures-util = "0.3"
 sha2 = "0.10"
 ring = "0.17"
+hex = "0.4"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "test-util"] }

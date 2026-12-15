@@ -55,23 +55,10 @@ struct Manifest {
     length: usize,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
-}
-
-fn decode<const N: usize>(hex: &str) -> Result<[u8; N]> {
-    if hex.len() != N * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid("wrong hex length"));
-    }
-    let mut result = [0; N];
-    for (i, v) in result.iter_mut().enumerate() {
-        *v = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| invalid("bad hex"))?;
-    }
-    Ok(result)
+fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    hex::decode_to_slice(value, &mut bytes).map_err(|_| invalid("bad hex"))?;
+    Ok(bytes)
 }
 
 impl Policy {
@@ -90,10 +77,12 @@ impl Policy {
         for key in policy.keys.values() {
             decode::<32>(key)?;
         }
-        for digest in &policy.denied {
-            if !adx_core::checkpoint::is_sha256(digest) {
-                return Err(invalid("noncanonical denied digest"));
-            }
+        if policy
+            .denied
+            .iter()
+            .any(|d| !adx_core::checkpoint::is_sha256(d))
+        {
+            return Err(invalid("noncanonical denied digest"));
         }
         Ok(policy)
     }
@@ -116,7 +105,7 @@ impl Policy {
         .map_err(io_error)?;
         let envelope = serde_json::to_vec(&Envelope {
             key: key.into(),
-            signature: hex(pair.sign(payload.as_bytes()).as_ref()),
+            signature: hex::encode(pair.sign(payload.as_bytes()).as_ref()),
             payload,
         })
         .map_err(io_error)?;
@@ -230,20 +219,24 @@ fn target(root: &Path, key: &str, create: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn publish_file(path: &Path, data: &[u8]) -> Result<()> {
+fn publish_file(path: &Path, data: &[u8]) -> Result<bool> {
     let parent = path.parent().ok_or_else(|| invalid("parent"))?;
     let temp = parent.join(format!(".upload-{}", uuid::Uuid::new_v4()));
     let mut file = File::create_new(&temp).map_err(io_error)?;
     let result = (|| {
         file.write_all(data)?;
         file.sync_all()?;
-        match fs::hard_link(&temp, path) {
+        let created = match fs::hard_link(&temp, path) {
+            Ok(()) => true,
             // AFS can report EBUSY when another publisher wins the metadata
             // commit. Store::create still verifies the winner after directory sync.
-            Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::ResourceBusy) => (),
-            other => other?,
-        }
-        File::open(parent)?.sync_all()
+            Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::ResourceBusy) => {
+                false
+            }
+            Err(e) => return Err(e),
+        };
+        File::open(parent)?.sync_all()?;
+        Ok(created)
     })();
     let _ = fs::remove_file(temp);
     result.map_err(io_error)
@@ -342,32 +335,35 @@ impl Store {
     pub async fn create(&self, policy: &Policy, digest: &str, data: Vec<u8>) -> Result<()> {
         let data = verified(policy, digest, data).await?;
         let key = policy.path(digest)?;
-        let result = match self {
-            Self::Object(remote, prefix) => remote
-                .put_opts(
-                    &Key::from(format!("{prefix}/{key}")),
-                    data.into(),
-                    PutMode::Create.into(),
-                )
-                .await
-                .map(|_| ())
-                .map_err(io_error),
+        match self {
+            Self::Object(remote, prefix) => {
+                if let Err(error) = remote
+                    .put_opts(
+                        &Key::from(format!("{prefix}/{key}")),
+                        data.into(),
+                        PutMode::Create.into(),
+                    )
+                    .await
+                {
+                    // A concurrent publisher or a lost PUT reply may have left a valid object.
+                    self.read(policy, digest)
+                        .await
+                        .map_err(|_| io_error(error))?;
+                }
+            }
             Self::Filesystem(root) => {
                 let root = root.clone();
-                // A visible link does not establish durability after a failed
-                // directory sync. Only a completed publication may be read back.
-                tokio::task::spawn_blocking(move || {
+                let created = tokio::task::spawn_blocking(move || {
                     publish_file(&target(&root, &key, true)?, &data)
                 })
                 .await
                 .map_err(io_error)??;
-                Ok(())
+                if !created {
+                    self.read(policy, digest).await?;
+                }
             }
-        };
-        match self.read(policy, digest).await {
-            Ok(_) => Ok(()),
-            Err(error) => result.and(Err(error)),
         }
+        Ok(())
     }
 }
 
@@ -379,13 +375,13 @@ mod tests {
         let key = signature::Ed25519KeyPair::from_seed_unchecked(&[19; 32]).unwrap();
         let policy = Policy::parse(
             &serde_json::to_vec(
-                &serde_json::json!({"domain":"test","keys":{"k":hex(key.public_key().as_ref())}}),
+                &serde_json::json!({"domain":"test","keys":{"k":hex::encode(key.public_key().as_ref())}}),
             )
             .unwrap(),
         )
         .unwrap();
         let elf = b"test execd";
-        let digest = hex(&Sha256::digest(elf));
+        let digest = hex::encode(Sha256::digest(elf));
         let mut data = policy.sign_header(&digest, elf.len(), "k", &key).unwrap();
         data.extend(elf);
         (policy, digest, data)
@@ -408,6 +404,29 @@ mod tests {
         assert!(store.create(&policy, &digest, bad).await.is_err());
         assert!(store.create(&policy, &"b".repeat(64), data).await.is_err());
     }
+    #[tokio::test(start_paused = true)]
+    async fn successful_create_skips_download() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        use tokio::time::{timeout, Duration};
+        let (policy, digest, data) = fixture();
+        let remote = ThrottledStore::new(
+            object_store::memory::InMemory::new(),
+            ThrottleConfig {
+                wait_get_per_call: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let store = Store::Object(Arc::new(remote), Key::from("test"));
+        timeout(
+            Duration::from_secs(1),
+            store.create(&policy, &digest, data.clone()),
+        )
+        .await
+        .expect("successful PUT should not need GET")
+        .unwrap();
+        assert_eq!(store.read(&policy, &digest).await.unwrap(), data);
+    }
+
     #[tokio::test]
     async fn archive_creation_is_atomic_and_scoped() {
         let dir = tempfile::tempdir().unwrap();

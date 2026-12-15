@@ -23,7 +23,6 @@ impl tonic::server::UnaryService<pb::PrepareExecdRequest> for Receiver {
                 return Err(tonic::Status::unavailable("archive unavailable"));
             }
             Ok(tonic::Response::new(pb::PrepareExecdResponse {
-                prepared: Some(r),
                 valid_until_unix_seconds: now().unwrap() + 60,
             }))
         })

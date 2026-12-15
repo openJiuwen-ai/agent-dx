@@ -93,49 +93,35 @@ pub(crate) fn recovery_profile_requirements(
     runtime_class: &str,
     profile: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
-    measured_requirements(
-        runtime_class,
-        profile,
-        "ADX_RECOVERY_ROOTFS_SHA256",
-        "ADX_RECOVERY_ROOTFS_PATH",
-    )
+    measured_requirements(runtime_class, profile, true)
 }
 
 fn measured_requirements(
     runtime_class: &str,
     profile: &BTreeMap<String, String>,
-    digest_key: &str,
-    path_key: &str,
+    include_root: bool,
 ) -> Result<BTreeMap<String, String>> {
-    let keys = [
-        format!("ADX_RECOVERY_RUNTIME_{runtime_class}"),
-        digest_key.to_string(),
-        path_key.to_string(),
-    ];
-    let mut required = BTreeMap::new();
-    for key in keys {
-        let value = profile
-            .get(&key)
-            .filter(|value| !value.is_empty())
+    let fingerprint = |key: &str| {
+        profile
+            .get(key)
+            .filter(|v| adx_core::checkpoint::is_sha256(v))
+            .cloned()
             .ok_or_else(|| {
-                Error::Invalid("checkpoint recovery compatibility evidence is missing".into())
-            })?;
-        if key != path_key
-            && (value.len() != 64
-                || !value
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        {
-            return Err(Error::Invalid(
-                "invalid checkpoint recovery fingerprint".into(),
-            ));
-        }
-        required.insert(key, value.clone());
-    }
-    if !std::path::Path::new(&required[path_key]).is_absolute() {
-        return Err(Error::Invalid(
-            "invalid checkpoint recovery rootfs path".into(),
-        ));
+                Error::Invalid(format!("missing or invalid checkpoint fingerprint: {key}"))
+            })
+    };
+    let runtime = format!("ADX_RECOVERY_RUNTIME_{runtime_class}");
+    let mut required = BTreeMap::from([(runtime.clone(), fingerprint(&runtime)?)]);
+    if include_root {
+        let path = profile
+            .get("ADX_RECOVERY_ROOTFS_PATH")
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .ok_or_else(|| Error::Invalid("invalid checkpoint recovery rootfs path".into()))?;
+        required.insert("ADX_RECOVERY_ROOTFS_PATH".into(), path.clone());
+        required.insert(
+            "ADX_RECOVERY_ROOTFS_SHA256".into(),
+            fingerprint("ADX_RECOVERY_ROOTFS_SHA256")?,
+        );
     }
     Ok(required)
 }
@@ -152,51 +138,35 @@ pub(crate) fn checkpoint_requirements(
             return Err(invalid());
         }
     }
-    let mut required = if let Some(bind) = spec.execd_bind() {
-        let measured = measured_requirements(
-            &spec.runtime_class,
-            profile,
-            RECOVERY_EXECD_SHA256,
-            RECOVERY_EXECD_BIND,
-        )?;
-        if measured[RECOVERY_EXECD_BIND] != bind.root
-            || Some(measured[RECOVERY_EXECD_SHA256].as_str()) != bind.execd_digest()
-        {
-            return Err(invalid());
-        }
-        let mut measured = measured;
-        if bind.split_init() {
-            let key = adx_core::checkpoint::RECOVERY_SPLIT_INIT;
-            if profile.get(key).map(String::as_str) != Some("1") {
-                return Err(invalid());
-            }
-            measured.insert(key.into(), "1".into());
-            if !spec.custom_rootfs() {
-                let root = recovery_profile_requirements(&spec.runtime_class, profile)?;
-                if spec
-                    .runtime_profile
-                    .as_ref()
-                    .is_none_or(|p| p.rootfs.path != root["ADX_RECOVERY_ROOTFS_PATH"])
-                {
-                    return Err(invalid());
-                }
-                measured.extend(root);
-            }
-        } else if profile.contains_key(adx_core::checkpoint::RECOVERY_SPLIT_INIT) {
-            return Err(invalid());
-        }
-        measured
-    } else {
-        let measured = recovery_profile_requirements(&spec.runtime_class, profile)?;
-        if spec
+    let bind = spec.execd_bind();
+    let include_root = bind.is_none() || !spec.custom_rootfs();
+    let mut required = measured_requirements(&spec.runtime_class, profile, include_root)?;
+    if include_root
+        && spec
             .runtime_profile
             .as_ref()
-            .is_some_and(|runtime| runtime.rootfs.path != measured["ADX_RECOVERY_ROOTFS_PATH"])
+            .is_some_and(|p| p.rootfs.path != required["ADX_RECOVERY_ROOTFS_PATH"])
+    {
+        return Err(invalid());
+    }
+    if let Some(bind) = bind {
+        use adx_core::checkpoint::RECOVERY_SPLIT_INIT;
+        if !bind.matches_execd(profile)
+            || profile.get(RECOVERY_SPLIT_INIT).map(String::as_str)
+                != bind.split_init().then_some("1")
         {
             return Err(invalid());
         }
-        measured
-    };
+        for key in [
+            RECOVERY_EXECD_BIND,
+            RECOVERY_EXECD_SHA256,
+            RECOVERY_SPLIT_INIT,
+        ] {
+            if let Some(value) = profile.get(key) {
+                required.insert(key.into(), value.clone());
+            }
+        }
+    }
     if spec.custom_rootfs() {
         let image = immutable_oci_rootfs(spec).ok_or_else(invalid)?;
         if profile.get(RECOVERY_OCI_ROOTFS).map(String::as_str) != Some(image) {
@@ -631,14 +601,11 @@ impl Session {
             ];
             if let Some(proof) = prepared {
                 proof.guard(&committed, &mut checks)?;
-            } else if stored_environment.spec.execd_bind().is_some_and(|bind| {
-                committed
-                    .node
-                    .labels
-                    .get(RECOVERY_EXECD_SHA256)
-                    .map(String::as_str)
-                    != bind.execd_digest()
-            }) {
+            } else if stored_environment
+                .spec
+                .execd_bind()
+                .is_some_and(|bind| !bind.matches_execd(&committed.node.labels))
+            {
                 return Err(Error::Conflict);
             }
 

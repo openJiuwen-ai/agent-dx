@@ -411,35 +411,16 @@ impl pb::node_service_server::NodeService for NodeRpc {
             return Err(Status::failed_precondition("Execd bind root differs"));
         }
         let _pin = history.pin(&bind);
-        let store = if r.storage == "local" {
-            None
-        } else {
-            let store = &services
-                .checkpoint
-                .as_ref()
-                .ok_or_else(|| status(Error::Conflict))?
-                .store;
-            if store.storage_alias() != r.storage || store.shared_scope() != Some(r.scope.as_str())
-            {
-                return Err(status(Error::Conflict));
-            }
-            Some(store)
-        };
-        let tree = tokio::time::timeout(
-            services.operation_timeout,
-            history.prepare(store, &bind, true),
-        )
-        .await
-        .map_err(|_| Status::deadline_exceeded("Execd preparation timeout"))?
-        .map_err(status)?
-        .ok_or_else(|| status(Error::Conflict))?;
+        let tree = history
+            .prepare_restore(services, &bind, &r.storage, &r.scope, None)
+            .await
+            .map_err(status)?;
         self.fence_coordinator_epoch(r.coordinator_epoch)?;
         check_policy().map_err(status)?;
         let valid_until_unix_seconds = history
             .prepared_until(&r.environment_id, r.generation, tree)
             .map_err(status)?;
         Ok(Response::new(pb::PrepareExecdResponse {
-            prepared: Some(r),
             valid_until_unix_seconds,
         }))
     }

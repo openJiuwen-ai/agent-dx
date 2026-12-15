@@ -1,6 +1,6 @@
 //! Local cache accounting. Execution leases are never subject to cache quotas.
 use super::{invalid, CacheValidation, Manifest, ObjectCheckpointStore};
-use crate::cache::{usage, CacheSlot};
+use crate::cache::usage;
 use crate::{io_error, CheckpointAccess, RestoreAccess};
 use adx_core::{CheckpointArtifact, Result};
 use futures_util::StreamExt;
@@ -27,7 +27,8 @@ pub(super) struct CacheRecord {
 }
 pub(crate) struct CacheEntry {
     pub(crate) path: PathBuf,
-    slot: CacheSlot,
+    pin: Arc<()>,
+    disk_bytes: u64,
     pub(super) record: CacheRecord,
     index: PathBuf,
 }
@@ -80,7 +81,8 @@ impl Cache {
                 id.to_owned(),
                 CacheEntry {
                     path: directory,
-                    slot: CacheSlot::new(disk_bytes),
+                    pin: Arc::default(),
+                    disk_bytes,
                     record,
                     index: path,
                 },
@@ -105,7 +107,7 @@ impl Cache {
     fn existing_pin(&self, id: &str) -> Option<Arc<()>> {
         self.entries
             .get(id)
-            .map(|entry| entry.slot.pin())
+            .map(|entry| entry.pin.clone())
             .or_else(|| self.references.get(id).and_then(Weak::upgrade))
     }
 
@@ -141,7 +143,7 @@ impl Cache {
         let entry = {
             let mut cache = cache.lock().await;
             let pinned = match cache.entries.get(id) {
-                Some(entry) => !entry.slot.idle(),
+                Some(entry) => Arc::strong_count(&entry.pin) != 1,
                 None => cache
                     .references
                     .get(id)
@@ -171,7 +173,7 @@ impl Cache {
             cache
                 .entries
                 .get_mut(id)
-                .filter(|entry| Weak::ptr_eq(checked, &Arc::downgrade(&entry.slot.owner)))
+                .filter(|entry| Weak::ptr_eq(checked, &Arc::downgrade(&entry.pin)))
                 .map(|entry| {
                     entry.record.invalid = true;
                     (entry.index.clone(), entry.record.clone())
@@ -201,8 +203,8 @@ impl Cache {
                     cache
                         .entries
                         .iter()
-                        .filter(|(_, e)| e.record.committed && e.slot.idle())
-                        .map(|(id, e)| (id.as_str(), e.slot.bytes, Some(e.record.used))),
+                        .filter(|(_, e)| e.record.committed && Arc::strong_count(&e.pin) == 1)
+                        .map(|(id, e)| (id.as_str(), e.disk_bytes, Some(e.record.used))),
                 );
                 if reusable.entries <= entries && reusable.bytes <= bytes {
                     return Ok(());
@@ -336,7 +338,7 @@ impl ObjectCheckpointStore {
         }
     }
     fn files(&self, entry: &CacheEntry) -> RestoreAccess {
-        RestoreAccess::pinned(entry.path.clone(), self.lease(entry.slot.pin()))
+        RestoreAccess::pinned(entry.path.clone(), self.lease(entry.pin.clone()))
     }
     pub(super) async fn insert(
         &self,
@@ -357,10 +359,8 @@ impl ObjectCheckpointStore {
             path,
             record,
             index,
-            slot: CacheSlot {
-                bytes: disk_bytes,
-                owner: cache.existing_pin(&artifact.location).unwrap_or_default(),
-            },
+            disk_bytes,
+            pin: cache.existing_pin(&artifact.location).unwrap_or_default(),
         };
         cache.references.remove(&artifact.location);
         let files = self.files(&entry);
@@ -625,8 +625,8 @@ impl ObjectCheckpointStore {
                     let candidate = if let Some(cache) = cache.upgrade() {
                         let mut cache = cache.lock().await;
                         match cache.entries.get(&id) {
-                            Some(entry) if entry.slot.idle() =>
-                                Some((entry.path.clone(), entry.record.manifest.clone(), Arc::downgrade(&entry.slot.owner))),
+                            Some(entry) if Arc::strong_count(&entry.pin) == 1 =>
+                                Some((entry.path.clone(), entry.record.manifest.clone(), Arc::downgrade(&entry.pin))),
                             Some(_) => None,
                             None => { cache.unverified.remove(&id); None },
                         }

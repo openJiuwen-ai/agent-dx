@@ -1,6 +1,6 @@
 //! Deployment-owned Execd trees. A checkpoint can select a digest, never a host path.
 use adx_checkpoint_storage::{
-    cache::{usage, CacheSlot},
+    cache::usage,
     execd::{Policy, HEADER, MAX_ELF},
     CheckpointAccess,
 };
@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 
 pub(crate) const PREPARATION_TTL: Duration = Duration::from_secs(60);
 
-/// Opaque proof of the exact ELF checked during one restore, never a durable cache hit.
+/// Identity of the ELF verified for this capture or restore.
 #[derive(Clone)]
 pub struct VerifiedTree {
     digest: String,
@@ -56,7 +56,8 @@ pub struct History {
 
 #[derive(Default)]
 struct Entry {
-    slot: CacheSlot,
+    pin: Arc<()>,
+    bytes: u64,
     // Count all historical bytes. Only our own installations become evictable
     // after reconciliation has accounted for the previous process's mounts.
     awaiting_inventory: bool,
@@ -70,8 +71,8 @@ struct Entry {
 impl Entry {
     fn eligible_use(&self, now: Instant) -> Option<Instant> {
         self.last_use.filter(|at| {
-            self.slot.bytes > 0
-                && self.slot.idle()
+            self.bytes > 0
+                && Arc::strong_count(&self.pin) == 1
                 && !self.protected
                 && !self.awaiting_inventory
                 && !self.evicting
@@ -81,6 +82,25 @@ impl Entry {
 }
 
 type Cache = Arc<Mutex<BTreeMap<String, Entry>>>;
+
+fn quarantine(root: &Path, cache: &Cache, victim: &str) -> Result<PathBuf> {
+    let quarantine = root
+        .join("execd")
+        .join(format!(".remove-{}", uuid::Uuid::new_v4()));
+    let moved = fs::rename(root.join("execd").join(victim), &quarantine);
+    // Retire the old marker before another installation can claim this digest.
+    if moved.is_ok() {
+        let _ = fs::remove_file(marker(root, victim));
+    }
+    let mut entries = cache.lock().map_err(io)?;
+    let entry = entries.get_mut(victim).ok_or_else(invalid)?;
+    entry.evicting = false;
+    if moved.is_ok() {
+        entry.bytes = 0;
+    }
+    moved.map_err(io)?;
+    Ok(quarantine)
+}
 
 // Reserve space and quarantine victims on a blocking thread. No filesystem
 // operation runs under the shared metadata lock.
@@ -104,10 +124,10 @@ fn cache_install(
             let used = usage(
                 entries
                     .iter()
-                    .map(|(id, e)| (id.as_str(), e.slot.bytes, e.eligible_use(now))),
+                    .map(|(id, e)| (id.as_str(), e.bytes, e.eligible_use(now))),
             );
             if used.bytes <= goal || (used.oldest.is_none() && used.bytes <= limit) {
-                entries.entry(digest.into()).or_default().slot.bytes = size;
+                entries.entry(digest.into()).or_default().bytes = size;
                 break;
             }
             goal = limit.saturating_sub(budget / 5);
@@ -118,21 +138,7 @@ fn cache_install(
             entries.get_mut(&key).ok_or_else(invalid)?.evicting = true;
             key
         };
-        let quarantine = root
-            .join("execd")
-            .join(format!(".remove-{}", uuid::Uuid::new_v4()));
-        let moved = fs::rename(root.join("execd").join(&victim), &quarantine);
-        {
-            let mut entries = cache.lock().map_err(io)?;
-            let entry = entries.get_mut(&victim).ok_or_else(invalid)?;
-            entry.evicting = false;
-            if moved.is_ok() {
-                entry.slot.bytes = 0;
-            }
-        }
-        moved.map_err(io)?;
-        fs::remove_dir_all(quarantine).map_err(io)?;
-        let _ = fs::remove_file(marker(root, &victim));
+        fs::remove_dir_all(quarantine(root, cache, &victim)?).map_err(io)?;
     }
     let result = install(
         &root.join("execd").join(digest),
@@ -146,7 +152,6 @@ fn cache_install(
             .map_err(io)?
             .entry(digest.into())
             .or_default()
-            .slot
             .bytes = 0;
     }
     result
@@ -187,7 +192,7 @@ fn inventory(root: &Path, current: &str) -> Result<Cache> {
         entries.insert(
             id.into(),
             Entry {
-                slot: CacheSlot::new(info.len()),
+                bytes: info.len(),
                 protected: !owned,
                 awaiting_inventory: true,
                 last_use: Some(Instant::now()),
@@ -289,7 +294,7 @@ impl History {
         let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entries.entry(digest.into()).or_default();
         entry.last_use = Some(Instant::now());
-        Some(entry.slot.pin())
+        Some(entry.pin.clone())
     }
 
     pub(crate) fn prepared_until(
@@ -393,6 +398,34 @@ impl History {
         .map_err(io)?
     }
 
+    pub(crate) async fn prepare_restore(
+        self: &Arc<Self>,
+        services: &crate::Services,
+        bind: &Bootstrap,
+        storage: &str,
+        scope: &str,
+        assignment: Option<&adx_core::Assignment>,
+    ) -> Result<VerifiedTree> {
+        let store = if storage == "local" || (assignment.is_some() && scope.is_empty()) {
+            None
+        } else {
+            let store = &services.checkpoint.as_ref().ok_or(Error::Conflict)?.store;
+            if store.storage_alias() != storage || store.shared_scope() != Some(scope) {
+                return Err(Error::Conflict);
+            }
+            Some(store)
+        };
+        if let Some(assignment) = assignment {
+            if let Some(tree) = self.take_receipt(self.validate(bind)?, assignment) {
+                return Ok(tree);
+            }
+        }
+        tokio::time::timeout(services.operation_timeout, self.prepare(store, bind, true))
+            .await
+            .map_err(|_| Error::Unavailable("Execd preparation timed out".into()))??
+            .ok_or(Error::Conflict)
+    }
+
     pub(crate) async fn prepare(
         self: &Arc<Self>,
         store: Option<&Arc<dyn CheckpointAccess>>,
@@ -481,20 +514,29 @@ impl History {
                 return Ok(None);
             }
             let header = self.root.join("execd-headers").join(digest);
-            let bytes = tokio::task::spawn_blocking(move || {
+            let bind = bind.clone();
+            // Store::create verifies the exact bytes we read. Reuse their file
+            // identity during capture instead of reading and hashing the ELF again.
+            let (bytes, identity) = tokio::task::spawn_blocking(move || {
                 let mut bytes = read_file(&header, HEADER)?;
                 if bytes.len() != HEADER {
                     return Err(invalid());
                 }
-                bytes.extend(read_file(&elf, MAX_ELF)?);
-                Ok(bytes)
+                let file = File::open(crate::sandboxd::recovery::execd_path(&bind)?).map_err(io)?;
+                let identity = file_id(&file.metadata().map_err(io)?);
+                file.take(MAX_ELF as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(io)?;
+                adx_core::checkpoint::verify_elf(&bytes[HEADER..], std::env::consts::ARCH)?;
+                Ok((bytes, identity))
             })
             .await
             .map_err(io)??;
-            store
-                .create(&self.policy, digest, bytes)
-                .await
-                .map(|_| None)
+            store.create(&self.policy, digest, bytes).await?;
+            Ok(Some(VerifiedTree {
+                digest: digest.into(),
+                identity,
+            }))
         }
     }
 }
@@ -571,6 +613,32 @@ mod tests {
     use adx_checkpoint_storage::ObjectCheckpointStore;
     use object_store::memory::InMemory;
 
+    #[test]
+    fn eviction_allows_reinstall_before_quarantine_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let id = "a".repeat(64);
+        let tree = root.join("execd").join(&id);
+        let marker = marker(root, &id);
+        fs::create_dir_all(&tree).unwrap();
+        fs::create_dir(root.join("execd-headers")).unwrap();
+        fs::write(&marker, "old").unwrap();
+        let cache = Cache::default();
+        cache
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_default()
+            .evicting = true;
+        let old = quarantine(root, &cache, &id).unwrap();
+        // Interleave a new install as soon as the digest is available again.
+        assert!(!cache.lock().unwrap()[&id].evicting);
+        fs::create_dir(&tree).unwrap();
+        write_private(&marker, b"new", 0o444).unwrap();
+        fs::remove_dir_all(old).unwrap();
+        assert_eq!(fs::read(marker).unwrap(), b"new");
+    }
+
     #[tokio::test]
     #[ignore = "requires root and ADX_SIGNED_FIXTURE with offline release headers"]
     async fn cold_restore_and_recapture() {
@@ -607,7 +675,17 @@ mod tests {
             .unwrap(),
         );
         assert!(target.prepare(Some(&store), &cold, true).await.is_err());
-        source.prepare(Some(&store), &a, false).await.unwrap();
+        let upload = source
+            .prepare(Some(&store), &a, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(upload.recheck(&a).unwrap(), digest);
+        assert!(source
+            .prepare(Some(&store), &a, false)
+            .await
+            .unwrap()
+            .is_none());
         assert!(!Path::new(&cold.root).exists());
         let results = futures_util::future::join_all(
             (0..100).map(|_| target.prepare(Some(&store), &cold, true)),
@@ -694,7 +772,7 @@ mod tests {
         restarted.inventory_ready();
         let previous = restarted.cache.lock().unwrap();
         assert!(!previous[digest].protected && !previous[digest].awaiting_inventory);
-        assert_eq!(previous[digest].slot.bytes, size);
+        assert_eq!(previous[digest].bytes, size);
         drop(previous);
         let pin = c.pin(&next);
         let expire = || {

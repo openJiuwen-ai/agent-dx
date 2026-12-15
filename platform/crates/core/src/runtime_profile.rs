@@ -65,6 +65,14 @@ impl Bootstrap {
         Path::new(&self.root).parent()?.parent()
     }
 
+    pub fn matches_execd(&self, labels: &BTreeMap<String, String>) -> bool {
+        use crate::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
+        labels.get(RECOVERY_EXECD_BIND) == Some(&self.root)
+            && labels
+                .get(RECOVERY_EXECD_SHA256)
+                .is_some_and(|sha| Some(sha.as_str()) == self.execd_digest())
+    }
+
     /// Historical trees must be materialized under the exact capture prefix.
     pub fn history_compatible(&self, labels: &BTreeMap<String, String>) -> bool {
         use crate::checkpoint::{RECOVERY_EXECD_HISTORY, RECOVERY_SPLIT_INIT};

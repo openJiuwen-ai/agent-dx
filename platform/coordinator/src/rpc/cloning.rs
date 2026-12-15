@@ -214,15 +214,10 @@ fn inherit_template(
     }
     let bind = template.execd_bind();
     let evidence = &snapshot.recovery_profile;
-    if let Some(bootstrap) = bind {
-        use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
-        if evidence.get(RECOVERY_EXECD_BIND) != Some(&bootstrap.root)
-            || evidence.get(RECOVERY_EXECD_SHA256).map(String::as_str) != bootstrap.execd_digest()
-        {
-            return Err(Error::Invalid(
-                "snapshot Execd bind evidence is missing or mismatched".into(),
-            ));
-        }
+    if bind.is_some_and(|b| !b.matches_execd(evidence)) {
+        return Err(Error::Invalid(
+            "snapshot Execd bind evidence is missing or mismatched".into(),
+        ));
     }
     // A shared store alone does not make a mutable root or an unmeasured
     // backend portable. A local clone still rechecks its captured tree.
@@ -234,26 +229,15 @@ fn inherit_template(
     if snapshot.artifact.storage == "local" || local_only {
         require_label(policy, "NODE_ID", &snapshot.source_node_id);
     }
-    if snapshot.artifact.storage == "local" {
-        if let Some(bootstrap) = bind {
-            let mut spec: EnvironmentSpec = request.try_into()?;
-            let required = [
-                adx_core::checkpoint::RECOVERY_EXECD_BIND,
-                adx_core::checkpoint::RECOVERY_EXECD_SHA256,
-            ]
-            .into_iter()
-            .map(|key| (key.to_string(), evidence[key].clone()))
-            .collect();
-            super::recovery::require_checkpoint(
-                &mut spec.scheduling,
-                required,
-                bootstrap.runtime_dir(),
-            );
-            spec.validate()?;
-            return Ok(spec);
-        }
-    }
-    if snapshot.artifact.storage != "local" {
+    let required = if snapshot.artifact.storage == "local" {
+        bind.map(|_| {
+            use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
+            [RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256]
+                .into_iter()
+                .map(|key| (key.to_string(), evidence[key].clone()))
+                .collect()
+        })
+    } else {
         let shared_pause = request
             .lifecycle
             .as_ref()
@@ -275,20 +259,23 @@ fn inherit_template(
         require_shared_storage(policy, &snapshot.artifact.storage);
         if !snapshot.artifact.scope.is_empty() && !evidence.is_empty() {
             require_label(policy, "ADX_CHECKPOINT_SCOPE", &snapshot.artifact.scope);
-            if !local_only {
-                let required = crate::storage::checkpoint_requirements(template, evidence)?;
-                let mut spec: EnvironmentSpec = request.try_into()?;
-                super::recovery::require_checkpoint(
-                    &mut spec.scheduling,
-                    required,
-                    bind.and_then(|b| b.runtime_dir()),
-                );
-                spec.validate()?;
-                return Ok(spec);
-            }
+            (!local_only)
+                .then(|| crate::storage::checkpoint_requirements(template, evidence))
+                .transpose()?
+        } else {
+            None
         }
+    };
+    let mut spec: EnvironmentSpec = request.try_into()?;
+    if let Some(required) = required {
+        super::recovery::require_checkpoint(
+            &mut spec.scheduling,
+            required,
+            bind.and_then(|b| b.runtime_dir()),
+        );
+        spec.scheduling.validate()?;
     }
-    request.try_into()
+    Ok(spec)
 }
 
 fn inherit_service_protection(

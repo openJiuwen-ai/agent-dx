@@ -523,7 +523,7 @@ message PrepareExecdRequest {
   uint64 policy_revision = 11;
 }
 message PrepareExecdResponse {
-  PrepareExecdRequest prepared = 1;
+  reserved 1;
   uint64 valid_until_unix_seconds = 2;
 }
 message NodeRecoveryAdmissionRequest {

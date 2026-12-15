@@ -7,6 +7,7 @@ import sys
 import hashlib
 import json
 import platform
+import re
 import os
 import shutil
 import stat
@@ -208,7 +209,7 @@ def install_execd(prefix: Path, source: Path, digest: str) -> Path:
     """Publish a private copy outside the verified package, never update a live tree."""
     if not prefix.is_absolute() or prefix.resolve() != prefix:
         raise ValueError("Execd prefix must be an absolute physical path")
-    if not stat.S_ISREG(source.lstat().st_mode) or sha256(source) != digest:
+    if not re.fullmatch(r"[0-9a-f]{64}", digest) or not stat.S_ISREG(source.lstat().st_mode):
         raise ValueError("invalid Execd package file or digest")
     parent = prefix
     for part in ("runtime", "execd"):
@@ -228,7 +229,7 @@ def install_execd(prefix: Path, source: Path, digest: str) -> Path:
                 path.chmod(0o555)
             _verify_execd_tree(tree, digest)
             try:
-                tree.rename(root)
+                return tree.rename(root)
             except OSError:
                 if not root.exists():
                     raise

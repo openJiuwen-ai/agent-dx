@@ -1257,7 +1257,7 @@ impl Controller {
         let runtime = self.services.runtime.clone();
         let spec = self.record.spec.clone();
         tokio::task::spawn_blocking(move || match tree {
-            Some(proof) => runtime.restore_profile(&spec, &proof),
+            Some(proof) => runtime.verified_profile(&spec, &proof),
             None => runtime.recovery_profile(&spec),
         })
         .await
@@ -1275,19 +1275,19 @@ impl Controller {
             .ok_or(Error::Conflict)?
             .store;
         store.validate_policy(policy)?;
-        let profile = self.recovery_profile(None).await?;
-        if let (Some(history), Some(bind)) = (
+        let tree = match (
             self.services.runtime.execd_history(),
             self.record.spec.execd_bind(),
         ) {
-            // The controller already pins the execution and its anonymous point.
-            if policy != adx_core::lifecycle::CheckpointStorage::Local
-                && store.storage_alias() != "local"
+            (Some(history), Some(bind))
+                if policy != adx_core::lifecycle::CheckpointStorage::Local
+                    && store.storage_alias() != "local" =>
             {
-                history.prepare(Some(store), bind, false).await?;
+                history.prepare(Some(store), bind, false).await?
             }
-        }
-        Ok(profile)
+            _ => None,
+        };
+        self.recovery_profile(tree).await
     }
 
     async fn verify_restore(&self, cp: &adx_core::RestorePoint) -> Result<()> {
@@ -1300,41 +1300,20 @@ impl Controller {
             self.services.runtime.execd_history(),
             self.record.spec.execd_bind(),
         ) {
-            use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
-            if cp.recovery_profile.get(RECOVERY_EXECD_BIND) != Some(&bind.root)
-                || cp
-                    .recovery_profile
-                    .get(RECOVERY_EXECD_SHA256)
-                    .map(String::as_str)
-                    != bind.execd_digest()
-            {
+            if !bind.matches_execd(&cp.recovery_profile) {
                 return Err(Error::Invalid("Execd capture identity mismatch".into()));
             }
-            let store = if cp.artifact.storage != "local" && !cp.artifact.scope.is_empty() {
-                let store = &self
-                    .services
-                    .checkpoint
-                    .as_ref()
-                    .ok_or(Error::Conflict)?
-                    .store;
-                if store.storage_alias() != cp.artifact.storage
-                    || store.shared_scope() != Some(cp.artifact.scope.as_str())
-                {
-                    return Err(Error::Conflict);
-                }
-                Some(store)
-            } else {
-                None
-            };
-            tree = history.take_receipt(history.validate(bind)?, &self.record.assignment);
-            if tree.is_none() {
-                tree = tokio::time::timeout(
-                    self.services.operation_timeout,
-                    history.prepare(store, bind, true),
-                )
-                .await
-                .map_err(|_| Error::Unavailable("Execd restore preparation timed out".into()))??;
-            }
+            tree = Some(
+                history
+                    .prepare_restore(
+                        &self.services,
+                        bind,
+                        &cp.artifact.storage,
+                        &cp.artifact.scope,
+                        Some(&self.record.assignment),
+                    )
+                    .await?,
+            );
         }
         if cp.recovery_profile.is_empty() {
             if !transferred && self.record.spec.execd_bind().is_none() {

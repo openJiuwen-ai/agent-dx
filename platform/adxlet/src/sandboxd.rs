@@ -1528,68 +1528,50 @@ impl Sandboxd {
                 "checkpoint runtime deployment differs from this node".into(),
             ));
         }
-        if let Some(bootstrap) = spec.execd_bind() {
+        let bind = spec.execd_bind();
+        let published = self.recovery_profiles.get(&spec.runtime_class);
+        if bind.is_none() && (published.is_none() || (spec.custom_rootfs() && image.is_none())) {
+            return Ok(BTreeMap::new());
+        }
+
+        // A custom bind uses the execution image instead of the node's default EROFS.
+        let mut profile = BTreeMap::new();
+        if bind.is_none() || !spec.custom_rootfs() {
+            let root = rootfs_identity(self.config.runtime_profile.as_ref())?;
+            if root != self.rootfs_identity {
+                return Err(Error::Unavailable(
+                    "rootfs changed during node session".into(),
+                ));
+            }
+            let root = root.ok_or_else(|| Error::Invalid("missing default root".into()))?;
+            profile.insert("ADX_RECOVERY_ROOTFS_PATH".into(), root.path);
+            profile.insert("ADX_RECOVERY_ROOTFS_SHA256".into(), root.sha256);
+        }
+        if let Some(path) = self
+            .config
+            .checkpoint_runtime_binaries
+            .get(&spec.runtime_class)
+        {
+            let key = format!("ADX_RECOVERY_RUNTIME_{}", spec.runtime_class);
+            let digest = recovery::binary_digest(path, std::env::consts::ARCH)?;
+            if published.and_then(|p| p.get(&key)) != Some(&digest) {
+                return Err(Error::Unavailable(
+                    "recovery backend changed during node session".into(),
+                ));
+            }
+            profile.insert(key, digest);
+        }
+        if let Some(bootstrap) = bind {
             let digest = match tree {
                 Some(proof) => proof.recheck(bootstrap)?,
                 None => recovery::verify_execd(bootstrap)?,
             };
-            let mut profile = BTreeMap::from([
-                (RECOVERY_EXECD_BIND.into(), bootstrap.root.clone()),
-                (RECOVERY_EXECD_SHA256.into(), digest),
-            ]);
+            profile.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
+            profile.insert(RECOVERY_EXECD_SHA256.into(), digest);
             if bootstrap.split_init() {
                 profile.insert(adx_core::checkpoint::RECOVERY_SPLIT_INIT.into(), "1".into());
-                if !spec.custom_rootfs() {
-                    let identity = rootfs_identity(self.config.runtime_profile.as_ref())?;
-                    if identity != self.rootfs_identity {
-                        return Err(Error::Unavailable(
-                            "rootfs changed during node session".into(),
-                        ));
-                    }
-                    let root =
-                        identity.ok_or_else(|| Error::Invalid("missing default root".into()))?;
-                    profile.insert("ADX_RECOVERY_ROOTFS_PATH".into(), root.path);
-                    profile.insert("ADX_RECOVERY_ROOTFS_SHA256".into(), root.sha256);
-                }
             }
-            // Even local-only captures must retain and recheck the original tree.
-            if let Some(path) = self.config.checkpoint_runtime_binaries.get("runsc") {
-                let digest = recovery::binary_digest(path, std::env::consts::ARCH)?;
-                if self
-                    .recovery_profiles
-                    .get("runsc")
-                    .and_then(|published| published.get("ADX_RECOVERY_RUNTIME_runsc"))
-                    != Some(&digest)
-                {
-                    return Err(Error::Unavailable(
-                        "runsc changed; a new node session is required".into(),
-                    ));
-                }
-                profile.insert("ADX_RECOVERY_RUNTIME_runsc".into(), digest);
-            }
-            if let Some(image) = image {
-                profile.insert(
-                    adx_core::checkpoint::RECOVERY_OCI_ROOTFS.into(),
-                    image.into(),
-                );
-            }
-            return Ok(profile);
         }
-        if spec.custom_rootfs() && image.is_none() {
-            return Ok(BTreeMap::new());
-        }
-        let Some(published) = self.recovery_profiles.get(&spec.runtime_class) else {
-            return Ok(BTreeMap::new());
-        };
-        let rootfs = rootfs_identity(self.config.runtime_profile.as_ref())?;
-        let observed =
-            recovery::profiles(rootfs.as_ref(), &self.config.checkpoint_runtime_binaries)?;
-        if observed.get(&spec.runtime_class) != Some(published) {
-            return Err(Error::Unavailable(
-                "recovery backend or rootfs changed; a new node session is required".into(),
-            ));
-        }
-        let mut profile = published.clone();
         if let Some(image) = image {
             profile.insert(
                 adx_core::checkpoint::RECOVERY_OCI_ROOTFS.into(),
@@ -1608,7 +1590,7 @@ impl RuntimeDriver for Sandboxd {
         self.measured_profile(spec, None)
     }
 
-    fn restore_profile(
+    fn verified_profile(
         &self,
         spec: &EnvironmentSpec,
         tree: &crate::execd_history::VerifiedTree,

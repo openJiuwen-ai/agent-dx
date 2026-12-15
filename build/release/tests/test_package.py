@@ -16,7 +16,8 @@ s.loader.exec_module(pkg)
 class PackageTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root")
     def test_execd_bind_tree(self):
-        from package_manifest import install_execd
+        from unittest.mock import patch
+        from package_manifest import install_execd, sha256
 
         with tempfile.TemporaryDirectory() as temporary:
             prefix = Path(temporary)
@@ -24,7 +25,9 @@ class PackageTests(unittest.TestCase):
             source.write_bytes(Path("/bin/sh").read_bytes())
             source.chmod(0o755)
             digest = pkg.sha(source)
-            root = install_execd(prefix, source, digest)
+            with patch("package_manifest.sha256", wraps=sha256) as measure:
+                root = install_execd(prefix, source, digest)
+                self.assertEqual(measure.call_count, 1)
             self.assertEqual(root, prefix / "runtime/execd" / digest)
             binary = root / "usr/local/bin/adx-execd"
             self.assertEqual(pkg.sha(binary), digest)

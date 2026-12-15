@@ -224,8 +224,8 @@ pub trait RuntimeDriver: Send + Sync {
             "runtime does not support checkpoint/restore".into(),
         ))
     }
-    /// Reuse a verified Execd file only while checking the original restore dependencies.
-    fn restore_profile(
+    /// Reuse the Execd measurement for this capture or restore.
+    fn verified_profile(
         &self,
         spec: &EnvironmentSpec,
         _tree: &execd_history::VerifiedTree,
