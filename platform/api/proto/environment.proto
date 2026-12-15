@@ -217,16 +217,7 @@ message StorageMount {
 message UnregisterNodeRequest { string node_id = 1; string session_id = 2; }
 message UnregisterNodeResponse {}
 
-message RegisterNodeResponse { uint32 shard_id = 1; uint64 coordinator_epoch = 2; NodeUpgradeControl upgrade_control = 3; ExecdExecutionPolicy execd_policy = 4; }
-
-// Operator policy is independent of the checkpoint archive and signing keys.
-message ExecdExecutionPolicy {
-  uint64 revision = 1;
-  repeated string denied = 2;
-  repeated string restore_only = 3;
-  string operator = 4;
-  string reason = 5;
-}
+message RegisterNodeResponse { uint32 shard_id = 1; uint64 coordinator_epoch = 2; NodeUpgradeControl upgrade_control = 3; }
 
 message CreateEnvironmentRequest {
   EnvironmentSpec spec = 1;
@@ -520,7 +511,6 @@ message PrepareExecdRequest {
   string checkpoint_id = 8;
   uint64 source_generation = 9;
   string bind_root = 10;
-  uint64 policy_revision = 11;
 }
 message PrepareExecdResponse {
   reserved 1;

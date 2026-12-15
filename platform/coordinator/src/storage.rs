@@ -28,7 +28,6 @@ pub(crate) use maintenance::{
 mod node_retirement;
 mod observability;
 use observability::CounterUpdate;
-mod execd_policy;
 mod recovery;
 pub use observability::{
     BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
@@ -1535,8 +1534,6 @@ fn snapshot_until(
             out.nodes.insert(id.into(), decode(value)?);
         } else if let Some(id) = key.strip_prefix("environment:") {
             out.environments.insert(id.into(), decode(value)?);
-        } else if key == execd_policy::FIELD {
-            execd_policy::validate(&decode(value)?)?;
         } else if key == UPGRADE {
             decode::<UpgradeTask>(value)?.validate()?;
         } else if key != HEADER

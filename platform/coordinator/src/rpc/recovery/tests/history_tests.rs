@@ -1,7 +1,5 @@
 use super::*;
-use adx_core::checkpoint::{
-    RECOVERY_EXECD_BIND, RECOVERY_EXECD_HISTORY, RECOVERY_EXECD_SHA256, RECOVERY_SPLIT_INIT,
-};
+use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_HISTORY, RECOVERY_EXECD_SHA256};
 use tonic::codegen::{http, Body, BoxFuture, Service, StdError};
 
 #[derive(Clone)]
@@ -82,7 +80,6 @@ async fn cold_recovery_preserves_source_and_isolates_missing_artifacts() {
         node.labels.extend([
             ("NODE_ID".into(), id.into()),
             (RECOVERY_EXECD_HISTORY.into(), root.into()),
-            (RECOVERY_SPLIT_INIT.into(), "1".into()),
             (RECOVERY_EXECD_SHA256.into(), version.repeat(64)),
             (
                 RECOVERY_EXECD_BIND.into(),
@@ -117,7 +114,6 @@ async fn cold_recovery_preserves_source_and_isolates_missing_artifacts() {
         let mut cp = checkpoint.clone();
         cp.artifact.location = id.into();
         cp.recovery_profile.extend([
-            (RECOVERY_SPLIT_INIT.into(), "1".into()),
             (RECOVERY_EXECD_SHA256.into(), version.repeat(64)),
             (RECOVERY_EXECD_BIND.into(), bind.root.clone()),
         ]);
@@ -168,22 +164,6 @@ async fn cold_recovery_preserves_source_and_isolates_missing_artifacts() {
         "source"
     );
     assert!(!rpc.0.state.lock().await.needs_recovery);
-    let mut spec = session.get("move").await.unwrap().spec;
-    let mut policy = pb::ExecdExecutionPolicy {
-        revision: 1,
-        restore_only: vec!["a".repeat(64)],
-        ..Default::default()
-    };
-    rpc.0
-        .execd_policy
-        .send_replace(Some(Arc::new(policy.clone())));
-    assert!(rpc.admit_execd(&spec).is_err());
-    spec.snapshot_id = Some("snapshot".into());
-    rpc.admit_execd(&spec).unwrap();
-    policy.revision += 1;
-    policy.denied = std::mem::take(&mut policy.restore_only);
-    rpc.0.execd_policy.send_replace(Some(Arc::new(policy)));
-    assert!(rpc.admit_execd(&spec).is_err());
     let old = session.get("missing").await.unwrap().assignment;
     let replacement = adx_core::Assignment {
         node_id: "target".into(),
@@ -197,7 +177,6 @@ async fn cold_recovery_preserves_source_and_isolates_missing_artifacts() {
         ("target-session", now().unwrap()),
     ] {
         let proof = crate::storage::PreparedExecd {
-            policy: None,
             session: id.into(),
             until,
         };
@@ -214,41 +193,4 @@ async fn cold_recovery_preserves_source_and_isolates_missing_artifacts() {
         assert!(matches!(result, Err(Error::Conflict)));
         assert_eq!(session.get("missing").await.unwrap().assignment, old);
     }
-}
-
-#[tokio::test]
-#[ignore = "requires isolated Redis; run control-rpc suite"]
-async fn execd_policy_persists_and_rejects_rollback_across_takeover() {
-    let rig = crate::rpc::cancellation_test_redis::Redis::new().await;
-    let db = rig.store().await;
-    let first = db.begin(1).await.unwrap();
-    let policy = pb::ExecdExecutionPolicy {
-        revision: 2,
-        denied: vec!["a".repeat(64)],
-        restore_only: vec!["b".repeat(64)],
-        operator: "release".into(),
-        reason: "withdraw A".into(),
-    };
-    assert_eq!(first.execd_policy(None).await.unwrap(), None);
-    assert_eq!(
-        first.execd_policy(Some(&policy)).await.unwrap(),
-        Some(policy.clone())
-    );
-    let second = db.begin(1).await.unwrap();
-    assert_eq!(
-        second.execd_policy(None).await.unwrap(),
-        Some(policy.clone())
-    );
-    let mut changed = policy.clone();
-    changed.denied.clear();
-    for revision in [2, 1] {
-        changed.revision = revision;
-        assert!(second.execd_policy(Some(&changed)).await.is_err());
-    }
-    changed.revision = 3;
-    assert!(first.execd_policy(Some(&changed)).await.is_err());
-    assert_eq!(
-        second.execd_policy(Some(&changed)).await.unwrap(),
-        Some(changed)
-    );
 }

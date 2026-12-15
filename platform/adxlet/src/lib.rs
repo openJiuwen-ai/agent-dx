@@ -9,7 +9,6 @@ pub mod checkpoint;
 pub mod control_stream;
 mod controller;
 pub mod execd_history;
-mod execd_policy;
 mod local;
 pub use local::LocalReservation;
 pub mod jiuwenbox;
@@ -607,7 +606,6 @@ pub const DEFAULT_MAX_CONCURRENT_CHECKPOINTS: usize = 100;
 pub(crate) struct Services {
     stopping: Arc<std::sync::atomic::AtomicBool>,
     timer_handoff: Mutex<Option<controller::run_timer::TimerHandoff>>,
-    execd_policy: execd_policy::Gate,
     runtime: Arc<dyn RuntimeDriver>,
     runtime_control: Option<runtime_control::RuntimeControlClient>,
     readiness: Arc<dyn Readiness>,
@@ -736,7 +734,6 @@ impl Adxlet {
             services: Arc::new(Services {
                 stopping: stopping.clone(),
                 timer_handoff: Mutex::new(None),
-                execd_policy: Default::default(),
                 runtime,
                 runtime_control: None,
                 readiness,

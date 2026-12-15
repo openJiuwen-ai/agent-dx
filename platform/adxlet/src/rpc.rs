@@ -399,13 +399,6 @@ impl pb::node_service_server::NodeService for NodeRpc {
             .runtime
             .execd_history()
             .ok_or_else(|| status(Error::Conflict))?;
-        let check_policy = || {
-            if services.execd_policy.check(&r.sha256, true)? != r.policy_revision {
-                return Err(Error::Conflict);
-            }
-            Ok(())
-        };
-        check_policy().map_err(status)?;
         let bind = history.bind(&r.sha256).map_err(status)?;
         if bind.root != r.bind_root {
             return Err(Status::failed_precondition("Execd bind root differs"));
@@ -416,7 +409,6 @@ impl pb::node_service_server::NodeService for NodeRpc {
             .await
             .map_err(status)?;
         self.fence_coordinator_epoch(r.coordinator_epoch)?;
-        check_policy().map_err(status)?;
         let valid_until_unix_seconds = history
             .prepared_until(&r.environment_id, r.generation, tree)
             .map_err(status)?;

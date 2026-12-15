@@ -100,9 +100,7 @@ case "$component" in
     cp "$output/envd-build/LICENSE" "$output/envd-LICENSE"
     rootfs_args+=(--envd-binary "$output/envd-build/envd")
     python3 build/runtime/rootfs.py "${rootfs_args[@]}" --output "$output/adx-runtime-rootfs.img"
-    if [[ ${ADX_SPLIT_EXECD:-0} == 1 ]]; then
-      bash build/runtime/build-split.sh "$output" "${split_args[@]}" --envd-binary "$output/envd-build/envd"
-    fi
+    bash build/runtime/build-split.sh "$output" "${split_args[@]}" --envd-binary "$output/envd-build/envd"
     rootfs_metadata=$(mktemp "${TMPDIR:-/tmp}/adx-rootfs-metadata.XXXXXX")
     mv "$output/adx-runtime-rootfs.json" "$rootfs_metadata"
     component_args+=(--rootfs-metadata "$rootfs_metadata")

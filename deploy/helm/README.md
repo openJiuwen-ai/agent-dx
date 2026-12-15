@@ -21,20 +21,15 @@ helm lint --strict deploy/helm -f deploy/helm/examples/minimal/values.yaml
 helm template agent-dx deploy/helm -f deploy/helm/examples/minimal/values.yaml
 ```
 
-For an optional ordinary runsc pool, build the node image with the verified release
-available at `/package`. Run `python3 /package/lib/package_manifest.py --host-architecture --execd-bind-prefix /opt/adx /package`
-as root during image assembly. Preserve the resulting `/opt/adx/runtime/execd/<sha256>`
-and the complete EROFS payload. Set `execd_bind_sha256` to the printed digest on
-both control and node releases. Use `--set-string` for command-line values.
-An empty value keeps EROFS. Both daemons run under the same node launcher
-and see the same image paths. Do not cover the directory with a volume.
-A missing or invalid tree prevents adxlet admission.
-For split roots, set `execd_split_init: true` on both releases and point
-`runtime_payload_path` to the installed `/opt/adx/runtime/<split-image-sha256>.erofs`.
-Include the separate `/opt/adx/runtime/init` directory. Historical restore
-additionally requires `/opt/adx/runtime/execd-history.json` and a writable
-node-private Execd directory shared with sandboxd at the same path. See the
-[recovery and rollback requirements](../../docs/deployment/runtime-environment.md).
+For a runsc bind pool, create `/opt/adx` and run `python3 /package/lib/package_manifest.py --host-architecture --execd-bind-prefix /opt/adx /package`
+as root when building the node image. Keep the installed `/opt/adx/runtime/init`,
+`/opt/adx/runtime/execd/<sha256>` and split EROFS. On both control and node releases
+set `execd_bind_sha256` to the installed Execd digest and `runtime_payload_path`
+to `/opt/adx/runtime/<split-image-sha256>.erofs`. Both default and custom roots
+use the separate init. An empty digest keeps the full EROFS profile.
+Historical restore requires `/opt/adx/runtime/execd-history.json` and a writable
+node-private Execd directory visible to both daemons at the same path.
+See [recovery and rollback](../../docs/deployment/runtime-environment.md).
 
 Start with the [minimal values](examples/minimal/values.yaml) and replace the image and EROFS placeholders before installation. This example uses local sandbox storage. For SFS, set `node.sfs.enabled: true` and provide `sfs.server` and `sfs.export_path` for your environment. Coordinator's default `sfs` domain assigns tenant storage under `<release-namespace>/workspaces`. In API Key mode, use the bootstrap admin credential (`admin-key`) through the API Server management Service to create tenant keys with [adxadmin](../../docs/deployment/adxadmin.md).
 

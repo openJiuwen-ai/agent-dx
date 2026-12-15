@@ -90,9 +90,7 @@ if [[ "$host" == *-linux-gnu ]]; then
     rootfs_args+=(--envd-binary "$stage/envd/envd")
   fi
   "$PYTHON" build/runtime/rootfs.py "${rootfs_args[@]}" --output "$stage/adx-runtime-rootfs.img"
-  if [[ ${ADX_SPLIT_EXECD:-0} == 1 ]]; then
-    PYTHON="$PYTHON" bash build/runtime/build-split.sh "$stage" "${rootfs_args[@]}"
-  fi
+  PYTHON="$PYTHON" bash build/runtime/build-split.sh "$stage" "${rootfs_args[@]}"
 fi
 echo "--- :python: Build Environment SDK wheel"
 PYTHON="$PYTHON" bash platform/sdk/environment/python/build.sh "$stage/sdk"

@@ -2497,6 +2497,12 @@ async fn execd_bind_create_restore_and_session_measurements() {
     fs::write(&rootfs, &image).unwrap();
     let elf = fs::read("/bin/sh").unwrap();
     let digest = format!("{:x}", Sha256::digest(&elf));
+    let init = tmp.path().join("init/adx-init");
+    fs::create_dir(init.parent().unwrap()).unwrap();
+    fs::write(&init, &elf).unwrap();
+    for path in init.ancestors().take(2) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
     let tree = tmp.path().join("execd").join(&digest);
     let binary = tree.join("usr/local/bin/adx-execd");
     fs::create_dir_all(binary.parent().unwrap()).unwrap();
@@ -2507,7 +2513,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
     let config = Config {
         runtime_profile: Some(serde_json::from_value(serde_json::json!({
             "rootfs":{"runtime_class":"runsc","type":"local","path":rootfs},
-            "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx/usr/local/bin/adx-execd"]}
+            "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
         })).unwrap()),
         checkpoint_runtime_binaries: [("runsc".into(),"/bin/sh".into())].into(),
         ..Default::default()
@@ -2539,7 +2545,8 @@ async fn execd_bind_create_restore_and_session_measurements() {
         assert_eq!(starts.len(), 2);
         assert!(starts[1].checkpoint_info.is_some());
         for request in starts.iter() {
-            assert_eq!(request.mounts.len(), 1);
+            assert_eq!(request.mounts.len(), 2);
+            assert_eq!(request.mounts[1].target, "/__adx_init");
             let mount = &request.mounts[0];
             assert_eq!(mount.r#type, "bind");
             assert_eq!(mount.target, "/__adx");
@@ -2553,7 +2560,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
     let mut default = environment.clone();
     default.image.clear();
     let root = adapter.recovery_profile(&default).unwrap();
-    assert!(!root.contains_key("ADX_RECOVERY_EXECD_BIND"));
+    assert_eq!(root["ADX_RECOVERY_EXECD_SHA256"], digest);
     fs::write(&rootfs, b"different root").unwrap();
     assert_eq!(adapter.recovery_profile(&environment).unwrap(), profile);
     assert!(adapter.recovery_profile(&default).is_err());
@@ -2565,7 +2572,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
     assert!(adapter.recovery_profile(&environment).is_err());
     fs::remove_file(&binary).unwrap();
     assert!(adapter.recovery_profile(&environment).is_err());
-    assert_eq!(adapter.recovery_profile(&default).unwrap(), root);
+    assert!(adapter.recovery_profile(&default).is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -2616,7 +2623,6 @@ async fn historical_execd_is_restore_only_and_recapture_measures_a() {
         .unwrap();
     let measured = adapter.recovery_profile(&old).unwrap();
     assert_eq!(measured["ADX_RECOVERY_EXECD_SHA256"], a);
-    assert_eq!(measured["ADX_RECOVERY_SPLIT_INIT"], "1");
     assert_eq!(
         measured["ADX_RECOVERY_ROOTFS_PATH"],
         rootfs.to_str().unwrap()

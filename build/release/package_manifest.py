@@ -275,10 +275,11 @@ def main() -> None:
     try:
         manifest = verify(args.directory, enforce_host_architecture=args.host_architecture)
         if args.execd_bind_prefix:
+            if "runtime/adx-init" not in manifest["files"]:
+                raise ValueError("Execd bind requires adx-init and the split rootfs")
             name = "runtime/adx-execd"
             root = install_execd(args.execd_bind_prefix, args.directory / name, manifest["files"][name])
-            if "runtime/adx-init" in manifest["files"]:
-                install_split(args.execd_bind_prefix, args.directory, manifest["files"])
+            install_split(args.execd_bind_prefix, args.directory, manifest["files"])
             sys.stdout.write(f"Execd bind root: {root}\n")
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error

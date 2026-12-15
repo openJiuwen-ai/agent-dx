@@ -1955,7 +1955,6 @@ impl Controller {
                             );
                             // Retain through the RPC, including ambiguous failure.
                             self.hold_artifact(cp.artifact.clone(), path);
-                            self.services.execd_policy.admit(&execution,true)?;
                             let result = self
                                 .services
                                 .runtime
@@ -1986,7 +1985,6 @@ impl Controller {
                             }
                             result
                         } else {
-                            self.services.execd_policy.admit(&execution,false)?;
                             self.services
                                 .runtime
                                 .start_with_deadline(

@@ -1171,28 +1171,23 @@ fn shipped_role_deployment_examples_are_valid() {
 #[test]
 fn common_environment_is_rendered_to_node_and_api() {
     let root = tempfile::tempdir().unwrap();
-    for (kind, path) in [
-        ("erofs", "/opt/adx/root.img".into()),
-        ("bind", format!("/opt/adx/runtime/execd/{}", "b".repeat(64))),
-    ] {
-        let environment = json!({"rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/adx/root.img","readonly":false},
-       "bootstrap":{"type":kind,"root":path,"target":"/__adx","entrypoint":["/__adx/usr/local/bin/adx-execd"]}});
-        let mut deployment = test_deployment(root.path());
-        deployment.runtime_profile = Some(serde_json::from_value(environment).unwrap());
-        deployment.services.push(
-            serde_json::from_value(json!({"id":"api","role":"apiserver","config":{}})).unwrap(),
-        );
-        let output_directory = root.path().join(kind);
-        deployment.render(&output_directory).unwrap();
-        for role in ["node", "api"] {
-            let rendered_config: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(output_directory.join(format!("{role}.json"))).unwrap(),
-            )
-            .unwrap();
-            let actual: adx_core::runtime_profile::RuntimeProfile =
-                serde_json::from_value(rendered_config["runtime_profile"].clone()).unwrap();
-            assert_eq!(Some(actual), deployment.runtime_profile);
-        }
+    let environment = json!({"rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/adx/root.img","readonly":false},
+       "bootstrap":{"type":"bind","root":format!("/opt/adx/runtime/execd/{}", "b".repeat(64)),"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}});
+    let mut deployment = test_deployment(root.path());
+    deployment.runtime_profile = Some(serde_json::from_value(environment).unwrap());
+    deployment
+        .services
+        .push(serde_json::from_value(json!({"id":"api","role":"apiserver","config":{}})).unwrap());
+    let output_directory = root.path().join("env-config");
+    deployment.render(&output_directory).unwrap();
+    for role in ["node", "api"] {
+        let rendered_config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output_directory.join(format!("{role}.json"))).unwrap(),
+        )
+        .unwrap();
+        let actual: adx_core::runtime_profile::RuntimeProfile =
+            serde_json::from_value(rendered_config["runtime_profile"].clone()).unwrap();
+        assert_eq!(Some(actual), deployment.runtime_profile);
     }
 }
 

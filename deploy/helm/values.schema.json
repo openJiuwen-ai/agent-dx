@@ -300,7 +300,6 @@
       },
       "additionalProperties": false
     },
-    "execd_split_init": {"type": "boolean"},
     "execd_bind_sha256": {
       "type": "string",
       "pattern": "^$|^[0-9a-f]{64}$"

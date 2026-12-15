@@ -7,8 +7,6 @@ pub const RECOVERY_OCI_ROOTFS: &str = "ADX_RECOVERY_OCI_ROOTFS";
 /// Node advertises support for verifying OCI rootfs evidence before restoring.
 pub const RECOVERY_OCI_NODE: &str = "ADX_RECOVERY_OCI";
 
-/// Split layout evidence. The init ELF itself is sealed in the checkpoint.
-pub const RECOVERY_SPLIT_INIT: &str = "ADX_RECOVERY_SPLIT_INIT";
 /// The deployment root for historical Execd trees materialized by this node.
 pub const RECOVERY_EXECD_HISTORY: &str = "ADX_RECOVERY_EXECD_HISTORY";
 
@@ -17,7 +15,7 @@ pub const RECOVERY_EXECD_BIND: &str = "ADX_RECOVERY_EXECD_BIND";
 /// Digest of the measured executable inside that tree.
 pub const RECOVERY_EXECD_SHA256: &str = "ADX_RECOVERY_EXECD_SHA256";
 
-/// Shared by the release signer and node measurement of checkpoint dependencies.
+/// Check the ELF architecture before installing or measuring checkpoint dependencies.
 pub fn verify_elf(header: &[u8], arch: &str) -> crate::Result<()> {
     let machine = match arch {
         "x86_64" => 62,

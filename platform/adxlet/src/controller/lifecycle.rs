@@ -921,10 +921,6 @@ impl Controller {
                 .prepare_execution(&self.record, &previous_runtime_id)
                 .await
                 .map_err(ResumeFailure::admission)?;
-            self.services
-                .execd_policy
-                .admit(&execution, true)
-                .map_err(ResumeFailure::admission)?;
             execution_admitted = true;
             let runtime_started = Instant::now();
             self.record.runtime.ip = Some(

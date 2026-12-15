@@ -283,11 +283,10 @@ checkpoint stores must advertise a common exact backend identity; a matching ali
 alone does not qualify different S3 buckets or filesystem directories. Unscoped
 shared filesystems are rejected. Captures record measured runtime binary and
 the fingerprints of the assets actually mounted in `recovery_profile`.
-A runsc default root still uses the local EROFS path and SHA256 even if the
-deployment enables Execd bind. Split default roots additionally require
-the original Execd path, digest and split layout. A history-enabled node
-can prepare the signed digest from the original checkpoint storage scope
-before accepting ownership. This preserves the captured Execd version.
+A runsc default root requires the local EROFS path and SHA256. A bind
+deployment additionally requires the original Execd path and SHA256.
+A history-enabled node can prepare the captured ELF from the original
+checkpoint storage scope before accepting ownership.
 A custom bind capture requires the original
 tree path and Execd SHA256 instead, with an immutable OCI root for cross-node
 recovery. Such captures cannot use legacy proofs or planned migration. Ordinary

@@ -96,6 +96,11 @@ fn bind_is_specific_to_the_digest_tree_and_runsc_entrypoint() {
     let mut value = runtime_profile("local", "/root.img", "", "bind", &root, "");
     assert!(value.validate().is_err());
     value.rootfs.runtime_class = "runsc".into();
+    assert!(
+        value.validate().is_err(),
+        "direct Execd bind must not bypass init"
+    );
+    value.bootstrap.entrypoint = vec!["/__adx_init/adx-init".into()];
     value.validate().unwrap();
     for invalid in [
         "/etc",

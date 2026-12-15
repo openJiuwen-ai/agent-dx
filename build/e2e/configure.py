@@ -464,12 +464,10 @@ if os.getenv('ADX_E2E_EXECD_BIND') == '1' and runsc_enabled:
     ], check=True)
     files = json.loads((package / 'manifest.json').read_text())['files']
     digest = files['runtime/adx-execd']
-    d['runtime_profile']['rootfs']['runtime_class'] = 'runsc'
-    d['runtime_profile']['bootstrap'].update(type='bind', root=str(BASE / 'runtime/execd' / digest))
-    if os.getenv('ADX_E2E_SPLIT_INIT') == '1':
-        image = files['runtime/adx-split-rootfs.img']
-        d['runtime_profile']['rootfs']['path'] = str(BASE / 'runtime' / (image + '.erofs'))
-        d['runtime_profile']['bootstrap']['entrypoint'] = ['/__adx_init/adx-init']
+    image = files['runtime/adx-split-rootfs.img']
+    d['runtime_profile']['rootfs'].update(runtime_class='runsc', path=str(BASE / 'runtime' / (image + '.erofs')))
+    d['runtime_profile']['bootstrap'].update(type='bind', root=str(BASE / 'runtime/execd' / digest),
+                                              entrypoint=['/__adx_init/adx-init'])
     node_config['checkpoint_runtime_binaries'] = {'runsc': '/usr/local/bin/runsc'}
     node_config['checkpoint_dir'] = str(P / 'checkpoints')
 (P / 'deployment.yaml').write_text(json.dumps(d))

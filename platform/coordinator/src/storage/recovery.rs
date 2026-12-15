@@ -8,7 +8,6 @@ use std::borrow::Cow;
 
 /// Ephemeral preparation is valid only for the receiver session compared by the CAS.
 pub(crate) struct PreparedExecd {
-    pub policy: Option<Arc<adx_protocol::control::ExecdExecutionPolicy>>,
     pub session: String,
     pub until: u64,
 }
@@ -20,10 +19,6 @@ impl PreparedExecd {
         checks: &mut Vec<(String, Option<String>)>,
     ) -> Result<()> {
         self.check(target)?;
-        checks.push((
-            execd_policy::FIELD.into(),
-            self.policy.as_deref().map(encode).transpose()?,
-        ));
         checks.push(("@valid-until".into(), Some(self.until.to_string())));
         Ok(())
     }
@@ -150,21 +145,11 @@ pub(crate) fn checkpoint_requirements(
         return Err(invalid());
     }
     if let Some(bind) = bind {
-        use adx_core::checkpoint::RECOVERY_SPLIT_INIT;
-        if !bind.matches_execd(profile)
-            || profile.get(RECOVERY_SPLIT_INIT).map(String::as_str)
-                != bind.split_init().then_some("1")
-        {
+        if !bind.matches_execd(profile) {
             return Err(invalid());
         }
-        for key in [
-            RECOVERY_EXECD_BIND,
-            RECOVERY_EXECD_SHA256,
-            RECOVERY_SPLIT_INIT,
-        ] {
-            if let Some(value) = profile.get(key) {
-                required.insert(key.into(), value.clone());
-            }
+        for key in [RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256] {
+            required.insert(key.into(), profile[key].clone());
         }
     }
     if spec.custom_rootfs() {
@@ -192,7 +177,7 @@ pub(crate) fn validate_checkpoint_target(
         required.remove(RECOVERY_EXECD_BIND);
         required.remove(RECOVERY_EXECD_SHA256);
     }
-    if (spec.custom_rootfs()
+    if (spec.runtime_class == "runsc"
         && spec.execd_bind().is_none()
         && target.node.labels.contains_key(RECOVERY_EXECD_BIND))
         || checkpoint.artifact.storage == "local"
@@ -625,5 +610,33 @@ impl Session {
         Err(Error::Unavailable(
             "concurrent recovery assignment; retry".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn execd_deadline_checked_inside_redis_write() {
+    let redis = transport_test_redis::Redis::new().await;
+    let db = redis.store().await;
+    let session = db.begin(1).await.unwrap();
+    let [raw] = db.fields([HEADER.into()]).await.unwrap();
+    let header = session.header(&raw).unwrap();
+    let field = "node-departed:receipt-test";
+    for (until, accepted) in [(1, false), (collection::now().unwrap() + 60, true)] {
+        let wrote = db
+            .object_cas_checked(
+                &header,
+                Some((field, None, "1".into())),
+                None,
+                &[("@valid-until".into(), Some(until.to_string()))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrote, accepted);
+        assert_eq!(
+            db.fields([field.into()]).await.unwrap()[0].is_some(),
+            accepted
+        );
     }
 }

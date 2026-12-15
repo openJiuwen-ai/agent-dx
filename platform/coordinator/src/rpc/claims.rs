@@ -340,7 +340,6 @@ impl CoordinatorRpc {
                 return Err(Status::already_exists("environment specification conflict"));
             }
         } else {
-            self.admit_execd(&spec).map_err(status)?;
             if crate::storage::has_volumes(&spec) {
                 drop(state);
                 let prepared = self

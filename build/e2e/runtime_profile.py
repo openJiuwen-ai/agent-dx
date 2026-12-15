@@ -47,7 +47,8 @@ def run_bind(connection, image, output):
             if (spec['runtime_class'] != 'runsc' or record['assignment']['node_id'] != 'node1'
                     or bootstrap['type'] != 'bind' or bootstrap['root'] != '/opt/adx/runtime/execd/' + digest):
                 raise AssertionError('unexpected runtime or Execd placement')
-            split = bootstrap['entrypoint'] == ['/__adx_init/adx-init']
+            if bootstrap['entrypoint'] != ['/__adx_init/adx-init']:
+                raise AssertionError('unexpected init entrypoint')
             if name == 'default':
                 command = (
                     "test -x /__adx/usr/local/bin/adx-execd && test $(stat -c %a /tmp) = 1777 && "
@@ -56,19 +57,15 @@ def run_bind(connection, image, output):
                 )
             else:
                 command = 'python3 -c ' + shlex.quote(probe) + ' bind ' + digest
-            if split:
-                command += (" && grep -q ' /__adx ' /proc/self/mountinfo"
-                            " && grep -q ' /__adx_init ' /proc/self/mountinfo"
-                            " && test -x /__adx_init/adx-init")
-                if name == 'default':
-                    command += " && test ! -e /usr/local/bin/adx-execd"
-            elif name == 'default':
-                command += " && ! grep -q ' /__adx ' /proc/self/mountinfo"
+            command += (" && grep -q ' /__adx ' /proc/self/mountinfo"
+                        " && grep -q ' /__adx_init ' /proc/self/mountinfo"
+                        " && test -x /__adx_init/adx-init")
+            if name == 'default':
+                command += " && test ! -e /usr/local/bin/adx-execd"
             result = env.commands.run(command)
             if result.exit_code != 0:
                 raise AssertionError((name, result))
-            if name == 'custom' or split:
-                _exercise_bind(env, connection)
+            _exercise_bind(env, connection)
             cases.append({'id': 'execd-bind.' + name, 'status': 'passed', 'evidence': result.stdout})
     output.write_text(json.dumps({'status': 'passed', 'cases': cases}, indent=2))
 

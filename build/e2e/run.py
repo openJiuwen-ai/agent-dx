@@ -113,8 +113,7 @@ def setup_environment(selected_case):
     if selected_case in ('sqlite-fallback', 'sqlite-node-restart'):
         return ('ADX_E2E_SQLITE_FALLBACK=1',)
     if selected_case == 'execd-bind':
-        flags = ('ADX_E2E_RUNSC_NODE=node1', 'ADX_E2E_EXECD_BIND=1')
-        return flags + ('ADX_E2E_SPLIT_INIT=1',) if os.getenv('ADX_E2E_SPLIT_INIT') == '1' else flags
+        return ('ADX_E2E_RUNSC_NODE=node1', 'ADX_E2E_EXECD_BIND=1')
     if selected_case == 'runtime-affinity':
         return ('ADX_E2E_RUNSC_NODE=node2',)
     if selected_case == 'command-registry-capacity':

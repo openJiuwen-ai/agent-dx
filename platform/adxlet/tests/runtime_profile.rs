@@ -331,37 +331,9 @@ fn explicit_local_rootfs_keeps_caller_environment_and_execd_bootstrap() {
 fn bind_profile() -> RuntimeProfile {
     let mut profile = runtime_profile();
     profile.bootstrap.r#type = "bind".into();
+    profile.bootstrap.entrypoint = vec![adx_core::runtime_profile::INIT_ENTRY.into()];
     profile.bootstrap.root = format!("/opt/adx/runtime/execd/{}", "a".repeat(64));
     profile
-}
-
-#[test]
-fn runsc_custom_image_mounts_only_the_deployment_execd_tree() {
-    let config = Config {
-        runtime_profile: Some(bind_profile()),
-        ..Default::default()
-    };
-    let mut wanted = spec("ubuntu:24.04");
-    wanted.runtime_class = "runsc".into();
-    wanted.runtime_profile = config.runtime_profile.clone();
-    let request = start_request(&wanted, "i-1", 1, &[], &config).unwrap();
-    assert_eq!(request.runtime, "runsc");
-    assert_eq!(request.command, ["/__adx/usr/local/bin/adx-execd"]);
-    assert_eq!(request.mounts.len(), 1);
-    let mount = &request.mounts[0];
-    assert_eq!(mount.r#type, "bind");
-    assert_eq!(mount.target, "/__adx");
-    assert_eq!(mount.options, ["ro", "bind"]);
-    assert_eq!(
-        mount.source,
-        Some(proto::mount::Source::HostPath(
-            bind_profile().bootstrap.root
-        ))
-    );
-    assert_eq!(
-        request.rootfs.unwrap().source,
-        Some(proto::rootfs_config::Source::ImageUrl(wanted.image))
-    );
 }
 
 #[test]
@@ -401,6 +373,7 @@ fn bind_profile_rejects_backend_source_and_mount_conflicts() {
         "/__adx",
         "//__adx/./usr",
         "/__adx/usr/local/bin/adx-execd",
+        "/__adx_init/adx-init",
         "/data",
     ] {
         wanted.execution.mounts = vec![adx_core::execution::Mount {
@@ -414,7 +387,7 @@ fn bind_profile_rejects_backend_source_and_mount_conflicts() {
         let result = start_request(&wanted, "i", 1, &[], &config);
         if target == "/data" {
             let request = result.unwrap();
-            assert_eq!(request.mounts.len(), 2);
+            assert_eq!(request.mounts.len(), 3);
             assert_eq!(request.mounts[0].target, "/data");
             assert_eq!(request.envs["PATH"], "/app");
             assert_eq!(
@@ -428,31 +401,8 @@ fn bind_profile_rejects_backend_source_and_mount_conflicts() {
 }
 
 #[test]
-fn default_runsc_root_keeps_its_entrypoint_across_bootstrap_changes() {
-    for (requested, configured) in [
-        (bind_profile(), runtime_profile()),
-        (runtime_profile(), bind_profile()),
-        (bind_profile(), bind_profile()),
-    ] {
-        let config = Config {
-            runtime_profile: Some(configured),
-            ..Default::default()
-        };
-        let mut wanted = spec("");
-        wanted.runtime_class = "runsc".into();
-        wanted.runtime_profile = Some(requested);
-        let result = start_request(&wanted, "i", 1, &[], &config).unwrap();
-        assert!(result.mounts.is_empty());
-        assert_eq!(result.command, runtime_profile().bootstrap.entrypoint);
-        wanted.runtime_profile.as_mut().unwrap().env.clear();
-        assert!(start_request(&wanted, "i", 1, &[], &config).is_err());
-    }
-}
-
-#[test]
-fn split_init_binds_both_trees_for_default_and_custom_roots() {
-    let mut profile = bind_profile();
-    profile.bootstrap.entrypoint = vec!["/__adx_init/adx-init".into()];
+fn runsc_bind_uses_init_and_execd_for_default_and_custom_roots() {
+    let profile = bind_profile();
     let config = Config {
         runtime_profile: Some(profile.clone()),
         ..Default::default()
@@ -468,6 +418,18 @@ fn split_init_binds_both_trees_for_default_and_custom_roots() {
         assert!(start_request(&wanted, "i", 1, &[], &config).is_err());
         assert_eq!(request.mounts.len(), 2);
         assert_eq!(request.mounts[0].target, "/__adx");
+        assert_eq!(
+            request.mounts[0].source,
+            Some(proto::mount::Source::HostPath(
+                profile.bootstrap.root.clone()
+            ))
+        );
+        if !image.is_empty() {
+            assert_eq!(
+                request.rootfs.unwrap().source,
+                Some(proto::rootfs_config::Source::ImageUrl(image.into()))
+            );
+        }
         assert_eq!(request.mounts[1].target, "/__adx_init");
         assert_eq!(
             request.mounts[1].source,

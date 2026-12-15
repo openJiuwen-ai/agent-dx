@@ -1047,10 +1047,9 @@ python3 build/e2e/run.py --bundle out/e2e/bundle --output out/e2e/control --case
 python3 build/e2e/run.py --bundle out/e2e/bundle --output out/e2e/bind --case execd-bind
 ```
 
-For a package built with `ADX_SPLIT_EXECD=1`, run the second command with
-`ADX_E2E_SPLIT_INIT=1` and a fresh output directory. It expects both read-only
-trees on both roots, checks that the default root has no embedded Execd and
-exercises pause, resume and clone on the default root as well.
+Use a Linux package containing `adx-init` and `adx-split-rootfs.img`.
+The bind case checks both read-only trees on both roots, verifies that the
+default root has no embedded Execd and exercises pause, resume and clone.
 
 The first case retains the runc control. The second prepares the digest tree on
 node1 before starting the services and checks placement, default /tmp, the

@@ -35,27 +35,20 @@ impl Filter for RuntimeFit {
         "runtime-fit"
     }
     fn filter(&self, r: &EnvironmentSpec, c: &Candidate<'_>) -> Result<bool> {
-        use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_SPLIT_INIT};
         if !c.node.runtime_classes.contains(&r.runtime_class) {
             return Ok(false);
         }
-        let split = c.node.labels.contains_key(RECOVERY_SPLIT_INIT);
-        let bind = r.execd_bind();
-        if (r.scheduling.recovering || r.snapshot_id.is_some())
-            && bind.is_some_and(|b| b.history_compatible(&c.node.labels))
-        {
-            // NodeAffinity independently checks all user and recovery selectors.
-            return Ok(true);
-        }
-        if split != bind.is_some_and(|b| b.split_init()) && r.runtime_class == "runsc" {
-            return Ok(false);
-        }
-        if !r.custom_rootfs() && bind.is_none() {
-            return Ok(true);
-        }
-        Ok(match bind {
-            Some(bootstrap) => bootstrap.matches_execd(&c.node.labels),
-            None => !c.node.labels.contains_key(RECOVERY_EXECD_BIND),
+        let labels = &c.node.labels;
+        Ok(match r.execd_bind() {
+            Some(bind) => {
+                bind.matches_execd(labels)
+                    || ((r.scheduling.recovering || r.snapshot_id.is_some())
+                        && bind.history_compatible(labels))
+            }
+            None => {
+                (r.runtime_class != "runsc" && !r.custom_rootfs())
+                    || !labels.contains_key(adx_core::checkpoint::RECOVERY_EXECD_BIND)
+            }
         })
     }
 }

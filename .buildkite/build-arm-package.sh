@@ -51,7 +51,7 @@ chmod -R a+rwX out/buildkite
 image=$(python3 -c 'import json; print(json.load(open("build/images/build-environment-arm64.json"))["ci_image"])')
 [[ $image == *@sha256:* ]]
 env_args=()
-for key in BUILDKITE_COMMIT BUILDKITE_BUILD_ID JOBS ADX_ARM_TESTS ADX_WITH_AFS ADX_SPLIT_EXECD; do
+for key in BUILDKITE_COMMIT BUILDKITE_BUILD_ID JOBS ADX_ARM_TESTS ADX_WITH_AFS; do
   if [[ -n ${!key:-} ]]; then env_args+=(-e "$key"); fi
 done
 if [[ $component == execd && -n ${ADX_ENVD_SOURCE:-} ]]; then

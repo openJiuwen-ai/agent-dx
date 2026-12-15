@@ -232,9 +232,6 @@ impl Sandboxd {
             labels.insert(adx_core::checkpoint::RECOVERY_OCI_NODE.into(), "1".into());
         }
         if let Some(bootstrap) = self.config.runtime_profile.as_ref().map(|p| &p.bootstrap) {
-            if bootstrap.split_init() {
-                labels.insert(adx_core::checkpoint::RECOVERY_SPLIT_INIT.into(), "1".into());
-            }
             if let Some(digest) = bootstrap.execd_digest() {
                 labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
                 labels.insert(RECOVERY_EXECD_SHA256.into(), digest.into());
@@ -314,9 +311,7 @@ impl Sandboxd {
                 let history =
                     if let Some(p) = profile.as_ref().filter(|p| p.bootstrap.r#type == "bind") {
                         recovery::verify_execd(&p.bootstrap)?;
-                        if p.bootstrap.split_init() {
-                            recovery::verify_init(&p.bootstrap)?;
-                        }
+                        recovery::verify_init(&p.bootstrap)?;
                         crate::execd_history::History::open(&p.bootstrap)?
                     } else {
                         None
@@ -402,13 +397,7 @@ impl Sandboxd {
             &mut config.runtime_profile,
         ) {
             history.validate(bind)?;
-            if bind.split_init() && !deployed.bootstrap.split_init() {
-                return Err(Error::Conflict);
-            }
             deployed.bootstrap.root.clone_from(&bind.root);
-            if spec.custom_rootfs() && !bind.split_init() && deployed.bootstrap.split_init() {
-                deployed.bootstrap.entrypoint = vec![adx_core::runtime_profile::EXECD_ENTRY.into()];
-            }
         }
         Ok(config)
     }
@@ -840,10 +829,7 @@ pub(crate) fn build_start_request(
             "environment runtime environment differs from this node deployment".into(),
         ));
     }
-    if spec
-        .runtime_profile
-        .as_ref()
-        .is_some_and(|p| p.bootstrap.r#type == "bind")
+    if spec.execd_bind().is_some()
         && !spec.execution.extra_config.is_empty()
         && serde_json::from_str::<serde_json::Value>(&spec.execution.extra_config)
             .map_err(|_| Error::Invalid("invalid sandboxd extra_config".into()))?
@@ -987,7 +973,7 @@ pub(crate) fn build_start_request(
             }]
         }));
     }
-    if let Some(bind) = spec.execd_bind().filter(|b| b.split_init()) {
+    if let Some(bind) = spec.execd_bind() {
         let init = bind
             .runtime_dir()
             .ok_or_else(|| Error::Invalid("missing init root".into()))?
@@ -1172,18 +1158,9 @@ fn deployment_environment_accepts(
             let same_root = requested.rootfs.r#type == configured.rootfs.r#type
                 && requested.rootfs.path == configured.rootfs.path
                 && requested.rootfs.image == configured.rootfs.image;
-            let default_runsc = !spec.custom_rootfs()
-                && !requested.bootstrap.split_init()
-                && spec.runtime_class == "runsc"
-                && requested.rootfs.r#type == "local"
-                && requested.bootstrap.entrypoint == configured.bootstrap.entrypoint
-                && requested.bootstrap.target == configured.bootstrap.target
-                && requested.bootstrap.image_process_config
-                    == configured.bootstrap.image_process_config
-                && (requested.bootstrap.r#type == "bind" || configured.bootstrap.r#type == "bind");
             requested.env == configured.env
+                && requested.bootstrap == configured.bootstrap
                 && (same_root || (spec.custom_rootfs() && spec.execd_bind().is_some()))
-                && (requested.bootstrap == configured.bootstrap || default_runsc)
         }
         _ => false,
     }
@@ -1568,9 +1545,6 @@ impl Sandboxd {
             };
             profile.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
             profile.insert(RECOVERY_EXECD_SHA256.into(), digest);
-            if bootstrap.split_init() {
-                profile.insert(adx_core::checkpoint::RECOVERY_SPLIT_INIT.into(), "1".into());
-            }
         }
         if let Some(image) = image {
             profile.insert(

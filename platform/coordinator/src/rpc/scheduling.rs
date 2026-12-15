@@ -95,9 +95,7 @@ impl Reservation {
         }
         let target = &node.session.as_ref().ok_or(Error::Conflict)?.id;
         let mut client = service.node_rpc_client(node, service.0.timeout).await?;
-        let policy = service.0.execd_policy.borrow().clone();
         let request = pb::PrepareExecdRequest {
-            policy_revision: policy.as_ref().map_or(0, |p| p.revision),
             checkpoint_id: checkpoint_id.clone(),
             source_generation,
             bind_root: bind.root.clone(),
@@ -115,7 +113,6 @@ impl Reservation {
             .map_err(adx_protocol::dependency_status)?
             .into_inner();
         let prepared = PreparedExecd {
-            policy,
             session: target.clone(),
             until: reply.valid_until_unix_seconds,
         };

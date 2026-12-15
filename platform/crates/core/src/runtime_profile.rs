@@ -52,14 +52,8 @@ fn absolute(value: &str) -> bool {
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 pub const INIT_ENTRY: &str = "/__adx_init/adx-init";
-pub const EXECD_ENTRY: &str = "/__adx/usr/local/bin/adx-execd";
 
 impl Bootstrap {
-    /// Only this exact deployment-owned entry enables split mounts on both roots.
-    pub fn split_init(&self) -> bool {
-        self.r#type == "bind" && self.entrypoint == [INIT_ENTRY]
-    }
-
     pub fn runtime_dir(&self) -> Option<&Path> {
         self.execd_digest()?;
         Path::new(&self.root).parent()?.parent()
@@ -75,12 +69,13 @@ impl Bootstrap {
 
     /// Historical trees must be materialized under the exact capture prefix.
     pub fn history_compatible(&self, labels: &BTreeMap<String, String>) -> bool {
-        use crate::checkpoint::{RECOVERY_EXECD_HISTORY, RECOVERY_SPLIT_INIT};
-        let Some(root) = labels.get(RECOVERY_EXECD_HISTORY) else {
-            return false;
-        };
-        self.runtime_dir().and_then(Path::to_str) == Some(root.as_str())
-            && (!self.split_init() || labels.get(RECOVERY_SPLIT_INIT).is_some_and(|v| v == "1"))
+        self.runtime_dir()
+            .and_then(Path::to_str)
+            .is_some_and(|root| {
+                labels
+                    .get(crate::checkpoint::RECOVERY_EXECD_HISTORY)
+                    .is_some_and(|value| value == root)
+            })
     }
 
     /// A bind source is a deployment-owned, content-addressed Execd directory.
@@ -106,7 +101,7 @@ impl RuntimeProfile {
                     && self.bootstrap.execd_digest().is_some()
                     && self.bootstrap.image.is_empty()
                     && self.bootstrap.target == "/__adx"
-                    && (self.bootstrap.entrypoint == [EXECD_ENTRY] || self.bootstrap.split_init())
+                    && self.bootstrap.entrypoint == [INIT_ENTRY]
             }
             "erofs" => absolute(&self.bootstrap.root) && self.bootstrap.image.is_empty(),
             "image" => self.bootstrap.root.is_empty() && valid_image(&self.bootstrap.image),
@@ -126,7 +121,7 @@ impl RuntimeProfile {
             || !absolute(&self.bootstrap.image_process_config)
             || self.bootstrap.entrypoint.first().is_none_or(|v| {
                 !absolute(v)
-                    || (!self.bootstrap.split_init()
+                    || (self.bootstrap.r#type != "bind"
                         && !Path::new(v).starts_with(&self.bootstrap.target))
             })
             || self.bootstrap.entrypoint.iter().any(|v| v.contains('\0'))

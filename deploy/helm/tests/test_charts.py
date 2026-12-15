@@ -140,19 +140,10 @@ class CoreHelmChartTests(unittest.TestCase):
                 self.assertEqual(bootstrap["type"], "bind" if value else "erofs")
                 self.assertEqual(bootstrap["root"], "/opt/adx/runtime/execd/" + value if value else PAYLOAD_PATH)
                 self.assertEqual(bootstrap["target"], "/__adx")
-                self.assertEqual(bootstrap["entrypoint"], ["/__adx/usr/local/bin/adx-execd"])
+                entry = "/__adx_init/adx-init" if value else "/__adx/usr/local/bin/adx-execd"
+                self.assertEqual(bootstrap["entrypoint"], [entry])
         with self.assertRaises(AssertionError):
             _render_core(extra=["execd_bind_sha256=../../etc"])
-
-    def test_split_init_needs_execd_and_matches_control_and_node(self):
-        with self.assertRaises(AssertionError):
-            _render_core(extra=["execd_split_init=true"])
-        docs = _render_core(extra=["execd_bind_sha256=" + "a" * 64, "execd_split_init=true"])
-        profiles = [json.loads(doc["data"]["deployment.yaml"])["runtime_profile"] for doc in docs
-                    if doc["kind"] == "ConfigMap" and "deployment.yaml" in doc["data"]]
-        self.assertGreaterEqual(len(profiles), 3)
-        for profile in profiles:
-            self.assertEqual(profile["bootstrap"]["entrypoint"], ["/__adx_init/adx-init"])
 
     def test_node_only_renders_static_config_without_an_init_image(self):
         image = "example.invalid/adx-node@sha256:" + "3" * 64

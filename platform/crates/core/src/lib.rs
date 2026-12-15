@@ -279,11 +279,9 @@ impl EnvironmentSpec {
         self.execution.rootfs.is_some() || !self.image.is_empty()
     }
 
-    /// Legacy bind profiles use the embedded Execd for default roots.
     pub fn execd_bind(&self) -> Option<&runtime_profile::Bootstrap> {
         let bootstrap = &self.runtime_profile.as_ref()?.bootstrap;
-        (bootstrap.split_init() || (self.custom_rootfs() && bootstrap.r#type == "bind"))
-            .then_some(bootstrap)
+        (bootstrap.r#type == "bind").then_some(bootstrap)
     }
 
     /// Required guest services configured for this execution. Service-specific
@@ -323,17 +321,14 @@ impl EnvironmentSpec {
                         "Execd-only bind cannot supply additional guest services".into(),
                     ));
                 }
-                let target = std::path::Path::new(&environment.bootstrap.target);
                 if self.execution.mounts.iter().any(|mount| {
                     let path = std::path::Path::new(&mount.target);
-                    target.starts_with(path)
-                        || path.starts_with(target)
-                        || (environment.bootstrap.split_init()
-                            && (path.starts_with("/__adx_init")
-                                || std::path::Path::new("/__adx_init").starts_with(path)))
+                    ["/__adx", "/__adx_init"].iter().any(|target| {
+                        path.starts_with(target) || std::path::Path::new(target).starts_with(path)
+                    })
                 }) {
                     return Err(Error::Invalid(
-                        "mount conflicts with the platform entrypoint under /__adx".into(),
+                        "mount conflicts with a platform bootstrap directory".into(),
                     ));
                 }
             }

@@ -416,7 +416,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
                 "bootstrap":{"type":"bind","root":path,"target":"/__adx",
-                    "entrypoint":["/__adx/usr/local/bin/adx-execd"]}
+                    "entrypoint":["/__adx_init/adx-init"]}
             }))
             .unwrap(),
         );
@@ -454,21 +454,12 @@ mod tests {
             bad.remove(key);
             assert!(!restored.scheduling.matches_node(&bad));
         }
-        // Split default roots are portable without an OCI image, but both
-        // the measured EROFS and the split layout remain mandatory.
+        // A default root requires the captured EROFS instead of an OCI image.
         snapshot.template.image.clear();
-        snapshot
-            .template
-            .runtime_profile
-            .as_mut()
-            .unwrap()
-            .bootstrap
-            .entrypoint = vec![adx_core::runtime_profile::INIT_ENTRY.into()];
         snapshot.recovery_profile.remove("ADX_RECOVERY_OCI_ROOTFS");
         for (key, value) in [
             ("ADX_RECOVERY_ROOTFS_SHA256", "e".repeat(64)),
             ("ADX_RECOVERY_ROOTFS_PATH", "/root.img".into()),
-            ("ADX_RECOVERY_SPLIT_INIT", "1".into()),
         ] {
             labels.insert(key.into(), value.clone());
             snapshot.recovery_profile.insert(key.into(), value);
@@ -486,11 +477,7 @@ mod tests {
             inherit_template(restored.clone().into(), &snapshot, Some(&restored)).unwrap(),
             restored
         );
-        for key in [
-            "ADX_RECOVERY_SPLIT_INIT",
-            "ADX_RECOVERY_ROOTFS_SHA256",
-            "ADX_CHECKPOINT_SCOPE",
-        ] {
+        for key in ["ADX_RECOVERY_ROOTFS_SHA256", "ADX_CHECKPOINT_SCOPE"] {
             let mut bad = labels.clone();
             bad.remove(key);
             assert!(!restored.scheduling.matches_node(&bad));

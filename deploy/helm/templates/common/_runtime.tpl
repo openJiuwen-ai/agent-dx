@@ -1,14 +1,10 @@
 {{/* Static process files rendered at Helm time; secrets and Pod UID come from container env. */}}
 {{- define "adx.runtime.profile" -}}
 {{- $payload := .payload -}}
-{{- $type := "erofs" -}}
-{{- $root := $payload -}}
-{{- if and .split (not .digest) -}}{{ fail "execd_split_init requires execd_bind_sha256" }}{{- end -}}
-{{- $entry := ternary "/__adx_init/adx-init" "/__adx/usr/local/bin/adx-execd" (.split | default false) -}}
-{{- with .digest -}}
-{{- $type = "bind" -}}
-{{- $root = printf "/opt/adx/runtime/execd/%s" . -}}
-{{- end -}}
+{{- $bind := not (empty .digest) -}}
+{{- $type := ternary "bind" "erofs" $bind -}}
+{{- $root := ternary (printf "/opt/adx/runtime/execd/%s" .digest) $payload $bind -}}
+{{- $entry := ternary "/__adx_init/adx-init" "/__adx/usr/local/bin/adx-execd" $bind -}}
 {{- $execdToken := .execdToken -}}
 {{- dict "rootfs" (dict "runtime_class" "runsc" "type" "local" "path" $payload "readonly" false) "bootstrap" (dict "type" $type "root" $root "target" "/__adx" "entrypoint" (list $entry)) "env" (dict "PATH" "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "EXECD_HTTP_PORT" "50090" "EXECD_HTTP_TOKEN" $execdToken) | toJson -}}
 {{- end -}}
@@ -47,7 +43,7 @@
 {{- end -}}
 {{- end -}}
 {{- $logging := dict "enabled" true "max_file_bytes" 16777216 "rotate_seconds" 3600 "compress" false "max_files" 3 "max_age_seconds" 86400 "max_total_bytes" 67108864 -}}
-{{- $profile := include "adx.runtime.profile" (dict "payload" $v.runtime_payload_path "digest" $v.execd_bind_sha256 "split" $v.execd_split_init "execdToken" "${ADX_EXECD_HTTP_TOKEN}") | fromJson -}}
+{{- $profile := include "adx.runtime.profile" (dict "payload" $v.runtime_payload_path "digest" $v.execd_bind_sha256 "execdToken" "${ADX_EXECD_HTTP_TOKEN}") | fromJson -}}
 {{- $deployment := dict "schema_version" 1 "package_dir" "/opt/adx" "state_dir" "/work/supervisor-${POD_UID}" "redis_url" (printf "redis://%s/" $v.dependencies.redis_host) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.platform_namespace "restart_delay_ms" 1000 "stop_timeout_seconds" 30 "services" $services "runtime_profile" $profile "logging" $logging -}}
 {{- $_ := set $files "deployment.yaml" ($deployment | toPrettyJson) -}}
 {{ $files | toJson }}

@@ -3947,7 +3947,7 @@ mod tests {
             "runtime_profile":{
                 "rootfs":{"type":"local","runtime_class":"runsc","path":"/root.img"},
                 "bootstrap":{"type":"bind","root":format!("/runtime/execd/{}", "a".repeat(64)),
-                    "target":"/__adx","entrypoint":["/__adx/usr/local/bin/adx-execd"]}
+                    "target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
             }
         }))
         .unwrap();

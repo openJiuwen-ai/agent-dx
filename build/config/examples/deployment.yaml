@@ -150,8 +150,6 @@ runtime_profile:
     type: local
     path: /opt/adx/current/runtime/adx-runtime-rootfs.img
     readonly: false
-  # On prepared runsc nodes, set type to bind and root to the path printed
-  # by install.sh --execd-bind (/opt/adx/runtime/execd/<sha256>).
   bootstrap:
     type: erofs
     root: /opt/adx/current/runtime/adx-runtime-rootfs.img

@@ -181,7 +181,7 @@ Proxy 首次启动关闭 Environment 准入，adxlet 完成权威对账与全量
 
 Rust 共用根 Cargo workspace，Python 工具独立打包；外部 sandboxd 按其锁定版本构建。`adxctl` 是平台运维 CLI，支持 validate/render/run/start/status/stop；`adxadmin` 是只访问公开 HTTPS API 的平台无关 Python 管理 CLI。统一平台包带控制面、Gateway、`adxctl`、静态 Execd、Environment SDK、EROFS 运行环境和锁定 Redis；`adxadmin` 以独立 wheel 发布。平台可选择外部 Redis，sandboxd 始终由部署环境托管。运行环境也可使用不可变 OCI image；自定义用户镜像默认从同一环境只读挂载 `/__adx`。
 
-普通 runsc 可为自定义根启用只读 Execd 目录，默认根继续使用完整环境。启用[独立 init](../deployment/runtime-environment.md)后，两类根都可以按 SHA-256 挂载 Execd。只有 PID 1 进入 sealed memfd。
+普通 runsc 使用[独立挂载](../deployment/runtime-environment.md)时，默认根和自定义根均只读挂载 init 和按 SHA-256 安装的 Execd。只有 PID 1 进入 sealed memfd。
 
 历史归档可单独启用。节点在共享 checkpoint 时将实例实际挂载的 Execd 按 ELF 的 SHA-256 归档到同一存储范围。归档先于运行时 Prepare，升级迁移时还先于停止接收新连接。若目标节点缺少该版本，Coordinator 在提交新归属前要求目标取回原始 ELF，并与快照记录的 SHA-256 核对。恢复和再次拍快照都沿用原版本。
 

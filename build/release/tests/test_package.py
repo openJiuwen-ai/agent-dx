@@ -671,19 +671,16 @@ class PackageTests(unittest.TestCase):
                 "--bin-dir",
                 str(bin_dir),
             ]
+            missing = subprocess.run([*upgraded_command, "--execd-bind"], text=True, capture_output=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("requires adx-init", missing.stderr)
             self.assertFalse((prefix / "runtime/execd").exists())
-            if os.geteuid() == 0:
-                upgraded_command.append("--execd-bind")
             upgraded = subprocess.run(upgraded_command, text=True, capture_output=True)
             self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
             upgraded_release = prefix / "releases" / ("b" * 40)
             self.assertEqual((prefix / "current").resolve(), upgraded_release)
             self.assertEqual((bin_dir / "adxctl").resolve(), upgraded_release / "bin/adxctl")
-            upgraded_manifest = pkg.verify(upgraded_release)
-            if os.geteuid() == 0:
-                digest = upgraded_manifest["files"]["runtime/adx-execd"]
-                tree = prefix / "runtime/execd" / digest
-                self.assertEqual(pkg.sha(tree / "usr/local/bin/adx-execd"), digest)
+            pkg.verify(upgraded_release)
             self.assertTrue(release.is_dir())
             self.assertNotEqual(subprocess.run(upgraded_command, capture_output=True).returncode, 0)
             replaced = subprocess.run(upgraded_command + ["--replace"], text=True, capture_output=True)

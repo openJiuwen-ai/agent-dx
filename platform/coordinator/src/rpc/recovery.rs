@@ -540,15 +540,11 @@ mod tests {
         runtime.bootstrap.r#type = "bind".into();
         runtime.bootstrap.root = path.clone();
         runtime.bootstrap.target = "/__adx".into();
-        runtime.bootstrap.entrypoint = vec!["/__adx/usr/local/bin/adx-execd".into()];
+        runtime.bootstrap.entrypoint = vec![adx_core::runtime_profile::INIT_ENTRY.into()];
         let place = |stored: &StoredEnvironment, point: &adx_core::RestorePoint| {
             checkpoint_spec(stored, Some(point), None, &BTreeSet::new(), None)
         };
-        // A default root has no dependency on the separate Execd tree.
-        assert!(place(&stored, &point)
-            .unwrap()
-            .scheduling
-            .matches_node(&target.labels));
+        assert!(place(&stored, &point).is_err());
         stored.spec.image = format!("registry/app@sha256:{}", "d".repeat(64));
         assert!(place(&stored, &point).is_err());
         point
