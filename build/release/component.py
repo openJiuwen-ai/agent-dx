@@ -85,11 +85,11 @@ def _regular_files(directory):
 
 
 def verify_rootfs_metadata(metadata, files, target):
-    if not isinstance(metadata, dict):
+    if not isinstance(metadata, dict) or "execd_sha256" in metadata:
         raise ValueError("component rootfs provenance mismatch")
     if (
         metadata.get("target") != target
-        or metadata.get("layout") != "split-v1" or "execd_sha256" in metadata
+        or metadata.get("layout") != "split-v1"
         or metadata.get("rootfs_sha256") != files.get("adx-runtime-rootfs.img")
     ):
         raise ValueError("component rootfs provenance mismatch")

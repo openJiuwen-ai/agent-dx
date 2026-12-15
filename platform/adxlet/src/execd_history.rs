@@ -649,10 +649,11 @@ mod tests {
             .unwrap();
         assert!(cache_install(&restarted.root, &restarted.cache, budget, key, &data).is_err());
         restarted.inventory_ready();
-        let previous = restarted.cache.lock().unwrap();
-        assert!(previous[digest].retention == Retention::Managed);
-        assert_eq!(previous[digest].resident.bytes, size);
-        drop(previous);
+        {
+            let previous = restarted.cache.lock().unwrap();
+            assert!(previous[digest].retention == Retention::Managed);
+            assert_eq!(previous[digest].resident.bytes, size);
+        }
         let pin = c.pin(&next);
         let expire = || {
             let mut entries = c.cache.lock().unwrap();

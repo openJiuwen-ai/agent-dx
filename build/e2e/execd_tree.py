@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import json
+import logging
 import os
 import stat
 import sys
@@ -27,7 +28,7 @@ def readonly(operation):
         operation()
     except OSError as error:
         if error.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
-            sys.stdout.write(errno.errorcode[error.errno] + "\n")
+            logging.info(errno.errorcode[error.errno])
             return
         raise
     raise AssertionError('write to read-only platform tree succeeded')
@@ -43,7 +44,7 @@ def check(digest):
             or hashlib.sha256(binary.read_bytes()).hexdigest() != digest):
         raise AssertionError('missing or unexpected Execd')
     paths, hits = scan(root)
-    sys.stdout.write(json.dumps({'layout': 'bind', 'mount': mounts, 'sha256': digest, 'hits': hits}) + '\n')
+    logging.info(json.dumps({'layout': 'bind', 'mount': mounts, 'sha256': digest, 'hits': hits}))
     filesystem = mounts[0].split(' - ')[1].split()[0]
     if filesystem != '9p':
         raise AssertionError(f'unexpected runsc mount type: {filesystem}')
@@ -60,4 +61,5 @@ def check(digest):
 
 
 if __name__ == '__main__':
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format='%(message)s')
     check(sys.argv[1])

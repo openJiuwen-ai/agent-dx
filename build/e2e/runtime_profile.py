@@ -44,9 +44,10 @@ def run_bind(connection, image, output):
             record = json.loads(catalog()['environment:' + env.id])
             spec = record['spec']
             bootstrap = spec['runtime_profile']['bootstrap']
-            if (spec['runtime_class'] != 'runsc' or record['assignment']['node_id'] != 'node1'
-                    or bootstrap['type'] != 'bind' or bootstrap['root'] != '/opt/adx/runtime/execd/' + digest):
-                raise AssertionError('unexpected runtime or Execd placement')
+            if spec['runtime_class'] != 'runsc' or record['assignment']['node_id'] != 'node1':
+                raise AssertionError('unexpected runtime placement')
+            if bootstrap['type'] != 'bind' or bootstrap['root'] != str(Path('/opt/adx/runtime/execd') / digest):
+                raise AssertionError('unexpected Execd placement')
             if bootstrap['entrypoint'] != ['/__adx_init/adx-init']:
                 raise AssertionError('unexpected init entrypoint')
             if name == 'default':

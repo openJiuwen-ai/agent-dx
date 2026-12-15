@@ -264,16 +264,16 @@ def main() -> None:
     parser.add_argument("--install-prefix", type=Path)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
     try:
         manifest = verify(args.directory, enforce_host_architecture=args.host_architecture)
         if args.install_prefix and "runtime/adx-init" in manifest["files"]:
             name = "runtime/adx-execd"
             root = install_execd(args.install_prefix, args.directory / name, manifest["files"][name])
             install_runtime(args.install_prefix, args.directory, manifest["files"])
-            sys.stdout.write(f"Execd bind root: {root}\n")
+            logging.info("Execd bind root: %s", root)
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error
-    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
     logging.info("package verified: %s (%s)", manifest["commit"], manifest.get("target", ""))
 
 
