@@ -19,6 +19,8 @@ mod crc32c;
 #[cfg(feature = "ownerfs")]
 mod hixl;
 #[cfg(feature = "ownerfs")]
+mod owner_grpc;
+#[cfg(feature = "ownerfs")]
 pub mod owner_hixl;
 #[cfg(feature = "ownerfs")]
 mod owner_hixl_adapter;
@@ -254,7 +256,7 @@ enum DataPeerClientInner {
 #[cfg(feature = "ownerfs")]
 struct PrefetchedOwnerRead {
     identity: Vec<u8>,
-    bytes: Vec<u8>,
+    bytes: prost::bytes::Bytes,
 }
 
 #[cfg(feature = "ownerfs")]
@@ -262,6 +264,7 @@ struct PrefetchedOwnerRead {
 struct PrefetchedOwnerReads {
     generation: u64,
     entries: HashMap<Vec<u8>, PrefetchedOwnerRead>,
+    streams: HashMap<Vec<u8>, Arc<owner_grpc::ReadStream>>,
 }
 
 /// Shared by all connections created by one Access for a Home process.
@@ -323,6 +326,7 @@ pub struct OwnerPeerClient {
     // Per-open read snapshot and file identity returned by OwnerFiles.Open. It is
     // removed at release and never reused for another open of the same path.
     prefetched_reads: Arc<StdMutex<PrefetchedOwnerReads>>,
+    grpc_readahead: bool,
     uncertain: Arc<owner_hixl::UncertainWrites>,
     pending_releases: Arc<AtomicUsize>,
     rdma_admission: Arc<tokio::sync::Semaphore>,
@@ -416,6 +420,7 @@ impl OwnerPeerClient {
             channels,
             runtime,
             prefetched_reads: Arc::default(),
+            grpc_readahead: true,
             uncertain: Arc::default(),
             pending_releases: Arc::new(AtomicUsize::new(0)),
             rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
@@ -452,6 +457,11 @@ impl OwnerPeerClient {
         Ok(())
     }
 
+    pub(crate) fn with_grpc_readahead(mut self, enabled: bool) -> Self {
+        self.grpc_readahead = enabled;
+        self
+    }
+
     pub fn with_long_wait_channel(mut self, channel: Channel) -> Self {
         self.long_lock_control = Some(
             afs_protocol::node_control::owner_control_client::OwnerControlClient::new(channel),
@@ -469,6 +479,7 @@ impl OwnerPeerClient {
             && let Ok(mut prefetched) = self.prefetched_reads.lock()
         {
             prefetched.entries.clear();
+            prefetched.streams.clear();
         }
         self.data_mode = mode;
         self.rdma_device = device;
@@ -484,6 +495,9 @@ impl OwnerPeerClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reads.generation = reads.generation.wrapping_add(1);
             reads.entries.retain(|_, entry| entry.identity != identity);
+            reads
+                .streams
+                .retain(|_, stream| stream.file.identity.0 != identity);
         }
         if let Some(session) = self.hixl_read_session() {
             session.invalidate(identity);
@@ -940,7 +954,9 @@ impl OwnerPeerClient {
                     Err(error) => return Err(error),
                 }
             }
-            let data = self.grpc_read(grant, file, offset, out.len())?;
+            let data = self
+                .runtime
+                .block_on(self.grpc_read(grant, file, offset, out.len()))?;
             out[..data.len()].copy_from_slice(&data);
             Ok(data.len())
         })();
@@ -956,35 +972,35 @@ impl OwnerPeerClient {
         file: &RemoteFile,
         offset: u64,
         length: usize,
-    ) -> PeerResult<prost::bytes::Bytes> {
-        let read = |index| async move {
-            self.channels
-                .client(index)
-                .read(request_with_current_context(OwnerReadRequest {
-                    access: Some(root_access(grant)),
-                    handle: Some(file_handle(file)),
-                    offset,
-                    length: length as u32,
-                    plane: Some(grpc_plane()),
-                }))
-                .await
+    ) -> impl Future<Output = PeerResult<prost::bytes::Bytes>> + Send + 'static + use<> {
+        let channels = self.channels.clone();
+        let timeout = self.timeout;
+        let metrics = self.metrics.clone();
+        let request = OwnerReadRequest {
+            access: Some(root_access(grant)),
+            handle: Some(file_handle(file)),
+            offset,
+            length: length as u32,
+            plane: Some(grpc_plane()),
         };
-        let reply = self.runtime.block_on(async {
-            let deadline = tokio::time::Instant::now() + self.timeout;
-            let mut index = self.channels.next_read();
+        async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut index = channels.next_read();
             let mut retried = false;
-            loop {
-                let result = tokio::time::timeout_at(deadline, read(index))
+            let reply = loop {
+                let mut client = channels.client(index);
+                let read = client.read(request_with_current_context(request.clone()));
+                let result = tokio::time::timeout_at(deadline, read)
                     .await
                     .map_err(|_| tonic::Status::deadline_exceeded("OwnerFiles read timed out"))?;
                 match result {
                     Ok(reply) => {
-                        self.channels.read_succeeded(index);
-                        return Ok::<_, PeerError>(reply.into_inner());
+                        channels.read_succeeded(index);
+                        break reply.into_inner();
                     }
                     Err(status) => {
                         if is_connection_failure(&status)
-                            && let Some(other) = self.channels.disconnected(index)
+                            && let Some(other) = channels.disconnected(index)
                             && !retried
                         {
                             retried = true;
@@ -994,55 +1010,66 @@ impl OwnerPeerClient {
                         return Err(status.into());
                     }
                 }
+            };
+            #[cfg(test)]
+            let reply = tests::on_owner_read_decoded(reply);
+            if reply.read as usize != reply.data.len() || reply.data.len() > length {
+                return Err(PeerError::coded(
+                    afs_error::CLIENT_PROTOCOL_VIOLATION,
+                    "OwnerReadReply shape mismatch",
+                ));
             }
-        })?;
-        #[cfg(test)]
-        let reply = tests::on_owner_read_decoded(reply);
-        if reply.read as usize != reply.data.len() || reply.data.len() > length {
-            return Err(PeerError::coded(
-                afs_error::CLIENT_PROTOCOL_VIOLATION,
-                "OwnerReadReply shape mismatch",
-            ));
+            if !reply.data_checksum.is_empty()
+                && blake3::hash(&reply.data).as_bytes().as_slice() != reply.data_checksum.as_slice()
+            {
+                return Err(PeerError::coded(
+                    afs_error::NODE_TRANSFER_CORRUPT_DATA,
+                    "OwnerReadReply checksum mismatch",
+                ));
+            }
+            if let Some(metrics) = &metrics {
+                metrics.record_payload("client", "read", "grpc", reply.data.len() as u64);
+            }
+            Ok(reply.data)
         }
-        if !reply.data_checksum.is_empty()
-            && blake3::hash(&reply.data).as_bytes().as_slice() != reply.data_checksum.as_slice()
-        {
-            return Err(PeerError::coded(
-                afs_error::NODE_TRANSFER_CORRUPT_DATA,
-                "OwnerReadReply checksum mismatch",
-            ));
-        }
-        if let Some(metrics) = &self.metrics {
-            metrics.record_payload("client", "read", "grpc", reply.data.len() as u64);
-        }
-        Ok(reply.data)
     }
 
-    fn with_prefetched_read<T>(
+    fn prefetched_read(
         &self,
+        grant: &RootGrant,
         file: &RemoteFile,
         offset: u64,
         length: usize,
-        read: impl FnOnce(&[u8]) -> T,
-    ) -> afs_error::Result<Option<T>> {
-        if self.uncertain.contains(
-            &file.owner_node_id,
-            &file.owner_session_id,
-            &file.identity.0,
-        ) {
+    ) -> afs_error::Result<Option<prost::bytes::Bytes>> {
+        if length == 0
+            || self.uncertain.contains(
+                &file.owner_node_id,
+                &file.owner_session_id,
+                &file.identity.0,
+            )
+        {
             return Ok(None);
         }
         let reads = self
             .prefetched_reads
             .lock()
             .map_err(|_| protocol_error("OwnerFiles prefetch cache lock poisoned"))?;
-        Ok(reads.entries.get(&file.handle).map(|entry| {
+        if let Some(entry) = reads.entries.get(&file.handle) {
             let start = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
                 .min(entry.bytes.len());
             let end = start.saturating_add(length).min(entry.bytes.len());
-            read(&entry.bytes[start..end])
-        }))
+            return Ok(Some(entry.bytes.slice(start..end)));
+        }
+        let stream = reads.streams.get(&file.handle).cloned();
+        drop(reads);
+        if let Some(stream) = stream
+            && self.ordinary_backend() == Backend::Grpc
+            && self.hixl_read_session().is_none()
+        {
+            return stream.try_read(self, grant, file, offset, length);
+        }
+        Ok(None)
     }
 }
 
@@ -1661,7 +1688,13 @@ impl RemoteFiles for OwnerPeerClient {
                 .attr
                 .ok_or_else(|| protocol_error("OwnerOpenReply missing attr"))?,
         )?;
-        if let (Some(generation), Some(bytes)) = (prefetch_generation, reply.prefetched_data) {
+        let file = remote_file(
+            grant,
+            FileIdentity(identity.opaque),
+            handle.opaque,
+            reply.owner_session_id,
+        );
+        if let Some(generation) = prefetch_generation {
             let mut reads = self
                 .prefetched_reads
                 .lock()
@@ -1672,38 +1705,49 @@ impl RemoteFiles for OwnerPeerClient {
                 && !self.uncertain.contains(
                     &grant.home_node_id,
                     &grant.home_session_id,
-                    &identity.opaque,
+                    &file.identity.0,
                 )
             {
-                reads.entries.insert(
-                    handle.opaque.clone(),
-                    PrefetchedOwnerRead {
-                        identity: identity.opaque.clone(),
-                        bytes,
-                    },
-                );
+                if let Some(bytes) = reply.prefetched_data {
+                    reads.entries.insert(
+                        file.handle.clone(),
+                        PrefetchedOwnerRead {
+                            identity: file.identity.0.clone(),
+                            bytes: bytes.into(),
+                        },
+                    );
+                } else if self.grpc_readahead
+                    && self.hixl_read_session().is_none()
+                    && flags & (libc::O_ACCMODE | libc::O_DIRECT | libc::O_PATH | libc::O_TRUNC)
+                        == libc::O_RDONLY
+                    && attributes.kind == FileKind::Regular
+                    && file.owner_session_id == grant.home_session_id
+                    && let Some(runtime) = self.runtime.handle()
+                {
+                    reads.streams.insert(
+                        file.handle.clone(),
+                        Arc::new(owner_grpc::ReadStream::new(
+                            grant,
+                            &file,
+                            attributes.size,
+                            runtime,
+                        )),
+                    );
+                }
             }
         }
         if flags & libc::O_TRUNC != 0 {
-            self.invalidate_owner_body(&identity.opaque);
+            self.invalidate_owner_body(&file.identity.0);
         }
         self.body_opened(
             grant,
             path,
-            &handle.opaque,
-            &identity.opaque,
+            &file.handle,
+            &file.identity.0,
             flags,
             &attributes,
         );
-        Ok((
-            remote_file(
-                grant,
-                FileIdentity(identity.opaque),
-                handle.opaque,
-                reply.owner_session_id,
-            ),
-            attributes,
-        ))
+        Ok((file, attributes))
     }
 
     fn readlink(
@@ -1781,11 +1825,9 @@ impl RemoteFiles for OwnerPeerClient {
         if out.is_empty() {
             return self.read_uncached(grant, file, offset, out);
         }
-        if let Some(read) = self.with_prefetched_read(file, offset, out.len(), |data| {
-            out[..data.len()].copy_from_slice(data);
-            data.len()
-        })? {
-            return Ok(read);
+        if let Some(data) = self.prefetched_read(grant, file, offset, out.len())? {
+            out[..data.len()].copy_from_slice(&data);
+            return Ok(data.len());
         }
         if let Some(read) = self.try_hixl_read(grant, file, offset, out)? {
             return Ok(read);
@@ -1804,23 +1846,14 @@ impl RemoteFiles for OwnerPeerClient {
         if let Some(bytes) = self.try_hixl_reply(grant, file, offset, size) {
             return Ok(bytes);
         }
-        if self.data_mode == DataMode::Grpc {
-            if size != 0
-                && let Some(data) = self.with_prefetched_read(
-                    file,
-                    offset,
-                    size,
-                    prost::bytes::Bytes::copy_from_slice,
-                )?
-            {
+        if self.ordinary_backend() == Backend::Grpc && self.hixl_read_session().is_none() {
+            if let Some(data) = self.prefetched_read(grant, file, offset, size)? {
                 return Ok(data);
             }
-            let started = std::time::Instant::now();
-            let result = self.grpc_read(grant, file, offset, size);
-            if let Some(metrics) = &self.metrics {
-                metrics.observe("client", "read", started.elapsed());
-            }
-            return result.map_err(|error| error.0);
+            return self
+                .runtime
+                .block_on(self.timed_read(grant, file, offset, size))
+                .map_err(|error| error.0);
         }
         let mut out = vec![0; size];
         let read = RemoteFiles::read(self, grant, file, offset, &mut out)?;
@@ -1981,11 +2014,14 @@ impl RemoteFiles for OwnerPeerClient {
     }
 
     fn release(&self, grant: &RootGrant, file: RemoteFile) -> afs_error::Result<()> {
-        self.prefetched_reads
-            .lock()
-            .map_err(|_| protocol_error("OwnerFiles prefetch cache lock poisoned"))?
-            .entries
-            .remove(&file.handle);
+        {
+            let mut reads = self
+                .prefetched_reads
+                .lock()
+                .map_err(|_| protocol_error("OwnerFiles prefetch cache lock poisoned"))?;
+            reads.entries.remove(&file.handle);
+            reads.streams.remove(&file.handle);
+        }
         self.body_released(&file.handle);
         // All writes and explicit sync/flush calls have already received their
         // own result before this cleanup request. A FUSE RELEASE is not a

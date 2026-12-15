@@ -43,6 +43,9 @@ mod four_lane_wires;
 #[path = "tests/lane_writes.rs"]
 mod lane_writes;
 
+#[path = "tests/grpc_readahead.rs"]
+mod grpc_readahead;
+
 const SLOT: usize = 4096;
 const FILE_BYTES: usize = 50_000;
 
@@ -226,6 +229,7 @@ impl PeerAuthenticator for AllowPeer {
 /// Ordinary OwnerFiles RPCs over the same file as the HIXL service.
 struct FileHandler {
     source: Arc<MemorySource>,
+    ranges: StdMutex<Vec<(u64, u32)>>,
     grpc_reads: AtomicUsize,
     grpc_writes: AtomicUsize,
     opens: AtomicUsize,
@@ -296,6 +300,10 @@ impl OwnerFilesHandler for FileHandler {
 
     fn read(&self, peer: &str, request: OwnerReadRequest) -> afs_error::Result<OwnerReadReply> {
         assert_eq!(peer, "node-b");
+        self.ranges
+            .lock()
+            .unwrap()
+            .push((request.offset, request.length));
         self.grpc_reads.fetch_add(1, Ordering::SeqCst);
         let handle = request
             .handle
@@ -646,6 +654,7 @@ async fn fixture_with_runtime(
     let source = Arc::new(source);
     let handler = Arc::new(FileHandler {
         source: source.clone(),
+        ranges: StdMutex::default(),
         grpc_reads: AtomicUsize::new(0),
         grpc_writes: AtomicUsize::new(0),
         opens: AtomicUsize::new(0),

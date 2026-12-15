@@ -4989,6 +4989,27 @@ impl LocalOwnerFs {
         ))
     }
 
+    // A window hit makes no Home RPC. Reject known fences before serving
+    // bytes, without refreshing an old handle into a new Home or root.
+    fn check_remote_read(&self, grant: &RootGrant) -> Result<()> {
+        self.roots.check_control_session()?;
+        if let Some(current) = self
+            .remote_roots
+            .lock()
+            .map_err(|_| poisoned())?
+            .get(&grant.id)
+            && (current.grant.epoch != grant.epoch
+                || current.grant.home_session_id != grant.home_session_id
+                || current.grant.access_generation != grant.access_generation)
+        {
+            return Err(Error::coded(
+                afs_error::NODE_OWNER_STALE_HANDLE,
+                "OwnerFs read grant was superseded",
+            ));
+        }
+        Ok(())
+    }
+
     fn read(&self, handle: FileHandle, offset: u64, out: &mut [u8]) -> Result<usize> {
         let file = self.open_file_handle(handle)?;
         let _root_use = self.native_home_file_handle_guard(&file, RootRight::Read)?;
@@ -4998,7 +5019,10 @@ impl LocalOwnerFs {
             OpenFileHandle::Local(file) => {
                 file.handle.file.read_at(offset, out).map_err(Error::from)
             }
-            OpenFileHandle::Remote(file) => file.files.read(&file.grant, &file.handle, offset, out),
+            OpenFileHandle::Remote(file) => {
+                self.check_remote_read(&file.grant)?;
+                file.files.read(&file.grant, &file.handle, offset, out)
+            }
         }
     }
 
@@ -5026,6 +5050,7 @@ impl LocalOwnerFs {
                 Ok(out.into())
             }
             OpenFileHandle::Remote(file) => {
+                self.check_remote_read(&file.grant)?;
                 file.files
                     .read_reply(&file.grant, &file.handle, offset, size)
             }
@@ -13229,6 +13254,24 @@ mod tests {
             false,
             true,
         )
+    }
+
+    #[test]
+    fn grpc_readahead_cannot_serve_reads_after_control_session_loss() {
+        let (_temp, fs, ctx) = fixture();
+        let root_id = root::root_id_from_name(OsStr::new("job-42")).unwrap();
+        let remote = Arc::new(SlowRemoteFiles::new(root_id, Duration::ZERO));
+        let handle = insert_slow_remote_handle(&fs, remote, 1);
+        let local = fs.require_local().unwrap();
+        local.roots.invalidate_all();
+        assert_eq!(
+            local.read_reply(handle, 0, 1).unwrap_err().code(),
+            afs_error::NODE_OWNER_GRANT_UNAVAILABLE
+        );
+        assert_eq!(
+            fs.read(&ctx, handle, 0, &mut [0]).unwrap_err().code(),
+            afs_error::NODE_OWNER_GRANT_UNAVAILABLE
+        );
     }
 
     #[test]

@@ -334,6 +334,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_peer_connections` | 调优 | Node | `5` | 取值范围 `1..=16`。每个远端 Home 的 OwnerFiles 连接数上限，按需建连。同一 Home 的 workspace 共享连接，只有普通 gRPC 读请求轮询，写入和同步走主连接。CLI 参数为 `--ownerfs-peer-connections` |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
 | `ownerfs_peer_forward_o_direct` | 产品差异 | Home Node | `false` | 在 Home 节点的 `node.toml` 设置。默认只读远端句柄在 Home 以缓冲方式打开；设为 `true`（或启动时传 `--ownerfs-peer-forward-o-direct true`）恢复透传。可写句柄不受影响 |
+| `ownerfs_grpc_readahead` | 调优 | Access Node | `true` | 远端普通 gRPC 顺序预读。在 `node.toml` 设为 `false` 或启动时传 `--ownerfs-grpc-readahead false` 可关闭。小文件 OPEN 预取和 HIXL 策略不受影响 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
 | `ownerfs_adopt_on_startup` | 产品差异 | Node | `false` | 启动时把 OwnerFs 数据根下已存在的一级目录纳管为 workspace；隐藏项、`lost+found`、非 ASCII/非 UTF-8 名、挂载点与超长名跳过并告警；Meta tombstone 记录为已删除的 workspace 不纳管，其目录移入 trash 回收；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
 | `dfs_mount` | 产品差异 | Node | 无 | DFS FUSE 挂载点；不设则不挂载 |
@@ -1385,9 +1386,21 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 保留 gRPC 的只读 OPEN 预取。配置了 HIXL 适配器时，仅在启用 `ownerfs_snapshot_reads` 且 gRPC 是
 小文件的正文通道时允许预取。
 
+`grpc` 和未装配 HIXL 且直接选择 gRPC 的 `auto` 默认为远端只读普通文件启用顺序预读。
+已有 OPEN 全文预取的文件沿用原路径。其他文件首次按请求长度读，连续读的窗口目标依次为
+32 KiB、128 KiB、512 KiB、1 MiB。读过当前窗口的一半后才异步预取下一窗。
+跳读会丢弃当前窗口和下一窗，读写句柄、`O_DIRECT` 和截断打开不启用窗口。
+每进程最多 64 个在途或保留的窗口，额度用完按需读。句柄空闲 1 秒后会回收窗口，无需应用关闭文件。
+文件足够大且额度充足时，连续读 3 次 4 KiB，Access 共请求 36 KiB。第 5 次读完时恰好用掉
+32 KiB 窗口的一半，第 6 次读完才触发 128 KiB 预取。可对照 OwnerFiles 的 READ 次数、
+正文流量与 FUSE 读次数判断收益。
+
+窗口遵循 close-to-open。其他节点写入并关闭后，读端重新打开获取新内容。
+持续使用原句柄可能读到已预取的旧字节，后续窗口也可能读到新内容。该策略不提供文件版本快照。
+
 配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端均启用 `ownerfs_buffered_writes` 后才可协商缓冲写，读写授权分别校验。显式 HIXL 在远端可写或截断打开前确认写能力。协商失败时不发送 `Open`，文件保持原样。Create 和 `O_DIRECT` 打开返回不支持。HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
 
-同一客户端通过其他句柄写入或截断时，会按文件身份清理 gRPC OPEN 预取，即使当前没有 HIXL 适配器。
+同一客户端通过其他句柄写入或截断时，会按文件身份清理 gRPC OPEN 预取和顺序读窗口，即使当前没有 HIXL 适配器。
 若 OPEN 等待期间发生失效，客户端丢弃回复中的预取正文，后续读重新从 Home 取数。
 前台返回未知写后，客户端保留原票据和会话租约，继续查询 Home 的回执或围栏尚未执行的 Commit。
 后台预算取 2 秒和常规 I/O 超时的一半中较小的值，为等待同一会话的后续读取留出时间。
