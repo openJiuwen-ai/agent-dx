@@ -54,7 +54,8 @@ fn unselected_prepared_segment(dir: &Path, manifest: &Current) -> Result<Option<
             record_hash: hash,
         };
         if wal_name(base)? != name.as_ref()
-            || header(&mut file, manifest.identity, base)?
+            || header(&mut file, manifest.identity, base)
+                .map_err(|error| recovery_context(error, "prepared segment header"))?
                 != (Tail {
                     generation: 0,
                     tip: base,
