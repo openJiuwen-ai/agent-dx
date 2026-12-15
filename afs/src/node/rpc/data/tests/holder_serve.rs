@@ -567,6 +567,20 @@ fn histogram_value(registry: &afs_metrics::Registry, series: &str, label: &str) 
         .sum()
 }
 
+/// An in-flight Chunk that never arrives exhausts the requested wait.
+#[tokio::test(start_paused = true)]
+async fn h2_holder_times_out_at_the_requested_wait() {
+    let h = holder(30_000);
+    let _fetching = h.in_flight.begin(&h.absent.chunk.id);
+    let mut op = holder_op(0, &h.absent.chunk.id.0, 0, 4096, &grant("v", "l"));
+    op.wait_ms = 200;
+    let started = tokio::time::Instant::now();
+    not_ready(read(&h.service, holder_request(vec![op])).await);
+    // Tokio timers may round up to the next millisecond.
+    assert!((200..=201).contains(&started.elapsed().as_millis()));
+    assert_eq!(cache_event_count(&h.metrics, "holder_wait_timeout"), 1);
+}
+
 /// Absent and not in flight, or `wait_ms` 0: not ready at once.
 #[tokio::test]
 async fn h2_absent_chunk_is_not_ready_without_waiting() {
@@ -1194,11 +1208,14 @@ async fn serve(service: DfsChunksService) -> (String, tokio::task::JoinHandle<()
 /// the other one waits for it and reads its copy, the writer serves once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h2_p2_a_reader_waits_for_a_higher_ranked_holder() {
-    let pair = pair_read(|pool| pool.with_holder_wait_ms(200), Start::HigherFirst).await;
+    // Ordering is fixed by the gate, but the real gRPC fetch and cache
+    // publication still run inside the wait. Use the full holder budget.
+    let pair = pair_read(|pool| pool.with_holder_wait_ms(500), Start::HigherFirst).await;
     assert_eq!(pair.timeouts, 0, "{:?}", pair.elapsed);
     assert_eq!(pair.waited_at_lower, 0);
     assert!(pair.waited_at_higher >= 1, "{:?}", pair.elapsed);
     assert_eq!(pair.writer_reads, 1, "{:?}", pair.elapsed);
+    assert_eq!(pair.holder_bytes, PAIR_CHUNK_BYTES as u64);
 }
 
 /// P2: the lower-ranked reader starts first; the higher-ranked one never
@@ -1649,7 +1666,7 @@ async fn pair_read(
         );
         if matches!(start, Start::HigherFirst) && index == higher {
             // Release at the actual wait boundary. Polling the metric from
-            // the test task can consume the 200 ms budget on a busy worker.
+            // the test task can consume the wait budget on a busy worker.
             let writer = writer_reads.clone();
             holder.on(
                 crate::node::rpc::data::HolderTestPoint::Waiting,
