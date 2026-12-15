@@ -43,21 +43,8 @@ pub(super) fn profiles(
 }
 
 pub(super) fn verify_init(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
     let dir = bootstrap.runtime_dir().ok_or(Error::Conflict)?.join("init");
-    let binary = dir.join("adx-init");
-    if dir.canonicalize().map_err(super::unavailable)? != dir
-        || dir.read_dir().map_err(super::unavailable)?.count() != 1
-    {
-        return Err(Error::Invalid("invalid init tree".into()));
-    }
-    for path in [&dir, &binary] {
-        let info = path.symlink_metadata().map_err(super::unavailable)?;
-        if info.uid() != 0 || info.gid() != 0 || info.mode() & 0o7777 != 0o555 || info.is_symlink()
-        {
-            return Err(Error::Invalid("invalid init permissions".into()));
-        }
-    }
+    let (binary, _) = tree_binary(dir, &["adx-init"])?;
     binary_digest(&binary, std::env::consts::ARCH)?;
     Ok(())
 }
@@ -70,34 +57,40 @@ pub(crate) fn verify_execd(bootstrap: &adx_core::runtime_profile::Bootstrap) -> 
 pub(crate) fn measure_execd(
     bootstrap: &adx_core::runtime_profile::Bootstrap,
 ) -> Result<(String, std::fs::Metadata)> {
-    let (digest, info) = measure_binary(&execd_path(bootstrap)?, std::env::consts::ARCH)?;
+    let (path, _) = execd_file(bootstrap)?;
+    let (digest, info) = measure_binary(&path, std::env::consts::ARCH)?;
     if Some(digest.as_str()) != bootstrap.execd_digest() {
         return Err(Error::Invalid("Execd digest mismatch".into()));
     }
     Ok((digest, info))
 }
 
-pub(crate) fn execd_path(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<PathBuf> {
+pub(crate) fn execd_file(
+    bootstrap: &adx_core::runtime_profile::Bootstrap,
+) -> Result<(PathBuf, std::fs::Metadata)> {
+    tree_binary(
+        PathBuf::from(&bootstrap.root),
+        &["usr", "local", "bin", "adx-execd"],
+    )
+}
+
+fn tree_binary(mut path: PathBuf, components: &[&str]) -> Result<(PathBuf, std::fs::Metadata)> {
     use std::os::unix::fs::MetadataExt;
-    let mut path = PathBuf::from(&bootstrap.root);
-    let invalid = || Error::Invalid(format!("invalid Execd bind tree: {}", bootstrap.root));
+    let invalid = || Error::Invalid("invalid runtime bind tree".into());
     if path.canonicalize().map_err(|_| invalid())? != path {
         return Err(invalid());
     }
-    let verify = |path: &Path, directory: bool| {
+    let verify = |path: &Path| {
         let info = path.symlink_metadata().map_err(|_| invalid())?;
-        let expected_type = if directory {
-            info.is_dir()
-        } else {
-            info.is_file()
-        };
-        if !expected_type || info.uid() != 0 || info.gid() != 0 || info.mode() & 0o7777 != 0o555 {
+        if info.uid() != 0 || info.gid() != 0 || info.mode() & 0o7777 != 0o555 {
             return Err(invalid());
         }
-        Ok(())
+        Ok(info)
     };
-    for child in ["usr", "local", "bin", "adx-execd"] {
-        verify(&path, true)?;
+    for &child in components {
+        if !verify(&path)?.is_dir() {
+            return Err(invalid());
+        }
         let mut entries = path.read_dir().map_err(|_| invalid())?;
         let entry = entries.next().ok_or_else(invalid)?.map_err(|_| invalid())?;
         if entry.file_name() != child || entries.next().is_some() {
@@ -105,8 +98,11 @@ pub(crate) fn execd_path(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Re
         }
         path.push(child);
     }
-    verify(&path, false)?;
-    Ok(path)
+    let info = verify(&path)?;
+    if !info.is_file() {
+        return Err(invalid());
+    }
+    Ok((path, info))
 }
 
 pub(super) fn binary_digest(path: &Path, arch: &str) -> Result<String> {

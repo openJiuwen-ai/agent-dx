@@ -12,6 +12,7 @@ build = "build.rs"
 workspace = true
 
 [dependencies]
+hashlink = "0.12.2"
 im = { version = "15.1", default-features = false }
 adx-checkpoint-storage = { path = "../crates/checkpoint-storage" }
 adx-observability = { path = "../../crates/observability" }

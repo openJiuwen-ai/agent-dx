@@ -1,11 +1,13 @@
 //! Deployment-owned Execd trees. A checkpoint can select a digest, never a host path.
+use crate::sandboxd::recovery;
 use adx_checkpoint_storage::{
     cache::usage,
-    execd::{Policy, MAX_ELF},
+    execd::{Config, MAX_ELF},
     CheckpointAccess,
 };
 use adx_core::{runtime_profile::Bootstrap, Error, Result};
 use futures_util::future::{BoxFuture, FutureExt, WeakShared};
+use hashlink::LinkedHashMap;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -28,10 +30,8 @@ pub struct VerifiedTree {
 
 impl VerifiedTree {
     pub(crate) fn recheck(&self, bind: &Bootstrap) -> Result<String> {
-        let path = crate::sandboxd::recovery::execd_path(bind)?;
-        if Some(self.digest.as_str()) != bind.execd_digest()
-            || file_id(&path.metadata().map_err(io)?) != self.identity
-        {
+        let (_, info) = recovery::execd_file(bind)?;
+        if Some(self.digest.as_str()) != bind.execd_digest() || file_id(&info) != self.identity {
             return Err(invalid());
         }
         Ok(self.digest.clone())
@@ -44,7 +44,7 @@ type Flights = Mutex<BTreeMap<(String, String, bool), Flight>>;
 pub struct History {
     root: PathBuf,
     current: Bootstrap,
-    policy: Policy,
+    config: Config,
     flights: Flights,
     slots: Semaphore,
     #[cfg(test)]
@@ -54,34 +54,40 @@ pub struct History {
     snapshots: Mutex<BTreeMap<String, Arc<()>>>,
 }
 
+#[derive(Default, PartialEq)]
+enum Retention {
+    #[default]
+    Managed,
+    PendingInventory,
+    Protected,
+}
+
 #[derive(Default)]
 struct Entry {
     pin: Arc<()>,
     bytes: u64,
-    // Count all historical bytes. Only our own installations become evictable
-    // after reconciliation has accounted for the previous process's mounts.
-    awaiting_inventory: bool,
-    last_use: Option<Instant>,
-    protected: bool,
+    retention: Retention,
     evicting: bool,
-    last_sweep: Option<Instant>,
-    receipts: BTreeMap<(String, u64), (Instant, VerifiedTree)>,
+    last_use: Option<Instant>,
+    receipts: LinkedHashMap<(String, u64), (Instant, VerifiedTree)>,
 }
 
 impl Entry {
+    fn unpinned(&self) -> bool {
+        self.retention == Retention::Managed && Arc::strong_count(&self.pin) == 1
+    }
+
     fn eligible_use(&self, now: Instant) -> Option<Instant> {
         self.last_use.filter(|at| {
             self.bytes > 0
-                && Arc::strong_count(&self.pin) == 1
-                && !self.protected
-                && !self.awaiting_inventory
                 && !self.evicting
+                && self.unpinned()
                 && now.duration_since(*at) >= PREPARATION_TTL
         })
     }
 }
 
-type Cache = Arc<Mutex<BTreeMap<String, Entry>>>;
+type Cache = Mutex<BTreeMap<String, Entry>>;
 
 fn quarantine(root: &Path, cache: &Cache, victim: &str) -> Result<PathBuf> {
     let quarantine = root
@@ -95,10 +101,14 @@ fn quarantine(root: &Path, cache: &Cache, victim: &str) -> Result<PathBuf> {
     let mut entries = cache.lock().map_err(io)?;
     let entry = entries.get_mut(victim).ok_or_else(invalid)?;
     entry.evicting = false;
-    if moved.is_ok() {
-        entry.bytes = 0;
-    }
     moved.map_err(io)?;
+    entry.bytes = 0;
+    // A new controller may have pinned this digest while rename ran unlocked.
+    if entry.unpinned() {
+        let retired = entries.remove(victim);
+        drop(entries);
+        drop(retired);
+    }
     Ok(quarantine)
 }
 
@@ -112,10 +122,9 @@ fn cache_install(
     data: &[u8],
 ) -> Result<Option<VerifiedTree>> {
     let size = data.len() as u64;
-    if size > budget {
-        return Err(io("artifact exceeds cache budget"));
-    }
-    let limit = budget - size;
+    let limit = budget
+        .checked_sub(size)
+        .ok_or_else(|| io("artifact exceeds cache budget"))?;
     let mut goal = limit;
     loop {
         let victim = {
@@ -142,12 +151,8 @@ fn cache_install(
     }
     let result = install(root, digest, data);
     if result.is_err() {
-        cache
-            .lock()
-            .map_err(io)?
-            .entry(digest.into())
-            .or_default()
-            .bytes = 0;
+        let mut entries = cache.lock().map_err(io)?;
+        entries.get_mut(digest).ok_or_else(invalid)?.bytes = 0;
     }
     result
 }
@@ -181,21 +186,23 @@ fn inventory(root: &Path, current: &str) -> Result<Cache> {
         };
         trusted(&entry.path(), true)?;
         let elf = entry.path().join("usr/local/bin/adx-execd");
-        trusted(&elf, false)?;
-        let info = elf.metadata().map_err(io)?;
+        let info = trusted(&elf, false)?;
         let owned = read_file(&marker(root, id), 128).is_ok_and(|s| s == file_id(&info).as_bytes());
         entries.insert(
             id.into(),
             Entry {
                 bytes: info.len(),
-                protected: !owned,
-                awaiting_inventory: true,
+                retention: if owned {
+                    Retention::PendingInventory
+                } else {
+                    Retention::Protected
+                },
                 last_use: Some(Instant::now()),
                 ..Default::default()
             },
         );
     }
-    Ok(Arc::new(Mutex::new(entries)))
+    Ok(Mutex::new(entries))
 }
 
 fn io(e: impl std::fmt::Display) -> Error {
@@ -205,7 +212,7 @@ fn invalid() -> Error {
     Error::Invalid("invalid deployment Execd history or bind identity".into())
 }
 
-fn trusted(path: &Path, dir: bool) -> Result<()> {
+fn trusted(path: &Path, dir: bool) -> Result<fs::Metadata> {
     let m = path.symlink_metadata().map_err(io)?;
     if m.uid() != 0
         || m.mode() & 0o022 != 0
@@ -214,7 +221,7 @@ fn trusted(path: &Path, dir: bool) -> Result<()> {
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(m)
 }
 
 fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -234,19 +241,18 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
 impl History {
     pub(crate) fn open(bind: &Bootstrap) -> Result<Option<Arc<Self>>> {
         let root = bind.runtime_dir().ok_or_else(invalid)?;
-        let config = root.join("execd-history.json");
-        if !config.try_exists().map_err(io)? {
+        let path = root.join("execd-history.json");
+        if !path.try_exists().map_err(io)? {
             return Ok(None);
         }
         trusted(root, true)?;
         trusted(&root.join("execd"), true)?;
-        let policy = Policy::parse(&read_file(&config, 65536)?)?;
+        let config = Config::parse(&read_file(&path, 65536)?)?;
         let digest = bind.execd_digest().ok_or_else(invalid)?;
-        policy.check(digest)?;
         Ok(Some(Arc::new(Self {
             root: root.to_owned(),
             current: bind.clone(),
-            policy,
+            config,
             flights: Mutex::default(),
             slots: Semaphore::new(2),
             #[cfg(test)]
@@ -257,7 +263,9 @@ impl History {
     }
 
     pub(crate) fn bind(&self, digest: &str) -> Result<Bootstrap> {
-        self.policy.check(digest)?;
+        if !adx_core::checkpoint::is_sha256(digest) {
+            return Err(invalid());
+        }
         let mut bind = self.current.clone();
         bind.root = self.root.join("execd").join(digest).display().to_string();
         Ok(bind)
@@ -269,7 +277,6 @@ impl History {
 
     pub(crate) fn validate<'a>(&self, bind: &'a Bootstrap) -> Result<&'a str> {
         let digest = bind.execd_digest().ok_or_else(invalid)?;
-        self.policy.check(digest)?;
         if self.root.join("execd").join(digest) != Path::new(&bind.root) {
             return Err(invalid());
         }
@@ -277,14 +284,19 @@ impl History {
     }
 
     pub(crate) fn pin(&self, bind: &Bootstrap) -> Option<Arc<()>> {
-        let digest = bind.execd_digest()?;
+        self.pin_digest(bind.execd_digest()?).0
+    }
+
+    // Preserve a controller's pin across a concurrent eviction. Preparation
+    // must retry after the old tree and marker have both been retired.
+    fn pin_digest(&self, digest: &str) -> (Option<Arc<()>>, bool) {
         if Some(digest) == self.current.execd_digest() {
-            return None;
+            return (None, false);
         }
         let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entries.entry(digest.into()).or_default();
         entry.last_use = Some(Instant::now());
-        Some(entry.pin.clone())
+        (Some(entry.pin.clone()), entry.evicting)
     }
 
     pub(crate) fn prepared_until(
@@ -294,24 +306,24 @@ impl History {
         tree: VerifiedTree,
     ) -> Result<u64> {
         let expiry = adx_checkpoint_storage::now()? + PREPARATION_TTL.as_secs();
-        let now = Instant::now();
         let mut entries = self.cache.lock().map_err(io)?;
         let entry = entries.entry(tree.digest.clone()).or_default();
+        let now = Instant::now();
         entry.last_use = Some(now);
-        if entry
-            .last_sweep
-            .is_none_or(|at| now.duration_since(at) >= PREPARATION_TTL)
-        {
-            entry.receipts.retain(|_, (until, _)| *until > now);
-            entry.last_sweep = Some(now);
+        let receipts = &mut entry.receipts;
+        // Fixed TTL preserves insertion order. Drain faster than we insert
+        // without scanning every environment while holding the cache lock.
+        for _ in 0..2 {
+            if receipts.front().is_none_or(|(_, (until, _))| *until > now) {
+                break;
+            }
+            receipts.pop_front();
         }
-        entry
-            .receipts
-            .insert((id.into(), generation), (now + PREPARATION_TTL, tree));
+        receipts.insert((id.into(), generation), (now + PREPARATION_TTL, tree));
         Ok(expiry)
     }
 
-    pub(crate) fn take_receipt(
+    fn take_receipt(
         &self,
         digest: &str,
         assignment: &adx_core::Assignment,
@@ -326,45 +338,32 @@ impl History {
 
     pub(crate) fn retain_uncertain(&self, bind: &Bootstrap) -> Result<()> {
         let digest = self.validate(bind)?;
-        self.cache
-            .lock()
-            .map_err(io)?
-            .entry(digest.into())
-            .or_default()
-            .protected = true;
+        let mut entries = self.cache.lock().map_err(io)?;
+        entries.entry(digest.into()).or_default().retention = Retention::Protected;
         Ok(())
     }
 
     pub(crate) fn retain_snapshot(&self, snapshot: &adx_core::snapshots::Snapshot) {
-        if snapshot.artifact.storage == "local" {
-            if let Some(pin) = snapshot
-                .template
-                .execd_bind()
-                .and_then(|bind| self.pin(bind))
-            {
-                self.snapshots
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(snapshot.artifact.location.clone(), pin);
-            }
+        if snapshot.artifact.storage != "local" {
+            return;
+        }
+        if let Some(pin) = snapshot.template.execd_bind().and_then(|b| self.pin(b)) {
+            let mut snapshots = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            snapshots.insert(snapshot.artifact.location.clone(), pin);
         }
     }
 
     pub(crate) fn release_snapshot(&self, location: &str) {
-        self.snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(location);
+        let mut snapshots = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        snapshots.remove(location);
     }
 
     pub(crate) fn inventory_ready(&self) {
-        for entry in self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values_mut()
-        {
-            entry.awaiting_inventory = false;
+        let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in entries.values_mut() {
+            if entry.retention == Retention::PendingInventory {
+                entry.retention = Retention::Managed;
+            }
         }
     }
 
@@ -372,7 +371,7 @@ impl History {
         let bind = bind.clone();
         tokio::task::spawn_blocking(move || {
             // Record the file we hashed. The restore rechecks its identity at use.
-            let (digest, info) = crate::sandboxd::recovery::measure_execd(&bind)?;
+            let (digest, info) = recovery::measure_execd(&bind)?;
             Ok(VerifiedTree {
                 digest,
                 identity: file_id(&info),
@@ -433,10 +432,9 @@ impl History {
             if let Some(f) = tasks.get(&key).and_then(WeakShared::upgrade) {
                 f
             } else {
-                let history = self.clone();
-                let bind = bind.clone();
-                let store = store.cloned();
-                let f = async move { history.prepare_once(store, &bind, restore).await }
+                let f = self
+                    .clone()
+                    .prepare_once(store.cloned(), bind.clone(), restore)
                     .boxed()
                     .shared();
                 tasks.insert(key, f.downgrade().ok_or_else(invalid)?);
@@ -447,20 +445,14 @@ impl History {
     }
 
     async fn prepare_once(
-        &self,
+        self: Arc<Self>,
         store: Option<Arc<dyn CheckpointAccess>>,
-        bind: &Bootstrap,
+        bind: Bootstrap,
         restore: bool,
     ) -> Result<Option<VerifiedTree>> {
         let digest = bind.execd_digest().ok_or_else(invalid)?;
-        let pin = self.pin(bind);
-        if self
-            .cache
-            .lock()
-            .map_err(io)?
-            .get(digest)
-            .is_some_and(|e| e.evicting)
-        {
+        let (pin, evicting) = self.pin_digest(digest);
+        if evicting {
             return Err(io("Execd cache entry being removed"));
         }
         let _permit = self.slots.acquire().await.map_err(io)?;
@@ -468,7 +460,7 @@ impl History {
         self.operations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if restore && (store.is_none() || tokio::fs::try_exists(&bind.root).await.map_err(io)?) {
-            return Self::measure(bind).await.map(Some);
+            return Self::measure(&bind).await.map(Some);
         }
         // A filesystem store checks the mount and namespace before use.
         let store = store.ok_or_else(invalid)?;
@@ -476,25 +468,24 @@ impl History {
             .await
             .map_err(io)??;
         if restore {
-            let data = store.read(&self.policy, digest).await?;
-            let root = self.root.clone();
-            let cache = self.cache.clone();
+            let data = store.read(&self.config, digest).await?;
+            let history = self.clone();
             let key = digest.to_owned();
-            let budget = self.policy.cache_bytes;
+            let budget = self.config.cache_bytes;
             let installed = tokio::task::spawn_blocking(move || {
                 let _pin = pin;
-                cache_install(&root, &cache, budget, &key, &data)
+                cache_install(&history.root, &history.cache, budget, &key, &data)
             })
             .await
             .map_err(io)??;
             match installed {
                 Some(proof) => Ok(Some(proof)),
-                None => Self::measure(bind).await.map(Some),
+                None => Self::measure(&bind).await.map(Some),
             }
         } else {
             let elf = Path::new(&bind.root).join("usr/local/bin/adx-execd");
             let size = tokio::fs::metadata(&elf).await.map_err(io)?.len() as usize;
-            if store.present(&self.policy, digest, size).await? {
+            if store.present(&self.config, digest, size).await? {
                 return Ok(None);
             }
             let bind = bind.clone();
@@ -502,7 +493,7 @@ impl History {
             // identity during capture instead of reading and hashing the ELF again.
             let (bytes, identity) = tokio::task::spawn_blocking(move || {
                 let mut bytes = Vec::with_capacity(size.min(MAX_ELF));
-                let file = File::open(crate::sandboxd::recovery::execd_path(&bind)?).map_err(io)?;
+                let file = File::open(recovery::execd_file(&bind)?.0).map_err(io)?;
                 let identity = file_id(&file.metadata().map_err(io)?);
                 file.take(MAX_ELF as u64 + 1)
                     .read_to_end(&mut bytes)
@@ -512,7 +503,7 @@ impl History {
             })
             .await
             .map_err(io)??;
-            store.create(&self.policy, digest, bytes).await?;
+            store.create(&self.config, digest, bytes).await?;
             Ok(Some(VerifiedTree {
                 digest: digest.into(),
                 identity,
@@ -596,11 +587,25 @@ mod tests {
             .evicting = true;
         let old = quarantine(root, &cache, &id).unwrap();
         // Interleave a new install as soon as the digest is available again.
-        assert!(!cache.lock().unwrap()[&id].evicting);
+        assert!(!cache.lock().unwrap().contains_key(&id));
         fs::create_dir(&tree).unwrap();
         write_private(&marker, b"new", 0o444).unwrap();
         fs::remove_dir_all(old).unwrap();
         assert_eq!(fs::read(marker).unwrap(), b"new");
+
+        // A pin acquired between victim selection and rename follows the reinstall.
+        let entry = Entry {
+            evicting: true,
+            bytes: 3,
+            ..Default::default()
+        };
+        let pin = entry.pin.clone();
+        cache.lock().unwrap().insert(id.clone(), entry);
+        quarantine(root, &cache, &id).unwrap();
+        let entries = cache.lock().unwrap();
+        assert!(Arc::ptr_eq(&pin, &entries[&id].pin));
+        assert!(!entries[&id].evicting);
+        assert_eq!(entries[&id].bytes, 0);
     }
 
     #[tokio::test]
@@ -627,17 +632,20 @@ mod tests {
         let target = History::open(&b).unwrap().unwrap();
         let cold = target.bind(digest).unwrap();
         assert!(target.validate(&a).is_err());
-        let store: Arc<dyn CheckpointAccess> = Arc::new(
-            ObjectCheckpointStore::new_scoped(
-                "remote".into(),
-                "scope".into(),
-                Arc::new(InMemory::new()),
-                "checkpoints".into(),
-                root.join("store"),
-                1 << 20,
+        let backend = |scope: &str| -> Arc<dyn CheckpointAccess> {
+            Arc::new(
+                ObjectCheckpointStore::new_scoped(
+                    "remote".into(),
+                    scope.into(),
+                    Arc::new(InMemory::new()),
+                    "checkpoints".into(),
+                    root.join(scope),
+                    1 << 20,
+                )
+                .unwrap(),
             )
-            .unwrap(),
-        );
+        };
+        let store = backend("scope");
         assert!(target.prepare(Some(&store), &cold, true).await.is_err());
         let upload = source
             .prepare(Some(&store), &a, false)
@@ -660,9 +668,9 @@ mod tests {
             target.operations.load(std::sync::atomic::Ordering::Relaxed),
             2
         );
-        let assignment = adx_core::Assignment {
+        let mut assignment = adx_core::Assignment {
             environment_id: "env".into(),
-            generation: 9,
+            generation: 0,
             node_id: "target".into(),
             shard_id: 0,
             devices: vec![],
@@ -672,29 +680,28 @@ mod tests {
                 .prepared_until("env", i as u64, result.unwrap().unwrap())
                 .unwrap();
         }
+        // An expired receipt is never consumed, even before the next preparation.
+        {
+            let mut entries = target.cache.lock().unwrap();
+            let receipts = &mut entries.get_mut(digest).unwrap().receipts;
+            for generation in [0, 1] {
+                receipts.get_mut(&("env".into(), generation)).unwrap().0 = Instant::now();
+            }
+        }
+        assert!(target.take_receipt(digest, &assignment).is_none());
+        assignment.generation = 9;
         let proof = target.take_receipt(digest, &assignment).unwrap();
+        target.prepared_until("env", 100, proof.clone()).unwrap();
+        assert_eq!(target.cache.lock().unwrap()[digest].receipts.len(), 98);
         assert!(target.take_receipt(digest, &assignment).is_none());
         assert_eq!(proof.recheck(&cold).unwrap(), digest);
         assert!(proof.recheck(&b).is_err());
+        assert_eq!(recovery::verify_execd(&cold).unwrap(), digest);
         assert_eq!(
-            crate::sandboxd::recovery::verify_execd(&cold).unwrap(),
-            digest
-        );
-        assert_eq!(
-            crate::sandboxd::recovery::verify_execd(&b).unwrap(),
+            recovery::verify_execd(&b).unwrap(),
             b.execd_digest().unwrap()
         );
-        let second: Arc<dyn CheckpointAccess> = Arc::new(
-            ObjectCheckpointStore::new_scoped(
-                "remote".into(),
-                "other".into(),
-                Arc::new(InMemory::new()),
-                "checkpoints".into(),
-                root.join("second"),
-                1 << 20,
-            )
-            .unwrap(),
-        );
+        let second = backend("other");
         target.prepare(Some(&second), &cold, false).await.unwrap();
         let c = History::open(&fixture("C")).unwrap().unwrap();
         let next = c.bind(digest).unwrap();
@@ -706,10 +713,7 @@ mod tests {
         drop(leader);
         waiter.await.unwrap();
         assert_eq!(c.operations.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert_eq!(
-            crate::sandboxd::recovery::verify_execd(&next).unwrap(),
-            digest
-        );
+        assert_eq!(recovery::verify_execd(&next).unwrap(), digest);
         let elf = Path::new(&cold.root).join("usr/local/bin/adx-execd");
         let replacement = elf.with_extension("replacement");
         fs::copy(&elf, &replacement).unwrap();
@@ -725,7 +729,7 @@ mod tests {
         let data = store
             .execd_store()
             .unwrap()
-            .read(&source.policy, digest)
+            .read(&source.config, digest)
             .await
             .unwrap();
         let size = data.len() as u64;
@@ -735,7 +739,7 @@ mod tests {
         assert!(cache_install(&restarted.root, &restarted.cache, budget, key, &data).is_err());
         restarted.inventory_ready();
         let previous = restarted.cache.lock().unwrap();
-        assert!(!previous[digest].protected && !previous[digest].awaiting_inventory);
+        assert!(previous[digest].retention == Retention::Managed);
         assert_eq!(previous[digest].bytes, size);
         drop(previous);
         let pin = c.pin(&next);
@@ -768,9 +772,6 @@ mod tests {
         let data = fs::read(root.join("B.elf")).unwrap();
         cache_install(&c.root, &c.cache, budget, key, &data).unwrap();
         assert!(!Path::new(&next.root).exists());
-        assert_eq!(
-            crate::sandboxd::recovery::verify_execd(&c.bind(key).unwrap()).unwrap(),
-            key
-        );
+        assert_eq!(recovery::verify_execd(&c.bind(key).unwrap()).unwrap(), key);
     }
 }
