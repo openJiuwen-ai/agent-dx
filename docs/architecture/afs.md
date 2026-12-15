@@ -495,7 +495,7 @@ Auto 写在发送 `PrepareWriteHixl` 或复用已授予的写槽之前，按本�
 Writer 以 `PrepareWriteHixl` 申请 Home 的注册目标槽，绑定授权、句柄、偏移、长度、写选项及正文摘要。写摘要沿用会话协商的槽校验算法：优先 CRC32C（4 字节小端），否则使用 BLAKE3。Writer 和 Home 分别校验传输前后的有效字节；请求重放指纹只覆盖控制消息。
 Writer 向槽提交 native `WRITE`，确认设备完成后以同一票据调用 `CommitWriteHixl`。Home 复验写授权、内容并执行文件写入，按实际 `written` 返回结果。
 读端未收到窗口或目录批量 Prepare 的回包时，可用本地会话、`read_id` 和代次报告 `NotSubmitted`。Home 回收已发布的槽，并拒绝同 ID 的迟到 Prepare。
-Commit 重试复用原会话及 `write_id`。设备 WRITE 完成后，Writer 用剩余期限的一半重试 Commit，余下时间用于向 Home 查询同一票据的结果。Home 可回放已有回执（包括实际短写字节数），或封住尚未执行的 Commit 并回收槽。恢复请求本身不执行文件写入。无法取得确定回执时，应用仍得到写结果未知。关闭文件时，写槽清理跳过忙碌会话，等待总计最多 100 ms，并受请求超时配置约束。空闲回收继续处理剩余窗口。本节点按 Home 和文件身份停用可复用的读数据，包括批量切片与 Open 预取；同一读句柄在 Home 延迟写入完成后能看到新字节。设备结果未知时隔离槽位。持久化仍由文件 `Fsync` 契约处理。
+Commit 重试复用原会话及 `write_id`。设备 WRITE 完成后，Writer 用剩余期限的一半重试 Commit，余下时间用于向 Home 查询同一票据的结果。Home 可回放已有回执（包括实际短写字节数），或封住尚未执行的 Commit 并回收槽。恢复请求本身不执行文件写入。无法取得确定回执时，应用仍得到写结果未知。关闭文件时，写槽清理跳过忙碌会话，等待总计最多 100 ms，并受请求超时配置约束。空闲回收继续处理剩余窗口。本节点按 Home 会话和文件身份停用可复用的读数据，包括批量切片与 Open 预取；同一读句柄在 Home 延迟写入完成后能看到新字节。设备结果未知时隔离槽位。持久化仍由文件 `Fsync` 契约处理。
 
 DFS 的 `ChunkTransfer` 和 `ReplicaDataPlane` 继续接入 gRPC/RDMA。
 
@@ -567,7 +567,7 @@ Bao sidecar、Peer cache 条目与目录标记、外部对象 key 前缀、Owner
   停机升级后所有 Node 都是新 session，旧记录不会再被重放比对。
 - **未上线不做兼容**：旧格式直接拒绝，不提供迁移或旧版本识别分支。
 - **协议**：`RegisterNodeRequest.protocol_version` 是集群线协议代际（Node↔Meta 注册、Node↔Node service
-  布局），当前为 13（5 为 `ReadDir` 分页，6 为降级写策略，7 为代理同步回执携带代理句柄的已提交版本，8 为元数据复合操作：setattr 可不带客户端 revision、create 并入首个写代引用、复合打开，9 为 OwnerFs Workspace API RPCs，10 为 workspace 准备携带调用者身份、请求内 `uid`/`gid` 仅 root 可作为不同属主，11 为 workspace 删除 tombstone：`ListOwnerRoots` 返回 tombstone、新增 `MarkRootTombstonesIsolated` 与 `ClearRootTombstones`，同时覆盖 Node 间新增的 `OwnerControl.WorkspaceOutletLayouts`，12 为 DFS 版本持有者：共享读者登记、持有者授权与 `ReadRanges` 的持有者形态，13 为 OwnerFS workspace 磁盘硬配额：Node 间新增 `OwnerControl.WorkspaceQuota` 配额查询与 `OwnerControl.WorkspaceQuotaUpdate` 动态调额转发，Meta 侧新增 `OwnerRoots.UpdateRootQuota` 调额持久化），定义在 `afs_protocol::CLUSTER_PROTOCOL_VERSION`；由 Node 填当前版本，Meta 在读写任何状态前校验，
+  布局），当前为 14（5 为 `ReadDir` 分页，6 为降级写策略，7 为代理同步回执携带代理句柄的已提交版本，8 为元数据复合操作：setattr 可不带客户端 revision、create 并入首个写代引用、复合打开，9 为 OwnerFs Workspace API RPCs，10 为 workspace 准备携带调用者身份、请求内 `uid`/`gid` 仅 root 可作为不同属主，11 为 workspace 删除 tombstone：`ListOwnerRoots` 返回 tombstone、新增 `MarkRootTombstonesIsolated` 与 `ClearRootTombstones`，同时覆盖 Node 间新增的 `OwnerControl.WorkspaceOutletLayouts`，12 为 DFS 版本持有者：共享读者登记、持有者授权与 `ReadRanges` 的持有者形态，13 为 OwnerFS workspace 磁盘硬配额：Node 间新增 `OwnerControl.WorkspaceQuota` 配额查询与 `OwnerControl.WorkspaceQuotaUpdate` 动态调额转发，Meta 侧新增 `OwnerRoots.UpdateRootQuota` 调额持久化，14 为 OwnerFs 同一 Home 的区间复制 `OwnerFiles.CopyFileRange`），定义在 `afs_protocol::CLUSTER_PROTOCOL_VERSION`；由 Node 填当前版本，Meta 在读写任何状态前校验，
   不符（含缺省 0）返回 `META_NODE_PROTOCOL_VERSION`（`0x03050001`，FailedPrecondition）且不登记会话，
   Node 初始注册不重试该错误。DFS 与 OwnerFs Node 走同一注册路径。Node↔Node 通道本身不握手，
   依赖经 Meta 准入的同版本部署，service 布局或节点间消息语义变化必须升代际；RDMA 握手版本沿用 `NODE_RDMA_HANDSHAKE_VERSION`。
@@ -1185,6 +1185,29 @@ DFS的版本复用与read-ahead设置不覆盖OwnerFs策略。read-ahead是向�
 图为逻辑时序，root/Home 查询按需发生，不承诺每次读写的固定 RPC 数。
 bind 与远端访问共享底层文件，新打开的可见性及权限仍需按支持范围验证；
 图示不承诺已有 FD/mmap 即时撤权或跨节点锁一致性。
+
+应用通过 FUSE 调用 `copy_file_range` 时，Access 检查两个打开句柄是否属于同一远端 Home 会话。
+符合条件时，Access 通过目标文件的 OwnerFiles 客户端发送一次 `CopyFileRange`，携带两组根授权、
+句柄和偏移量，以及本次复制长度。Home 分别校验源读、目标写权限及句柄绑定，使用已打开的
+文件描述符执行一次 Linux `copy_file_range`，不按路径重开。两个工作区可以不同。
+每次最多复制 16 MiB，调用方从短复制结束处继续。Home 必须显式返回实际字节数 `copied`，
+到达文件末尾也要发送 0。字段缺失或超过请求长度时，Access 将写入结果标记为未知。
+复制阶段不传文件正文，小文件在 OPEN 时可能已有预读。
+
+跨 Home 返回 `EXDEV`，本地句柄参与或 Home 不支持时返回 `EOPNOTSUPP`，允许内核按请求回退。
+同一 Home 的过期会话返回 `ESTALE`。对普通缓冲写句柄，Home 在上次同步后累计复制达到
+128 MiB 时执行一次 `fdatasync`，减少关闭时集中刷盘导致的 RPC 超时。剩余数据沿用原有的
+flush 和 fsync 语义。`O_SYNC`、`O_DSYNC` 仍按每次成功写入同步。
+
+同一 Access 内，连接同一 Home 进程会话的客户端共享读缓存的失效状态。复制或普通写入
+成功修改文件后，按文件身份使已有句柄的预读和 HIXL 窗口、批量切片失效。写入期间仍在
+等待回复的 OPEN 不再保存写入前的预读数据。这个机制只覆盖本 Access 发起的修改。
+
+Home 复制源文件描述符失败时，返回 `NODE_OWNER_WRITE_NOT_EXECUTED_IO`。本次复制未执行，
+资源恢复后可继续使用原目标句柄。复制结果未知时返回 `NODE_OWNER_WRITE_UNKNOWN`，禁止重放，
+目标句柄后续写入、flush 和 fsync 返回错误。此时 Access 还会停用该文件的可复用读缓存，
+包括重新打开的句柄，避免 Home 延迟完成复制后仍读到旧数据。Access 中断时，Home 可能继续
+完成已派发的区间。此前已复制的区间不会自动回滚。
 
 workspace 创建按原始 mkdir 调用者授权：非 Home 入口通过 OwnerFiles `PrepareOwnerRoot`
 把调用者及其 umask、附加组转给 Home，Home 在挂载根上重做与本地 FUSE mkdir 相同的

@@ -15,13 +15,17 @@ impl OwnerPeerClient {
         reader: Arc<owner_hixl::OwnerHixlReader>,
         home_node_id: String,
     ) -> Self {
-        self.read_session = Some(owner_hixl::OwnerReadSession::new(reader, home_node_id));
+        self.uncertain = reader.uncertain_files.clone();
+        self.read_session = Some(Arc::new(owner_hixl::OwnerReadSession::new(
+            reader,
+            home_node_id,
+        )));
         self
     }
 
     pub(super) fn hixl_read_session(&self) -> Option<&owner_hixl::OwnerReadSession> {
         self.read_session
-            .as_ref()
+            .as_deref()
             .filter(|_| select(self.data_mode, true, false) == Backend::Hixl)
     }
 
