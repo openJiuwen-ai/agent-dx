@@ -2863,7 +2863,12 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         volumes::{AccessMode, StorageDomain, VolumeRef, VolumeSource, VolumeSpec},
     };
     let redis = common::Redis::new().await;
-    let session = redis.store().await.begin(1).await.unwrap();
+    let proxy = redis_proxy::Proxy::new(&redis.url).await;
+    let store =
+        adx_coordinator::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(2))
+            .await
+            .unwrap();
+    let session = store.begin(1).await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let relative = directory
         .path()
@@ -2999,6 +3004,9 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         .into_inner()
         .record
         .unwrap();
+    // The volume lookup for sleep follows the initial resume admission reads.
+    // Start observing retries only once Redis has answered that lookup.
+    proxy.hold_matching_response(br#"["environment:sleep"]"#);
     let mut waking_client = client.clone();
     let mut waking = tokio::spawn(async move {
         waking_client
@@ -3011,10 +3019,25 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
             })
             .await
     });
+    tokio::time::timeout(Duration::from_secs(5), proxy.gate.reached.notified())
+        .await
+        .expect("resume must reach the volume lookup");
+    proxy.gate.commands.lock().unwrap().clear();
+    proxy.release();
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut waking)
             .await
             .is_err()
+    );
+    assert!(
+        !proxy
+            .gate
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| command.as_slice() == b"HMGET"),
+        "volume wait reread Redis"
     );
     let waiting = session.get("sleep").await.unwrap();
     assert!(!waiting.resume.as_ref().unwrap().local_rejected);

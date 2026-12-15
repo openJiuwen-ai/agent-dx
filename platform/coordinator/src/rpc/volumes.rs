@@ -37,17 +37,23 @@ impl State {
         for uid in released {
             if let Some(waiters) = self.volume_waiters.remove(&uid) {
                 for id in waiters {
-                    if let Some(mut placement) = self.scheduler.volume_placement.get(&id).cloned() {
-                        if placement.waiting_for.as_deref() == Some(&uid) {
-                            placement.waiting_for = None;
-                            self.scheduler.set_volume_placement(&id, placement);
-                            changed = true;
-                        }
-                    }
+                    changed |= self.clear_volume_wait(&id, &uid);
                 }
             }
         }
         Ok(changed)
+    }
+
+    fn clear_volume_wait(&mut self, id: &str, uid: &str) -> bool {
+        let Some(mut placement) = self.scheduler.volume_placement.get(id).cloned() else {
+            return false;
+        };
+        if placement.waiting_for.as_deref() != Some(uid) {
+            return false;
+        }
+        placement.waiting_for = None;
+        self.scheduler.set_volume_placement(id, placement);
+        true
     }
 
     pub(super) fn forget_volume_waiter(&mut self, id: &str) {
@@ -150,6 +156,9 @@ impl CoordinatorRpc {
         if evidence.environment.is_none() {
             session.pin_volumes(spec).await?;
         }
+        // Capture the publication cursor before Redis I/O. The watcher may
+        // process a release before we can register the waiter under State.
+        let mut changes = session.committed_changes();
         let records = session.resolve_volumes(spec).await?;
         let mut state = self.0.state.lock().await;
         evidence.validate(&state)?;
@@ -160,7 +169,7 @@ impl CoordinatorRpc {
         // from the current authenticated inventory, never the pre-I/O topology.
         let domains = self.volume_domains(&state)?;
         let mut storage_domains = BTreeSet::new();
-        let mut waiting_for = None;
+        let mut occupied = None;
         for record in records {
             let adx_core::volumes::VolumeSource::Directory { storage_domain, .. } =
                 &record.volume.spec.source;
@@ -172,10 +181,11 @@ impl CoordinatorRpc {
             }
             storage_domains.insert(storage_domain.clone());
             if record.occupancy.is_some() {
-                waiting_for = Some(record.volume.uid);
+                occupied = Some(record);
             }
         }
         let nodes = accessible_nodes(&storage_domains, &domains)?;
+        let waiting_for = occupied.as_ref().map(|record| record.volume.uid.clone());
         if let Some(uid) = &waiting_for {
             state
                 .volume_waiters
@@ -191,6 +201,26 @@ impl CoordinatorRpc {
                 waiting_for,
             },
         );
+        // The watcher now covers later releases. Scan earlier publications
+        // outside State so unrelated changes cannot block other requests.
+        drop(state);
+        let (id, uid) = match occupied {
+            Some(record) if record.changed_during_lookup(&mut changes)? => {
+                (record.volume.spec.id, record.volume.uid)
+            }
+            _ => return Ok(evidence),
+        };
+        let current = session.get_volume(&spec.tenant_id, &id).await?;
+        let mut state = self.0.state.lock().await;
+        evidence.validate(&state)?;
+        if current.volume.uid != uid {
+            return Err(Error::Conflict);
+        }
+        // A late busy result must never reinstall a cleared waiter.
+        if current.occupancy.is_none() && state.clear_volume_wait(&spec.id, &uid) {
+            state.forget_volume_waiter(&spec.id);
+            self.0.changed.notify_waiters();
+        }
         Ok(evidence)
     }
 
