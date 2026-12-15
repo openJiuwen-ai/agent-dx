@@ -13,8 +13,9 @@ use std::{
 
 pub(super) fn profiles(
     rootfs: Option<&RuntimeRootfsIdentity>,
-    binaries: &BTreeMap<String, PathBuf>,
+    config: &super::Config,
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let binaries = &config.checkpoint_runtime_binaries;
     let mut profiles = BTreeMap::new();
     for (class, path) in binaries {
         if class != "runsc" || !path.is_absolute() {
@@ -22,6 +23,14 @@ pub(super) fn profiles(
                 "checkpoint runtime binaries require an absolute runsc backend path".into(),
             ));
         }
+    }
+    // A separate bootstrap drive is not covered by the rootfs digest.
+    if config
+        .runtime_profile
+        .as_ref()
+        .is_some_and(|p| p.bootstrap.r#type == "erofs" && p.bootstrap.root != p.rootfs.path)
+    {
+        return Ok(profiles);
     }
     let Some(rootfs) = rootfs.filter(|root| Path::new(&root.path).is_absolute()) else {
         return Ok(profiles);
@@ -168,7 +177,7 @@ mod tests {
         binary[18..20].copy_from_slice(&machine.to_le_bytes());
         std::fs::write(&runsc, binary).unwrap();
         std::fs::set_permissions(&runsc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = Config {
+        let mut config = Config {
             runtime_profile: Some(serde_json::from_value(serde_json::json!({
                 "rootfs":{"runtime_class":"runsc", "type":"local", "path":root, "readonly":true},
                 "bootstrap":{"type":"erofs", "root":root, "target":"/__adx",
@@ -178,11 +187,12 @@ mod tests {
             ..Config::default()
         };
         let rootfs_identity = rootfs_identity(config.runtime_profile.as_ref()).unwrap();
-        let published = profiles(
-            rootfs_identity.as_ref(),
-            &config.checkpoint_runtime_binaries,
-        )
-        .unwrap();
+        config.runtime_profile.as_mut().unwrap().bootstrap.root = "/separate.img".into();
+        assert!(profiles(rootfs_identity.as_ref(), &config)
+            .unwrap()
+            .is_empty());
+        config.runtime_profile.as_mut().unwrap().bootstrap.root = root.display().to_string();
+        let published = profiles(rootfs_identity.as_ref(), &config).unwrap();
         let expected = published
             .get("runsc")
             .expect("runtime and rootfs must provide recovery evidence")

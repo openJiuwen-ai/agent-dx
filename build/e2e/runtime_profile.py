@@ -56,7 +56,7 @@ def run_bind(connection, image, output):
                     "tempfile.TemporaryFile(dir=\"/tmp\").close()'"
                 )
             else:
-                command = 'python3 -c ' + shlex.quote(probe) + ' bind ' + digest
+                command = 'python3 -c ' + shlex.quote(probe) + ' ' + digest
             command += (" && grep -q ' /__adx ' /proc/self/mountinfo"
                         " && grep -q ' /__adx_init ' /proc/self/mountinfo"
                         " && test -x /__adx_init/adx-init")

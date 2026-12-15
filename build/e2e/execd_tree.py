@@ -1,4 +1,4 @@
-"""Guest probe for the original distributed-dedup permission scan and Execd bind."""
+"""Check the read-only Execd tree from inside a runsc guest."""
 
 import errno
 import hashlib
@@ -22,18 +22,18 @@ def scan(root):
     return paths, hits
 
 
-def readonly(operation, *, require_erofs=False):
+def readonly(operation):
     try:
         operation()
     except OSError as error:
-        if error.errno == errno.EROFS or (not require_erofs and error.errno in (errno.EACCES, errno.EPERM)):
+        if error.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
             sys.stdout.write(errno.errorcode[error.errno] + "\n")
             return
         raise
     raise AssertionError('write to read-only platform tree succeeded')
 
 
-def check(layout, digest):
+def check(digest):
     root = Path('/__adx')
     binary = root / 'usr/local/bin/adx-execd'
     mounts = [line for line in Path('/proc/self/mountinfo').read_text().splitlines() if line.split()[4] == str(root)]
@@ -43,17 +43,12 @@ def check(layout, digest):
             or hashlib.sha256(binary.read_bytes()).hexdigest() != digest):
         raise AssertionError('missing or unexpected Execd')
     paths, hits = scan(root)
-    sys.stdout.write(json.dumps({'layout': layout, 'mount': mounts, 'sha256': digest, 'hits': hits}) + '\n')
+    sys.stdout.write(json.dumps({'layout': 'bind', 'mount': mounts, 'sha256': digest, 'hits': hits}) + '\n')
     filesystem = mounts[0].split(' - ')[1].split()[0]
-    if filesystem != {'erofs': 'erofs', 'bind': '9p'}[layout]:
+    if filesystem != '9p':
         raise AssertionError(f'unexpected runsc mount type: {filesystem}')
-    if layout == 'erofs':
-        if not any(entry[0] == '/__adx/tmp' and entry[-1] == '0o1777' for entry in hits):
-            raise AssertionError('missing sticky tmp control')
-        readonly(lambda: os.chown(root / 'tmp', 10000, 10000), require_erofs=True)
-        return
     expected = {binary, binary.parent, binary.parents[1], binary.parents[2], root}
-    if layout != 'bind' or hits or set(paths) != expected:
+    if hits or set(paths) != expected:
         raise AssertionError('unexpected bind layout')
     for path in paths:
         info = path.lstat()
@@ -65,4 +60,4 @@ def check(layout, digest):
 
 
 if __name__ == '__main__':
-    check(sys.argv[1], sys.argv[2])
+    check(sys.argv[1])

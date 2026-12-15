@@ -9,7 +9,7 @@ use serde_json::json;
 fn runtime_profile() -> RuntimeProfile {
     serde_json::from_value(json!({
         "rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/adx/runtime/rootfs.img","readonly":false},
-        "bootstrap":{"type":"erofs","root":"/opt/adx/runtime/rootfs.img","target":"/__adx",
+        "bootstrap":{"type":"erofs","root":"/opt/adx/runtime/adx-bootstrap.img","target":"/__adx",
             "entrypoint":["/__adx/usr/local/bin/adx-execd"],
             "image_process_config":"/etc/adx/custom-image-process.json"},
         "env":{"PLATFORM_VALUE":"configured"}
@@ -115,7 +115,7 @@ fn default_image_keeps_existing_profile_path_precedence() {
 }
 
 #[test]
-fn default_rootfs_uses_local_artifact_without_bootstrap_mount() {
+fn default_rootfs_uses_local_artifact_with_bootstrap_mount() {
     let config = Config {
         runtime_profile: Some(runtime_profile()),
         ..Default::default()
@@ -131,12 +131,12 @@ fn default_rootfs_uses_local_artifact_without_bootstrap_mount() {
         ))
     );
     assert!(!root.readonly);
-    assert!(r.mounts.is_empty());
+    assert_eq!(r.mounts[0].target, "/__adx");
     assert_eq!(r.command, runtime_profile().bootstrap.entrypoint);
 }
 
 #[test]
-fn runtime_and_readonly_overlay_reuses_the_deployment_root_without_bootstrap_mount() {
+fn runtime_and_readonly_overlay_reuses_the_deployment_root_with_bootstrap_mount() {
     let mut profile = runtime_profile();
     profile.env.insert("PATH".into(), "/profile/bin".into());
     let config = Config {
@@ -160,7 +160,7 @@ fn runtime_and_readonly_overlay_reuses_the_deployment_root_without_bootstrap_mou
             "/opt/adx/runtime/rootfs.img".into()
         ))
     );
-    assert!(request.mounts.is_empty());
+    assert_eq!(request.mounts[0].target, "/__adx");
     assert_eq!(request.envs["PATH"], "/profile/bin");
 }
 
@@ -439,6 +439,37 @@ fn runsc_bind_uses_init_and_execd_for_default_and_custom_roots() {
         );
         for m in request.mounts {
             assert_eq!(m.options, ["ro", "bind"]);
+        }
+    }
+}
+
+#[test]
+fn independent_erofs_bootstrap_is_mounted_for_both_roots() {
+    for class in ["firecracker", "runsc"] {
+        let mut profile = runtime_profile();
+        profile.rootfs.runtime_class = class.into();
+        let config = Config {
+            runtime_profile: Some(profile.clone()),
+            ..Default::default()
+        };
+        for image in ["", "app:v1"] {
+            let mut wanted = spec(image);
+            wanted.runtime_class = class.into();
+            wanted.runtime_profile = Some(profile.clone());
+            if class == "runsc" {
+                wanted.execution.extra_config = r#"{"managedRuntimeProfile":"docker"}"#.into();
+            }
+            let req = start_request(&wanted, "i", 1, &[], &config).unwrap();
+            assert_eq!(req.mounts.len(), 1);
+            assert_eq!(req.mounts[0].target, "/__adx");
+            assert_eq!(req.mounts[0].r#type, "erofs");
+            assert_eq!(req.mounts[0].options, ["ro"]);
+            assert_eq!(
+                req.mounts[0].source,
+                Some(proto::mount::Source::HostPath(
+                    profile.bootstrap.root.clone()
+                ))
+            );
         }
     }
 }

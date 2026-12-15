@@ -57,7 +57,7 @@ pub const EXECD_ENTRY: &str = "/__adx/usr/local/bin/adx-execd";
 fn bind_entry(runtime: &str) -> Option<&'static str> {
     match runtime {
         "runsc" => Some(INIT_ENTRY),
-        "supervisor" | "conch" => Some(EXECD_ENTRY),
+        "runc" | "supervisor" | "conch" => Some(EXECD_ENTRY),
         _ => None,
     }
 }
@@ -113,6 +113,15 @@ impl RuntimeProfile {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_sources(false)
+    }
+
+    /// Before rendering, adxctl accepts the Execd parent directory from the deployment.
+    pub fn validate_deployment(&self) -> Result<()> {
+        self.validate_sources(true)
+    }
+
+    fn validate_sources(&self, deployment: bool) -> Result<()> {
         let rootfs_source = match self.rootfs.r#type.as_str() {
             "local" => absolute(&self.rootfs.path) && self.rootfs.image.is_empty(),
             "image" => self.rootfs.path.is_empty() && valid_image(&self.rootfs.image),
@@ -121,7 +130,8 @@ impl RuntimeProfile {
         let bootstrap_source = match self.bootstrap.r#type.as_str() {
             "bind" => {
                 absolute(&self.bootstrap.root)
-                    && self.bootstrap.execd_digest().is_some()
+                    && (self.bootstrap.execd_digest().is_some()
+                        || (deployment && self.bootstrap.root.ends_with("/execd")))
                     && self.bootstrap.image.is_empty()
                     && self.bootstrap.target == "/__adx"
                     && bind_entry(&self.rootfs.runtime_class)
@@ -132,8 +142,7 @@ impl RuntimeProfile {
             _ => false,
         };
         let matching_sources = match (self.rootfs.r#type.as_str(), self.bootstrap.r#type.as_str()) {
-            ("local", "bind") => true,
-            ("local", "erofs") => self.rootfs.path == self.bootstrap.root,
+            ("local", "bind" | "erofs") => true,
             ("image", "image") => self.rootfs.image == self.bootstrap.image,
             _ => false,
         };
@@ -154,7 +163,9 @@ impl RuntimeProfile {
                 .iter()
                 .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
         {
-            return Err(Error::Invalid("runtime profile requires matching local/EROFS, runsc or Jiuwenbox local/Execd bind or OCI image sources, an absolute target and an entrypoint beneath it".into()));
+            return Err(Error::Invalid(
+                "invalid runtime root, bootstrap source or runtime entrypoint".into(),
+            ));
         }
         Ok(())
     }

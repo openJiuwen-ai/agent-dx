@@ -94,6 +94,8 @@ fn rejects_relative_image_process_config_path() {
 fn bind_is_specific_to_the_digest_tree_and_runtime_entrypoint() {
     let root = format!("/opt/adx/runtime/execd/{}", "a".repeat(64));
     let mut value = runtime_profile("local", "/root.img", "", "bind", &root, "");
+    value.validate().unwrap();
+    value.rootfs.runtime_class = "firecracker".into();
     assert!(value.validate().is_err());
     value.rootfs.runtime_class = "runsc".into();
     assert!(

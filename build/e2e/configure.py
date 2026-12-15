@@ -446,30 +446,24 @@ if os.getenv('ADX_E2E_KUBERNETES'):
         'env': {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'},
     }
 elif runtime_artifact.is_file():
+    package = BASE / 'package'
+    subprocess.run([
+        _executable('python3'), str(package / 'lib/package_manifest.py'), '--host-architecture',
+        '--install-prefix', str(BASE), str(package),
+    ], check=True)
     d['runtime_profile'] = {
         'rootfs': {'runtime_class': 'runc', 'type': 'local', 'path': str(runtime_artifact), 'readonly': False},
         'bootstrap': {
-            'type': 'erofs',
-            'root': str(runtime_artifact),
+            'type': 'bind',
+            'root': str(BASE / 'runtime/execd'),
             'target': '/__adx',
             'entrypoint': ['/__adx/usr/local/bin/adx-execd'],
         },
         'env': {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'},
     }
-if os.getenv('ADX_E2E_EXECD_BIND') == '1' and runsc_enabled:
-    package = BASE / 'package'
-    subprocess.run([
-        _executable('python3'), str(package / 'lib/package_manifest.py'), '--host-architecture',
-        '--execd-bind-prefix', str(BASE), str(package),
-    ], check=True)
-    files = json.loads((package / 'manifest.json').read_text())['files']
-    digest = files['runtime/adx-execd']
-    image = files['runtime/adx-split-rootfs.img']
-    d['runtime_profile']['rootfs'].update(runtime_class='runsc', path=str(BASE / 'runtime' / (image + '.erofs')))
-    d['runtime_profile']['bootstrap'].update(type='bind', root=str(BASE / 'runtime/execd' / digest),
-                                              entrypoint=['/__adx_init/adx-init'])
-    node_config['checkpoint_runtime_binaries'] = {'runsc': '/usr/local/bin/runsc'}
-    node_config['checkpoint_dir'] = str(P / 'checkpoints')
+    if runsc_enabled:
+        node_config['checkpoint_runtime_binaries'] = {'runsc': '/usr/local/bin/runsc'}
+        node_config['checkpoint_dir'] = str(P / 'checkpoints')
 (P / 'deployment.yaml').write_text(json.dumps(d))
 (P / 'deployment.yaml').chmod(0o600)
 (EVIDENCE / f'deployment-{node}.json').write_text(

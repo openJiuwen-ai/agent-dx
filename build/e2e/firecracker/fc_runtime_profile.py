@@ -40,6 +40,7 @@ def resolve(
         }
     if not artifact.is_file():
         raise RuntimeError(f"local ADX runtime image is missing: {artifact}")
+    bootstrap = artifact.with_name("adx-bootstrap.img").resolve()
     value = str(artifact.resolve())
     return {
         "rootfs": {
@@ -50,7 +51,7 @@ def resolve(
         },
         "bootstrap": {
             "type": "erofs",
-            "root": value,
+            "root": str(bootstrap),
             "target": "/__adx",
             "entrypoint": ["/__adx/usr/local/bin/adx-execd"],
             "image_process_config": image_process_config,

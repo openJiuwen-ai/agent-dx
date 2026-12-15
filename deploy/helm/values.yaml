@@ -138,8 +138,6 @@ images:
   node: ''
 
 runtime_payload_path: ''
-# Set to the packaged runtime/adx-execd SHA256 only on prepared runsc nodes.
-execd_bind_sha256: ''
 
 sfs:
   server: ''

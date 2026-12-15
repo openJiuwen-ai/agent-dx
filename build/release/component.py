@@ -41,7 +41,7 @@ COMPONENTS = BASE_COMPONENTS + OPTIONAL_COMPONENTS
 REQUIRED_FILES = {
     "platform": {"adxctl", "adx-inspect", "adx-coordinator", "adxlet"},
     "gateway": {"adx-apiserver", "adx-ingress", "adx-relay"},
-    "execd": {"adx-execd", "adx-runtime-rootfs.img"},
+    "execd": {"adx-execd", "adx-init", "adx-bootstrap.img", "adx-runtime-rootfs.img"},
     "afs": {"afs-meta", "afs-node"},
 }
 OPTIONAL_FILE_SETS = {
@@ -51,10 +51,6 @@ OPTIONAL_FILE_SETS = {
 
 def valid_files(component, files):
     required = REQUIRED_FILES[component]
-    if component == "execd":
-        split = {"adx-init", "adx-split-rootfs.img", "adx-split-rootfs.json"}
-        if split & files:
-            required = required | split
     optional = OPTIONAL_FILE_SETS.get(component, set())
     return required.issubset(files) and files.issubset(required | optional) and (
         not (files & optional) or optional.issubset(files)
@@ -93,7 +89,7 @@ def verify_rootfs_metadata(metadata, files, target):
         raise ValueError("component rootfs provenance mismatch")
     if (
         metadata.get("target") != target
-        or metadata.get("execd_sha256") != files.get("adx-execd")
+        or metadata.get("layout") != "split-v1" or "execd_sha256" in metadata
         or metadata.get("rootfs_sha256") != files.get("adx-runtime-rootfs.img")
     ):
         raise ValueError("component rootfs provenance mismatch")

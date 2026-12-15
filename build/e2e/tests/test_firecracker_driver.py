@@ -145,6 +145,7 @@ class FirecrackerEvidenceTests(unittest.TestCase):
             base = Path(directory)
             artifact = base / 'package/runtime/adx-runtime-rootfs.img'
             artifact.parent.mkdir(parents=True)
+            artifact.with_name('adx-bootstrap.img').write_bytes(b'bootstrap')
             artifact.write_bytes(b'test rootfs')
             environment = {**os.environ, 'ADX_FC_BASE': str(base), 'ADX_FC_RUN_ROOT': str(base / 'run')}
             # Supply the same helper layout used by the deployed fixture.
@@ -241,12 +242,13 @@ class FirecrackerEvidenceTests(unittest.TestCase):
             package = root / 'package'
             artifact = package / 'runtime/adx-runtime-rootfs.img'
             artifact.parent.mkdir(parents=True)
+            artifact.with_name('adx-bootstrap.img').write_bytes(b'bootstrap')
             artifact.write_bytes(b'erofs')
             custom = '/etc/adx/custom-image-process.json'
             local = fc_runtime_profile.resolve(package, False, root / 'missing', custom)
             self.assertEqual(local['rootfs']['runtime_class'], 'firecracker')
             self.assertEqual(local['rootfs']['path'], str(artifact.resolve()))
-            self.assertEqual(local['bootstrap']['root'], str(artifact.resolve()))
+            self.assertEqual(local['bootstrap']['root'], str(artifact.with_name('adx-bootstrap.img').resolve()))
             self.assertEqual(local['bootstrap']['image_process_config'], custom)
             image = root / 'runtime-image'
             image.write_text('registry.example/adx-runtime@sha256:' + 'a' * 64)

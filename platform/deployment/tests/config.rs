@@ -380,6 +380,19 @@ fn worker_profile_requires_an_explicit_cluster_node_id() {
     assert!(error.contains("node profile requires config.node_id"));
 }
 
+fn with_package(mut deployment: Deployment, root: &std::path::Path) -> Deployment {
+    deployment.package_dir = root.to_owned();
+    std::fs::write(
+        root.join("manifest.json"),
+        json!({"files":{
+            "runtime/adx-execd":"b".repeat(64), "runtime/adx-runtime-rootfs.img":"c".repeat(64)
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    deployment
+}
+
 #[test]
 fn api_profiles_render_wildcard_host_paths_and_preserve_explicit_overrides() {
     let root = tempfile::tempdir().unwrap();
@@ -391,7 +404,7 @@ fn api_profiles_render_wildcard_host_paths_and_preserve_explicit_overrides() {
         ] {
             let path = root.path().join(format!("{profile}-{case}.yaml"));
             std::fs::write(&path, format!("schema_version: 1\nprofile: {profile}\n{fields}")).unwrap();
-            let deployment = Deployment::load(&path).unwrap();
+            let deployment = with_package(Deployment::load(&path).unwrap(),root.path());
             let output = root.path().join(format!("{profile}-{case}"));
             deployment.render(&output).unwrap();
             let api: serde_json::Value = serde_json::from_slice(
@@ -415,7 +428,9 @@ fn ingress_api_only_renders_workspace_switch_when_explicitly_set() {
         }
         std::fs::write(&path, yaml).unwrap();
         let output = root.path().join("rendered");
-        Deployment::load(&path).unwrap().render(&output).unwrap();
+        with_package(Deployment::load(&path).unwrap(), root.path())
+            .render(&output)
+            .unwrap();
         let bytes = std::fs::read(output.join("apiserver.json")).unwrap();
         let api: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let affinity = &api["workspace_affinity"];
@@ -743,7 +758,7 @@ fn ingress_api_profile_embeds_ingress_in_apiserver_by_default() {
     // The example file is the explicit test input for this address.
     assert!(source.contains("ADX_DATA_PLANE_INGRESS_TLS_BIND: 0.0.0.0:8443"));
     let mut deployment: Deployment = serde_saphyr::from_str(source).unwrap();
-    deployment.package_dir = root.path().join("package");
+    deployment = with_package(deployment, root.path());
     deployment.state_dir = root.path().join("state");
 
     let output = root.path().join("embedded-ingress");
@@ -808,7 +823,7 @@ fn ingress_api_profile_can_render_explicit_standalone_ingress() {
     // The example file is the explicit test input for this address.
     assert!(source.contains("ADX_DATA_PLANE_INGRESS_TLS_BIND: 0.0.0.0:8443"));
     let mut deployment: Deployment = serde_saphyr::from_str(source).unwrap();
-    deployment.package_dir = root.path().join("package");
+    deployment = with_package(deployment, root.path());
     deployment.state_dir = root.path().join("state");
     deployment
         .services
@@ -1039,6 +1054,7 @@ fn environment_api_discovery_defaults_and_overrides_are_usable() {
     ))
     .unwrap();
     deployment.state_dir = root.path().to_owned();
+    deployment = with_package(deployment, root.path());
     deployment.render(&root.path().join("defaults")).unwrap();
     let generated: serde_json::Value = serde_json::from_slice(
         &std::fs::read(root.path().join("defaults/apiserver.json")).unwrap(),
@@ -1178,6 +1194,9 @@ fn common_environment_is_rendered_to_node_and_api() {
     deployment
         .services
         .push(serde_json::from_value(json!({"id":"api","role":"apiserver","config":{}})).unwrap());
+    deployment = with_package(deployment, root.path());
+    let expected = deployment.runtime_profile.clone();
+    deployment.runtime_profile.as_mut().unwrap().bootstrap.root = "/opt/adx/runtime/execd".into();
     let output_directory = root.path().join("env-config");
     deployment.render(&output_directory).unwrap();
     for role in ["node", "api"] {
@@ -1187,7 +1206,7 @@ fn common_environment_is_rendered_to_node_and_api() {
         .unwrap();
         let actual: adx_core::runtime_profile::RuntimeProfile =
             serde_json::from_value(rendered_config["runtime_profile"].clone()).unwrap();
-        assert_eq!(Some(actual), deployment.runtime_profile);
+        assert_eq!(Some(actual), expected);
     }
 }
 
@@ -1276,7 +1295,7 @@ fn node_control_stream_example_survives_profile_expansion_and_render() {
     // The example file is the explicit test input for this address.
     assert!(yaml.contains("listen: 0.0.0.0:19003"));
     std::fs::write(&path, yaml).unwrap();
-    let deployment = Deployment::load(&path).unwrap();
+    let deployment = with_package(Deployment::load(&path).unwrap(), root.path());
     let node = deployment
         .services
         .iter()

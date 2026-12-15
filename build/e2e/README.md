@@ -1047,14 +1047,14 @@ python3 build/e2e/run.py --bundle out/e2e/bundle --output out/e2e/control --case
 python3 build/e2e/run.py --bundle out/e2e/bundle --output out/e2e/bind --case execd-bind
 ```
 
-Use a Linux package containing `adx-init` and `adx-split-rootfs.img`.
+Use a Linux package containing `adx-init` and the independent `adx-runtime-rootfs.img`.
 The bind case checks both read-only trees on both roots, verifies that the
 default root has no embedded Execd and exercises pause, resume and clone.
 
-The first case retains the runc control. The second prepares the digest tree on
-node1 before starting the services and checks placement, default /tmp, the
+Both cases install the Execd tree. The first uses runc and the second checks
+runsc placement on node1, default /tmp, the
 read-only mount and file digest, commands, PTY, files, local pause, resume and
-clone. The standalone guest probe is `python3 execd_tree.py bind "$SHA256"`.
+clone. The standalone guest probe is `python3 execd_tree.py "$SHA256"`.
 On the corresponding old custom root use `erofs` to verify the sticky tmp
 directory and EROFS on chown. Run these probes as root only on disposable test
 instances. The probe expects runsc to expose a bind as 9p in mountinfo.

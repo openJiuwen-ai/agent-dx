@@ -15,7 +15,7 @@ spec.loader.exec_module(driver)
 class AcceptanceGateTests(unittest.TestCase):
     def test_execd_bind_is_an_isolated_runsc_case(self):
         self.assertEqual(driver.selected_checks('standalone', 'execd-bind'), ('execd-bind',))
-        flags = ('ADX_E2E_RUNSC_NODE=node1', 'ADX_E2E_EXECD_BIND=1')
+        flags = ('ADX_E2E_RUNSC_NODE=node1',)
         self.assertEqual(driver.setup_environment('execd-bind'), flags)
         self.assertEqual(driver.setup_environment('sdk'), ())
 

@@ -66,7 +66,6 @@ case "$component" in
     if [[ -n "${ADX_RUNTIME_ROOTFS_ARCHIVE:-}" ]]; then
       rootfs_args+=(--base-archive "$ADX_RUNTIME_ROOTFS_ARCHIVE")
     fi
-    split_args=("${rootfs_args[@]}")
     reuse_url_var=ADX_ROOTFS_REUSE_URL_${ADX_BUILD_ARCH^^}
     reuse_sha256_var=ADX_ROOTFS_REUSE_SHA256_${ADX_BUILD_ARCH^^}
     reuse_url=${!reuse_url_var:-}
@@ -100,7 +99,7 @@ case "$component" in
     cp "$output/envd-build/LICENSE" "$output/envd-LICENSE"
     rootfs_args+=(--envd-binary "$output/envd-build/envd")
     python3 build/runtime/rootfs.py "${rootfs_args[@]}" --output "$output/adx-runtime-rootfs.img"
-    bash build/runtime/build-split.sh "$output" "${split_args[@]}" --envd-binary "$output/envd-build/envd"
+    bash build/runtime/build-bootstrap.sh "$output" "$output/envd-build/envd"
     rootfs_metadata=$(mktemp "${TMPDIR:-/tmp}/adx-rootfs-metadata.XXXXXX")
     mv "$output/adx-runtime-rootfs.json" "$rootfs_metadata"
     component_args+=(--rootfs-metadata "$rootfs_metadata")

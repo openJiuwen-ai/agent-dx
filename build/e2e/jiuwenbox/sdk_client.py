@@ -15,7 +15,7 @@ import traceback
 class ProtocolHandler(logging.StreamHandler):
     """Keep protocol failures visible so the client releases its Environments."""
 
-    def handleError(self, record):
+    def handleError(self, record):  # noqa: N802 - logging.Handler override
         stream_error = sys.exc_info()[1]
         if stream_error is not None:
             raise stream_error
@@ -76,11 +76,11 @@ def check(runtime_class):
     probe = environment.commands.run(
         (
             "sha256sum /__adx/usr/local/bin/adx-execd; grep ' /__adx ' /proc/mounts; "
-            "if touch /__adx/SHOULD_NOT_WRITE 2>/dev/null; then exit 9; fi; echo EROFS_READONLY_OK"
+            "if touch /__adx/SHOULD_NOT_WRITE 2>/dev/null; then exit 9; fi; echo BIND_READONLY_OK"
         )
     )
     if not (
-        probe.exit_code == 0 and config["execd_sha"] in probe.stdout and "EROFS_READONLY_OK" in probe.stdout
+        probe.exit_code == 0 and config["execd_sha"] in probe.stdout and "BIND_READONLY_OK" in probe.stdout
     ):
         raise AssertionError(repr(probe))
     # Exercise the installed static payload too: musl's O_ACCMODE includes O_PATH,
@@ -110,7 +110,7 @@ def check(runtime_class):
         "info": dataclasses.asdict(environment.get_info()),
         "binary_bytes": len(payload),
         "binary_sha256": hashlib.sha256(payload).hexdigest(),
-        "guest_erofs": probe.stdout,
+        "guest_bind": probe.stdout,
         "fifo_download_status": 404,
         "command": {"stdout": result.stdout, "stderr": result.stderr, "exit_code": result.exit_code},
     }

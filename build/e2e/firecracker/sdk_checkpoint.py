@@ -17,11 +17,11 @@ import traceback
 from pathlib import Path
 
 
-def _executable(name, environment=None, cwd=None):
+def _executable(name, env=None, cwd=None):
     """Resolve an external command using the child's execution environment."""
     directory = os.getcwd() if cwd is None else os.path.abspath(cwd)
     search_path = os.pathsep.join(
-        os.path.abspath(os.path.join(directory, entry)) for entry in os.get_exec_path(environment)
+        os.path.abspath(os.path.join(directory, entry)) for entry in os.get_exec_path(env)
     )
     executable = shutil.which(name, path=search_path)
     if executable is None:
@@ -69,7 +69,7 @@ FIXTURE_OBJECT = "/checkpoints/fixtures/runtime.erofs"
 
 
 def passed(name, **details):
-    print("PASS", name, json.dumps(details), flush=True)
+    print("PASS", name, json.dumps(details), flush=True)  # noqa: T201 - scenario output
     result["cases"].append({"name": name, "passed": True, **details})
 
 
@@ -127,7 +127,9 @@ try:
         create_timeout=180,
     )
     fixtures.append(mounted)
-    mounted_check = mounted.commands.run("test -x /mnt/runtime/usr/local/bin/adx-execd")
+    mounted_check = mounted.commands.run(
+        "test -x /mnt/runtime/bin/bash && test ! -e /mnt/runtime/usr/local/bin/adx-execd"
+    )
     if not (mounted_check.exit_code == 0):
         raise AssertionError(mounted_check)
     passed("S3 EROFS mount is visible inside the environment")
@@ -434,7 +436,7 @@ try:
         encoded = json.loads(
             subprocess.check_output(
                 [
-                    _executable("redis-cli", environment=redis_env),
+                    _executable("redis-cli", env=redis_env),
                     "--json",
                     "HGET",
                     "adx:{acceptance}:control:v1:snapshots",
@@ -488,7 +490,7 @@ except Exception as error:
                 check=True,
             )
         except Exception as diagnostic_error:
-            print("Network diagnostics incomplete:", diagnostic_error, flush=True)
+            print("Network diagnostics incomplete:", diagnostic_error, flush=True)  # noqa: T201 - scenario output
 finally:
     for fixture in fixtures:
         try:
@@ -525,6 +527,6 @@ finally:
     except Exception as error:
         result["cleanup_error"] = str(error)
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-print(json.dumps(result), flush=True)
+print(json.dumps(result), flush=True)  # noqa: T201 - scenario output
 if __name__ == "__main__":
     raise SystemExit(0 if result["status"] == "passed" and "cleanup_error" not in result else 1)

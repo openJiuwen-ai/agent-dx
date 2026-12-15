@@ -181,7 +181,7 @@ Proxy 首次启动关闭 Environment 准入，adxlet 完成权威对账与全量
 
 Rust 共用根 Cargo workspace，Python 工具独立打包；外部 sandboxd 按其锁定版本构建。`adxctl` 是平台运维 CLI，支持 validate/render/run/start/status/stop；`adxadmin` 是只访问公开 HTTPS API 的平台无关 Python 管理 CLI。统一平台包带控制面、Gateway、`adxctl`、静态 Execd、Environment SDK、EROFS 运行环境和锁定 Redis；`adxadmin` 以独立 wheel 发布。平台可选择外部 Redis，sandboxd 始终由部署环境托管。运行环境也可使用不可变 OCI image；自定义用户镜像默认从同一环境只读挂载 `/__adx`。
 
-普通 runsc 使用[独立挂载](../deployment/runtime-environment.md)时，默认根和自定义根均只读挂载 init 和按 SHA-256 安装的 Execd。只有 PID 1 进入 sealed memfd。
+Linux 包只构建一份不含 Execd 的根文件系统。普通 runsc 节点对默认根和自定义根均[独立挂载](../deployment/runtime-environment.md)只读 init 和按 SHA-256 安装的 Execd。只有 PID 1 进入 sealed memfd。
 
 历史归档可单独启用。节点在共享 checkpoint 时将实例实际挂载的 Execd 按 ELF 的 SHA-256 归档到同一存储范围。归档先于运行时 Prepare，升级迁移时还先于停止接收新连接。若目标节点缺少该版本，Coordinator 在提交新归属前要求目标取回原始 ELF，并与快照记录的 SHA-256 核对。恢复和再次拍快照都沿用原版本。
 
@@ -191,7 +191,7 @@ Rust 共用根 Cargo workspace，Python 工具独立打包；外部 sandboxd 按
 
 Coordinator/adxlet 的 Environment 数、资源预留与使用量，Ingress/Relay 的连接、流量与请求指标由各自 `/metrics` 导出。Trace 由组件 OpenTelemetry SDK 经 OTLP/HTTP 发往外部 Collector；结构化 stdout 由 supervisor 滚动压缩，Collector filelog 采集。Pod 可部署 Collector sidecar，进程环境独立托管。统一实时 Trace 队列丢弃指标已后置，不能与已有导出失败计数混同。
 
-Jiuwenbox 接入路径和验收边界见 [Jiuwenbox P0](../testing/jiuwenbox-runtime.md)。正常创建经 Jiuwenbox，Conch 原生 UDS 仅用于失联后的发现和清理。此驱动不提供 checkpoint；EROFS 先挂载到宿主，再通过 bind／virtiofs 暴露给沙箱。
+Jiuwenbox 接入路径和验收边界见 [Jiuwenbox P0](../testing/jiuwenbox-runtime.md)。正常创建经 Jiuwenbox，Conch 原生 UDS 仅用于失联后的发现和清理。此驱动不提供 checkpoint。Supervisor 和 Conch 通过 bind 或 virtiofs 只读挂载节点的 Execd 目录并直接启动。
 
 ## Checkpoint 存储边界
 

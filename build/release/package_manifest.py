@@ -88,7 +88,8 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
     }
     target = manifest.get("target", "")
     if manifest.get("profile") == "release" and "linux" in target:
-        required.update({"runtime/adx-runtime-rootfs.img", "runtime/adx-runtime-rootfs.json",
+        required.update({"runtime/adx-init", "runtime/adx-bootstrap.img",
+                         "runtime/adx-runtime-rootfs.img", "runtime/adx-runtime-rootfs.json",
                          "third_party/runtime-rootfs/source.json", "third_party/runtime-rootfs/NOTICE"})
     with_sandboxd = manifest.get("with_sandboxd", False)
     if not isinstance(with_sandboxd, bool):
@@ -149,22 +150,13 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
             "target": target,
             "base_sha256": base.get("sha256"),
             "manifest_digest": base.get("manifest_digest"),
-            "execd_sha256": files["runtime/adx-execd"],
+            "layout": "split-v1",
             "rootfs_sha256": files["runtime/adx-runtime-rootfs.img"],
         }
-        if not base or any(provenance.get(key) != value for key, value in expected_provenance.items()):
+        if not base or "execd_sha256" in provenance or any(
+            provenance.get(key) != value for key, value in expected_provenance.items()
+        ):
             raise ValueError("runtime rootfs provenance mismatch")
-
-    split = {"runtime/adx-init", "runtime/adx-split-rootfs.img", "runtime/adx-split-rootfs.json"}
-    if expected & split:
-        if not split.issubset(expected) or "runtime/adx-runtime-rootfs.img" not in expected:
-            raise ValueError("incomplete split runtime")
-        split_info = json.loads((root / "runtime/adx-split-rootfs.json").read_text())
-        expected_split = {**expected_provenance, "layout": "split-v1",
-                          "rootfs_sha256": files["runtime/adx-split-rootfs.img"]}
-        del expected_split["execd_sha256"]
-        if "execd_sha256" in split_info or any(split_info.get(k) != v for k, v in expected_split.items()):
-            raise ValueError("split runtime rootfs provenance mismatch")
 
     if with_sandboxd:
         backend = json.loads((root / backend_prefix / "manifest.json").read_text())
@@ -237,7 +229,7 @@ def install_execd(prefix: Path, source: Path, digest: str) -> Path:
     return root
 
 
-def install_split(prefix: Path, package: Path, files: dict) -> None:
+def install_runtime(prefix: Path, package: Path, files: dict) -> None:
     """Keep the init mount separate from the content-addressed Execd trees."""
     runtime = prefix / "runtime"
     init = runtime / "init"
@@ -247,9 +239,9 @@ def install_split(prefix: Path, package: Path, files: dict) -> None:
     if any(p.name != "adx-init" for p in init.iterdir()):
         raise ValueError("unexpected init directory contents")
     init.chmod(0o555)
-    image = files["runtime/adx-split-rootfs.img"]
+    image = files["runtime/adx-runtime-rootfs.img"]
     for name, path in (("runtime/adx-init", init / "adx-init"),
-                       ("runtime/adx-split-rootfs.img", runtime / (image + ".erofs"))):
+                       ("runtime/adx-runtime-rootfs.img", runtime / (image + ".erofs"))):
         if path.is_symlink():
             raise ValueError("invalid split runtime destination")
         if path.exists() and sha256(path) == files[name]:
@@ -269,17 +261,15 @@ def install_split(prefix: Path, package: Path, files: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host-architecture", action="store_true")
-    parser.add_argument("--execd-bind-prefix", type=Path)
+    parser.add_argument("--install-prefix", type=Path)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
         manifest = verify(args.directory, enforce_host_architecture=args.host_architecture)
-        if args.execd_bind_prefix:
-            if "runtime/adx-init" not in manifest["files"]:
-                raise ValueError("Execd bind requires adx-init and the split rootfs")
+        if args.install_prefix and "runtime/adx-init" in manifest["files"]:
             name = "runtime/adx-execd"
-            root = install_execd(args.execd_bind_prefix, args.directory / name, manifest["files"][name])
-            install_split(args.execd_bind_prefix, args.directory, manifest["files"])
+            root = install_execd(args.install_prefix, args.directory / name, manifest["files"][name])
+            install_runtime(args.install_prefix, args.directory, manifest["files"])
             sys.stdout.write(f"Execd bind root: {root}\n")
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error

@@ -62,7 +62,7 @@ class PackageTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root")
     def test_split_install_keeps_original_execd_and_excludes_sidecars(self):
-        from package_manifest import install_execd, install_split
+        from package_manifest import install_execd, install_runtime
 
         with tempfile.TemporaryDirectory() as temporary:
             prefix = Path(temporary)
@@ -72,12 +72,12 @@ class PackageTests(unittest.TestCase):
             elf.write_bytes(b"original")
             tree = install_execd(prefix, elf, pkg.sha(elf))
             init = package / "runtime/adx-init"
-            image = package / "runtime/adx-split-rootfs.img"
+            image = package / "runtime/adx-runtime-rootfs.img"
             init.write_bytes(b"init")
             image.write_bytes(b"guest")
             files = {str(p.relative_to(package)): pkg.sha(p) for p in [init, image]}
-            install_split(prefix, package, files)
-            install_split(prefix, package, files)
+            install_runtime(prefix, package, files)
+            install_runtime(prefix, package, files)
             installed = prefix / "runtime/init/adx-init"
             self.assertEqual(installed.read_bytes(), b"init")
             self.assertEqual(installed.stat().st_mode & 0o7777, 0o555)
@@ -85,7 +85,7 @@ class PackageTests(unittest.TestCase):
             self.assertEqual((tree / "usr/local/bin/adx-execd").read_bytes(), b"original")
             (installed.parent / "extra").touch()
             with self.assertRaises(ValueError):
-                install_split(prefix, package, files)
+                install_runtime(prefix, package, files)
 
     def test_inspector_is_part_of_the_platform_release(self):
         self.assertIn("adx-inspect", pkg.BINARIES)
@@ -184,16 +184,12 @@ class PackageTests(unittest.TestCase):
             rootfs_provenance = {
                 "target": target, "base_sha256": rootfs_pin["sha256"],
                 "manifest_digest": rootfs_pin["manifest_digest"],
-                "execd_sha256": pkg.sha(binaries / "adx-execd"),
+                "layout": "split-v1",
                 "rootfs_sha256": pkg.sha(binaries / "adx-runtime-rootfs.img"),
             }
             (binaries / "adx-runtime-rootfs.json").write_text(json.dumps(rootfs_provenance))
             (binaries / "adx-init").write_bytes(b"init fixture")
-            (binaries / "adx-split-rootfs.img").write_bytes(b"guest")
-            split = {**rootfs_provenance, "layout": "split-v1",
-                     "rootfs_sha256": pkg.sha(binaries / "adx-split-rootfs.img")}
-            del split["execd_sha256"]
-            (binaries / "adx-split-rootfs.json").write_text(json.dumps(split))
+            (binaries / "adx-bootstrap.img").write_bytes(b"bootstrap")
             pin = json.loads((pkg.ROOT / "third_party/sandboxd/source.json").read_text())
             metadata = {
                 "target": target,
@@ -210,7 +206,8 @@ class PackageTests(unittest.TestCase):
             manifest = pkg.verify(output)
             self.assertTrue(manifest["with_sandboxd"])
             self.assertIn("runtime/adx-init", manifest["files"])
-            self.assertEqual(manifest["files"]["runtime/adx-split-rootfs.img"], split["rootfs_sha256"])
+            self.assertIn("runtime/adx-bootstrap.img", manifest["files"])
+            self.assertNotIn("runtime/adx-split-rootfs.img", manifest["files"])
             self.assertIn("lib/sandboxd_preflight.py", manifest["files"])
             for name in pkg.GVISOR_BINARIES:
                 self.assertIn(f"runtime/sandboxd/{name}", manifest["files"])
@@ -671,10 +668,6 @@ class PackageTests(unittest.TestCase):
                 "--bin-dir",
                 str(bin_dir),
             ]
-            missing = subprocess.run([*upgraded_command, "--execd-bind"], text=True, capture_output=True)
-            self.assertNotEqual(missing.returncode, 0)
-            self.assertIn("requires adx-init", missing.stderr)
-            self.assertFalse((prefix / "runtime/execd").exists())
             upgraded = subprocess.run(upgraded_command, text=True, capture_output=True)
             self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
             upgraded_release = prefix / "releases" / ("b" * 40)

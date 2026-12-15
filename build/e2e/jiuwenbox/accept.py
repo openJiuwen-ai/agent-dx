@@ -58,7 +58,18 @@ class Acceptance:
         self.drivers = []
         self.driver_configs = {}
         self.expected = {}
-        self.sha = hashlib.sha256((root / "artifacts/execd.erofs").read_bytes()).hexdigest()
+        self.package = root / "package-sdk"
+        command("python3", str(self.package / "lib/package_manifest.py"), "--host-architecture",
+                "--install-prefix", str(root), str(self.package))
+        self.sha = json.loads((self.package / "manifest.json").read_text())["files"]["runtime/adx-execd"]
+
+    def profile(self, backend):
+        return {
+            "rootfs": {"runtime_class": backend, "type": "local",
+                       "path": str(self.package / "runtime/adx-runtime-rootfs.img")},
+            "bootstrap": {"type": "bind", "root": str(self.root / "runtime/execd" / self.sha),
+                          "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
+        }
 
     def spawn(self, name, args, env=None):
         with (self.run / f"{name}.log").open("ab") as log:
@@ -233,12 +244,6 @@ class Acceptance:
             "socket": str(socket or self.jw_socket),
             "conch_socket": str(self.conch_socket) if "conch" in self.backends else None,
             "state_dir": str(self.run / case / "state"),
-            "bootstrap": {
-                "image": str(self.root / "artifacts/execd.erofs"),
-                "sha256": self.sha,
-                "target": "/__adx",
-                "command": ["/__adx/usr/local/bin/adx-execd"],
-            },
             "classes": {},
         }
         for backend in self.backends:
@@ -255,7 +260,7 @@ class Acceptance:
         with (config.parent / "driver.log").open("ab") as log:
             p = await asyncio.create_subprocess_exec(
                 str(self.root / "target/debug/examples/jiuwenbox_acceptance"),
-                str(config),
+                str(config), json.dumps(self.profile(self.backends[0])),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=log,
@@ -292,13 +297,13 @@ class Acceptance:
             raise AssertionError(result)
         return result["value"]
 
-    @staticmethod
-    def spec(environment_id, backend):
+    def spec(self, environment_id, backend):
         return {
             "id": environment_id,
             "tenant_id": "acceptance",
             "image": "acceptance:v1",
             "runtime_class": backend,
+            "runtime_profile": self.profile(backend),
             "resources": {"cpu_millis": 1000, "memory_bytes": 536870912, "disk_bytes": 0},
             "priority": 0,
             "execution": {
@@ -329,7 +334,7 @@ class Acceptance:
                 raise TimeoutError(f"Execd not ready: {ip}")
             probe = (
                 "sha256sum /__adx/usr/local/bin/adx-execd; grep ' /__adx ' /proc/mounts; "
-                "if touch /__adx/SHOULD_NOT_WRITE 2>/dev/null; then exit 9; fi; echo EROFS_READONLY_OK"
+                "if touch /__adx/SHOULD_NOT_WRITE 2>/dev/null; then exit 9; fi; echo BIND_READONLY_OK"
             )
             response = await client.post(
                 f"http://{ip}:50090/invoke",
@@ -337,18 +342,11 @@ class Acceptance:
             )
             response.raise_for_status()
             result = response.json()
-            if not (result["exit_code"] == 0 and "EROFS_READONLY_OK" in result["stdout"]):
+            if not (result["exit_code"] == 0 and "BIND_READONLY_OK" in result["stdout"]):
                 raise AssertionError(result)
-            expected = hashlib.sha256(
-                (self.root / "target/x86_64-unknown-linux-musl/release/adx-execd").read_bytes()
-            ).hexdigest()
-            if expected not in result["stdout"]:
+            if self.sha not in result["stdout"]:
                 raise AssertionError(result)
-            (self.run / case / "guest-erofs.json").write_text(json.dumps(result, indent=2))
-        mounts = command("findmnt", "-J", "-T", str(self.run / case / "state/bootstrap" / self.sha))
-        if not ("erofs" in mounts and "ro," in mounts):
-            raise AssertionError(mounts)
-        (self.run / case / "host-erofs.json").write_text(mounts)
+            (self.run / case / "guest-bind.json").write_text(json.dumps(result, indent=2))
         return environment_id
 
     def records(self, config):
@@ -432,11 +430,6 @@ class Acceptance:
                         leftovers.append("execd:" + proc.name)
             except (FileNotFoundError, PermissionError, ProcessLookupError):
                 pass
-        mount = config.parent / "state/bootstrap" / self.sha
-        retained = command("findmnt", "-J", "-M", str(mount), check=False)
-        if records:
-            if not ("erofs" in retained and "ro," in retained):
-                raise AssertionError(retained)
         if self.run in config.parents:
             if not (not (config.parent / "state/ownership.sqlite").exists()):
                 raise AssertionError("acceptance condition failed")
@@ -455,7 +448,6 @@ class Acceptance:
             )
         output = {
             "expected": records,
-            "retained_bootstrap": json.loads(retained) if retained else None,
             "leftovers": leftovers,
         }
         (config.parent / "audit.json").write_text(json.dumps(output, indent=2))
@@ -583,12 +575,10 @@ class Acceptance:
                     leftovers.append("backend-process:" + proc.name)
             except (FileNotFoundError, PermissionError, ProcessLookupError):
                 pass
-        retained_loops = command("losetup", "-j", str(self.root / "artifacts/execd.erofs")).splitlines()
         rules = command("iptables-save", "-t", "filter")
         leftovers.extend(line for line in rules.splitlines() if line.startswith((":ADXJI", ":ADXJE")))
         output = {
             "leftovers": leftovers,
-            "retained_bootstrap_loops": retained_loops,
             "conch_bridge_ports": json.loads(command("ip", "-j", "link", "show", "master", "adxjbc0"))
             if "conch" in self.backends
             else [],

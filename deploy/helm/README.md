@@ -21,12 +21,11 @@ helm lint --strict deploy/helm -f deploy/helm/examples/minimal/values.yaml
 helm template agent-dx deploy/helm -f deploy/helm/examples/minimal/values.yaml
 ```
 
-For a runsc bind pool, create `/opt/adx` and run `python3 /package/lib/package_manifest.py --host-architecture --execd-bind-prefix /opt/adx /package`
-as root when building the node image. Keep the installed `/opt/adx/runtime/init`,
-`/opt/adx/runtime/execd/<sha256>` and split EROFS. On both control and node releases
-set `execd_bind_sha256` to the installed Execd digest and `runtime_payload_path`
-to `/opt/adx/runtime/<split-image-sha256>.erofs`. Both default and custom roots
-use the separate init. An empty digest keeps the full EROFS profile.
+Build the node image with `python3 /package/lib/package_manifest.py --host-architecture --install-prefix /opt/adx /package` as root.
+Keep the installed `/opt/adx/runtime/init`, `/opt/adx/runtime/execd/<sha256>` and RootFS.
+Both the control and node images need the release manifest at `/opt/adx/manifest.json`.
+Set `runtime_payload_path` to the installed `/opt/adx/runtime/<rootfs-sha256>.erofs`.
+The chart selects bind mounts by default. `adxctl` reads the Execd digest from the manifest.
 To enable historical restore, set `node.execd_cache_bytes` to a positive byte
 budget (for example, `536870912` for 512 MiB). Omit it or set it to zero to
 disable archiving and downloading. Both daemons must see the node-private

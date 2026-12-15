@@ -2009,37 +2009,6 @@ async fn backend_transport_failure_remains_unavailable() {
 }
 
 #[tokio::test]
-async fn mixed_router_delete_before_start_fences_jiuwenbox_too() {
-    let (sandboxd, _harness) = connect(Server::default()).await;
-    let directory = tempfile::tempdir().unwrap();
-    let config = serde_json::from_value(serde_json::json!({
-        "socket": directory.path().join("unused.sock"),
-        "state_dir": directory.path().join("journal"),
-        "bootstrap": {"image":directory.path().join("unused.erofs"),"sha256":"a".repeat(64),"target":"/__adx","command":["/__adx/usr/local/bin/adx-execd"]},
-        "classes": {"supervisor":{"images":{"execd:test":{}}}}
-    })).unwrap();
-    let jiuwenbox = adxlet::jiuwenbox::Jiuwenbox::with_host(
-        config,
-        Config::default(),
-        Arc::new(adxlet::jiuwenbox::host::LinuxHost),
-    )
-    .await
-    .unwrap();
-    let router =
-        adxlet::runtime_router::RuntimeRouter::new(Some(sandboxd), Some(jiuwenbox.clone()))
-            .unwrap();
-    router.remove("i-1").await.unwrap();
-    assert!(jiuwenbox.owns("i-1").await.unwrap());
-    let mut wanted = spec();
-    wanted.runtime_class = "supervisor".into();
-    wanted.resources.disk_bytes = 0;
-    assert!(matches!(
-        router.start(&wanted, "i-1", 1, &[]).await,
-        Err(adx_core::Error::Conflict)
-    ));
-}
-
-#[tokio::test]
 async fn public_authority_cycle_collects_sandboxd_orphan_without_local_controller() {
     let server = Server::default();
     let (creator, harness) = connect(server.clone()).await;
@@ -2524,7 +2493,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
     let server = Server::default();
     let backend = serde_json::from_value(serde_json::json!({
         "socket":tmp.path().join("j.sock"),"state_dir":tmp.path().join("jiu"),
-        "classes":{"supervisor":{"images":{"agent:v1":{}}}}
+        "classes":{"supervisor":{"images":{"execd:test":{}}}}
     }))
     .unwrap();
     let jiuwenbox = adxlet::jiuwenbox::Jiuwenbox::with_host(
@@ -2540,6 +2509,22 @@ async fn execd_bind_create_restore_and_session_measurements() {
         adxlet::runtime_router::RuntimeRouter::new(Some(adapter.clone()), Some(jiuwenbox)).unwrap();
     assert_eq!(mixed.recovery_labels(), labels);
     assert!(mixed.checkpoint_supported("supervisor").await.is_err());
+    // Delete-before-start must fence both backends on a mixed node.
+    mixed.remove("i-1").await.unwrap();
+    let mut wanted = spec();
+    wanted.runtime_class = "supervisor".into();
+    wanted.resources.disk_bytes = 0;
+    wanted.runtime_profile = environment.runtime_profile.clone();
+    wanted
+        .runtime_profile
+        .as_mut()
+        .unwrap()
+        .select_runtime("supervisor");
+    assert!(matches!(
+        mixed.start(&wanted, "i-1", 1, &[]).await,
+        Err(adx_core::Error::Conflict)
+    ));
+
     assert!(!labels.contains_key("ADX_RECOVERY_EXECD_HISTORY"));
     assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
     assert!(labels.contains_key("ADX_RECOVERY_ROOTFS_SHA256"));

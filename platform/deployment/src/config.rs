@@ -621,7 +621,7 @@ impl Deployment {
         self.logging.validate()?;
         self.tracing.validate()?;
         if let Some(environment) = &self.runtime_profile {
-            environment.validate()?;
+            environment.validate_deployment()?;
         }
         if self.schema_version != 1
             || !self.package_dir.is_absolute()
@@ -873,6 +873,36 @@ impl Deployment {
     pub fn render(&self, output_directory: &Path) -> Result<Vec<Process>> {
         self.validate()?;
         self.validate_redis_tls_material()?;
+        let mut runtime = self.runtime_profile.clone().filter(|_| {
+            self.services
+                .iter()
+                .any(|service| matches!(service.role, Role::Adxlet | Role::ApiServer))
+        });
+        if let Some(profile) = &mut runtime {
+            let boot = &mut profile.bootstrap;
+            if let Some(root) = boot
+                .root
+                .strip_suffix("/execd")
+                .filter(|_| boot.r#type == "bind")
+            {
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(self.package_dir.join("manifest.json"))?)?;
+                let digest = |key: &str| {
+                    manifest["files"][key]
+                        .as_str()
+                        .filter(|s| adx_core::checkpoint::is_sha256(s))
+                        .ok_or("missing runtime artifact SHA256 in package manifest")
+                };
+                if Path::new(&profile.rootfs.path)
+                    == self.package_dir.join("runtime/adx-runtime-rootfs.img")
+                {
+                    profile.rootfs.path =
+                        format!("{root}/{}.erofs", digest("runtime/adx-runtime-rootfs.img")?);
+                }
+                boot.root = format!("{root}/execd/{}", digest("runtime/adx-execd")?);
+                profile.validate()?;
+            }
+        }
         fs::create_dir(output_directory)?;
         fs::set_permissions(output_directory, fs::Permissions::from_mode(0o700))?;
         let mut processes = Vec::new();
@@ -937,7 +967,7 @@ impl Deployment {
                 }
                 Role::Adxlet | Role::ApiServer => {
                     let fields = config_object_mut(&mut config)?;
-                    if let Some(environment) = &self.runtime_profile {
+                    if let Some(environment) = &runtime {
                         fields.insert(
                             "runtime_profile".to_owned(),
                             serde_json::to_value(environment)?,

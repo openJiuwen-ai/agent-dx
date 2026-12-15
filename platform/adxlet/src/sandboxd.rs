@@ -312,21 +312,19 @@ impl Sandboxd {
         }
         // Deployment rootfs files must remain immutable for the process lifetime.
         // Hash bytes once off the async executor; a changed image requires a new session.
-        let profile = config.runtime_profile.clone();
-        let binaries = config.checkpoint_runtime_binaries.clone();
-        let (rootfs_identity, recovery_profiles, history) =
+        let (config, rootfs_identity, recovery_profiles, history) =
             tokio::task::spawn_blocking(move || {
-                let identity = rootfs_identity(profile.as_ref())?;
-                let history =
-                    if let Some(p) = profile.as_ref().filter(|p| p.bootstrap.r#type == "bind") {
-                        recovery::verify_execd(&p.bootstrap)?;
-                        recovery::verify_init(&p.bootstrap)?;
-                        crate::execd_history::History::open(&p.bootstrap, config.execd_cache_bytes)?
-                    } else {
-                        None
-                    };
-                let profiles = recovery::profiles(identity.as_ref(), &binaries)?;
-                Ok::<_, Error>((identity, profiles, history))
+                let profile = config.runtime_profile.as_ref();
+                let identity = rootfs_identity(profile)?;
+                let history = if let Some(p) = profile.filter(|p| p.bootstrap.r#type == "bind") {
+                    recovery::verify_execd(&p.bootstrap)?;
+                    recovery::verify_init(&p.bootstrap)?;
+                    crate::execd_history::History::open(&p.bootstrap, config.execd_cache_bytes)?
+                } else {
+                    None
+                };
+                let profiles = recovery::profiles(identity.as_ref(), &config)?;
+                Ok::<_, Error>((config, identity, profiles, history))
             })
             .await
             .map_err(unavailable)??;
@@ -960,7 +958,7 @@ pub(crate) fn build_start_request(
         .iter()
         .map(environment_mount)
         .collect::<Result<Vec<_>>>()?;
-    if custom_rootfs || spec.execd_bind().is_some() {
+    if custom_rootfs || environment.is_some_and(|p| p.bootstrap.r#type != "image") {
         mounts.extend(environment.map_or_else(Vec::new, |e| {
             vec![proto::Mount {
                 r#type: if e.bootstrap.r#type == "image" {
@@ -1167,8 +1165,17 @@ fn deployment_environment_accepts(
             let same_root = requested.rootfs.r#type == configured.rootfs.r#type
                 && requested.rootfs.path == configured.rootfs.path
                 && requested.rootfs.image == configured.rootfs.image;
+            let same_bootstrap = if configured.bootstrap.r#type == "bind"
+                && configured.rootfs.runtime_class != spec.runtime_class
+            {
+                let mut selected = configured.clone();
+                selected.select_runtime(&spec.runtime_class);
+                requested.bootstrap == selected.bootstrap
+            } else {
+                requested.bootstrap == configured.bootstrap
+            };
             requested.env == configured.env
-                && requested.bootstrap == configured.bootstrap
+                && same_bootstrap
                 && (same_root || (spec.custom_rootfs() && spec.execd_bind().is_some()))
         }
         _ => false,

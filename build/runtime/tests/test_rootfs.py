@@ -85,8 +85,8 @@ class RuntimeRootfsTests(unittest.TestCase):
                 with tarfile.open(candidate, 'w:gz') as tar:
                     tar.add(component, arcname='.')
 
-            guest = {'adx-execd': binary.read_bytes(), 'envd': envd_binary.read_bytes()}
-            guest_modes = {'adx-execd': 0o755, 'envd': 0o755}
+            guest = {'envd': envd_binary.read_bytes()}
+            guest_modes = {'envd': 0o755}
 
             def run(command, **kwargs):
                 if command[0] == str(mkfs):
@@ -122,6 +122,8 @@ class RuntimeRootfsTests(unittest.TestCase):
                 ROOTFS.build(binary, first, base_archive=archive, target=TARGET, envd=envd)
                 first.with_suffix('.json').rename(release)
                 shutil.copyfile(binary, component / 'adx-execd')
+                (component / 'adx-init').write_bytes(b'init')
+                (component / 'adx-bootstrap.img').write_bytes(b'bootstrap')
                 (component / 'envd-LICENSE').write_text('test license')
                 (component / 'envd-manifest.json').write_text(json.dumps({'sha256': ROOTFS.sha256(envd_binary)}))
                 package(previous_commit)
@@ -150,7 +152,9 @@ class RuntimeRootfsTests(unittest.TestCase):
                 self.assertNotIn('reused_from', build_image('corrupt-deflate', ROOTFS.sha256(candidate))[1])
                 candidate.write_bytes(valid_archive)
 
-                for name, path in (('execd', binary), ('envd', envd_binary), ('recipe', mkfs)):
+                binary.write_bytes(b'updated Execd')
+                self.assertEqual(build_image('different-execd', digest)[0].read_bytes(), first.read_bytes())
+                for name, path in (('envd', envd_binary), ('recipe', mkfs)):
                     with self.subTest(changed=name):
                         old = path.read_bytes()
                         path.write_bytes(old + b'changed')
@@ -222,8 +226,12 @@ class RuntimeRootfsTests(unittest.TestCase):
                 for name in ['.', 'usr', 'usr/local', 'usr/local/bin', '__adx']:
                     self.assertEqual(stat.S_IMODE((root / name).stat().st_mode), 0o755, name)
                 self.assertEqual(stat.S_IMODE((root / 'tmp').stat().st_mode), 0o1777)
-                self.assertEqual((root / '__adx/usr').readlink(), Path('/usr'))
-                self.assertEqual((root / 'usr/local/bin/adx-execd').read_bytes(), binary.read_bytes())
+                self.assertFalse((root / 'usr/local/bin/adx-execd').exists())
+                for mount in ('__adx', '__adx_init'):
+                    self.assertEqual(list((root / mount).iterdir()), [])
+                metadata = json.loads((root / 'etc/adx-runtime-rootfs.json').read_text())
+                self.assertNotIn('execd_sha256', metadata)
+                self.assertEqual(metadata['layout'], 'split-v1')
                 observed.append(True)
                 Path(command[-2]).write_bytes(b'EROFS fixture')
 
@@ -239,27 +247,6 @@ class RuntimeRootfsTests(unittest.TestCase):
             metadata = json.loads((base / 'runtime.json').read_text())
             self.assertEqual(metadata['distribution'], 'openEuler')
             self.assertEqual(metadata['rootfs_sha256'], hashlib.sha256(b'EROFS fixture').hexdigest())
-
-    def test_split_image_does_not_embed_execd_or_its_identity(self):
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            source, archive, binary = fixture(base)
-
-            def inspect_image(command, **_kwargs):
-                if command[0] == '/mock/mkfs.erofs':
-                    root = Path(command[-1])
-                    self.assertFalse((root / 'usr/local/bin/adx-execd').exists())
-                    for mount in ('__adx', '__adx_init'):
-                        self.assertEqual(list((root / mount).iterdir()), [])
-                    metadata = json.loads((root / 'etc/adx-runtime-rootfs.json').read_text())
-                    self.assertNotIn('execd_sha256', metadata)
-                    self.assertEqual(metadata['layout'], 'split-v1')
-                    Path(command[-2]).write_bytes(b'EROFS fixture')
-
-            with patch.object(ROOTFS, 'SOURCE', source), patch.object(ROOTFS, 'static_executable'), \
-                 patch.object(ROOTFS, '_executable', side_effect=lambda name: str(Path('/mock') / name)), \
-                 patch.object(ROOTFS.subprocess, 'run', side_effect=inspect_image):
-                ROOTFS.build(binary, base / 'runtime.img', base_archive=archive, target=TARGET, split_execd=True)
 
     def test_base_checksum_is_checked_before_extracting(self):
         with tempfile.TemporaryDirectory() as directory:

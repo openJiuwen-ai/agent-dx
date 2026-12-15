@@ -10,7 +10,6 @@ Install this verified ADX release package on the current Linux host.
 Options:
   --prefix DIR       ADX installation root (default: /opt/adx)
   --bin-dir DIR      Directory exposed through PATH (default: /usr/local/bin)
-  --execd-bind       Prepare a minimal digest-addressed Execd tree for runsc or Jiuwenbox
   --replace          Replace the same release if it is already installed
   -h, --help         Show this help
 USAGE
@@ -19,7 +18,6 @@ USAGE
 prefix=/opt/adx
 bin_dir=/usr/local/bin
 replace=0
-execd_bind=0
 while (($#)); do
   case "$1" in
     --prefix)
@@ -32,7 +30,6 @@ while (($#)); do
       bin_dir=$2
       shift 2
       ;;
-    --execd-bind) execd_bind=1; shift ;;
     --replace) replace=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -114,11 +111,7 @@ if [[ $with_sandboxd == 1 ]]; then
 fi
 # Apply destination SELinux labels instead of copying labels from extraction.
 cp -aZ "$source_dir"/. "$stage"/
-if [[ $execd_bind == 1 ]]; then
-  verify_package "$stage" --execd-bind-prefix "$prefix"
-else
-  verify_package "$stage"
-fi
+verify_package "$stage" --install-prefix "$prefix"
 
 backup=
 if [[ -e $release ]]; then

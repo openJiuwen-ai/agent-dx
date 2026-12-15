@@ -1,6 +1,6 @@
 # 内置运行环境
 
-统一部署配置的 `runtime_profile` 定义实例默认根文件系统和 bootstrap。运行环境可以来自本地 EROFS 文件，也可以来自同一个不可变 OCI image。Linux 发布包的默认本地 rootfs 基于 `openeuler/openeuler:24.03-lts`，保留发行版自带的 bash、GNU 工具、共享库、CA 证书及 Python，再加入静态 Execd。显式配置的 OCI 来源由部署者准备。
+统一部署配置的 `runtime_profile` 定义实例默认根文件系统和 bootstrap。运行环境可以来自本地 EROFS 文件，也可以来自同一个不可变 OCI image。Linux 发布包的默认本地 rootfs 基于 `openeuler/openeuler:24.03-lts`，保留发行版自带的 bash、GNU 工具、共享库、CA 证书及 Python，Execd 随包独立安装。显式配置的 OCI 来源由部署者准备。
 
 ```json
 {
@@ -12,10 +12,10 @@
       "readonly": false
     },
     "bootstrap": {
-      "type": "erofs",
-      "root": "/opt/adx/current/runtime/adx-runtime-rootfs.img",
+      "type": "bind",
+      "root": "/opt/adx/runtime/execd",
       "target": "/__adx",
-      "entrypoint": ["/__adx/usr/local/bin/adx-execd"],
+      "entrypoint": ["/__adx_init/adx-init"],
       "image_process_config": "/etc/adx-image-process.json"
     },
     "env": {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
@@ -54,10 +54,10 @@ OCI 配置使用同一个 digest 引用作为默认 rootfs 和自定义镜像的
 
 | 请求 | 行为 |
 |---|---|
-| 不传 image | 选择的内置环境直接作为 rootfs；内置 `/__adx/usr -> /usr` 等软链接保证统一入口有效。 |
-| 指定 image | 用户镜像作为根文件系统。按配置将完整 EROFS、最小 Execd 目录或 OCI 环境只读挂载到 `/__adx`。OCI 目录使用 `ro+rbind`，确保 runc 执行递归 bind 后保持只读；用户镜像不需要预装 Execd。 |
-| 仅指定 runtime | 在配置允许的后端中选择，保留内置环境，不添加 bootstrap 挂载。 |
-| 仅指定 readonly | 只覆盖默认 rootfs 的只读属性，保留部署配置中的来源、runtime 和 bootstrap，不添加 bootstrap 挂载。 |
+| 不传 image | 部署的默认根作为 rootfs。本地根另外只读挂载 Execd。 |
+| 指定 image | 用户镜像作为根文件系统。按配置将独立启动 EROFS、Execd 目录或 OCI 环境只读挂载到 `/__adx`。OCI 目录使用 `ro+rbind`，确保 runc 执行递归 bind 后保持只读；用户镜像不需要预装 Execd。 |
+| 仅指定 runtime | 在配置允许的后端中选择，保留内置环境，沿用对应的启动挂载。 |
+| 仅指定 readonly | 只覆盖默认 rootfs 的只读属性，保留部署配置中的来源、runtime 和 bootstrap，沿用对应的启动挂载。 |
 | 指定 image 或 S3 来源 | 原子替换默认 rootfs 来源；未指定的 runtime 和 readonly 继续继承部署默认值，并把配置的 bootstrap 只读挂载到 `/__adx` 提供 Execd。 |
 
 EROFS 本身不会被修改；`rootfs.readonly=false` 表示实例获得自己的可写文件系统。执行后端支持范围仍由 sandboxd 决定。
@@ -78,24 +78,12 @@ API Server 把合并后的配置放入 `EnvironmentSpec.runtime_profile`（`Runt
 
 ### runsc 独立挂载 Execd 和 init
 
-Linux 发布包包含静态 `adx-init`、`adx-execd` 和不含 Execd 的 `adx-split-rootfs.img`。原生构建需要 `musl-gcc`。普通 runsc 池执行 `sudo ./install.sh --prefix /opt/adx --execd-bind`。按 `manifest.json` 中 `files` 的 `runtime/adx-split-rootfs.img` 和 `runtime/adx-execd` 摘要分别替换下方占位符，API Server 和节点使用相同配置，保留部署现有的 `env` 和镜像进程配置。
+Linux 发布包只构建一份 `runtime/adx-runtime-rootfs.img`，其中不含 Execd。执行 `sudo ./install.sh --prefix /opt/adx` 即可准备节点。上面的配置用于 `adxctl`，渲染时从 `package_dir/manifest.json` 读取 `runtime/adx-execd` 的 SHA256，拼出 `/opt/adx/runtime/execd/<摘要>`。指向包内默认镜像的路径同时解析为 `/opt/adx/runtime/<RootFS摘要>.erofs`。直接用 JSON 启动 API Server 和 adxlet 时须提供已解析的绝对路径。控制面和节点使用相同的发布清单。
 
-```yaml
-runtime_profile:
-  rootfs:
-    runtime_class: runsc
-    type: local
-    path: /opt/adx/runtime/<根摘要>.erofs
-    readonly: false
-  bootstrap:
-    type: bind
-    root: /opt/adx/runtime/execd/<Execd摘要>
-    target: /__adx
-    entrypoint: ["/__adx_init/adx-init"]
-    image_process_config: /etc/adx-image-process.json
-```
-
-默认根和自定义根均从 `/__adx_init` 和 `/__adx` 两个只读目录启动。PID 1 将自身复制到 sealed memfd，启动 `/__adx/usr/local/bin/adx-execd`，转发信号并回收孤儿进程。Execd 从文件运行。禁止覆盖挂载点及其子路径。[Jiuwenbox 的 Supervisor 和 Conch](../testing/jiuwenbox-runtime.md#启动和配置) 可共用同一份 Execd 目录，直接启动 Execd，无需挂载 init。Firecracker、需要额外服务的自定义根和使用 `managedRuntimeProfile` 的部署继续使用完整运行环境。
+- runsc 对默认根和自定义根均只读挂载 `/__adx_init` 和 `/__adx`。静态 PID 1 将自身复制到 sealed memfd，启动 `/__adx/usr/local/bin/adx-execd`，转发信号并回收孤儿进程。Execd 从文件运行。
+- runc 和 [Jiuwenbox](../testing/jiuwenbox-runtime.md#启动和配置) 直接启动 `/__adx/usr/local/bin/adx-execd`。用户挂载不得覆盖平台目录或其子路径。
+- Firecracker 和 `managedRuntimeProfile` 使用独立启动镜像。保留本地 RootFS，设置 `bootstrap.type` 为 `erofs`，`root` 为 `/opt/adx/current/runtime/adx-bootstrap.img`，`target` 为 `/__adx`，`entrypoint` 为 `["/__adx/usr/local/bin/adx-execd"]`。托管后端的 BootstrapRoot 需与该路径一致。独立启动盘不在默认根摘要内，此模式不声明基于 runsc 的跨节点恢复能力，也不提供 Execd 历史版本下载。
+- 使用额外 guest 服务的自定义根需选择带对应服务的启动镜像。构建启用 envd 时，默认根中的路径为 `/usr/local/bin/envd`，独立启动镜像挂载后的路径为 `/__adx/usr/local/bin/envd`。仅挂载 Execd 目录的自定义根不提供 envd。
 
 安装器按摘要安装独立副本。节点注册时核对目录、权限、架构和摘要。运行中保持目录不可变，升级时排空旧节点，随新节点部署当前版本。新建使用节点自带版本。恢复和再次拍快照沿用原实例版本。旧入口的快照需保留原恢复池。验证见 [E2E 说明](../../build/e2e/README.md)。
 
@@ -123,7 +111,7 @@ Kata 的 PTY 同样由 guest 内的 Execd 分配。adxlet 在 Kata 创建请求�
 `build/runtime/rootfs.py` 按目标架构读取 `third_party/runtime-rootfs/source.json`，在构建时下载固定的 openEuler 文件系统归档并校验大小与 SHA256；不依赖构建机 Docker。离线构建可设置 `ADX_RUNTIME_ROOTFS_ARCHIVE` 指向同一归档的本地副本，仍执行相同校验。部署与沙箱创建直接使用随包本地 EROFS，不拉取 openEuler 镜像。
 
 发行版的目录权限、用户数据库、bash 与共享库保持原样；不会从构建宿主复制动态库。
-Execd 和可选 envd 必须为静态可执行文件。可选 envd 使用发行版 `/bin/bash`，默认用户仍由 `--envd-default-user` 指定。发布包包含 `runtime/adx-runtime-rootfs.json`，记录基础 OCI manifest、归档摘要、Execd 和最终 EROFS 摘要；包校验同时检查这些字段与目标架构。构建示例与进程部署见 [standalone](standalone.md)。
+Execd 和可选 envd 必须为静态可执行文件。可选 envd 使用发行版 `/bin/bash`，默认用户仍由 `--envd-default-user` 指定。发布包包含 `runtime/adx-runtime-rootfs.json`，记录基础 OCI manifest、归档摘要、布局和最终 EROFS 摘要；包校验同时检查这些字段与目标架构。构建示例与进程部署见 [standalone](standalone.md)。
 
 使用 EROFS 配置的节点必须支持从普通文件创建只读 loop 设备并实际挂载 EROFS。`/proc/filesystems` 中出现 `erofs` 只表示驱动已登记，不足以证明该内核构建和设备路径可用；对应 preflight 会对发布包内制品执行一次真实挂载和卸载。OCI 配置不要求 EROFS，仍要求 sandboxd 能访问并解析配置的 digest 引用。Buildkite K8s 验收使用 OCI 模式；本地与 standalone 验证继续覆盖 EROFS 模式。
 

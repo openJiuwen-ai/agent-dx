@@ -304,10 +304,6 @@
       },
       "additionalProperties": false
     },
-    "execd_bind_sha256": {
-      "type": "string",
-      "pattern": "^$|^[0-9a-f]{64}$"
-    },
     "runtime_payload_path": {
       "type": "string",
       "pattern": "^$|^/opt/adx/runtime/[0-9a-f]{64}\\.erofs$"
