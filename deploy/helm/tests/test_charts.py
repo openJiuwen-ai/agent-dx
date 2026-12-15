@@ -58,6 +58,15 @@ def _by_kind_name(docs):
     return {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
 
 
+def _node_files(extra=None):
+    core = _by_kind_name(_render_core(extra=extra))
+    pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+    bootstrap = next(
+        volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+    )
+    return core[("ConfigMap", bootstrap)]["data"]
+
+
 def _apiserver_configs(docs):
     configs = []
     for doc in docs:
@@ -188,23 +197,16 @@ class CoreHelmChartTests(unittest.TestCase):
     def test_node_renders_oci_zero_ref_ttl(self):
         for ttl in ("240h", "0s"):
             with self.subTest(ttl=ttl):
-                core = _by_kind_name(_render_core(extra=[f"node.oci_zero_ref_ttl={ttl}"]))
-                pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
-                bootstrap = next(
-                    volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
-                )
-                config = tomllib.loads(core[("ConfigMap", bootstrap)]["data"]["config.toml"])
+                files = _node_files([f"node.oci_zero_ref_ttl={ttl}"])
+                config = tomllib.loads(files["config.toml"])
                 self.assertEqual(config["plugin"]["image"]["oci_zero_ref_ttl"], ttl)
 
     def test_node_renders_checkpoint_recovery_settings(self):
         runsc_path = "/usr/local/bin/runsc"
-        core = _by_kind_name(_render_core(extra=[
+        files = _node_files([
             f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
             "node.max_concurrent_checkpoints=4",
-        ]))
-        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
-        bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
-        files = core[("ConfigMap", bootstrap)]["data"]
+        ])
         deployment = json.loads(files["deployment.yaml"])
         node_config = deployment["services"][0]["config"]
         self.assertEqual(node_config["checkpoint_runtime_binaries"], {"runsc": runsc_path})
@@ -216,6 +218,31 @@ class CoreHelmChartTests(unittest.TestCase):
         for path in ("usr/bin/runsc", "/usr//bin/runsc", "/usr/bin/./runsc", "/usr/bin/../runsc", "/usr/bin/runsc/"):
             with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
                 _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
+
+    def test_node_demand_restore_is_opt_in_runsc_config(self):
+        for extra in (None, ["node.demand_restore=false"]):
+            with self.subTest(extra=extra):
+                runtime = tomllib.loads(_node_files(extra)["config.toml"])["plugin"]["runtime"]
+                self.assertEqual(runtime["runsc"], {"platform": "systrap"})
+
+        runsc_path = "/usr/local/bin/runsc"
+        config = tomllib.loads(_node_files([
+            "node.demand_restore=true",
+            f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
+            "node.oci_zero_ref_ttl=240h",
+        ])["config.toml"])
+        runtime = config["plugin"]["runtime"]
+        self.assertEqual(runtime["runsc"], {
+            "platform": "systrap",
+            "lazy_demand_only": True,
+            "restore_map_unit": 65536,
+        })
+        self.assertEqual(runtime["runtime_binary"]["runsc"], runsc_path)
+        self.assertEqual(config["plugin"]["image"]["oci_zero_ref_ttl"], "240h")
+
+        for value in ('"true"', '"false"'):
+            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "demand_restore"):
+                _render_core(extra_json=[f"node.demand_restore={value}"])
 
     def test_node_workload_is_independent_of_control_image_updates(self):
         original = _by_kind_name(_render_core())

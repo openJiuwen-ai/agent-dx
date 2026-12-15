@@ -105,6 +105,20 @@ OCI layers and lowerdir chains after their last sandbox reference is released.
 An empty value uses the sandboxd default of `30m`. Set `"0s"` to disable
 time-based eviction. Disk pressure can still evict unreferenced entries.
 
+## Node demand restore
+
+For uncompressed runsc checkpoints with a separate pages file, set
+`node.demand_restore: true` to let the sandbox resume before reading all pages.
+The Chart sets `lazy_demand_only = true` and `restore_map_unit = 65536` under
+`[plugin.runtime.runsc]`. This requests background restore without eager page
+prefetching. Omitting the option or setting it to `false` leaves the sandboxd
+configuration unchanged.
+
+Supply a Node image with sandboxd and runsc binaries that support these options.
+The pinned runtime lacks this support. Helm does not install new binaries or
+migrate checkpoints. Verify that the image can read existing checkpoints before
+rolling out the change. Keep the backing pages file available while the sandbox runs.
+
 ## Node checkpoint recovery
 
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.

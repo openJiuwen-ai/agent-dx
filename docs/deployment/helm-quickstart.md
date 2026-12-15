@@ -57,6 +57,19 @@ kubectl -n adx-demo get pods,services
 
 默认的 `ingress.mode: standalone` 创建独立的通用 Ingress。等待 `redis`、`coordinator`、`apiserver`、`ingress` 和 `adx-node-0` 就绪。该示例的 Redis 和 Node 使用 `emptyDir`，Pod 被替换时会丢失各自的本地状态。需要持久存储或 SFS 时，按 [Core Chart 配置](../../deploy/helm/README.md) 配置相应存储后再承载业务。
 
+### 按需加载 runsc 快照内存
+
+如果快照未压缩且内存页单独存放，可以让沙箱先恢复运行，访问尚未载入的内存时再读相应的页。运行期间需保留快照的内存文件。
+
+仓库默认的运行时尚不支持此功能。启用前，先为 `images.node` 准备支持按需加载的 sandboxd 和 runsc，并确认新镜像能恢复已有快照。Helm 不会替换二进制或迁移快照。
+
+```yaml
+node:
+  demand_restore: true
+```
+
+省略该选项或设为 `false` 时，sandboxd 配置保持不变。开启后，按节点升级流程更新 Pod。检查新 Pod 的 `/work/sandboxd/config.toml`，确认 `[plugin.runtime.runsc]` 下出现 `lazy_demand_only = true` 和 `restore_map_unit = 65536`。
+
 ## 启动第一个 Environment
 
 在另一个终端保持端口转发运行：

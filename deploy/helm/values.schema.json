@@ -187,6 +187,9 @@
         "max_concurrent_checkpoints": {
           "type": "integer",
           "minimum": 1
+        },
+        "demand_restore": {
+          "type": "boolean"
         }
       }
     },
