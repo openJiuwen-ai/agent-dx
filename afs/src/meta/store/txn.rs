@@ -27,6 +27,13 @@ pub enum TxnCondition {
         node_id: String,
         session_id: String,
     },
+    /// Requires the stored write lease to equal this one and to be unexpired
+    /// by the clock of the writer deciding the transaction. A renewal that
+    /// keeps the lease epoch needs both: an expired lease still compares equal
+    /// to the copy its owner read before the expiry. Like
+    /// `NodeSessionCurrent`, it is decided once; replay applies the decided
+    /// facts and never evaluates it again.
+    DfsWriteLeaseLive(crate::dfs::WriteLease),
     /// Requires that the supplied process session is no longer current and
     /// live. This lets a new reserve replace a stale caller atomically.
     NodeSessionExpired {

@@ -142,23 +142,21 @@ impl MetaService for MetaRpc {
         if let Some(dfs) = &self.0.dfs {
             dfs.note_node_registration(&session.node_id, &session.session_id, dfs_node);
         }
-        let readiness = self
-            .0
-            .store
-            .as_deref()
-            .ok_or_else(|| {
-                afs_transport::grpc::error_status::error_to_status(
-                    super::super::store::unavailable_meta_store(),
-                )
-            })?
+        let store = self.0.store.as_ref().ok_or_else(|| {
+            afs_transport::grpc::error_status::error_to_status(
+                super::super::store::unavailable_meta_store(),
+            )
+        })?;
+        let readiness = store
             .backend_readiness()
             .await
             .map_err(afs_transport::grpc::error_status::error_to_status)?;
-        Ok(Response::new(register_node_reply(
-            session,
-            readiness,
-            crate::clock::now_unix_ms(),
-        )))
+        let mut reply = register_node_reply(session, readiness, crate::clock::now_unix_ms());
+        if self.0.dfs.is_some() {
+            reply.supports_write_reader = true;
+            reply.write_reader_meta_term = Some(store.writer_term());
+        }
+        Ok(Response::new(reply))
     }
 
     async fn lookup_node(

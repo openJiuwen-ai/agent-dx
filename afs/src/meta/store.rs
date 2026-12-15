@@ -110,6 +110,22 @@ pub trait MetaStore: Send + Sync {
     /// Pins one acknowledged revision for all reads belonging to a source resolution.
     fn read_view(&self) -> MetaFuture<'_, MetaReadView>;
 
+    /// Authority and its wall-clock observation must come from the same point
+    /// relative to an in-progress same-epoch renewal. Store also implements
+    /// the point read without pinning a compound view.
+    fn lease_view<'a>(&'a self, _inode: &'a InodeId) -> MetaFuture<'a, (MetaReadView, u64)> {
+        Box::pin(async move { Ok((self.read_view().await?, now_unix_ms())) })
+    }
+
+    fn read_lease<'a>(&'a self, inode: &'a InodeId) -> MetaFuture<'a, (MetaSnapshot, u64)> {
+        Box::pin(async move {
+            Ok((
+                self.read(MetaRead::DfsWriteLease(inode.clone())).await?,
+                now_unix_ms(),
+            ))
+        })
+    }
+
     /// Returns a linearizable snapshot for a single entity or request outcome.
     fn read(&self, read: MetaRead) -> MetaFuture<'_, MetaSnapshot>;
 

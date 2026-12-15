@@ -77,6 +77,15 @@ pub(super) fn condition_matches(state: &State, condition: &TxnCondition) -> bool
             node_id,
             session_id,
         } => current_session_matches(state, node_id, session_id),
+        TxnCondition::DfsWriteLeaseLive(lease) => {
+            lease.expires_at_unix_ms > now_unix_ms()
+                && state
+                    .entities
+                    .get(&MetaKey::DfsWriteLease(lease.inode_id.clone()))
+                    .is_some_and(|current| {
+                        matches!(&current.entity, MetaEntity::DfsWriteLease(stored) if stored == lease)
+                    })
+        }
         TxnCondition::NodeSessionExpired {
             node_id,
             session_id,

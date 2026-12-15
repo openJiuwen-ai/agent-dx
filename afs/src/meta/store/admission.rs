@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct Visible {
+    pub(super) lease_publication: LeasePublication,
     pub(super) metrics: StoreMetrics,
     pub(super) committed: ArcSwap<State>,
     pub(super) checkpoint_active: AtomicBool,
@@ -16,6 +17,52 @@ pub(super) struct Visible {
     /// cannot checkpoint. Gates the checkpoint loop and the WAL capacity wait.
     pub(super) maintenance: Option<journal::MaintenancePolicy>,
     pub(super) capture_charge_max_bytes: usize,
+}
+
+/// The sole WAL writer holds a stripe from before evaluating a same-epoch
+/// extension until its decision has been published or discarded. Reads for
+/// other stripes (and all ordinary metadata reads) remain independent.
+#[derive(Default)]
+pub(super) struct LeasePublication {
+    hash: std::collections::hash_map::RandomState,
+    stripes: [tokio::sync::RwLock<()>; 32],
+}
+
+impl LeasePublication {
+    fn stripe(&self, inode: &InodeId) -> usize {
+        use std::hash::BuildHasher;
+        (self.hash.hash_one(inode) % self.stripes.len() as u64) as usize
+    }
+
+    pub(super) async fn reading(&self, inode: &InodeId) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.stripes[self.stripe(inode)].read().await
+    }
+
+    pub(super) async fn publishing(
+        &self,
+        batch: &VecDeque<Pending>,
+    ) -> Vec<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        let mut stripes = std::collections::BTreeSet::new();
+        for item in batch {
+            if let Mutation::Transaction(txn) = &item.operation
+                && matches!(
+                    txn.operation,
+                    StoreOperation::DfsRenewWriteLease | StoreOperation::DfsAcquireWriteLease
+                )
+            {
+                for condition in &txn.conditions {
+                    if let TxnCondition::DfsWriteLeaseLive(lease) = condition {
+                        stripes.insert(self.stripe(&lease.inode_id));
+                    }
+                }
+            }
+        }
+        let mut guards = Vec::with_capacity(stripes.len());
+        for stripe in stripes {
+            guards.push(self.stripes[stripe].write().await);
+        }
+        guards
+    }
 }
 
 pub(super) struct CheckpointGuard {

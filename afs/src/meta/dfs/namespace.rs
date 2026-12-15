@@ -160,17 +160,13 @@ impl DfsService {
             .transpose()?;
         // ② of the registration, before the transaction that creates `I`.
         let session = lease.owner_session_id.clone();
-        let registered = reader.map(|reader| {
-            let seq = self.readers.insert(
-                &caller_id,
-                &lease.owner_session_id,
-                reader,
-                &inode.inode_id,
-                None,
-                false,
-            );
-            (reader, seq)
-        });
+        let registered = reader
+            .map(|reader| {
+                self.readers
+                    .begin(&caller_id, &session, reader, &inode.inode_id, None, false)
+                    .ok_or_else(|| conflict("reader already protects another create"))
+            })
+            .transpose()?;
         let created = self
             .create_attempts(
                 caller_id.clone(),
@@ -187,16 +183,10 @@ impl DfsService {
                 registered.is_some(),
             )
             .await;
-        match (created, registered) {
-            (Ok((inode, lease)), registered) => {
-                Ok((inode, lease, registered.map(|_| self.store.writer_term())))
-            }
-            (Err(error), Some((reader, seq))) => {
-                self.readers.remove_if(&caller_id, &session, reader, seq);
-                Err(error)
-            }
-            (Err(error), None) => Err(error),
-        }
+        let (inode, lease) = created?;
+        let term =
+            registered.and_then(|attempt| attempt.confirm().then(|| self.store.writer_term()));
+        Ok((inode, lease, term))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1351,19 +1341,15 @@ impl DfsService {
             None if source.length == 0 => {}
             None => return Err(conflict("lazy source requires committed length")),
         }
-        let Some(MetaEntity::DfsWriteLease(lease)) = self
-            .store
-            .read(MetaRead::DfsWriteLease(inode_id))
-            .await?
-            .entity
-        else {
+        let (snapshot, now) = self.store.read_lease(&inode_id).await?;
+        let Some(MetaEntity::DfsWriteLease(lease)) = snapshot.entity else {
             return Err(conflict(
                 "lazy source binding requires the current write owner",
             ));
         };
         if lease.owner_node_id != caller_id
             || lease.owner_session_id != caller_session_id
-            || lease.expires_at_unix_ms <= now_unix_ms()
+            || lease.expires_at_unix_ms <= now
         {
             return Err(conflict(
                 "lazy source binding requires the current write owner",
@@ -1379,7 +1365,7 @@ impl DfsService {
         txn.conditions.extend([
             TxnCondition::RequestAbsent(key.clone()),
             TxnCondition::EntityEquals(MetaEntity::DfsInode(current)),
-            TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(lease)),
+            TxnCondition::DfsWriteLeaseLive(lease),
             TxnCondition::NodeSessionCurrent {
                 node_id: caller_id,
                 session_id: caller_session_id,

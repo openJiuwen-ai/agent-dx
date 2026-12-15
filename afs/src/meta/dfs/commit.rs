@@ -78,7 +78,7 @@ impl DfsService {
         txn.conditions.extend([
             TxnCondition::RequestAbsent(request),
             TxnCondition::EntityEquals(MetaEntity::DfsInode(current)),
-            TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(current_lease)),
+            TxnCondition::DfsWriteLeaseLive(current_lease),
             TxnCondition::EntityEquals(MetaEntity::DfsReplicationConfig(replication.clone())),
             TxnCondition::Missing(MetaKey::DfsFileVersion(commit.file_version.id.clone())),
             TxnCondition::Missing(MetaKey::DfsLayoutRoot(commit.layout_root.id.clone())),

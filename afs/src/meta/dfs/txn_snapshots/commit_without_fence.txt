@@ -1,8 +1,8 @@
 txn 0: DfsCommitFileVersion RequestKey { caller_id: "writer", request_id: "commit" }
 conditions:
+  DfsWriteLeaseLive(WriteLease { inode_id: InodeId("inode:40a7c062e88bf147691d80ebf4793af0c665383fc2d35aba6e528b315b2c4e38"), owner_node_id: "writer", owner_session_id: "writer-s1", lease_epoch: 1, expires_at_unix_ms: <ms> })
   EntityEquals(DfsInode(InodeRecord { namespace_id: NamespaceId("default"), inode_id: InodeId("inode:40a7c062e88bf147691d80ebf4793af0c665383fc2d35aba6e528b315b2c4e38"), kind: Regular, attributes: InodeAttributes { mode: 420, uid: 0, gid: 0, nlink: 2, atime_unix_ms: 0, mtime_unix_ms: 0, ctime_unix_ms: 0 }, head_version: None, symlink_target: None, xattrs: {}, revision: 1 }))
   EntityEquals(DfsReplicationConfig(ReplicationConfig { desired_copies: 1, sync_required_copies: 1, min_distinct_nodes: 1, min_distinct_failure_domains: 1, local_copy: Required }))
-  EntityEquals(DfsWriteLease(WriteLease { inode_id: InodeId("inode:40a7c062e88bf147691d80ebf4793af0c665383fc2d35aba6e528b315b2c4e38"), owner_node_id: "writer", owner_session_id: "writer-s1", lease_epoch: 1, expires_at_unix_ms: <ms> }))
   Missing(DfsFileVersion(FileVersionId("version")))
   Missing(DfsGc)
   Missing(DfsLayoutRoot(LayoutRootId("layout")))

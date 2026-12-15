@@ -181,9 +181,7 @@ impl LeaseInterferenceStore {
             .conditions
             .iter()
             .find_map(|condition| match condition {
-                TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(lease)) => {
-                    Some(lease.inode_id.clone())
-                }
+                TxnCondition::DfsWriteLeaseLive(lease) => Some(lease.inode_id.clone()),
                 _ => None,
             })
             .expect("commit must fence its lease");
@@ -206,7 +204,7 @@ impl LeaseInterferenceStore {
         let mut mutation = MetaTxn::new(request.clone(), StoreOperation::DfsRenewWriteLease);
         mutation.conditions.extend([
             TxnCondition::RequestAbsent(request.clone()),
-            TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(lease.clone())),
+            TxnCondition::DfsWriteLeaseLive(lease.clone()),
         ]);
         match self.mode {
             Interference::UnlinkMetadata

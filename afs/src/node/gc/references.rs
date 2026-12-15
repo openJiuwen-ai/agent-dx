@@ -432,6 +432,17 @@ impl GcReferences {
         self.share_open_pin(key, &pin)?;
         Ok(pin)
     }
+    /// A mutable open that lost the verified linked head must acquire an
+    /// acknowledged durable reference, even if a soft reader of it is cached.
+    pub(crate) fn pin_durable_open(
+        self: &Arc<Self>,
+        inode: &InodeId,
+        version: Option<&FileVersionId>,
+    ) -> Result<Arc<GcPin>> {
+        let pin = self.pin_mode(inode, version, None)?;
+        self.observe_reader("durable");
+        Ok(pin)
+    }
     fn observe_reader(&self, kind: &str) {
         if let Some(metrics) = &self.metrics {
             metrics.reader_references.with_label_values(&[kind]).inc();

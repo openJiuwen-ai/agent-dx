@@ -73,15 +73,11 @@ impl DfsService {
         if inode.kind != InodeKind::Regular {
             return Err(invalid("DFS write lease requires a regular file"));
         }
-        let snapshot = self
-            .store
-            .read(MetaRead::DfsWriteLease(inode_id.clone()))
-            .await?;
+        let (snapshot, now) = self.store.read_lease(&inode_id).await?;
         let existing = match snapshot.entity {
             Some(MetaEntity::DfsWriteLease(lease)) => Some(lease),
             _ => None,
         };
-        let now = now_unix_ms();
         let mut lease = existing.clone().unwrap_or_else(|| WriteLease {
             inode_id: inode_id.clone(),
             owner_node_id: caller_id.clone(),
@@ -113,46 +109,57 @@ impl DfsService {
             requested_expiry
         };
 
-        let request = RequestKey::new(caller_id, operation_id.0.clone());
-        let outcome = RequestOutcome {
-            request: request.clone(),
-            operation: StoreOperation::DfsAcquireWriteLease,
-            result: OperationResult::DfsWriteLease(lease.clone()),
-        };
-        let mut txn = MetaTxn::new(request.clone(), StoreOperation::DfsAcquireWriteLease);
-        txn.conditions.push(TxnCondition::RequestAbsent(request));
-        match existing {
-            Some(current) => {
-                txn.conditions
-                    .push(TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(
-                        current,
-                    )))
-            }
-            None => txn
-                .conditions
-                .push(TxnCondition::Missing(MetaKey::DfsWriteLease(inode_id))),
-        }
+        let request = RequestKey::new(caller_id, operation_id.0);
+        let mut conditions = vec![TxnCondition::EntityEquals(MetaEntity::DfsInode(inode))];
         if replacing_lazy_owner {
-            txn.conditions.push(TxnCondition::NodeSessionCurrent {
+            conditions.push(TxnCondition::NodeSessionCurrent {
                 node_id: lease.owner_node_id.clone(),
                 session_id: lease.owner_session_id.clone(),
             });
         }
-        // GC can remove the inode in an earlier batch than the expired lease.
-        // Matching the old lease alone does not prove the file still exists.
-        txn.conditions
-            .push(TxnCondition::EntityEquals(MetaEntity::DfsInode(inode)));
-        txn.mutations.extend([
-            TxnMutation::Put(MetaEntity::DfsWriteLease(lease)),
-            TxnMutation::RecordRequestOutcome(outcome),
-        ]);
-        match self.store.compare_and_commit(txn).await? {
+        let outcome = self
+            .commit_acquired_lease(request, lease, existing, conditions)
+            .await?;
+        match outcome {
             TxnOutcome::ConditionFailed {
                 existing_outcome: None,
                 ..
             } => Ok(None),
             outcome => lease_outcome(outcome, StoreOperation::DfsAcquireWriteLease).map(Some),
         }
+    }
+
+    /// Commit with the inode/name/session conditions of the caller's pinned view.
+    pub(super) async fn commit_acquired_lease(
+        &self,
+        request: RequestKey,
+        lease: WriteLease,
+        previous: Option<WriteLease>,
+        conditions: Vec<TxnCondition>,
+    ) -> Result<TxnOutcome> {
+        let operation = StoreOperation::DfsAcquireWriteLease;
+        let mut txn = MetaTxn::new(request.clone(), operation);
+        txn.conditions = conditions;
+        txn.conditions
+            .push(TxnCondition::RequestAbsent(request.clone()));
+        txn.conditions.push(match previous {
+            // Keeping the epoch extends the old authority, which is valid only
+            // while it has not expired when the store decides.
+            Some(current) if current.lease_epoch == lease.lease_epoch => {
+                TxnCondition::DfsWriteLeaseLive(current)
+            }
+            Some(current) => TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(current)),
+            None => TxnCondition::Missing(MetaKey::DfsWriteLease(lease.inode_id.clone())),
+        });
+        txn.mutations.extend([
+            TxnMutation::Put(MetaEntity::DfsWriteLease(lease.clone())),
+            TxnMutation::RecordRequestOutcome(RequestOutcome {
+                request,
+                operation,
+                result: OperationResult::DfsWriteLease(lease),
+            }),
+        ]);
+        self.store.compare_and_commit(txn).await
     }
 
     async fn rebind_lazy_owner_for_peer(
@@ -227,12 +234,9 @@ impl DfsService {
     ) -> Result<(InodeRecord, WriteLease)> {
         for _ in 0..LEASE_ACQUIRE_RETRY_LIMIT {
             let inode = self.get_inode(inode_id.clone()).await?;
-            let snapshot = self
-                .store
-                .read(MetaRead::DfsWriteLease(inode_id.clone()))
-                .await?;
+            let (snapshot, now) = self.store.read_lease(&inode_id).await?;
             if let Some(MetaEntity::DfsWriteLease(lease)) = snapshot.entity
-                && lease.expires_at_unix_ms > now_unix_ms()
+                && lease.expires_at_unix_ms > now
                 && (lease.owner_node_id != caller_id || lease.owner_session_id != owner_session_id)
             {
                 return Ok((inode, lease));
@@ -304,7 +308,7 @@ impl DfsService {
         require_id(&owner_session_id, "owner_session_id")?;
         require_id(&operation_id.0, "operation_id")?;
         require_id(&inode_id.0, "inode_id")?;
-        let view = self.store.read_view().await?;
+        let (view, now) = self.store.lease_view(&inode_id).await?;
         let recorded = view
             .read(MetaRead::RequestOutcome(RequestKey::new(
                 caller_id.clone(),
@@ -367,7 +371,7 @@ impl DfsService {
                     "DFS stored {context} authority is incomplete"
                 )));
             }
-            if lease.expires_at_unix_ms > now_unix_ms() {
+            if lease.expires_at_unix_ms > now {
                 if observe_only {
                     return Ok(Some((inode, lease)));
                 }
@@ -506,7 +510,8 @@ impl DfsService {
             let mut txn = MetaTxn::new(request.clone(), StoreOperation::DfsRenewWriteLease);
             txn.conditions.extend([
                 TxnCondition::RequestAbsent(request),
-                TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(stored)),
+                // An expired epoch is not renewed, even one that was live when read.
+                TxnCondition::DfsWriteLeaseLive(stored),
             ]);
             txn.mutations.extend([
                 TxnMutation::Put(MetaEntity::DfsWriteLease(renewed)),
@@ -608,7 +613,7 @@ impl DfsService {
         txn.conditions.extend([
             TxnCondition::RequestAbsent(request),
             TxnCondition::EntityEquals(MetaEntity::DfsInode(current)),
-            TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(current_lease)),
+            TxnCondition::DfsWriteLeaseLive(current_lease),
         ]);
         txn.mutations.extend([
             TxnMutation::Put(MetaEntity::DfsInode(updated)),
@@ -631,10 +636,7 @@ impl DfsService {
                 "DFS write lease does not belong to caller and inode",
             ));
         }
-        let lease_snapshot = self
-            .store
-            .read(MetaRead::DfsWriteLease(inode_id.clone()))
-            .await?;
+        let (lease_snapshot, now) = self.store.read_lease(inode_id).await?;
         let current = match lease_snapshot.entity {
             Some(MetaEntity::DfsWriteLease(lease)) => lease,
             _ => return Err(conflict("DFS operation requires a current write lease")),
@@ -643,7 +645,7 @@ impl DfsService {
             || current.owner_node_id != presented.owner_node_id
             || current.owner_session_id != presented.owner_session_id
             || current.lease_epoch != presented.lease_epoch
-            || current.expires_at_unix_ms <= now_unix_ms()
+            || current.expires_at_unix_ms <= now
         {
             return Err(conflict("DFS write lease changed or expired"));
         }

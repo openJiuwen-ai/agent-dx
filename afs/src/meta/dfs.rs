@@ -44,6 +44,7 @@ pub use readers::{OpenFileRead, OpenedForRead, ReaderEntry};
 mod repair;
 mod replay;
 mod restore;
+mod rw_open;
 mod write_lease;
 use access::*;
 use placement::*;
@@ -73,6 +74,8 @@ pub struct DfsService {
     readers: Arc<readers::SoftReaders>,
     #[cfg(test)]
     reader_hook: Arc<std::sync::Mutex<Option<readers::BetweenInsertAndView>>>,
+    #[cfg(test)]
+    rw_acquire_hook: Arc<std::sync::Mutex<Option<readers::BetweenInsertAndView>>>,
 }
 
 // Store batches at most 64 submitted transactions in one durable commit pass.
@@ -163,6 +166,8 @@ impl DfsService {
             readers,
             #[cfg(test)]
             reader_hook: Arc::default(),
+            #[cfg(test)]
+            rw_acquire_hook: Arc::default(),
         }
     }
 

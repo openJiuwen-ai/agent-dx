@@ -60,3 +60,38 @@ fn registration_lease_does_not_exceed_requested_ttl() {
         sent + Duration::from_secs(30)
     );
 }
+
+#[cfg(feature = "dfs")]
+#[test]
+fn rw_open_registration_replaces_capability_on_each_accepted_reply() {
+    use crate::config::DataMode;
+    use crate::node::NodeReadiness;
+    use prost::Message;
+
+    // A version-12 registration reply serialized with the old schema: epoch
+    // 7 (field 2), remaining lifetime 30,000 ms (field 8), no capability.
+    let old = RegisterNodeReply::decode(&[0x10, 7, 0x40, 0xb0, 0xea, 0x01][..]).unwrap();
+    let readiness = NodeReadiness::new(true, None, None, None, None, DataMode::Grpc, None);
+    let sent = Instant::now();
+    let registration = |wire| checked_registration_readiness(wire, sent, sent).unwrap();
+    let wire = |supports, term| RegisterNodeReply {
+        supports_write_reader: supports,
+        write_reader_meta_term: term,
+        ..reply(30_000, 100_000)
+    };
+    let first = registration(wire(true, Some(3)));
+    readiness.note_initial_registration_capability(&first);
+    assert_eq!(readiness.write_reader_capability(), Some(3));
+    for (reply, expected) in [
+        (old, None),
+        (wire(true, Some(4)), Some(4)),
+        (wire(false, Some(4)), None),
+        (wire(true, None), None),
+        (wire(true, Some(0)), Some(0)),
+    ] {
+        let latest = registration(reply);
+        assert_eq!(latest.write_reader_term, expected);
+        readiness.note_registration_capability(&latest);
+        assert_eq!(readiness.write_reader_capability(), expected);
+    }
+}

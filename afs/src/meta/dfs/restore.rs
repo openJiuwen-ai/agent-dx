@@ -105,7 +105,7 @@ impl DfsService {
                     node_id: request.caller_id.clone(),
                     session_id: lease.owner_session_id.clone(),
                 },
-                TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(lease)),
+                TxnCondition::DfsWriteLeaseLive(lease),
                 TxnCondition::EntityEquals(MetaEntity::DfsInode(inode)),
                 TxnCondition::EntityEquals(MetaEntity::DfsFileVersion(version)),
                 TxnCondition::EntityEquals(MetaEntity::DfsLayoutRoot(layout)),

@@ -648,34 +648,19 @@ impl Backend for DistributedFs {
             None
         };
         let writable = flags & libc::O_ACCMODE != libc::O_RDONLY;
-        // B2, and the preflight half of B3: one Meta call resolves the
-        // inode and registers its head as this handle's reader (C-1). A
-        // write open then resolves its authority; if that view's head
-        // differs, the handle pins its own below.
-        // D-R3-2 ③ is not acted on yet: Meta's `writer_elsewhere` counts a
-        // write lease until it expires (up to 30 s after the last writer
-        // closed; Nodes do not hand leases back), so bypassing the page
-        // cache on it would also slow every read after another Node's write.
-        let (preflight, read_pin, _writer_elsewhere) =
-            self.open_preflight_for_read(&inode_id, ctx.pid)?;
-        let preflight = self.validate_inode(preflight)?;
-        if matches!(preflight.kind, InodeKind::Special(_)) {
-            return Err(Error::coded(
-                afs_error::IO_NOT_SUPPORTED,
-                "DFS special inode data path is handled by kernel/local device semantics",
-            ));
-        }
-        if lazy_fill::sealed(&preflight)
-            && (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0)
-        {
-            return Err(invalid("immutable-origin files only allow read opens"));
-        }
-        let (opened_inode, write_session) = if writable {
+        let name = self.recent_names.check(&inode_id, ctx.pid);
+        let (opened_inode, write_session, read_pin) = if writable {
             let mut retry_handoff = self.lease_handoff.enabled;
+            // The old owner may reject an open after another writer commits.
+            // Keep its pin across the entire replacement resolution.
+            let mut handoff_pin = None;
             loop {
                 let lease_admission = self.lease_admission(&inode_id)?;
-                let (inode, write_lease) = self.meta.resolve_write_authority(&inode_id)?;
-                let inode = self.validate_inode(inode)?;
+                let resolved =
+                    self.resolve_open_for_write(&inode_id, ctx.pid, name.as_name(), flags)?;
+                let inode = resolved.inode;
+                let write_lease = resolved.lease;
+                drop(handoff_pin.take());
                 let session = if write_lease.owner_node_id == self.identity.node_id
                     && write_lease.owner_session_id == self.identity.session_id
                 {
@@ -714,6 +699,7 @@ impl Backend for DistributedFs {
                                 && error.code() == afs_error::NODE_DFS_STALE_HANDLE =>
                         {
                             retry_handoff = false;
+                            handoff_pin = resolved.pin;
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -737,15 +723,19 @@ impl Backend for DistributedFs {
                     }
                     session
                 };
-                break (inode, Some(session));
+                break (inode, Some(session), resolved.pin);
             }
         } else {
+            let (preflight, pin, _) =
+                self.open_preflight_for_name(&inode_id, ctx.pid, name.as_name())?;
+            let preflight = self.validate_inode(preflight)?;
+            rw_open::validate_open_kind(&preflight, flags)?;
             let inode = if self.read_engine.has_external_backend() {
                 self.refresh_inode_record(preflight, true, true)?
             } else {
                 self.observe_inode_record(preflight)?
             };
-            (inode, None)
+            (inode, None, pin)
         };
         // Pinned at open: a read-only open with no local write activity and no
         // proxy provider reads this committed version until close (4a).

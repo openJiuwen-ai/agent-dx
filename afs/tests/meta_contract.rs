@@ -328,6 +328,7 @@ async fn dfs_write_authority_rpc_validates_fields_and_uses_new_endpoint() {
     use afs_protocol::meta::ResolveDfsWriteAuthorityRequest;
     let (store, _, original, _) = lock_resolver_fixture(30).await;
     let request = ResolveDfsWriteAuthorityRequest {
+        reader: None,
         caller_id: "node-b".into(),
         owner_session_id: "session-b".into(),
         operation_id: "resolve-write-rpc".into(),

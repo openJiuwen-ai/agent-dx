@@ -19,13 +19,9 @@ use crate::{
 
 /// Period of the background renewal loop.
 const LEASE_KEEPER_PERIOD: Duration = Duration::from_secs(1);
-/// A main path renews when the lease expires within this window.
-const SYNC_RENEW_BEFORE_EXPIRY_MS: u64 = 5_000;
-
-/// A main path must renew before proceeding: the lease expires within
-/// [`SYNC_RENEW_BEFORE_EXPIRY_MS`].
+/// Whether a foreground operation needs to refresh its write lease.
 pub(crate) fn should_renew(lease: &WriteLease) -> bool {
-    lease.expires_at_unix_ms <= now_unix_ms().saturating_add(SYNC_RENEW_BEFORE_EXPIRY_MS)
+    lease.needs_sync_renewal_at(now_unix_ms())
 }
 
 /// The background loop renews once a third of the lease term has passed.

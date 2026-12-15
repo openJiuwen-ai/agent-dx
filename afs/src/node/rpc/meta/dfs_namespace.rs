@@ -390,6 +390,57 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         self.resolve_dfs_write_authority(inode_id, crate::dfs::DFS_WRITE_LEASE_SECONDS)
     }
 
+    fn write_reader_capability(&self) -> Option<u64> {
+        self.registration
+            .get()?
+            .upgrade()?
+            .write_reader_capability()
+    }
+
+    fn resolve_write_with_reader(
+        &self,
+        reader: u64,
+        inode_id: &crate::dfs::InodeId,
+        name: Option<(&crate::dfs::InodeId, &[u8])>,
+        shared: bool,
+    ) -> afs_error::Result<Option<(crate::node::vfs::dfs::OpenedForRead, crate::dfs::WriteLease)>>
+    {
+        let attempt_id = self.request_id();
+        let reply = self.run(self.client().resolve_write_authority(
+            afs_protocol::meta::ResolveDfsWriteAuthorityRequest {
+                caller_id: self.node_id.clone(),
+                owner_session_id: self.session_id.clone(),
+                operation_id: attempt_id.clone(),
+                inode_id: inode_id.0.clone(),
+                lease_seconds: 0,
+                reader: Some(afs_protocol::meta::DfsWriteReaderRequest {
+                    reader,
+                    name_check: name.is_some(),
+                    namespace_id: self.namespace_id.0.clone(),
+                    parent_inode_id: name.map(|(p, _)| p.0.clone()).unwrap_or_default(),
+                    name: name.map(|(_, n)| n.to_vec()).unwrap_or_default(),
+                    share_read_cache: shared,
+                    attempt_id: attempt_id.clone(),
+                    acquire_lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
+                }),
+            },
+        ));
+        match reply {
+            Ok(reply) => decode_write_reader(reply.into_inner(), inode_id, reader, &attempt_id),
+            // An old Meta interpreted the zero duration as observe-only. Without
+            // a live lease it returns unavailable, with no side effect.
+            Err(error)
+                if matches!(
+                    error.code(),
+                    afs_error::NODE_VFS_UNAVAILABLE | afs_error::NODE_VFS_UNIMPLEMENTED
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn observe_write_authority(
         &self,
         inode_id: &crate::dfs::InodeId,
@@ -815,6 +866,41 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
 }
 
 #[cfg(feature = "dfs")]
+fn decode_write_reader(
+    reply: afs_protocol::meta::ResolveDfsWriteAuthorityReply,
+    inode_id: &crate::dfs::InodeId,
+    reader: u64,
+    attempt_id: &str,
+) -> afs_error::Result<Option<(crate::node::vfs::dfs::OpenedForRead, crate::dfs::WriteLease)>> {
+    let Some(proof) = reply.reader.filter(|p| {
+        p.registered && p.reader == reader && p.attempt_id == attempt_id && p.inode_id == inode_id.0
+    }) else {
+        return Ok(None);
+    };
+    let (Some(term), Some(inode), Some(lease)) = (proof.meta_term, reply.inode, reply.write_lease)
+    else {
+        return Ok(None);
+    };
+    if inode.inode_id != inode_id.0
+        || lease.inode_id != inode_id.0
+        || inode.head_version_id != proof.head_version_id
+    {
+        return Ok(None);
+    }
+    let inode = domain_dfs_inode(inode)?;
+    let lease = domain_dfs_write_lease(lease);
+    Ok(Some((
+        crate::node::vfs::dfs::OpenedForRead {
+            inode: Some(inode),
+            registered: true,
+            meta_term: term,
+            writer_elsewhere: false,
+        },
+        lease,
+    )))
+}
+
+#[cfg(feature = "dfs")]
 impl GrpcDfsMeta {
     fn resolve_dfs_write_authority(
         &self,
@@ -837,6 +923,7 @@ impl GrpcDfsMeta {
                             operation_id: self.request_id(),
                             inode_id: inode_id.0,
                             lease_seconds,
+                            reader: None,
                         },
                     ))
                     .await?
@@ -855,5 +942,101 @@ impl GrpcDfsMeta {
             }
             result
         })
+    }
+}
+
+#[cfg(all(test, feature = "dfs"))]
+mod write_reader_reply_tests {
+    use super::decode_write_reader;
+    use afs_protocol::meta as wire;
+    use prost::Message;
+
+    // Exactly the two fields generated for an old Meta. Its valid write
+    // authority alone cannot be evidence of a read registration.
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyReply {
+        #[prost(message, optional, tag = "1")]
+        inode: Option<wire::DfsInodeRecord>,
+        #[prost(message, optional, tag = "2")]
+        write_lease: Option<wire::DfsWriteLease>,
+    }
+
+    #[test]
+    fn rw_open_wire_missing_reader_must_fall_back() {
+        let inode = crate::dfs::InodeId::new("file");
+        let old = LegacyReply {
+            inode: Some(wire::DfsInodeRecord {
+                namespace_id: "default".into(),
+                inode_id: inode.0.clone(),
+                head_version_id: "v7".into(),
+                kind: wire::DfsInodeKind::Regular as i32,
+                attributes: Some(wire::DfsInodeAttributes {
+                    nlink: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            write_lease: Some(wire::DfsWriteLease {
+                inode_id: inode.0.clone(),
+                owner_node_id: "node-a".into(),
+                owner_session_id: "session-a".into(),
+                lease_epoch: 1,
+                expires_at_unix_ms: u64::MAX,
+            }),
+        };
+        let legacy =
+            wire::ResolveDfsWriteAuthorityReply::decode(old.encode_to_vec().as_slice()).unwrap();
+        let decode = |reply| decode_write_reader(reply, &inode, 42, "try-1");
+        assert!(decode(legacy.clone()).unwrap().is_none());
+        let registered = wire::DfsWriteReaderResult {
+            registered: true,
+            meta_term: Some(7),
+            inode_id: inode.0.clone(),
+            head_version_id: "v7".into(),
+            reader: 42,
+            attempt_id: "try-1".into(),
+        };
+        let with_reader = |reader| wire::ResolveDfsWriteAuthorityReply {
+            reader: Some(reader),
+            ..legacy.clone()
+        };
+        let (pin, _) = decode(with_reader(registered.clone())).unwrap().unwrap();
+        assert!(pin.registered && pin.meta_term == 7);
+        assert_eq!(
+            pin.inode.unwrap().head_version,
+            Some(crate::dfs::FileVersionId::new("v7"))
+        );
+        for invalid in [
+            wire::DfsWriteReaderResult {
+                registered: false,
+                ..registered.clone()
+            },
+            wire::DfsWriteReaderResult {
+                meta_term: None,
+                ..registered.clone()
+            },
+        ] {
+            assert!(decode(with_reader(invalid)).unwrap().is_none());
+        }
+        for mismatch in [
+            wire::DfsWriteReaderResult {
+                reader: 41,
+                ..registered.clone()
+            },
+            wire::DfsWriteReaderResult {
+                attempt_id: "old".into(),
+                ..registered.clone()
+            },
+            wire::DfsWriteReaderResult {
+                inode_id: "other".into(),
+                ..registered.clone()
+            },
+            wire::DfsWriteReaderResult {
+                head_version_id: "v6".into(),
+                ..registered
+            },
+        ] {
+            assert!(!matches!(decode(with_reader(mismatch)), Ok(Some(_))));
+        }
     }
 }

@@ -105,6 +105,19 @@ pub trait DfsMeta: Send + Sync {
         Box::pin(async move { self.get_file_version(&version_id) })
     }
 
+    fn write_reader_capability(&self) -> Option<u64> {
+        None
+    }
+    fn resolve_write_with_reader(
+        &self,
+        _reader: u64,
+        _inode: &InodeId,
+        _name: Option<(&InodeId, &[u8])>,
+        _shared: bool,
+    ) -> Result<Option<(OpenedForRead, WriteLease)>> {
+        Ok(None)
+    }
+
     fn open_write(&self, inode_id: &InodeId) -> Result<(InodeRecord, WriteLease)>;
     fn resolve_lock_authority(&self, inode_id: &InodeId) -> Result<(InodeRecord, WriteLease)> {
         self.open_write(inode_id)
