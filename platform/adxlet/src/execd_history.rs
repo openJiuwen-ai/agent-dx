@@ -1,5 +1,6 @@
 //! Deployment-owned Execd trees. A checkpoint can select a digest, never a host path.
 use adx_checkpoint_storage::{
+    cache::{usage, CacheSlot},
     execd::{Policy, HEADER, MAX_ELF},
     CheckpointAccess,
 };
@@ -11,7 +12,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -55,11 +56,10 @@ pub struct History {
 
 #[derive(Default)]
 struct Entry {
-    users: Weak<()>,
+    slot: CacheSlot,
     // Count all historical bytes. Only our own installations become evictable
     // after reconciliation has accounted for the previous process's mounts.
     awaiting_inventory: bool,
-    downloaded: u64,
     last_use: Option<Instant>,
     protected: bool,
     evicting: bool,
@@ -68,12 +68,14 @@ struct Entry {
 }
 
 impl Entry {
-    fn pin(&mut self) -> Arc<()> {
-        self.last_use = Some(Instant::now());
-        self.users.upgrade().unwrap_or_else(|| {
-            let pin = Arc::new(());
-            self.users = Arc::downgrade(&pin);
-            pin
+    fn eligible_use(&self, now: Instant) -> Option<Instant> {
+        self.last_use.filter(|at| {
+            self.slot.bytes > 0
+                && self.slot.idle()
+                && !self.protected
+                && !self.awaiting_inventory
+                && !self.evicting
+                && now.duration_since(*at) >= PREPARATION_TTL
         })
     }
 }
@@ -93,36 +95,28 @@ fn cache_install(
     if size > budget {
         return Err(io("artifact exceeds cache budget"));
     }
-    let mut goal = budget;
+    let limit = budget - size;
+    let mut goal = limit;
     loop {
         let victim = {
             let mut entries = cache.lock().map_err(io)?;
-            let used = entries.values().map(|e| e.downloaded).sum::<u64>();
-            if used + size <= goal {
-                entries.entry(digest.into()).or_default().downloaded = size;
+            let now = Instant::now();
+            let used = usage(
+                entries
+                    .iter()
+                    .map(|(id, e)| (id.as_str(), e.slot.bytes, e.eligible_use(now))),
+            );
+            if used.bytes <= goal || (used.oldest.is_none() && used.bytes <= limit) {
+                entries.entry(digest.into()).or_default().slot.bytes = size;
                 break;
             }
-            goal = (budget - budget / 5).max(size);
-            let candidate = entries
-                .iter_mut()
-                .filter(|(_, e)| {
-                    e.downloaded > 0
-                        && !e.protected
-                        && !e.awaiting_inventory
-                        && !e.evicting
-                        && e.users.strong_count() == 0
-                        && e.last_use.is_some_and(|t| t.elapsed() >= PREPARATION_TTL)
-                })
-                .min_by_key(|(_, e)| e.last_use);
-            let Some((key, entry)) = candidate else {
-                if used + size <= budget {
-                    entries.entry(digest.into()).or_default().downloaded = size;
-                    break;
-                }
-                return Err(io("Execd cache pinned or full"));
-            };
-            entry.evicting = true;
-            key.clone()
+            goal = limit.saturating_sub(budget / 5);
+            let (id, _) = used
+                .oldest
+                .ok_or_else(|| io("Execd cache pinned or full"))?;
+            let key = id.to_owned();
+            entries.get_mut(&key).ok_or_else(invalid)?.evicting = true;
+            key
         };
         let quarantine = root
             .join("execd")
@@ -133,7 +127,7 @@ fn cache_install(
             let entry = entries.get_mut(&victim).ok_or_else(invalid)?;
             entry.evicting = false;
             if moved.is_ok() {
-                entry.downloaded = 0;
+                entry.slot.bytes = 0;
             }
         }
         moved.map_err(io)?;
@@ -152,7 +146,8 @@ fn cache_install(
             .map_err(io)?
             .entry(digest.into())
             .or_default()
-            .downloaded = 0;
+            .slot
+            .bytes = 0;
     }
     result
 }
@@ -192,7 +187,7 @@ fn inventory(root: &Path, current: &str) -> Result<Cache> {
         entries.insert(
             id.into(),
             Entry {
-                downloaded: info.len(),
+                slot: CacheSlot::new(info.len()),
                 protected: !owned,
                 awaiting_inventory: true,
                 last_use: Some(Instant::now()),
@@ -292,7 +287,9 @@ impl History {
             return None;
         }
         let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        Some(entries.entry(digest.into()).or_default().pin())
+        let entry = entries.entry(digest.into()).or_default();
+        entry.last_use = Some(Instant::now());
+        Some(entry.slot.pin())
     }
 
     pub(crate) fn prepared_until(
@@ -376,22 +373,21 @@ impl History {
         }
     }
 
-    async fn measure(&self, bind: &Bootstrap) -> Result<VerifiedTree> {
-        let digest = self.validate(bind)?.to_owned();
+    async fn measure(&self, bind: &Bootstrap, digest: &str) -> Result<VerifiedTree> {
         let bind = bind.clone();
-        let header = self.root.join("execd-headers").join(&digest);
-        let elf = Path::new(&bind.root).join("usr/local/bin/adx-execd");
+        let header = self.root.join("execd-headers").join(digest);
+        let digest = digest.to_owned();
         let policy = self.policy.clone();
         tokio::task::spawn_blocking(move || {
-            let info = fs::metadata(&elf).map_err(io)?;
-            policy.verify_header(&read_file(&header, HEADER)?, &digest, info.len() as usize)?;
-            let digest = crate::sandboxd::recovery::verify_execd(&bind)?;
-            let tree = VerifiedTree {
+            let elf = Path::new(&bind.root).join("usr/local/bin/adx-execd");
+            let size = fs::metadata(elf).map_err(io)?.len() as usize;
+            policy.verify_header(&read_file(&header, HEADER)?, &digest, size)?;
+            // Record the file we hashed. The restore rechecks its identity at use.
+            let (digest, info) = crate::sandboxd::recovery::measure_execd(&bind)?;
+            Ok(VerifiedTree {
                 digest,
                 identity: file_id(&info),
-            };
-            tree.recheck(&bind)?;
-            Ok(tree)
+            })
         })
         .await
         .map_err(io)?
@@ -454,11 +450,8 @@ impl History {
         #[cfg(test)]
         self.operations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tree = PathBuf::from(&bind.root);
-        let elf = tree.join("usr/local/bin/adx-execd");
-        let header = self.root.join("execd-headers").join(digest);
-        if restore && (store.is_none() || tokio::fs::try_exists(&tree).await.map_err(io)?) {
-            return self.measure(bind).await.map(Some);
+        if restore && (store.is_none() || tokio::fs::try_exists(&bind.root).await.map_err(io)?) {
+            return self.measure(bind, digest).await.map(Some);
         }
         // A filesystem store checks the mount and namespace before use.
         let store = store.ok_or_else(invalid)?;
@@ -469,23 +462,25 @@ impl History {
             let data = store.read(&self.policy, digest).await?;
             let root = self.root.clone();
             let cache = self.cache.clone();
-            let digest = digest.to_owned();
+            let key = digest.to_owned();
             let budget = self.policy.cache_bytes;
             let installed = tokio::task::spawn_blocking(move || {
                 let _pin = pin;
-                cache_install(&root, &cache, budget, &digest, &data)
+                cache_install(&root, &cache, budget, &key, &data)
             })
             .await
             .map_err(io)??;
             match installed {
                 Some(proof) => Ok(Some(proof)),
-                None => self.measure(bind).await.map(Some),
+                None => self.measure(bind, digest).await.map(Some),
             }
         } else {
+            let elf = Path::new(&bind.root).join("usr/local/bin/adx-execd");
             let size = tokio::fs::metadata(&elf).await.map_err(io)?.len() as usize;
             if store.present(&self.policy, digest, size).await? {
                 return Ok(None);
             }
+            let header = self.root.join("execd-headers").join(digest);
             let bytes = tokio::task::spawn_blocking(move || {
                 let mut bytes = read_file(&header, HEADER)?;
                 if bytes.len() != HEADER {
@@ -553,14 +548,11 @@ fn install(tree: &Path, header: &Path, digest: &str, data: &[u8]) -> Result<Opti
                     .metadata()
                     .map_err(io)?;
                 // A missing marker makes the next process keep this tree.
-                let _ = write_private(
-                    &header.with_extension("cached"),
-                    file_id(&info).as_bytes(),
-                    0o444,
-                );
+                let identity = file_id(&info);
+                let _ = write_private(&header.with_extension("cached"), identity.as_bytes(), 0o444);
                 Some(VerifiedTree {
                     digest: digest.to_owned(),
-                    identity: file_id(&info),
+                    identity,
                 })
             }
             Err(_) if tree.is_dir() => None,
@@ -702,7 +694,7 @@ mod tests {
         restarted.inventory_ready();
         let previous = restarted.cache.lock().unwrap();
         assert!(!previous[digest].protected && !previous[digest].awaiting_inventory);
-        assert_eq!(previous[digest].downloaded, size);
+        assert_eq!(previous[digest].slot.bytes, size);
         drop(previous);
         let pin = c.pin(&next);
         let expire = || {

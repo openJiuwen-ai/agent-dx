@@ -64,12 +64,17 @@ pub(super) fn verify_init(bootstrap: &adx_core::runtime_profile::Bootstrap) -> R
 
 /// Called at node preparation and at capture/restore, never on ordinary Create.
 pub(crate) fn verify_execd(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<String> {
-    let path = execd_path(bootstrap)?;
-    let digest = binary_digest(&path, std::env::consts::ARCH)?;
+    measure_execd(bootstrap).map(|(digest, _)| digest)
+}
+
+pub(crate) fn measure_execd(
+    bootstrap: &adx_core::runtime_profile::Bootstrap,
+) -> Result<(String, std::fs::Metadata)> {
+    let (digest, info) = measure_binary(&execd_path(bootstrap)?, std::env::consts::ARCH)?;
     if Some(digest.as_str()) != bootstrap.execd_digest() {
         return Err(Error::Invalid("Execd digest mismatch".into()));
     }
-    Ok(digest)
+    Ok((digest, info))
 }
 
 pub(crate) fn execd_path(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<PathBuf> {
@@ -105,6 +110,10 @@ pub(crate) fn execd_path(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Re
 }
 
 pub(super) fn binary_digest(path: &Path, arch: &str) -> Result<String> {
+    measure_binary(path, arch).map(|(digest, _)| digest)
+}
+
+fn measure_binary(path: &Path, arch: &str) -> Result<(String, std::fs::Metadata)> {
     use std::os::unix::fs::PermissionsExt;
     let mut file = std::fs::File::open(path).map_err(super::unavailable)?;
     let before = file.metadata().map_err(super::unavailable)?;
@@ -132,7 +141,7 @@ pub(super) fn binary_digest(path: &Path, arch: &str) -> Result<String> {
             "checkpoint runtime binary changed while hashing".into(),
         ));
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok((format!("{:x}", digest.finalize()), after))
 }
 
 #[cfg(test)]

@@ -155,3 +155,45 @@ async fn unindexed_copy_is_verified_before_reuse() {
     let restored = restarted.prepare_restore(&artifact).await.unwrap();
     assert_eq!(std::fs::read(restored.join("memory")).unwrap(), b"good");
 }
+
+#[tokio::test]
+async fn lru_excludes_live_inputs_from_both_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ObjectCheckpointStore::new(
+        "shared".into(),
+        Arc::new(object_store::memory::InMemory::new()),
+        "test".into(),
+        root.path().into(),
+        1024 * 1024,
+    )
+    .unwrap();
+    let mut points = Vec::new();
+    for _ in 0..3 {
+        let capture = store.begin_capture().await.unwrap();
+        std::fs::write(capture.join("memory"), b"data").unwrap();
+        let artifact = store.seal(&capture).await.unwrap();
+        store.committed(&artifact).await.unwrap();
+        points.push(artifact);
+    }
+    let live = store.protect_execution(&points[0]).await.unwrap();
+    drop(store.prepare_restore(&points[1]).await.unwrap());
+    Cache::trim(&store.cache, u64::MAX, 1).await.unwrap();
+    {
+        let cache = store.cache.lock().await;
+        assert!(
+            cache.references.is_empty(),
+            "resident entries already own their pins"
+        );
+        assert!(cache.entries.contains_key(&points[0].location));
+        assert!(cache.entries.contains_key(&points[1].location));
+        assert!(!cache.entries.contains_key(&points[2].location));
+    }
+    store.evict_unreferenced(0).await.unwrap();
+    assert_eq!(store.cache.lock().await.entries.len(), 1);
+    let files = store.prepare_restore(&points[0]).await.unwrap();
+    assert_eq!(std::fs::read(files.join("memory")).unwrap(), b"data");
+    drop(files);
+    drop(live);
+    store.evict_unreferenced(0).await.unwrap();
+    assert!(store.cache.lock().await.entries.is_empty());
+}

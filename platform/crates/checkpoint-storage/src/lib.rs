@@ -1,4 +1,5 @@
 //! Checkpoint data access and authoritative reclamation for node-local, S3, and shared filesystems.
+pub mod cache;
 pub mod execd;
 mod filesystem;
 mod object;

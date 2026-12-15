@@ -1,5 +1,6 @@
 //! Local cache accounting. Execution leases are never subject to cache quotas.
 use super::{invalid, CacheValidation, Manifest, ObjectCheckpointStore};
+use crate::cache::{usage, CacheSlot};
 use crate::{io_error, CheckpointAccess, RestoreAccess};
 use adx_core::{CheckpointArtifact, Result};
 use futures_util::StreamExt;
@@ -26,9 +27,8 @@ pub(super) struct CacheRecord {
 }
 pub(crate) struct CacheEntry {
     pub(crate) path: PathBuf,
-    pub(crate) pin: Arc<()>,
+    slot: CacheSlot,
     pub(super) record: CacheRecord,
-    disk_bytes: u64,
     index: PathBuf,
 }
 #[derive(Default)]
@@ -80,9 +80,8 @@ impl Cache {
                 id.to_owned(),
                 CacheEntry {
                     path: directory,
-                    pin: Arc::new(()),
+                    slot: CacheSlot::new(disk_bytes),
                     record,
-                    disk_bytes,
                     index: path,
                 },
             );
@@ -103,13 +102,19 @@ impl Cache {
         self.clock = self.clock.saturating_add(1);
         self.clock
     }
-    pub(super) fn pin(&mut self, id: &str) -> Arc<()> {
-        let pin = self
-            .entries
+    fn existing_pin(&self, id: &str) -> Option<Arc<()>> {
+        self.entries
             .get(id)
-            .map(|entry| entry.pin.clone())
+            .map(|entry| entry.slot.pin())
             .or_else(|| self.references.get(id).and_then(Weak::upgrade))
-            .unwrap_or_default();
+    }
+
+    pub(super) fn pin(&mut self, id: &str) -> Arc<()> {
+        if let Some(pin) = self.existing_pin(id) {
+            return pin;
+        }
+        // Only references acquired before materialization need a weak entry.
+        let pin = Arc::new(());
         self.references.retain(|_, pin| pin.strong_count() > 0);
         self.references.insert(id.to_owned(), Arc::downgrade(&pin));
         pin
@@ -136,7 +141,7 @@ impl Cache {
         let entry = {
             let mut cache = cache.lock().await;
             let pinned = match cache.entries.get(id) {
-                Some(entry) => Arc::strong_count(&entry.pin) != 1,
+                Some(entry) => !entry.slot.idle(),
                 None => cache
                     .references
                     .get(id)
@@ -166,7 +171,7 @@ impl Cache {
             cache
                 .entries
                 .get_mut(id)
-                .filter(|entry| Weak::ptr_eq(checked, &Arc::downgrade(&entry.pin)))
+                .filter(|entry| Weak::ptr_eq(checked, &Arc::downgrade(&entry.slot.owner)))
                 .map(|entry| {
                     entry.record.invalid = true;
                     (entry.index.clone(), entry.record.clone())
@@ -192,21 +197,17 @@ impl Cache {
                 if cache.recovering {
                     return Ok(());
                 }
-                let reusable: Vec<_> = cache
-                    .entries
-                    .iter()
-                    .filter(|(_, e)| e.record.committed && Arc::strong_count(&e.pin) == 1)
-                    .collect();
-                let size = reusable
-                    .iter()
-                    .fold(0u64, |sum, (_, e)| sum.saturating_add(e.disk_bytes));
-                if reusable.len() <= entries && size <= bytes {
+                let reusable = usage(
+                    cache
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| e.record.committed && e.slot.idle())
+                        .map(|(id, e)| (id.as_str(), e.slot.bytes, Some(e.record.used))),
+                );
+                if reusable.entries <= entries && reusable.bytes <= bytes {
                     return Ok(());
                 }
-                reusable
-                    .into_iter()
-                    .min_by_key(|(_, e)| e.record.used)
-                    .map(|(id, entry)| (id.clone(), entry.record.used))
+                reusable.oldest.map(|(id, used)| (id.to_owned(), used))
             };
             let Some((id, used)) = candidate else {
                 return Ok(());
@@ -335,7 +336,7 @@ impl ObjectCheckpointStore {
         }
     }
     fn files(&self, entry: &CacheEntry) -> RestoreAccess {
-        RestoreAccess::pinned(entry.path.clone(), self.lease(entry.pin.clone()))
+        RestoreAccess::pinned(entry.path.clone(), self.lease(entry.slot.pin()))
     }
     pub(super) async fn insert(
         &self,
@@ -351,19 +352,19 @@ impl ObjectCheckpointStore {
         }
         let index = self.index_root.join(format!("{}.json", artifact.location));
         let disk_bytes = disk_bytes.saturating_add(allocated(&index).unwrap_or(0));
+        let mut cache = self.cache.lock().await;
         let entry = CacheEntry {
             path,
             record,
-            disk_bytes,
             index,
-            pin: self.cache.lock().await.pin(&artifact.location),
+            slot: CacheSlot {
+                bytes: disk_bytes,
+                owner: cache.existing_pin(&artifact.location).unwrap_or_default(),
+            },
         };
+        cache.references.remove(&artifact.location);
         let files = self.files(&entry);
-        self.cache
-            .lock()
-            .await
-            .entries
-            .insert(artifact.location.clone(), entry);
+        cache.entries.insert(artifact.location.clone(), entry);
         Ok(files)
     }
     pub(super) async fn cached(
@@ -624,8 +625,8 @@ impl ObjectCheckpointStore {
                     let candidate = if let Some(cache) = cache.upgrade() {
                         let mut cache = cache.lock().await;
                         match cache.entries.get(&id) {
-                            Some(entry) if Arc::strong_count(&entry.pin) == 1 =>
-                                Some((entry.path.clone(), entry.record.manifest.clone(), Arc::downgrade(&entry.pin))),
+                            Some(entry) if entry.slot.idle() =>
+                                Some((entry.path.clone(), entry.record.manifest.clone(), Arc::downgrade(&entry.slot.owner))),
                             Some(_) => None,
                             None => { cache.unverified.remove(&id); None },
                         }
