@@ -174,7 +174,7 @@ impl AgentState {
         }
         let mut remaining = pool.target_by_version.clone();
         for m in self.observed_members(pool).await? {
-            if m.phase != ServiceMemberPhase::Ready || !m.route_ready {
+            if !m.ready_for_admission() {
                 return Ok(false);
             }
             let Some(n) = remaining

@@ -680,7 +680,7 @@ impl AgentState {
             return Ok(());
         }
         if member.phase == ServiceMemberPhase::Ready
-            || member.route_ready
+            || member.draining_ready
             || (evidence == RuntimeFailureEvidence::RuntimeStopped && !member.old_runtime_stopped())
             || (evidence == RuntimeFailureEvidence::EnvironmentDeleted
                 && !member.old_runtime_terminated)
@@ -688,7 +688,7 @@ impl AgentState {
             if member.phase == ServiceMemberPhase::Ready {
                 member.phase = ServiceMemberPhase::Unknown;
             }
-            member.route_ready = false;
+            member.draining_ready = false;
             member.idle_since_ms = None;
             // Older Activators use this field to skip deleting the Environment.
             member.old_runtime_terminated |= evidence == RuntimeFailureEvidence::EnvironmentDeleted;
@@ -1168,10 +1168,8 @@ impl ServiceMember {
             && self.runtime_id.as_ref() == Some(&m.runtime_id)
     }
     pub(crate) fn can_route(&self, m: &SessionMapping) -> bool {
-        matches!(
-            self.phase,
-            ServiceMemberPhase::Ready | ServiceMemberPhase::Draining
-        ) && self.route_ready
+        (self.ready_for_admission()
+            || (self.phase == ServiceMemberPhase::Draining && self.draining_ready))
             && self.matches_mapping(m)
     }
 

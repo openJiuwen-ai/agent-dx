@@ -2,16 +2,6 @@
 use crate::{AgentBinding, Scope, Service};
 use serde::{Deserialize, Serialize};
 
-pub const ROUTE_READINESS_PATH: &str = "/internal/adx/v1/ingress/route-readiness";
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteReadinessRequest {
-    pub tenant: Option<String>,
-    pub environment: String,
-    pub runtime: String,
-}
-
 pub const DEADLINE_HEADER: &str = "x-adx-deadline-ms";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

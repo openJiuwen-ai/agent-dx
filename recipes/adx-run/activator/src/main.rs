@@ -3,10 +3,7 @@ use adx_activator::{
     reconciliation::{ReconcileSettings, Reconciliation},
     registration::ConditionSource,
     server,
-    service_pool::{
-        metrics::{PrometheusConfig, PrometheusSource},
-        route_probe::{HttpRouteProbe, RouteProbeConfig},
-    },
+    service_pool::metrics::{PrometheusConfig, PrometheusSource},
     transport::HttpEnvironment,
 };
 use adx_agent_core::discovery::MemberCondition;
@@ -32,7 +29,6 @@ struct Settings {
     environment_api_key_envs: BTreeMap<String, String>,
     allow_plaintext_transport: bool,
     environment_ca_file: Option<String>,
-    service_route_probe: Option<RouteProbeConfig>,
     service_metrics: Option<PrometheusConfig>,
     /// Budget for the SIGTERM exit: unregister retries plus the wait for
     /// already-accepted requests (each additionally bounded by its request
@@ -119,10 +115,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(std::fs::read)
         .transpose()?;
     let service_token = std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN")?;
-    let route_probe = settings
-        .service_route_probe
-        .map(|probe| HttpRouteProbe::new(probe, &service_token).map(Arc::new))
-        .transpose()?;
     let mut service_metrics = settings
         .service_metrics
         .map(PrometheusSource::new)
@@ -224,9 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // immediately after construction; the latch keeps that
                 // immediate start.
                 activator.start_snapshot_preparations();
-                if let Some(routes) = &route_probe {
-                    activator.start_service_pools(routes.clone(), service_metrics.take());
-                }
+                activator.start_service_pools(service_metrics.take());
                 // The Activator itself is now functional, but the member
                 // record stays not-ready until the slot below is set: the
                 // lease heartbeat turns it ready within one poll once this

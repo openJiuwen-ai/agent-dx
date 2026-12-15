@@ -242,17 +242,8 @@ Alias目标变化会先退役原候选；清理完成时同时移除该候选的
 
 ### 共享别名成员就绪
 
-共享池控制器启用时，`service_route_probe.url` 指向 Run Ingress 的私有 HTTPS 服务地址，`service_route_probe.ca_file` 可以指定该地址所需的 CA 文件。证书名称须与 HTTPS 地址匹配。启用租户 API Key 时，Activator 使用已有的 `ADX_ACTIVATOR_SERVICE_TOKEN` 探测路由。Ingress 验证服务凭据后检查请求指定的租户、Environment 和运行代次。Ingress 配置固定租户时，可设置 `service_route_probe.unauthenticated: true`，让 Activator 发送无凭据探针。Ingress 使用固定租户检查路由。
+Activator 启动后自动对账共享池。控制器在别名配置提交后逐批持久化并创建固定版本成员。Platform 报告 `Running`、`ready=true` 和运行 ID，且 Coordinator 确认保留该代次的终止证明后，成员进入 `ready`。Activator 无需访问 Run Ingress。
 
-```json
-{
-  "service_route_probe": {
-    "url": "https://run-ingress.internal.example",
-    "ca_file": "/run/tls/ingress-ca.pem"
-  }
-}
-```
-
-控制器在别名配置提交后逐批持久化并创建固定版本成员。Platform 报告 `Running`、`ready=true` 和运行 ID，且 Run Ingress 的路由表可见同一代次时，成员进入 `ready`。探针直接读取路由表。已经启动但暂时缺少匹配路由的成员进入 `unknown`。
+实际接收请求的 Run Ingress 在准入后等待本地订阅出现与该 Environment 和运行 ID 匹配的可连接路由。路由传播延迟不改变全池的成员状态。
 
 共享池按 `(tenant, template, alias)` 管理。启用注册时，Activator 订阅 Redis 中的等待队列变更，按池汇集 100 ms 内的变化，定向计算容量和调度成员，每秒全量对账以补偿跨副本或丢失的通知。成员创建删除与资源采样独立运行。每个 Run Ingress 副本对有本地等待者的池合并续租，名额释放时唤醒对应成员或版本的队首。其他入口副本订阅 Redis 的成员变更，并以 150 ms 周期检查补偿丢失的通知。多个副本通过条件事务复核池修订、全局配置、等待组与成员状态。弹性创建先登记唯一 ID 和物理占用，随后转换成同一 ID 的成员。并发准入与排空竞争同一条成员记录。详情见[共享池管理](../reference.md#共享池管理)及[运维设置](../reference.md#自动扩缩容及运维配置)。

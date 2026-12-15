@@ -17,7 +17,8 @@ pub struct ServiceMember {
     pub environment_id: String,
     pub runtime_id: Option<String>,
     #[serde(default)]
-    pub route_ready: bool,
+    /// Draining preserves the retirement decision even when Platform readiness changes.
+    pub draining_ready: bool,
     /// Last attempt authorized to contact Platform, even if its reply was lost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_attempt: Option<u64>,
@@ -65,7 +66,9 @@ impl ServiceMember {
     }
 
     pub(crate) fn ready_for_admission(&self) -> bool {
-        self.phase == ServiceMemberPhase::Ready && self.route_ready && self.runtime_id.is_some()
+        self.phase == ServiceMemberPhase::Ready
+            && self.runtime_deletion_retained
+            && self.runtime_id.is_some()
     }
 
     pub(crate) fn free_slots(
@@ -327,25 +330,16 @@ impl AgentState {
         phase: ServiceMemberPhase,
         runtime_id: Option<&str>,
     ) -> Result<()> {
-        self.observe_service_member_route(
-            saved,
+        let ready = matches!(
             phase,
-            runtime_id,
-            matches!(
-                phase,
-                ServiceMemberPhase::Ready | ServiceMemberPhase::Draining
-            ),
-        )
-        .await
-    }
-
-    pub async fn observe_service_member_route(
-        &self,
-        saved: &ServiceMember,
-        phase: ServiceMemberPhase,
-        runtime_id: Option<&str>,
-        route_ready: bool,
-    ) -> Result<()> {
+            ServiceMemberPhase::Ready | ServiceMemberPhase::Draining
+        );
+        let phase = if saved.phase == ServiceMemberPhase::Draining {
+            saved.phase
+        } else {
+            phase
+        };
+        let draining_ready = phase == ServiceMemberPhase::Draining && ready;
         let key = saved.key()?;
         for _ in 0..limits::CAS_ATTEMPTS {
             let Some((record, mut member)) = self.load::<ServiceMember>(&key).await? else {
@@ -354,17 +348,17 @@ impl AgentState {
             if member.generation != saved.generation
                 || member.phase != saved.phase
                 || member.runtime_id != saved.runtime_id
-                || (member.old_runtime_stopped() && route_ready)
+                || (member.old_runtime_stopped() && ready)
                 || (member.phase == phase
                     && member.runtime_id.as_deref() == runtime_id
-                    && member.route_ready == route_ready
-                    && (!route_ready || member.runtime_deletion_retained))
+                    && member.draining_ready == draining_ready
+                    && (!ready || member.runtime_deletion_retained))
             {
                 return Ok(());
             }
             let mut checks = vec![check(&key, &record)];
             let mut writes = Vec::new();
-            if phase != ServiceMemberPhase::Ready || !route_ready {
+            if phase != ServiceMemberPhase::Ready {
                 member.idle_since_ms = None;
             } else if member.ready_ms.is_none() {
                 let now = self.store.time_ms().await?;
@@ -386,9 +380,9 @@ impl AgentState {
                 writes.push(put(&pool_key, &pool)?);
             }
             member.phase = phase;
-            member.route_ready = route_ready;
+            member.draining_ready = draining_ready;
             member.runtime_id = runtime_id.map(str::to_owned);
-            member.runtime_deletion_retained |= route_ready;
+            member.runtime_deletion_retained |= ready;
             writes.push(put(&key, &member)?);
             if self
                 .store
@@ -496,13 +490,15 @@ impl AgentState {
                 if serving <= target && !member.failed_runtime_stopped() {
                     return Ok(Some(member));
                 }
+                member.draining_ready = member.ready_for_admission();
                 member.phase = ServiceMemberPhase::Draining;
                 member.drain_started_unix_ms = Some(self.store.time_ms().await?);
                 *count += 1;
             } else {
-                if serving >= target || !member.route_ready {
+                if serving >= target || !member.draining_ready {
                     return Ok(Some(member));
                 }
+                member.draining_ready = false;
                 member.phase = ServiceMemberPhase::Ready;
                 member.drain_started_unix_ms = None;
                 *count = count
@@ -554,7 +550,7 @@ impl AgentState {
                 return Ok(Some((binding, member)));
             }
             member.phase = ServiceMemberPhase::Deleting;
-            member.route_ready = false;
+            member.draining_ready = false;
             binding.phase = BindingPhase::Deleting;
             let tx = Transaction::new(
                 vec![check(&key, &record), check(&binding_key, &binding_record)],
@@ -663,7 +659,7 @@ impl AgentState {
             generation: id.clone(),
             environment_id: environment_id.clone(),
             runtime_id: None,
-            route_ready: false,
+            draining_ready: false,
             creation_attempt: None,
             old_runtime_terminated: false,
             runtime_teardown_confirmed: false,

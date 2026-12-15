@@ -193,7 +193,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                     "127.0.0.1:1",
                     vec![],
                 )
-                .with_extension(Arc::new(AgentExtension::new(api).with_activator_auth(token).unwrap()))
+                .with_extension(Arc::new(AgentExtension::new(api)))
                 .with_client_acl(vec!["127.0.0.1/32".parse().unwrap()], false),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -321,6 +321,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
             let response = sender.send_request(direct).await.unwrap();
             assert_eq!(response.status(), hyper::StatusCode::BAD_REQUEST);
+            let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
 
             // Pool traffic, including queue timeout and settlement, survives a control outage.
             offline.send(true).unwrap();
@@ -346,10 +347,34 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let session = state.session(&scope).await.unwrap().unwrap();
             assert_eq!(session.effective_ttl_seconds, 120);
             assert_eq!(session.in_flight, 8);
-            if let Some(port) = spring_port {
-                for (request, receipt) in occupied {
-                    state.complete_service_request(&request, &receipt.admission_id).await.unwrap();
+            for (request, receipt) in occupied {
+                state.complete_service_request(&request, &receipt.admission_id).await.unwrap();
+            }
+            // No local route: the admitted request must expire without being sent or moving S1.
+            let missing = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:prod&sessionId=S1")
+                .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
+                .header("X-Request-Id", "route-timeout")
+                .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
+            let started = std::time::Instant::now();
+            let response = tokio::time::timeout(timeout + Duration::from_secs(2), sender.send_request(missing)).await.unwrap().unwrap();
+            assert!(started.elapsed() >= timeout - Duration::from_millis(100));
+            assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
+            let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["outcome"], "not_started");
+            assert_eq!(error["reason"], "session_unavailable");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let current = state.session(&scope).await.unwrap().unwrap();
+                    assert_eq!(current.mapping, session.mapping);
+                    if current.in_flight == 0 {
+                        assert_eq!(state.service_member_by_binding(&member.binding).await.unwrap().unwrap().running_requests, 0);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+            }).await.unwrap();
+            if let Some(port) = spring_port {
                 use data_plane_gateway::{
                     common::protocol::GatewayPolicy,
                     common::route::{EnvironmentStatus, RouteInfo},
@@ -392,7 +417,6 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                         .body(http_body_util::Full::new(bytes::Bytes::from_static(value.unwrap_or_default().as_bytes())))
                         .unwrap()
                 };
-                let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
                 let (left, right) = tokio::join!(
                     sender.send_request(app_request("S1", "S1", Some("alpha"))),
                     second.send_request(app_request("S2", "S2", Some("beta"))),

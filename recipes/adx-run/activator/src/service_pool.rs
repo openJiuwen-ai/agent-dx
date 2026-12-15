@@ -1,6 +1,5 @@
 //! Reconcile persisted alias pool members through the public Environment API.
 pub mod metrics;
-pub mod route_probe;
 use super::*;
 use adx_agent_store::{PoolIntent, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase};
 use std::collections::{BTreeMap, HashSet};
@@ -9,18 +8,8 @@ type PoolKey = [String; 3];
 
 const BATCH_SIZE: usize = 32;
 
-#[async_trait::async_trait]
-pub trait RouteReadiness: Send + Sync {
-    /// True only when the running generation is present in the shared Gateway route table.
-    async fn is_ready(&self, tenant: &str, environment: &str, runtime: &str) -> Result<bool>;
-}
-
 impl Activator {
-    pub fn start_service_pools(
-        self: &Arc<Self>,
-        routes: Arc<dyn RouteReadiness>,
-        metrics: Option<metrics::PrometheusSource>,
-    ) {
+    pub fn start_service_pools(self: &Arc<Self>, metrics: Option<metrics::PrometheusSource>) {
         let service = Arc::downgrade(self);
         let mut events = self.state.pool_changes();
         let (wake, mut reconcile) = mpsc::channel::<PoolKey>(1024);
@@ -33,7 +22,7 @@ impl Activator {
                 let Some(service) = service.upgrade() else {
                     break;
                 };
-                if let Err(error) = service.reconcile_pools(key, routes.as_ref()).await {
+                if let Err(error) = service.reconcile_pools(key).await {
                     tracing::warn!(%error,"Service pool reconciliation incomplete");
                 }
             }
@@ -121,16 +110,12 @@ impl Activator {
         })
         .await
     }
-    pub async fn reconcile_service_pools(&self, routes: &dyn RouteReadiness) -> Result<()> {
-        self.reconcile_pools(None, routes).await
+    pub async fn reconcile_service_pools(&self) -> Result<()> {
+        self.reconcile_pools(None).await
     }
-    async fn reconcile_pools(
-        &self,
-        scope: Option<PoolKey>,
-        routes: &dyn RouteReadiness,
-    ) -> Result<()> {
+    async fn reconcile_pools(&self, scope: Option<PoolKey>) -> Result<()> {
         self.visit_pools(scope, |pool| async move {
-            self.reconcile_service_pool(&pool, routes).await
+            self.reconcile_service_pool(&pool).await
         })
         .await
     }
@@ -164,11 +149,7 @@ impl Activator {
         }
     }
 
-    async fn reconcile_service_pool(
-        &self,
-        pool: &PoolIntent,
-        routes: &dyn RouteReadiness,
-    ) -> Result<()> {
+    async fn reconcile_service_pool(&self, pool: &PoolIntent) -> Result<()> {
         let mut members = self.state.observed_members(pool).await?;
         let drain_order = |member: &ServiceMember| {
             (
@@ -244,7 +225,7 @@ impl Activator {
             if let Err(error) = self.state.sweep_service_activity(member).await {
                 tracing::warn!(%error,"Service member activity scan incomplete");
             }
-            if let Err(error) = self.reconcile_service_member(member, routes).await {
+            if let Err(error) = self.reconcile_service_member(member).await {
                 tracing::warn!(%error,"Service member observation incomplete");
             }
         }
@@ -320,11 +301,7 @@ impl Activator {
         Ok(true)
     }
 
-    async fn reconcile_service_member(
-        &self,
-        member: &ServiceMember,
-        routes: &dyn RouteReadiness,
-    ) -> Result<()> {
+    async fn reconcile_service_member(&self, member: &ServiceMember) -> Result<()> {
         if matches!(
             member.phase,
             ServiceMemberPhase::Draining | ServiceMemberPhase::Deleting
@@ -362,12 +339,13 @@ impl Activator {
             Ok(observed) => observed,
             Err(error) => {
                 if member.phase != ServiceMemberPhase::Starting {
-                    self.observe_route(
-                        member,
-                        ServiceMemberPhase::Unknown,
-                        member.runtime_id.as_deref(),
-                    )
-                    .await?;
+                    self.state
+                        .observe_service_member(
+                            member,
+                            ServiceMemberPhase::Unknown,
+                            member.runtime_id.as_deref(),
+                        )
+                        .await?;
                 }
                 return Err(error);
             }
@@ -378,12 +356,13 @@ impl Activator {
                 if let Err(error) =
                     Self::validate_observation(&binding, &binding.current, &observed)
                 {
-                    self.observe_route(
-                        member,
-                        ServiceMemberPhase::Unknown,
-                        member.runtime_id.as_deref(),
-                    )
-                    .await?;
+                    self.state
+                        .observe_service_member(
+                            member,
+                            ServiceMemberPhase::Unknown,
+                            member.runtime_id.as_deref(),
+                        )
+                        .await?;
                     return Err(error);
                 }
                 if member.runtime_id.is_some()
@@ -411,13 +390,14 @@ impl Activator {
                     else {
                         return Ok(());
                     };
-                    let (phase, runtime) =
-                        project_service_member(&observed, &current, routes).await;
+                    let (phase, runtime) = project_service_member(&observed, &current);
                     return self
-                        .observe_route(&current, phase, runtime.as_deref())
-                        .await;
+                        .state
+                        .observe_service_member(&current, phase, runtime.as_deref())
+                        .await
+                        .map_err(Into::into);
                 }
-                project_service_member(&observed, member, routes).await
+                project_service_member(&observed, member)
             }
             None => (ServiceMemberPhase::Unknown, member.runtime_id.clone()),
         };
@@ -428,7 +408,8 @@ impl Activator {
             // Persist this identity before the Platform can retain anything for
             // it, so a concurrent retirement knows which retention to release.
             if member.runtime_id.is_none() {
-                self.observe_route(member, ServiceMemberPhase::Unknown, Some(runtime))
+                self.state
+                    .observe_service_member(member, ServiceMemberPhase::Unknown, Some(runtime))
                     .await?;
                 return Ok(());
             }
@@ -443,31 +424,14 @@ impl Activator {
                 .retain_runtime_deletion(&member.binding.tenant, &member.environment_id, runtime)
                 .await?;
         }
-        self.observe_route(member, phase, runtime_id.as_deref())
+        self.state
+            .observe_service_member(member, phase, runtime_id.as_deref())
             .await?;
         if missing && !member.old_runtime_stopped() && self.confirm_member_deletion(member).await? {
             self.state
                 .mark_service_runtime_failed(member, RuntimeFailureEvidence::RuntimeStopped)
                 .await?;
         }
-        Ok(())
-    }
-
-    async fn observe_route(
-        &self,
-        member: &ServiceMember,
-        phase: ServiceMemberPhase,
-        runtime: Option<&str>,
-    ) -> Result<()> {
-        let ready = phase == ServiceMemberPhase::Ready;
-        let phase = if member.phase == ServiceMemberPhase::Draining {
-            member.phase
-        } else {
-            phase
-        };
-        self.state
-            .observe_service_member_route(member, phase, runtime, ready)
-            .await?;
         Ok(())
     }
 
@@ -547,10 +511,9 @@ impl Activator {
     }
 }
 
-async fn project_service_member(
+fn project_service_member(
     observed: &EnvironmentObservation,
     member: &ServiceMember,
-    routes: &dyn RouteReadiness,
 ) -> (ServiceMemberPhase, Option<String>) {
     if member.runtime_id.is_some() && member.runtime_id != observed.runtime_id {
         return (ServiceMemberPhase::Unknown, member.runtime_id.clone());
@@ -558,17 +521,14 @@ async fn project_service_member(
     let phase = match observed.phase {
         EnvironmentPhase::Creating => ServiceMemberPhase::Starting,
         EnvironmentPhase::Running if !observed.ready => ServiceMemberPhase::Starting,
-        EnvironmentPhase::Running => match &observed.runtime_id {
-            Some(runtime)
-                if routes
-                    .is_ready(&observed.tenant, &observed.id, runtime)
-                    .await
-                    .unwrap_or(false) =>
-            {
-                ServiceMemberPhase::Ready
-            }
-            _ => ServiceMemberPhase::Unknown,
-        },
+        EnvironmentPhase::Running
+            if observed
+                .runtime_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty()) =>
+        {
+            ServiceMemberPhase::Ready
+        }
         EnvironmentPhase::Failed | EnvironmentPhase::Deleted => ServiceMemberPhase::Failed,
         _ => ServiceMemberPhase::Unknown,
     };

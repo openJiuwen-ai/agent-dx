@@ -883,12 +883,22 @@ impl Ingress {
         self.resolver.subscribe_changes()
     }
 
-    /// Inspect the local synced route table without waking or connecting to an Environment.
-    pub fn observes_running_route(&self, tenant: &str, instance: &str, runtime: &str) -> bool {
-        !self.draining.load(Ordering::Acquire)
-            && self
-                .resolver
-                .observes_running_route(tenant, instance, runtime)
+    /// Wait for the exact running generation from the local subscription only.
+    /// The caller bounds the wait and must authorize the tenant before opening.
+    pub async fn resolve_pinned_route(
+        &self,
+        instance_id: &str,
+        runtime: &str,
+        port: u16,
+        request_id: String,
+    ) -> Result<RouteHandle, IngressOpenError> {
+        if self.draining.load(Ordering::Acquire) {
+            return Err(IngressOpenError::Draining);
+        }
+        Ok(self
+            .resolver
+            .resolve_pinned(instance_id, runtime, port, request_id)
+            .await?)
     }
 
     pub fn route_is_current(&self, route: &RouteHandle) -> bool {

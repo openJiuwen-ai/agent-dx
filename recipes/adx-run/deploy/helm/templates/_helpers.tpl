@@ -107,7 +107,6 @@ data: {{ $data | toJson }}
 {{- $_ := set $c "env" (concat $c.env $ingressEnv) -}}
 {{- end -}}
 {{- $shared := $v.run.shared_pool -}}
-{{- if $shared.route_probe_url -}}
 {{- $env := $c.env -}}
 {{- if eq $role "activator" -}}
 {{- if $shared.prometheus_token -}}
@@ -116,7 +115,6 @@ data: {{ $data | toJson }}
 {{- end -}}
 {{- end -}}
 {{- $_ := set $c "env" $env -}}
-{{- end -}}
 {{- $boot := "" -}}
 {{- range $vol := $pod.volumes -}}
 {{- if hasKey $vol "configMap" }}{{ $_ := set $vol.configMap "name" $cm }}{{ $boot = $vol.name }}{{ end -}}

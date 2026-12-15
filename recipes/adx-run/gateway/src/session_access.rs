@@ -121,7 +121,7 @@ use adx_agent_core::{
     TemplateRef,
 };
 use data_plane_gateway::ingress::{
-    error_response, AccessKind, ForwardEnd, ForwardObserver, Ingress, ProxyBody,
+    error_response, ForwardEnd, ForwardObserver, Ingress, ProxyBody,
 };
 use http::{Request, Response};
 use hyper::body::Incoming;
@@ -287,23 +287,43 @@ impl AgentApi {
         let tenant = receipt.request.scope.tenant.clone();
         let mut delay = Duration::from_millis(20);
         let mut refreshed = false;
+        // Both timestamps come from Redis. Bound the local wait without assuming
+        // synchronized clocks. The Forwarding CAS checks the actual lease again.
+        let route_deadline = |receipt: &Receipt| {
+            let lease = receipt
+                .lease_until_unix_ms
+                .saturating_sub(receipt.updated_unix_ms);
+            prepared
+                .context
+                .deadline()
+                .min(tokio::time::Instant::now() + Duration::from_millis(lease))
+        };
+        let mut deadline = route_deadline(&receipt);
         let connection = loop {
+            use data_plane_gateway::ingress::IngressOpenError;
+            // Keep watching during backoff. Only an undirected request needs to
+            // periodically recheck whether its original runtime was fenced.
+            let retry_at = tokio::time::Instant::now() + delay;
+            let route_until = if receipt.request.member_id.is_some() {
+                deadline
+            } else {
+                retry_at.min(deadline)
+            };
             let connect = async {
-                let route = ingress
-                    .resolve_route(
+                let route = tokio::time::timeout_at(
+                    route_until,
+                    ingress.resolve_pinned_route(
                         &receipt.mapping.environment_id,
+                        &receipt.mapping.runtime_id,
                         receipt.port,
-                        AccessKind::PortForwarding,
                         receipt.request.request_id.clone(),
-                    )
-                    .await?;
-                if route.target.workload_id != receipt.mapping.runtime_id || route.needs_resume {
-                    return Err(data_plane_gateway::ingress::IngressOpenError::RouteChanged);
-                }
+                    ),
+                )
+                .await
+                .map_err(|_| IngressOpenError::RouteChanged)??;
                 ingress.connect_pinned_http(route, &tenant).await
             };
-            use data_plane_gateway::ingress::IngressOpenError;
-            match tokio::time::timeout_at(prepared.context.deadline(), connect).await {
+            match tokio::time::timeout_at(deadline, connect).await {
                 Ok(Ok(connection)) => break connection,
                 Ok(Err(
                     error @ (IngressOpenError::Forbidden
@@ -321,13 +341,13 @@ impl AgentApi {
                 }
                 Ok(Err(_)) => {}
             }
-            if tokio::time::Instant::now() + delay >= prepared.context.deadline() {
+            tokio::time::sleep_until(retry_at.min(deadline)).await;
+            if tokio::time::Instant::now() >= deadline {
                 self.finish_session(receipt);
                 return agent_response::session_error_response(Error::Unavailable(
                     "no route to admitted runtime".into(),
                 ));
             }
-            tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_millis(500));
             if !refreshed {
                 refreshed = true;
@@ -340,6 +360,7 @@ impl AgentApi {
                 retry.retry_of = Some(receipt.admission_id.clone());
                 match self.managed.admit_service(&prepared.context, &retry).await {
                     Ok(next) if same_request(&next, &retry) && next.attempt > receipt.attempt => {
+                        deadline = route_deadline(&next);
                         receipt = next;
                         refreshed = false;
                     }

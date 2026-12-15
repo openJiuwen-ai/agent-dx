@@ -137,7 +137,7 @@ impl AgentState {
             if matches!(m.phase, Phase::Draining | Phase::Deleting) {
                 continue;
             }
-            if m.phase == Phase::Ready && m.route_ready {
+            if m.ready_for_admission() {
                 cap.ready += 1;
                 cap.free = cap
                     .free
@@ -249,8 +249,7 @@ impl AgentState {
             let Some(cap) = remaining.get_mut(&v) else {
                 continue;
             };
-            let idle = m.phase == Phase::Ready
-                && m.route_ready
+            let idle = m.ready_for_admission()
                 && m.sessions == 0
                 && m.running_requests == 0
                 && !bound.contains_key(m.binding.binding_id.as_str())
@@ -285,6 +284,7 @@ impl AgentState {
                 let count = targets.entry(v.clone()).or_default();
                 *count = count.saturating_sub(1);
                 *pool.draining_by_version.entry(v).or_default() += 1;
+                m.draining_ready = m.ready_for_admission();
                 m.phase = Phase::Draining;
                 m.drain_started_unix_ms = Some(now);
                 removed += 1;

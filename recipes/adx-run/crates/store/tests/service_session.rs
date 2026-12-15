@@ -393,6 +393,20 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
         Admission::Full { .. }
     ));
     complete(&a, &original, &receipt).await;
+    let draining = member_for(&a, &receipt).await;
+    a.observe_service_member(&draining, ServiceMemberPhase::Unknown, Some("runtime"))
+        .await
+        .unwrap();
+    let unavailable = member_for(&a, &receipt).await;
+    assert_eq!(unavailable.phase, ServiceMemberPhase::Draining);
+    assert!(!unavailable.draining_ready);
+    a.observe_service_member(&unavailable, ServiceMemberPhase::Ready, Some("runtime"))
+        .await
+        .unwrap();
+    assert_eq!(
+        member_for(&a, &receipt).await.phase,
+        ServiceMemberPhase::Draining
+    );
     reserve(&a, &ninth, 100_000).await;
 }
 
