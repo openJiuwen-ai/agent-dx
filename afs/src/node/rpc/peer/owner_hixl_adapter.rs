@@ -56,9 +56,10 @@ impl OwnerPeerClient {
                 .ok_or_else(owner_hixl_write_unsupported)?
                 .ensure_session_for_open(&self.runtime, &self.hixl_control_client(), grant)?;
         }
+        // Home bind writes cannot invalidate an OPEN snapshot on this node.
         let hixl_allows_prefetch = self
             .hixl_read_session()
-            .is_none_or(owner_hixl::OwnerReadSession::allows_grpc_open_prefetch);
+            .is_some_and(owner_hixl::OwnerReadSession::allows_grpc_open_prefetch);
         Ok(hixl_allows_prefetch && self.ordinary_backend() == Backend::Grpc)
     }
 

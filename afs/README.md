@@ -99,6 +99,7 @@ HIXL 为 OwnerFs 提供可选的远端缓冲读。不可变数据可单独启用
 `AFS_HIXL_MODULE` 指定 `libafs_hixl.so` 的绝对路径。启用 Fabric 时，运行时从该主模块的同目录加载 `libafs_hixl_fabric.so`。CANN、HDK（≥ 25.5.0）与设备型号需使用配套组合。
 `data_mode = "grpc" | "rdma" | "hixl" | "auto"` 选择节点间正文通道，控制面走 gRPC，默认使用 `"grpc"`。
 `"hixl"` 用于 OwnerFs-only Node，要求至少配置一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS、`cluster_nodes` 和显式配置 `[hixl].trusted_peers`，名单中的节点 ID 必须由 `cluster_nodes` 中的 IP 推导。默认按需读取，每次由 Home 校验授权。`"auto"` 仅在设备列表非空时为符合条件的 OwnerFs 缓冲读优先选择 HIXL；设备列表为空时不启用 HIXL。只有这两种配置选中 HIXL 时才加载模块。`"grpc"` 启动无需模块或 CANN 运行库。
+OwnerFs 默认 gRPC 读和没有 HIXL 适配器的 Auto 回退路径均按需向 Home 取数，不复用 OPEN 时的小文件内容或 EOF。
 仅为不可变数据且授权在打开期间保持稳定的部署启用 `ownerfs_snapshot_reads`。HIXL 缓冲写需要两端开启 `ownerfs_buffered_writes`，默认关闭。
 Auto 写的 `[hixl].ownerfs_min_write_bytes` 按本次请求的正文长度判断，在申请或复用写槽前选通道。
 默认 `524288` 字节（512 KiB），有效范围 `0..=1048576`；达到阈值才尝试 HIXL，低于阈值沿用普通 RDMA/gRPC 策略。

@@ -374,6 +374,12 @@ impl Fixture {
         )
     }
 
+    fn snapshot_client(&self) -> OwnerPeerClient {
+        self.grpc_client()
+            .with_data_transport(DataMode::Auto, None, Duration::from_secs(5))
+            .with_hixl(self.reader.clone(), "node-a".to_owned())
+    }
+
     async fn with_client<T: Send + 'static>(
         &self,
         work: impl FnOnce(Arc<OwnerPeerClient>) -> T + Send + 'static,
@@ -3932,28 +3938,47 @@ async fn auto_open_prefetch_requires_snapshot_reads() {
     }
 }
 
-#[tokio::test]
-async fn auto_without_a_hixl_adapter_preserves_grpc_open_prefetch() {
-    let mut fixture = fixture_with(
-        policy(DataMode::Auto),
+async fn grpc_open_fixture(data: &[u8]) -> Fixture {
+    let fixture = fixture_with(
+        batch_policy(DataMode::Auto),
         false,
-        MemorySource::new(b"short file".to_vec(), 0),
+        MemorySource::new(data.to_vec(), SLOT),
     )
     .await;
-    // Assembly supplies no HIXL adapter when the local module cannot be loaded.
-    Arc::get_mut(&mut fixture.client).unwrap().read_session = None;
     fixture
         .handler
         .provide_open_prefetch
         .store(true, Ordering::SeqCst);
     fixture
-        .with_open(libc::O_RDONLY, |client, file| {
-            assert_eq!(read(&client, &file, 0, 10).unwrap(), b"short file");
+}
+
+#[tokio::test]
+async fn grpc_reads_on_one_open_see_home_overwrite_append_and_truncate() {
+    const SIZE: usize = 4096;
+    for mode in [DataMode::Grpc, DataMode::Auto] {
+        let fixture = grpc_open_fixture(&[b'x'; SIZE]).await;
+        let client = fixture
+            .grpc_client()
+            .with_data_transport(mode, None, Duration::from_secs(5));
+        let home = fixture.source.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = open(&client, libc::O_RDONLY);
+            let reply = |offset| client.read_reply(&grant(), &file, offset, 1).unwrap();
+            assert_eq!(reply(0).as_ref(), b"x");
+            assert!(reply(SIZE as u64).is_empty());
+
+            // Home bind writes bypass the reader's local invalidation hooks.
+            home.data.lock().unwrap()[0] = b'y';
+            assert_eq!(reply(0).as_ref(), b"y");
+            home.data.lock().unwrap().push(b'z');
+            assert_eq!(read(&client, &file, SIZE as u64, 1).unwrap(), b"z");
+            home.data.lock().unwrap().clear();
+            assert!(reply(0).is_empty());
         })
-        .await;
-    assert!(!fixture.handler.disable_prefetch.load(Ordering::SeqCst));
-    assert_eq!(fixture.grpc_reads(), 0);
-    assert_eq!(fixture.native_read_batches(), 0);
+        .await
+        .unwrap();
+        assert!(fixture.handler.disable_prefetch.load(Ordering::SeqCst));
+    }
 }
 
 #[tokio::test]
@@ -3969,17 +3994,7 @@ async fn auto_grpc_open_prefetch_is_invalidated_by_truncating_open() {
 async fn assert_auto_grpc_open_prefetch_invalidation(truncate: bool) {
     const OLD: &[u8] = b"old bytes";
     const NEW: &[u8] = b"new bytes";
-    let mut fixture = fixture_with(
-        policy(DataMode::Auto),
-        false,
-        MemorySource::new(OLD.to_vec(), SLOT),
-    )
-    .await;
-    Arc::get_mut(&mut fixture.client).unwrap().read_session = None;
-    fixture
-        .handler
-        .provide_open_prefetch
-        .store(true, Ordering::SeqCst);
+    let fixture = grpc_open_fixture(OLD).await;
     let reader = fixture
         .with_open(libc::O_RDONLY, |peer, file| {
             assert_eq!(read(&peer, &file, 0, OLD.len()).unwrap(), OLD);
@@ -4011,20 +4026,11 @@ async fn assert_auto_grpc_open_prefetch_invalidation(truncate: bool) {
 #[tokio::test]
 async fn unknown_copy_file_range_bypasses_prefetch_until_late_home_write() {
     use crate::node::vfs::ownerfs::remote::CopyEndpoint;
-    let fixture = fixture_with(
-        policy(DataMode::Auto),
-        false,
-        MemorySource::new(b"old!".to_vec(), SLOT),
-    )
-    .await;
+    let fixture = grpc_open_fixture(b"old!").await;
     let reads = OwnerReadCaches::default();
-    let client = reads.attach(&grant(), fixture.grpc_client());
+    let client = reads.attach(&grant(), fixture.snapshot_client());
     let stale = fixture.grpc_client();
-    let next = fixture.grpc_client();
-    fixture
-        .handler
-        .provide_open_prefetch
-        .store(true, Ordering::SeqCst);
+    let next = fixture.snapshot_client();
     let home = fixture.source.clone();
     tokio::task::spawn_blocking(move || {
         let grant = grant();
@@ -4078,20 +4084,11 @@ async fn late_grpc_open_reply_cannot_restore_body_after_truncate() {
 async fn assert_late_grpc_open_reply_is_discarded(truncate: bool) {
     const OLD: &[u8] = b"old bytes";
     const NEW: &[u8] = b"new bytes";
-    let fixture = fixture_with(
-        policy(DataMode::Auto),
-        false,
-        MemorySource::new(OLD.to_vec(), SLOT),
-    )
-    .await;
+    let fixture = grpc_open_fixture(OLD).await;
     let reads = OwnerReadCaches::default();
     let peer = reads.attach(&grant(), fixture.grpc_client());
-    let reader_peer = Arc::new(reads.attach(&grant(), fixture.grpc_client()));
+    let reader_peer = Arc::new(reads.attach(&grant(), fixture.snapshot_client()));
 
-    fixture
-        .handler
-        .provide_open_prefetch
-        .store(true, Ordering::SeqCst);
     let (entered, snapshotted) = tokio::sync::oneshot::channel();
     let (resume, wait) = tokio::sync::oneshot::channel();
     *fixture.open_reply_pause.lock().unwrap() = Some(OpenReplyPause {
