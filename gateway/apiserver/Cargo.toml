@@ -10,6 +10,10 @@ description = "ADX public HTTP API and instance ownership cache"
 [lints]
 workspace = true
 
+[features]
+default = ["apiserver-jemalloc"]
+apiserver-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+
 [dependencies]
 adx-core = { path = "../../platform/crates/core" }
 adx-protocol = { path = "../../platform/crates/protocol" }
@@ -41,6 +45,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+tikv-jemallocator = { version = "=0.7.0", optional = true, default-features = false, features = ["background_threads_runtime_support"] }
+tikv-jemalloc-ctl = { version = "=0.7.0", optional = true, features = ["use_std"] }
 
 [dev-dependencies]
 tempfile = "3"

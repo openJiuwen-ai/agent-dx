@@ -40,6 +40,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
