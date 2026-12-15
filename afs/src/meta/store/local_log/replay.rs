@@ -143,7 +143,8 @@ fn replay_segment(
             error.message()
         ))
     })?;
-    let declared = header(&mut file, identity, segment.base)?;
+    let declared = header(&mut file, identity, segment.base)
+        .map_err(|error| recovery_context(error, "segment header"))?;
     let length = file.metadata()?.len();
     if declared.end > length
         || segment
@@ -164,7 +165,7 @@ fn replay_segment(
         let mut prefix = [0; 8];
         file.read_exact(&mut prefix)?;
         let size = frame_length(&prefix, limits.record_max_bytes).map_err(|error| {
-            record_limit_refusal(format!("{name} offset {offset}: {}", log_detail(&error)))
+            recovery_refusal(format!("{name} offset {offset}: {}", log_detail(&error)))
         })?;
         if size as u64 > length - offset {
             break;

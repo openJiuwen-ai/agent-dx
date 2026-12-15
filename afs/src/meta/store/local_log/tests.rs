@@ -1,5 +1,5 @@
 use super::*;
-use crate::meta::store::journal::{encode_frame, test_records};
+use crate::meta::store::journal::{FRAME_OVERHEAD, encode_frame, test_records};
 
 fn budget_retired_segment() -> SegmentRef {
     SegmentRef {
@@ -1352,7 +1352,10 @@ fn corrupt_segment_header_crc_reports_location_and_guidance() {
         Err(error) => error,
     };
     let message = error.message();
-    assert!(message.contains("header CRC mismatch"), "{message}");
+    assert!(
+        message.contains("header format/identity/base/hash/CRC"),
+        "{message}"
+    );
     assert!(message.contains("offset 0"), "{message}");
     assert!(message.contains("Recovery:"), "{message}");
 }
@@ -1376,4 +1379,33 @@ fn corrupt_tail_slot_crc_reports_location_and_guidance() {
         "{message}"
     );
     assert!(message.contains("Recovery:"), "{message}");
+}
+
+#[tokio::test]
+async fn short_frame_prefix_reports_damage_not_lowered_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = LocalLog::open(dir.path(), LocalLogOptions::default()).unwrap();
+    log.append_and_sync(LogTip::EMPTY.at(log.term()), test_records(1))
+        .await
+        .unwrap();
+    drop(log);
+    let path = dir.path().join(WAL);
+    let mut bytes = fs::read(&path).unwrap();
+    let start = LOG_HEADER_BYTES as usize;
+    bytes[start..start + 4].copy_from_slice(&1u32.to_be_bytes());
+    fs::write(&path, &bytes).unwrap();
+    let error = match LocalLog::open(dir.path(), LocalLogOptions::default()) {
+        Ok(_) => panic!("a frame prefix below the frame minimum must refuse"),
+        Err(error) => error,
+    };
+    let message = error.message();
+    assert!(
+        message.contains(&format!("below the {FRAME_OVERHEAD}-byte frame overhead")),
+        "{message}"
+    );
+    assert!(message.contains("Recovery:"), "{message}");
+    assert!(
+        !message.contains("exceeds meta_record_max_bytes"),
+        "{message}"
+    );
 }

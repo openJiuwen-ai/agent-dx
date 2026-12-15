@@ -315,23 +315,16 @@ pub(super) fn log_detail(error: &Error) -> &str {
 }
 /// Adds `context` (file, offset) to a log error. A format incompatibility
 /// keeps `STORAGE_FORMAT_INCOMPATIBLE` so operators can tell a binary/data
-/// mismatch from corruption; an inner log refusal stays an invalid log with a
-/// single prefix, and any other inner error keeps its own code and kind.
+/// mismatch from corruption; every other inner error stays an invalid log with
+/// a single prefix, matching the pre-hint classification.
 pub(super) fn log_context(error: Error, context: impl std::fmt::Display) -> Error {
     if error.code() == afs_error::STORAGE_FORMAT_INCOMPATIBLE {
         Error::coded(
             afs_error::STORAGE_FORMAT_INCOMPATIBLE,
-            format!("Meta operation log: {context}: {}", error.message()),
+            format!("{LOG_PREFIX}{context}: {}", error.message()),
         )
-    } else if error.message().starts_with(LOG_PREFIX) {
-        // Our own log refusal already carries a code and the prefix; keep one
-        // copy so the startup line reads "context: detail" instead of
-        // repeating "0x04010001 InvalidArgument: Meta operation log:".
-        invalid_log(format!("{context}: {}", log_detail(&error)))
     } else {
-        // Any other inner error (system I/O, for example) keeps its code and
-        // kind; flattening it to `CONFIG_INVALID` would change its classification.
-        Error::coded(error.code(), format!("{LOG_PREFIX}{context}: {error}"))
+        invalid_log(format!("{context}: {}", log_detail(&error)))
     }
 }
 /// What the operator should do next when opening the log refuses to start.
@@ -339,43 +332,23 @@ pub(super) fn log_context(error: Error, context: impl std::fmt::Display) -> Erro
 /// The log message names the file, offset and sequence; this adds what an
 /// on-call reader cannot infer from the bytes: the refusal wrote nothing, the
 /// directory and evidence must be kept, the mount and configuration must be
-/// checked first, and Meta must never be rolled back on its own. Only
-/// decode/validation refusals of an existing log take this hint; format/version
-/// mismatches, initialization failures, foreign directories and system I/O
-/// errors keep their own message.
-const STARTUP_RECOVERY_HINT: &str = ". Recovery: no byte was changed by the refusal. Keep the directory and any incomplete-tail-* evidence; verify data_dir and the mounted volume are this node's own Meta data and check whether configuration limits such as meta_record_max_bytes were changed. Do not roll back Meta alone: in DFS a restored Meta must match the business data recovery point. See docs/deployment/afs.md.";
-/// A frame longer than the configured bound can mean the limit was lowered,
-/// not that the log is damaged, so this hint asks for the configuration first
-/// and never for a restore.
-const RECORD_LIMIT_HINT: &str = ". Recovery: no byte was changed by the refusal. The frame length exceeds meta_record_max_bytes; check whether that limit was lowered and restore the previous value first. Treat the length prefix as corrupt only when the configured limit is unchanged. See docs/deployment/afs.md.";
-/// A refusal while decoding or validating an already-listed log. Only this
-/// source gets the operator hint; initialization, foreign directories, format
-/// incompatibilities and system I/O errors keep their own message.
+/// checked first, and Meta must never be rolled back on its own. Only startup
+/// replay takes this hint; format mismatches, initialization failures and
+/// system I/O errors keep their own message, and runtime reuse of the same
+/// header/decode checks does not add it.
+const STARTUP_RECOVERY_HINT: &str = ". Recovery: no byte was changed by the refusal. Keep the directory and any incomplete-tail-* evidence; verify data_dir and the mounted volume are this node's own Meta data, and if configuration limits such as meta_record_max_bytes were changed restore the previous value first. Do not roll back Meta alone: in DFS a restored Meta must match the business data recovery point. See docs/deployment/afs.md.";
+/// A startup refusal while decoding or validating an already-listed log.
 pub(super) fn recovery_refusal(message: impl Into<String>) -> Error {
-    Error::coded(
-        afs_error::CONFIG_INVALID,
-        format!(
-            "Meta operation log: {}{STARTUP_RECOVERY_HINT}",
-            message.into()
-        ),
-    )
+    invalid_log(format!("{}{STARTUP_RECOVERY_HINT}", message.into()))
 }
-/// A refusal caused by the configured record bound rather than by damaged
-/// bytes. Only the `frame_length` limit check uses this source.
-pub(super) fn record_limit_refusal(message: impl Into<String>) -> Error {
-    Error::coded(
-        afs_error::CONFIG_INVALID,
-        format!("Meta operation log: {}{RECORD_LIMIT_HINT}", message.into()),
-    )
-}
-/// `log_context` for decode refusals. A format incompatibility keeps its code,
-/// message and "rebuild the data directory" advice, so it takes no hint.
+/// `log_context` for startup decode refusals. A format incompatibility keeps
+/// its code, message and "rebuild the data directory" advice, so it takes no
+/// hint.
 pub(super) fn recovery_context(error: Error, context: impl std::fmt::Display) -> Error {
     if error.code() == afs_error::STORAGE_FORMAT_INCOMPATIBLE {
         return log_context(error, context);
     }
-    let detail = log_detail(&error);
-    recovery_refusal(format!("{context}: {detail}"))
+    recovery_refusal(format!("{context}: {}", log_detail(&error)))
 }
 pub(super) fn unavailable(message: impl Into<String>) -> Error {
     Error::coded(afs_error::IO_UNAVAILABLE, message)
@@ -1098,7 +1071,7 @@ mod tests {
             .await;
             fs::remove_dir_all(dir).unwrap();
         }
-        for case in ["missing-middle", "rotated-header"] {
+        for (case, hint) in [("missing-middle", false), ("rotated-header", true)] {
             let dir = tempfile::Builder::new()
                 .prefix(&format!("p3-corrupt-{case}-"))
                 .tempdir()
@@ -1138,15 +1111,15 @@ mod tests {
                 bytes[6] ^= 1;
                 fs::write(&wal, bytes).unwrap();
             }
-            // Missing/misplaced segments are I/O or header refusals, not decode
-            // refusals, so they must not suggest restoring a backup.
-            refused(&dir, name, &["offset 0", "sequence"], false).await;
+            // Missing segments are open failures and take no hint; a corrupted
+            // header is a startup validation refusal and does.
+            refused(&dir, name, &["offset 0", "sequence"], hint).await;
             fs::remove_dir_all(dir).unwrap();
         }
     }
 
     #[tokio::test]
-    async fn startup_guidance_only_covers_decode_refusals() {
+    async fn startup_guidance_excludes_initialization_and_open_refusals() {
         use super::super::local_log::{LocalLog, LocalLogOptions};
         use std::fs;
         use std::os::unix::fs::symlink;

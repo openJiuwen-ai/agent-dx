@@ -84,12 +84,11 @@ checkpoint 文件头与状态 image，以及 Node 的 `catalog.snapshot`、CRC32
 
 打开或恢复 Meta 日志时若拒绝启动，错误消息末尾会追加一段 `Recovery:` 指引（`CONFIG_INVALID`）：
 启动在绑定端口前已拒绝且未写入任何字节；应保留原目录及 `incomplete-tail-*` 证据，先核对 `data_dir`
-与挂载卷是否指向本节点数据，并核对是否改过 `meta_record_max_bytes` 等限制。不要单独回滚 Meta：
-DFS 场景下 Meta 必须与业务数据恢复到同一时间点。帧长度超限时优先按配置问题处理（核对并恢复原
-`meta_record_max_bytes`），只有配置未变时才按长度前缀损坏排查；段头 CRC、尾槽 CRC 损坏同样给出文件、
-偏移和该指引。
-只有解码/校验既有日志时的完整性拒绝才追加该指引；初始化失败、外来/错目录、
-`STORAGE_FORMAT_INCOMPATIBLE` 与系统 I/O 错误保持原样。
+与挂载卷是否指向本节点数据，若改过 `meta_record_max_bytes` 等限制则先恢复原值。不要单独回滚 Meta：
+DFS 场景下 Meta 必须与业务数据恢复到同一时间点。段头（含尾槽）或帧的 CRC／hash 损坏同样给出文件、
+偏移和该指引；段头身份/基址不匹配也追加该指引，用于提醒核对 `data_dir` 与挂载。
+只有启动恢复阶段校验既有日志时追加该指引；初始化失败、`STORAGE_FORMAT_INCOMPATIBLE` 与系统 I/O
+错误不追加，运行期复用同一段头/记录校验时也不追加。
 
 如果没有任何可用备份，且这个 Meta 只服务 OwnerFs（`fs = "ownerfs"`，未启用 DFS），最后手段是
 整目录备份 `data_dir/meta-store` 后清空 Meta，再让 Node 重新纳管。`ownerfs_adopt_on_startup = true`
