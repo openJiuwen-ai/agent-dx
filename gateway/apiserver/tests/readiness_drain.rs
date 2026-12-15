@@ -121,6 +121,7 @@ service_impl!(pb::volume_service_server::VolumeService, {
 
 struct Fixture {
     clients: Arc<Clients>,
+    config: serde_json::Value,
 }
 
 impl Fixture {
@@ -142,13 +143,13 @@ impl Fixture {
                 .await
                 .unwrap();
         });
-        let config: Config = serde_json::from_value(json!({
+        let config = json!({
             "listen":"127.0.0.1:0", "coordinator_address":address, "internal_security":"network",
             "ingress_mode":"standalone", "rpc_timeout_seconds":2, "cache_entries":8,
             "auth_cache_ttl_seconds":1
-        }))
-        .unwrap();
-        let clients = Clients::new(config).unwrap();
+        });
+        let clients =
+            Clients::new(serde_json::from_value::<Config>(config.clone()).unwrap()).unwrap();
         // Wait for both directory watches to deliver their first frame.
         tokio::time::timeout(Duration::from_secs(3), async {
             while !clients.ready() {
@@ -158,7 +159,7 @@ impl Fixture {
         .await
         .expect("directory watches must synchronize");
         std::mem::forget(server);
-        Self { clients }
+        Self { clients, config }
     }
 }
 
@@ -317,4 +318,158 @@ async fn readiness_listener_serves_probe_semantics() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+struct BinaryConfig(std::path::PathBuf);
+impl Drop for BinaryConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Verify allocator wiring and startup through the actual API binary.
+#[tokio::test]
+async fn binary_allocator_startup_obeys_feature_and_initial_state() {
+    use std::{io::Write, process::Stdio};
+    adx_transport::install_crypto_provider();
+    let fixture = Fixture::new().await;
+    let jemalloc = cfg!(all(
+        feature = "apiserver-jemalloc",
+        target_os = "linux",
+        target_env = "gnu"
+    ));
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // Use the ELF's raw symbol; demangled Rust names vary across binutils.
+        let symbols = std::process::Command::new("nm")
+            .arg("--defined-only")
+            .arg(env!("CARGO_BIN_EXE_adx-apiserver"))
+            .output()
+            .unwrap();
+        assert!(symbols.status.success());
+        let symbols = String::from_utf8(symbols.stdout).unwrap();
+        let symbol = symbols
+            .lines()
+            .filter_map(|line| line.split_whitespace().next_back())
+            .find(|name| {
+                name.contains("__rust_alloc") && !name.contains("zeroed") && !name.contains("error")
+            })
+            .expect("Rust allocation entry must exist in the Cargo test binary");
+        let output = std::process::Command::new("objdump")
+            .arg("-d")
+            .arg(format!("--disassemble={symbol}"))
+            .arg(env!("CARGO_BIN_EXE_adx-apiserver"))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let calls = String::from_utf8_lossy(&output.stdout);
+        let (_, body) = calls
+            .split_once(&format!("<{symbol}>:"))
+            .unwrap_or_else(|| panic!("Rust allocation entry not found: {calls}"));
+        let allocator_matches = if jemalloc {
+            body.contains("tikv_jemallocator") || body.contains("_rjem_malloc")
+        } else {
+            body.contains("__rdl_alloc") || body.contains("<malloc@") || body.contains("<malloc>")
+        };
+        assert!(
+            allocator_matches,
+            "unexpected Rust allocation path: {calls}"
+        );
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    for pre_enabled in [false, true] {
+        if pre_enabled && !jemalloc {
+            continue;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/readyz");
+        let mut config = fixture.config.clone();
+        config["listen"] = json!(address.to_string());
+        config["loopback_http"] = json!(true);
+        let path = std::env::temp_dir().join(format!("adx-api-{}.json", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let config_file = BinaryConfig(path);
+        file.write_all(&serde_json::to_vec(&config).unwrap())
+            .unwrap();
+        drop(file);
+        drop(listener);
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_adx-apiserver"));
+        command
+            .arg("--config")
+            .arg(&config_file.0)
+            .env_remove("_RJEM_MALLOC_CONF")
+            .stdout(Stdio::null())
+            .stderr(if pre_enabled {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .kill_on_drop(true);
+        if pre_enabled {
+            command.env("_RJEM_MALLOC_CONF", "background_thread:true");
+        }
+        let mut child = command.spawn().unwrap();
+        if pre_enabled {
+            let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .expect("pre-enabled allocator must stop startup")
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains("jemalloc background threads were enabled before initialization"));
+            assert!(client.get(&url).send().await.is_err());
+            continue;
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "API exited before readiness"
+                );
+                if client
+                    .get(&url)
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status() == reqwest::StatusCode::OK)
+                {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let tasks = format!("/proc/{}/task", child.id().unwrap());
+                        let count = std::fs::read_dir(tasks)
+                            .unwrap()
+                            .map(|task| {
+                                std::fs::read_to_string(task.unwrap().path().join("comm")).unwrap()
+                            })
+                            .filter(|name| name.trim() == "jemalloc_bg_thd")
+                            .count();
+                        assert!(
+                            count <= usize::from(jemalloc),
+                            "unexpected jemalloc thread count"
+                        );
+                        if count != usize::from(jemalloc) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("API must become ready with the expected allocator threads");
+        tokio::time::timeout(Duration::from_secs(5), child.kill())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

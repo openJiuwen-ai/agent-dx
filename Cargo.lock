@@ -38,6 +38,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
