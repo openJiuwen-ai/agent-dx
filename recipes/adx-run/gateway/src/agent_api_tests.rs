@@ -2125,13 +2125,13 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
     }
 }
 
-#[tokio::test]
-async fn shared_alias_uses_session_only_when_requested() {
-    use adx_agent_core::{activator::AliasUpdate, session::SessionScope, TemplateDraft};
+async fn shared_pool(
+    state: &AgentState,
+    members: u32,
+    concurrency: u32,
+) -> adx_agent_core::activator::AliasSnapshot {
+    use adx_agent_core::{activator::AliasUpdate, TemplateDraft};
 
-    let backend = Arc::new(Backend::default());
-    let (gateway, _, _) = fixture_with_backend(backend.clone()).await;
-    let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let draft: TemplateDraft = serde_json::from_value(serde_json::json!({
         "name":"chat", "image":"app:1", "isolation_runtime":"runc", "shared_service":true,
         "resources":{"cpu_millis":100,"memory_mib":128},
@@ -2146,30 +2146,136 @@ async fn shared_alias_uses_session_only_when_requested() {
                   "versions":[{"version":"1","weight":1}]},
         "operation_id":"enable",
         "service_pool":{
-            "reserved_replicas":1,"max_replicas":1,
+            "reserved_replicas":members,"max_replicas":members,
             "target_cpu_percent":80,"target_memory_percent":80,
-            "target_concurrency":3
+            "target_concurrency":concurrency
         }
     }))
     .unwrap();
     let alias = state.update_alias(&update).await.unwrap();
-    let mut legacy = update.config.clone();
+    for _ in 0..members {
+        let member = state
+            .reserve_service_member(&alias.config, &alias.revision, "1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let runtime = format!("{}-runtime", member.environment_id);
+        state
+            .observe_service_member(
+                &member,
+                adx_agent_store::ServiceMemberPhase::Ready,
+                Some(&runtime),
+            )
+            .await
+            .unwrap();
+    }
+    alias
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
+async fn two_ingresses_admit_distinct_sessions_under_load() {
+    use adx_agent_core::session::SessionScope;
+    use adx_agent_store::RedisRepository;
+    use futures_util::{stream, StreamExt};
+    use std::time::{Duration, Instant};
+
+    let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
+    let namespace = format!("ingress-test-{}", uuid::Uuid::new_v4());
+    let connect = async || {
+        Arc::new(
+            RedisRepository::connect(&url, &namespace, Duration::from_secs(3))
+                .await
+                .unwrap(),
+        )
+    };
+    let state = AgentState::new(connect().await);
+    shared_pool(&state, 1000, 1).await;
+    let backend = Arc::new(Backend::default());
+    let control = Arc::new(
+        remote_control(adx_activator::Activator::new(
+            state.clone(),
+            backend.clone(),
+        ))
+        .await,
+    );
+    let mut ingresses = Vec::new();
+    for _ in 0..2 {
+        let (gateway, _, _) = fixture_with_backend(backend.clone()).await;
+        let extension = AgentExtension::new(Arc::new(AgentApi {
+            managed: Arc::new(
+                adx_agent_api::managed::ManagedService::new(control.clone())
+                    .with_sessions(AgentState::ingress(connect().await)),
+            ),
+            request_timeout: Duration::from_secs(60),
+        }));
+        ingresses.push((gateway, Arc::new(extension)));
+    }
+    // Keep all receipts outstanding. Each member has exactly one slot.
+    const REQUESTS: usize = 128;
+    let mut elapsed = stream::iter(0..REQUESTS)
+        .map(|i| {
+            let (gateway, extension) = ingresses[i % 2].clone();
+            tokio::spawn(async move {
+                let mut request = Request::get(format!(
+                    "/agent/http/echo?target=urn:adx:template:chat:stable&sessionId=s-{i}"
+                ))
+                .header("x-adx-auth", "Bearer tenant")
+                .body(())
+                .unwrap();
+                let start = Instant::now();
+                prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
+                    .await
+                    .unwrap();
+                assert!(request
+                    .extensions()
+                    .get::<crate::session_access::PreparedSession>()
+                    .is_some());
+                start.elapsed().as_micros()
+            })
+        })
+        .buffer_unordered(8)
+        .map(|r| r.unwrap())
+        .collect::<Vec<_>>()
+        .await;
+    elapsed.sort_unstable();
+    let percentile = |p: usize| elapsed[(REQUESTS * p).div_ceil(100) - 1];
+    println!(
+        "prepare_agent_data ingress=2 members=1000 requests={REQUESTS} concurrency=8 p95_us={} p99_us={}",
+        percentile(95),
+        percentile(99)
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    for i in 0..REQUESTS {
+        let scope = SessionScope {
+            tenant: "tenant".into(),
+            template: "chat".into(),
+            alias: "stable".into(),
+            session: format!("s-{i}"),
+        };
+        let session = state.session(&scope).await.unwrap().unwrap();
+        assert_eq!(session.in_flight, 1);
+        assert!(ids.insert(session.mapping.member_id));
+    }
+}
+
+#[tokio::test]
+async fn shared_alias_uses_session_only_when_requested() {
+    use adx_agent_core::session::SessionScope;
+
+    let backend = Arc::new(Backend::default());
+    let (gateway, _, _) = fixture_with_backend(backend.clone()).await;
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let alias = shared_pool(&state, 1, 3).await;
+    let mut legacy = alias.config.clone();
     legacy.alias = "legacy".into();
     state.put_alias(&legacy, None).await.unwrap();
     let member = state
-        .reserve_service_member(&alias.config, &alias.revision, "1", None)
+        .service_members(&alias.config, None, 1)
         .await
         .unwrap()
-        .unwrap();
-    let runtime = format!("{}-runtime", member.environment_id);
-    state
-        .observe_service_member(
-            &member,
-            adx_agent_store::ServiceMemberPhase::Ready,
-            Some(&runtime),
-        )
-        .await
-        .unwrap();
+        .remove(0)
+        .1;
     let client = remote_control(adx_activator::Activator::new(state.clone(), backend)).await;
     let extension = AgentExtension::new(Arc::new(AgentApi {
         managed: Arc::new(

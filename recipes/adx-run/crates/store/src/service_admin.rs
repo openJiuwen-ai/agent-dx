@@ -295,8 +295,7 @@ impl AgentState {
                                     &scope,
                                     version,
                                     Some(&session.mapping.member_id),
-                                    &Default::default(),
-                                    u32::MAX,
+                                    crate::session::Selection::Rebuild,
                                     self.store.time_ms().await?,
                                 )
                                 .await?

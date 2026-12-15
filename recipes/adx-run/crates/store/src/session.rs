@@ -14,6 +14,26 @@ use adx_agent_core::{
 };
 
 const LEASE_MS: u64 = 15_000;
+const CANDIDATE_PAGE: usize = 32;
+const ADMISSION_PAGES: usize = 3;
+
+/// Only the unpinned queue head can advance without a wakeup, and only for
+/// its first pass. A saturated pool must return to normal notification waits.
+#[derive(Default)]
+pub(crate) struct AdmissionScan {
+    unread: Option<u64>,
+    pub(crate) more: bool,
+}
+
+pub(crate) enum Selection<'a> {
+    Admission {
+        pool: &'a PoolIntent,
+        queue: &'a crate::waiting::Queue,
+        scan: &'a mut AdmissionScan,
+    },
+    Rebuild,
+}
+
 pub(crate) const HISTORY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(crate) fn session_key(scope: &SessionScope) -> Result<Key> {
@@ -108,7 +128,7 @@ impl AgentState {
         request: &AdmissionRequest,
         deadline: u64,
     ) -> Result<Admission> {
-        self.try_admit_service_with_progress(request, deadline, None)
+        self.try_admit_service_with_progress(request, deadline, None, &mut AdmissionScan::default())
             .await
     }
 
@@ -118,6 +138,7 @@ impl AgentState {
         request: &AdmissionRequest,
         deadline: u64,
         progress: Option<&adx_agent_core::transport::RequestProgress>,
+        scan: &mut AdmissionScan,
     ) -> Result<Admission> {
         request.validate().map_err(Error::Invalid)?;
         let scope = &request.scope;
@@ -128,13 +149,8 @@ impl AgentState {
         let session_key = session_key(scope)?;
         let receipt_key = receipt_key(&request.scope, &request.request_id)?;
         let mut wait_cutoff = None;
-        for retry in 0..limits::CAS_ATTEMPTS {
-            // Yield the gate on each conflict so a busy replica cannot starve the next request.
-            let _gate = if retry > 0 {
-                Some(self.admission_gate(&pool_key).await)
-            } else {
-                None
-            };
+        for _ in 0..limits::CAS_ATTEMPTS {
+            scan.more = false;
             let deadline = wait_cutoff.unwrap_or(deadline);
             let (receipt_check, attempt) = match self.store.get(&receipt_key).await? {
                 Some(row) => {
@@ -278,6 +294,9 @@ impl AgentState {
                 .service
                 .select(&template.service)
                 .map_err(Error::Invalid)?;
+            if deadline <= now {
+                return Ok(Admission::DeadlineElapsed { until: deadline });
+            }
             let turn = queue.turn(request, &version, pinned);
             let candidate = if pinned.is_some() || !turn {
                 directed.filter(|(_, _, m)| existing.is_none_or(|s| m.can_route(&s.mapping)))
@@ -287,15 +306,15 @@ impl AgentState {
                     scope,
                     &version,
                     exclude,
-                    &queue,
-                    pool.policy.target_concurrency,
+                    Selection::Admission {
+                        pool: &pool,
+                        queue: &queue,
+                        scan,
+                    },
                     now,
                 )
                 .await?
             };
-            if deadline <= now {
-                return Ok(Admission::DeadlineElapsed { until: deadline });
-            }
             if candidate.is_none() && pinned.is_some() {
                 return Ok(Admission::WaitingForReplacement);
             }
@@ -508,32 +527,94 @@ impl AgentState {
         scope: &SessionScope,
         version: &str,
         exclude_member: Option<&str>,
-        queue: &crate::waiting::Queue,
-        limit: u32,
+        selection: Selection<'_>,
         now: u64,
     ) -> Result<Option<(Key, Record, ServiceMember)>> {
-        let pinned = queue.pinned_counts();
-        let mut best = 0;
-        let index = Index::service_members(&scope.tenant, &scope.template, &scope.alias);
+        let key = (
+            Index::service_members(&scope.tenant, &scope.template, &scope.alias),
+            version.to_owned(),
+        );
+        let (limit, pinned, total, scan) = match selection {
+            Selection::Admission { pool, queue, scan } => (
+                pool.policy.target_concurrency,
+                queue.pinned_counts(),
+                pool.allocated_by_version
+                    .values()
+                    .copied()
+                    .map(u64::from)
+                    .sum::<u64>(),
+                Some(scan),
+            ),
+            // An explicit rebuild still searches the entire pool.
+            Selection::Rebuild => (u32::MAX, Default::default(), u64::MAX, None),
+        };
+        let rotate = scan.is_some() && total > CANDIDATE_PAGE as u64;
+        // The cursor is just a local hint. Never hold its lock over Store I/O.
+        let start = if rotate {
+            self.candidate_cursors
+                .lock()
+                .await
+                .get(&key)
+                .cloned()
+                .flatten()
+        } else {
+            None
+        };
+        let mut after = start.clone();
         let mut candidate: Option<(Key, Record, ServiceMember)> = None;
-        let mut rows = self.scan(index);
-        while let Some(record) = rows.next().await? {
-            let member: ServiceMember = record.decode()?;
-            if member.binding.template_ref.name() != version
-                || exclude_member == Some(member.binding.binding_id.as_str())
-            {
-                continue;
+        let mut best = 0;
+        let mut remaining = total;
+        let mut pages = 0;
+        loop {
+            let mut rows = self
+                .store
+                .page(&key.0, after.as_deref(), CANDIDATE_PAGE)
+                .await?;
+            pages += 1;
+            remaining = remaining.saturating_sub(rows.len() as u64);
+            let end = rows.len() < CANDIDATE_PAGE;
+            after = if end {
+                None
+            } else {
+                rows.last().map(|(k, _)| k.clone())
+            };
+            // Spread equal-capacity choices across replicas sharing a page.
+            if scan.is_some() && rows.len() > 1 {
+                let offset = usize::from(uuid::Uuid::new_v4().as_bytes()[0]) % rows.len();
+                rows.rotate_left(offset);
             }
-            let free = member.free_slots(limit, &pinned, now);
-            if free > 0
-                && (free > best
-                    || (free == best
-                        && candidate.as_ref().is_some_and(|(_, _, m)| {
-                            member.binding.binding_id < m.binding.binding_id
-                        })))
+            for (_, record) in rows {
+                let member: ServiceMember = record.decode()?;
+                if member.binding.template_ref.name() != version
+                    || exclude_member == Some(member.binding.binding_id.as_str())
+                {
+                    continue;
+                }
+                let free = member.free_slots(limit, &pinned, now);
+                if free > best {
+                    best = free;
+                    candidate = Some((member.key()?, record, member));
+                }
+            }
+            if scan.is_some() && (candidate.is_some() || pages == ADMISSION_PAGES || remaining == 0)
             {
-                best = free;
-                candidate = Some((member.key()?, record, member));
+                break;
+            }
+            if end && start.is_none() {
+                break;
+            }
+        }
+        if let Some(scan) = scan.filter(|_| candidate.is_none()) {
+            let unread = scan.unread.get_or_insert(total);
+            let visited = total - remaining;
+            *unread = unread.saturating_sub(visited);
+            scan.more = visited > 0 && *unread > 0;
+        }
+        if rotate {
+            let mut cursors = self.candidate_cursors.lock().await;
+            // A slower reader must not roll back progress made by a newer page.
+            if cursors.get(&key).and_then(Option::as_ref) == start.as_ref() {
+                cursors.insert(key, after);
             }
         }
         Ok(candidate)

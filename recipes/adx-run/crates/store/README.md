@@ -4,6 +4,8 @@
 
 Run Ingress 使用独立的 AgentState 连接执行共享请求的准入和结算。会话、排队记录、成员并发和收据采用与 Activator 相同的条件事务。Redis 的 `service-waiters` 键空间通知用于唤醒容量计算，Activator 每秒对账。Run Ingress 订阅 `service-member` 的变更唤醒本地队首，并定期复查队列。
 
+每个 Run Ingress 最多缓存 1024 个池和版本组合的候选分页游标。游标仅用于选择下一页起点，读取成员和提交事务时不持有游标锁。准入冲突后重新读取权威状态，由同一 Redis CAS 校验池、队列、会话、收据和成员版本。显式重建会话仍搜索完整成员索引。
+
 故障成员的运行代次确认停止且在途请求结清后，AgentState 可以在同一 Session 仍有请求排队时解除成员占用。计算映射过期时间的事务同时校验队列和 Session 版本。详见[共享池说明](../../reference.md)。
 
 AgentState 为不可变模板提供最多 1024 条 FIFO 本地缓存，键包括 tenant/name/version；克隆 AgentState 共享该缓存，同键在途加载合并。不存在和错误结果不缓存，模板发布仍执行原权威条件写。AgentBinding 查询始终访问 Repository，不使用模板缓存作为存储故障降级；Activator 自身可缓存已验证的成功激活绑定，见 [Activator](../../activator/README.md#激活缓存)。
@@ -35,6 +37,19 @@ ADX_AGENT_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
 ```
 
 真实测试仅使用一次性数据库；连接恢复用例会关闭该数据库的普通连接。测试使用独立 namespace，但会留下记录。
+
+### 共享池准入负载测试
+
+在仓库根目录设置 `ADX_AGENT_TEST_REDIS_URL` 指向一次性 Redis，启用 `notify-keyspace-events` 的 `K$g` 事件后执行以下命令。
+
+```sh
+cargo test --manifest-path recipes/adx-run/Cargo.toml --locked -p adx-agent-store --features test-memory --test service_session admission_load -- --ignored --nocapture --test-threads=1
+cargo test --manifest-path recipes/adx-run/Cargo.toml --locked -p adx-agent-gateway --lib two_ingresses_admit_distinct_sessions_under_load -- --ignored --nocapture --test-threads=1
+```
+
+两组测试均使用 1000 个 Ready 成员，单成员并发上限为 1。两个入口交替提交 128 个不同的新 Session，最多同时执行 8 个请求。测试保留全部准入占用，检查 128 个 Session 分别绑定到不同成员。
+
+第一组通过两个独立 Redis 客户端调用 `admit_service`，记录准入期间的 Redis 命令调用数、候选页和行数、提交尝试与冲突数、发生过冲突重试的请求数以及 P95/P99（微秒）。一次分页或提交的 Lua 脚本按一次调用计算，建池和测试数据准备不计入。第二组使用进程内两个 Ingress 实例，计时从 `prepare_agent_data` 开始到请求取得 `PreparedSession` 为止，包含请求解析、认证和准入，不包含网络传输或业务执行。
 
 ## Activator 注册目录
 

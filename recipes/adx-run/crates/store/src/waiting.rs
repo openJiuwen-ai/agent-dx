@@ -177,6 +177,7 @@ impl AgentState {
             self.prepare_unsent_retry(request).await?;
         }
         let mut wait_deadline = None;
+        let mut scan = crate::session::AdmissionScan::default();
         let mut cancellation = CancelWait {
             state: self,
             request: None,
@@ -185,7 +186,7 @@ impl AgentState {
         loop {
             let deadline = wait_deadline.unwrap_or(request_deadline);
             match self
-                .try_admit_service_with_progress(request, deadline, Some(progress))
+                .try_admit_service_with_progress(request, deadline, Some(progress), &mut scan)
                 .await?
             {
                 Admission::Reserved(receipt) => {
@@ -233,6 +234,11 @@ impl AgentState {
                 Admission::Full { until } => {
                     cancellation.request.get_or_insert(request);
                     let stop = *wait_deadline.get_or_insert(until);
+                    if scan.more {
+                        // Recheck turn and deadline before reading the next bounded batch.
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     let remaining = stop.saturating_sub(self.service_time_ms().await?);
                     let _ = tokio::time::timeout(
                         Duration::from_millis(remaining),

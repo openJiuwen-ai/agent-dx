@@ -1,4 +1,6 @@
 #![cfg(feature = "test-memory")]
+#[path = "service_session/admission.rs"]
+mod admission;
 mod support;
 use adx_agent_core::{
     activator::{AliasUpdate, ServiceSelector},
