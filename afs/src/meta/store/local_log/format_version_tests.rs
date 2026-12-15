@@ -20,6 +20,7 @@ fn assert_incompatible(error: Error, parts: &[&str]) {
         assert!(message.contains(part), "missing {part:?}: {message}");
     }
     assert!(message.contains("rebuild the data directory"), "{message}");
+    assert!(!message.contains("Recovery:"), "{message}");
 }
 
 async fn store_with_one_record(dir: &Path) {

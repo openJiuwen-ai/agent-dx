@@ -31,7 +31,8 @@ use super::{
     journal::{
         AppendLimits, BATCH_RECORDS_MAX, CheckpointLimits, LogCursor, LogStatus, LogTip, MetaLog,
         RecoveredCheckpoint, RecoveredLog, StoreIdentity, chain_term, decode_frame, encode_batch,
-        fenced, frame_length, full, invalid_log, log_context, unavailable,
+        fenced, frame_length, full, invalid_log, log_context, recovery_context, recovery_refusal,
+        unavailable,
     },
     log::Record,
 };

@@ -82,6 +82,18 @@ checkpoint 文件头与状态 image，以及 Node 的 `catalog.snapshot`、CRC32
 识别并统一返回 `STORAGE_FORMAT_INCOMPATIBLE`，与 CRC／hash／身份不符（`CONFIG_INVALID` 或 Node 存储错误码）
 区分；处置是换用匹配的二进制或重建数据目录。规则见架构文档“持久格式与协议版本规则”。
 
+打开或恢复 Meta 日志时若拒绝启动，错误消息末尾会追加一段 `Recovery:` 指引（`CONFIG_INVALID`）：
+启动在绑定端口前已拒绝且未写入任何字节；应先停服并整目录备份 `data_dir/meta-store`，
+核对 `data_dir` 与挂载卷确属本节点数据后再从备份还原，不要删除或重建原目录。
+只有解码/校验既有日志时的完整性拒绝才追加该指引；初始化失败、外来/错目录、
+`STORAGE_FORMAT_INCOMPATIBLE` 与系统 I/O 错误保持原样。
+
+如果没有任何可用备份，且这个 Meta 只服务 OwnerFs（`fs = "ownerfs"`，未启用 DFS），最后手段是
+整目录备份 `data_dir/meta-store` 后清空 Meta，再以 `ownerfs_adopt_on_startup = true` 启动，把
+`ownerfs_data_dir` 下仍存在的 workspace 一级目录重新纳管。该操作会丢失 Meta 侧的 tombstone、配额
+和 workspace ID，已删除的 workspace 可能被重新纳管；`lost+found`、隐藏项、非 UTF-8 名和超长名不会
+纳管。启用 DFS 时禁止使用该手段，DFS 数据无法通过纳管恢复。它不会由启动流程自动执行。
+
 每次以写者身份打开 Meta 日志都会把 term 加一，并在 CURRENT 与目录同步落盘后才开始恢复后的服务；
 新库从 term 1 开始，每帧记录写入它的 term。恢复时帧 term 必须不递减且不超过 CURRENT 的
 term，否则拒绝启动（`CONFIG_INVALID`）。持有旧 term 的句柄（已被更新的写者接管）任何追加、
