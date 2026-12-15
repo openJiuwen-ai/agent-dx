@@ -69,6 +69,16 @@ pub struct RemoteDirectoryEntry {
     pub next_cookie: u64,
 }
 
+/// Limit blocking time per Home call independently of inline payload limits.
+pub(crate) const MAX_COPY_LENGTH: u32 = 16 * 1024 * 1024;
+
+/// A positional file reference. Access holds the grant, Home verifies its presentation.
+pub struct CopyEndpoint<'a, A> {
+    pub access: &'a A,
+    pub file: &'a RemoteFile,
+    pub offset: u64,
+}
+
 /// 每次操作使用当前 RootGrant。位置查询不能充当授权；B 的 grant
 /// 与 A 的 Home grant 可以并存，真正撤权或 Home 重启后旧 grant 才失效。
 /// 实现不得持根锁等待网络，也不得自动重放
@@ -370,6 +380,19 @@ pub trait RemoteFiles: Send + Sync {
         out.truncate(read);
         Ok(out.into())
     }
+    /// Copy once on the common Home. An inconclusive reply has Write semantics.
+    fn copy_file_range(
+        &self,
+        _source: CopyEndpoint<'_, RootGrant>,
+        _destination: CopyEndpoint<'_, RootGrant>,
+        _length: u32,
+    ) -> Result<usize> {
+        Err(Error::coded(
+            afs_error::IO_NOT_SUPPORTED,
+            "remote copy unavailable",
+        ))
+    }
+
     /// A dispatched write with no conclusive reply reports
     /// `NODE_OWNER_WRITE_UNKNOWN`. The open handle retains the error across
     /// writes, flush and fsync. Release still cleans up the remote handle.

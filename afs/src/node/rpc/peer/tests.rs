@@ -2241,12 +2241,65 @@ async fn owner_grpc_write_rejects_bad_inline_checksum_before_handler() {
 
 #[cfg(feature = "ownerfs")]
 #[tokio::test]
+async fn copy_file_range_bad_count_or_lost_reply_is_unknown_without_replay() {
+    for mode in [
+        PayloadMetricsMode::MissingCopyCount,
+        PayloadMetricsMode::Malformed,
+        PayloadMetricsMode::WriteDeadline,
+    ] {
+        let registry = afs_metrics::Registry::new();
+        let metrics = crate::node::rpc::OwnerRpcMetrics::register(&registry).unwrap();
+        let handler = Arc::new(PayloadMetricsHandler {
+            mode,
+            ..PayloadMetricsHandler::success()
+        });
+        let (channel, server) = spawn_owner_payload_server(handler.clone(), metrics.clone()).await;
+        let client = owner_files_client_from_channel_with_runtime_and_metrics(
+            channel,
+            tokio::runtime::Handle::current(),
+            Some(metrics),
+        );
+        let error = tokio::task::spawn_blocking(move || {
+            let grant = test_grant();
+            let src = test_remote_file(vec![1]);
+            let dst = test_remote_file(vec![2]);
+            client
+                .copy_file_range(
+                    CopyEndpoint {
+                        access: &grant,
+                        file: &src,
+                        offset: 0,
+                    },
+                    CopyEndpoint {
+                        access: &grant,
+                        file: &dst,
+                        offset: 0,
+                    },
+                    16,
+                )
+                .unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(error.code(), afs_error::NODE_OWNER_WRITE_UNKNOWN);
+        assert_eq!(
+            owner_rpc_histogram_count(&registry, "client", "copy_file_range"),
+            1
+        );
+        assert_eq!(handler.copies.load(TestOrdering::Relaxed), 1);
+        assert!(handler.writes().is_empty());
+        server.abort();
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
 async fn owner_write_reply_deadline_reports_unknown_without_replay() {
     let registry = afs_metrics::Registry::new();
     let metrics = crate::node::rpc::OwnerRpcMetrics::register(&registry).unwrap();
     let handler = Arc::new(PayloadMetricsHandler {
         mode: PayloadMetricsMode::WriteDeadline,
-        writes: StdMutex::new(Vec::new()),
+        ..PayloadMetricsHandler::success()
     });
     let (channel, server) = spawn_owner_payload_server(handler.clone(), metrics.clone()).await;
     let client = owner_files_client_from_channel_with_runtime_and_metrics(
@@ -2382,12 +2435,14 @@ enum ReleaseFailureMode {
 enum PayloadMetricsMode {
     Success,
     Malformed,
+    MissingCopyCount,
     WriteDeadline,
 }
 
 #[cfg(feature = "ownerfs")]
 struct PayloadMetricsHandler {
     mode: PayloadMetricsMode,
+    copies: TestAtomicUsize,
     writes: StdMutex<Vec<PayloadWriteRecord>>,
 }
 
@@ -2406,6 +2461,7 @@ impl PayloadMetricsHandler {
     fn success() -> Self {
         Self {
             mode: PayloadMetricsMode::Success,
+            copies: TestAtomicUsize::new(0),
             writes: StdMutex::new(Vec::new()),
         }
     }
@@ -2413,7 +2469,7 @@ impl PayloadMetricsHandler {
     fn malformed() -> Self {
         Self {
             mode: PayloadMetricsMode::Malformed,
-            writes: StdMutex::new(Vec::new()),
+            ..Self::success()
         }
     }
 
@@ -2424,6 +2480,29 @@ impl PayloadMetricsHandler {
 
 #[cfg(feature = "ownerfs")]
 impl OwnerFilesHandler for PayloadMetricsHandler {
+    fn copy_file_range(
+        &self,
+        peer: &str,
+        request: OwnerCopyFileRangeRequest,
+    ) -> afs_error::Result<afs_protocol::node_data::OwnerCopyFileRangeReply> {
+        assert_eq!(peer, "node-b");
+        self.copies.fetch_add(1, TestOrdering::Relaxed);
+        let copied = match self.mode {
+            PayloadMetricsMode::Success => request.length,
+            PayloadMetricsMode::MissingCopyCount => return Ok(Default::default()),
+            PayloadMetricsMode::Malformed => request.length + 1,
+            PayloadMetricsMode::WriteDeadline => {
+                return Err(afs_error::Error::coded(
+                    afs_error::CLIENT_DEADLINE_EXCEEDED,
+                    "copy reply lost",
+                ));
+            }
+        };
+        Ok(afs_protocol::node_data::OwnerCopyFileRangeReply {
+            copied: Some(copied),
+        })
+    }
+
     fn read(&self, peer: &str, _request: OwnerReadRequest) -> afs_error::Result<OwnerReadReply> {
         assert_eq!(peer, "node-b");
         match self.mode {
@@ -2433,12 +2512,14 @@ impl OwnerFilesHandler for PayloadMetricsHandler {
                 eof: true,
                 data_checksum: Vec::new(),
             }),
-            PayloadMetricsMode::Malformed => Ok(OwnerReadReply {
-                data: b"abc".to_vec().into(),
-                read: 4,
-                eof: false,
-                data_checksum: Vec::new(),
-            }),
+            PayloadMetricsMode::Malformed | PayloadMetricsMode::MissingCopyCount => {
+                Ok(OwnerReadReply {
+                    data: b"abc".to_vec().into(),
+                    read: 4,
+                    eof: false,
+                    data_checksum: Vec::new(),
+                })
+            }
         }
     }
 
@@ -2453,9 +2534,11 @@ impl OwnerFilesHandler for PayloadMetricsHandler {
         });
         match self.mode {
             PayloadMetricsMode::Success => Ok(OwnerWriteReply { written: 2 }),
-            PayloadMetricsMode::Malformed => Ok(OwnerWriteReply {
-                written: request.length + 1,
-            }),
+            PayloadMetricsMode::Malformed | PayloadMetricsMode::MissingCopyCount => {
+                Ok(OwnerWriteReply {
+                    written: request.length + 1,
+                })
+            }
             PayloadMetricsMode::WriteDeadline => Err(afs_error::Error::coded(
                 afs_error::CLIENT_DEADLINE_EXCEEDED,
                 "fixture: Home recorded write before missing its reply deadline",

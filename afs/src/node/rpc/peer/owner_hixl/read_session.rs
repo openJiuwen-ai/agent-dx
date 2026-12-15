@@ -113,7 +113,7 @@ pub(in crate::node::rpc::peer) enum WindowRead {
     Fallback { served: usize },
 }
 
-/// Per-`OwnerPeerClient` open registry. Absent for off mode, so every hook
+/// Per-Home session open registry. Absent for off mode, so every hook
 /// below leaves the original read path untouched.
 pub(in crate::node::rpc::peer) struct OwnerReadSession {
     pub(super) reader: Arc<OwnerHixlReader>,
@@ -237,26 +237,11 @@ impl OwnerReadSession {
         self.opens().remove(handle);
     }
 
-    pub(in crate::node::rpc::peer) fn mark_uncertain_write(&self, identity: &[u8]) {
-        self.reader
+    fn cache_allowed(&self, file: &RemoteFile) -> bool {
+        !self
+            .reader
             .uncertain_files
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mark(&self.home, identity);
-    }
-
-    pub(in crate::node::rpc::peer) fn cache_allowed(&self, identity: &[u8]) -> bool {
-        self.reader.uncertain_files.get().is_none_or(|files| {
-            let files = files
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            !files.all
-                && !files
-                    .by_home
-                    .get(&self.home)
-                    .is_some_and(|ids| ids.contains(identity))
-        })
+            .contains(&self.home, &file.owner_session_id, &file.identity.0)
     }
 
     /// Drops every window, prefetch and batch slice of a file after this node
@@ -289,7 +274,7 @@ impl OwnerReadSession {
         let entry = self.opens().get(&file.handle).cloned()?;
         if !entry.cacheable
             || file.owner_session_id != grant.home_session_id
-            || !self.cache_allowed(&entry.identity)
+            || !self.cache_allowed(file)
         {
             return None;
         }
@@ -370,7 +355,7 @@ impl OwnerReadSession {
             .lock()
             .map_err(|_| protocol_error("OwnerFs HIXL window lock poisoned"))?;
         let epoch = entry.epoch.load(Ordering::Acquire);
-        let cache_allowed = self.cache_allowed(&entry.identity);
+        let cache_allowed = self.cache_allowed(file);
         let cacheable = entry.cacheable && cache_allowed;
         if !cacheable {
             // A lookup may have raced the invalidation on another peer client.
