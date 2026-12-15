@@ -1275,3 +1275,105 @@ async fn open_is_not_refused_when_checkpoint_image_budget_is_full() {
             .expect("repeated opens keep working");
     }
 }
+
+#[tokio::test]
+async fn lowered_record_limit_reports_configuration_not_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    // A long request id makes one frame exceed the 256-byte minimum record
+    // limit, so the test can lower the limit without going below validation.
+    let (_, _, record) = crate::meta::store::state::State::default()
+        .prepare_node_record(
+            crate::meta::store::RequestKey::new("log-test", "r".repeat(512)),
+            crate::meta::store::NodeSessionLease {
+                node_id: "node".into(),
+                session_id: "session-0".into(),
+                grpc_addr: "grpc".into(),
+                data_addr: "data".into(),
+                rest_addr: "rest".into(),
+                nfs_addr: String::new(),
+                ownerfs_enabled: true,
+                storage_devices: Vec::new(),
+                lease_ttl: std::time::Duration::from_secs(30),
+            },
+            12345,
+            1024 * 1024,
+        )
+        .unwrap();
+    let log = LocalLog::open(dir.path(), LocalLogOptions::default()).unwrap();
+    log.append_and_sync(LogTip::EMPTY.at(log.term()), vec![record.unwrap().into()])
+        .await
+        .unwrap();
+    drop(log);
+    let bytes = fs::read(dir.path().join(WAL)).unwrap();
+    let mut offset = LOG_HEADER_BYTES as usize;
+    let mut largest = 0;
+    while offset + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize + 8;
+        if size < 16 || offset + size > bytes.len() {
+            break;
+        }
+        largest = largest.max(size);
+        offset += size;
+    }
+    assert!(
+        largest > 256,
+        "test record frame {largest} must exceed the minimum record limit"
+    );
+    let lowered = LocalLogOptions {
+        record_max_bytes: largest - 1,
+        ..Default::default()
+    };
+    let error = match LocalLog::open(dir.path(), lowered) {
+        Ok(_) => panic!("a stored frame above the lowered limit must refuse"),
+        Err(error) => error,
+    };
+    let message = error.message();
+    assert!(message.contains("outside record bound"), "{message}");
+    assert!(message.contains("meta_record_max_bytes"), "{message}");
+    assert!(message.contains("Recovery:"), "{message}");
+    assert!(!message.contains("from backup"), "{message}");
+    assert_eq!(
+        message.matches("Meta operation log: ").count(),
+        1,
+        "{message}"
+    );
+}
+
+#[test]
+fn corrupt_segment_header_crc_reports_location_and_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(LocalLog::open(dir.path(), LocalLogOptions::default()).unwrap());
+    let path = dir.path().join(WAL);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[126] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let error = match LocalLog::open(dir.path(), LocalLogOptions::default()) {
+        Ok(_) => panic!("a corrupt header CRC must refuse"),
+        Err(error) => error,
+    };
+    let message = error.message();
+    assert!(message.contains("header CRC mismatch"), "{message}");
+    assert!(message.contains("offset 0"), "{message}");
+    assert!(message.contains("Recovery:"), "{message}");
+}
+
+#[test]
+fn corrupt_tail_slot_crc_reports_location_and_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(LocalLog::open(dir.path(), LocalLogOptions::default()).unwrap());
+    let path = dir.path().join(WAL);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[STATIC_BYTES + 60] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    let error = match LocalLog::open(dir.path(), LocalLogOptions::default()) {
+        Ok(_) => panic!("a corrupt tail slot CRC must refuse"),
+        Err(error) => error,
+    };
+    let message = error.message();
+    assert!(message.contains("tail slot CRC/format"), "{message}");
+    assert!(
+        message.contains(&format!("offset {STATIC_BYTES}")),
+        "{message}"
+    );
+    assert!(message.contains("Recovery:"), "{message}");
+}

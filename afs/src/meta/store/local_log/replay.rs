@@ -138,8 +138,9 @@ fn replay_segment(
     let name = wal_name(segment.base)?;
     let mut file = open_file(&dir.join(&name), false).map_err(|error| {
         invalid_log(format!(
-            "{name} offset 0 at base sequence {} required segment: {error}",
-            segment.base.sequence
+            "{name} offset 0 at base sequence {} required segment: {}",
+            segment.base.sequence,
+            error.message()
         ))
     })?;
     let declared = header(&mut file, identity, segment.base)?;
@@ -162,8 +163,9 @@ fn replay_segment(
         file.seek(SeekFrom::Start(offset))?;
         let mut prefix = [0; 8];
         file.read_exact(&mut prefix)?;
-        let size = frame_length(&prefix, limits.record_max_bytes)
-            .map_err(|error| recovery_refusal(format!("{name} offset {offset}: {error}")))?;
+        let size = frame_length(&prefix, limits.record_max_bytes).map_err(|error| {
+            record_limit_refusal(format!("{name} offset {offset}: {}", log_detail(&error)))
+        })?;
         if size as u64 > length - offset {
             break;
         }

@@ -83,16 +83,22 @@ checkpoint 文件头与状态 image，以及 Node 的 `catalog.snapshot`、CRC32
 区分；处置是换用匹配的二进制或重建数据目录。规则见架构文档“持久格式与协议版本规则”。
 
 打开或恢复 Meta 日志时若拒绝启动，错误消息末尾会追加一段 `Recovery:` 指引（`CONFIG_INVALID`）：
-启动在绑定端口前已拒绝且未写入任何字节；应先停服并整目录备份 `data_dir/meta-store`，
-核对 `data_dir` 与挂载卷确属本节点数据后再从备份还原，不要删除或重建原目录。
+启动在绑定端口前已拒绝且未写入任何字节；应保留原目录及 `incomplete-tail-*` 证据，先核对 `data_dir`
+与挂载卷是否指向本节点数据，并核对是否改过 `meta_record_max_bytes` 等限制。不要单独回滚 Meta：
+DFS 场景下 Meta 必须与业务数据恢复到同一时间点。帧长度超限时优先按配置问题处理（核对并恢复原
+`meta_record_max_bytes`），只有配置未变时才按长度前缀损坏排查；段头 CRC、尾槽 CRC 损坏同样给出文件、
+偏移和该指引。
 只有解码/校验既有日志时的完整性拒绝才追加该指引；初始化失败、外来/错目录、
 `STORAGE_FORMAT_INCOMPATIBLE` 与系统 I/O 错误保持原样。
 
 如果没有任何可用备份，且这个 Meta 只服务 OwnerFs（`fs = "ownerfs"`，未启用 DFS），最后手段是
-整目录备份 `data_dir/meta-store` 后清空 Meta，再以 `ownerfs_adopt_on_startup = true` 启动，把
-`ownerfs_data_dir` 下仍存在的 workspace 一级目录重新纳管。该操作会丢失 Meta 侧的 tombstone、配额
-和 workspace ID，已删除的 workspace 可能被重新纳管；`lost+found`、隐藏项、非 UTF-8 名和超长名不会
-纳管。启用 DFS 时禁止使用该手段，DFS 数据无法通过纳管恢复。它不会由启动流程自动执行。
+整目录备份 `data_dir/meta-store` 后清空 Meta，再让 Node 重新纳管。`ownerfs_adopt_on_startup = true`
+只能配置在 **Node** 上；配置在 Meta 上会被当作未知配置拒绝启动。操作顺序：先停 Node 和 Meta →
+备份并清空 Meta 目录 → 以空 Meta 启动 → 在 Node 配置中设置 `ownerfs_adopt_on_startup = true` 并启动
+Node → 核对 `ownerfs_data_dir` 下各 workspace 是否纳管、`lost+found` 内容、workspace 列表和配额 →
+确认后删除该开关并重启 Node。该操作会丢失 Meta 侧的 tombstone、配额和 workspace ID，已删除的
+workspace 可能被重新纳管；`lost+found`、隐藏项、非 UTF-8 名和超长名不会纳管。启用 DFS 时禁止使用
+该手段，DFS 数据无法通过纳管恢复。它不会由启动流程自动执行。
 
 每次以写者身份打开 Meta 日志都会把 term 加一，并在 CURRENT 与目录同步落盘后才开始恢复后的服务；
 新库从 term 1 开始，每帧记录写入它的 term。恢复时帧 term 必须不递减且不超过 CURRENT 的

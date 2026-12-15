@@ -113,7 +113,7 @@ pub(super) fn tail_bytes(tail: Tail) -> [u8; SLOT_BYTES] {
     bytes
 }
 
-pub(super) fn parse_tail(bytes: &[u8]) -> Result<Option<Tail>> {
+pub(super) fn parse_tail(bytes: &[u8], name: &str, offset: u64) -> Result<Option<Tail>> {
     if bytes.iter().all(|b| *b == 0) {
         return Ok(None);
     }
@@ -121,9 +121,9 @@ pub(super) fn parse_tail(bytes: &[u8]) -> Result<Option<Tail>> {
         || bytes[56..60] != [0; 4]
         || bytes[60..] != crc32c::crc32c(&bytes[..60]).to_be_bytes()
     {
-        return Err(invalid_log(
-            "WAL declared tail CRC/format; ambiguous tail is not discarded",
-        ));
+        return Err(recovery_refusal(format!(
+            "{name} offset {offset}: tail slot CRC/format; ambiguous tail is not discarded"
+        )));
     }
     let number = |range: std::ops::Range<usize>| -> Result<u64> {
         Ok(u64::from_be_bytes(
@@ -146,7 +146,9 @@ pub(super) fn parse_tail(bytes: &[u8]) -> Result<Option<Tail>> {
         || (tail.tip.sequence == 0
             && (tail.end != LOG_HEADER_BYTES || tail.tip.record_hash != [0; 32]))
     {
-        return Err(invalid_log("WAL declared tail position"));
+        return Err(invalid_log(format!(
+            "{name} offset {offset}: tail slot position"
+        )));
     }
     Ok(Some(tail))
 }
@@ -163,42 +165,68 @@ pub(super) fn header(file: &mut File, identity: StoreIdentity, base: LogTip) -> 
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = [0; LOG_HEADER_BYTES as usize];
     file.read_exact(&mut bytes)?;
+    let name = wal_name(base)?;
     // Version first: before the byte-exact header, identity, hash and CRC.
     format::check_tagged_header(
         FormatKind::MetaWalSegment,
         format::META_WAL_SEGMENT_MAGIC,
-        wal_name(base)?,
+        name.clone(),
         &bytes,
     )?;
-    if bytes[..STATIC_BYTES] != static_header(identity, base)
-        || bytes[STATIC_BYTES + 2 * SLOT_BYTES..]
-            .iter()
-            .any(|b| *b != 0)
-    {
+    let expected = static_header(identity, base);
+    if bytes[6..62] != expected[6..62] {
         return Err(invalid_log(format!(
-            "{} offset 0 at base sequence {} header format/identity/base/hash/CRC; expected identity {identity:?}, stored identity bytes {:?}",
-            wal_name(base)?,
+            "{name} offset 0 at base sequence {} header identity/base; expected identity {identity:?}, stored identity bytes {:?}",
             base.sequence,
             &bytes[6..54]
         )));
     }
-    let a = parse_tail(&bytes[STATIC_BYTES..STATIC_BYTES + SLOT_BYTES])?;
-    let b = parse_tail(&bytes[STATIC_BYTES + SLOT_BYTES..STATIC_BYTES + 2 * SLOT_BYTES])?;
+    let hash_differs = bytes[94..126] != expected[94..126];
+    let crc_differs = bytes[126..130] != expected[126..130];
+    if hash_differs
+        || crc_differs
+        || bytes[STATIC_BYTES + 2 * SLOT_BYTES..]
+            .iter()
+            .any(|b| *b != 0)
+    {
+        let field = if hash_differs {
+            "hash"
+        } else if crc_differs {
+            "CRC"
+        } else {
+            "trailing bytes"
+        };
+        return Err(recovery_refusal(format!(
+            "{name} offset 0 at base sequence {} header {field} mismatch",
+            base.sequence
+        )));
+    }
+    let slot = |index: usize| {
+        parse_tail(
+            &bytes[STATIC_BYTES + index * SLOT_BYTES..STATIC_BYTES + (index + 1) * SLOT_BYTES],
+            &name,
+            (STATIC_BYTES + index * SLOT_BYTES) as u64,
+        )
+    };
+    let a = slot(0)?;
+    let b = slot(1)?;
     let tail = match (a, b) {
-        (Some(a), Some(b)) if a.generation == b.generation && a != b => {
-            Err(invalid_log("WAL conflicting equal tail generations"))
-        }
+        (Some(a), Some(b)) if a.generation == b.generation && a != b => Err(invalid_log(format!(
+            "{name} offset {STATIC_BYTES}: conflicting equal tail generations"
+        ))),
         (Some(a), Some(b)) => Ok(if a.generation >= b.generation { a } else { b }),
         (Some(tail), None) | (None, Some(tail)) => Ok(tail),
-        (None, None) => Err(invalid_log("WAL missing declared tail")),
+        (None, None) => Err(invalid_log(format!(
+            "{name} offset {STATIC_BYTES}: missing declared tail"
+        ))),
     }?;
     if tail.tip.sequence < base.sequence
         || (tail.tip.sequence == base.sequence
             && (tail.tip != base || tail.end != LOG_HEADER_BYTES))
     {
-        return Err(invalid_log(
-            "WAL declared tail precedes/mismatches segment base",
-        ));
+        return Err(invalid_log(format!(
+            "{name} offset {STATIC_BYTES}: declared tail precedes/mismatches segment base"
+        )));
     }
     Ok(tail)
 }

@@ -299,41 +299,55 @@ pub(super) fn frame_size(cursor: LogCursor, decision: &Record) -> Result<usize> 
         .checked_add(FRAME_OVERHEAD)
         .ok_or_else(|| invalid_log("frame length overflow"))
 }
+const LOG_PREFIX: &str = "Meta operation log: ";
 pub(super) fn invalid_log(message: impl Into<String>) -> Error {
     Error::coded(
         afs_error::CONFIG_INVALID,
-        format!("Meta operation log: {}", message.into()),
+        format!("{LOG_PREFIX}{}", message.into()),
     )
+}
+/// The message of a log error without the single `LOG_PREFIX` that
+/// `invalid_log` adds. Messages that did not come from `invalid_log` (a system
+/// I/O failure, for example) are returned unchanged.
+pub(super) fn log_detail(error: &Error) -> &str {
+    let message = error.message();
+    message.strip_prefix(LOG_PREFIX).unwrap_or(message)
 }
 /// Adds `context` (file, offset) to a log error. A format incompatibility
 /// keeps `STORAGE_FORMAT_INCOMPATIBLE` so operators can tell a binary/data
-/// mismatch from corruption; every other error stays an invalid log, as before.
+/// mismatch from corruption; an inner log refusal stays an invalid log with a
+/// single prefix, and any other inner error keeps its own code and kind.
 pub(super) fn log_context(error: Error, context: impl std::fmt::Display) -> Error {
     if error.code() == afs_error::STORAGE_FORMAT_INCOMPATIBLE {
         Error::coded(
             afs_error::STORAGE_FORMAT_INCOMPATIBLE,
             format!("Meta operation log: {context}: {}", error.message()),
         )
-    } else {
-        // The inner error already carries its code and log prefix; keep one
+    } else if error.message().starts_with(LOG_PREFIX) {
+        // Our own log refusal already carries a code and the prefix; keep one
         // copy so the startup line reads "context: detail" instead of
         // repeating "0x04010001 InvalidArgument: Meta operation log:".
-        let detail = error.message();
-        let detail = detail
-            .strip_prefix("Meta operation log: ")
-            .unwrap_or(detail);
-        invalid_log(format!("{context}: {detail}"))
+        invalid_log(format!("{context}: {}", log_detail(&error)))
+    } else {
+        // Any other inner error (system I/O, for example) keeps its code and
+        // kind; flattening it to `CONFIG_INVALID` would change its classification.
+        Error::coded(error.code(), format!("{LOG_PREFIX}{context}: {error}"))
     }
 }
 /// What the operator should do next when opening the log refuses to start.
 ///
 /// The log message names the file, offset and sequence; this adds what an
 /// on-call reader cannot infer from the bytes: the refusal wrote nothing, the
-/// directory must be kept, ownership of the mount must be checked, and the
-/// fallback is restoring from backup. Only decode/validation refusals of an
-/// existing log take this hint; format/version mismatches, initialization
-/// failures, foreign directories and system I/O errors keep their own message.
-const STARTUP_RECOVERY_HINT: &str = ". Recovery: startup refused before serving and no byte was changed. Back up data_dir/meta-store, verify data_dir and the mounted volume are this node's own Meta data, then restore the directory from backup; do not delete or re-initialise it. See docs/deployment/afs.md.";
+/// directory and evidence must be kept, the mount and configuration must be
+/// checked first, and Meta must never be rolled back on its own. Only
+/// decode/validation refusals of an existing log take this hint; format/version
+/// mismatches, initialization failures, foreign directories and system I/O
+/// errors keep their own message.
+const STARTUP_RECOVERY_HINT: &str = ". Recovery: no byte was changed by the refusal. Keep the directory and any incomplete-tail-* evidence; verify data_dir and the mounted volume are this node's own Meta data and check whether configuration limits such as meta_record_max_bytes were changed. Do not roll back Meta alone: in DFS a restored Meta must match the business data recovery point. See docs/deployment/afs.md.";
+/// A frame longer than the configured bound can mean the limit was lowered,
+/// not that the log is damaged, so this hint asks for the configuration first
+/// and never for a restore.
+const RECORD_LIMIT_HINT: &str = ". Recovery: no byte was changed by the refusal. The frame length exceeds meta_record_max_bytes; check whether that limit was lowered and restore the previous value first. Treat the length prefix as corrupt only when the configured limit is unchanged. See docs/deployment/afs.md.";
 /// A refusal while decoding or validating an already-listed log. Only this
 /// source gets the operator hint; initialization, foreign directories, format
 /// incompatibilities and system I/O errors keep their own message.
@@ -346,16 +360,21 @@ pub(super) fn recovery_refusal(message: impl Into<String>) -> Error {
         ),
     )
 }
+/// A refusal caused by the configured record bound rather than by damaged
+/// bytes. Only the `frame_length` limit check uses this source.
+pub(super) fn record_limit_refusal(message: impl Into<String>) -> Error {
+    Error::coded(
+        afs_error::CONFIG_INVALID,
+        format!("Meta operation log: {}{RECORD_LIMIT_HINT}", message.into()),
+    )
+}
 /// `log_context` for decode refusals. A format incompatibility keeps its code,
 /// message and "rebuild the data directory" advice, so it takes no hint.
 pub(super) fn recovery_context(error: Error, context: impl std::fmt::Display) -> Error {
     if error.code() == afs_error::STORAGE_FORMAT_INCOMPATIBLE {
         return log_context(error, context);
     }
-    let detail = error.message();
-    let detail = detail
-        .strip_prefix("Meta operation log: ")
-        .unwrap_or(detail);
+    let detail = log_detail(&error);
     recovery_refusal(format!("{context}: {detail}"))
 }
 pub(super) fn unavailable(message: impl Into<String>) -> Error {
@@ -448,8 +467,15 @@ pub(super) fn frame_length(header: &[u8], limit: usize) -> Result<usize> {
     let length = (u32::from_be_bytes(bytes) as usize)
         .checked_add(8)
         .ok_or_else(|| invalid_log("frame length overflow"))?;
-    if length < FRAME_OVERHEAD || length > limit {
-        return Err(invalid_log("frame length outside record bound"));
+    if length < FRAME_OVERHEAD {
+        return Err(invalid_log(format!(
+            "frame length {length} below the {FRAME_OVERHEAD}-byte frame overhead"
+        )));
+    }
+    if length > limit {
+        return Err(invalid_log(format!(
+            "frame length {length} outside record bound {limit}"
+        )));
     }
     Ok(length)
 }
