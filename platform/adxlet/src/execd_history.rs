@@ -1,7 +1,7 @@
 //! Deployment-owned Execd trees. A checkpoint can select a digest, never a host path.
 use adx_checkpoint_storage::{
     cache::usage,
-    execd::{Policy, HEADER, MAX_ELF},
+    execd::{Policy, MAX_ELF},
     CheckpointAccess,
 };
 use adx_core::{runtime_profile::Bootstrap, Error, Result};
@@ -44,7 +44,7 @@ type Flights = Mutex<BTreeMap<(String, String, bool), Flight>>;
 pub struct History {
     root: PathBuf,
     current: Bootstrap,
-    policy: Arc<Policy>,
+    policy: Policy,
     flights: Flights,
     slots: Semaphore,
     #[cfg(test)]
@@ -111,7 +111,7 @@ fn cache_install(
     digest: &str,
     data: &[u8],
 ) -> Result<Option<VerifiedTree>> {
-    let size = (data.len() - HEADER) as u64;
+    let size = data.len() as u64;
     if size > budget {
         return Err(io("artifact exceeds cache budget"));
     }
@@ -140,12 +140,7 @@ fn cache_install(
         };
         fs::remove_dir_all(quarantine(root, cache, &victim)?).map_err(io)?;
     }
-    let result = install(
-        &root.join("execd").join(digest),
-        &root.join("execd-headers").join(digest),
-        digest,
-        data,
-    );
+    let result = install(root, digest, data);
     if result.is_err() {
         cache
             .lock()
@@ -160,7 +155,7 @@ fn cache_install(
 // The marker lives outside the guest tree. Replacing a downloaded file with a
 // deployment changes its inode, so it can no longer be reclaimed as a download.
 fn marker(root: &Path, digest: &str) -> PathBuf {
-    root.join("execd-headers").join(format!("{digest}.cached"))
+    root.join("execd").join(format!(".{digest}.cached"))
 }
 
 fn file_id(info: &fs::Metadata) -> String {
@@ -245,18 +240,13 @@ impl History {
         }
         trusted(root, true)?;
         trusted(&root.join("execd"), true)?;
-        trusted(&root.join("execd-headers"), true)?;
         let policy = Policy::parse(&read_file(&config, 65536)?)?;
         let digest = bind.execd_digest().ok_or_else(invalid)?;
-        let header = read_file(&root.join("execd-headers").join(digest), HEADER)?;
-        let size = fs::metadata(Path::new(&bind.root).join("usr/local/bin/adx-execd"))
-            .map_err(io)?
-            .len();
-        policy.verify_header(&header, digest, size as usize)?;
+        policy.check(digest)?;
         Ok(Some(Arc::new(Self {
             root: root.to_owned(),
             current: bind.clone(),
-            policy: Arc::new(policy),
+            policy,
             flights: Mutex::default(),
             slots: Semaphore::new(2),
             #[cfg(test)]
@@ -378,15 +368,9 @@ impl History {
         }
     }
 
-    async fn measure(&self, bind: &Bootstrap, digest: &str) -> Result<VerifiedTree> {
+    async fn measure(bind: &Bootstrap) -> Result<VerifiedTree> {
         let bind = bind.clone();
-        let header = self.root.join("execd-headers").join(digest);
-        let digest = digest.to_owned();
-        let policy = self.policy.clone();
         tokio::task::spawn_blocking(move || {
-            let elf = Path::new(&bind.root).join("usr/local/bin/adx-execd");
-            let size = fs::metadata(elf).map_err(io)?.len() as usize;
-            policy.verify_header(&read_file(&header, HEADER)?, &digest, size)?;
             // Record the file we hashed. The restore rechecks its identity at use.
             let (digest, info) = crate::sandboxd::recovery::measure_execd(&bind)?;
             Ok(VerifiedTree {
@@ -484,7 +468,7 @@ impl History {
         self.operations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if restore && (store.is_none() || tokio::fs::try_exists(&bind.root).await.map_err(io)?) {
-            return self.measure(bind, digest).await.map(Some);
+            return Self::measure(bind).await.map(Some);
         }
         // A filesystem store checks the mount and namespace before use.
         let store = store.ok_or_else(invalid)?;
@@ -505,7 +489,7 @@ impl History {
             .map_err(io)??;
             match installed {
                 Some(proof) => Ok(Some(proof)),
-                None => self.measure(bind, digest).await.map(Some),
+                None => Self::measure(bind).await.map(Some),
             }
         } else {
             let elf = Path::new(&bind.root).join("usr/local/bin/adx-execd");
@@ -513,21 +497,17 @@ impl History {
             if store.present(&self.policy, digest, size).await? {
                 return Ok(None);
             }
-            let header = self.root.join("execd-headers").join(digest);
             let bind = bind.clone();
             // Store::create verifies the exact bytes we read. Reuse their file
             // identity during capture instead of reading and hashing the ELF again.
             let (bytes, identity) = tokio::task::spawn_blocking(move || {
-                let mut bytes = read_file(&header, HEADER)?;
-                if bytes.len() != HEADER {
-                    return Err(invalid());
-                }
+                let mut bytes = Vec::with_capacity(size.min(MAX_ELF));
                 let file = File::open(crate::sandboxd::recovery::execd_path(&bind)?).map_err(io)?;
                 let identity = file_id(&file.metadata().map_err(io)?);
                 file.take(MAX_ELF as u64 + 1)
                     .read_to_end(&mut bytes)
                     .map_err(io)?;
-                adx_core::checkpoint::verify_elf(&bytes[HEADER..], std::env::consts::ARCH)?;
+                adx_core::checkpoint::verify_elf(&bytes, std::env::consts::ARCH)?;
                 Ok((bytes, identity))
             })
             .await
@@ -549,41 +529,26 @@ fn write_private(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     file.sync_all().map_err(io)
 }
 
-/// Install the signed header outside the guest-visible tree so that a restored
-/// instance can publish the same digest into a different authorized scope.
-fn install(tree: &Path, header: &Path, digest: &str, data: &[u8]) -> Result<Option<VerifiedTree>> {
-    adx_core::checkpoint::verify_elf(&data[HEADER..], std::env::consts::ARCH)?;
-    let parent = tree.parent().ok_or_else(invalid)?;
-    trusted(parent, true)?;
-    trusted(header.parent().ok_or_else(invalid)?, true)?;
+fn install(root: &Path, digest: &str, data: &[u8]) -> Result<Option<VerifiedTree>> {
+    adx_core::checkpoint::verify_elf(data, std::env::consts::ARCH)?;
+    let parent = root.join("execd");
+    trusted(&parent, true)?;
+    let tree = parent.join(digest);
     let tmp = parent.join(format!(".prepare-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&tmp).map_err(io)?;
     let result = (|| {
         let staged = tmp.join("tree");
         let bin = staged.join("usr/local/bin");
         fs::create_dir_all(&bin).map_err(io)?;
-        write_private(&bin.join("adx-execd"), &data[HEADER..], 0o555)?;
+        write_private(&bin.join("adx-execd"), data, 0o555)?;
         for part in ["usr/local/bin", "usr/local", "usr", ""] {
             let dir = staged.join(part);
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).map_err(io)?;
             File::open(&dir).and_then(|d| d.sync_all()).map_err(io)?;
         }
-        let sidecar = tmp.join("header");
-        write_private(&sidecar, &data[..HEADER], 0o444)?;
-        match fs::hard_link(&sidecar, header) {
-            Ok(()) => File::open(header.parent().ok_or_else(invalid)?)
-                .and_then(|d| d.sync_all())
-                .map_err(io)?,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if read_file(header, HEADER)? != data[..HEADER] {
-                    return Err(invalid());
-                }
-            }
-            Err(e) => return Err(io(e)),
-        }
         // rename cannot replace a populated directory. A concurrent winner
         // must still pass the same restore-time shape and digest checks.
-        let measurement = match fs::rename(&staged, tree) {
+        let measurement = match fs::rename(&staged, &tree) {
             Ok(()) => {
                 let info = tree
                     .join("usr/local/bin/adx-execd")
@@ -591,7 +556,7 @@ fn install(tree: &Path, header: &Path, digest: &str, data: &[u8]) -> Result<Opti
                     .map_err(io)?;
                 // A missing marker makes the next process keep this tree.
                 let identity = file_id(&info);
-                let _ = write_private(&header.with_extension("cached"), identity.as_bytes(), 0o444);
+                let _ = write_private(&marker(root, digest), identity.as_bytes(), 0o444);
                 Some(VerifiedTree {
                     digest: digest.to_owned(),
                     identity,
@@ -621,7 +586,6 @@ mod tests {
         let tree = root.join("execd").join(&id);
         let marker = marker(root, &id);
         fs::create_dir_all(&tree).unwrap();
-        fs::create_dir(root.join("execd-headers")).unwrap();
         fs::write(&marker, "old").unwrap();
         let cache = Cache::default();
         cache
@@ -640,9 +604,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires root and ADX_SIGNED_FIXTURE with offline release headers"]
+    #[ignore = "requires root and ADX_EXECD_FIXTURE"]
     async fn cold_restore_and_recapture() {
-        let root = PathBuf::from(std::env::var("ADX_SIGNED_FIXTURE").unwrap());
+        let root = PathBuf::from(std::env::var("ADX_EXECD_FIXTURE").unwrap());
         let fixture = |name: &str| {
             let path = root.join(name);
             let digest = fs::read_to_string(path.join("digest")).unwrap();
@@ -764,7 +728,7 @@ mod tests {
             .read(&source.policy, digest)
             .await
             .unwrap();
-        let size = (data.len() - HEADER) as u64;
+        let size = data.len() as u64;
         let budget = size.max(fs::metadata(root.join("B.elf")).unwrap().len());
         // Restart must account for an earlier download before admitting new bytes.
         let restarted = History::open(&fixture("C")).unwrap().unwrap();
@@ -794,13 +758,14 @@ mod tests {
         c.retain_snapshot(&snapshot);
         assert!(cache_install(&c.root, &c.cache, budget, key, &data).is_err());
         assert!(Path::new(&next.root).exists());
-        let header = root.join("C/execd-headers").join(digest);
-        fs::write(header, b"invalid").unwrap();
+        let cached = Path::new(&next.root).join("usr/local/bin/adx-execd");
+        let mut corrupt = data;
+        *corrupt.last_mut().unwrap() ^= 1;
+        fs::write(cached, corrupt).unwrap();
         assert!(c.prepare(Some(&second), &next, true).await.is_err());
         c.release_snapshot(&snapshot.artifact.location);
         expire();
-        let mut data = fs::read(root.join("B/execd-headers").join(key)).unwrap();
-        data.extend(fs::read(root.join("B.elf")).unwrap());
+        let data = fs::read(root.join("B.elf")).unwrap();
         cache_install(&c.root, &c.cache, budget, key, &data).unwrap();
         assert!(!Path::new(&next.root).exists());
         assert_eq!(

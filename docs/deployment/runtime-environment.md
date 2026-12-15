@@ -107,41 +107,28 @@ Execd 在 Linux PID 1 场景内置进程回收：单线程启动阶段 fork 实�
 
 ### 独立 init 和历史 Execd
 
-在原生 Linux 发布机用 `ADX_SPLIT_EXECD=1` 运行 [build.sh](../../build/release/build.sh)。需安装 `musl-gcc`。发布包保留原 EROFS，并增加独立静态 `adx-init`、`adx-split-rootfs.img` 和配套 JSON。使用上文的 `--execd-bind` 安装。按包清单中的 `files["runtime/adx-split-rootfs.img"]` 填写根摘要。控制面与节点一起更新以下两项，其余沿用上文的 bind 配置。
+在原生 Linux 发布机用 `ADX_SPLIT_EXECD=1` 运行 [build.sh](../../build/release/build.sh)。需安装 `musl-gcc`。默认配置和仅为自定义根挂载 Execd 的配置仍从原 EROFS 启动默认沙箱，因此发布包保留该镜像。拆分模式使用独立静态 `adx-init` 和不含 Execd 的 `adx-split-rootfs.img`，新建沙箱直接挂载节点随包安装的 Execd。使用上文的 `--execd-bind` 安装。按包清单中的 `files["runtime/adx-split-rootfs.img"]` 填写根摘要。控制面与节点一起更新以下两项，其余沿用上文的 bind 配置。
 
 - `runtime_profile.rootfs.path` 设为 `/opt/adx/runtime/<根摘要>.erofs`。
 - `runtime_profile.bootstrap.entrypoint` 设为 `["/__adx_init/adx-init"]`。
 
 两个只读挂载对默认根和自定义根都生效。PID 1 将自身复制到 sealed memfd，关闭原文件后启动 `/__adx/usr/local/bin/adx-execd`，转发信号并回收孤儿。Execd 始终从文件运行。恢复后沿用原版本，缺少所需能力时保留原恢复点并排查兼容性。旧入口继续使用旧布局。拆分默认根还要匹配实测根路径和摘要，不能只比较 Execd 版本。
 
-#### 签名和启用
+#### 启用历史归档
 
-历史归档独立启用，适用于普通 runsc 的 bind 实例。发布侧准备 Ed25519 签名密钥。节点只接收公钥、签名头和已校验的包。示例策略中的 `release1` 对应 32 字节原始公钥的小写十六进制值。每个域使用固定的发布信任链。节点在启动时加载本地公钥、域、静态禁用列表和缓存预算。更改这些信任配置需建立新会话。动态执行限制由下文的 Coordinator 策略控制。
+历史归档适用于普通 runsc 的 bind 实例。将下列配置保存为 `policy.json`。同一恢复池的节点应使用相同的 `domain`，节点启动时加载配置。可选的 `denied` 默认为空，`cache_bytes` 默认 512 MiB。
 
 ```json
-{
-  "domain": "pool1",
-  "keys": {"release1": "<64 hex characters>"},
-  "denied": [],
-  "cache_bytes": 536870912
-}
+{"domain": "pool1"}
 ```
 
-在与发布目标同架构的隔离签署机上，从已验证的 manifest 读取 `EXECD_SHA`。以下命令只生成 4096 字节的签名头。`SIGNING_KEY` 指向发布侧 Ed25519 PKCS#8 DER 文件，禁止打入节点镜像或发布包。
+在已安装发布包的节点上执行以下命令。`runtime` 和 `execd` 应为 root 管理的物理目录，组和其他用户无写权限。adxlet 需要在 `execd` 目录中原子安装历史版本，sandboxd 需要读取相同的绝对路径。
 
 ```sh
-cargo build --locked -p adx-checkpoint-storage --example execd_archive
-tool="${CARGO_TARGET_DIR:-target}/debug/examples/execd_archive"
-"$tool" sign policy.json "$EXECD_SHA" "$PACKAGE/runtime/adx-execd" "$EXECD_SHA.header" release1 "$SIGNING_KEY"
-```
-
-在已安装包的节点上，以 root 部署相应头文件和策略。先安装头，再启用策略。确保 `runtime`、`execd` 和 `execd-headers` 是 root 管理的物理目录，组和其他用户无写权限。只允许一个管理进程在同一节点写这些目录。adxlet 需要写入临时树并原子发布，sandboxd 必须能读取同一绝对路径。不要将策略或头文件放进 guest 挂载树。
-
-```sh
-install -d -o root -g root -m 0755 /opt/adx/runtime/execd-headers
-install -o root -g root -m 0444 "$EXECD_SHA.header" "/opt/adx/runtime/execd-headers/$EXECD_SHA"
 install -o root -g root -m 0444 policy.json /opt/adx/runtime/execd-history.json
 ```
+
+归档内容是原始 Execd ELF。预期 SHA-256 来自平台实测并持久化的快照依赖。部署包和快照元数据必须由平台管理，不能让用户指定预期摘要。摘要匹配只证明文件内容一致，不能独立证明发布方身份。
 
 #### 调整执行策略
 
@@ -164,18 +151,12 @@ install -o root -g root -m 0444 policy.json /opt/adx/runtime/execd-history.json
 
 #### 归档、恢复和回退
 
-- 发布和普通创建均不上传。Pause、工作负载 checkpoint、普通和黄金快照使用实际配置的存储。Local 保留本地树。共享捕获在 Prepare 前按原 scope 查 `_execd/v1/<domain>/linux/<arch>/sha256/<ELF摘要>/artifact`。命中只检查长度，等长损坏在读取或回填核验时发现。仅明确缺失才尝试创建。S3 要求固定 endpoint 和条件创建，共享文件系统要求硬链接及目录同步。并发冲突回读验证。失败终止本次请求，禁止降为本地。Redis 继续记录原有快照、归属和恢复证据，未新增归档索引或上传租约。
-- 优先选择已部署相同版本的节点。冷恢复要求原路径、scope、实测运行时、根及挂载布局均匹配。目标按本地策略验签并校验摘要，先准备、再提交归属，准备回执有效期 60 秒。加载前再次检查恢复证据。默认 B 的节点可以恢复并再拍 A，新建仍用 B。历史 ELF 限 128 MiB，每节点最多两个并发归档或取件任务。缓存高水位默认 512 MiB，按最近使用顺序尝试清至 80%。重启时计入现有非默认历史树的 ELF 大小。首次完整核对节点执行和快照之前，保留重启前的树。仅回收由本节点下载、文件身份与 `execd-headers/<摘要>.cached` 一致且空闲至少 60 秒的树。部署树、在用和状态未明的执行、本地快照依赖都保留。剩余空间不足时拒绝准备。
-- 同一节点按存储范围、摘要和操作合并在途请求。一个调用者取消不影响其余等待者。准备回执绑定环境和代次，只在本次恢复复用校验结果。回执丢失或节点重启后重新验签、校验 ELF。部署目录由单个管理进程写入，切换部署前先排空并停止原节点，禁止在线覆盖已发布目录。
-- 退池前对每个域、架构分别导出 StoredEnvironment 和 Snapshot，每行一个 JSON 对象。用 `python3 build/release/execd_inventory.py export.jsonl --domain pool1 --arch aarch64` 只读汇总。导出可能包含敏感配置，限制访问。逐组复核模板、备份、外部导出、部署回滚和在途引用。报告只覆盖输入记录，不授权物理删除。
-- 对有完整证据的存量 A，使用原始发布 ELF 和签名头运行下面的预览。最后一个参数为包含 `store-id` 的已挂载共享前缀，或单独的 S3 StorageConfig JSON 文件。S3 使用运维环境的授权及独立的本地暂存目录。先核对原后端、scope 和挂载，再显式回填缺件。重复执行会核验已有制品。旧 EROFS、证据不足和本地快照继续保留原池。
+- 发布和普通创建均不上传。Pause、工作负载 checkpoint、普通和黄金快照使用实际配置的存储。Local 保留本地树。共享捕获在 Prepare 前按原 scope 查 `_execd/v2/<domain>/linux/<arch>/sha256/<ELF摘要>/artifact`。命中只检查长度，等长损坏在读取时发现。仅明确缺失才尝试创建。S3 要求固定 endpoint 和条件创建，共享文件系统要求硬链接及目录同步。并发冲突回读验证。失败终止本次请求，禁止降为本地。Redis 继续记录原有快照、归属和恢复证据，未新增归档索引或上传租约。
+- 已部署相同版本和可按需准备历史版本的节点都可以参与恢复调度，Execd 版本不参与打分。冷恢复要求原路径、scope、实测运行时、根及挂载布局均匹配。目标核对快照记录的 SHA-256，先准备、再提交归属，准备回执有效期 60 秒。加载前再次检查恢复证据。默认 B 的节点可以恢复并再拍 A，新建仍用 B。历史 ELF 限 128 MiB，每节点最多两个并发归档或取件任务。缓存高水位默认 512 MiB，按最近使用顺序尝试清至 80%。重启时计入现有非默认历史树的 ELF 大小。首次完整核对节点执行和快照之前，保留重启前的树。仅回收由本节点下载、文件身份与 `execd/.<摘要>.cached` 一致且空闲至少 60 秒的树。部署树、在用和状态未明的执行、本地快照依赖都保留。剩余空间不足时拒绝准备。
+- 同一节点按存储范围、摘要和操作合并在途请求。一个调用者取消不影响其余等待者。准备回执绑定环境和代次，只在本次恢复复用校验结果。回执丢失或节点重启后重新校验 ELF。部署目录由单个管理进程写入，切换部署前先排空并停止原节点，禁止在线覆盖已发布目录。
+- 试用过旧归档格式的节点升级时需移除策略中的 `keys`。原始 ELF 使用独立的 `v2` 路径，无法直接使用 `v1` 对象。已有恢复点在新路径缺件时仍需能提供原版本的节点。旧 EROFS、依赖信息不全和本地快照需保留原恢复池。
 
-```sh
-"$tool" preview policy.json "$EXECD_SHA" "$ELF" "$EXECD_SHA.header" "$STORE"
-"$tool" backfill policy.json "$EXECD_SHA" "$ELF" "$EXECD_SHA.header" "$STORE"
-```
-
-先部署读者并在空缓存验证两代恢复，再撤旧池。轮换公钥时保留仍有引用的验签材料。`denied` 使用完整小写 SHA-256，拒绝已禁用版本，包括缓存命中。回退前停接新恢复并排空在途任务，确认原池覆盖全部保留点后才能撤下策略。远端制品长期保留，快照删除不会触发制品删除。隔离 Linux 容器的签名、冷恢复和再拍测试见 [execd_history.sh](../../build/release/tests/execd_history.sh)。
+先部署读者并在空缓存验证两代恢复，再撤旧池。`denied` 使用完整小写 SHA-256，拒绝已禁用版本，包括缓存命中。回退前停接新恢复并排空在途任务，确认原池覆盖全部保留点后才能撤下策略。远端制品长期保留，快照删除不会触发制品删除。隔离 Linux 容器的冷恢复和再拍测试见 [execd_history.sh](../../build/release/tests/execd_history.sh)。
 
 ### 其他运行环境
 

@@ -183,7 +183,7 @@ Rust 共用根 Cargo workspace，Python 工具独立打包；外部 sandboxd 按
 
 普通 runsc 可为自定义根启用只读 Execd 目录，默认根继续使用完整环境。启用[独立 init](../deployment/runtime-environment.md)后，两类根都可以按 SHA-256 挂载 Execd。只有 PID 1 进入 sealed memfd。
 
-历史归档可单独启用。节点在共享 checkpoint 时将实例实际挂载的 Execd 按需归档到同一存储范围。归档先于运行时 Prepare，升级迁移时还先于停止接收新连接。若目标节点缺少该版本，Coordinator 在提交新归属前要求目标取回并验签。恢复和再次拍快照都沿用原版本。
+历史归档可单独启用。节点在共享 checkpoint 时将实例实际挂载的 Execd 按 ELF 的 SHA-256 归档到同一存储范围。归档先于运行时 Prepare，升级迁移时还先于停止接收新连接。若目标节点缺少该版本，Coordinator 在提交新归属前要求目标取回原始 ELF，并与快照记录的 SHA-256 核对。恢复和再次拍快照都沿用原版本。
 
 普通进程与 Pod 内都使用相同组件和 supervisor。Buildkite 先构建，再发布不可变镜像，最后独立执行 K8s 八组用例及清理。[Buildkite #30](../testing/2026-09-18-runtime-environment-k8s.md) 已验证 Rust API Server、本地优先创建及 OCI default/runtime-only/custom 三种环境路径；两个 Pod 同宿主。本地 FC 与基础 K8s 分开统计，实际未完成项和后置项见 [路线图](../testing/control-plane-roadmap.md)。
 

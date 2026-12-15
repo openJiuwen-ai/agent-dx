@@ -32,8 +32,8 @@ A missing or invalid tree prevents adxlet admission.
 For split roots, set `execd_split_init: true` on both releases and point
 `runtime_payload_path` to the installed `/opt/adx/runtime/<split-image-sha256>.erofs`.
 Include the separate `/opt/adx/runtime/init` directory. Historical restore
-additionally requires signed headers, the deployment policy and writable
-node-private storage shared with sandboxd at the same path. See the
+additionally requires `/opt/adx/runtime/execd-history.json` and a writable
+node-private Execd directory shared with sandboxd at the same path. See the
 [recovery and rollback requirements](../../docs/deployment/runtime-environment.md).
 
 Start with the [minimal values](examples/minimal/values.yaml) and replace the image and EROFS placeholders before installation. This example uses local sandbox storage. For SFS, set `node.sfs.enabled: true` and provide `sfs.server` and `sfs.export_path` for your environment. Coordinator's default `sfs` domain assigns tenant storage under `<release-namespace>/workspaces`. In API Key mode, use the bootstrap admin credential (`admin-key`) through the API Server management Service to create tenant keys with [adxadmin](../../docs/deployment/adxadmin.md).

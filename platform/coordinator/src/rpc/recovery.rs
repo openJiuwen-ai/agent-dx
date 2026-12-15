@@ -85,18 +85,6 @@ pub(super) fn require_checkpoint(
         }
     }
     policy.required_node.extend(extra);
-    if !exact.is_empty() {
-        let hot = WeightedSelector {
-            selector: LabelSelector {
-                expressions: exact,
-                ..Default::default()
-            },
-            weight: 100,
-        };
-        if !policy.preferred_node.contains(&hot) {
-            policy.preferred_node.push(hot);
-        }
-    }
 }
 
 fn checkpoint_placement(
@@ -602,6 +590,10 @@ mod tests {
             Some("legacy")
         );
         assert!(filter.scheduling.matches_node(&target.labels));
+        assert_eq!(
+            filter.scheduling.preferred_node,
+            stored.spec.scheduling.preferred_node
+        );
         let mut cold = target.labels.clone();
         cold.insert(
             "ADX_RECOVERY_EXECD_BIND".into(),

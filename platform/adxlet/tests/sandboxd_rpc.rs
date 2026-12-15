@@ -2570,10 +2570,10 @@ async fn execd_bind_create_restore_and_session_measurements() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires root and ADX_SIGNED_FIXTURE with offline release headers"]
+#[ignore = "requires root and ADX_EXECD_FIXTURE"]
 async fn historical_execd_is_restore_only_and_recapture_measures_a() {
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
-    let fixture = PathBuf::from(std::env::var("ADX_SIGNED_FIXTURE").unwrap());
+    let fixture = PathBuf::from(std::env::var("ADX_EXECD_FIXTURE").unwrap());
     let root = fixture.join("B");
     let a = fs::read_to_string(fixture.join("A/digest")).unwrap();
     let b = fs::read_to_string(root.join("digest")).unwrap();
