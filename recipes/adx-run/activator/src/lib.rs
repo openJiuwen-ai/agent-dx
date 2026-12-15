@@ -18,8 +18,9 @@ use adx_agent_core::{
     activator::{ActivationRequest, Target},
     AgentBinding, BindingPhase, EnvironmentRef, Scope, SecondaryIntent, TemplateVersion,
 };
-use adx_agent_store::{AgentState, PreparedTemplate, PublishedTemplate, RolloutProgress};
+use adx_agent_store::{AgentState, PreparedTemplate, PublishedTemplate};
 use hashlink::LinkedHashMap;
+use reconciliation::{RebuildBackoff, ReconcileFailure, ReconcileStep};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -162,23 +163,32 @@ impl Activator {
     /// Advance a single declarative version change. False means more work remains.
     /// Platform owns readiness and deletion; no Environment health recovery runs here.
     pub async fn reconcile_binding(&self, scope: &Scope, deadline: u64) -> Result<bool> {
+        self.reconcile_step(scope, deadline, &mut RebuildBackoff::default())
+            .await
+            .map(|result| result == ReconcileStep::Complete)
+            .map_err(ReconcileFailure::into_agent)
+    }
+
+    async fn reconcile_step(
+        &self,
+        scope: &Scope,
+        deadline: u64,
+        rebuild: &mut RebuildBackoff,
+    ) -> std::result::Result<ReconcileStep, ReconcileFailure> {
         if self.state.service_member_by_binding(scope).await?.is_some() {
-            return Ok(true);
+            return Ok(ReconcileStep::Complete);
         }
         let Some(existing) = self.state.binding(scope).await? else {
-            return Ok(true);
+            return Ok(ReconcileStep::Complete);
         };
         let selected = if existing.phase == BindingPhase::Active && existing.secondary.is_none() {
             let version = self.state.selected_version(scope).await?;
+            if rebuild.waiting(&existing.generation, &version) {
+                return Ok(ReconcileStep::Continue);
+            }
             if version == existing.current.version {
                 None
             } else {
-                let progress = self.state.rollout_progress(&existing, &version).await?;
-                if progress.retry_after_unix_ms > adx_agent_core::unix_time_millis() {
-                    return Err(Error::CreationDeferred {
-                        retry_after_unix_ms: progress.retry_after_unix_ms,
-                    });
-                }
                 let published = self
                     .state
                     .published_template(&scope.tenant, &scope.template, &version)
@@ -209,17 +219,16 @@ impl Activator {
         let binding = self.settle_snapshot(binding, true, deadline).await?;
         if binding.phase == BindingPhase::Deleting {
             self.delete_binding(scope).await?;
-            return Ok(true);
+            return Ok(ReconcileStep::Complete);
         }
         let Some(secondary) = &binding.secondary else {
-            return Ok(true);
+            return Ok(ReconcileStep::Complete);
         };
         if secondary.intent == SecondaryIntent::Retiring {
-            self.cleanup_environment(&binding, &secondary.environment)
+            self.cleanup_retiring_candidate(&binding, &secondary.environment)
                 .await?;
-            self.state.clear_secondary(&binding).await?;
-            self.invalidate(scope).await;
-            return Ok(false);
+            rebuild.cleaned(&binding.generation, &secondary.environment.version);
+            return Ok(ReconcileStep::Continue);
         }
         let published = match self
             .state
@@ -236,19 +245,20 @@ impl Activator {
                     environment_id = %secondary.environment.environment_id,
                     "candidate template is missing; retiring the saved candidate");
                 let retired = self.state.retire_secondary(&binding).await?;
-                self.cleanup_environment(&retired, &secondary.environment)
+                self.cleanup_retiring_candidate(&retired, &secondary.environment)
                     .await?;
-                self.state.clear_secondary(&retired).await?;
-                self.invalidate(scope).await;
                 return Err(Error::Unavailable(format!(
                     "candidate template version {} does not exist",
                     secondary.environment.version
-                )));
+                ))
+                .into());
             }
         };
         let execution =
             Self::binding_execution(&published, &binding.parameters, &secondary.environment)?;
-        self.environment.validate_execution(&execution)?;
+        self.environment
+            .validate_execution(&execution)
+            .map_err(Error::from)?;
         let volumes =
             creation::definitions(&published.template, &binding.parameters, &execution.mounts)?;
         let observed = self
@@ -268,98 +278,65 @@ impl Activator {
         {
             self.cleanup_environment(&binding, &secondary.environment)
                 .await?;
-            return Err(Error::Conflict(
-                "candidate retired during activation".into(),
-            ));
+            return Err(Error::Conflict("candidate retired during activation".into()).into());
         }
         let observed = observed?;
         Self::validate_observation(&binding, &secondary.environment, &observed)?;
-        match observed.phase {
-            EnvironmentPhase::Running if observed.ready => {
-                // A dormant previous Environment means no user is currently on E1, so
-                // the fresh candidate is checkpointed immediately instead of idling for
-                // the template's pause timeout. An active E1 keeps E2 Running so live
-                // traffic skips a wake restore on switch. Rechecked here, at the only
-                // decision point, so a user who returned during E2's boot goes active.
-                //
-                // TOCTOU: this read of E1 and the subsequent pause of E2 are not atomic.
-                // A request arriving between them can EnsureRunning E1 again; the switch
-                // still commits to a Paused E2, so that user's next request pays one wake
-                // restore. Accepted: closing the window would need cross-Environment
-                // coordination, out of scope. The convergence loop self-corrects on the
-                // next pass regardless of which side won the race.
-                if previous_environment_dormant(
-                    &*self.environment,
-                    &binding.scope.tenant,
-                    &binding.current.environment_id,
-                )
+        // E1 may have woken while E2 was starting. Recheck before pausing E2.
+        let ready = observed.phase == EnvironmentPhase::Running && observed.ready;
+        let needs_checkpoint = ready
+            && previous_environment_dormant(
+                &*self.environment,
+                &binding.scope.tenant,
+                &binding.current.environment_id,
+            )
+            .await
+            .map_err(Error::from)?;
+        let phase = if needs_checkpoint {
+            self.checkpoint_candidate(&binding, &secondary.environment, deadline)
                 .await?
-                {
-                    let Some(paused) = self
-                        .checkpoint_candidate(&binding, &secondary.environment, deadline)
-                        .await?
-                    else {
-                        return Ok(false);
-                    };
-                    Self::validate_observation(&binding, &secondary.environment, &paused)?;
-                }
+        } else {
+            Some(observed.phase)
+        };
+        match phase {
+            Some(EnvironmentPhase::Paused) => (),
+            Some(EnvironmentPhase::Running) if ready && !needs_checkpoint => (),
+            Some(EnvironmentPhase::Failed | EnvironmentPhase::Deleted) | None => {
+                let retired = self.state.retire_secondary(&binding).await?;
+                rebuild.failed(&binding.generation, &secondary.environment.version);
+                tracing::warn!(?scope, ?phase, environment_id = %secondary.environment.environment_id,
+                    "Retiring rollout candidate");
+                self.cleanup_retiring_candidate(&retired, &secondary.environment)
+                    .await?;
+                rebuild.cleaned(&binding.generation, &secondary.environment.version);
+                return Ok(ReconcileStep::Continue);
             }
-            EnvironmentPhase::Paused => (),
-            EnvironmentPhase::Failed | EnvironmentPhase::Deleted => {
-                self.retire_rollout_candidate(
-                    &binding,
-                    &secondary.environment,
-                    "terminal Environment",
-                )
-                .await?;
-                return Ok(false);
-            }
-            _ => return Ok(false),
+            _ => return Ok(ReconcileStep::Continue),
         }
         self.state.switch_current(&binding).await?;
+        *rebuild = RebuildBackoff::default();
         self.invalidate(scope).await;
-        Ok(false)
+        Ok(ReconcileStep::Continue)
     }
 
-    async fn retire_rollout_candidate(
+    async fn cleanup_retiring_candidate(
         &self,
         binding: &AgentBinding,
         environment: &EnvironmentRef,
-        reason: &str,
-    ) -> Result<()> {
-        let failed_candidates = self.state.retire_failed_candidate(binding).await?;
-        if failed_candidates >= 4 {
-            tracing::warn!(
-                scope = ?binding.scope,
-                from_version = %binding.current.version,
-                to_version = %environment.version,
-                failed_candidates, reason,
-                "rollout entering long retry cooldown"
-            );
-        } else {
-            tracing::warn!(scope = ?binding.scope, environment_id = %environment.environment_id,
-                reason, "retiring rollout candidate");
-        }
+    ) -> std::result::Result<(), ReconcileFailure> {
+        self.cleanup_environment(binding, environment).await?;
+        self.state.clear_secondary(binding).await?;
+        self.invalidate(&binding.scope).await;
         Ok(())
     }
 
-    /// Pause a ready candidate only when the round can afford the stable per-attempt budget.
+    /// Recheck rejected pauses against Platform. None means confirmed absence.
     async fn checkpoint_candidate(
         &self,
         binding: &AgentBinding,
         environment: &EnvironmentRef,
         deadline: u64,
-    ) -> Result<Option<EnvironmentObservation>> {
-        let progress = self
-            .state
-            .rollout_progress(binding, &environment.version)
-            .await?;
-        let attempt = progress.pause_attempt(&environment.environment_id);
-        if attempt >= RolloutProgress::MAX_PAUSE_ATTEMPTS {
-            self.retire_rollout_candidate(binding, environment, "pause attempt limit reached")
-                .await?;
-            return Ok(None);
-        }
+    ) -> Result<Option<EnvironmentPhase>> {
         if environment_request::pause_timeout_seconds(deadline) < CANDIDATE_PAUSE_TIMEOUT_SECONDS {
             return Err(Error::OutcomeUnknown(
                 "insufficient candidate checkpoint budget; retry with a fresh reconciliation round"
@@ -368,36 +345,29 @@ impl Activator {
         }
         let tenant = &binding.scope.tenant;
         let id = &environment.environment_id;
-        let paused = match self
+        match self
             .environment
-            .pause_attempt(tenant, id, CANDIDATE_PAUSE_TIMEOUT_SECONDS, attempt)
+            .pause_candidate(tenant, id, CANDIDATE_PAUSE_TIMEOUT_SECONDS)
             .await
         {
-            Ok(paused) => paused,
-            Err(error @ (EnvironmentError::Conflict(_) | EnvironmentError::Invalid(_))) => {
-                if let Some(current) = self.environment.get(tenant, id).await? {
-                    Self::validate_observation(binding, environment, &current)?;
-                    if current.phase == EnvironmentPhase::Running {
-                        self.state.advance_candidate_pause(binding, attempt).await?;
-                        return Err(Error::OutcomeUnknown(
-                            "candidate pause was rejected; retry the next attempt".into(),
-                        ));
-                    }
-                    if current.phase == EnvironmentPhase::Paused {
-                        return Ok(Some(current));
-                    }
-                }
-                return Err(error.into());
+            Ok(paused) => {
+                Self::validate_observation(binding, environment, &paused)?;
+                Ok(Some(paused.phase))
             }
-            Err(error) => return Err(error.into()),
-        };
-        if paused.phase != EnvironmentPhase::Paused {
-            return Err(Error::OutcomeUnknown(
-                "checkpoint candidate did not commit Paused".into(),
-            ));
+            Err(error @ (EnvironmentError::Conflict(_) | EnvironmentError::Invalid(_))) => {
+                let Some(current) = self.environment.get(tenant, id).await? else {
+                    return Ok(None);
+                };
+                Self::validate_observation(binding, environment, &current)?;
+                if current.phase == EnvironmentPhase::Running {
+                    return Err(error.into());
+                }
+                Ok(Some(current.phase))
+            }
+            Err(error) => Err(error.into()),
         }
-        Ok(Some(paused))
     }
+
     pub fn ready(&self) -> bool {
         self.subscription_ready
             .load(std::sync::atomic::Ordering::Acquire)

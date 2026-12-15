@@ -10,9 +10,11 @@ AgentBinding scope 包含 tenant、template、template_ref、binding_id。templa
 
 每条记录使用 UUID revision。事务先检查全部条件再修改；不持久化 Environment 运行状态或操作流水。
 
-AgentBinding 列表使用按 tenant/template/template_ref 分组的有序集合索引。成员是 AgentBinding 记录的完整键，score 固定为 0，按键的字典序分页。创建、元数据更新和最终删除通过同一 Lua 事务维护记录、分组索引与全局恢复索引；Deleting 仍可见。每页最多读取 page_size + 1 条，读取索引和记录也在同一 Lua 脚本内完成，不执行全命名空间 SCAN。索引只派生自产品状态，不作为额外生命周期目录。
+查询索引 `binding-index:{shard}` 是整个命名空间共享的 250 个 ZSET，成员为完整记录键，score 为 0。Alias 另按 `binding-bucket:{A}:{bucket}` 保存 1,000 个 SET，成员为原始 binding_id。固定版本只写查询索引。首个成员写入时建键，最后一个成员移除后自动回收。创建和最终删除在 Lua CAS 中维护索引，原地更新不改索引，Deleting 仍可见。
 
-schema marker 为 `binding-numbered-versions-v3`，初始化 `SET NX` 后读取确认，不扫描命名空间，不覆盖冲突 marker。旧 marker 拒绝连接；由运维完成版本映射、Binding/索引和序列核对后最后更新 marker，不提供自动迁移或后台修复扫描。迁移工具由独立运维流程管理，不接入本库或服务启动。
+列表按分片号和片内键排序，Lua 每次探测至多 32 片，再 MGET 选中的正文。并发删除可触发补读。列表和后台扫描共用独立命令连接和并发预算。分页令牌在升级后失效。
+
+连接仅执行 PING，不读写 schema 标记，不自动补建索引。存量库切换前必须停写，从 Binding 正文离线重建，见[升级步骤](../../deploy/helm/README.md#存量-binding-索引升级)。
 
 `OutcomeUnknown` 可能已经提交。调用方读取原身份，不能换一个 Environment ID 绕过未知结果。Redis 断线后允许重新连接，不能自动重放结果未知的写入。
 
@@ -21,7 +23,7 @@ schema marker 为 `binding-numbered-versions-v3`，初始化 `SET NX` 后读取�
 - 独立 `adx:v2:<namespace>:` 命名空间，不访问 Platform 私有键。
 - 单一权威写入端点，不承诺 Redis Cluster 跨 slot 事务。
 - 持久化和故障切换配置决定确认写入的可靠性，Lua 原子性不等于异步复制零丢失。
-- 元数据使用 GET、SET、EVAL、DEL；索引使用 ZADD、ZREM、ZRANGEBYLEX。本 crate 不修改 Redis 服务配置。
+- 元数据需要 PING、GET、MGET、SET、EVAL、TYPE、DEL。在线索引需要 ZADD、ZREM、ZSCORE、ZRANGEBYLEX、SADD、SREM、SSCAN。离线工具另需 SCAN、SCARD、ZCARD、SISMEMBER，清理使用 UNLINK。
 - 单事务最多 128 个条件、CAS 最多 32 次，具体上限见 core/limits.rs。
 
 ```sh
@@ -42,11 +44,11 @@ parameters 与 Binding 在同一条件写中持久化，当前使用明文。并
 
 ## Alias 与两 Env 引用
 
-AliasConfig 只保存最新完整权重分布，由 UUID revision 做 CAS；配置必须引用已发布的模板，seed 不可变。put_alias 的 expected_revision 为空表示仅创建；更新必须给出上一次读取的 revision，冲突重新读取后编辑，不盲目重放。
+AliasConfig 保存最新版本权重及有序 rules。Store 外壳中的 revision 和 previous_revision 用于 CAS 和检查增量是否连续。仅允许引用已发布版本，seed 不可变。首次创建省略 expected_revision，更新提供上次读取的 revision，冲突后重读。
 
 AgentBinding 的 current 与 secondary 在同一记录内原子更新。prepare_binding 先保存候选实际 ID；switch_current 同时检查最新 Alias revision、Binding generation/Active 及准备引用，交换 current 并将旧引用标为 retiring；clear_secondary 只清除调用方已确认清理的同一引用。版本选择已匹配时仍需处理 secondary。Volume ID/UID 在平台创建前按同一 Binding 生命周期固定。
 
-后台恢复枚举 `all-bindings` 有序索引，每页 128 条；不扫描 Platform 私有状态。Alias 更新、Binding 更新、启动、订阅重连和成员变化触发核对，无周期全量 Binding 扫描。
+后台只枚举当前负责分片，每页最多 128 条。权重变更仅扫描目标变化的桶，规则变更点查或按前缀查范围。增量基线不完整时补扫对应 Alias。无周期全量扫描。
 
 通知使用独立 Pub/Sub 连接订阅 `__keyspace@<db>__:adx:v2:<namespace>:{alias,binding}:*`，仅作唤醒信号，不保存消息流水。先确认订阅再扫描；断线重连补读最新状态。部署需启用 `notify-keyspace-events 'K$g'`（或包含这些事件的更大集合），并授权 Activator `CONFIG GET notify-keyspace-events`、PSUBSCRIBE。库检查配置但不修改 Redis；配置不满足时拒绝启用收敛。
 

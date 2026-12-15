@@ -30,9 +30,7 @@ service CoordinatorService {
   rpc ForwardCreate(LocalEnvironmentCreateRequest) returns (EnvironmentResult);
   rpc UnregisterNode(UnregisterNodeRequest) returns (UnregisterNodeResponse);
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
-  // The legacy unary endpoint must keep master Nodes safe during control-plane upgrades.
-  rpc InspectNode(InspectNodeRequest) returns (InspectNodeLegacyResponse);
-  rpc InspectNodeCatalog(InspectNodeRequest) returns (stream InspectNodeResponse);
+  rpc InspectNode(InspectNodeRequest) returns (stream InspectNodeResponse);
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (EnvironmentResult);
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
   rpc ConfirmRuntimeDeletion(ConfirmRuntimeDeletionRequest) returns (ConfirmRuntimeDeletionResponse);
@@ -350,13 +348,6 @@ message CollectCheckpointCleanupResponse {
 
 message CommitEnvironmentResponse { EnvironmentRecord record = 1; }
 
-message InspectNodeLegacyResponse {
-  repeated EnvironmentRecord records = 1;
-  uint64 coordinator_epoch = 2;
-  repeated ReusableSnapshot snapshots = 3;
-  repeated CheckpointArtifact retained_artifacts = 4;
-}
-
 // One stream carries a fixed view bound to the current node session.
 message InspectNodeRequest {
   string node_id = 1;
@@ -390,7 +381,7 @@ message NodeInspectionRecords {
   repeated ReusableSnapshot snapshots = 2;
 }
 
-message PauseEnvironmentRequest { Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; reserved 5; uint64 timeout_seconds = 6; RetentionPolicy retention = 7; reserved 8; string node_session_id = 9; }
+message PauseEnvironmentRequest { Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; reserved 5; uint64 timeout_seconds = 6; RetentionPolicy retention = 7; reserved 8; string node_session_id = 9; optional uint64 disconnect_streams_after_seconds = 10; }
 
 message ResumeEnvironmentRequest { Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; }
 
@@ -561,4 +552,5 @@ message NodeUpgradeInspection {
   // Explicit maintenance protocol, including DeleteEnvironmentRequest field allocation.
   uint32 protocol_version = 17;
   bool guarded_resume = 18;
+  string observed_pod_uid = 19;
 }

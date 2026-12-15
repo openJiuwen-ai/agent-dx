@@ -83,18 +83,18 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
         home_node_id: &str,
     ) -> afs_error::Result<Arc<dyn vfs::ownerfs::remote::RemoteFiles>> {
         let (uri, node_epoch) = self.meta.lookup_node_location(home_node_id)?;
-        let channel = bridge::block_on(
+        let channels = bridge::block_on(
             &self.runtime,
             self.peers
-                .owner_files_channel(home_node_id, node_epoch, &uri),
+                .owner_files_channels(home_node_id, node_epoch, &uri),
         )?;
         let long_wait_channel = bridge::block_on(
             &self.runtime,
             self.peers.long_wait_channel(home_node_id, node_epoch, &uri),
         )?;
-        let client = rpc::peer::owner_files_client_from_channel_with_runtime_and_metrics(
-            channel,
-            self.runtime.clone(),
+        let client = rpc::peer::OwnerPeerClient::from_channels(
+            channels,
+            bridge::SyncRuntime::Existing(self.runtime.clone()),
             Some(self.metrics.clone()),
         )
         .with_data_transport(self.data_mode, self.rdma_device.clone(), self.timeout)
@@ -250,9 +250,15 @@ pub(super) async fn assemble(
                 disk,
                 remote_factory,
                 egress_root,
+                cfg.ownerfs_peer_forward_o_direct,
             )
         } else {
-            vfs::ownerfs::OwnerFs::new_local_with_remote(roots, disk, remote_factory)
+            vfs::ownerfs::OwnerFs::new_local_with_remote(
+                roots,
+                disk,
+                remote_factory,
+                cfg.ownerfs_peer_forward_o_direct,
+            )
         };
         let owner = Arc::new(owner.with_workspace_defaults(cfg.workspace_default_identity()?));
         outlet_control = Some(super::outlet::OutletControl {

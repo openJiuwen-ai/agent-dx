@@ -55,6 +55,8 @@ struct MemoryReader {
     /// While set, `connect` waits, like a native connect still in progress.
     hold_connect: AtomicBool,
     connects: AtomicUsize,
+    disconnects: AtomicUsize,
+    fail_disconnect: AtomicBool,
     hold_read: AtomicBool,
     hold_read_at: AtomicUsize,
     reads_started: AtomicUsize,
@@ -68,6 +70,19 @@ struct MemoryReader {
 }
 
 impl TransferLane for MemoryReader {
+    fn disconnect(&self, peer: &str, _deadline: Instant) -> Result<(), HixlError> {
+        assert_eq!(peer, self.peer_engine);
+        self.disconnects.fetch_add(1, Ordering::SeqCst);
+        if self.fail_disconnect.load(Ordering::SeqCst) {
+            return Err(native_error(
+                HixlPhase::Disconnect,
+                HixlErrorKind::EnginePoisoned,
+                "disconnect timeout",
+            ));
+        }
+        Ok(())
+    }
+
     fn connect(&self, peer: &str, _deadline: Instant) -> Result<(), HixlError> {
         assert_eq!(peer, self.peer_engine);
         while self.hold_connect.load(Ordering::SeqCst) {
@@ -511,6 +526,8 @@ fn memory_reader(
         corrupt: AtomicBool::new(false),
         hold_connect: AtomicBool::new(false),
         connects: AtomicUsize::new(0),
+        disconnects: AtomicUsize::new(0),
+        fail_disconnect: AtomicBool::new(false),
         hold_read: AtomicBool::new(false),
         hold_read_at: AtomicUsize::new(0),
         reads_started: AtomicUsize::new(0),
@@ -1130,6 +1147,7 @@ async fn classic_reader_checks_version_memory_and_window_capacity_before_connect
             &access,
             Instant::now() + Duration::from_secs(5),
             0,
+            None,
         )
         .await
         .unwrap_err();
@@ -1154,6 +1172,7 @@ async fn classic_reader_checks_version_memory_and_window_capacity_before_connect
                 &access,
                 Instant::now() + Duration::from_secs(5),
                 0,
+                None,
             )
             .await
             .unwrap_err();
@@ -1231,6 +1250,7 @@ async fn fabric_reader_requires_matching_v1_memory_link_pool_and_domain() {
                 &access,
                 Instant::now() + Duration::from_secs(5),
                 0,
+                None,
             )
             .await
             .unwrap_err();
@@ -1244,6 +1264,7 @@ async fn fabric_reader_requires_matching_v1_memory_link_pool_and_domain() {
             &access,
             Instant::now() + Duration::from_secs(5),
             0,
+            None,
         )
         .await
         .unwrap();
@@ -1296,7 +1317,9 @@ async fn small_and_writable_opens_keep_the_grpc_path() {
     let fixture = fixture(small, true).await;
     fixture
         .with_open(libc::O_RDONLY, move |client, file| {
+            let before = client.channels.round_robin_position();
             assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
+            assert_eq!(client.channels.round_robin_position(), before + 1);
             let file = open(&client, libc::O_RDWR);
             assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
         })
@@ -2966,10 +2989,12 @@ async fn auto_writer_uses_write_size_before_prepare_or_reusing_a_window() {
     let sent = below.clone();
     let file = fixture
         .with_open(libc::O_WRONLY, move |peer, file| {
+            let before = peer.channels.round_robin_position();
             assert_eq!(
                 peer.write(&grant(), &file, start, &sent).unwrap(),
                 sent.len(),
             );
+            assert_eq!(peer.channels.round_robin_position(), before);
             file
         })
         .await;
@@ -3072,6 +3097,121 @@ async fn writer_without_home_hixl_declines_before_prepare() {
         })
         .await;
     assert_eq!(fixture.exports.active(), 0);
+}
+
+async fn ub_fixture(domain: u64) -> Fixture {
+    use afs_transport::hixl::ReadTransport;
+
+    let mut home_info = engine(HOME_ENGINE, 7, SLOT);
+    home_info.transport = ReadTransport::UbCtp;
+    home_info.hccs_domain_id = Some(domain);
+    let mut reader_info = engine("127.0.0.1:7940", 3, SLOT);
+    reader_info.transport = ReadTransport::UbCtp;
+    reader_info.hccs_domain_id = Some(7);
+    let exports = Arc::new(MemoryExports::with_info(home_info, 8));
+    let native = memory_reader(exports.clone(), reader_info, HOME_ENGINE);
+    fixture_with_runtime(
+        policy(DataMode::Hixl),
+        true,
+        MemorySource::new(content(), 2 * SLOT),
+        (exports.clone(), native.clone()),
+        (exports, Arc::new(MemoryRuntime(native))),
+        RELEASE_PARK,
+        None,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ub_ctp_idle_warm_waits_for_disconnect_in_either_shutdown_order() {
+    for order in 0..3 {
+        let f = ub_fixture(7).await;
+        f.with_client(|client| client.warm(&grant())).await;
+        f.wait_until("UB link established", |f| f.connects() == 1)
+            .await;
+        assert_eq!(f.exports.active(), 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let home = f.home.drain_until(deadline);
+        let reader = f.reader.drain_links(deadline);
+        match order {
+            0 => {
+                home.await.unwrap();
+                reader.await.unwrap();
+            }
+            1 => {
+                reader.await.unwrap();
+                home.await.unwrap();
+            }
+            _ => {
+                let (a, b) = tokio::join!(home, reader);
+                a.unwrap();
+                b.unwrap();
+            }
+        }
+        assert_eq!(f.native.disconnects.load(Ordering::SeqCst), 1);
+        assert_eq!(f.home_quarantines(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ub_ctp_failed_disconnect_never_releases_the_home_pin() {
+    let fixture = ub_fixture(7).await;
+    fixture.native.fail_disconnect.store(true, Ordering::SeqCst);
+    fixture.with_client(|client| client.warm(&grant())).await;
+    fixture
+        .wait_until("UB link ready", |f| f.connects() == 1)
+        .await;
+    assert!(
+        fixture
+            .reader
+            .drain_links(Instant::now() + Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+    assert!(fixture.home.drain(Duration::ZERO).await.is_err());
+    assert_eq!(fixture.home_quarantines(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ub_ctp_negotiates_and_round_trips_without_grpc_payloads() {
+    let fixture = ub_fixture(7).await;
+    let incompatible = ub_fixture(8).await;
+    let client = incompatible.client.cloned_client().unwrap();
+    fixture.with_client(|client| client.warm(&grant())).await;
+    fixture
+        .wait_until("first UB link", |f| f.connects() == 1)
+        .await;
+    assert!(
+        fixture
+            .reader
+            .warm_lanes(
+                "node-c",
+                &client,
+                &root_access(&grant()),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.connects(), 1);
+    assert_eq!(fixture.home_quarantines(), 0);
+    fixture
+        .with_open(libc::O_RDWR, |peer, file| {
+            let offset = FILE_BYTES as u64;
+            let bytes = vec![0x53; SLOT + 17];
+            assert_eq!(
+                peer.write(&grant(), &file, offset, &bytes).unwrap(),
+                bytes.len()
+            );
+            assert_eq!(read(&peer, &file, offset, bytes.len()).unwrap(), bytes);
+        })
+        .await;
+    fixture.wait_released().await;
+    assert_eq!(fixture.native_writes(), 1);
+    assert!(fixture.native_read_batches() > 0);
+    assert_eq!(fixture.grpc_reads(), 0);
+    assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.reads("fallback"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

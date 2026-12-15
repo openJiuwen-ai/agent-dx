@@ -246,6 +246,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             })).unwrap();
             state.publish("tenant", &shared).await.unwrap();
             let alias: AliasUpdate = serde_json::from_value(json!({
+                "rules_omitted": true,
                 "config": {"tenant":"tenant", "template":"chat", "alias":"prod", "seed":"seed",
                     "versions":[{"version":"1", "weight":1}]},
                 "operation_id":"enable",

@@ -8,6 +8,7 @@ use support::{allocate, prod_scope, read_pool, redis_clients, shared_draft, Lose
 
 fn request(alias: &str, operation_id: &str) -> serde_json::Value {
     json!({
+        "rules_omitted": true,
         "config": {
             "tenant": "tenant", "template": "chat", "alias": alias,
             "seed": "seed", "versions": [{"version":"1","weight":1}]
@@ -137,6 +138,17 @@ async fn independent_alias_member_intents_hold_physical_slots() {
     let members = a.service_members(&snapshot.config, None, 20).await.unwrap();
     assert_eq!(members.len(), 2);
     let member = &members[0].1;
+    let page = a
+        .list_bindings(&adx_agent_core::activator::BindingList {
+            tenant: member.binding.tenant.clone(),
+            template: member.binding.template.clone(),
+            template_ref: member.binding.template_ref.clone(),
+            page_size: 10,
+            page_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.bindings.len(), 3);
     assert_ne!(member.environment_id, beta_member.environment_id);
     assert_eq!(
         a.binding(&member.binding)

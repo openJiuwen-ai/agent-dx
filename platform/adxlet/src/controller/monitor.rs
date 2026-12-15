@@ -19,21 +19,8 @@ impl Controller {
                 .lock()
                 .expect("shared state lock poisoned");
             let missing = !admission.ledger.contains(&self.record.runtime.id);
-            admission
-                .ledger
-                .restore(&self.record.runtime.id, self.record.spec.resources)?;
-            if let Err(error) = admission
-                .devices
-                .restore(&self.record.runtime.id, &self.record.assignment.devices)
-            {
-                // Device restore validates before mutation. Roll back only the
-                // scalar entry inserted here, under the same admission lock.
-                // Healthy ticks need no whole-node ledger clones.
-                if missing {
-                    admission.ledger.release(&self.record.runtime.id)?;
-                }
-                return Err(error);
-            }
+            admission.restore(&self.record.runtime.id, &self.record)?;
+            drop(admission);
             if missing {
                 adx_observability::warn!(environment_id=%self.record.spec.id, "restored missing execution reservation");
             }
@@ -152,6 +139,7 @@ impl Controller {
                                             .unwrap_or_default();
                                         self.auto_pause(
                                             crate::checkpoint::PauseRequest {
+                                                disconnect_streams_after_seconds: None,
                                                 // An aborted preparation does not advance the
                                                 // Environment revision. A later idle attempt
                                                 // must not replay that terminal operation.

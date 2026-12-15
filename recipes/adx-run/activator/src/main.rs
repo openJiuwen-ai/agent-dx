@@ -51,10 +51,58 @@ fn shutdown_timeout_seconds() -> u64 {
 /// without a restart once the dependency returns.
 const INIT_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
+async fn index_command(
+    config: &ActivatorConfig,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use adx_agent_store::{IndexSet, RedisRepository};
+    let started = std::time::Instant::now();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let repo = RedisRepository::connect(
+        &config.resolved_redis_url()?,
+        &config.namespace,
+        Duration::from_secs(15),
+    )
+    .await?;
+    let result = match args.as_slice() {
+        ["index", "rebuild"] => repo.rebuild_indexes(IndexSet::Current).await?,
+        ["index", "rebuild", "shards"] => repo.rebuild_indexes(IndexSet::Shards).await?,
+        ["index", "verify"] => repo.verify_indexes().await?,
+        ["index", "clear", scope @ ("current" | "shards")] => {
+            let set = if *scope == "shards" {
+                IndexSet::Shards
+            } else {
+                IndexSet::Current
+            };
+            let removed = repo.clear_indexes(set).await?;
+            println!(
+                "{}",
+                serde_json::json!({"namespace":config.namespace,"scope":scope,"removed":removed})
+            );
+            return Ok(());
+        }
+        _ => {
+            return Err(
+                "usage: adx-activator index {verify|rebuild [shards]|clear <current|shards>}"
+                    .into(),
+            )
+        }
+    };
+    println!(
+        "{}",
+        serde_json::json!({"namespace":config.namespace,"stats":result,"elapsed_ms":started.elapsed().as_millis(),"errors":0})
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut settings: Settings =
         serde_json::from_slice(&std::fs::read(std::env::var("ADX_ACTIVATOR_CONFIG")?)?)?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        return index_command(&settings.activator, &args).await;
+    }
     if !(1..=300).contains(&settings.shutdown_timeout_seconds) {
         return Err("shutdown_timeout_seconds must be in 1..=300".into());
     }

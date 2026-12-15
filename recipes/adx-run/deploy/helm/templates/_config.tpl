@@ -20,6 +20,7 @@
 {{- $_ := set $v.images $role (default $v.images.run (index $v.images $role)) -}}
 {{- end -}}
 {{- $roles := list $v.deployment_component -}}
+{{- if eq $v.deployment_component "index-rebuild" -}}{{- $roles = list "activator" -}}{{- end -}}
 {{- if eq $v.deployment_component "all" -}}{{- $roles = list "activator" "run-ingress" -}}{{- end -}}
 {{- range $role := $roles -}}
 {{- $_ := required (printf "images.%s is required (or set images.run)" $role) (index $v.images $role) -}}

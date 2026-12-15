@@ -180,6 +180,9 @@ impl Config {
 
     /// Production preflight shared by `--print-config` and Node startup.
     pub fn validate_runtime(&self, role: Role) -> Result<()> {
+        if role == Role::Node {
+            self.validate_ownerfs_peer_connections()?;
+        }
         if self.cluster_nodes.is_empty() {
             return Err(invalid(
                 "AFS runtime requires a non-empty cluster_nodes list",

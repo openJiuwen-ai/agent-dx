@@ -493,7 +493,7 @@ impl HttpEnvironment {
         tenant: &str,
         id: &str,
         timeout_seconds: u64,
-        attempt: Option<u8>,
+        candidate: bool,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(id)?;
@@ -514,12 +514,14 @@ impl HttpEnvironment {
             self.apply_auth(self.client.request(Method::POST, url), tenant, || {
                 EnvironmentError::Unavailable("Platform tenant credential is not configured".into())
             })?;
+        let mut operation = environment_request::pause_operation_id(tenant, id)?;
+        if candidate {
+            // Keep the original candidate's first operation ID stable across upgrades.
+            operation.push_str("-a0");
+        }
         let request = builder
             .timeout(environment_request::pause_response_timeout(timeout_seconds))
-            .header(
-                "x-adx-request-id",
-                environment_request::pause_attempt_operation_id(tenant, id, attempt)?,
-            )
+            .header("x-adx-request-id", operation)
             .json(&environment_request::pause_input(timeout_seconds));
         let uncertain = || {
             EnvironmentError::OutcomeUnknown(
@@ -856,15 +858,14 @@ impl Environment for HttpEnvironment {
         id: &str,
         timeout_seconds: u64,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
-        HttpEnvironment::pause(self, tenant, id, timeout_seconds, None).await
+        HttpEnvironment::pause(self, tenant, id, timeout_seconds, false).await
     }
-    async fn pause_attempt(
+    async fn pause_candidate(
         &self,
         tenant: &str,
         id: &str,
         timeout_seconds: u64,
-        attempt: u8,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
-        HttpEnvironment::pause(self, tenant, id, timeout_seconds, Some(attempt)).await
+        HttpEnvironment::pause(self, tenant, id, timeout_seconds, true).await
     }
 }

@@ -435,6 +435,7 @@ fn shared_draft(wait_ms: u32) -> TemplateDraft {
 
 fn alias(name: &str, replicas: u32) -> AliasUpdate {
     serde_json::from_value(json!({
+        "rules_omitted": true,
         "config": {
             "tenant": "tenant", "template": "chat", "alias": name,
             "seed": "seed", "versions": [{"version": "1","weight": 1}]

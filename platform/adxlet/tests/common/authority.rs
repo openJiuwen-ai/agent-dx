@@ -98,21 +98,13 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             ..Default::default()
         }))
     }
-    async fn inspect_node(
-        &self,
-        _: Request<pb::InspectNodeRequest>,
-    ) -> Result<Response<pb::InspectNodeLegacyResponse>, Status> {
-        Err(Status::unimplemented(
-            "legacy inspection unused in this fixture",
-        ))
-    }
-    type InspectNodeCatalogStream = std::pin::Pin<
+    type InspectNodeStream = std::pin::Pin<
         Box<dyn futures_util::Stream<Item = Result<pb::InspectNodeResponse, Status>> + Send>,
     >;
-    async fn inspect_node_catalog(
+    async fn inspect_node(
         &self,
         request: Request<pb::InspectNodeRequest>,
-    ) -> Result<Response<Self::InspectNodeCatalogStream>, Status> {
+    ) -> Result<Response<Self::InspectNodeStream>, Status> {
         use futures_util::StreamExt;
         {
             let reports = self.reports.lock().unwrap();

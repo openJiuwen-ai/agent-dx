@@ -16,14 +16,14 @@ async fn live_inspection_accepts_open_admission_but_requires_a_current_session()
     };
     // Rig's registration handshake has completed and allocation is open.
     rig.claimants[0]
-        .inspect_node_catalog(inspection.clone())
+        .inspect_node(inspection.clone())
         .await
         .unwrap();
     let mut stale = inspection.clone();
     stale.session_id = "old-boot".into();
     assert_eq!(
         rig.claimants[0]
-            .inspect_node_catalog(stale)
+            .inspect_node(stale)
             .await
             .unwrap_err()
             .code(),
@@ -31,7 +31,7 @@ async fn live_inspection_accepts_open_admission_but_requires_a_current_session()
     );
     assert_eq!(
         rig.claimants[1]
-            .inspect_node_catalog(inspection.clone())
+            .inspect_node(inspection.clone())
             .await
             .unwrap_err()
             .code(),
@@ -41,7 +41,7 @@ async fn live_inspection_accepts_open_admission_but_requires_a_current_session()
     tokio::time::sleep(Duration::from_millis(10050)).await;
     assert_eq!(
         rig.claimants[0]
-            .inspect_node_catalog(inspection)
+            .inspect_node(inspection)
             .await
             .unwrap_err()
             .code(),
@@ -429,7 +429,7 @@ impl Rig {
         coordinator.register_node(register.clone()).await.unwrap();
         receive_inspection(
             coordinator
-                .inspect_node_catalog(pb::InspectNodeRequest {
+                .inspect_node(pb::InspectNodeRequest {
                     node_id: id.into(),
                     session_id: format!("boot-{id}"),
                     ..Default::default()
@@ -1921,7 +1921,7 @@ async fn central_assignment_waits_for_unconfirmed_local_capacity_without_reassig
         loop {
             let catalog = receive_inspection(
                 rig.claimants[0]
-                    .inspect_node_catalog(pb::InspectNodeRequest {
+                    .inspect_node(pb::InspectNodeRequest {
                         node_id: "a".into(),
                         session_id: "boot-a".into(),
                         ..Default::default()
@@ -2202,7 +2202,8 @@ async fn cancelled_local_rpc_finishes_once_and_retry_reuses_the_owner() {
 #[tokio::test]
 #[ignore = "requires real Redis and generated mTLS certificates"]
 async fn existing_terminal_claim_reconciles_a_late_commit_into_scheduler_accounting() {
-    let mut rig = Rig::new().await;
+    // Keep the injected write pause longer than both Redis command budgets.
+    let mut rig = Rig::with_redis_timeout(1, Duration::from_millis(300)).await;
     let running = rig.nodes[0]
         .create_local_environment(Rig::request("late-delete", 0))
         .await
@@ -2959,7 +2960,7 @@ async fn memory_local_reservation_expires_and_late_result_is_fenced() {
     rig.rpc.expire_nodes().await.unwrap();
     let catalog = receive_inspection(
         rig.claimants[0]
-            .inspect_node_catalog(pb::InspectNodeRequest {
+            .inspect_node(pb::InspectNodeRequest {
                 node_id: "a".into(),
                 session_id: "boot-a".into(),
                 ..Default::default()

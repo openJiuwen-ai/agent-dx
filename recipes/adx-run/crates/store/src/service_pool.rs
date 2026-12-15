@@ -602,7 +602,8 @@ impl AgentState {
             }
             let mut deletes = keys.to_vec();
             deletes.push(key.clone());
-            let tx = Transaction::with_deletes(checks, vec![put(&pool_key, &pool)?], deletes)?;
+            let tx = Transaction::with_deletes(checks, vec![put(&pool_key, &pool)?], deletes)?
+                .index_binding(&member.binding, None, false)?;
             if self.store.commit(&tx).await? {
                 return Ok(());
             }
@@ -754,7 +755,8 @@ impl AgentState {
             }));
             let mut writes = vec![put(&pool_key, &pool)?];
             writes.extend(records.iter().cloned());
-            match self.store.commit(&Transaction::new(checks, writes)?).await {
+            let tx = Transaction::new(checks, writes)?.index_binding(&scope, None, true)?;
+            match self.store.commit(&tx).await {
                 Ok(true) => return Ok(Some(member)),
                 Ok(false) => {
                     (record, pool) = self

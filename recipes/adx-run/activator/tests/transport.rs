@@ -517,6 +517,14 @@ async fn pause_posts_the_checkpoint_budget_with_a_prefixed_idempotency_key() {
     let first = seen.lock().unwrap().clone().unwrap();
     client.pause("tenant", "adx-id", 300).await.unwrap();
     assert_eq!(seen.lock().unwrap().as_ref().unwrap(), &first);
+    let candidate = format!("{first}-a0");
+    for _ in 0..2 {
+        client
+            .pause_candidate("tenant", "adx-id", 300)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().as_ref().unwrap(), &candidate);
+    }
     task.abort();
 }
 

@@ -465,7 +465,7 @@ OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客�
 尚未退役的槽。提交前超时会关掉 Commit 入口。Close 校验 peer、会话编号和 Home 代际，
 重启前的 Close 无法关闭同号新会话。
 
-HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。设备工作线程对每批 READ 或 WRITE 调用一次 `TransferSync`。
+HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传。Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程对每批 READ 或 WRITE 调用一次 `TransferSync`。
 
 Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。版本条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。主模块 `libafs_hixl.so` 从自身所在目录加载 `libafs_hixl_fabric.so`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。`NegotiateHixl` 请求和应答均须显式携带有类型的 `memory_kind`，并在两端匹配；缺省、`unspecified`（`0`）和未知值均会被拒绝。Fabric 协商还须确认 HCCS、无中转池、相同 super-pod、lane 数及引擎代际。运行时健康状态报告实际窗口内存模式。
 
@@ -1243,6 +1243,27 @@ Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容�
 它可能恰好等于本代次派生值；此时清零会取消外部业务在同一号上的限额。有记录却对不上号
 说明我们的号被人改过，失败关闭。代价是 Meta 记录已注销的 tombstone 不再清账，残留由运维
 `setquota -P <projid> 0 0` 清零。
+
+跨节点文件访问走 gRPC 时，只读 `O_DIRECT` 请求绕过访问节点的 OPEN 预读缓存。
+Home 默认清除只读句柄的 `O_DIRECT`，允许使用本地页缓存。远端 CREATE 首次打开和
+重开都按原始请求的访问模式处理。显式 HIXL 模式不支持 `O_DIRECT`。
+
+设置 `ownerfs_peer_forward_o_direct = true` 可恢复只读透传。可写句柄始终保留
+请求中的 `O_DIRECT`。实际直接 I/O 行为和对齐要求由底层文件系统决定。
+
+访问节点按 Home 节点、节点 epoch 和端点复用一组 OwnerFiles 连接
+（`ownerfs_peer_connections`，默认 5，范围 1..=16）。连接按需建立，复用 Node 的 Tokio 运行时。
+
+- 只有普通 gRPC 读请求轮流使用组内连接。同组 workspace 共享轮询游标。
+  遇到传输断连时，在原时限内最多换路一次。故障连接退避 250 ms 后可由后续读请求重新尝试。
+- 打开、写入、同步和命名空间变更走主连接。结果未知的变更不会自动重放。
+- 文件和目录关闭优先走主连接，断连时可改用同组已读成功的连接。
+  后台和队列满时的同步关闭共用一次总超时，最多发送 4 次。
+  最终失败时记录 `ownerfs.release_failed`，并增加 `afs_ownerfiles_release_failures_total`。
+
+OwnerFiles 和 DFS 共用 64 个缓存槽，每组 OwnerFiles 连接占一槽。连接组被淘汰后，
+只要仍有 workspace 持有它，新 workspace 就能通过弱引用复用同一组连接。
+节点 epoch 前进后，连接池拒绝以旧 epoch 获取连接。
 
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录

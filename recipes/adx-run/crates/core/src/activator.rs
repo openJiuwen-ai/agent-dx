@@ -119,6 +119,7 @@ pub struct AliasRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AliasUpdate {
+    pub rules_omitted: bool,
     pub config: crate::alias::AliasConfig,
     pub expected_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

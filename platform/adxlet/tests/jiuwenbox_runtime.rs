@@ -2281,7 +2281,13 @@ async fn native_orphan_cleanup_error_keeps_only_that_backend_id_pending_until_co
         let _ = authority.cycle(&node).await;
     }
     driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start_with_deadline(
+            &spec("conch"),
+            "tenant-agent-1",
+            1,
+            &[],
+            Instant::now() + CREATE_BUDGET,
+        )
         .await
         .unwrap();
     assert!(fixture.native.physical.lock().unwrap().contains_key(&id));

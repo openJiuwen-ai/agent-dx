@@ -504,7 +504,7 @@ async fn register(address: &str, worker: &mut Worker) {
     client.register_node(worker.report.clone()).await.unwrap();
     let catalog = receive_inspection(
         client
-            .inspect_node_catalog(pb::InspectNodeRequest {
+            .inspect_node(pb::InspectNodeRequest {
                 node_id: worker.report.node_id.clone(),
                 session_id: worker.report.session_id.clone(),
                 ..Default::default()
@@ -625,6 +625,7 @@ impl Rig {
             channel(&source.report.node_address, Principal::ApiServer).await,
         );
         node.pause_environment(pb::PauseEnvironmentRequest {
+            disconnect_streams_after_seconds: None,
             assignment: record.assignment,
             caller: caller(),
             operation_id: "pause-original".into(),
@@ -1442,7 +1443,7 @@ async fn definite_local_capacity_rejection_restores_same_state_on_another_node()
         .unwrap();
     let catalog = receive_inspection(
         client
-            .inspect_node_catalog(pb::InspectNodeRequest {
+            .inspect_node(pb::InspectNodeRequest {
                 node_id: "a".into(),
                 session_id: rig.source.report.session_id.clone(),
                 ..Default::default()
@@ -2964,6 +2965,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
     );
     let paused = node
         .pause_environment(pb::PauseEnvironmentRequest {
+            disconnect_streams_after_seconds: None,
             node_session_id: String::new(),
             assignment: created.assignment,
             caller: caller(),

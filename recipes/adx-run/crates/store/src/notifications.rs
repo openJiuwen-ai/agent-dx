@@ -21,15 +21,21 @@ pub struct RedisChanges {
 impl RedisChanges {
     /// A disconnected subscription is an error: reconnect then scan, never assume no changes.
     pub async fn recv(&mut self) -> Result<MetadataChange> {
-        let channel = {
-            let mut messages = self.subscription.on_message();
+        let mut messages = self.subscription.on_message();
+        loop {
             let message = messages.next().await.ok_or_else(|| {
                 Error::Unavailable("Redis change subscription disconnected".into())
             })?;
-            message.get_channel_name().to_owned()
-        };
+            match Self::parse_change(&self.prefix, message.get_channel_name()) {
+                Ok(change) => return Ok(change),
+                Err(_) => tracing::warn!("Skipping malformed Redis metadata notification"),
+            }
+        }
+    }
+
+    fn parse_change(prefix: &str, channel: &str) -> Result<MetadataChange> {
         let key = channel
-            .strip_prefix(&self.prefix)
+            .strip_prefix(prefix)
             .ok_or_else(|| Error::Corrupt("unexpected change channel".into()))?;
         let (kind, encoded) = key
             .split_once(':')

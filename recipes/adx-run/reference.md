@@ -69,7 +69,7 @@ Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 
 
 启用固定租户时，所有能访问 Run Ingress 的客户端都可以以该租户身份调用管理端点，包括发布模板、更新 Alias 和删除 Binding。将 Run Ingress 和 Core API Server 的入口与不可信客户端及沙箱网络隔离。
 
-Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, expected_revision?, service_pool?, operation_id?}`，返回 `{alias:{config,revision,service_pool?}}`。Gateway 从调用者凭据解析租户。共享别名更新须携带 `operation_id`，已有别名须携带当前 `expected_revision`。同一操作 ID 可原样重试并回读原修订。省略整个 `service_pool` 时沿用已保存的策略。提交完整策略并省略其中的 `admission_wait_timeout_ms` 时清除别名覆盖。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
+Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, rules?, expected_revision?, service_pool?, operation_id?}`，返回 `{alias:{config,revision,service_pool?}, effective_buckets}`。Gateway 从调用者凭据解析租户。共享别名更新须携带 `operation_id`，已有别名须携带当前 `expected_revision`。同一操作 ID 可原样重试并回读原修订。省略整个 `service_pool` 时沿用已保存的策略。提交完整策略并省略其中的 `admission_wait_timeout_ms` 时清除别名覆盖。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
 
 共享别名 PUT 示例首次配置版本 7 的 2 个目标位置。
 
@@ -318,9 +318,31 @@ Activator 在准备和激活时渲染 mounts 并通过 Environment HTTP 接口�
 
 发布接口接收不含 `version` 的 TemplateDraft，原子分配同租户/模板下递增的数字版本并返回完整 TemplateVersion。版本为规范的正 u64 十进制字符串；`0`、前导零和溢出均拒绝。Alias 名不能为纯数字。通用 template URN 使用 reference 段；不存在自动 latest、版本优先回退查询或另一个 Alias URN 类型。已有字符串版本需通过人工运维转为数字快照和同名 Alias，不自动迁移存储。
 
-AliasConfig 保存 `tenant/template/alias/seed/versions`，versions 为 `{version, weight}` 列表。所有版本必须已发布，版本不能重复；weight 为非负 u64 整数，总和须在 1–u64::MAX 内，不要求为 100 或 10000。按 `weight / sum(weights)` 选择稳定的 Binding 分布，不逐请求抽样，也不保证实际请求量精确等于权重。seed 在同一 Alias 生命周期内不可修改，revision 不参与选择；列表重排与同比缩放不会改变分配。
+AliasConfig 保存 `tenant/template/alias/seed/versions/rules`。versions 为 `{version, weight}` 列表，引用已发布且不重复的数字版本。权重为非负 u64，总和为正且不能溢出。seed 不可变。按数字版本升序将累计权重比例四舍五入到 1,000 个桶，重排和同比缩放不改变分布。极小正权重可能分到零个桶。`effective_buckets` 按版本返回应用定向规则前的桶数，不代表实际请求占比。
 
-Scope 使用 `template_ref: {"version":"1"}` 或 `template_ref: {"alias":"production"}`。AgentBinding 保留 generation、parameters、跨版本 Volume ID/UID，并保存 current 及可选 secondary；Env 引用只有真实 version、environment_id，secondary 另带 `preparing` / `retiring` 意图。固定版本 Binding 始终使用 current。没有 AliasBinding、target_version、发布任务或第三个 Env 槽位。
+每个 Alias 最多 100 条有序规则，第一条命中生效，未命中才按桶选版。目标必须在 versions 中，可为零权重。以下请求只将 alice、bob 和 internal- 开头的 ID 定向到版本 2，internal-admin 留在版本 1。
+
+```json
+{
+  "seed": "stable",
+  "versions": [{"version":"1","weight":1}, {"version":"2","weight":0}],
+  "rules": [
+    {"pattern":"^internal-admin$","version":"1"},
+    {"pattern":"^(alice|bob)$","version":"2"},
+    {"pattern":"^internal-.*$","version":"2"}
+  ]
+}
+```
+
+每条 `pattern` 在 JSON 解码后最多 4,096 个 UTF-8 字节，包括锚点和转义符。每个 Alias 的精确规则和枚举项合计最多 2,048 个 ID，前缀不计入。单个枚举内的 ID 解转义后不得重复。不同规则可重叠，每次出现都计入上限。超限或枚举内重复返回 400。
+
+只接受上述精确、枚举和非空前缀三种锚定写法，区分大小写。字面量中的 `\.^$|?*+()[]{}` 需转义，例如 ID 为 a.b 的 JSON 写作 `"^a\\.b$"`。创建可省略 rules。更新须提交 GET 的 `alias.revision` 作为 expected_revision。原有非空规则时必须提交 rules，显式 `[]` 清空。null、非法模式、规则超限和未知目标返回 400，revision 冲突返回 409。PUT 成功表示目标已保存。
+
+查询不存在的 Alias 的 Binding 列表返回 404。Alias 已存在且没有 Binding 时返回 200，`bindings` 和 `rollouts` 均为空数组。
+
+Alias 下单条 Binding GET 额外返回 `rollout`，列表额外返回与 bindings 同序的 `rollouts`。每项含 binding_id、target_version 及从 1 开始的 matched_rule，未命中时 matched_rule 为 null。目标按读取时配置计算，实际服务版本见 current。列表按分片号、片内键排序，首次升级后从第一页重新查询。
+
+Scope 使用 `template_ref: {"version":"1"}` 或 `template_ref: {"alias":"production"}`。AgentBinding 保留 generation、parameters、跨版本 Volume ID/UID，并保存 current 及可选 secondary；Env 引用只有真实 version、environment_id，secondary 另带 `preparing` / `retiring` 意图。固定版本 Binding 始终使用 current。目标版本只在管理视图中计算，Binding 正文不持久化 target_version。
 
 升级为 `current=E1 → current=E1, secondary=E2/preparing → current=E2, secondary=E1/retiring → current=E2`。先保存候选 ID，再调用 Platform；候选 Ready Running 或已初始化 Paused 才进入切换决策点。切换前在唯一决策点重查旧 current E1 相态：E1 已休眠（Paused/Deleted/absent）则先 `checkpoint_candidate` 把候选 pause 成 Paused 再交换引用（切换后候选仅占存储）；E1 仍活跃则保持候选 Running 直接交换（切换后流量走 E2，省一次唤醒恢复）。候选已 Paused 时直接交换，不再 pause。交换引用前 CAS 核对最新 Alias revision 与 Binding 引用。配置连续变化时优先使用最新目标，但先清理不再需要的 secondary；已退役 Env 不再次提升，回退会准备新的 Env。每次平台调用使用保存的实际 ID，不从 BindingID 或 generation 反推。
 

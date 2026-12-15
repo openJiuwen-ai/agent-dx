@@ -3,12 +3,9 @@ use crate::{
     registration::{ConditionSource, RegistrationConfig, RegistrationLease},
     Activator, Error, Result,
 };
-use adx_agent_core::{
-    discovery::{ranked_endpoints, ActivatorEndpoint},
-    BindingPhase, Scope, TemplateRef,
-};
+use adx_agent_core::{discovery::ActivatorEndpoint, BindingPhase, Scope, TemplateRef};
 use adx_agent_store::{
-    discovery::RedisRegistry, MetadataChange, RedisChanges, RedisRepository, RolloutProgress,
+    discovery::RedisRegistry, Error as StoreError, MetadataChange, RedisRepository,
 };
 use serde::Deserialize;
 use std::{
@@ -107,7 +104,7 @@ impl Reconciliation {
         activator.subscription_ready.store(false, Ordering::Release);
         let task = tokio::spawn(async move {
             let mut changes = Some(changes);
-            let mut members = members;
+            let mut initial = Some(members);
             loop {
                 activator.subscription_ready.store(false, Ordering::Release);
                 activator.invalidate_all().await;
@@ -117,15 +114,21 @@ impl Reconciliation {
                 };
                 match subscription {
                     Ok(mut subscription) => {
-                        let result = run(
-                            &activator,
-                            &registry,
-                            &id,
-                            &settings,
-                            &mut members,
-                            &mut subscription,
-                        )
-                        .await;
+                        activator.invalidate_all().await;
+                        let (tx, rx) = tokio::sync::mpsc::channel(16384);
+                        let notifications = receive(&activator, &mut subscription, tx);
+                        let result = tokio::try_join!(
+                            notifications,
+                            run(
+                                &activator,
+                                &registry,
+                                &id,
+                                &settings,
+                                initial.take().unwrap_or_default(),
+                                rx,
+                                store.background()
+                            )
+                        );
                         if let Err(error) = result {
                             tracing::warn!(%error,"alias reconciliation restarting from durable state");
                         }
@@ -154,47 +157,162 @@ impl Reconciliation {
     }
 }
 
-fn owns(scope: &Scope, id: &str, members: &[ActivatorEndpoint]) -> bool {
-    ranked_endpoints(scope, members)
-        .first()
-        .is_some_and(|endpoint| endpoint.id == id)
+async fn receive(
+    activator: &Activator,
+    subscription: &mut adx_agent_store::RedisChanges,
+    tx: tokio::sync::mpsc::Sender<MetadataChange>,
+) -> Result<()> {
+    loop {
+        let event = subscription.recv().await?;
+        match &event {
+            MetadataChange::Pool(key) => {
+                activator.state.wake_capacity_planner(key.clone());
+                continue;
+            }
+            MetadataChange::Binding(scope) => activator.invalidate(scope).await,
+            MetadataChange::Alias { .. } => {}
+        }
+        // A lagged reader must drop its cached baseline and recover all owned shards.
+        tx.try_send(event)
+            .map_err(|_| Error::Unavailable("metadata consumer lagged".into()))?;
+    }
 }
 
-async fn scan(
-    activator: &Activator,
-    id: &str,
-    members: &[ActivatorEndpoint],
-    pending: &mut BTreeMap<Scope, Instant>,
-    filter: Option<(&str, &str, &str)>,
-) -> Result<()> {
-    let index = match filter {
-        Some((tenant, template, alias)) => {
-            adx_agent_store::Index::bindings(tenant, template, &TemplateRef::Alias(alias.into()))?
+mod planner;
+#[cfg(test)]
+mod tests;
+
+const PENDING_SCAN_THRESHOLD: usize = 10_000;
+const MAX_CREATION_RETRY_DELAY_MS: u64 = 300_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReconcileStep {
+    Complete,
+    Continue,
+}
+
+/// Kept only by the current shard owner, across successive candidate IDs.
+#[derive(Default)]
+pub(super) struct RebuildBackoff {
+    generation: String,
+    version: String,
+    delay: Duration,
+    until: Option<Instant>,
+}
+
+impl RebuildBackoff {
+    pub(super) fn waiting(&mut self, generation: &str, version: &str) -> bool {
+        if self.generation != generation || self.version != version {
+            *self = Self::default();
         }
-        None => adx_agent_store::Index::all_bindings(),
-    };
-    let mut after = None;
-    loop {
-        let page = activator
-            .state
-            .binding_records(&index, after.as_deref(), 128)
-            .await?;
-        if page.is_empty() {
-            return Ok(());
+        self.until = self.until.filter(|at| *at > Instant::now());
+        self.until.is_some()
+    }
+
+    pub(super) fn failed(&mut self, generation: &str, version: &str) {
+        self.until = None;
+        if self.generation == generation && self.version == version {
+            self.delay = (self.delay * 2).min(Duration::from_secs(60));
+        } else {
+            self.generation = generation.to_owned();
+            self.version = version.to_owned();
+            self.delay = Duration::from_secs(5);
         }
-        for (key, binding) in page {
-            after = Some(key);
-            if !owns(&binding.scope, id, members) {
-                continue;
+    }
+
+    pub(super) fn cleaned(&mut self, generation: &str, version: &str) {
+        if self.generation == generation && self.version == version {
+            self.until = Some(Instant::now() + self.delay);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    ready: BTreeSet<Scope>,
+    delayed: BTreeSet<(Instant, Arc<Scope>)>,
+    // Share the Scope so an Alias change can cancel a retry in O(log n).
+    deadlines: BTreeMap<Arc<Scope>, Instant>,
+    rebuilds: BTreeMap<Arc<Scope>, RebuildBackoff>,
+}
+
+impl Pending {
+    fn can_scan(&self) -> bool {
+        self.ready.len() < PENDING_SCAN_THRESHOLD
+    }
+
+    fn push(&mut self, scope: Scope) {
+        if !self.deadlines.contains_key(&scope) {
+            self.ready.insert(scope);
+        }
+    }
+
+    fn reschedule(&mut self, scope: Scope) {
+        if let Some((key, at)) = self.deadlines.remove_entry(&scope) {
+            self.delayed.remove(&(at, key));
+        }
+        self.ready.insert(scope);
+    }
+
+    fn retry(&mut self, scope: Scope, at: Instant, rebuild: RebuildBackoff) {
+        // A worker's own Binding writes can arrive before its result.
+        self.ready.remove(&scope);
+        if self.deadlines.contains_key(&scope) {
+            return;
+        }
+        let scope = Arc::new(scope);
+        if !rebuild.delay.is_zero() {
+            self.rebuilds.insert(scope.clone(), rebuild);
+        }
+        self.deadlines.insert(scope.clone(), at);
+        self.delayed.insert((at, scope));
+    }
+
+    fn promote(&mut self, now: Instant) {
+        while self.can_scan() && self.delayed.first().is_some_and(|(at, _)| *at <= now) {
+            if let Some((_, scope)) = self.delayed.pop_first() {
+                self.deadlines.remove(&scope);
+                self.ready.insert(Arc::unwrap_or_clone(scope));
             }
-            // Stable fixed-version bindings do not acquire upgrade work.
-            if matches!(binding.scope.template_ref, TemplateRef::Version(_))
-                && binding.phase == BindingPhase::Active
-                && binding.secondary.is_none()
-            {
-                continue;
+        }
+    }
+
+    fn retain(&mut self, owns: impl Fn(&Scope) -> bool) {
+        self.ready.retain(&owns);
+        self.rebuilds.retain(|scope, _| owns(scope));
+        self.deadlines.retain(|scope, at| {
+            if owns(scope) {
+                return true;
             }
-            pending.insert(binding.scope, Instant::now());
+            self.delayed.remove(&(*at, scope.clone()));
+            false
+        });
+    }
+}
+
+/// Keep corrupt Store reads distinguishable from retryable service failures in the worker.
+pub(super) enum ReconcileFailure {
+    Store(StoreError),
+    Agent(Error),
+}
+
+impl From<StoreError> for ReconcileFailure {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<Error> for ReconcileFailure {
+    fn from(error: Error) -> Self {
+        Self::Agent(error)
+    }
+}
+
+impl ReconcileFailure {
+    pub(super) fn into_agent(self) -> Error {
+        match self {
+            Self::Store(error) => error.into(),
+            Self::Agent(error) => error,
         }
     }
 }
@@ -204,15 +322,21 @@ async fn run(
     registry: &RedisRegistry,
     id: &str,
     settings: &ReconcileSettings,
-    members: &mut Vec<ActivatorEndpoint>,
-    changes: &mut RedisChanges,
+    mut members: Vec<ActivatorEndpoint>,
+    mut changes: tokio::sync::mpsc::Receiver<MetadataChange>,
+    store: RedisRepository,
 ) -> Result<()> {
-    let mut pending = BTreeMap::new();
+    use planner::Planner;
+    let mut pending = Pending::default();
+    let state = adx_agent_store::AgentState::new(Arc::new(store.clone()));
+    let mut plan = Planner::default();
     members.sort_by(|a, b| a.id.cmp(&b.id));
-    scan(activator, id, members, &mut pending, None).await?;
+    if members.iter().any(|member| member.id == id) {
+        plan.assign(id, &members);
+    }
     activator.subscription_ready.store(true, Ordering::Release);
     let mut running = BTreeSet::new();
-    let mut jobs: JoinSet<(Scope, Result<bool>, Option<Instant>)> = JoinSet::new();
+    let mut jobs: JoinSet<(Scope, Option<Instant>, RebuildBackoff)> = JoinSet::new();
     let mut refresh =
         tokio::time::interval(Duration::from_secs(settings.membership_refresh_seconds));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -220,13 +344,12 @@ async fn run(
     wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            event=changes.recv()=>match event? {
-                MetadataChange::Alias{tenant,template,alias}=>scan(activator,id,members,&mut pending,Some((&tenant,&template,&alias))).await?,
-                MetadataChange::Pool(key)=>activator.state.wake_capacity_planner(key),
-                MetadataChange::Binding(scope)=>{
-                    activator.invalidate(&scope).await;
-                    if owns(&scope,id,members) { pending.insert(scope,Instant::now()); }
-                }
+            event=changes.recv()=>{
+                let event=event.ok_or_else(||Error::Unavailable("notification stream closed".into()))?;
+                plan.event(&state,event,&mut pending).await?;
+            },
+            _=std::future::ready(()), if !plan.scans.is_empty() && pending.can_scan()=>{
+                plan.page(&store,&state,&mut pending).await?;
             },
             _=refresh.tick()=>match registry.members().await {
                 Ok(mut snapshot)=>{
@@ -236,48 +359,47 @@ async fn run(
                         .map(|member| member.endpoint)
                         .collect();
                     snapshot.sort_by(|a, b| a.id.cmp(&b.id));
-                    if snapshot != *members {
-                        *members=snapshot;
-                        pending.retain(|scope,_|owns(scope,id,members));
-                        activator.invalidate_all().await;
-                        scan(activator,id,members,&mut pending,None).await?;
+                    if snapshot != members {
+                        members=snapshot;
+                        plan.assign(id,&members);
+                        pending.retain(|scope|plan.owns(scope));
+                        tracing::info!(shards=plan.owned.len(),scans=plan.scans.len(),"Binding shard assignment refreshed");
+                    }
+                    if !members.iter().any(|member|member.id==id){
+                        refresh.reset_after(Duration::from_millis(500));
                     }
                 }
                 Err(error)=>tracing::warn!(%error,"Activator membership refresh failed; retaining snapshot"),
             },
             completed=jobs.join_next(), if !jobs.is_empty()=>{
-                let (scope,result,retry_at)=completed.ok_or_else(||Error::Unavailable("reconcile worker disappeared".into()))?
+                let (scope,retry_at,rebuild)=completed.ok_or_else(||Error::Unavailable("reconcile worker disappeared".into()))?
                     .map_err(|_|Error::Unavailable("reconcile worker failed; rescan required".into()))?;
                 running.remove(&scope);
-                if owns(&scope,id,members) {
-                    match result {
-                        Ok(true)=>(),
-                        Ok(false)=>{pending.entry(scope).or_insert(Instant::now()+Duration::from_secs(1));},
-                        Err(Error::CreationDeferred { .. })=>{
-                            pending.insert(scope, retry_at.unwrap_or_else(Instant::now));
-                        }
-                        Err(error)=>{
-                            tracing::warn!(%error,?scope,"Binding convergence waiting or blocked");
-                            if !matches!(error,Error::Invalid(_)|Error::Unsupported(_)) {
-                                pending.entry(scope).or_insert(Instant::now()+Duration::from_secs(5));
-                            }
-                        }
+                if let Some(at) = retry_at.filter(|_| plan.owns(&scope)) {
+                    // A policy change during cleanup can supersede the failed target.
+                    if !rebuild.delay.is_zero() && plan.target(&scope) != Some(rebuild.version.as_str()) {
+                        pending.reschedule(scope);
+                    } else {
+                        pending.retry(scope, at, rebuild);
                     }
                 }
             },
             _=wake.tick()=>{},
         }
+        pending.promote(Instant::now());
         let ready: Vec<_> = pending
+            .ready
             .iter()
-            .filter(|(scope, at)| **at <= Instant::now() && !running.contains(*scope))
+            .filter(|scope| !running.contains(*scope))
             .take(settings.concurrency.saturating_sub(jobs.len()))
-            .map(|(scope, _)| scope.clone())
+            .cloned()
             .collect();
         for scope in ready {
-            pending.remove(&scope);
-            if !owns(&scope, id, members) {
+            pending.ready.remove(&scope);
+            if !plan.owns(&scope) {
                 continue;
             }
+            let mut rebuild = pending.rebuilds.remove(&scope).unwrap_or_default();
             running.insert(scope.clone());
             let worker = activator.clone();
             let timeout = crate::environment_request::pause_response_timeout(
@@ -285,146 +407,48 @@ async fn run(
             );
             jobs.spawn(async move {
                 let deadline = adx_agent_core::transport::capped_deadline(None, timeout);
-                let result =
-                    match tokio::time::timeout(timeout, worker.reconcile_binding(&scope, deadline))
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err(Error::OutcomeUnknown(
-                            "reconciliation step timed out; inspect saved Env".into(),
-                        )),
-                    };
-                let retry_at = match &result {
+                let result = match tokio::time::timeout(
+                    timeout,
+                    worker.reconcile_step(&scope, deadline, &mut rebuild),
+                )
+                .await
+                {
+                    Ok(Ok(done)) => Ok(done),
+                    Ok(Err(ReconcileFailure::Store(StoreError::Corrupt(_)))) => {
+                        tracing::warn!(
+                            ?scope,
+                            "Skipping corrupt stored data during Binding reconciliation"
+                        );
+                        Ok(ReconcileStep::Complete)
+                    }
+                    Ok(Err(error)) => Err(error.into_agent()),
+                    Err(_) => Err(Error::OutcomeUnknown(
+                        "reconciliation step timed out; inspect saved Env".into(),
+                    )),
+                };
+                let now = Instant::now();
+                let retry_at = match result {
+                    Ok(ReconcileStep::Complete) => None,
+                    Ok(ReconcileStep::Continue) => {
+                        Some(rebuild.until.unwrap_or(now + Duration::from_secs(1)))
+                    }
                     Err(Error::CreationDeferred {
                         retry_after_unix_ms,
                     }) => Some(
-                        Instant::now()
-                            + Duration::from_millis(
-                                retry_after_unix_ms
-                                    .saturating_sub(adx_agent_core::unix_time_millis())
-                                    .min(RolloutProgress::MAX_REBUILD_BACKOFF_SECONDS * 1_000),
-                            ),
+                        now + Duration::from_millis(
+                            retry_after_unix_ms
+                                .saturating_sub(adx_agent_core::unix_time_millis())
+                                .min(MAX_CREATION_RETRY_DELAY_MS),
+                        ),
                     ),
-                    _ => None,
+                    Err(error) => {
+                        tracing::warn!(%error, ?scope, "Binding convergence waiting or blocked");
+                        (!matches!(error, Error::Invalid(_) | Error::Unsupported(_)))
+                            .then_some(now + Duration::from_secs(5))
+                    }
                 };
-                (scope, result, retry_at)
+                (scope, retry_at, rebuild)
             });
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use adx_agent_core::environment::*;
-    use adx_agent_store::{Index, Key, MemoryRepository, Record, Repository, Transaction};
-
-    #[derive(Default)]
-    struct ObservedRepository {
-        memory: MemoryRepository,
-        pages: std::sync::Mutex<Vec<Index>>,
-    }
-    #[async_trait::async_trait]
-    impl Repository for ObservedRepository {
-        async fn get(&self, key: &Key) -> adx_agent_store::Result<Option<Record>> {
-            self.memory.get(key).await
-        }
-        async fn commit(&self, tx: &Transaction) -> adx_agent_store::Result<bool> {
-            self.memory.commit(tx).await
-        }
-        async fn page(
-            &self,
-            index: &Index,
-            after: Option<&str>,
-            limit: usize,
-        ) -> adx_agent_store::Result<Vec<(String, Record)>> {
-            self.pages.lock().unwrap().push(index.clone());
-            self.memory.page(index, after, limit).await
-        }
-    }
-    struct UnusedEnvironment;
-    #[async_trait::async_trait]
-    impl Environment for UnusedEnvironment {
-        async fn get(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> std::result::Result<Option<EnvironmentObservation>, EnvironmentError> {
-            panic!("scanning must not query Platform")
-        }
-        async fn create(
-            &self,
-            _: &CreateEnvironment,
-        ) -> std::result::Result<EnvironmentObservation, EnvironmentError> {
-            panic!("scanning must not create an Env")
-        }
-        async fn delete(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> std::result::Result<EnvironmentObservation, EnvironmentError> {
-            panic!("scanning must not delete an Env")
-        }
-    }
-    #[test]
-    fn reconciliation_accepts_a_sixty_second_capture_budget() {
-        let mut settings = ReconcileSettings {
-            request_timeout_seconds: 60,
-            ..ReconcileSettings::default()
-        };
-        assert!(settings.validate().is_ok());
-        settings.request_timeout_seconds = 59;
-        assert!(settings.validate().is_err());
-    }
-
-    #[tokio::test]
-    async fn alias_scan_reads_only_the_matching_index() {
-        let repository = Arc::new(ObservedRepository::default());
-        let state = adx_agent_store::AgentState::new(repository.clone());
-        let draft=serde_json::from_value(serde_json::json!({"name":"agent","image":"app:1","isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":512}})).unwrap();
-        state.publish("tenant", &draft).await.unwrap();
-        for alias in ["production", "other"] {
-            state.put_alias(&serde_json::from_value(serde_json::json!({"tenant":"tenant","template":"agent","alias":alias,"seed":"stable","versions":[{"version":"1","weight":1}]})).unwrap(),None).await.unwrap();
-            state
-                .create_binding(Scope {
-                    tenant: "tenant".into(),
-                    template: "agent".into(),
-                    template_ref: TemplateRef::Alias(alias.into()),
-                    binding_id: "workspace".into(),
-                })
-                .await
-                .unwrap();
-        }
-        let activator = Activator::new(state, Arc::new(UnusedEnvironment));
-        let members = vec![ActivatorEndpoint {
-            id: "owner".into(),
-            url: "http://owner:8091".into(),
-        }];
-        let mut pending = BTreeMap::new();
-        scan(
-            &activator,
-            "owner",
-            &members,
-            &mut pending,
-            Some(("tenant", "agent", "production")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(
-            pending.keys().next().unwrap().template_ref,
-            TemplateRef::Alias("production".into())
-        );
-        let expected =
-            Index::bindings("tenant", "agent", &TemplateRef::Alias("production".into())).unwrap();
-        assert!(
-            repository
-                .pages
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|index| *index == expected),
-            "an alias event must not scan all bindings"
-        );
     }
 }

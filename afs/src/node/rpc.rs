@@ -34,6 +34,7 @@ use afs_metrics::{
 pub struct OwnerRpcMetrics {
     duration_seconds: HistogramVec,
     payload_bytes_total: IntCounterVec,
+    release_failures_total: IntCounterVec,
 }
 
 #[cfg(feature = "ownerfs")]
@@ -58,6 +59,14 @@ impl OwnerRpcMetrics {
                 ),
                 &["side", "direction", "plane"],
             )?;
+            let release_failures_total = IntCounterVec::new(
+                Opts::new(
+                    "afs_ownerfiles_release_failures_total",
+                    "OwnerFiles client closes that failed after all retries or the deadline.",
+                ),
+                &["method"],
+            )?;
+            register_collector(registry, &release_failures_total)?;
             register_collector(registry, &duration_seconds)?;
             register_collector(registry, &payload_bytes_total)?;
             for side in ["client", "server"] {
@@ -70,6 +79,7 @@ impl OwnerRpcMetrics {
             Ok(Self {
                 duration_seconds,
                 payload_bytes_total,
+                release_failures_total,
             })
         })
     }

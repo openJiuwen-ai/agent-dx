@@ -24,16 +24,22 @@ use tokio::{
 };
 use tower::service_fn;
 
+#[path = "upgrade_adxlet.rs"]
+pub mod upgrade_adxlet;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Status,
     Stop { mode: Option<ShutdownMode> },
+    ArtifactsGc { dry_run: bool },
 }
 
 impl Request {
     fn as_str(self) -> &'static str {
         match self {
             Self::Status => "status",
+            Self::ArtifactsGc { dry_run: false } => "artifacts gc",
+            Self::ArtifactsGc { dry_run: true } => "artifacts gc --dry-run",
             Self::Stop { mode: None } => "stop",
             Self::Stop {
                 mode: Some(ShutdownMode::Preserve),
@@ -47,6 +53,8 @@ impl Request {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "status" => Some(Self::Status),
+            "artifacts gc" => Some(Self::ArtifactsGc { dry_run: false }),
+            "artifacts gc --dry-run" => Some(Self::ArtifactsGc { dry_run: true }),
             "stop" => Some(Self::Stop { mode: None }),
             "stop preserve" => Some(Self::Stop {
                 mode: Some(ShutdownMode::Preserve),
@@ -105,14 +113,69 @@ struct ManagedService {
     capture: Option<crate::logging::Capture>,
     finished_log: Option<crate::logging::Status>,
     signal_target: SignalTarget,
+    restart_suppressed: bool,
+    generation: u64,
 }
+struct RunningProcess {
+    pid: u32,
+    executable: Option<File>,
+}
+
 impl ManagedService {
+    fn observed_pid(&self) -> Option<u32> {
+        let child = self.child.as_ref()?;
+        // SAFETY: siginfo_t is a C record with a valid zero representation.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: info is writable; WNOWAIT observes the owned child without reaping it.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        // SAFETY: waitid initialized the SIGCHLD record on success.
+        (result == 0 && unsafe { info.si_pid() } == 0).then(|| child.id())
+    }
+
+    fn running_process(&self) -> Option<RunningProcess> {
+        let pid = self.observed_pid()?;
+        Some(RunningProcess {
+            pid,
+            executable: crate::artifacts::running_file(&self.config.binary, pid).ok(),
+        })
+    }
+
+    fn new(config: Process) -> Self {
+        Self {
+            config,
+            child: None,
+            restarts: 0,
+            next_start: Instant::now(),
+            failed: false,
+            capture: None,
+            finished_log: None,
+            signal_target: SignalTarget::ProcessGroup,
+            restart_suppressed: false,
+            generation: 0,
+        }
+    }
     fn is_afs(&self) -> bool {
         matches!(self.config.role, Role::AfsMeta | Role::AfsNode)
     }
 
     fn start(&mut self, logs: &Path, policy: &crate::logging::Policy) -> Result<()> {
-        let mut command = Command::new(&self.config.binary);
+        self.start_binary(&self.config.binary.clone(), logs, policy)
+    }
+
+    fn start_binary(
+        &mut self,
+        binary: &Path,
+        logs: &Path,
+        policy: &crate::logging::Policy,
+    ) -> Result<()> {
+        let mut command = Command::new(binary);
         command
             .args(&self.config.args)
             .envs(&self.config.env)
@@ -136,6 +199,7 @@ impl ManagedService {
             None
         };
         self.child = Some(command.spawn()?);
+        self.generation = self.generation.wrapping_add(1);
         self.signal_target = SignalTarget::ProcessGroup;
         self.capture = capture;
         self.failed = false;
@@ -188,15 +252,14 @@ impl Drop for ManagedService {
     }
 }
 struct SupervisorGuard {
-    file: File,
+    file: std::sync::Arc<File>,
     socket: PathBuf,
 }
 impl Drop for SupervisorGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.socket);
-        // SAFETY: file owns this valid descriptor for the duration of the call; flock does not
-        // retain it. Unlock failure cannot be recovered while dropping the guard.
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        // Closing the last shared file releases flock. Background writers retain
+        // it even if their owning async operation is cancelled.
     }
 }
 fn acquire_lock(root: &Path) -> Result<SupervisorGuard> {
@@ -226,7 +289,10 @@ fn acquire_lock(root: &Path) -> Result<SupervisorGuard> {
         }
         fs::remove_file(&socket)?;
     }
-    Ok(SupervisorGuard { file, socket })
+    Ok(SupervisorGuard {
+        file: std::sync::Arc::new(file),
+        socket,
+    })
 }
 pub async fn request(root: &Path, request: Request, timeout: Duration) -> Result<Value> {
     tokio::time::timeout(timeout, async {
@@ -460,16 +526,89 @@ fn stopped_status(children: &[ManagedService]) -> Value {
         .collect::<Vec<_>>();
     json!({"ok": true, "services": services})
 }
+fn retention_roots(
+    upgrade: &upgrade_adxlet::Engine,
+    children: &[ManagedService],
+    state: &Path,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut roots = upgrade.gc_roots()?;
+    let cache = state.join("artifacts");
+    for service in children {
+        let running = service
+            .child
+            .as_ref()
+            .map(|child| fs::read_link(format!("/proc/{}/exe", child.id())))
+            .transpose()
+            .ok()?;
+        for binary in std::iter::once(service.config.binary.as_path()).chain(running.as_deref()) {
+            if let Ok(relative) = binary.strip_prefix(&cache) {
+                let sha = relative.components().next()?.as_os_str().to_str()?;
+                roots.insert(crate::artifacts::normalize_sha256(sha).ok()?);
+            }
+        }
+    }
+    Some(roots)
+}
+
 pub async fn run(deployment: Deployment) -> Result<()> {
+    run_with_pod_uid(deployment, std::env::var("ADX_POD_UID").ok()).await
+}
+
+pub(crate) async fn run_with_pod_uid(
+    deployment: Deployment,
+    pod_uid: Option<String>,
+) -> Result<()> {
     deployment.validate()?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let guard = acquire_lock(&deployment.state_dir)?;
     crate::config_cleanup::reclaim(&deployment.state_dir);
+    let instance = uuid::Uuid::new_v4().to_string();
+    let store = crate::artifacts::Store::new(&deployment.state_dir).with_lock(guard.file.clone());
+    let mut upgrade = upgrade_adxlet::Engine::new(
+        &deployment.state_dir,
+        &instance,
+        pod_uid.clone().unwrap_or_default(),
+        store.clone(),
+    )?;
+    let committed_adxlet = upgrade.committed_sha256().map(str::to_owned);
+    let logs = deployment.state_dir.join("logs");
+    fs::create_dir_all(&logs)?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let config_directory = deployment.state_dir.join(format!(
         "config-{timestamp}-{}",
         uuid::Uuid::new_v4().simple()
     ));
     let process_specs = deployment.render(&config_directory)?;
+    let process_specs = {
+        let path = deployment.artifacts_file.clone();
+        let store = store.clone();
+        let writer = store.writer();
+        let mut prepare = tokio::task::spawn_blocking(move || {
+            let _writer = writer;
+            crate::artifact_boot::prepare(
+                path.as_deref(),
+                &store,
+                process_specs,
+                committed_adxlet.as_deref(),
+            )
+        });
+        tokio::select! {
+            result = &mut prepare => result??,
+            _ = term.recv() => {
+                upgrade.cancel();
+                let _ = prepare.await;
+                crate::config_cleanup::remove(&config_directory);
+                return Ok(());
+            }
+            _ = interrupt.recv() => {
+                upgrade.cancel();
+                let _ = prepare.await;
+                crate::config_cleanup::remove(&config_directory);
+                return Ok(());
+            }
+        }
+    };
     // Validate the complete executable set before starting anything.
     for process in &process_specs {
         let metadata = fs::metadata(&process.binary)?;
@@ -483,22 +622,12 @@ pub async fn run(deployment: Deployment) -> Result<()> {
             fs::create_dir_all(config.data_dir)?;
         }
     }
-    let logs = deployment.state_dir.join("logs");
-    fs::create_dir_all(&logs)?;
+
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
     let mut children = Vec::new();
     for config in process_specs {
-        let mut service = ManagedService {
-            config,
-            child: None,
-            restarts: 0,
-            next_start: Instant::now(),
-            failed: false,
-            capture: None,
-            finished_log: None,
-            signal_target: SignalTarget::ProcessGroup,
-        };
+        let mut service = ManagedService::new(config);
         if let Err(error) = service.start(&logs, &deployment.logging) {
             service.failed = true;
             eprintln!("service {} spawn failed: {error}", service.config.id);
@@ -508,29 +637,94 @@ pub async fn run(deployment: Deployment) -> Result<()> {
         children.push(service);
     }
     let mut tick = tokio::time::interval(Duration::from_millis(50));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let (requests, mut incoming) = tokio::sync::mpsc::channel(32);
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let mut reader = BufReader::new(stream.take(128));
-                let mut request_line = String::new();
-                let read_result = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    reader.read_line(&mut request_line),
-                )
-                .await;
-                match read_result {
-                    Ok(Ok(0)) | Err(_) => continue,
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => return Err(error.into()),
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream.take(65536));
+                    let mut line = String::new();
+                    if matches!(tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await, Ok(Ok(size)) if size > 0 && size < 65536) {
+                        let _ = requests.send((line, reader.into_inner().into_inner())).await;
+                    }
+                });
+            }
+            Some((request_line, mut stream)) = incoming.recv() => {
+                if request_line.starts_with('{') {
+                    // Child operations stay in this loop; slow inspection and hashing do not.
+                    let mut response = match serde_json::from_str::<upgrade_adxlet::Request>(&request_line) {
+                        Ok(upgrade_adxlet::Request::Apply(args)) => {
+                            let result = if store.busy() && !upgrade.gc_busy() {
+                                Err(("Busy", "artifact writer active".to_owned()))
+                            } else {
+                                upgrade.apply(args.clone(), &mut children)
+                                    .map_err(|error| ("ApplyRejected", error.to_string()))
+                            };
+                            match result {
+                                Ok(view) => view,
+                                Err((code, message)) => {
+                                    let mut view = upgrade.failure(code, message);
+                                    view["task_id"] = json!(args.task_id);
+                                    view["attempt"] = json!(args.attempt);
+                                    view["target_sha256"] = json!(crate::artifacts::normalize_sha256(&args.sha256).ok());
+                                    view
+                                }
+                            }
+                        },
+                        Ok(upgrade_adxlet::Request::Query { task_id }) => upgrade.query(task_id.as_deref()),
+                        Err(_) => {
+                            upgrade.failure("InvalidRequest", "invalid adxlet upgrade request".into())
+                        }
+                    };
+                    let mut relay = false;
+                    let mut node = None;
+                    response["deployment_mode"] = json!(if children.iter().any(|service| service.config.role == Role::Relay) { "standalone" } else { "embedded" });
+                    for service in &children {
+                        if service.config.role == Role::Relay { relay = service.observed_pid().is_some(); }
+                        if service.config.role == Role::Adxlet {
+                            node = Some((service.config.binary.clone(), service.config.admin_socket.clone(), service.running_process()));
+                        }
+                    }
+                    tokio::spawn(async move {
+                        let response = upgrade_adxlet::observe(response, node, relay).await;
+                        let _ = stream.write_all(format!("{response}\n").as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                    continue;
                 }
 
                 let request = Request::parse(request_line.trim());
                 let response = match request {
-                    Some(Request::Status) => status(&children, deployment.shutdown_mode).await,
+                    Some(Request::Status) => {
+                        let mut response = status(&children, deployment.shutdown_mode).await;
+                        response["pod_uid"] = json!(pod_uid);
+                        response["supervisor_instance"] = json!(instance);
+                        response
+                    },
+                    Some(Request::ArtifactsGc { dry_run }) => {
+                        if upgrade.gc_busy() || store.busy() {
+                            json!({"ok":false,"error":{"code":"Busy","message":"upgrade or artifact writer active"}})
+                        } else {
+                            let roots = retention_roots(&upgrade, &children, &deployment.state_dir);
+                            let gc_store = store.clone();
+                            let writer = store.writer();
+                            tokio::spawn(async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    let _writer = writer;
+                                    gc_store.gc(roots, dry_run)
+                                }).await.unwrap_or_else(|_| crate::artifacts::GcResult::skipped(dry_run, "artifact GC worker failed"));
+                                let mut response = json!(result);
+                                response["ok"] = json!(true);
+                                let _ = stream.write_all(format!("{response}\n").as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            });
+                            continue;
+                        }
+                    },
                     Some(Request::Stop { mode }) => {
+                        upgrade.cancel();
                         let mode = mode.unwrap_or(deployment.shutdown_mode);
                         match stop(
                             &mut children,
@@ -540,6 +734,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                         .await
                         {
                             Ok(()) => {
+                                store.wait_idle().await;
                                 crate::config_cleanup::remove(&config_directory);
                                 let service_status = stopped_status(&children)
                                     .get("services")
@@ -563,7 +758,6 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 let should_exit = matches!(request, Some(Request::Stop { .. }))
                     && response.get("ok") == Some(&Value::Bool(true));
 
-                let mut stream = reader.into_inner().into_inner();
                 let _ = stream.write_all(&serde_json::to_vec(&response)?).await;
                 let _ = stream.shutdown().await;
                 if should_exit {
@@ -571,6 +765,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 }
             }
             _ = term.recv() => {
+                upgrade.cancel();
                 match stop(
                     &mut children,
                     Duration::from_secs(deployment.stop_timeout_seconds),
@@ -579,13 +774,15 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 .await
                 {
                     Ok(()) => {
+                        store.wait_idle().await;
                         crate::config_cleanup::remove(&config_directory);
                         return Ok(());
-                    }
+                    },
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
                 }
             }
             _ = interrupt.recv() => {
+                upgrade.cancel();
                 match stop(
                     &mut children,
                     Duration::from_secs(deployment.stop_timeout_seconds),
@@ -594,14 +791,17 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 .await
                 {
                     Ok(()) => {
+                        store.wait_idle().await;
                         crate::config_cleanup::remove(&config_directory);
                         return Ok(());
-                    }
+                    },
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
                 }
             }
             _ = tick.tick() => {
+                upgrade.tick(&mut children, &logs, &deployment.logging).await;
                 for service in &mut children {
+                    if service.restart_suppressed { continue; }
                     if let Some(child) = &mut service.child {
                         if let Some(status) = child.try_wait()? {
                             let failed_afs_exit = service.is_afs() && !status.success();

@@ -1628,6 +1628,122 @@ async fn shared_service_access_retries_only_unsent_generation_and_checks_tenant(
 }
 
 #[tokio::test]
+async fn agent_http_and_ws_short_circuit_relay_unavailable_without_retrying_activator() {
+    use adx_agent_api::request::RequestContext;
+    use adx_agent_core::{Protocol, Scope};
+    let store = Arc::new(RouteStore::new());
+    store.set_ready(true);
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let template = serde_json::from_value(serde_json::json!({"name":"demo","version":"1","image":"app:1","isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":512},"service":[{"protocol":"ws","port":8080},{"protocol":"http","port":8080}]})).unwrap();
+    state
+        .publish("tenant", &adx_agent_core::TemplateDraft::from(&template))
+        .await
+        .unwrap();
+    let backend = Arc::new(Backend::default());
+    let managed = Arc::new(adx_agent_api::managed::ManagedService::new(Arc::new(
+        remote_control(adx_activator::Activator::new(
+            state.clone(),
+            backend.clone(),
+        ))
+        .await,
+    )));
+    let api = Arc::new(AgentApi {
+        managed: managed.clone(),
+        request_timeout: std::time::Duration::from_secs(2),
+    });
+    let pool = H2PoolConfig::default();
+    let gateway = Arc::new(
+        Ingress::new(
+            Arc::new(IngressRouteResolver::new(store.clone())),
+            DataPlaneL4Connector::new(pool),
+            IngressAuthenticator::with_verifier(Arc::new(Identity)),
+            50090,
+            8765,
+            "127.0.0.1:1",
+            vec![],
+        )
+        .with_extension(Arc::new(AgentExtension::new(api))),
+    );
+    let access = AgentV2Access::new(managed);
+    let scope = Scope {
+        tenant: "tenant".into(),
+        template: "demo".into(),
+        template_ref: adx_agent_core::TemplateRef::Version("1".into()),
+        binding_id: "binding".into(),
+    };
+    let selector = ServiceSelector {
+        protocol: Protocol::Ws,
+        port: None,
+    };
+    let selection = access
+        .select(
+            Arc::new(RequestContext::new(std::time::Duration::from_secs(2))),
+            scope.clone(),
+            selector,
+        )
+        .await
+        .unwrap();
+    let binding = state.binding(&scope).await.unwrap().unwrap();
+    // Bind an unused local port and immediately drop it so Relay CONNECT gets ECONNREFUSED.
+    let dead_relay = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    store.put(
+        serde_json::from_value(serde_json::json!({
+            "instanceID": binding.current.environment_id,
+            "instanceStatus": {"code": 3},
+            "tenantID": "tenant",
+            "environmentID": "runtime",
+            "environmentIP": "127.0.0.1",
+            "nodeProxyAddress": dead_relay.to_string(),
+        }))
+        .unwrap(),
+    );
+
+    // 1. Agent WS / shared service access must short-circuit RelayUnavailable without retrying Activator.
+    let before_ws = backend.1.load(Ordering::SeqCst);
+    let ws_err = access
+        .connect_service(&gateway, selection)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        &ws_err,
+        ServiceAccessError::Ingress(IngressOpenError::Connect(err))
+            if data_plane_gateway::ingress::pool::is_relay_unavailable(err)
+    ));
+    assert_eq!(
+        backend.1.load(Ordering::SeqCst),
+        before_ws,
+        "Agent WS RelayUnavailable must not trigger Activator retry or wake"
+    );
+
+    // 2. Agent HTTP path must return 503 directly without calling api.retry_data().
+    let (mut sender, serving, client) = connection(gateway, IngressSecurity::Tls).await;
+    let before_http = backend.1.load(Ordering::SeqCst);
+    let http_req = Request::builder()
+        .method("GET")
+        .uri("/agent/http/ping?target=urn:adx:template:demo:1&port=8080")
+        .header("x-adx-binding-id", "binding")
+        .header("x-trace-id", "trace-relay-unavailable-http")
+        .header("x-adx-auth", "Bearer tenant")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(http_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        backend.1.load(Ordering::SeqCst),
+        before_http,
+        "Agent HTTP RelayUnavailable must not re-select via Activator or wake"
+    );
+    drop(sender);
+    serving.abort();
+    client.abort();
+}
+
+#[tokio::test]
 async fn managed_ws_consumes_parameters_only_for_the_first_activation() {
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let activator = Arc::new(adx_activator::Activator::new(
@@ -1829,7 +1945,9 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
     assert_eq!(first.version, "1");
     assert_eq!(second.version, "2");
     let alias = |version: &str| AliasUpdate {
+        rules_omitted: false,
         config: AliasConfig {
+            rules: Vec::new(),
             tenant: "tenant".into(),
             template: "versions".into(),
             alias: "live".into(),
@@ -2023,6 +2141,7 @@ async fn shared_alias_uses_session_only_when_requested() {
     .unwrap();
     state.publish("tenant", &draft).await.unwrap();
     let update: AliasUpdate = serde_json::from_value(serde_json::json!({
+        "rules_omitted": true,
         "config":{"tenant":"tenant","template":"chat","alias":"stable","seed":"seed",
                   "versions":[{"version":"1","weight":1}]},
         "operation_id":"enable",
@@ -2174,6 +2293,18 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
     assert_eq!(response.status(), StatusCode::OK);
     json(response).await;
     let path = "/api/agent/v2/templates/agent/aliases/production";
+    let response = client
+        .send_request(request(
+            "GET",
+            &format!("{path}/bindings"),
+            "tenant",
+            "trace",
+            serde_json::Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    response.collect().await.unwrap();
     let mut put = async |token: &str, body, expected| {
         let response = client
             .send_request(request("PUT", path, token, "trace", body))
@@ -2183,6 +2314,10 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
         response
     };
     let body = serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":1}]});
+    let mut invalid = body.clone();
+    invalid["rules"] = serde_json::json!([{"pattern":"^(alice|alice)$","version":"1"}]);
+    let response = put("tenant", invalid, StatusCode::BAD_REQUEST).await;
+    response.collect().await.unwrap();
     let response = put("invalid", body.clone(), StatusCode::UNAUTHORIZED).await;
     response.collect().await.unwrap();
     assert!(state
@@ -2217,6 +2352,68 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
             .versions[0]
             .weight,
         3
+    );
+    let (revision, _) = state
+        .alias("tenant", "agent", "production")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut update = serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":3}],
+        "expected_revision":revision.as_str(),"rules":[{"pattern":"^alice$","version":"1"}]});
+    let response = client
+        .send_request(request("PUT", path, "tenant", "trace", update.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = json(response).await;
+    assert_eq!(saved["effective_buckets"]["1"], 1000);
+    update["expected_revision"] = saved["alias"]["revision"].clone();
+    update.as_object_mut().unwrap().remove("rules");
+    let response = client
+        .send_request(request("PUT", path, "tenant", "trace", update.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    json(response).await;
+    state
+        .create_binding(adx_agent_core::Scope {
+            tenant: "tenant".into(),
+            template: "agent".into(),
+            template_ref: adx_agent_core::TemplateRef::Alias("production".into()),
+            binding_id: "alice".into(),
+        })
+        .await
+        .unwrap();
+    for (suffix, field) in [("/bindings/alice", "rollout"), ("/bindings", "rollouts")] {
+        let response = client
+            .send_request(request(
+                "GET",
+                &format!("{path}{suffix}"),
+                "tenant",
+                "trace",
+                serde_json::Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let view = json(response).await;
+        let decision = if field == "rollouts" {
+            &view[field][0]
+        } else {
+            &view[field]
+        };
+        assert_eq!(decision["matched_rule"], 1);
+        assert_eq!(decision["target_version"], "1");
+    }
+    update["rules"] = serde_json::json!([]);
+    let response = client
+        .send_request(request("PUT", path, "tenant", "trace", update))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json(response).await["alias"]["config"]["rules"],
+        serde_json::json!([])
     );
     serving.abort();
     connection.abort();

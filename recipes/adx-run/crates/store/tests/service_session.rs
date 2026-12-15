@@ -46,6 +46,7 @@ async fn apply_pool(
 ) -> adx_agent_core::activator::AliasSnapshot {
     state
         .update_alias(&AliasUpdate {
+            rules_omitted: false,
             config: pool.config,
             service_pool: Some(pool.policy),
             expected_revision: Some(pool.alias_revision),
@@ -80,6 +81,7 @@ async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
         state.publish(tenant, &draft).await.unwrap();
     }
     let update: AliasUpdate = serde_json::from_value(json!({
+        "rules_omitted": true,
         "config": {
             "tenant": tenant, "template": "chat", "alias": alias,
             "seed": "seed", "versions": [{"version":"1","weight":1}]
@@ -625,6 +627,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     config.policy.max_replicas = 6;
     let alias = a
         .update_alias(&AliasUpdate {
+            rules_omitted: false,
             config: config.config.clone(),
             service_pool: Some(config.policy),
             expected_revision: None,

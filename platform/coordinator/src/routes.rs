@@ -388,8 +388,7 @@ impl RoutePublisher {
             let changed = view.nodes.get(&id).is_none_or(|previous| {
                 previous.address != node.address
                     || previous.proxy_address != node.proxy_address
-                    || previous.session.as_ref().map(|session| session.routable)
-                        != node.session.as_ref().map(|session| session.routable)
+                    || previous.serves_existing_routes() != node.serves_existing_routes()
             });
             view.nodes.insert(id.clone(), node.clone());
             if !changed {
@@ -683,7 +682,7 @@ fn published_route(
                 .is_none_or(|execution| {
                     !execution.released && execution.runtime_id == record.runtime.id
                 })
-            && node.session.as_ref().is_none_or(|session| session.routable)
+            && node.serves_existing_routes()
     }) else {
         return Ok(None);
     };

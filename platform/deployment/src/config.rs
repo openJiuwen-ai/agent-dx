@@ -205,6 +205,8 @@ pub struct Deployment {
     pub with_afs: bool,
     pub package_dir: PathBuf,
     pub state_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_file: Option<PathBuf>,
     pub redis_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redis_password_env: Option<String>,
@@ -304,6 +306,8 @@ struct ProfileDeployment {
     package_dir: Option<PathBuf>,
     #[serde(default)]
     state_dir: Option<PathBuf>,
+    #[serde(default)]
+    artifacts_file: Option<PathBuf>,
     #[serde(default)]
     redis_url: Option<String>,
     #[serde(default)]
@@ -480,7 +484,7 @@ impl Deployment {
         let bytes = fs::read(path)?;
         let mut value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
-        expand_environment(&mut value)?;
+        map_string_values(&mut value, expand_environment_string)?;
         let mut deployment = if value.get("profile").is_some() {
             let profile: ProfileDeployment = serde_json::from_value(value)
                 .map_err(|error| format!("invalid profile configuration: {error}"))?;
@@ -540,8 +544,11 @@ impl Deployment {
         Ok(deployment)
     }
 
+    /// Serialize resolved configuration with literal dollar signs preserved on reload.
     pub fn effective_yaml(&self) -> Result<String> {
-        serde_saphyr::to_string(self)
+        let mut value = serde_json::to_value(self)?;
+        map_string_values(&mut value, |text| Ok(text.replace('$', "$$")))?;
+        serde_saphyr::to_string(&value)
             .map_err(|error| format!("cannot serialize effective deployment: {error}").into())
     }
 
@@ -619,6 +626,10 @@ impl Deployment {
         if self.schema_version != 1
             || !self.package_dir.is_absolute()
             || !self.state_dir.is_absolute()
+            || self
+                .artifacts_file
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
             || self.namespace.is_empty()
             || self.namespace.len() > 128
             || !self
@@ -1060,6 +1071,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
         .map_err(|error| format!("invalid built-in deployment profile: {error}"))?;
     deployment.schema_version = input.schema_version;
     deployment.with_afs = input.with_afs;
+    deployment.artifacts_file = input.artifacts_file;
     if let Some(value) = input.package_dir {
         deployment.package_dir = value;
     }
@@ -1256,17 +1268,17 @@ fn merge_value(target: &mut Value, patch: Value) {
     }
 }
 
-fn expand_environment(value: &mut Value) -> Result<()> {
+fn map_string_values(value: &mut Value, transform: fn(&str) -> Result<String>) -> Result<()> {
     match value {
-        Value::String(text) => *text = expand_environment_string(text)?,
+        Value::String(text) => *text = transform(text)?,
         Value::Array(values) => {
             for value in values {
-                expand_environment(value)?;
+                map_string_values(value, transform)?;
             }
         }
         Value::Object(values) => {
             for value in values.values_mut() {
-                expand_environment(value)?;
+                map_string_values(value, transform)?;
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}

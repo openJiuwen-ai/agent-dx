@@ -253,12 +253,12 @@ class AdxRunHelmChartTests(unittest.TestCase):
             self.assertEqual(collisions, set(), f"collision under core mode={mode}: {collisions}")
 
     def test_run_sandbox_network_compiles_egress_isolation_and_enforces_limit(self):
-        docs = _render_run(["sandbox_network.enabled=true"])
+        docs = _render_run(["sandbox_network.enabled=true", "sandbox_network.priorities.template=175"])
         act_cm = next(
             d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-run-activator-")
         )
         act_cfg = json.loads(act_cm["data"]["activator.json"])
-        self.assertIn("egress_isolation", act_cfg)
+        self.assertEqual(act_cfg["egress_isolation"]["template_priority"], 175)
 
         too_many = [f"10.20.{i // 256}.{i % 256}/32" for i in range(60)]
         res = _helm([
@@ -273,6 +273,32 @@ class AdxRunHelmChartTests(unittest.TestCase):
             "sandbox_network.internal_cidrs={" + ",".join(too_many) + "}",
         ])
         self.assertNotEqual(res.returncode, 0)
+
+    def test_default_priorities_preserve_template_exceptions_and_platform_isolation(self):
+        docs = _render_run([
+            "sandbox_network.enabled=true",
+            "sandbox_network.public_egress=true",
+            "sandbox_network.internal_cidrs={192.168.0.0/16}",
+            "sandbox_network.egress_allow[0].cidr=10.233.16.1/32",
+            "sandbox_network.egress_allow[0].protocol=udp",
+            "sandbox_network.egress_allow[0].ports.first=53",
+            "sandbox_network.egress_allow[0].ports.last=53",
+        ])
+        config_map = next(doc for doc in docs if "activator.json" in doc.get("data", {}))
+        isolation = json.loads(config_map["data"]["activator.json"])["egress_isolation"]
+
+        self.assertEqual(isolation["template_priority"], 200)
+        self.assertEqual(
+            {rule["cidr"]: rule["priority"] for rule in isolation["egress"]["allow"]},
+            {"0.0.0.0/0": 50, "10.233.16.1/32": 400},
+        )
+        denied = {rule["cidr"]: rule["priority"] for rule in isolation["egress"]["deny"]}
+        self.assertEqual(denied["10.233.16.0/20"], 300)
+        self.assertEqual(denied["10.0.0.0/8"], 100)
+        self.assertEqual(
+            [rule["priority"] for rule in isolation["egress"]["deny"] if rule["cidr"] == "192.168.0.0/16"],
+            [300],
+        )
 
     def test_run_network_mode_renders_http_without_core_certificates(self):
         docs = _render_run(["core.internal_security=network", "core.unauthenticated_tenant=demo"])

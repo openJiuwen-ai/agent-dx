@@ -374,14 +374,12 @@ pub trait Environment: Send + Sync {
         ))
     }
 
-    /// Pause using a caller-persisted attempt. Replay the same attempt and arguments
-    /// while its outcome is unknown.
-    async fn pause_attempt(
+    /// Replay the same candidate pause operation and arguments while its outcome is unknown.
+    async fn pause_candidate(
         &self,
         tenant: &str,
         id: &str,
         timeout_seconds: u64,
-        _attempt: u8,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
         self.pause(tenant, id, timeout_seconds).await
     }
