@@ -65,6 +65,13 @@ sandbox_network:
   internal_cidrs: []
   public_egress: false
   egress_allow: []
+  priorities:
+    platform_allow: 400
+    sandbox_deny: 300
+    internal_deny: 300
+    template: 200
+    reserved_deny: 100
+    public_allow: 50
 
 kubernetes_scheduling:
   node_names: []
