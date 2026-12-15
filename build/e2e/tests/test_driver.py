@@ -37,8 +37,13 @@ class AcceptanceGateTests(unittest.TestCase):
             self.assertEqual(checks, ['create-identities'])
 
     def test_all_nodes_exist_before_configuration_resolves_peer_addresses(self):
+        for case, runsc_node in [('execd-bind', 1), ('runtime-affinity', 2), ('sdk', None)]:
+            with self.subTest(case=case):
+                self.check_node_setup(case, runsc_node)
+
+    def check_node_setup(self, case, runsc_node):
         with tempfile.TemporaryDirectory() as directory:
-            run = driver.Run(Path(directory), selected_case='execd-bind')
+            run = driver.Run(Path(directory), selected_case=case)
             created = []
 
             def docker(*args, **_kwargs):
@@ -48,7 +53,7 @@ class AcceptanceGateTests(unittest.TestCase):
                     return json.dumps({'Architecture': 'aarch64'})
                 if args[0] == 'run':
                     created.append(args[args.index('--name') + 1])
-                    self.assertEqual('/tmp/adx-e2e/sandboxd/root:size=512m' in args, len(created) == 1)
+                    self.assertEqual('/tmp/adx-e2e/sandboxd/root:size=512m' in args, len(created) == runsc_node)
                 return ''
 
             def execute(_node, *args, **_kwargs):
