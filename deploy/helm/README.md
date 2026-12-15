@@ -27,8 +27,10 @@ as root when building the node image. Keep the installed `/opt/adx/runtime/init`
 set `execd_bind_sha256` to the installed Execd digest and `runtime_payload_path`
 to `/opt/adx/runtime/<split-image-sha256>.erofs`. Both default and custom roots
 use the separate init. An empty digest keeps the full EROFS profile.
-Historical restore requires `/opt/adx/runtime/execd-history.json` and a writable
-node-private Execd directory visible to both daemons at the same path.
+To enable historical restore, set `node.execd_cache_bytes` to a positive byte
+budget (for example, `536870912` for 512 MiB). Omit it or set it to zero to
+disable archiving and downloading. Both daemons must see the node-private
+Execd directory at the same path and adxlet must be able to write there.
 See [recovery and rollback](../../docs/deployment/runtime-environment.md).
 
 Start with the [minimal values](examples/minimal/values.yaml) and replace the image and EROFS placeholders before installation. This example uses local sandbox storage. For SFS, set `node.sfs.enabled: true` and provide `sfs.server` and `sfs.export_path` for your environment. Coordinator's default `sfs` domain assigns tenant storage under `<release-namespace>/workspaces`. In API Key mode, use the bootstrap admin credential (`admin-key`) through the API Server management Service to create tenant keys with [adxadmin](../../docs/deployment/adxadmin.md).

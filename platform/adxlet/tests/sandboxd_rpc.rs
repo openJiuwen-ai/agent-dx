@@ -2524,6 +2524,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
     let server = Server::default();
     let (adapter, _harness) = connect_config(server.clone(), config).await;
     let labels = adapter.recovery_labels();
+    assert!(!labels.contains_key("ADX_RECOVERY_EXECD_HISTORY"));
     assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
     assert!(labels.contains_key("ADX_RECOVERY_ROOTFS_SHA256"));
     let profile = adapter.recovery_profile(&environment).unwrap();
@@ -2598,6 +2599,7 @@ async fn historical_execd_is_restore_only_and_recapture_measures_a() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
     }
     let config = Config {
+        execd_cache_bytes: 512 * 1024 * 1024,
         runtime_profile: Some(serde_json::from_value(serde_json::json!({
             "rootfs":{"runtime_class":"runsc","type":"local","path":rootfs},
             "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
@@ -2610,6 +2612,10 @@ async fn historical_execd_is_restore_only_and_recapture_measures_a() {
     current.runtime_profile = config.runtime_profile.clone();
     let server = Server::default();
     let (adapter, _harness) = connect_config(server.clone(), config).await;
+    assert_eq!(
+        adapter.recovery_labels()["ADX_RECOVERY_EXECD_HISTORY"],
+        root.to_str().unwrap()
+    );
     let mut old = current.clone();
     old.runtime_profile.as_mut().unwrap().bootstrap.root = history.display().to_string();
     assert_eq!(adapter.recovery_labels()["ADX_RECOVERY_EXECD_SHA256"], b);

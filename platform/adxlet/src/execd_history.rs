@@ -1,10 +1,6 @@
 //! Deployment-owned Execd trees. A checkpoint can select a digest, never a host path.
 use crate::sandboxd::recovery;
-use adx_checkpoint_storage::{
-    cache::usage,
-    execd::{Config, MAX_ELF},
-    CheckpointAccess,
-};
+use adx_checkpoint_storage::{cache::usage, execd::MAX_ELF, CheckpointAccess};
 use adx_core::{runtime_profile::Bootstrap, Error, Result};
 use futures_util::future::{BoxFuture, FutureExt, WeakShared};
 use hashlink::LinkedHashMap;
@@ -44,7 +40,7 @@ type Flights = Mutex<BTreeMap<(String, String, bool), Flight>>;
 pub struct History {
     root: PathBuf,
     current: Bootstrap,
-    config: Config,
+    cache_bytes: u64,
     flights: Flights,
     slots: Semaphore,
     #[cfg(test)]
@@ -187,7 +183,10 @@ fn inventory(root: &Path, current: &str) -> Result<Cache> {
         trusted(&entry.path(), true)?;
         let elf = entry.path().join("usr/local/bin/adx-execd");
         let info = trusted(&elf, false)?;
-        let owned = read_file(&marker(root, id), 128).is_ok_and(|s| s == file_id(&info).as_bytes());
+        let path = marker(root, id);
+        let identity = file_id(&info);
+        let owned = trusted(&path, false).is_ok_and(|m| m.len() == identity.len() as u64)
+            && fs::read(path).is_ok_and(|s| s == identity.as_bytes());
         entries.insert(
             id.into(),
             Entry {
@@ -224,35 +223,19 @@ fn trusted(path: &Path, dir: bool) -> Result<fs::Metadata> {
     Ok(m)
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    trusted(path, false)?;
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(io)?
-        .take((limit + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(io)?;
-    if bytes.len() > limit {
-        return Err(invalid());
-    }
-    Ok(bytes)
-}
-
 impl History {
-    pub(crate) fn open(bind: &Bootstrap) -> Result<Option<Arc<Self>>> {
-        let root = bind.runtime_dir().ok_or_else(invalid)?;
-        let path = root.join("execd-history.json");
-        if !path.try_exists().map_err(io)? {
+    pub(crate) fn open(bind: &Bootstrap, cache_bytes: u64) -> Result<Option<Arc<Self>>> {
+        if cache_bytes == 0 {
             return Ok(None);
         }
+        let root = bind.runtime_dir().ok_or_else(invalid)?;
         trusted(root, true)?;
         trusted(&root.join("execd"), true)?;
-        let config = Config::parse(&read_file(&path, 65536)?)?;
         let digest = bind.execd_digest().ok_or_else(invalid)?;
         Ok(Some(Arc::new(Self {
             root: root.to_owned(),
             current: bind.clone(),
-            config,
+            cache_bytes,
             flights: Mutex::default(),
             slots: Semaphore::new(2),
             #[cfg(test)]
@@ -468,10 +451,10 @@ impl History {
             .await
             .map_err(io)??;
         if restore {
-            let data = store.read(&self.config, digest).await?;
+            let data = store.read(digest).await?;
             let history = self.clone();
             let key = digest.to_owned();
-            let budget = self.config.cache_bytes;
+            let budget = self.cache_bytes;
             let installed = tokio::task::spawn_blocking(move || {
                 let _pin = pin;
                 cache_install(&history.root, &history.cache, budget, &key, &data)
@@ -485,7 +468,7 @@ impl History {
         } else {
             let elf = Path::new(&bind.root).join("usr/local/bin/adx-execd");
             let size = tokio::fs::metadata(&elf).await.map_err(io)?.len() as usize;
-            if store.present(&self.config, digest, size).await? {
+            if store.present(digest, size).await? {
                 return Ok(None);
             }
             let bind = bind.clone();
@@ -503,7 +486,7 @@ impl History {
             })
             .await
             .map_err(io)??;
-            store.create(&self.config, digest, bytes).await?;
+            store.create(digest, bytes).await?;
             Ok(Some(VerifiedTree {
                 digest: digest.into(),
                 identity,
@@ -627,9 +610,9 @@ mod tests {
         };
         let a = fixture("A");
         let digest = a.execd_digest().unwrap();
-        let source = History::open(&a).unwrap().unwrap();
+        let source = History::open(&a, 1).unwrap().unwrap();
         let b = fixture("B");
-        let target = History::open(&b).unwrap().unwrap();
+        let target = History::open(&b, MAX_ELF as u64).unwrap().unwrap();
         let cold = target.bind(digest).unwrap();
         assert!(target.validate(&a).is_err());
         let backend = |scope: &str| -> Arc<dyn CheckpointAccess> {
@@ -658,6 +641,8 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        let small = History::open(&b, 1).unwrap().unwrap();
+        assert!(small.prepare(Some(&store), &cold, true).await.is_err());
         assert!(!Path::new(&cold.root).exists());
         let results = futures_util::future::join_all(
             (0..100).map(|_| target.prepare(Some(&store), &cold, true)),
@@ -703,7 +688,9 @@ mod tests {
         );
         let second = backend("other");
         target.prepare(Some(&second), &cold, false).await.unwrap();
-        let c = History::open(&fixture("C")).unwrap().unwrap();
+        let c = History::open(&fixture("C"), MAX_ELF as u64)
+            .unwrap()
+            .unwrap();
         let next = c.bind(digest).unwrap();
         // Cancel the caller that started the download while another is waiting.
         let mut leader = Box::pin(c.prepare(Some(&second), &next, true));
@@ -726,16 +713,13 @@ mod tests {
         // Under pressure the active pin and local recovery each independently
         // prohibit eviction. Once neither applies, an idle download is reusable space.
         let key = b.execd_digest().unwrap();
-        let data = store
-            .execd_store()
-            .unwrap()
-            .read(&source.config, digest)
-            .await
-            .unwrap();
+        let data = store.execd_store().unwrap().read(digest).await.unwrap();
         let size = data.len() as u64;
         let budget = size.max(fs::metadata(root.join("B.elf")).unwrap().len());
         // Restart must account for an earlier download before admitting new bytes.
-        let restarted = History::open(&fixture("C")).unwrap().unwrap();
+        let restarted = History::open(&fixture("C"), MAX_ELF as u64)
+            .unwrap()
+            .unwrap();
         assert!(cache_install(&restarted.root, &restarted.cache, budget, key, &data).is_err());
         restarted.inventory_ready();
         let previous = restarted.cache.lock().unwrap();

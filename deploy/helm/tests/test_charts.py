@@ -180,6 +180,7 @@ class CoreHelmChartTests(unittest.TestCase):
                           [service["role"] for service in deployment["services"]]),
                          ("${POD_NAME}", "standalone", ["adxlet", "relay"]))
         self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
+        self.assertNotIn("execd_cache_bytes", deployment["services"][0]["config"])
         self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
         self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
         namespace = {"__name__": "node_start"}
@@ -219,6 +220,7 @@ class CoreHelmChartTests(unittest.TestCase):
         core = _by_kind_name(_render_core(extra=[
             f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
             "node.max_concurrent_checkpoints=4",
+            "node.execd_cache_bytes=536870912",
         ]))
         pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
         bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
@@ -227,6 +229,7 @@ class CoreHelmChartTests(unittest.TestCase):
         node_config = deployment["services"][0]["config"]
         self.assertEqual(node_config["checkpoint_runtime_binaries"], {"runsc": runsc_path})
         self.assertEqual(node_config["max_concurrent_checkpoints"], 4)
+        self.assertEqual(node_config["execd_cache_bytes"], 536870912)
         sandboxd = tomllib.loads(files["config.toml"])
         self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], runsc_path)
 

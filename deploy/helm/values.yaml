@@ -94,6 +94,7 @@ node:
     - lookupcache=pos
     mount_path: /mnt/sfs
     enabled: true
+  # execd_cache_bytes: 536870912  # Enable historical Execd for runsc bind (512 MiB per node).
   checkpoint_storage:
     enabled: false
 

@@ -295,18 +295,11 @@ async fn upgrade_pause_waits_for_stream_cancellation_before_preparing() {
     *backend.suspend_keeps_streams.lock().unwrap() = true;
     backend.proxy_activity.lock().unwrap().1 = 1;
     let mut pausing = Box::pin(handle.pause(request));
-    assert_pending(&mut pausing).await;
-    for _ in 0..100 {
-        if backend
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| event == "suspend")
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
+    // With zero grace, the first stream check follows suspension. Capture
+    // preparation runs on a blocking worker, so yielding cannot synchronize it.
+    tokio::select! {
+        () = backend.proxy_activity_observed.notified() => {}
+        _ = &mut pausing => panic!("pause completed before checking active streams"),
     }
     assert!(backend
         .events

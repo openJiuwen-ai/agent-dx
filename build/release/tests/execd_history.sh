@@ -20,7 +20,6 @@ for id in A B C; do
  mkdir -p "$id/execd/$digest/usr/local/bin"
  printf '%s %s\n' "$id" "$digest"
  printf %s "$digest" > "$id/digest"
- echo '{"domain":"ci"}' > "$id/execd-history.json"
  cp "$id.elf" "$id/execd/$digest/usr/local/bin/adx-execd"
  chmod -R 555 "$id/execd/$digest"
 done

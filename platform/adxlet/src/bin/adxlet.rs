@@ -95,6 +95,8 @@ struct Config {
     #[serde(default)]
     checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,
     #[serde(default)]
+    execd_cache_bytes: u64,
+    #[serde(default)]
     execd_command: Vec<String>,
     #[serde(default)]
     execd_env: HashMap<String, String>,
@@ -410,6 +412,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_config = RuntimeConfig {
         runtime_profile: config.runtime_profile,
         checkpoint_runtime_binaries: config.checkpoint_runtime_binaries,
+        execd_cache_bytes: config.execd_cache_bytes,
         command: config.execd_command,
         env,
         cwd: "/".into(),
@@ -973,6 +976,23 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test]
+    fn execd_history_requires_a_node_budget() {
+        let mut node: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node.json"
+        )))
+        .unwrap();
+        let budget = |value| {
+            serde_json::from_value::<Config>(value)
+                .unwrap()
+                .execd_cache_bytes
+        };
+        assert_eq!(budget(node.clone()), 0);
+        node["execd_cache_bytes"] = 536_870_912.into();
+        assert_eq!(budget(node), 536_870_912);
     }
 
     #[test]

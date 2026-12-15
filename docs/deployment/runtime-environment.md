@@ -101,17 +101,19 @@ runtime_profile:
 
 #### 历史归档与恢复
 
-在需要跨版本恢复的节点上创建 `/opt/adx/runtime/execd-history.json`。配置仅接受 `domain` 和可选的 `cache_bytes`。同一恢复池使用相同的 `domain`。文件和上级目录由 root 管理，组和其他用户无写权限。adxlet 需要写入 `runtime/execd`，sandboxd 从同一绝对路径读取。每个节点仅允许一个管理进程写入。
+在需要跨版本恢复的 runsc bind 节点上，将 `execd_cache_bytes` 加入 adxlet 服务的 `config`（Helm 对应 `node.execd_cache_bytes`）。正整数表示本节点的历史版本缓存预算，单位为字节。下例为 512 MiB。省略或设为 0 时不归档、不下载，也不向调度器声明历史版本恢复能力。节点可以使用不同的预算。
 
-```json
-{"domain": "pool1", "cache_bytes": 536870912}
+```yaml
+execd_cache_bytes: 536870912
 ```
 
-- 发布和新建均不上传。Pause、工作负载 checkpoint、普通及黄金快照在 Prepare 前使用快照后端和 scope。Local 保留本地树。共享存储按 `_execd/v2/<domain>/linux/<arch>/sha256/<ELF摘要>/artifact` 查找原始 ELF。命中只查长度，明确缺失才创建。S3 需要固定 endpoint 和条件创建，共享文件系统需要硬链接和目录同步。并发冲突时回读核验，失败终止本次捕获。远端制品长期保留。
+启用后，adxlet 需要写入 `runtime/execd`，sandboxd 从同一绝对路径读取。目录由 root 管理，组和其他用户无写权限。每个节点仅允许一个管理进程写入。同一快照后端和存储前缀内的节点共享制品。需要隔离时使用不同的存储前缀或根目录。
+
+- 发布和新建均不上传。Pause、工作负载 checkpoint、普通及黄金快照在 Prepare 前使用快照后端和 scope。Local 保留本地树。共享存储按 `_execd/v2/linux/<arch>/sha256/<ELF摘要>/artifact` 查找原始 ELF。命中只查长度，明确缺失才创建。S3 需要固定 endpoint 和条件创建，共享文件系统需要硬链接和目录同步。并发冲突时回读核验，失败终止本次捕获。远端制品长期保留。
 - 平台记录实测的 `ADX_RECOVERY_EXECD_BIND` 和 `ADX_RECOVERY_EXECD_SHA256`。按可信快照摘要校验下载内容，可发现等长损坏。跨节点还要求 runsc 摘要和存储范围匹配。默认根核对 EROFS 路径和摘要，自定义根需要不可变 OCI 引用。计划迁移只支持默认本地根。
 - 目标节点缺少指定版本时，先下载并校验，再提交归属。准备回执绑定节点会话、环境和代次，有效期 60 秒。同一节点合并相同 scope、摘要和操作的在途请求。每节点最多两个并发归档或取件任务，单个 ELF 上限 128 MiB。
-- 缓存预算默认 512 MiB。超限时优先回收本节点下载且空闲至少 60 秒的历史版本，尝试降至预算的 80%。部署树、在用版本、本地快照依赖及状态未确认的目录保留。空间不足时拒绝准备。
-- 退池前在空缓存验证两代恢复。早期试验版的带签名头对象无法直接用于 v2，旧快照仍需能提供原版本的节点。隔离 Linux 容器的冷恢复和再拍测试见 [execd_history.sh](../../build/release/tests/execd_history.sh)。
+- 超出本节点缓存预算时优先回收本节点下载且空闲至少 60 秒的历史版本，尝试降至预算的 80%。部署树、在用版本、本地快照依赖及状态未确认的目录保留。空间不足时拒绝准备。
+- 退池前在空缓存验证两代恢复。早期试验版的带签名头对象和路径含旧 `domain` 的归档不会自动迁移，旧快照需保留能提供原版本的节点。隔离 Linux 容器的冷恢复和再拍测试见 [execd_history.sh](../../build/release/tests/execd_history.sh)。
 
 ### 其他运行环境
 

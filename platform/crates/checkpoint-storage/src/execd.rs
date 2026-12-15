@@ -3,7 +3,6 @@ use super::io_error;
 use adx_core::{Error, Result};
 use futures_util::TryStreamExt;
 use object_store::{path::Path as Key, ObjectStore, ObjectStoreExt, PutMode};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -18,44 +17,14 @@ fn invalid(msg: &str) -> Error {
     Error::Invalid(format!("Execd archive: {msg}"))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    domain: String,
-    #[serde(default = "cache_budget")]
-    pub cache_bytes: u64,
-}
-fn cache_budget() -> u64 {
-    512 * 1024 * 1024
-}
-
-impl Config {
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let config: Self = serde_json::from_slice(bytes).map_err(|_| {
-            invalid("expected domain and optional cache_bytes in execd-history.json")
-        })?;
-        if config.domain.is_empty()
-            || config.domain.len() > 128
-            || !config
-                .domain
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return Err(invalid("invalid domain"));
-        }
-        Ok(config)
+fn archive_key(digest: &str) -> Result<String> {
+    if !adx_core::checkpoint::is_sha256(digest) {
+        return Err(invalid("invalid digest"));
     }
-
-    fn path(&self, digest: &str) -> Result<String> {
-        if !adx_core::checkpoint::is_sha256(digest) {
-            return Err(invalid("invalid digest"));
-        }
-        Ok(format!(
-            "_execd/v2/{}/linux/{}/sha256/{digest}/artifact",
-            self.domain,
-            std::env::consts::ARCH
-        ))
-    }
+    Ok(format!(
+        "_execd/v2/linux/{}/sha256/{digest}/artifact",
+        std::env::consts::ARCH
+    ))
 }
 
 #[derive(Clone)]
@@ -134,11 +103,11 @@ async fn verified(digest: &str, data: Vec<u8>) -> Result<Vec<u8>> {
 
 impl Store {
     /// The only fast path is a positive size match, never a failed lookup.
-    pub async fn present(&self, config: &Config, digest: &str, len: usize) -> Result<bool> {
+    pub async fn present(&self, digest: &str, len: usize) -> Result<bool> {
         if len == 0 || len > MAX_ELF {
             return Err(invalid("ELF length"));
         }
-        let key = config.path(digest)?;
+        let key = archive_key(digest)?;
         let size = match self {
             Self::Object(remote, prefix) => {
                 match remote.head(&Key::from(format!("{prefix}/{key}"))).await {
@@ -169,8 +138,8 @@ impl Store {
         }
     }
 
-    pub async fn read(&self, config: &Config, digest: &str) -> Result<Vec<u8>> {
-        let key = config.path(digest)?;
+    pub async fn read(&self, digest: &str) -> Result<Vec<u8>> {
+        let key = archive_key(digest)?;
         let data = match self {
             Self::Object(remote, prefix) => {
                 let mut stream = remote
@@ -210,8 +179,8 @@ impl Store {
     }
 
     /// A conflict or lost response is successful only after verifying the winner.
-    pub async fn create(&self, config: &Config, digest: &str, data: Vec<u8>) -> Result<()> {
-        let key = config.path(digest)?;
+    pub async fn create(&self, digest: &str, data: Vec<u8>) -> Result<()> {
+        let key = archive_key(digest)?;
         let data = verified(digest, data).await?;
         match self {
             Self::Object(remote, prefix) => {
@@ -224,9 +193,7 @@ impl Store {
                     .await
                 {
                     // A concurrent publisher or a lost PUT reply may have left a valid object.
-                    self.read(config, digest)
-                        .await
-                        .map_err(|_| io_error(error))?;
+                    self.read(digest).await.map_err(|_| io_error(error))?;
                 }
             }
             Self::Filesystem(root) => {
@@ -237,7 +204,7 @@ impl Store {
                 .await
                 .map_err(io_error)??;
                 if !created {
-                    self.read(config, digest).await?;
+                    self.read(digest).await?;
                 }
             }
         }
@@ -248,36 +215,35 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> (Config, String, Vec<u8>) {
-        let config = Config::parse(br#"{"domain":"test"}"#).unwrap();
+    fn fixture() -> (String, Vec<u8>) {
         let data = b"test execd".to_vec();
         let digest = format!("{:x}", Sha256::digest(&data));
-        (config, digest, data)
+        (digest, data)
     }
 
     async fn race(store: Store) {
-        let (config, digest, data) = fixture();
+        let (digest, data) = fixture();
         let len = data.len();
-        assert!(!store.present(&config, &digest, len).await.unwrap());
+        assert!(!store.present(&digest, len).await.unwrap());
         let (a, b) = tokio::join!(
-            store.create(&config, &digest, data.clone()),
-            store.create(&config, &digest, data.clone())
+            store.create(&digest, data.clone()),
+            store.create(&digest, data.clone())
         );
         a.unwrap();
         b.unwrap();
-        assert!(store.present(&config, &digest, len).await.unwrap());
-        assert!(store.present(&config, &digest, len + 1).await.is_err());
-        assert_eq!(store.read(&config, &digest).await.unwrap(), data);
+        assert!(store.present(&digest, len).await.unwrap());
+        assert!(store.present(&digest, len + 1).await.is_err());
+        assert_eq!(store.read(&digest).await.unwrap(), data);
         let mut bad = data.clone();
         bad[0] ^= 1;
-        assert!(store.create(&config, &digest, bad).await.is_err());
-        assert!(store.create(&config, &"b".repeat(64), data).await.is_err());
+        assert!(store.create(&digest, bad).await.is_err());
+        assert!(store.create(&"b".repeat(64), data).await.is_err());
     }
     #[tokio::test(start_paused = true)]
     async fn successful_create_skips_download() {
         use object_store::throttle::{ThrottleConfig, ThrottledStore};
         use tokio::time::{timeout, Duration};
-        let (config, digest, data) = fixture();
+        let (digest, data) = fixture();
         let remote = ThrottledStore::new(
             object_store::memory::InMemory::new(),
             ThrottleConfig {
@@ -286,49 +252,46 @@ mod tests {
             },
         );
         let store = Store::Object(Arc::new(remote), Key::from("test"));
-        timeout(
-            Duration::from_secs(1),
-            store.create(&config, &digest, data.clone()),
-        )
-        .await
-        .expect("successful PUT should not need GET")
-        .unwrap();
-        assert_eq!(store.read(&config, &digest).await.unwrap(), data);
+        timeout(Duration::from_secs(1), store.create(&digest, data.clone()))
+            .await
+            .expect("successful PUT should not need GET")
+            .unwrap();
+        assert_eq!(store.read(&digest).await.unwrap(), data);
     }
 
     #[tokio::test]
     async fn archive_creation_is_atomic_and_scoped() {
         let dir = tempfile::tempdir().unwrap();
         race(Store::Filesystem(dir.path().into())).await;
-        let (config, digest, elf) = fixture();
-        let path = dir.path().join(config.path(&digest).unwrap());
+        let (digest, elf) = fixture();
+        let key = format!(
+            "_execd/v2/linux/{}/sha256/{digest}/artifact",
+            std::env::consts::ARCH
+        );
+        let path = dir.path().join(&key);
         assert_eq!(fs::read(path).unwrap(), elf);
         let remote = Arc::new(object_store::memory::InMemory::new());
         race(Store::Object(remote.clone(), Key::from("one"))).await;
-        let (config, digest, mut data) = fixture();
+        let mut data = elf;
         let other = Store::Object(remote.clone(), Key::from("two"));
-        assert!(!other.present(&config, &digest, data.len()).await.unwrap());
-        let path = Key::from(format!("two/{}", config.path(&digest).unwrap()));
+        assert!(!other.present(&digest, data.len()).await.unwrap());
+        let path = Key::from(format!("two/{key}"));
         let good = data.clone();
         data[0] ^= 1;
         remote.put(&path, data.into()).await.unwrap();
-        assert!(other.present(&config, &digest, good.len()).await.unwrap());
-        assert!(other.read(&config, &digest).await.is_err());
-        assert!(other.create(&config, &digest, good).await.is_err());
-    }
-    #[test]
-    fn history_config_rejects_removed_policy() {
-        assert!(Config::parse(br#"{"domain":"test","denied":[]}"#).is_err());
+        assert!(other.present(&digest, good.len()).await.unwrap());
+        assert!(other.read(&digest).await.is_err());
+        assert!(other.create(&digest, good).await.is_err());
     }
 
     #[tokio::test]
     async fn archive_rejects_unsafe_paths_and_invalid_digests() {
         let dir = tempfile::tempdir().unwrap();
-        let (config, digest, data) = fixture();
+        let (digest, data) = fixture();
         let store = Store::Filesystem(dir.path().into());
         std::os::unix::fs::symlink(dir.path(), dir.path().join("_execd")).unwrap();
-        assert!(store.present(&config, &digest, 10).await.is_err());
-        assert!(store.create(&config, &digest, data).await.is_err());
-        assert!(config.path("../other").is_err());
+        assert!(store.present(&digest, 10).await.is_err());
+        assert!(store.create(&digest, data).await.is_err());
+        assert!(archive_key("../other").is_err());
     }
 }

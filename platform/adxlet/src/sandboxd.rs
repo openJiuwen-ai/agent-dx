@@ -31,6 +31,8 @@ pub struct Config {
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     /// Exact backend executable paths configured in sandboxd; never inferred from PATH.
     pub checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,
+    /// Per-node history budget for runsc bind. Zero disables archive and restore preparation.
+    pub execd_cache_bytes: u64,
     pub command: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: String,
@@ -48,6 +50,7 @@ impl Default for Config {
         Self {
             runtime_profile: None,
             checkpoint_runtime_binaries: BTreeMap::new(),
+            execd_cache_bytes: 0,
             command: vec!["/usr/local/bin/adx-execd".into()],
             env: HashMap::from([("EXECD_HTTP_PORT".into(), "50090".into())]),
             cwd: "/".into(),
@@ -312,7 +315,7 @@ impl Sandboxd {
                     if let Some(p) = profile.as_ref().filter(|p| p.bootstrap.r#type == "bind") {
                         recovery::verify_execd(&p.bootstrap)?;
                         recovery::verify_init(&p.bootstrap)?;
-                        crate::execd_history::History::open(&p.bootstrap)?
+                        crate::execd_history::History::open(&p.bootstrap, config.execd_cache_bytes)?
                     } else {
                         None
                     };
