@@ -16,6 +16,11 @@ pub use notifications::{MetadataChange, RedisChanges};
 mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
+pub use aliases::PoolIntent;
+mod service_pool;
+pub use service_pool::{
+    RuntimeDeletionRetention, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase,
+};
 #[cfg(feature = "test-memory")]
 mod memory;
 mod prewarm;
@@ -42,7 +47,7 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Key(String);
+pub struct Key(String, Vec<Index>);
 
 /// Derived ordered index; updated with its records in the same transaction.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,6 +55,21 @@ pub struct Index(String);
 impl Index {
     pub fn shard(shard: usize) -> Self {
         Self(format!("binding-index:{shard}"))
+    }
+    pub(crate) fn service_pools() -> Self {
+        Self("all-service-pools".into())
+    }
+    pub(crate) fn service_members(tenant: &str, template: &str, alias: &str) -> Self {
+        Self(format!(
+            "service-members:{}",
+            adx_agent_core::encode_key(&[tenant, template, alias])
+        ))
+    }
+    pub(crate) fn service_runtime_retentions(tenant: &str, template: &str, alias: &str) -> Self {
+        Self(format!(
+            "service-runtime-retentions:{}",
+            adx_agent_core::encode_key(&[tenant, template, alias])
+        ))
     }
     fn bucket(tenant: &str, template: &str, alias: &str, bucket: usize) -> Self {
         Self(format!(
@@ -70,6 +90,19 @@ impl Key {
                 | "binding"
                 | "binding-launch"
                 | "alias"
+                | "service-pool"
+                | "service-pool-operation"
+                | "service-member"
+                | "service-member-binding"
+                | "service-member-environment"
+                | "service-runtime-retention"
+                | "service-waiters"
+                | "pool-settings"
+                | "pool-settings-audit"
+                | "service-session"
+                | "service-active-session"
+                | "service-receipt"
+                | "service-unsettled-receipt"
                 | "binding-history"
                 | "snapshot-preparation"
                 | "snapshot-preparation-result"
@@ -79,10 +112,31 @@ impl Key {
         {
             return Err(Error::Invalid("invalid record key".into()));
         }
-        Ok(Self(format!(
-            "{kind}:{}",
-            adx_agent_core::encode_key(parts)
-        )))
+        let mut indexes = Vec::new();
+        if kind == "snapshot-preparation" {
+            indexes.push(Index::snapshot_preparations());
+        }
+        if let [tenant, template, alias, member, ..] = parts {
+            if matches!(kind, "service-active-session" | "service-unsettled-receipt") {
+                indexes.push(Index(format!(
+                    "{kind}:{}",
+                    adx_agent_core::encode_key(&[tenant, template, alias, member])
+                )));
+            }
+        }
+        if kind == "service-pool" {
+            indexes.push(Index::service_pools());
+        }
+        if let ("service-member", [tenant, template, alias, _]) = (kind, parts) {
+            indexes.push(Index::service_members(tenant, template, alias));
+        }
+        if let ("service-runtime-retention", [tenant, template, alias, _]) = (kind, parts) {
+            indexes.push(Index::service_runtime_retentions(tenant, template, alias));
+        }
+        Ok(Self(
+            format!("{kind}:{}", adx_agent_core::encode_key(parts)),
+            indexes,
+        ))
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -149,19 +203,68 @@ pub struct Transaction {
     checks: Vec<Check>,
     puts: Vec<Put>,
     deletes: Vec<Key>,
+    not_before_unix_ms: Option<u64>,
+    before_unix_ms: Option<u64>,
+    expirations: std::collections::BTreeMap<Key, Expiration>,
     indexes: Vec<indexes::Mutation>,
 }
+
+#[derive(Debug, Clone, Copy)]
+enum Expiration {
+    AfterMs(u64),
+    AtUnixMs(u64),
+}
+
 impl Transaction {
+    pub(crate) fn retain(self, key: &Key, retention_ms: u64) -> Result<Self> {
+        self.with_expiration(key, Expiration::AfterMs(retention_ms))
+    }
+
+    pub(crate) fn expire_at(self, key: &Key, deadline_unix_ms: u64) -> Result<Self> {
+        self.with_expiration(key, Expiration::AtUnixMs(deadline_unix_ms))
+    }
+
+    fn with_expiration(mut self, key: &Key, expiration: Expiration) -> Result<Self> {
+        let (Expiration::AfterMs(time) | Expiration::AtUnixMs(time)) = expiration;
+        if !key.1.is_empty()
+            || key.as_str().starts_with("binding:")
+            || time == 0
+            || i64::try_from(time).is_err()
+            || !self.puts.iter().any(|put| &put.key == key)
+        {
+            return Err(Error::Invalid(
+                "expiration requires a valid time and a non-indexed transaction write".into(),
+            ));
+        }
+        self.expirations.insert(key.clone(), expiration);
+        Ok(self)
+    }
+    pub(crate) fn with_time_bounds(
+        mut self,
+        not_before_unix_ms: Option<u64>,
+        before_unix_ms: Option<u64>,
+    ) -> Self {
+        self.not_before_unix_ms = not_before_unix_ms;
+        self.before_unix_ms = before_unix_ms;
+        self
+    }
+
     pub fn new(checks: Vec<Check>, puts: Vec<Put>) -> Result<Self> {
         Self::with_deletes(checks, puts, Vec::new())
     }
     pub fn with_deletes(checks: Vec<Check>, puts: Vec<Put>, deletes: Vec<Key>) -> Result<Self> {
-        if checks.is_empty()
-            || (puts.is_empty() && deletes.is_empty())
-            || checks.len() > adx_agent_core::limits::TRANSACTION_CHECKS
-        {
+        if checks.len() > adx_agent_core::limits::TRANSACTION_CHECKS {
+            return Err(Error::Invalid("transaction check limit exceeded".into()));
+        }
+        Self::checked_writes(checks, puts, deletes)
+    }
+
+    // The planner also fences each member of one server-enumerated pool. The
+    // public transaction limit still applies to caller-provided batches.
+    fn checked_writes(checks: Vec<Check>, puts: Vec<Put>, deletes: Vec<Key>) -> Result<Self> {
+        if checks.is_empty() || (puts.is_empty() && deletes.is_empty()) {
             return Err(Error::Invalid(
-                "transaction requires 1..128 checks and at least one write".into(),
+                "transaction requires at least one check and one write".into(),
             ));
         }
         let mut seen = BTreeSet::new();
@@ -194,14 +297,21 @@ impl Transaction {
             .iter()
             .map(|p| (&p.key, true))
             .chain(deletes.iter().map(|key| (key, false)))
-            .filter(|(key, _)| key.as_str().starts_with("snapshot-preparation:"))
-            .map(|(key, add)| indexes::Mutation::ordered(Index::snapshot_preparations(), key, add))
+            .flat_map(|(key, add)| {
+                key.1
+                    .iter()
+                    .cloned()
+                    .map(move |index| indexes::Mutation::ordered(index, key, add))
+            })
             .collect();
         Ok(Self {
             indexes,
             checks,
             puts,
             deletes,
+            not_before_unix_ms: None,
+            before_unix_ms: None,
+            expirations: Default::default(),
         })
     }
 }
@@ -214,6 +324,9 @@ pub struct IndexScanPage {
 
 #[async_trait]
 pub trait Repository: Send + Sync {
+    async fn time_ms(&self) -> Result<u64> {
+        Ok(adx_agent_core::unix_time_millis())
+    }
     async fn get(&self, key: &Key) -> Result<Option<Record>>;
     /// Read a scoped range in shard order. Redis batches sparse shards.
     async fn binding_page(
