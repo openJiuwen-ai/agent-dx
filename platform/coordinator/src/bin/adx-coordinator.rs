@@ -552,13 +552,7 @@ async fn run_primary(
     // the token sender stops them too, so no writer can outlive this
     // function's scope.
     let (stop_tx, stop_rx) = watch::channel(false);
-    let maintenance_tick = Duration::from_secs(
-        (config
-            .heartbeat_timeout_seconds
-            .min(config.discovery_ttl_seconds)
-            / 3)
-        .max(1),
-    );
+    let maintenance_tick = Duration::from_secs((config.heartbeat_timeout_seconds / 3).max(1));
     let maintenance_retention = Duration::from_secs(config.node_retention_seconds);
     let maintenance_rpc = rpc.clone();
     let mut maintenance_stop = stop_rx.clone();
@@ -574,14 +568,18 @@ async fn run_primary(
                 }
                 _ = tick.tick() => {}
             }
-            if let Err(error) = maintenance_rpc.expire_nodes().await {
+            let expiry = maintenance_rpc.expire_nodes().await;
+            if let Err(error) = &expiry {
                 adx_observability::warn!("node health publication unavailable: {error}");
             }
-            if let Err(error) = maintenance_rpc
+            let retirement = maintenance_rpc
                 .collect_retired_nodes(maintenance_retention)
-                .await
-            {
+                .await;
+            if let Err(error) = &retirement {
                 adx_observability::warn!(%error, "offline node retirement deferred");
+            }
+            if let (Ok(expired), Ok(retired)) = (expiry, retirement) {
+                adx_observability::debug!(expired, retired, "node maintenance pass completed");
             }
         }
     });

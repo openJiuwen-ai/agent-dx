@@ -35,7 +35,7 @@ Redis 地址记录位于 `adx:{namespace}:coordinator:v1`，包含 schema、epoc
 
 节点每次启动生成 `session_id`，每次报告递增 `heartbeat_sequence`。相同序号且相同请求可重试，但不会延长存活期限；倒退序号或同序号不同内容被拒绝。正常进程重启可在心跳期限内接续：Coordinator 通过 mTLS 向原注册地址调用 `NodeService.GetSession`，确认该地址已由新会话服务，才接受新会话并要求对账；旧会话立即被拒收。地址改变或复核不通过时不能提前接续。
 
-Coordinator 使用单调时钟判断心跳是否过期，`heartbeat_timeout_seconds` 默认 30 秒。已在本进程注册的节点心跳过期后，Coordinator 关闭其调度和路由，撤销旧执行的归属。没有恢复请求的 Paused Environment 保留休眠意图和恢复点。维护开关、容量不足与节点是否可路由分别存储，停止新调度不等同于下线已有实例。
+Coordinator 使用单调时钟判断心跳是否过期，`heartbeat_timeout_seconds` 默认 30 秒。节点维护按心跳超时的三分之一调度，向下取整到秒，最短 1 秒。发现记录的 TTL 不影响维护周期。已在本进程注册的节点心跳过期后，Coordinator 关闭其调度和路由，撤销旧执行的归属。没有恢复请求的 Paused Environment 保留休眠意图和恢复点。维护开关、容量不足与节点是否可路由分别存储，停止新调度不等同于下线已有实例。
 
 Coordinator 重启后，未显式注销的旧会话有一个心跳超时周期的报到宽限期。逾期未报到时，Coordinator 探测旧地址，连续失败达到 `unconfirmed_probe_failures`（默认 3 次）或达到 `unconfirmed_retention_seconds`（默认 600 秒）的保留上限后才判失。探测期间重新注册的会话不会被迟到的探测结果撤销。Helm 的 `node.shutdown_mode` 默认为 `preserve`，该模式下 adxlet 保留会话并跳过显式注销，缩容后可能仍有旧地址需要探测。
 
