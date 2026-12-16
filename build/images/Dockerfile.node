@@ -1,0 +1,29 @@
+# Use the Linux amd64 platform-release directory as the named "platform" context.
+FROM ubuntu:24.04 AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 tini ca-certificates libgcc-s1 libssl3t64 iproute2 iptables ipset \
+        kmod erofs-utils e2fsprogs util-linux libseccomp2 libapparmor1 \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM runtime AS node
+RUN apt-get update && apt-get install -y --no-install-recommends curl
+COPY release/*.py /build/release/
+COPY e2e/*.py /build/e2e/
+RUN test "$(dpkg --print-architecture)" = amd64 \
+    && python3 /build/release/prepare_node_runtime.py --output /opt/adx/backend
+
+COPY --from=platform --chmod=0755 bin/adxctl bin/adxlet bin/adx-relay bin/adx-inspect /opt/adx/bin/
+RUN --mount=from=platform,source=runtime,target=/payload \
+    set -eu; \
+    img=/payload/adx-runtime-rootfs.img; \
+    sha=$(sha256sum "$img" | cut -d' ' -f1); \
+    expected=$(python3 -c 'import json; print(json.load(open("/payload/adx-runtime-rootfs.json"))["rootfs_sha256"])'); \
+    test "$sha" = "$expected"; \
+    install -Dm0644 "$img" "/opt/adx/runtime/$sha.erofs"
+
+FROM runtime
+COPY --from=node /opt/adx/ /opt/adx/
+RUN /usr/bin/tini --version \
+    && /opt/adx/bin/adxctl --help >/dev/null \
+    && /opt/adx/backend/sandboxd -version \
+    && /opt/adx/backend/runsc --restore-page-prefetch=none --restore-map-unit=65536 help >/dev/null 2>&1

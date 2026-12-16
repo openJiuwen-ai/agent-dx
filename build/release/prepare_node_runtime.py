@@ -17,20 +17,23 @@ from verify_backend import sha, verify_files
 sys.path.pop(0)
 
 # Temporary Node release. The standalone and E2E builds retain their existing pins.
-BASE = "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-demand-pr24-test3-sb134-amd64/"
+BACKEND_BASE = "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-demand-pr24-test3-sb134-amd64/"
 TARGET = "x86_64-unknown-linux-gnu"
 SANDBOXD_REVISION = "b8beedcc0eca852a1f288f1857372aa8b23e91fe"
-BACKEND_URL = BASE + "backend-b8beedcc0eca-linux-amd64.tar.gz"
+BACKEND_URL = BACKEND_BASE + "backend-b8beedcc0eca-linux-amd64.tar.gz"
 BACKEND_BYTES = 32480345
 BACKEND_SHA256 = "6893a0361e4293226d22d073b7c62b6c5f54fa1dcf7355f4e34201fbe8e560db"
-GVISOR_URL = BASE + "gvisor-amd64.tar.bz2"
+
+GVISOR_REPOSITORY = "zhouyuhw/gvisor"
+GVISOR_UPSTREAM_COMMIT = "70a2aed22821d97f1b6e2b80c66878bfec4b1691"
+GVISOR_SOURCE_COMMIT = "27c667e28be0d00c8469d11eede35bedd12151cd"
+GVISOR_RELEASE_TAG = "release-20261215.0-adx-pr24.70a2aed.test3"
+GVISOR_URL = f"https://gitcode.com/{GVISOR_REPOSITORY}/releases/download/{GVISOR_RELEASE_TAG}/gvisor-amd64.tar.bz2"
 GVISOR_SHA256 = "365b37be9def26fa3b88976655bb169454fa1ab8a888c8c5c39290bc03c337f0"
 GVISOR_SHA512 = (
     "ac313f81cf244ccfd9bc4b727af21d9aecff7c2948623853facefa2aa5d3085d"
     "19352b2e5ed1ac465fe20b15f40a890882ad19843ac54d551f909268cf135d76"
 )
-GVISOR_SOURCE_COMMIT = "70a2aed22821d97f1b6e2b80c66878bfec4b1691"
-GVISOR_RELEASE_TAG = "release-20261215.0-adx-pr24.70a2aed.test3"
 
 
 def prepare(output):
@@ -50,10 +53,10 @@ def prepare(output):
         verify_elf(payload, TARGET)
         download_bundle(GVISOR_URL, payload / "runsc", GVISOR_SHA256, GVISOR_SHA512, MACHINES[TARGET])
         metadata = {
-            "repository": "akernel-dev/gvisor",
+            "repository": GVISOR_REPOSITORY,
             "release_tag": GVISOR_RELEASE_TAG,
             "source_commit": GVISOR_SOURCE_COMMIT,
-            "patch": "gvisor-pr24-adx-compat-v3.patch",
+            "upstream_commit": GVISOR_UPSTREAM_COMMIT,
             "architecture": "amd64",
             "files": sorted(GVISOR_BINARIES),
             "sandboxd_revision": SANDBOXD_REVISION,

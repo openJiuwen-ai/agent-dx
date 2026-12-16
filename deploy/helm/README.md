@@ -111,16 +111,31 @@ Core Helm enables demand restore by default. Use a Node image that bundles
 compatible sandboxd and runsc versions. The Chart configures the runtime
 already in the image. It does not install or upgrade binaries.
 
-For Linux amd64 Node images, the image builder can use the
-[paired runtime preparation script](../../build/release/prepare_node_runtime.py).
-It verifies the two bundles before publishing the backend directory.
-These test artifacts are separate from the standalone and E2E releases.
-
 For uncompressed checkpoints with a separate pages file, runsc can resume
 the sandbox before reading all pages. Keep the pages file available for the
 lifetime of the restored sandbox. Set `node.demand_restore: false` to use
 full restore or before deploying an older image. This omits both demand
 restore settings from the sandboxd configuration.
+
+### Building the Linux amd64 Node image
+
+Image maintainers can build from the repository root with Docker BuildKit.
+Use the Linux amd64 output directory from `make platform-release` as
+`ADX_RELEASE_OUTPUT` and choose a new tag.
+
+```bash
+docker build --platform linux/amd64 \
+  --build-context platform="${ADX_RELEASE_OUTPUT:?set the platform release directory}" \
+  -f build/images/Dockerfile.node -t adx-node:pr24-test3 build
+```
+
+The [Node Dockerfile](../../build/images/Dockerfile.node) runs the
+[runtime preparation script](../../build/release/prepare_node_runtime.py)
+to download and verify both test bundles. It installs the Execd filesystem
+at `/opt/adx/runtime/<rootfs_sha256>.erofs` using the digest from
+`runtime/adx-runtime-rootfs.json` in the platform release. Use that path for
+`runtime_payload_path`. This build includes one EROFS payload. Check existing
+sandboxes for dependencies on older payloads before replacing a Node image.
 
 ## Node checkpoint recovery
 

@@ -67,6 +67,16 @@ class NodeRuntimeTests(unittest.TestCase):
         self.assertEqual(info["architecture"], "amd64")
         self.assertIn("gvisor-bin/gvisor_sentry", info["files"])
 
+    def test_download_and_runtime_metadata_point_to_the_reviewed_release(self):
+        node.prepare(self.output)
+        info = json.loads((self.output / "runsc-release.json").read_text())
+        self.assertEqual(info["source_commit"], "27c667e28be0d00c8469d11eede35bedd12151cd")
+        self.assertEqual(info["upstream_commit"], "70a2aed22821d97f1b6e2b80c66878bfec4b1691")
+        self.assertEqual(
+            self.calls[-1],
+            f"https://gitcode.com/{info['repository']}/releases/download/{info['release_tag']}/gvisor-amd64.tar.bz2",
+        )
+
     def test_failed_download_never_publishes_half_a_pair(self):
         for url, data in self.assets.items():
             for damaged in (data[:-1], data[:-1] + bytes([data[-1] ^ 1])):
