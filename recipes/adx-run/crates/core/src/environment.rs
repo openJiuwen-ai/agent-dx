@@ -72,6 +72,8 @@ impl ExecutionSpec {
     pub fn validate(&self) -> ValidationResult {
         let template = TemplateVersion {
             name: "execution".into(),
+            shared_service: false,
+            admission_wait_timeout_ms: None,
             version: "1".into(),
             image: self.image.clone(),
             isolation_runtime: self.isolation_runtime.clone(),
@@ -313,6 +315,41 @@ pub trait Environment: Send + Sync {
         tenant: &str,
         id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError>;
+    /// Confirms a deletion committed for this exact runtime. False means no proof is available.
+    async fn confirm_runtime_deletion(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _runtime_id: &str,
+    ) -> Result<bool, EnvironmentError> {
+        Ok(false)
+    }
+    /// Confirm physical cleanup of a failed startup whose runtime ID was never observed.
+    async fn confirm_failed_creation_cleanup(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _creation_attempt: u64,
+    ) -> Result<bool, EnvironmentError> {
+        Ok(false)
+    }
+    /// Retain confirmation of this running runtime until its consumer releases it.
+    async fn retain_runtime_deletion(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _runtime_id: &str,
+    ) -> Result<(), EnvironmentError> {
+        Ok(())
+    }
+    async fn release_runtime_deletion(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _runtime_id: &str,
+    ) -> Result<(), EnvironmentError> {
+        Ok(())
+    }
     /// Deleted is returned only with backend confirmation/fencing; absence alone may race a late create.
     /// Explicit NotFound permits binding cleanup; authentication and transport failures must
     /// use other errors so they cannot be mistaken for an absent environment.
