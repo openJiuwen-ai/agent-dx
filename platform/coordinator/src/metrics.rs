@@ -7,6 +7,7 @@ use crate::{
 };
 use bytes::Bytes;
 use http_body_util::Full;
+use serde::Deserialize;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,30 +17,56 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+/// Coordinator inventory settings. Only the private detail endpoint exports labels.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EnvironmentMetricsConfig {
+    pub export_environment_labels: bool,
+    pub environment_labels_max_bytes: usize,
+}
+
+impl Default for EnvironmentMetricsConfig {
+    fn default() -> Self {
+        Self {
+            export_environment_labels: false,
+            environment_labels_max_bytes: 512,
+        }
+    }
+}
+
 /// Existing callers retain the endpoint without allocator observations.
 pub async fn serve(
     listener: TcpListener,
     coordinator: CoordinatorRpc,
     lease: CoordinatorLease,
 ) -> std::io::Result<()> {
-    serve_inner(listener, coordinator, lease, None).await
+    serve_configured(listener, coordinator, lease, None, Default::default()).await
 }
 
-/// Add bounded allocator/publication observations to ordinary `/metrics` only.
+/// Serve allocator observations with the default inventory settings.
 pub async fn serve_with_memory(
     listener: TcpListener,
     coordinator: CoordinatorRpc,
     lease: CoordinatorLease,
     memory: MemoryMetrics,
 ) -> std::io::Result<()> {
-    serve_inner(listener, coordinator, lease, Some(memory)).await
+    serve_configured(
+        listener,
+        coordinator,
+        lease,
+        Some(memory),
+        Default::default(),
+    )
+    .await
 }
 
-async fn serve_inner(
+/// Serve the inventory independently of ordinary allocator/publication metrics.
+pub async fn serve_configured(
     listener: TcpListener,
     coordinator: CoordinatorRpc,
     lease: CoordinatorLease,
     memory: Option<MemoryMetrics>,
+    config: EnvironmentMetricsConfig,
 ) -> std::io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
@@ -86,7 +113,7 @@ async fn serve_inner(
                         } else {
                             let detail = request.uri().path() == "/metrics/environments";
                             let result = if detail {
-                                coordinator.environment_metrics().await
+                                coordinator.environment_metrics_with(config).await
                             } else {
                                 coordinator.metrics().await
                             };
