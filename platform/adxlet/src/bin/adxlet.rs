@@ -128,6 +128,8 @@ struct PressureConfig {
     memory_enabled: bool,
     disk_enabled: bool,
     disk_path: Option<PathBuf>,
+    disk_paths: Option<Vec<PathBuf>>,
+    require_distinct_mounts: bool,
     thresholds: PressurePolicy,
     pause: PressurePauseConfig,
 }
@@ -138,6 +140,8 @@ impl Default for PressureConfig {
             memory_enabled: true,
             disk_enabled: true,
             disk_path: None,
+            disk_paths: None,
+            require_distinct_mounts: false,
             thresholds: PressurePolicy::default(),
             pause: PressurePauseConfig::default(),
         }
@@ -152,14 +156,37 @@ impl PressureConfig {
         }
     }
 
+    fn paths(&self) -> Option<&[PathBuf]> {
+        self.disk_paths.as_deref().filter(|_| self.disk_enabled)
+    }
+
     fn gate(&self) -> adx_core::Result<Option<PressureGate>> {
+        use adx_core::Error::Invalid;
+        use std::path::Component::ParentDir;
+        if self.disk_path.is_some() && self.disk_paths.is_some() {
+            return Err(Invalid("use only disk_path or disk_paths".into()));
+        }
+        if self.disk_enabled && self.require_distinct_mounts && self.disk_paths.is_none() {
+            return Err(Invalid("require_distinct_mounts needs disk_paths".into()));
+        }
         if !self.resources().any_enabled() {
             return Ok(None);
         }
         if self.disk_enabled && self.disk_path.is_none() {
-            return Err(adx_core::Error::Invalid(
-                "pressure disk_path is required when disk_enabled is true".into(),
-            ));
+            let paths = self.disk_paths.as_deref().unwrap_or_default();
+            if paths.is_empty() {
+                return Err(Invalid("pressure requires disk_path or disk_paths".into()));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, path) in paths.iter().enumerate() {
+                if !path.is_absolute()
+                    || path.components().any(|c| c == ParentDir)
+                    || path.as_os_str().as_encoded_bytes().contains(&0)
+                    || !seen.insert(path)
+                {
+                    return Err(Invalid(format!("pressure.disk_paths[{i}] must be a unique absolute path without '..' or NUL")));
+                }
+            }
         }
         PressureGate::with_resources(self.thresholds.clone(), self.resources()).map(Some)
     }
@@ -497,7 +524,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(pressure) = config.pressure.as_ref().filter(|_| pressure_gate.is_some()) {
         manager = manager.with_pressure_pause_options(pressure.pause.clone().into())?;
-        manager.mark_pressure_configured(pressure.resources());
+        manager.configure_pressure(pressure.resources(), pressure.paths().unwrap_or_default());
     }
     let manager = Arc::new(manager);
     if std::env::var("ADX_NODE_UPGRADE_ISOLATED").as_deref() == Ok("true") {
@@ -649,6 +676,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let pressure_samples = async {
         if let (Some(config), Some(gate)) = (&config.pressure, &mut pressure_gate) {
+            if let Some(paths) = config.paths() {
+                use adxlet::resources::DiskSamples;
+                let strict = config.require_distinct_mounts;
+                return observations::observe(
+                    period,
+                    || DiskSamples::collect(paths.to_vec(), strict, config.memory_enabled),
+                    |samples| {
+                        manager.set_disk_pressure(gate, samples);
+                        Ok(())
+                    },
+                )
+                .await;
+            }
             observations::observe(
                 period,
                 || {
@@ -834,6 +874,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_validates_disk_lists_without_probing_mounts() {
+        use serde_json::json;
+        for (value, field) in [
+            (json!({"disk_path":"/a","disk_paths":["/a"]}), "disk_path"),
+            (json!({"disk_paths":[]}), "disk_paths"),
+            (json!({"disk_paths":[""]}), "disk_paths[0]"),
+            (json!({"disk_paths":["/a","relative"]}), "disk_paths[1]"),
+            (json!({"disk_paths":["/a/../b"]}), "disk_paths[0]"),
+            (json!({"disk_paths":["/a/b","/a//./b/"]}), "disk_paths[1]"),
+            (json!({"require_distinct_mounts":true}), "disk_paths"),
+            (
+                json!({"disk_paths":["/a"],"thresholds":{"disk_low_percent":90}}),
+                "thresholds",
+            ),
+        ] {
+            let config: PressureConfig = serde_json::from_value(value).unwrap();
+            let error = config.gate().err().expect("invalid configuration");
+            assert!(error.to_string().contains(field), "{error}");
+        }
+    }
+
+    #[test]
+    fn disabled_disk_ignores_strict_mounts_and_paths() {
+        for memory_enabled in [true, false] {
+            let config = PressureConfig {
+                memory_enabled,
+                disk_enabled: false,
+                disk_paths: Some(vec!["/a".into(), "/b".into()]),
+                require_distinct_mounts: true,
+                ..Default::default()
+            };
+            assert!(config.paths().is_none());
+            assert_eq!(config.gate().unwrap().is_some(), memory_enabled);
+        }
+    }
 
     #[test]
     fn memory_only_pressure_configuration_omits_disk_path() {

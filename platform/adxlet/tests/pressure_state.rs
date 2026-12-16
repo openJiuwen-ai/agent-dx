@@ -382,3 +382,53 @@ async fn pressure_gauges_report_the_board_values() {
         1
     );
 }
+
+#[tokio::test]
+async fn list_metrics_keep_only_last_good_values() {
+    use adxlet::resources::{DiskSamples, PressureResources};
+    let node = node();
+    let resources = PressureResources {
+        memory_enabled: false,
+        disk_enabled: true,
+    };
+    node.update_capacity(Resources::default(), Duration::from_secs(60))
+        .unwrap();
+    // A disabled threshold of zero must not turn a read error into memory pressure.
+    let policy = PressurePolicy {
+        memory_high_percent: 0,
+        disk_high_percent: 100,
+        disk_low_percent: 99,
+        ..Default::default()
+    };
+    let mut gate = PressureGate::with_resources(policy, resources).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("data");
+    let paths = vec![dir.path().into(), child.clone()];
+    node.configure_pressure(resources, &paths);
+    let sample = || DiskSamples::collect(paths.clone(), false, false);
+    let usage = "adx_node_disk_usage_percent{disk=\"1\"}";
+    let available = "adx_node_disk_available_bytes{disk=\"1\"}";
+    let success = "adx_node_disk_sample_success{disk=\"1\"}";
+    node.set_disk_pressure(&mut gate, sample().await);
+    let first = node.metrics();
+    assert!(!node.accepting_allocations());
+    assert!(!first.contains("adx_node_pressure_percent"));
+    assert!(!first.contains(usage) && !first.contains(available));
+    assert_eq!(gauge_value(&first, success), 0);
+    std::fs::create_dir(&child).unwrap();
+    node.set_disk_pressure(&mut gate, sample().await);
+    let good = node.metrics();
+    assert_eq!(gauge_value(&good, success), 1);
+    std::fs::remove_dir(&child).unwrap();
+    for _ in 0..4 {
+        node.set_disk_pressure(&mut gate, sample().await);
+    }
+    let failed = node.metrics();
+    assert!(node.accepting_allocations());
+    assert_eq!(gauge_value(&failed, success), 0);
+    assert!(failed.contains("adx_node_disk_sample_success{disk=\"0\"} 1"));
+    let observed = "adx_node_pressure_observed_at_unix_seconds";
+    for series in [usage, available, observed] {
+        assert_eq!(gauge_value(&failed, series), gauge_value(&good, series));
+    }
+}

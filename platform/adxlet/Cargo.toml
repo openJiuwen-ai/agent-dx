@@ -46,6 +46,9 @@ futures-util = "0.3"
 sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [build-dependencies]
 protoc-bin-vendored = "3"
 tonic-build = "0.12"

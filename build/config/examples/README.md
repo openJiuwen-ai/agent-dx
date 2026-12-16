@@ -85,17 +85,32 @@ storage view and leave admission for work without volumes available.
 
 The optional Adxlet `pressure` configuration has independent `memory_enabled`
 and `disk_enabled` switches, both defaulting to `true`. Only enabled resources
-are sampled and their thresholds validated. Disk sampling observes the filesystem
-at `disk_path`; this path is required only when `disk_enabled` is `true`.
+are sampled and their thresholds validated. With disk sampling enabled, specify
+either the legacy `disk_path` or a nonempty `disk_paths` list of absolute paths.
 The default high/low thresholds are 90%/80% for both resources: any enabled
 resource reaching its high threshold closes pressure admission, and all enabled
-resources falling to or below their low thresholds reopens it. A failed sample or sampling
+resources falling to or below their low thresholds reopens it.
+
+In legacy or memory-only mode, a failed sample or sampling
 task emits a warning and opens the pressure gate, resetting its hysteresis.
 Failed rounds retain the last successful pressure snapshot and increment the
 consecutive failure count. The next successful round starts fresh hysteresis
 for each resource.
 After sampling resumes, a new high-threshold observation is required to close
-it again. Resource reservations, maintenance and the other node admission
+it again.
+
+With `disk_paths`, admission waits for a complete first sample. The maximum
+usage across disks drives admission. Read errors preserve the gate, while a
+high reading or confirmed mount fault closes it until a complete low sample.
+The [ordinary node](pressure-multi-disk-node.yaml) and [bare metal](pressure-multi-disk-baremetal.yaml)
+snippets enable `require_distinct_mounts`. Replace both paths with actual mount
+points on different filesystems visible to adxlet. Creating two directories on
+one filesystem will keep admission closed. In strict mode, adxlet rechecks
+mount IDs after all disk and memory reads. An unverified mount prevents
+admission from reopening. Leave `resource_source.disk_path` unchanged unless
+you also intend to change the capacity source.
+
+Resource reservations, maintenance and the other node admission
 checks continue to apply independently. See [node pressure](../../../docs/testing/node-lifecycle.md)
 for the resource and admission contract.
 
