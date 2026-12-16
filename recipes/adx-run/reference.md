@@ -30,9 +30,11 @@ Run Ingress 直接在共享 Redis 中检查会话归属、请求身份、排队�
 
 Activator 负责创建、回收、资源采样和故障查证。它暂时不可用时，已就绪且路由有效的成员仍可接收共享请求，前提是鉴权、Redis 和数据面可用。新增容量和故障改投需等待控制面恢复，等待期限照常生效。
 
-HTTP 或 WebSocket 请求访问已开启共享池的别名并携带一个 `sessionId` 时，走共享池准入。同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并把会话置于关闭中。每次成功准入更新有效 TTL，最后一项活动确认结束后再启动空闲计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
+HTTP 或 WebSocket 请求访问已开启共享池的别名并携带一个 `sessionId` 时，走共享池准入。同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并将会话置为 `closing`。每次成功准入更新有效 TTL。正数 TTL 从最后一项活动确认结束后开始计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
 
-空闲 TTL 到期后，Run Ingress 在重新准入时或 Activator 在后台清理时删除会话映射和活跃索引，并扣减原成员的会话数。使用同一 Session ID 和新请求 ID 的后续请求按当前别名重新准入。映射清理后，Session 查询返回 404，已结算的请求收据继续保留 24 小时。
+当 TTL 为 0 的请求成功准入时，系统撤销同一会话的排队请求，关闭期间拒绝后续准入。最后一个在途请求结算时，系统在同一事务中删除会话映射和活跃索引，释放成员的会话名额。原 Binding 留在池中。
+
+正数 TTL 到期后，Run Ingress 在重新准入时或 Activator 在后台清理时执行解绑。两种方式解绑后，查询原会话返回 404。使用相同 `sessionId` 和新请求 ID 可立即按当前别名重新调度，可能选中原成员或其他成员。已结算的请求收据独立保留 24 小时，期间重复提交原请求不会再次执行业务请求。
 
 ```http
 POST /agent/http/chat?target=urn:adx:template:chat:prod&sessionId=S1
@@ -59,11 +61,11 @@ WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求
 
 共享请求准入后，Run Ingress 仅使用本地订阅中与准入记录的 Environment ID、Runtime ID 匹配的运行中路由，并在连接前校验租户。路由尚未到达时，在原请求期限和准入租约预算内等待订阅更新，无需按需查询或唤醒 Environment。仅因路由缺失不会更换会话所属实例。转发前等待超时返回 503、`session_unavailable`、`outcome=not_started`，并结算本次请求的并发额度。
 
-准入等待预算依次使用别名覆盖值、模板值、默认 2000 ms，并受总期限约束。入队后沿用首次确定的截止时间，唤醒、重试和在线调参均不续期。没有就绪成员时，新会话可以排队等待冷启动。每个会话最多等待 32 个请求，每池最多 1000 个。队列已满返回 429 和 `admission_queue_full`。容量超时且确认未准入时返回 429、`RESOURCE_EXHAUSTED`、`admission_wait_timeout` 和 `outcome=not_started`。请求总期限或路由查证超时返回 503。关闭中的会话和重复请求 ID 返回 409。
+准入等待预算依次使用别名覆盖值、模板值、默认 2000 ms，并受总期限约束。入队后沿用首次确定的截止时间，唤醒、重试和在线调参均不续期。没有就绪成员时，新会话可以排队等待冷启动。每个会话最多等待 32 个请求，每池最多 1000 个。队列已满返回 429 和 `admission_queue_full`。容量超时且确认未准入时返回 429、`RESOURCE_EXHAUSTED`、`admission_wait_timeout` 和 `outcome=not_started`。请求总期限或路由查证超时返回 503。关闭中的会话和重复请求 ID 返回 409。已排队请求在截止前重试时，如果原等待记录已被撤销或清理，也返回 409，避免旧请求进入新映射。
 
 网关向 Harness 透传 `X-Request-Id`，未给出时生成 UUID。发送前先复核原运行代次的路由。只有原尝试确定未发送、原运行代次确认停止且同一会话无其他在途请求，才允许用原请求 ID 重新准入。定向请求不改投。发送后、收到响应头前上游断开时，返回 503 和 `OUTCOME_UNKNOWN`，保留收据，不自动重放。已开始的流按原协议处理断开。用原请求 ID 查询收据及业务端结果，ADX 不保存业务正文。
 
-客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。Session 没有其他在途或排队请求时，开始空闲 TTL 计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
+客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。有效 TTL 为正且 Session 没有其他在途或排队请求时，开始空闲计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
 ## 模板与绑定管理
 
@@ -147,13 +149,13 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 | 退役 | `POST /retire`，提交池修订和操作 ID |
 | 查询操作 | `GET /operations/{operationId}`，接受的异步请求返回 202 和 `Location` |
 | 查看会话和收据 | `GET /sessions/{sessionId}` 或 `GET /sessions/{sessionId}/requests/{requestId}` |
-| 关闭、恢复或重建 | `POST /sessions/{sessionId}/close`、`/recover` 或 `/rebuild`，提交 `expected_revision`（会话映射修订）和操作 ID。重建另传 `accept_context_loss: true`。 |
+| 恢复或重建 | `POST /sessions/{sessionId}/recover` 或 `POST /sessions/{sessionId}/rebuild`，提交 `expected_revision`（会话映射修订）和操作 ID。重建另传 `accept_context_loss: true`。 |
 
 切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。权重归零或已移除版本的目标数为零。池满时仍保留新版本的预留目标，旧成员确认删除后才释放物理名额。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。
 
 Platform 确认原 Runtime 已拆除后，故障成员自动进入排空，即使池目标副本数没有变化。原 Runtime 的在途收据结算后，控制器解除旧 Session 与成员的容量占用关系。确认 Environment 删除后，释放旧成员的物理名额，并按当前版本目标补建。仅有路由超时或尚未确认拆除时，保留原成员的名额。
 
-解除占用的 Session 显示为 `recovery_required` 和 `member_detached: true`，旧映射和已结算收据仍可查询。已有空闲截止时间保持不变。若结算时同一 Session 仍有请求排队，解绑时按最后一个有效等待截止时间加原 Session TTL 设置过期时间；解绑时已无人等待则从解绑时起算。提前取消绑定到旧成员的等待请求时，按剩余等待截止时间收短保留期，最后一个取消后从取消时起算。到期前，携带同一 `sessionId` 和新请求 ID 的请求会在自身时限内等待旧 runtime 停止、在途请求结算和替代成员 Ready。条件满足后，准入事务按当前别名更新映射，业务请求使用新 Binding 发出，从新的运行时上下文开始。旧请求 ID 保留原收据。仍可通过 `/close` 显式关闭，或通过 `/rebuild` 提前重建映射。池与成员的会话计数只包含仍占用成员的 Session。
+解除占用的 Session 显示为 `recovery_required` 和 `member_detached: true`，旧映射和已结算收据仍可查询。已有空闲截止时间保持不变。若结算时同一 Session 仍有请求排队，解绑时按最后一个有效等待截止时间加原 Session TTL 设置过期时间；解绑时已无人等待则从解绑时起算。提前取消绑定到旧成员的等待请求时，按剩余等待截止时间收短保留期，最后一个取消后从取消时起算。到期前，携带同一 `sessionId` 和新请求 ID 的请求会在自身时限内等待旧 runtime 停止、在途请求结算和替代成员 Ready。条件满足后，准入事务按当前别名更新映射，业务请求使用新 Binding 发出，从新的运行时上下文开始。旧请求 ID 保留原收据。也可通过 `/rebuild` 提前重建映射。池与成员的会话计数只包含仍占用成员的 Session。
 
 ## SSH 交互终端
 

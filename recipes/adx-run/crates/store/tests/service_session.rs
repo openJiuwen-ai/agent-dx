@@ -163,6 +163,17 @@ async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
     complete(&a, &one, &first).await;
     complete(&b, &one, &first).await;
     assert_eq!(saved_session(&a, &one).await.in_flight, 1);
+    let last = request("tenant", "prod", "S1", "last", Some(0));
+    let closing = reserve(&b, &last, deadline).await;
+    tokio::join!(complete(&a, &two, &second), complete(&b, &last, &closing));
+    assert!(a.session(&one.scope).await.unwrap().is_none());
+    let next = request("tenant", "prod", "S1", "next", None);
+    let fresh = reserve(&a, &next, deadline).await;
+    assert_ne!(fresh.mapping.revision, first.mapping.revision);
+    assert!(matches!(
+        b.try_admit_service(&last, deadline).await.unwrap(),
+        Admission::Duplicate(_)
+    ));
 }
 
 #[tokio::test]
@@ -242,7 +253,81 @@ async fn ttl_uses_latest_admission_and_store_time() {
     complete(&a, &four, &fourth).await;
     assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closing);
     complete(&a, &three, &third).await;
-    assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closed);
+    assert!(a.session(&one.scope).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn zero_ttl_releases_the_mapping_but_retains_the_receipt() {
+    let (state, clock) = timed_pool(1000).await;
+    let deadline = 10_000;
+    let last = request("tenant", "prod", "S1", "last", Some(0));
+    let original = reserve(&state, &last, deadline).await;
+    complete(&state, &last, &original).await;
+    assert!(state.session(&last.scope).await.unwrap().is_none());
+    let old = member_for(&state, &original).await;
+    assert_eq!((old.sessions, old.running_requests), (0, 0));
+    assert_eq!(old.phase, ServiceMemberPhase::Ready);
+
+    // The previous member is still usable, but the second has more free slots.
+    let busy = request("tenant", "prod", "other", "busy", None);
+    assert_eq!(
+        reserve(&state, &busy, deadline).await.mapping.member_id,
+        original.mapping.member_id
+    );
+    let mut pool = read_pool(&state, "prod").await;
+    pool.policy.max_replicas = 2;
+    pool.policy.reserved_replicas = 2;
+    let alias = apply_pool(&state, pool, "expand").await;
+    let other = allocate(&state, &alias, "1").await.unwrap();
+    mark_ready(&state, &other, "runtime2").await;
+    let next = request("tenant", "prod", "S1", "next", None);
+    let fresh = reserve(&state, &next, deadline).await;
+    assert_ne!(fresh.mapping.member_id, original.mapping.member_id);
+    assert_ne!(fresh.mapping.revision, original.mapping.revision);
+    complete(&state, &last, &original).await;
+    assert_eq!(saved_session(&state, &next).await.in_flight, 1);
+    assert_eq!(member_for(&state, &fresh).await.running_requests, 1);
+    assert!(matches!(
+        state.try_admit_service(&last, deadline).await.unwrap(),
+        Admission::Duplicate(r) if r.admission_id == original.admission_id
+    ));
+    clock.store(1000 + 86_400_000 - 1, Ordering::SeqCst);
+    assert!(state.has_service_receipt(&last).await.unwrap());
+    clock.fetch_add(1, Ordering::SeqCst);
+    assert!(!state.has_service_receipt(&last).await.unwrap());
+}
+
+#[tokio::test]
+async fn queued_requests_cannot_follow_a_zero_ttl_session_into_its_next_mapping() {
+    let (state, _) = timed_pool(1000).await;
+    let deadline = 10_000;
+    let mut held = Vec::new();
+    for i in 0..8 {
+        let r = request("tenant", "prod", "busy", &i.to_string(), None);
+        held.push(reserve(&state, &r, deadline).await);
+    }
+    let last = request("tenant", "prod", "S1", "last", Some(0));
+    assert!(matches!(
+        state.try_admit_service(&last, deadline).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    let late = request("tenant", "prod", "S1", "late", None);
+    let progress = Default::default();
+    let queued = state.admit_service(&late, deadline, &progress);
+    tokio::pin!(queued);
+    tokio::select! { biased; _ = &mut queued => panic!(), _ = tokio::task::yield_now() => {} }
+    complete(&state, &held[0].request, &held[0]).await;
+    let final_receipt = reserve(&state, &last, deadline).await;
+    complete(&state, &last, &final_receipt).await;
+    assert!(state.session(&last.scope).await.unwrap().is_none());
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), queued)
+            .await
+            .unwrap(),
+        Err(adx_agent_core::error::Error::Conflict(_))
+    ));
+    let fresh = request("tenant", "prod", "S1", "fresh", None);
+    reserve(&state, &fresh, deadline).await;
 }
 
 #[tokio::test]
@@ -276,7 +361,8 @@ async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
     assert_eq!(member.running_requests, 2);
 }
 
-struct PauseExpiryMemberRead {
+struct PauseRead {
+    prefix: &'static str,
     inner: Arc<MemoryRepository>,
     armed: std::sync::atomic::AtomicBool,
     paused: tokio::sync::Notify,
@@ -284,7 +370,7 @@ struct PauseExpiryMemberRead {
 }
 
 #[async_trait::async_trait]
-impl Repository for PauseExpiryMemberRead {
+impl Repository for PauseRead {
     async fn time_ms(&self) -> adx_agent_store::Result<u64> {
         self.inner.time_ms().await
     }
@@ -293,7 +379,7 @@ impl Repository for PauseExpiryMemberRead {
         &self,
         key: &adx_agent_store::Key,
     ) -> adx_agent_store::Result<Option<adx_agent_store::Record>> {
-        if key.as_str().starts_with("service-member:") && self.armed.swap(false, Ordering::SeqCst) {
+        if key.as_str().starts_with(self.prefix) && self.armed.swap(false, Ordering::SeqCst) {
             self.paused.notify_one();
             self.resume.notified().await;
         }
@@ -312,6 +398,37 @@ impl Repository for PauseExpiryMemberRead {
     ) -> adx_agent_store::Result<Vec<(String, adx_agent_store::Record)>> {
         self.inner.page(index, cursor, limit).await
     }
+}
+
+#[tokio::test]
+async fn duplicate_completion_racing_with_zero_ttl_rebind_is_idempotent() {
+    let paused = Arc::new(PauseRead {
+        prefix: "service-session:",
+        inner: Arc::new(MemoryRepository::default()),
+        armed: Default::default(),
+        paused: Default::default(),
+        resume: Default::default(),
+    });
+    let state = AgentState::new(paused.clone());
+    ready_pool(&state, "tenant", "prod").await;
+    let deadline = state.service_time_ms().await.unwrap() + 10_000;
+    let last = request("tenant", "prod", "S1", "last", Some(0));
+    let old = reserve(&state, &last, deadline).await;
+    paused.armed.store(true, Ordering::SeqCst);
+    let delayed = complete(&state, &last, &old);
+    tokio::pin!(delayed);
+    tokio::select! {
+        _ = &mut delayed => panic!("expected to pause after reading the receipt"),
+        _ = paused.paused.notified() => {}
+    }
+    complete(&state, &last, &old).await;
+    let next = request("tenant", "prod", "S1", "next", None);
+    let fresh = reserve(&state, &next, deadline).await;
+    paused.resume.notify_one();
+    delayed.await;
+    let session = saved_session(&state, &next).await;
+    assert_eq!(session.mapping, fresh.mapping);
+    assert_eq!(session.in_flight, 1);
 }
 
 #[tokio::test]
@@ -334,7 +451,8 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
     assert!(state.session(&original.scope).await.unwrap().is_some());
 
     time.store(4000, Ordering::SeqCst);
-    let paused = Arc::new(PauseExpiryMemberRead {
+    let paused = Arc::new(PauseRead {
+        prefix: "service-member:",
         inner: repository,
         armed: std::sync::atomic::AtomicBool::new(true),
         paused: tokio::sync::Notify::new(),
@@ -424,7 +542,7 @@ async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
     let member = member_for(&a, &second).await;
     time.store(20_000, Ordering::SeqCst);
     a.sweep_service_activity(&member).await.unwrap();
-    assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closed);
+    assert!(a.session(&one.scope).await.unwrap().is_none());
     assert_eq!(saved_session(&a, &two).await.in_flight, 1);
     for receipt in [&first, &second] {
         assert!(a
@@ -506,10 +624,7 @@ async fn unknown_admission_uses_exact_receipt_and_does_not_reapply_a_retry() {
     assert_eq!(saved.in_flight, 1);
     assert_eq!(saved.phase, SessionPhase::Closing);
     complete(&b, &request, &original).await;
-    assert_eq!(
-        saved_session(&a, &request).await.phase,
-        SessionPhase::Closed
-    );
+    assert!(a.session(&request.scope).await.unwrap().is_none());
 }
 
 #[tokio::test]

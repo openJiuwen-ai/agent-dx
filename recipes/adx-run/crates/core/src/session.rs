@@ -92,7 +92,6 @@ pub struct SessionMapping {
 pub enum SessionPhase {
     Active,
     Closing,
-    Closed,
     RecoveryRequired,
 }
 

@@ -103,6 +103,10 @@ impl Queue {
         {
             self.sequence = self.sequence.saturating_add(1);
         }
+        if r.effective_ttl_seconds() == 0 {
+            self.items.retain(|w| w.session != r.scope.session);
+            return;
+        }
         self.items.retain(|w| !w.matches(r));
         // Move the just-served session behind the others, preserving FIFO order.
         let mut same: Vec<_> = self
@@ -232,6 +236,7 @@ impl AgentState {
                     tokio::time::sleep(Duration::from_millis((100 + jitter).min(remaining))).await;
                 }
                 Admission::Full { until } => {
+                    scan.queued = true;
                     cancellation.request.get_or_insert(request);
                     let stop = *wait_deadline.get_or_insert(until);
                     if scan.more {
@@ -439,8 +444,7 @@ impl AgentState {
                 next.notify_one();
             }
         }
-        // A lease can lapse while this replica is stalled. Recheck the original
-        // deadline and ownership in admission instead of sleeping on a missing row.
+        // Wake local waiters removed by a closing session or an expired lease.
         for weak in pending.values() {
             if let Some(next) = weak.upgrade() {
                 next.notify_one();

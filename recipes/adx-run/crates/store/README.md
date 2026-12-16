@@ -6,6 +6,8 @@ Run Ingress 使用独立的 AgentState 连接执行共享请求的准入和结�
 
 每个 Run Ingress 最多缓存 1024 个池和版本组合的候选分页游标。游标仅用于选择下一页起点，读取成员和提交事务时不持有游标锁。准入冲突后重新读取权威状态，由同一 Redis CAS 校验池、队列、会话、收据和成员版本。显式重建会话仍搜索完整成员索引。
 
+TTL 为 0 的请求成功准入后，Session 进入 `closing` 并撤销同一 Session 的排队请求。最后一个在途请求结算时，Store 原子删除映射与活跃索引并更新成员计数。相同 Session ID 可随新请求 ID 立即重新准入，已结算收据独立保留 24 小时。
+
 故障成员的运行代次确认停止且在途请求结清后，AgentState 可以在同一 Session 仍有请求排队时解除成员占用。计算映射过期时间的事务同时校验队列和 Session 版本。详见[共享池说明](../../reference.md)。
 
 AgentState 为不可变模板提供最多 1024 条 FIFO 本地缓存，键包括 tenant/name/version；克隆 AgentState 共享该缓存，同键在途加载合并。不存在和错误结果不缓存，模板发布仍执行原权威条件写。AgentBinding 查询始终访问 Repository，不使用模板缓存作为存储故障降级；Activator 自身可缓存已验证的成功激活绑定，见 [Activator](../../activator/README.md#激活缓存)。

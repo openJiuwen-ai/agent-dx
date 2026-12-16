@@ -140,7 +140,7 @@ impl AgentApi {
             (&Method::PUT, ["scale"])
                 | (
                     &Method::POST,
-                    ["retire"] | ["sessions", _, "close" | "recover" | "rebuild"]
+                    ["retire"] | ["sessions", _, "recover" | "rebuild"]
                 )
         ) {
             return Err(Error::NotFound);
@@ -159,9 +159,6 @@ impl AgentApi {
                 },
             },
             ["retire"] => PoolAction::Retire,
-            ["sessions", session, "close"] => PoolAction::Close {
-                session_id: segment(session)?,
-            },
             ["sessions", session, "recover"] => PoolAction::Recover {
                 session_id: segment(session)?,
             },

@@ -241,9 +241,6 @@ pub enum PoolAction {
         target: Option<u32>,
     },
     Retire,
-    Close {
-        session_id: String,
-    },
     Recover {
         session_id: String,
     },

@@ -469,7 +469,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 drop(wire);
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
-                        if state.session(&websocket).await.unwrap().unwrap().phase == adx_agent_core::session::SessionPhase::Closed {
+                        if state.session(&websocket).await.unwrap().is_none() {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;

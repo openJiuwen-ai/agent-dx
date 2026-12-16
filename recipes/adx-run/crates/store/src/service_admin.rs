@@ -1,6 +1,6 @@
 //! Scoped administration for the durable alias pool and its sessions.
 use crate::{
-    session::{mapped_member_key, receipt_key, session_key, HISTORY_RETENTION_MS},
+    session::{mapped_member_key, receipt_key, session_key},
     state::{check, put},
     AgentState, Check, Error, Key, PoolIntent, Record, Result, Revision, ServiceMember,
     ServiceMemberPhase, Transaction,
@@ -107,21 +107,6 @@ impl AgentState {
                     let mut operation = saved.operation;
                     if operation.status == "accepted" {
                         let status = match &saved.input.action {
-                            PoolAction::Close { session_id } => {
-                                let scope = scoped_session(&request.scope, session_id)?;
-                                match self.session(&scope).await? {
-                                    None => "complete",
-                                    Some(session)
-                                        if session.mapping.revision != operation.revision =>
-                                    {
-                                        "superseded"
-                                    }
-                                    Some(session) if session.phase == SessionPhase::Closed => {
-                                        "complete"
-                                    }
-                                    _ => "accepted",
-                                }
-                            }
                             _ if operation.revision != pool.scale_revision => "superseded",
                             PoolAction::Retire if pool.physical_members() == 0 => "complete",
                             PoolAction::Scale { .. }
@@ -215,7 +200,6 @@ impl AgentState {
             ];
             let mut writes = Vec::new();
             let mut deletes = Vec::new();
-            let mut terminal_session = None;
             match &input.action {
                 PoolAction::Scale { .. } | PoolAction::Retire => {
                     if pool.scale_revision != input.expected_revision {
@@ -233,8 +217,7 @@ impl AgentState {
                     pool.scale_revision = operation.revision.clone();
                     writes.push(put(&pool_key, &pool)?);
                 }
-                action @ (PoolAction::Close { session_id }
-                | PoolAction::Recover { session_id }
+                action @ (PoolAction::Recover { session_id }
                 | PoolAction::Rebuild { session_id, .. }) => {
                     let scope = scoped_session(&input.scope, session_id)?;
                     let key = session_key(&scope)?;
@@ -256,15 +239,7 @@ impl AgentState {
                         checks.push(check(&old_member, &old_record));
                         Some(old_record.decode::<ServiceMember>()?)
                     };
-                    let previous_mapping = session.mapping.clone();
                     match action {
-                        PoolAction::Close { .. } if session.phase != SessionPhase::Closed => {
-                            session.phase = SessionPhase::Closing;
-                            session.idle_deadline_unix_ms = None;
-                            if session.in_flight == 0 {
-                                session.phase = SessionPhase::Closed;
-                            }
-                        }
                         PoolAction::Recover { .. }
                             if session.phase == SessionPhase::RecoveryRequired =>
                         {
@@ -303,6 +278,21 @@ impl AgentState {
                                     Error::Unavailable("no ready replacement session member".into())
                                 })?;
                             checks.push(check(&candidate, &candidate_record));
+                            if let Some(member) = attached.as_mut() {
+                                if !self
+                                    .detach_session(
+                                        &scope,
+                                        &session.mapping,
+                                        member,
+                                        &mut checks,
+                                        &mut deletes,
+                                    )
+                                    .await?
+                                {
+                                    continue;
+                                }
+                                writes.push(put(&old_member, &*member)?);
+                            }
                             session.mapping =
                                 replacement.session_mapping(operation.revision.clone())?;
                             session.phase = SessionPhase::Active;
@@ -316,41 +306,16 @@ impl AgentState {
                             ))
                         }
                     }
-                    let release = session.phase == SessionPhase::Closed
-                        || matches!(action, PoolAction::Rebuild { .. });
-                    if let Some(member) = attached.as_mut().filter(|_| release) {
-                        if !self
-                            .detach_session(
-                                &scope,
-                                &previous_mapping,
-                                member,
-                                &mut checks,
-                                &mut deletes,
-                            )
-                            .await?
-                        {
-                            continue;
-                        }
-                        writes.push(put(&old_member, &*member)?);
-                    }
                     let now = self.store.time_ms().await?;
-                    if session.phase == SessionPhase::Active && session.in_flight == 0 {
+                    if session.in_flight == 0 {
                         session.idle_deadline_unix_ms = Some(
                             now.saturating_add(u64::from(session.effective_ttl_seconds) * 1000),
                         );
                     }
                     session.last_activity_unix_ms = now;
                     writes.push(put(&key, &session)?);
-                    if session.phase == SessionPhase::Closed {
-                        terminal_session = Some(key);
-                    }
                     operation.revision = session.mapping.revision;
-                    operation.status = if session.phase == SessionPhase::Closing {
-                        "accepted"
-                    } else {
-                        "complete"
-                    }
-                    .into();
+                    operation.status = "complete".into();
                 }
             }
             writes.push(put(
@@ -360,10 +325,7 @@ impl AgentState {
                     operation: operation.clone(),
                 },
             )?);
-            let mut tx = Transaction::with_deletes(checks, writes, deletes)?;
-            if let Some(key) = terminal_session {
-                tx = tx.retain(&key, HISTORY_RETENTION_MS)?;
-            }
+            let tx = Transaction::with_deletes(checks, writes, deletes)?;
             match self.store.commit(&tx).await {
                 Ok(true) => return Ok(operation),
                 Ok(false) => {}

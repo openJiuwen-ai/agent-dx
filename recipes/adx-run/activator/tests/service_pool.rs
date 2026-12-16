@@ -207,14 +207,6 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
         })
         .await
         .unwrap();
-    let in_flight = async || {
-        state
-            .session(&request.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .in_flight
-    };
     let receipt_query = PoolQuery {
         scope: scope.clone(),
         query: PoolQueryKind::Receipt {
@@ -252,7 +244,15 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     platform.confirm_deleted(record.clone());
     service.reconcile_service_pools().await.unwrap();
     assert_eq!(read_receipt().await["phase"], "suspect");
-    assert_eq!(in_flight().await, 1);
+    assert_eq!(
+        state
+            .session(&request.scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .in_flight,
+        1
+    );
 
     record.runtime_id = Some(runtime_id.clone());
     platform.confirm_deleted(record);
@@ -276,7 +276,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     assert_eq!(settled["phase"], "completed");
     assert_eq!(settled["admission_id"], receipt.admission_id);
     assert_eq!(settled["mapping_revision"], receipt.mapping.revision);
-    assert_eq!(in_flight().await, 0);
+    assert!(state.session(&request.scope).await.unwrap().is_none());
     let operation = state
         .query_service_pool(&PoolQuery {
             scope,

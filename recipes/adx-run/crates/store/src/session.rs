@@ -23,6 +23,7 @@ const ADMISSION_PAGES: usize = 3;
 pub(crate) struct AdmissionScan {
     unread: Option<u64>,
     pub(crate) more: bool,
+    pub(crate) queued: bool,
 }
 
 pub(crate) enum Selection<'a> {
@@ -34,7 +35,7 @@ pub(crate) enum Selection<'a> {
     Rebuild,
 }
 
-pub(crate) const HISTORY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+const RECEIPT_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(crate) fn session_key(scope: &SessionScope) -> Result<Key> {
     Key::new(
@@ -192,10 +193,16 @@ impl AgentState {
                 if w.owner != request.owner && w.live_until > now {
                     return Err(Error::Conflict("request already waiting".into()));
                 }
+            } else if scan.queued {
+                // A revoked waiter must not enter a new mapping after the old one disappears.
+                if now >= deadline {
+                    return Ok(Admission::DeadlineElapsed { until: deadline });
+                }
+                return Err(Error::Conflict("admission wait is no longer active".into()));
             }
             queue.prune(now);
             if let Some((record, session)) = &stored {
-                if matches!(session.phase, SessionPhase::Closing | SessionPhase::Closed) {
+                if session.phase == SessionPhase::Closing {
                     return Err(Error::Conflict("session is no longer open".into()));
                 }
                 if session
@@ -1028,22 +1035,21 @@ impl AgentState {
             if receipt.phase == ReceiptPhase::Completed {
                 return Ok(());
             }
-            let (session_record, mut session) = self
-                .load::<Session>(&session_key)
-                .await?
-                .ok_or_else(|| Error::Corrupt("receipt session missing".into()))?;
-            if receipt.mapping.revision != session.mapping.revision {
-                return Err(Error::Conflict("receipt mapping has been replaced".into()));
-            }
+            let session = self.load::<Session>(&session_key).await?;
             let member_key = mapped_member_key(&request.scope, &receipt.mapping)?;
-            let (member_record, mut member) = self
-                .load::<ServiceMember>(&member_key)
-                .await?
-                .ok_or_else(|| Error::Corrupt("receipt member missing".into()))?;
+            let member = self.load::<ServiceMember>(&member_key).await?;
+            // A concurrent settlement can delete or replace the mapping after we read the receipt.
             let unsettled = unsettled_key(&receipt)?;
             let Some(unsettled_record) = self.store.get(&unsettled).await? else {
                 continue;
             };
+            let (session_record, mut session) =
+                session.ok_or_else(|| Error::Corrupt("receipt session missing".into()))?;
+            if receipt.mapping.revision != session.mapping.revision {
+                return Err(Error::Conflict("receipt mapping has been replaced".into()));
+            }
+            let (member_record, mut member) =
+                member.ok_or_else(|| Error::Corrupt("receipt member missing".into()))?;
             let now = self.store.time_ms().await?;
             decrement(&mut member.running_requests)?;
             decrement(&mut session.in_flight)?;
@@ -1068,47 +1074,42 @@ impl AgentState {
                 .await?;
             queue.prune(now);
             checks.push(qcheck);
-            if session.in_flight == 0 {
-                if session.phase == SessionPhase::Closing {
-                    if !self
-                        .detach_session(
-                            &session.scope,
-                            &session.mapping,
-                            &mut member,
-                            &mut checks,
-                            &mut deletes,
-                        )
-                        .await?
-                    {
-                        continue;
-                    }
-                    session.phase = SessionPhase::Closed;
-                } else if !queue
-                    .items
-                    .iter()
-                    .any(|w| w.session == request.scope.session)
+            let mut writes = vec![put(&receipt_key, &receipt)?];
+            if session.in_flight == 0 && session.phase == SessionPhase::Closing {
+                if !self
+                    .detach_session(
+                        &session.scope,
+                        &session.mapping,
+                        &mut member,
+                        &mut checks,
+                        &mut deletes,
+                    )
+                    .await?
+                {
+                    continue;
+                }
+                deletes.push(session_key.clone());
+            } else {
+                if session.in_flight == 0
+                    && !queue
+                        .items
+                        .iter()
+                        .any(|w| w.session == request.scope.session)
                 {
                     session.idle_deadline_unix_ms = Some(
                         now.checked_add(u64::from(session.effective_ttl_seconds) * 1000)
                             .ok_or_else(|| Error::Corrupt("session deadline overflow".into()))?,
                     );
                 }
-            }
-            let mut writes = vec![put(&receipt_key, &receipt)?, put(&member_key, &member)?];
-            if receipt.request.transient {
-                deletes.push(session_key.clone());
-            } else {
                 writes.push(put(&session_key, &session)?);
             }
-            let mut tx = Transaction::with_deletes(checks, writes, deletes)?
+            writes.push(put(&member_key, &member)?);
+            let tx = Transaction::with_deletes(checks, writes, deletes)?
                 .with_time_bounds(
                     expired_reservation.then_some(receipt.lease_until_unix_ms),
                     None,
                 )
-                .retain(&receipt_key, HISTORY_RETENTION_MS)?;
-            if session.phase == SessionPhase::Closed && !receipt.request.transient {
-                tx = tx.retain(&session_key, HISTORY_RETENTION_MS)?;
-            }
+                .retain(&receipt_key, RECEIPT_RETENTION_MS)?;
             match self.store.commit(&tx).await {
                 Ok(true) => {
                     if !queue.items.is_empty() {
