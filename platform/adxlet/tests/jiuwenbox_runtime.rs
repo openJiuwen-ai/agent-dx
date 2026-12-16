@@ -2126,7 +2126,8 @@ async fn native_orphan_budget_progresses_past_a_failed_delete() {
 async fn native_orphan_waits_for_a_complete_authority_transfer() {
     use adx_protocol::control as pb;
     let fixture = Fixture::new();
-    let driver = fixture.driver().await;
+    // Give inventory the same RPC budget as inspection. This test exercises a truncated stream.
+    let driver = fixture.driver_with_timeout(Duration::from_secs(2)).await;
     let node = authority::manager(Arc::new(driver));
     let mut authority = authority::Fixture::new().await;
     authority.cycle(&node).await.unwrap();
@@ -2135,7 +2136,8 @@ async fn native_orphan_waits_for_a_complete_authority_transfer() {
         references_version: "0/1/1".into(),
         ..Default::default()
     }];
-    assert!(authority.cycle(&node).await.is_err());
+    let error = authority.cycle(&node).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DataLoss);
     assert!(fixture
         .backend
         .refs
