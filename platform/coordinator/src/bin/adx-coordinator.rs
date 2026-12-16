@@ -1059,14 +1059,7 @@ mod tests {
         let config: super::Config = serde_json::from_value(example.clone()).unwrap();
         assert!(!config.metrics.export_environment_labels);
         assert_eq!(config.metrics.environment_labels_max_bytes, 512);
-        example["metrics"] = serde_json::json!({
-            "export_environment_labels": true,
-            "environment_labels_max_bytes": 320,
-        });
-        let config: super::Config = serde_json::from_value(example.clone()).unwrap();
-        assert!(config.metrics.export_environment_labels);
-        assert_eq!(config.metrics.environment_labels_max_bytes, 320);
-        example["metrics"]["typo"] = serde_json::json!(true);
+        example["metrics"] = serde_json::json!({"typo": true});
         assert!(serde_json::from_value::<super::Config>(example).is_err());
     }
 

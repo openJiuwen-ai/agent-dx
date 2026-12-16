@@ -1519,60 +1519,6 @@ async fn periodic_recovery_does_not_rescan_a_healthy_view_with_a_pending_commit(
 
 #[tokio::test]
 #[ignore = "requires real Redis and generated mTLS certificates"]
-async fn environment_inventory_reports_tenant_and_keeps_labels_opt_in() {
-    let mut rig = Rig::new().await;
-    let mut request = Rig::request("labeled", 0);
-    let spec = request.create.as_mut().unwrap().spec.as_mut().unwrap();
-    spec.scheduling.get_or_insert_with(Default::default).labels = [
-        ("jobid".into(), "job-001".into()),
-        ("tenant_id".into(), "custom".into()),
-        ("job-id".into(), "legacy".into()),
-    ]
-    .into();
-    rig.nodes[0]
-        .create_local_environment(request)
-        .await
-        .unwrap();
-    let inventory = rig.rpc.environment_metrics().await.unwrap();
-    assert!(inventory.contains(r#"tenant_id="tenant""#), "{inventory}");
-    assert!(!inventory.contains("label_"));
-    assert!(!inventory.contains("job-001"));
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let lease = adx_coordinator::lease::CoordinatorLease::new(
-        &rig._redis.url,
-        "metrics-test",
-        Duration::from_secs(3),
-    )
-    .unwrap();
-    let server = tokio::spawn(adx_coordinator::metrics::serve_configured(
-        listener,
-        rig.rpc.clone(),
-        lease,
-        None,
-        adx_coordinator::metrics::EnvironmentMetricsConfig {
-            export_environment_labels: true,
-            ..Default::default()
-        },
-    ));
-    let detail = try_scrape_path(address, "/metrics/environments")
-        .await
-        .unwrap();
-    let aggregate = scrape_metrics(address).await;
-    server.abort();
-    assert!(
-        detail.contains(r#"tenant_id="tenant",label_jobid="job-001",label_tenant_id="custom""#),
-        "{detail}"
-    );
-    assert!(!detail.contains("legacy"));
-    assert!(detail.contains(r#"adx_environment_labels_dropped{reason="invalid_key"} 1"#));
-    assert!(!aggregate.contains("label_jobid"));
-    assert!(!aggregate.contains("adx_environment_labels_dropped"));
-}
-
-#[tokio::test]
-#[ignore = "requires real Redis and generated mTLS certificates"]
 async fn concurrent_local_entries_converge_and_fallback_preserves_both_ledgers() {
     let mut rig = Rig::new().await;
     let mut a = rig.nodes[0].clone();
@@ -3535,6 +3481,10 @@ async fn local_first_replay_uses_native_published_spec_with_labels() {
     assert_eq!(stored.spec.scheduling.labels["note"], "line one\nline two");
     assert!(!stored.spec.env.contains_key("note"));
     assert!(stored.spec.scheduling.labels.contains_key("note"));
+    let inventory = rig.rpc.environment_metrics().await.unwrap();
+    assert!(inventory.contains(r#",tenant_id="tenant"} 1"#));
+    assert!(!inventory.contains("label_note"));
+    assert!(!inventory.contains("adx_environment_labels_dropped"));
     request
         .create
         .as_mut()

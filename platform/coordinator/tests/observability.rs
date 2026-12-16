@@ -2,6 +2,8 @@ mod common;
 #[path = "../../../build/observability/tests/prometheus.rs"]
 mod prometheus;
 use adx_coordinator::{
+    lease::CoordinatorLease,
+    metrics::serve_configured,
     rpc::CoordinatorRpc,
     storage::{NodeSession, RedisStore},
     Node, Placement,
@@ -125,7 +127,7 @@ async fn environment_inventory_groups_jobs_within_each_tenant() {
         running.spec.scheduling.labels = [
             ("jobid".into(), "job-001".into()),
             ("job-id".into(), "legacy".into()),
-            ("description".into(), "x".repeat(129)),
+            ("team".into(), "ops".into()),
         ]
         .into();
         session
@@ -135,43 +137,29 @@ async fn environment_inventory_groups_jobs_within_each_tenant() {
         session.commit(running).await.unwrap();
     }
     let rpc = coordinator(&store).await;
+    assert!(!rpc.metrics().await.unwrap().contains("label_jobid"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let lease = adx_coordinator::lease::CoordinatorLease::new(
-        &redis.url,
-        "inventory",
-        Duration::from_secs(3),
-    )
+    let lease = CoordinatorLease::new(&redis.url, "inventory", Duration::from_secs(3)).unwrap();
+    // Only the complete ,label_jobid="job-001" field fits.
+    let config = serde_json::from_value(serde_json::json!({
+        "export_environment_labels": true, "environment_labels_max_bytes": 22
+    }))
     .unwrap();
-    let server = tokio::spawn(adx_coordinator::metrics::serve_configured(
-        listener,
-        rpc,
-        lease,
-        None,
-        adx_coordinator::metrics::EnvironmentMetricsConfig {
-            export_environment_labels: true,
-            ..Default::default()
-        },
-    ));
+    let server = tokio::spawn(serve_configured(listener, rpc, lease, None, config));
     let mut collector =
         prometheus::Collector::start_at("inventory", address, "/metrics/environments").await;
-    collector.wait_value(
-        r#"count(sum by (adx_env, tenant_id, label_jobid) (adx_environment_info{state="Running",label_jobid!=""}))"#,
-        2.0,
-    ).await;
+    let jobs = r#"sum by (adx_env, tenant_id, label_jobid) (adx_environment_info{state="Running",label_jobid="job-001"})"#;
+    collector.wait_value(&format!("count({jobs})"), 2.0).await;
     for (tenant, count) in [("east", 2.0), ("west", 1.0)] {
         let query = format!(
-            r#"sum by (adx_env, tenant_id, label_jobid) (adx_environment_info{{state="Running",label_jobid="job-001",tenant_id="{tenant}"}})"#
+            r#"sum(adx_environment_info{{state="Running",tenant_id="{tenant}",label_jobid="job-001"}})"#
         );
         collector.wait_value(&query, count).await;
     }
     for reason in ["invalid_key", "size_limit"] {
-        collector
-            .wait_value(
-                &format!(r#"adx_environment_labels_dropped{{reason="{reason}"}}"#),
-                3.0,
-            )
-            .await;
+        let query = format!(r#"adx_environment_labels_dropped{{reason="{reason}"}}"#);
+        collector.wait_value(&query, 3.0).await;
     }
     collector.capture().await;
     server.abort();

@@ -1333,9 +1333,9 @@ async fn coordinator_process_loads_configuration_and_restores_bootstrap_credenti
         })
         .await
         .unwrap();
-        assert!(!scrape_metrics(metrics_address)
-            .await
-            .contains("adx_coordinator_deleted_records"));
+        let aggregate = scrape_metrics(metrics_address).await;
+        assert!(!aggregate.contains("adx_coordinator_deleted_records"));
+        assert!(!aggregate.contains("adx_environment_labels_dropped"));
         let detail = try_scrape_path(metrics_address, "/metrics/environments")
             .await
             .unwrap();

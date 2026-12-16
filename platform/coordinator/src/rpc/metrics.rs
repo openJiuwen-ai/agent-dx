@@ -599,31 +599,21 @@ mod tests {
             start.elapsed().as_micros()
         );
         assert_eq!(catalog.observation_summary().starting, 100000);
-        // Only the optional inventory endpoint takes a full snapshot. Rendering
-        // must complete while State is held, with exactly one row per Environment.
-        for export_environment_labels in [false, true] {
+        // Check cardinality and scrape cost with State still held.
+        for (export_environment_labels, expected) in [(false, 0), (true, 100_000)] {
+            let config = EnvironmentMetricsConfig {
+                export_environment_labels,
+                ..Default::default()
+            };
             let start = std::time::Instant::now();
-            let inventory = rpc
-                .environment_metrics_with(EnvironmentMetricsConfig {
-                    export_environment_labels,
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
+            let text = rpc.environment_metrics_with(config).await.unwrap();
             eprintln!(
                 "inventory_100k labels={export_environment_labels} elapsed_us={} bytes={}",
                 start.elapsed().as_micros(),
-                inventory.len()
+                text.len()
             );
-            assert_eq!(inventory.matches("adx_environment_info{").count(), 100_000);
-            assert_eq!(
-                inventory.matches("label_jobid=").count(),
-                if export_environment_labels {
-                    100_000
-                } else {
-                    0
-                }
-            );
+            assert_eq!(text.matches("adx_environment_info{").count(), 100_000);
+            assert_eq!(text.matches("label_jobid=").count(), expected);
         }
         drop(state);
         // A prepared authoritative rebuild replaces summaries with the directory.
