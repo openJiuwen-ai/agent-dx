@@ -33,8 +33,8 @@ use super::{
     types::{
         AttributeChange, BackendInode, CreatedFile, DirectoryEntry, DirectoryHandle, Entry,
         FileAttributes, FileHandle, FileKind, FileLockConflict, FileLockKind, FileLockOwner,
-        FileLockType, FilesystemCapacity, OpenOptions, ReadRequest, ReleaseKind, RenameFlags,
-        RequestContext, SetAttrOptions, SpecialFileKind, SyncMode, WriteOptions,
+        FileLockType, FilesystemCapacity, OpenOptions, OpenedFile, ReadRequest, ReleaseKind,
+        RenameFlags, RequestContext, SetAttrOptions, SpecialFileKind, SyncMode, WriteOptions,
     },
 };
 use crate::node::storage::{
@@ -1483,11 +1483,22 @@ impl Backend for OwnerFs {
 
     fn open_with_options(
         &self,
-        _: &RequestContext,
+        ctx: &RequestContext,
         inode: BackendInode,
         flags: i32,
         options: OpenOptions,
     ) -> Result<FileHandle> {
+        self.open_with_read_hint(ctx, inode, flags, options)
+            .map(|opened| opened.handle)
+    }
+
+    fn open_with_read_hint(
+        &self,
+        _: &RequestContext,
+        inode: BackendInode,
+        flags: i32,
+        options: OpenOptions,
+    ) -> Result<OpenedFile> {
         self.require_local()?
             .open_with_options(inode, flags, options)
     }
@@ -4893,7 +4904,7 @@ impl LocalOwnerFs {
         inode: BackendInode,
         flags: i32,
         options: OpenOptions,
-    ) -> Result<FileHandle> {
+    ) -> Result<OpenedFile> {
         self.check_inode_namespace(inode)?;
         if inode.value == OWNERFS_ROOT_INODE {
             return Err(Error::coded(
@@ -4913,27 +4924,29 @@ impl LocalOwnerFs {
         let root_use = match self.roots.enter_root(&record.root_id, right) {
             Ok(root_use) => root_use,
             Err(error) if error.code() == afs_error::NODE_OWNER_GRANT_UNAVAILABLE => {
-                let mut opened = None;
-                let (remote, ()) =
+                let (remote, opened) =
                     self.with_remote_root_retry(&record.root_id, record.epoch, right, |remote| {
-                        let (file, _attributes) = remote.files.open_with_options(
+                        remote.files.open_with_options(
                             &remote.grant,
                             record.relative.as_path().as_os_str(),
                             flags,
                             Some(&record.identity),
                             options,
-                        )?;
-                        opened = Some(file);
-                        Ok(())
+                        )
                     })?;
                 let mut state = self.state.lock().map_err(|_| poisoned())?;
-                return Ok(state.insert_remote_file_handle(
+                let writable = flags_allow_write(flags);
+                let handle = state.insert_remote_file_handle(
                     remote.grant,
                     remote.files,
-                    opened.ok_or_else(|| stale("remote open did not return a file handle"))?,
-                    flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0,
-                    flags_allow_write(flags),
-                ));
+                    opened.file,
+                    writable,
+                    writable,
+                );
+                return Ok(OpenedFile {
+                    handle,
+                    has_open_body: opened.has_open_body && !writable,
+                });
             }
             Err(error) => return Err(error),
         };
@@ -4972,7 +4985,7 @@ impl LocalOwnerFs {
         let write_sync = write_sync_mode_from_flags(flags);
         let needs_flush = flags & libc::O_TRUNC != 0 && write_sync == WriteSyncMode::None;
         let mut state = self.state.lock().map_err(|_| poisoned())?;
-        Ok(state.insert_file_handle(
+        let handle = state.insert_file_handle(
             files::LocalOpenFile {
                 #[cfg(test)]
                 private_binding: Some(Box::new(root::PrivateRootBinding::from_grant(
@@ -4986,7 +4999,65 @@ impl LocalOwnerFs {
             needs_flush,
             write_sync,
             flags,
-        ))
+        );
+        Ok(OpenedFile {
+            handle,
+            has_open_body: false,
+        })
+    }
+
+    // An OPEN cache hit makes no Home RPC. Reject known fences before serving
+    // bytes, without refreshing an old handle into a new Home or root.
+    fn check_remote_read(&self, grant: &RootGrant) -> Result<()> {
+        self.roots.check_control_session()?;
+        let roots = self.remote_roots.lock().map_err(|_| poisoned())?;
+        Self::check_read_grant(grant, roots.get(&grant.id))
+    }
+
+    fn check_read_grant(grant: &RootGrant, current: Option<&RemoteRoot>) -> Result<()> {
+        if let Some(current) = current
+            && (current.grant.epoch != grant.epoch
+                || current.grant.home_session_id != grant.home_session_id
+                || current.grant.access_generation != grant.access_generation)
+        {
+            return Err(Error::coded(
+                afs_error::NODE_OWNER_STALE_HANDLE,
+                "OwnerFs read grant was superseded",
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_read_cached(
+        &self,
+        handle: FileHandle,
+        read: ReadRequest,
+    ) -> Result<Option<prost::bytes::Bytes>> {
+        let Ok(state) = self.state.try_lock() else {
+            return Ok(None);
+        };
+        let Some(slot) = state.file_handles.get(&handle).cloned() else {
+            return Ok(None);
+        };
+        drop(state);
+        let Ok(slot) = slot.try_lock() else {
+            return Ok(None);
+        };
+        slot.ensure_open()?;
+        let OpenFileHandle::Remote(file) = &slot.file else {
+            return Ok(None);
+        };
+        if file.writable {
+            return Ok(None);
+        }
+        self.roots.check_control_session()?;
+        let Ok(roots) = self.remote_roots.try_lock() else {
+            return Ok(None);
+        };
+        Self::check_read_grant(&file.grant, roots.get(&file.grant.id))?;
+        drop(roots);
+        file.files
+            .try_read_cached(&file.grant, &file.handle, read.offset, read.size)
     }
 
     fn read(&self, handle: FileHandle, offset: u64, out: &mut [u8]) -> Result<usize> {
@@ -4998,7 +5069,10 @@ impl LocalOwnerFs {
             OpenFileHandle::Local(file) => {
                 file.handle.file.read_at(offset, out).map_err(Error::from)
             }
-            OpenFileHandle::Remote(file) => file.files.read(&file.grant, &file.handle, offset, out),
+            OpenFileHandle::Remote(file) => {
+                self.check_remote_read(&file.grant)?;
+                file.files.read(&file.grant, &file.handle, offset, out)
+            }
         }
     }
 
@@ -5026,6 +5100,7 @@ impl LocalOwnerFs {
                 Ok(out.into())
             }
             OpenFileHandle::Remote(file) => {
+                self.check_remote_read(&file.grant)?;
                 file.files
                     .read_reply(&file.grant, &file.handle, offset, size)
             }
@@ -10060,30 +10135,14 @@ mod tests {
             self.accept_write(grant)
         }
 
-        fn open(
+        fn open_with_options(
             &self,
             grant: &RootGrant,
             path: &OsStr,
             flags: i32,
             expected_identity: Option<&files::FileIdentity>,
-        ) -> Result<(files::RemoteFile, FileAttributes)> {
-            self.open_with_options(
-                grant,
-                path,
-                flags,
-                expected_identity,
-                OpenOptions::default(),
-            )
-        }
-
-        fn open_with_options(
-            &self,
-            grant: &RootGrant,
-            path: &OsStr,
-            _: i32,
-            expected_identity: Option<&files::FileIdentity>,
             options: OpenOptions,
-        ) -> Result<(files::RemoteFile, FileAttributes)> {
+        ) -> Result<remote::RemoteOpenedFile> {
             self.last_open_killpriv
                 .store(options.kill_suidgid, Ordering::SeqCst);
             self.open_calls.fetch_add(1, Ordering::SeqCst);
@@ -10091,16 +10150,17 @@ mod tests {
             let identity = expected_identity
                 .cloned()
                 .unwrap_or_else(|| self.entry(FileKind::Regular).identity);
-            Ok((
-                files::RemoteFile {
+            Ok(remote::RemoteOpenedFile {
+                file: files::RemoteFile {
                     root_id: self.root_id.clone(),
                     owner_node_id: grant.home_node_id.clone(),
                     owner_session_id: grant.home_session_id.clone(),
                     identity,
                     handle: vec![9],
                 },
-                test_attrs(FileKind::Regular),
-            ))
+                attributes: test_attrs(FileKind::Regular),
+                has_open_body: !flags_allow_write(flags),
+            })
         }
 
         fn readlink(
@@ -13232,6 +13292,45 @@ mod tests {
     }
 
     #[test]
+    fn open_cache_cannot_serve_reads_after_control_session_loss() {
+        let (_temp, fs, ctx) = fixture();
+        let root_id = root::root_id_from_name(OsStr::new("job-42")).unwrap();
+        let remote = Arc::new(SlowRemoteFiles::new(root_id, Duration::ZERO));
+        let handle = insert_slow_remote_handle(&fs, remote, 1);
+        let local = fs.require_local().unwrap();
+        let slot = local.open_file_handle(handle).unwrap();
+        {
+            let mut slot = slot.lock().unwrap();
+            let OpenFileHandle::Remote(file) = &mut slot.file else {
+                unreachable!()
+            };
+            file.writable = false;
+            assert!(
+                local
+                    .try_read_cached(handle, ReadRequest::new(0, 1))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        local.roots.invalidate_all();
+        assert_eq!(
+            local
+                .try_read_cached(handle, ReadRequest::new(0, 1))
+                .unwrap_err()
+                .code(),
+            afs_error::NODE_OWNER_GRANT_UNAVAILABLE
+        );
+        assert_eq!(
+            local.read_reply(handle, 0, 1).unwrap_err().code(),
+            afs_error::NODE_OWNER_GRANT_UNAVAILABLE
+        );
+        assert_eq!(
+            fs.read(&ctx, handle, 0, &mut [0]).unwrap_err().code(),
+            afs_error::NODE_OWNER_GRANT_UNAVAILABLE
+        );
+    }
+
+    #[test]
     fn independent_remote_file_handles_write_without_global_owner_lock() {
         let (_temp, fs, ctx) = fixture();
         let root_id = root::root_id_from_name(OsStr::new("job-42")).unwrap();
@@ -13705,14 +13804,20 @@ mod tests {
         };
         assert_eq!(workspace.attributes.kind, FileKind::Directory);
 
-        let handle = fs
-            .open(&ctx, backend_inode(child_inode), libc::O_RDONLY)
+        let opened = fs
+            .open_with_read_hint(
+                &ctx,
+                backend_inode(child_inode),
+                libc::O_RDONLY,
+                OpenOptions::default(),
+            )
             .unwrap();
 
         assert!(remote.restarted.load(Ordering::SeqCst));
         assert_eq!(meta.acquire_calls.load(Ordering::SeqCst), 2);
         assert_eq!(remote.open_calls.load(Ordering::SeqCst), 2);
-        fs.release(&ctx, handle).unwrap();
+        assert!(opened.has_open_body);
+        fs.release(&ctx, opened.handle).unwrap();
     }
 
     /// Root lookup caches the Home grant without touching a child path, so the

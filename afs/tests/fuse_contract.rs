@@ -1258,6 +1258,7 @@ fn assert_dfs_open_fences_inflight_read(workers: u16, kernel_cache_ttl: Duration
                         kernel_cache_ttl,
                         ..Default::default()
                     },
+                    ..Default::default()
                 },
             )
             .unwrap(),

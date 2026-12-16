@@ -51,6 +51,14 @@ use crate::node::vfs::types::{
     WriteOptions,
 };
 
+/// Result of an Access-side OPEN. The hint is not proof of a later cache hit.
+#[derive(Debug)]
+pub struct RemoteOpenedFile {
+    pub file: RemoteFile,
+    pub attributes: FileAttributes,
+    pub has_open_body: bool,
+}
+
 /// `create` 的远端结果必须同时返回目录项和打开句柄，匹配 FUSE/POSIX 的
 /// 原子 create+open 语义。远端节点不能先 lookup 再 open 来拼凑结果，
 /// 否则同名删除重建会让返回的 entry 与 handle 指向不同文件。
@@ -319,6 +327,7 @@ pub trait RemoteFiles: Send + Sync {
             expected_identity,
             OpenOptions::default(),
         )
+        .map(|opened| (opened.file, opened.attributes))
     }
     fn open_with_options(
         &self,
@@ -327,11 +336,16 @@ pub trait RemoteFiles: Send + Sync {
         flags: i32,
         expected_identity: Option<&FileIdentity>,
         options: OpenOptions,
-    ) -> Result<(RemoteFile, FileAttributes)> {
+    ) -> Result<RemoteOpenedFile> {
         if options.kill_suidgid {
             return Err(killpriv_unsupported("OwnerFs remote open"));
         }
         self.open(grant, path, flags, expected_identity)
+            .map(|(file, attributes)| RemoteOpenedFile {
+                file,
+                attributes,
+                has_open_body: false,
+            })
     }
     fn readlink(
         &self,
@@ -366,6 +380,18 @@ pub trait RemoteFiles: Send + Sync {
         offset: u64,
         out: &mut [u8],
     ) -> Result<usize>;
+    /// Only return resident data. A miss or contention must leave the request
+    /// untouched so a worker can perform the ordinary read.
+    fn try_read_cached(
+        &self,
+        _grant: &RootGrant,
+        _file: &RemoteFile,
+        _offset: u64,
+        _size: usize,
+    ) -> Result<Option<prost::bytes::Bytes>> {
+        Ok(None)
+    }
+
     /// Owned reply for one FUSE READ. Implementations that cache verified
     /// windows may return a shared slice instead of filling a new buffer.
     fn read_reply(

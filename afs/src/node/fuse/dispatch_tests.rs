@@ -351,6 +351,37 @@ fn inode_cache_open_fence_drains_with_small_and_production_worker_counts() {
 }
 
 #[test]
+fn inline_cache_turn_preserves_fifo_on_hit_and_worker_handoff() {
+    let dispatch = FuseDispatch::with_capacity(1, 3);
+    let (started, busy) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    dispatch.submit_keyed(1, move || {
+        started.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+    });
+    busy.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(dispatch.try_inline(1).is_none());
+    // The only worker is busy. A hit on another handle can still finish.
+    drop(dispatch.try_inline(2).expect("idle handle"));
+    let turn = dispatch.try_inline(2).expect("hit retired its turn");
+    let (send, recv) = mpsc::channel();
+    let release = send.clone();
+    dispatch.submit_keyed(2, move || release.send("release").unwrap());
+    assert!(dispatch.try_inline(3).is_none(), "at capacity");
+    turn.submit(move || send.send("miss").unwrap());
+    assert_eq!(dispatch.shared.queue.lock().unwrap().jobs, 3);
+    resume.send(()).unwrap();
+    assert_eq!(recv.recv_timeout(Duration::from_secs(1)).unwrap(), "miss");
+    assert_eq!(
+        recv.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "release"
+    );
+    dispatch.close_and_drain();
+    assert!(dispatch.try_inline(2).is_none());
+    assert_eq!(dispatch.shared.queue.lock().unwrap().jobs, 0);
+}
+
+#[test]
 fn read_concurrency_ready_async_starter_does_not_wait_for_unrelated_worker() {
     let dispatch = super::FuseDispatch::with_capacity(1, 3);
     let (busy_tx, busy_rx) = std::sync::mpsc::channel();

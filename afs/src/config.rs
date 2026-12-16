@@ -16,6 +16,7 @@ use std::{
 
 /// Default kernel entry/attribute TTL of DFS mounts, in milliseconds.
 pub const DEFAULT_DFS_KERNEL_CACHE_TTL_MS: u64 = 1_000;
+pub(crate) const DEFAULT_OWNERFS_FUSE_READ_CACHE_FAST_PATH: bool = true;
 /// Largest accepted `dfs_kernel_cache_ttl_ms`.
 pub const MAX_DFS_KERNEL_CACHE_TTL_MS: u64 = 60_000;
 
@@ -416,6 +417,9 @@ pub struct Cli {
     /// Preserve read-only peer opens' O_DIRECT on Home (default: false).
     #[arg(long)]
     pub ownerfs_peer_forward_o_direct: Option<bool>,
+    /// Reply to cached small-file reads on the OwnerFs FUSE receiver (default: true).
+    #[arg(long)]
+    pub ownerfs_fuse_read_cache_fast_path: Option<bool>,
     /// Diagnostics only: the peer that the Node REST `diagnose` route probes.
     #[arg(long, hide = true)]
     pub peer_endpoint: Option<String>,
@@ -720,6 +724,7 @@ struct FileConfig {
     ownerfs_mkdir_load_balance: Option<bool>,
     ownerfs_adopt_on_startup: Option<bool>,
     ownerfs_peer_forward_o_direct: Option<bool>,
+    ownerfs_fuse_read_cache_fast_path: Option<bool>,
     peer_endpoint: Option<String>,
     advertise_endpoint: Option<String>,
     tls_encryption_enabled: Option<bool>,
@@ -886,6 +891,7 @@ pub struct Config {
     pub ownerfs_mkdir_load_balance: bool,
     pub ownerfs_adopt_on_startup: bool,
     pub ownerfs_peer_forward_o_direct: bool,
+    pub ownerfs_fuse_read_cache_fast_path: bool,
     pub peer_endpoint: Option<String>,
     pub advertise_endpoint: Option<String>,
     pub auth_mode: AuthMode,
@@ -1163,6 +1169,10 @@ impl Config {
                 .ownerfs_peer_forward_o_direct
                 .or(file.ownerfs_peer_forward_o_direct)
                 .unwrap_or(false),
+            ownerfs_fuse_read_cache_fast_path: cli
+                .ownerfs_fuse_read_cache_fast_path
+                .or(file.ownerfs_fuse_read_cache_fast_path)
+                .unwrap_or(DEFAULT_OWNERFS_FUSE_READ_CACHE_FAST_PATH),
             peer_endpoint: cli.peer_endpoint.or(file.peer_endpoint),
             advertise_endpoint: cli.advertise_endpoint.or(file.advertise_endpoint),
             auth_mode,

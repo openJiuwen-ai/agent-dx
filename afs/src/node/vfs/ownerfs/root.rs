@@ -3464,6 +3464,13 @@ impl RootManager {
         ))
     }
 
+    pub(super) fn check_control_session(&self) -> Result<()> {
+        if !self.control_valid.load(Ordering::Acquire) {
+            return Err(unavailable_grant("Meta control session is invalid"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn outlet_session_matches(&self, session_id: &str) -> bool {
         self.session_id == session_id && self.control_valid.load(Ordering::Acquire)
     }
