@@ -1382,7 +1382,18 @@ impl Ingress {
                 .get("x-request-id")
                 .and_then(|v| v.to_str().ok()),
         );
-        let trace = adx_observability::trace::Trace::http_with_correlation(
+        let poll_environment = if route == "/api/instances"
+            && request.method() == hyper::Method::GET
+        {
+            request.uri().query().and_then(|query| {
+                url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| {
+                    (key == "instance_id" && !value.trim().is_empty()).then(|| value.into_owned())
+                })
+            })
+        } else {
+            None
+        };
+        let mut trace = adx_observability::trace::Trace::http_with_correlation(
             request.method().as_str(),
             route,
             request
@@ -1396,6 +1407,9 @@ impl Ingress {
             correlation,
         );
         trace.attribute(adx_observability::semconv::COMPONENT, "ingress".to_owned());
+        if let Some(environment_id) = poll_environment.as_deref() {
+            trace.mark_poll(Some(environment_id));
+        }
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
         } else {
@@ -1472,7 +1486,9 @@ impl Ingress {
                     "http.response.status_code",
                     response.status().as_u16().to_string(),
                 );
-                if response.status().is_server_error() {
+                if response.status().is_server_error()
+                    || (poll_environment.is_some() && !response.status().is_success())
+                {
                     adx_observability::trace::error();
                 }
                 if let Some(trace_id) = trace_id_header.as_deref() {

@@ -145,13 +145,17 @@ impl Api {
             header(&request, "x-trace-id"),
             header(&request, "x-request-id"),
         );
-        let trace = trace::Trace::http_with_correlation(
+        let poll_environment = poll_instance_id(&request);
+        let mut trace = trace::Trace::http_with_correlation(
             request.method().as_str(),
             trace::http_route(request.uri().path()),
             header(&request, "traceparent"),
             header(&request, "tracestate"),
             correlation,
         );
+        if let Some(environment_id) = poll_environment.as_deref() {
+            trace.mark_poll(Some(environment_id));
+        }
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
         } else {
@@ -174,6 +178,7 @@ impl Api {
         let _ = request_context.inject(request.headers_mut());
         let request_id = request_context.request_id;
         let context = trace.scope(trace::traceparent).unwrap_or_default();
+        let is_poll = poll_environment.is_some();
         let mut response = trace
             .run(async {
                 let mut response = Box::pin(self.handle(request)).await;
@@ -181,7 +186,9 @@ impl Api {
                     "http.response.status_code",
                     response.status().as_u16().to_string(),
                 );
-                if response.status().is_server_error() {
+                if response.status().is_server_error()
+                    || (is_poll && !response.status().is_success())
+                {
                     trace::error();
                 }
                 if let Some(trace_id) = trace_id_header.as_deref() {
@@ -598,12 +605,7 @@ impl Api {
                         false,
                     );
                 }
-                let owner = match Box::pin(self.clients.owner(instance_id, &caller, false)).await {
-                    Err(error) if matches!(error.code(), Code::NotFound | Code::Unavailable) => {
-                        Box::pin(self.clients.owner(instance_id, &caller, true)).await
-                    }
-                    result => result,
-                };
+                let owner = Box::pin(self.clients.poll_owner(instance_id, &caller)).await;
                 let mut reply = match owner {
                     Ok(owner) => match instance_view(owner, caller.administrator) {
                         Ok(view) => plain(200, json!([view])),
@@ -1669,6 +1671,23 @@ fn agent_route(method: &str, path: &str) -> bool {
                 | ("GET", "files/download" | "files/list")
         )
 }
+fn poll_instance_id(request: &Request<Incoming>) -> Option<String> {
+    poll_instance_from(
+        request.method().as_str(),
+        request.uri().path(),
+        request.uri().query(),
+    )
+}
+
+fn poll_instance_from(method: &str, path: &str, query: Option<&str>) -> Option<String> {
+    if method != "GET" || path != "/api/instances" {
+        return None;
+    }
+    url::form_urlencoded::parse(query?.as_bytes()).find_map(|(key, value)| {
+        (key == "instance_id" && !value.trim().is_empty()).then(|| value.into_owned())
+    })
+}
+
 fn route_name(path: &str) -> &'static str {
     if path.starts_with("/global-scheduler/") {
         "/global-scheduler/*"
@@ -1947,6 +1966,23 @@ mod error_contract_tests {
                 .to_bytes(),
         )
         .expect("JSON error body")
+    }
+
+    #[test]
+    fn poll_requests_require_get_instances_with_instance_id() {
+        assert_eq!(
+            poll_instance_from("GET", "/api/instances", Some("instance_id=env-1")).as_deref(),
+            Some("env-1")
+        );
+        for (method, path, query) in [
+            ("POST", "/api/instances", Some("instance_id=env-1")),
+            ("GET", "/api/instances", Some("host_path=/x")),
+            ("GET", "/api/instances", Some("instance_id=")),
+            ("GET", "/api/instances", None),
+            ("GET", "/api/instances/other", Some("instance_id=env-1")),
+        ] {
+            assert_eq!(poll_instance_from(method, path, query), None);
+        }
     }
 
     #[test]

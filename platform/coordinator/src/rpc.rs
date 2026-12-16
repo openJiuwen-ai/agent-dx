@@ -2395,61 +2395,93 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::RetireDormantRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
-        self.admission()?;
-        if !self
-            .0
-            .peers
-            .authenticate(&request)?
-            .satisfies(&Principal::ApiServer)
-        {
-            return Err(Status::permission_denied("API Server required"));
-        }
-        self.retire_dormant(request.into_inner())
+        let trace = adx_observability::trace::Trace::rpc("coordinator.retire_dormant", &request);
+        trace.attribute("environment.id", request.get_ref().environment_id.clone());
+        trace
+            .run_result(async {
+                self.admission()?;
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
+                    return Err(Status::permission_denied("API Server required"));
+                }
+                self.retire_dormant(request.into_inner())
+                    .await
+                    .map(Response::new)
+            })
             .await
-            .map(Response::new)
     }
     async fn ensure_running(
         &self,
         request: Request<pb::EnsureRunningRequest>,
     ) -> std::result::Result<Response<pb::GetEnvironmentResponse>, Status> {
-        self.admission()?;
-        let principal = self.0.peers.authenticate(&request)?;
-        if !(principal.satisfies(&Principal::ApiServer) || principal.satisfies(&Principal::Ingress))
-        {
-            return Err(Status::permission_denied("API Server or Ingress required"));
-        }
-        let service = self.clone();
-        let request = request.into_inner();
-        let permit = self
-            .0
-            .resume_admission
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("resume wait queue is full"))?;
-        tokio::spawn(async move {
-            let _permit = permit;
-            service.ensure_running(request).await.map(Response::new)
-        })
-        .await
-        .map_err(|_| Status::internal("resume task failed"))?
+        let trace = adx_observability::trace::Trace::rpc("coordinator.ensure_running", &request);
+        trace.attribute("environment.id", request.get_ref().environment_id.clone());
+        trace
+            .run_result(async {
+                self.admission()?;
+                let principal = self.0.peers.authenticate(&request)?;
+                if !(principal.satisfies(&Principal::ApiServer)
+                    || principal.satisfies(&Principal::Ingress))
+                {
+                    return Err(Status::permission_denied("API Server or Ingress required"));
+                }
+                let service = self.clone();
+                let request = request.into_inner();
+                let permit = self
+                    .0
+                    .resume_admission
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Status::resource_exhausted("resume wait queue is full"))?;
+                let work = adx_observability::trace::with_current_context(async move {
+                    let _permit = permit;
+                    service.ensure_running(request).await.map(Response::new)
+                });
+                tokio::spawn(work)
+                    .await
+                    .map_err(|_| Status::internal("resume task failed"))?
+            })
+            .await
     }
     async fn get_environment_control(
         &self,
         request: Request<pb::GetEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentControlRecord>, Status> {
-        self.get_environment_control_rpc(request).await
+        let trace =
+            adx_observability::trace::Trace::rpc("coordinator.get_environment_control", &request);
+        trace.attribute("environment.id", request.get_ref().id.clone());
+        trace
+            .run_result(async { self.get_environment_control_rpc(request).await })
+            .await
     }
     async fn batch_get_environment_control(
         &self,
         request: Request<pb::BatchGetEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::BatchGetEnvironmentControlResponse>, Status> {
-        self.batch_get_environment_control_rpc(request).await
+        let trace = adx_observability::trace::Trace::rpc(
+            "coordinator.batch_get_environment_control",
+            &request,
+        );
+        trace
+            .run_result(async { self.batch_get_environment_control_rpc(request).await })
+            .await
     }
     async fn update_environment_control(
         &self,
         request: Request<pb::UpdateEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentControlRecord>, Status> {
-        self.update_environment_control_rpc(request).await
+        let trace = adx_observability::trace::Trace::rpc(
+            "coordinator.update_environment_control",
+            &request,
+        );
+        trace.attribute("environment.id", request.get_ref().id.clone());
+        trace
+            .run_result(async { self.update_environment_control_rpc(request).await })
+            .await
     }
     type WatchNodesStream =
         tokio_stream::wrappers::ReceiverStream<std::result::Result<pb::NodeDirectory, Status>>;
@@ -2637,13 +2669,28 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::LocalEnvironmentCreateRequest>,
     ) -> std::result::Result<Response<pb::PreparedEnvironment>, Status> {
-        self.admission()?;
-        let Principal::Node(node) = self.0.peers.authenticate(&request)? else {
-            return Err(Status::permission_denied("Adxlet required"));
-        };
-        self.prepare_local(&node, request.into_inner())
+        let trace = adx_observability::trace::Trace::rpc("coordinator.prepare_create", &request);
+        if let Some(environment_id) = request
+            .get_ref()
+            .create
+            .as_ref()
+            .and_then(|create| create.spec.as_ref())
+            .map(|spec| spec.id.clone())
+            .filter(|id| !id.is_empty())
+        {
+            trace.attribute("environment.id", environment_id);
+        }
+        trace
+            .run_result(async {
+                self.admission()?;
+                let Principal::Node(node) = self.0.peers.authenticate(&request)? else {
+                    return Err(Status::permission_denied("Adxlet required"));
+                };
+                self.prepare_local(&node, request.into_inner())
+                    .await
+                    .map(Response::new)
+            })
             .await
-            .map(Response::new)
     }
     async fn reserve_local_environment(
         &self,
@@ -3297,7 +3344,16 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::GetEnvironmentRequest>,
     ) -> std::result::Result<Response<pb::GetEnvironmentResponse>, Status> {
-        let trace = adx_observability::trace::Trace::rpc("coordinator.get_environment", &request);
+        let mut trace =
+            adx_observability::trace::Trace::rpc("coordinator.get_environment", &request);
+        if request
+            .metadata()
+            .get(adx_observability::trace::TELEMETRY_KIND_METADATA)
+            .and_then(|value| value.to_str().ok())
+            == Some(adx_observability::trace::POLL_TELEMETRY_KIND)
+        {
+            trace.mark_poll(Some(&request.get_ref().environment_id));
+        }
         trace
             .run_result(async {
                 let principal = self.0.peers.authenticate(&request)?;

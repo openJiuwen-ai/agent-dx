@@ -107,4 +107,52 @@ async fn correlation_ids_seed_deterministic_traces_and_traceparent_wins() {
         .any(|(key, value)| key == "traceparent"
             && value.contains("11111111111111111111111111111111")));
     assert!(trace::propagation_headers().is_empty());
+
+    let trace = "33333333333333333333333333333333";
+    let parent_span = "4444444444444444";
+    let unsupported = format!("00-{trace}-{parent_span}-03");
+    let (trace_id, span_id) =
+        Trace::http_with_correlation("GET", "/api/instances", Some(&unsupported), None, None)
+            .run(async { (trace::trace_id(), trace::log_context()) })
+            .await;
+    assert_eq!(trace_id.as_deref(), Some(trace));
+    assert!(!span_id.1.is_empty());
+
+    // gRPC metadata takes the same extraction path.
+    let mut request = tonic::Request::new(());
+    request
+        .metadata_mut()
+        .insert("traceparent", unsupported.parse().unwrap());
+    let grpc = Trace::rpc("node.status", &request);
+    let grpc_trace = grpc.trace_id();
+    assert_eq!(grpc_trace.as_deref(), Some(trace));
+    drop(grpc);
+
+    provider.force_flush().unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    for name in ["GET /api/instances", "node.status"] {
+        let span = spans
+            .iter()
+            .find(|span| span.name == name)
+            .unwrap_or_else(|| panic!("{name} span missing"));
+        assert_eq!(span.span_context.trace_id().to_string(), trace);
+        assert_eq!(span.parent_span_id.to_string(), parent_span);
+        assert!(span.span_context.is_sampled());
+    }
+
+    // 0x02 keeps the caller's unsampled decision: no ADX span is exported.
+    let before = spans.len();
+    let unsampled = format!("00-{trace}-{parent_span}-02");
+    let (unsampled_trace, _) =
+        Trace::http_with_correlation("GET", "/api/instances", Some(&unsampled), None, None)
+            .run(async { (trace::trace_id(), trace::log_context()) })
+            .await;
+    assert_eq!(unsampled_trace.as_deref(), Some(trace));
+    provider.force_flush().unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(
+        spans.len(),
+        before,
+        "unsampled parent must not export spans"
+    );
 }

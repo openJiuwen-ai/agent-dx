@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -23,6 +26,15 @@ use tokio::sync::Mutex;
 use tonic::{Code, Status};
 
 type CreateKey = (String, String);
+type TerminalKey = (String, String);
+
+struct TerminalFailure {
+    spec: pb::EnvironmentSpec,
+    status: Status,
+    published: AtomicBool,
+    generation: AtomicU64,
+    attempts: AtomicU32,
+}
 
 struct CreateOperation {
     spec: pb::EnvironmentSpec,
@@ -73,6 +85,7 @@ pub struct EnvironmentService {
     host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
     operations: Operations,
     creates: Mutex<CreateReplays>,
+    terminal_failures: Mutex<Cache<TerminalKey, Arc<TerminalFailure>>>,
     names: Mutex<HashMap<String, CreateKey>>,
     #[cfg(test)]
     cleanup_started: [tokio::sync::Notify; 2],
@@ -89,6 +102,7 @@ impl EnvironmentService {
                 pending: HashMap::new(),
                 completed: Cache::new(clients.config.cache_entries),
             }),
+            terminal_failures: Mutex::new(Cache::new(clients.config.cache_entries)),
             host_path_policy: clients.host_path_policy.clone(),
             clients,
             names: Mutex::default(),
@@ -123,9 +137,14 @@ impl EnvironmentService {
         body: Value,
         caller: &pb::CallerContext,
     ) -> Result<Value, Status> {
-        self.operations
+        let result = self
+            .operations
             .execute(kind, id, request_id, body, caller)
-            .await
+            .await;
+        if result.is_ok() && matches!(kind, Kind::Delete) {
+            self.forget_terminal_failure(&caller.tenant_id, id).await;
+        }
+        result
     }
 
     /// Resume with the duration of the newly started run, preserving Spec defaults.
@@ -169,6 +188,128 @@ impl EnvironmentService {
     /// The admission policy cache the Coordinator watch fills.
     pub fn host_path_policy(&self) -> &crate::host_path_policy::HostPathPolicy {
         &self.host_path_policy
+    }
+
+    async fn terminal_failure(
+        &self,
+        spec: &pb::EnvironmentSpec,
+        request_id: &str,
+        caller: &pb::CallerContext,
+    ) -> Option<Status> {
+        let key = (caller.tenant_id.clone(), spec.id.clone());
+        let entry = {
+            let mut failures = self.terminal_failures.lock().await;
+            failures.get(&key)
+        }?;
+        if entry.spec != *spec {
+            return None;
+        }
+        // A valid original receipt wins even when the retry carries a different
+        // environment name, so only reject after confirming no receipt exists.
+        if self
+            .clients
+            .has_create_receipt(caller, request_id)
+            .await
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        let mut owner = self.clients.owner(&spec.id, caller, false).await;
+        if owner
+            .as_ref()
+            .is_err_and(|error| error.code() == Code::Unavailable)
+        {
+            owner = self.clients.owner(&spec.id, caller, true).await;
+        }
+        let still_failed = match owner {
+            Ok(owner) => match owner.record.as_ref() {
+                None => true,
+                Some(record) => match terminal_record_generation(record, spec) {
+                    Some(generation) => {
+                        let cached = entry.generation.load(Ordering::Acquire);
+                        if cached != 0 && generation != 0 && cached != generation {
+                            false
+                        } else {
+                            if cached == 0 && generation != 0 {
+                                entry.generation.store(generation, Ordering::Release);
+                            }
+                            entry.published.store(true, Ordering::Release);
+                            true
+                        }
+                    }
+                    None => false,
+                },
+            },
+            Err(error) if error.code() == Code::NotFound => {
+                missing_directory_keeps_terminal_failure(entry.published.load(Ordering::Acquire))
+            }
+            Err(_) => false,
+        };
+        if !still_failed {
+            self.terminal_failures.lock().await.remove(&key);
+            return None;
+        }
+        let attempt = entry
+            .attempts
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let mut status = entry.status.clone();
+        if let Ok(value) = attempt.to_string().parse() {
+            status.metadata_mut().insert("adx-create-attempt", value);
+        }
+        status.metadata_mut().insert(
+            "adx-create-cache-hit",
+            tonic::metadata::MetadataValue::from_static("true"),
+        );
+        Some(status)
+    }
+
+    async fn remember_terminal_failure(
+        &self,
+        tenant: &str,
+        spec: &pb::EnvironmentSpec,
+        status: &Status,
+    ) {
+        if !terminal_create_failure(status) {
+            return;
+        }
+        let key = (tenant.to_owned(), spec.id.clone());
+        let published = status
+            .metadata()
+            .get("adx-create-terminal-unpublished")
+            .is_none_or(|value| value != "true");
+        let generation = status
+            .metadata()
+            .get("adx-create-generation")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut failures = self.terminal_failures.lock().await;
+        if let Some(existing) = failures.get(&key).filter(|existing| existing.spec == *spec) {
+            if published {
+                existing.published.store(true, Ordering::Release);
+            }
+            if generation != 0 {
+                existing.generation.store(generation, Ordering::Release);
+            }
+            return;
+        }
+        failures.insert(
+            key,
+            Arc::new(TerminalFailure {
+                spec: spec.clone(),
+                status: status.clone(),
+                published: AtomicBool::new(published),
+                generation: AtomicU64::new(generation),
+                attempts: AtomicU32::new(1),
+            }),
+            Duration::from_secs(self.clients.config.create_unknown_retention_seconds),
+        );
+    }
+
+    async fn forget_terminal_failure(&self, tenant: &str, id: &str) {
+        let key = (tenant.to_owned(), id.to_owned());
+        self.terminal_failures.lock().await.remove(&key);
     }
 
     /// Inspect the caller-visible Environment through the same versioned
@@ -513,6 +654,7 @@ impl EnvironmentService {
                 .record
                 .ok_or_else(|| Status::data_loss("environment directory returned no record"))?;
             let mut response = existing_running_response(&input, &record)?;
+            adx_observability::trace::attribute("create.attempt", "1".to_owned());
             if let Ok(previous) = result {
                 response["newlyCreated"] = Value::Bool(
                     previous["requestId"] == response["requestId"]
@@ -520,6 +662,15 @@ impl EnvironmentService {
                 );
             }
             return Ok(response);
+        }
+        if let Some(status) = self
+            .terminal_failure(&operation.spec, request_id, caller)
+            .await
+        {
+            let result = Err(status);
+            self.finish_create(&create_key, &mut operation, &result)
+                .await;
+            return result;
         }
         let competing_create = {
             let mut names = self.names.lock().await;
@@ -546,6 +697,15 @@ impl EnvironmentService {
             if let Some(other) = other {
                 let other = other.lock().await;
                 let _ = &other.spec;
+            }
+            if let Some(status) = self
+                .terminal_failure(&operation.spec, request_id, caller)
+                .await
+            {
+                let result = Err(status);
+                self.finish_create(&create_key, &mut operation, &result)
+                    .await;
+                return result;
             }
         }
         // The typed Environment payload includes workload probe configuration.
@@ -589,6 +749,16 @@ impl EnvironmentService {
         if result.as_ref().is_err_and(crate::metrics::unknown) {
             operation.unknown_since.get_or_insert_with(Instant::now);
             return;
+        }
+        match result {
+            Ok(_) => {
+                self.forget_terminal_failure(&key.0, &operation.spec.id)
+                    .await;
+            }
+            Err(error) => {
+                self.remember_terminal_failure(&key.0, &operation.spec, error)
+                    .await;
+            }
         }
         operation.result = Some(result.clone());
         #[cfg(test)]
@@ -752,6 +922,7 @@ fn existing_running_response(
         .spec
         .as_ref()
         .ok_or_else(|| Status::data_loss("environment record returned no spec"))?;
+    write_record_attributes(record);
     if record.state == pb::EnvironmentState::Failed as i32 {
         if let Some(failure) = &record.failure {
             let failure: adx_core::RuntimeFailure =
@@ -847,6 +1018,10 @@ fn write_create_target(record: &pb::EnvironmentRecord, source: &str) {
 fn write_retry_result_attributes(result: &pb::EnvironmentResult) {
     adx_observability::trace::attribute("schedule.attempts", result.create_attempts.to_string());
     adx_observability::trace::attribute("retry.count", result.retry_count.to_string());
+    adx_observability::trace::attribute(
+        "create.attempt",
+        result.create_attempts.max(1).to_string(),
+    );
     if !result.retry_first_error_code.is_empty() {
         adx_observability::trace::attribute(
             "retry.first_error_code",
@@ -870,8 +1045,27 @@ fn write_retry_status_attributes(status: &Status) {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     };
+    let attempt = value("adx-create-attempt")
+        .or_else(|| value("adx-create-attempts"))
+        .unwrap_or_else(|| "1".to_owned());
+    adx_observability::trace::attribute("create.attempt", attempt);
     if let Some(value) = value("adx-create-attempts") {
         adx_observability::trace::attribute("schedule.attempts", value);
+    }
+    if let Some(stage) = value("adx-create-stage")
+        .as_deref()
+        .and_then(|stage| adx_core::observation::CreateStage::parse(stage).ok())
+    {
+        adx_observability::trace::attribute("environment.stage", stage.as_str().to_owned());
+    }
+    if let Some(reason) = value("adx-create-reason") {
+        adx_observability::trace::attribute("failure.reason", reason);
+    }
+    if value("adx-create-terminal").as_deref() == Some("true") {
+        adx_observability::trace::attribute("environment.status", "failed".to_owned());
+    }
+    if value("adx-create-cache-hit").as_deref() == Some("true") {
+        adx_observability::trace::attribute("create.terminal_cache", "hit".to_owned());
     }
     if let Some(value) = value("adx-retry-count") {
         adx_observability::trace::attribute("retry.count", value);
@@ -882,6 +1076,104 @@ fn write_retry_status_attributes(status: &Status) {
     if let Some(value) = value("adx-retry-first-error-message") {
         adx_observability::trace::attribute("retry.first_error_message", value);
     }
+}
+
+fn environment_state_label(state: i32) -> &'static str {
+    match pb::EnvironmentState::try_from(state) {
+        Ok(pb::EnvironmentState::Pending) => "pending",
+        Ok(pb::EnvironmentState::Starting) => "starting",
+        Ok(pb::EnvironmentState::Running) => "running",
+        Ok(pb::EnvironmentState::Deleting) => "deleting",
+        Ok(pb::EnvironmentState::Deleted) => "deleted",
+        Ok(pb::EnvironmentState::Failed) => "failed",
+        Ok(pb::EnvironmentState::Pausing) => "pausing",
+        Ok(pb::EnvironmentState::Paused) => "paused",
+        Ok(pb::EnvironmentState::Resuming) => "resuming",
+        _ => "unknown",
+    }
+}
+
+fn failure_reason_label(reason: adx_core::RuntimeFailureReason) -> &'static str {
+    match reason {
+        adx_core::RuntimeFailureReason::OomKilled => "oom_killed",
+        adx_core::RuntimeFailureReason::Exited => "exited",
+        adx_core::RuntimeFailureReason::RuntimeStopped => "runtime_stopped",
+        adx_core::RuntimeFailureReason::Missing => "missing",
+        adx_core::RuntimeFailureReason::ProbeFailed => "probe_failed",
+        adx_core::RuntimeFailureReason::DeadlineExceeded => "deadline_exceeded",
+        adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded => "workspace_quota_exceeded",
+    }
+}
+
+fn write_record_attributes(record: &pb::EnvironmentRecord) {
+    let stage = record
+        .observation
+        .as_ref()
+        .and_then(|observation| {
+            adx_core::observation::CreateStage::parse(observation.create_stage.as_str()).ok()
+        })
+        .unwrap_or(adx_core::observation::CreateStage::Unknown);
+    adx_observability::trace::attribute("environment.stage", stage.as_str().to_owned());
+    adx_observability::trace::attribute(
+        "environment.status",
+        environment_state_label(record.state).to_owned(),
+    );
+    if let Some(runtime_id) = record
+        .runtime
+        .as_ref()
+        .map(|runtime| runtime.id.as_str())
+        .filter(|id| !id.is_empty())
+    {
+        adx_observability::trace::attribute("runtime.id", runtime_id.to_owned());
+    }
+    if let Some(failure) = &record.failure {
+        if let Ok(failure) = adx_core::RuntimeFailure::try_from(failure.clone()) {
+            adx_observability::trace::attribute(
+                "failure.reason",
+                failure_reason_label(failure.reason).to_owned(),
+            );
+        }
+    }
+}
+
+fn terminal_record_generation(
+    record: &pb::EnvironmentRecord,
+    spec: &pb::EnvironmentSpec,
+) -> Option<u64> {
+    if pb::EnvironmentState::try_from(record.state).ok() != Some(pb::EnvironmentState::Failed)
+        || record.restart_pending
+        || record.spec.as_ref() != Some(spec)
+    {
+        return None;
+    }
+    Some(
+        record
+            .assignment
+            .as_ref()
+            .map_or(0, |assignment| assignment.generation),
+    )
+}
+
+fn missing_directory_keeps_terminal_failure(published: bool) -> bool {
+    // A published failure record disappearing from the synchronized directory
+    // means another replica deleted it; only unpublished failures have no record.
+    !published
+}
+
+fn terminal_create_failure(status: &Status) -> bool {
+    adx_protocol::deadline_failure(status).is_some()
+        || serde_json::from_slice::<adx_core::probes::ProbeFailure>(status.details()).is_ok()
+        || status
+            .metadata()
+            .get("adx-create-terminal")
+            .is_some_and(|value| value == "true")
+        || (status.code() == Code::ResourceExhausted
+            && status
+                .metadata()
+                .get("adx-backend-failure")
+                .is_some_and(|value| value == "true"))
+        || (status.code() == Code::FailedPrecondition
+            && status.message() == adx_error::CREATE_TERMINAL_MESSAGE)
 }
 
 pub(super) fn owner_covers_create(
@@ -920,6 +1212,12 @@ fn map_create_owner_error(error: Status) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_terminal_failure_is_invalidated_when_directory_record_is_gone() {
+        assert!(!missing_directory_keeps_terminal_failure(true));
+        assert!(missing_directory_keeps_terminal_failure(false));
+    }
 
     mod create_cleanup {
         use super::*;

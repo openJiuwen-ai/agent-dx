@@ -842,7 +842,22 @@ impl Controller {
                 self.authority_fenced = true;
                 let result = self.check_authority(*check).await;
                 if result.is_err() {
-                    adx_observability::trace::error();
+                    if adx_observability::trace::trace_id().is_none() {
+                        // Passive checks normally create no span; retain unexpected
+                        // errors even when the pre-check classified the cycle as quiet.
+                        let trace = adx_observability::trace::Trace::child(
+                            "environment.authority_reconcile",
+                        );
+                        trace.attribute("environment.id", self.record.spec.id.clone());
+                        trace.attribute("reconcile.reason", "error".to_owned());
+                        trace.attribute("result", "error".to_owned());
+                        if let Err(error) = &result {
+                            trace.error_with(error.to_string());
+                        }
+                        trace.end();
+                    } else {
+                        adx_observability::trace::error();
+                    }
                     if let Some(authority) = authority {
                         let route = if self.record.assignment == authority.assignment
                             && self.record.revision >= authority.revision

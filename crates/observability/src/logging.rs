@@ -44,11 +44,13 @@ pub fn init(
     ingress_component: bool,
 ) -> Result<LoggingGuard, Box<dyn std::error::Error>> {
     let config = LoggingConfig::from_env()?;
-    let trace = crate::trace::init(component).map_err(|e| -> Box<dyn std::error::Error> { e })?;
-    if crate::json_enabled().map_err(|e| -> Box<dyn std::error::Error> { e })? {
-        if config.directory.is_some() {
-            return Err("JSON logging uses stdout; leave ADX_DATA_PLANE_LOG_DIR unset".into());
-        }
+    let json = crate::json_enabled().map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    if json && config.directory.is_some() {
+        return Err("JSON logging uses stdout; leave ADX_DATA_PLANE_LOG_DIR unset".into());
+    }
+    let trace =
+        crate::trace::prepare(component).map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    if json {
         let access = config.ingress_access_log;
         let audit = config.ingress_audit_log;
         let stdout = config.stdout;
@@ -72,6 +74,7 @@ pub fn init(
                     .with_filter(env_filter()),
             )
             .try_init()?;
+        let trace = trace.activate();
         return Ok(LoggingGuard {
             workers: Vec::new(),
             _trace: trace,
@@ -162,6 +165,7 @@ pub fn init(
         .with(file_layer)
         .with(access_layer)
         .try_init()?;
+    let trace = trace.activate();
     Ok(LoggingGuard {
         workers,
         _trace: trace,
@@ -494,13 +498,16 @@ fn annotate_lines(buffer: &[u8], trace_id: &str, span_id: &str) -> Vec<u8> {
 }
 
 fn annotate_line(line: &str, trace_id: &str, span_id: &str) -> String {
-    if line.trim().is_empty() || line.contains("trace_id=") || line.contains("\"trace_id\"") {
+    if line.trim().is_empty() {
         return line.to_owned();
     }
     let trimmed = line.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if let Some(object) = value.as_object_mut() {
+                if object.contains_key("trace_id") {
+                    return line.to_owned();
+                }
                 object.insert(
                     "trace_id".into(),
                     serde_json::Value::String(trace_id.to_owned()),
@@ -515,7 +522,19 @@ fn annotate_line(line: &str, trace_id: &str, span_id: &str) -> String {
             }
         }
     }
+    if has_trailing_trace_fields(line) {
+        return line.to_owned();
+    }
     format!("{line} trace_id={trace_id} span_id={span_id}")
+}
+
+fn has_trailing_trace_fields(line: &str) -> bool {
+    let mut fields = line.split_whitespace().rev();
+    matches!(
+        (fields.next(), fields.next()),
+        (Some(span), Some(trace))
+            if span.starts_with("span_id=") && trace.starts_with("trace_id=")
+    )
 }
 
 impl WorkerGuard {
@@ -1196,6 +1215,24 @@ mod tests {
             annotate_lines(br#"{"trace_id":"old"}"#, "abc", "def"),
             br#"{"trace_id":"old"}"#.to_vec()
         );
+        // Business text mentioning the field names must not suppress annotation.
+        assert_eq!(
+            annotate_lines(
+                b"message echoed trace_id=user in request body\n",
+                "abc",
+                "def"
+            ),
+            b"message echoed trace_id=user in request body trace_id=abc span_id=def\n".to_vec()
+        );
+        let json = annotate_lines(
+            br#"{"message":"user echoed \"trace_id\" and \"span_id\""}"#,
+            "abc",
+            "def",
+        );
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["trace_id"], "abc");
+        assert_eq!(value["span_id"], "def");
+        assert_eq!(value["message"], r#"user echoed "trace_id" and "span_id""#);
     }
 
     fn read_gzip(path: PathBuf) -> Vec<u8> {
