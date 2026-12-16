@@ -57,7 +57,7 @@ class DownloadTests(unittest.TestCase):
             for target, url in (
                 ("x86_64-unknown-linux-gnu",
                  "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
-                 "release-20261216.0-adx-pr24.70a2aed.test4/gvisor-amd64.tar.bz2"),
+                 "release-20261216.0-demand-restore.1/gvisor-amd64.tar.bz2"),
                 ("aarch64-unknown-linux-gnu",
                  "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/"
                  "release-20261012.0-akernel.4/linux/arm64/"

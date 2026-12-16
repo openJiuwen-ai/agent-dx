@@ -40,7 +40,7 @@ The [gVisor download pins](../../build/release/download_runsc.py) depend on the
 target architecture.
 
 - Linux amd64 bundles [sandboxd #134](https://github.com/inclusionAI/sandboxd/pull/134)
-  with [gVisor test4](https://gitcode.com/zhouyuhw/gvisor/commit/f07eb495442ee04cfb9f72cec0880cc95f63c22d).
+  with [gVisor demand-restore.1](https://gitcode.com/zhouyuhw/gvisor/commit/bbac60a9b6635ad14011482a84123ea840b863f5).
   The [release pin](release-amd64.json) records the source and verified
   archive for this temporary runtime. The package carries it as
   `third_party/sandboxd/source.json`.
