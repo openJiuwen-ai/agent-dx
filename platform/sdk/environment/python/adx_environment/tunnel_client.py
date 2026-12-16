@@ -586,13 +586,14 @@ class TunnelClient:
                     resume_signal = self._iwp_trigger.resume_signal
                     now = time.monotonic()
                     # (Re)arm a single-flight probe when the interval allows.
+                    # None = no probe yet (the first start is always due).
+                    interval_elapsed = last_probe_started is None or (
+                        now - last_probe_started >= _IWP_POLL_INTERVAL
+                    )
                     if (
                         probe_task is None
                         and self._iwp_status is not None
-                        and (
-                            last_probe_started is None
-                            or now - last_probe_started >= _IWP_POLL_INTERVAL
-                        )
+                        and interval_elapsed
                     ):
                         probe_task = asyncio.ensure_future(
                             asyncio.get_running_loop().run_in_executor(
