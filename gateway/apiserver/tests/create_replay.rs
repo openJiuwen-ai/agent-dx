@@ -483,6 +483,131 @@ async fn cached_validation_failure_recovers_after_service_replacement_with_origi
 }
 
 #[tokio::test]
+async fn terminal_create_failures_are_rejected_by_environment_name() {
+    let fixture = Fixture::new().await;
+    fixture
+        .state
+        .response_error
+        .store(tonic::Code::FailedPrecondition as usize, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(true, Ordering::SeqCst);
+    let first = fixture.create("terminal", "request-one").await.unwrap_err();
+    assert_eq!(first.code(), tonic::Code::FailedPrecondition);
+    let calls = fixture.state.create_calls.load(Ordering::SeqCst);
+    let second = fixture.create("terminal", "request-two").await.unwrap_err();
+    assert_eq!(second.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        fixture.state.create_calls.load(Ordering::SeqCst),
+        calls,
+        "a terminal failure must be rejected before coordinator dispatch"
+    );
+    fixture.state.response_error.store(0, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(false, Ordering::SeqCst);
+    fixture.create("other", "request-three").await.unwrap();
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), calls + 1);
+}
+
+#[tokio::test]
+async fn published_terminal_failure_cache_invalidates_after_deletion() {
+    let fixture = Fixture::new().await;
+    fixture
+        .state
+        .response_error
+        .store(tonic::Code::FailedPrecondition as usize, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(true, Ordering::SeqCst);
+    let first = fixture.create("same", "req1").await.unwrap_err();
+    assert_eq!(first.code(), tonic::Code::FailedPrecondition);
+    fixture.state.response_error.store(0, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(false, Ordering::SeqCst);
+
+    let mut failed = fixture.state.owners.lock().unwrap()["same"].clone();
+    {
+        let record = failed.record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Failed as i32;
+        record.revision = 2;
+        record.resources_held = false;
+        record.restart_pending = false;
+    }
+    fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .insert("same".into(), failed.clone());
+    fixture.clients.put_owner(failed.clone()).await.unwrap();
+    let observed = fixture.create("same", "req2").await.unwrap_err();
+    assert_eq!(observed.code(), tonic::Code::FailedPrecondition);
+
+    fixture.state.owners.lock().unwrap().remove("same");
+    let mut deleted = failed;
+    {
+        let record = deleted.record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Deleted as i32;
+        record.revision = 3;
+        record.resources_held = false;
+    }
+    fixture.clients.put_owner(deleted).await.unwrap();
+    let recreated = fixture
+        .create("same", "req3")
+        .await
+        .expect("deleted published failure must allow recreation");
+    assert_eq!(recreated["environmentId"], "same");
+    assert_eq!(recreated["newlyCreated"], true);
+}
+
+#[tokio::test]
+async fn create_receipt_replay_precedes_terminal_failure_cache() {
+    let fixture = Fixture::new().await;
+    let original = fixture.create("owner-a", "req-a").await.unwrap();
+    assert_eq!(original["environmentId"], "owner-a");
+
+    let failed = pb::GetEnvironmentResponse {
+        record: Some(pb::EnvironmentRecord {
+            creation_request_id: "failed-b-original".into(),
+            spec: Some(spec("failed-b")),
+            assignment: Some(pb::Assignment {
+                environment_id: "failed-b".into(),
+                node_id: "node".into(),
+                generation: 1,
+                ..Default::default()
+            }),
+            state: pb::EnvironmentState::Failed as i32,
+            revision: 2,
+            resources_held: false,
+            restart_pending: false,
+            ..Default::default()
+        }),
+        node_address: "127.0.0.1:9000".into(),
+        relay_address: "127.0.0.1:9443".into(),
+    };
+    fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .insert("failed-b".into(), failed.clone());
+    fixture.clients.put_owner(failed).await.unwrap();
+
+    let rejected = fixture.create("failed-b", "req-b").await.unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+
+    let replayed = fixture.create("failed-b", "req-a").await.unwrap();
+    assert_eq!(replayed["environmentId"], "owner-a");
+    assert_eq!(replayed["status"], "running");
+}
+
+#[tokio::test]
 async fn cached_create_tracks_current_state_and_receipt_target_without_extra_calls() {
     let fixture = Fixture::new().await;
     fixture.create("reused", "original").await.unwrap();
@@ -769,7 +894,11 @@ async fn confirmed_timeout_survives_rpc_timers_and_replay() {
     assert_eq!(replay.message(), error.message());
     assert!(adx_protocol::deadline_failure(&replay).is_some());
     assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fixture.state.create_calls.load(Ordering::SeqCst),
+        1,
+        "a cached terminal failure must not dispatch a new create"
+    );
 }
 #[tokio::test]
 async fn completed_cache_capacity_never_rejects_new_creates() {
@@ -2869,6 +2998,18 @@ async fn create_total_span_matches_metric_boundary_for_json_and_sse() {
             .attributes
             .iter()
             .any(|a| a.key.as_str() == "newly_created" && a.value.to_string() == "true"));
+        assert!(create
+            .attributes
+            .iter()
+            .any(|a| a.key.as_str() == "environment.stage" && a.value.to_string() == "unknown"));
+        assert!(create
+            .attributes
+            .iter()
+            .any(|a| a.key.as_str() == "environment.status" && a.value.to_string() == "running"));
+        assert!(create
+            .attributes
+            .iter()
+            .any(|a| a.key.as_str() == "create.attempt" && a.value.to_string() == "1"));
         let elapsed = create
             .end_time
             .duration_since(create.start_time)

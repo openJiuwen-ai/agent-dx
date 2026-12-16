@@ -993,13 +993,14 @@ impl SnapshotPreparationService for CoordinatorRpc {
         let service = self.clone();
         let template_id = template.id.clone();
         let build_id = build.id.clone();
-        tokio::spawn(async move {
+        let drive = adx_observability::trace::with_current_context(async move {
             if let Err(error) =
                 Box::pin(service.drive_preparation(template_id, build_id, caller.tenant_id)).await
             {
                 adx_observability::warn!("snapshot preparation reconciliation incomplete: {error}");
             }
         });
+        tokio::spawn(drive);
         Ok(Response::new(response))
     }
 

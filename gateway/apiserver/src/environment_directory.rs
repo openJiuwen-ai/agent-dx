@@ -1,5 +1,5 @@
 use adx_protocol::control as pb;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
 #[cfg(test)]
 use std::num::NonZeroUsize;
@@ -162,6 +162,8 @@ pub(crate) struct EnvironmentDirectory {
     epoch: Option<u64>,
     revision: u64,
     entries: DirectoryEntries,
+    /// Tenant-scoped creation request id -> environment id index for receipts.
+    request_receipts: HashMap<(String, String), String>,
     seeded_revisions: BTreeMap<String, u64>,
     retirement_fences: Option<Box<[u64]>>,
     retirement_hash: RandomState,
@@ -206,7 +208,10 @@ impl FrameSnapshot {
                 if let Some(seed) = seed {
                     self.directory.seeded_revisions.insert(id.clone(), seed);
                 }
-                self.directory.entries.insert(id, value);
+                if let Some(old) = self.directory.entries.insert(id.clone(), value.clone()) {
+                    self.directory.remove_receipt(&id, &old);
+                }
+                self.directory.index_receipt(&id, &value);
             }
         }
         for frame in frames {
@@ -289,6 +294,10 @@ impl EnvironmentDirectory {
             return Ok(false);
         }
         std::mem::swap(&mut self.entries, &mut snapshot.directory.entries);
+        std::mem::swap(
+            &mut self.request_receipts,
+            &mut snapshot.directory.request_receipts,
+        );
         std::mem::swap(
             &mut self.seeded_revisions,
             &mut snapshot.directory.seeded_revisions,
@@ -442,7 +451,12 @@ impl EnvironmentDirectory {
                 self.mutation_generation = self.mutation_generation.wrapping_add(1);
                 let (id, value) = prepared.value?;
                 self.seeded_revisions.insert(id.clone(), seed.revision);
-                if let Some(old) = self.entries.insert(id, value) {
+                let old = self.entries.insert(id.clone(), value.clone());
+                if let Some(old) = &old {
+                    self.remove_receipt(&id, old);
+                }
+                self.index_receipt(&id, &value);
+                if let Some(old) = old {
                     self.retired.records.push(old);
                 }
                 Ok(true)
@@ -460,6 +474,7 @@ impl EnvironmentDirectory {
         self.mutation_generation = self.mutation_generation.wrapping_add(1);
         self.epoch = None;
         self.revision = 0;
+        self.request_receipts.clear();
         self.retired.entries.push(std::mem::take(&mut self.entries));
         self.retired
             .seeds
@@ -516,6 +531,11 @@ impl EnvironmentDirectory {
                 self.retired
                     .entries
                     .push(std::mem::replace(&mut self.entries, entries));
+                self.request_receipts = self
+                    .entries
+                    .iter()
+                    .filter_map(|(id, value)| Self::receipt_key(value).map(|key| (key, id.clone())))
+                    .collect();
                 self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
             }
             DirectoryUpserts::Delta(upserts) => {
@@ -549,6 +569,50 @@ impl EnvironmentDirectory {
                 "environment directory not synchronized",
             ))
         }
+    }
+
+    fn receipt_key(value: &pb::GetEnvironmentResponse) -> Option<(String, String)> {
+        let record = value.record.as_ref()?;
+        let spec = record.spec.as_ref()?;
+        (!record.creation_request_id.is_empty() && !spec.tenant_id.is_empty())
+            .then(|| (spec.tenant_id.clone(), record.creation_request_id.clone()))
+    }
+
+    fn index_receipt(&mut self, id: &str, value: &Arc<pb::GetEnvironmentResponse>) {
+        if let Some(key) = Self::receipt_key(value) {
+            self.request_receipts.insert(key, id.to_owned());
+        }
+    }
+
+    fn remove_receipt(&mut self, id: &str, value: &Arc<pb::GetEnvironmentResponse>) {
+        if let Some(key) = Self::receipt_key(value) {
+            if self
+                .request_receipts
+                .get(&key)
+                .is_some_and(|mapped| mapped == id)
+            {
+                self.request_receipts.remove(&key);
+            }
+        }
+    }
+
+    pub fn get_by_request_id(
+        &self,
+        tenant_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Arc<pb::GetEnvironmentResponse>>, Status> {
+        self.check_subscription()?;
+        if self.epoch.is_none() {
+            return Err(Status::unavailable(
+                "environment directory not synchronized",
+            ));
+        }
+        let key = (tenant_id.to_owned(), request_id.to_owned());
+        Ok(self
+            .request_receipts
+            .get(&key)
+            .and_then(|id| self.entries.get(id))
+            .cloned())
     }
 
     #[cfg(test)]
@@ -616,7 +680,12 @@ impl EnvironmentDirectory {
             }
         }
         if let Some(replacement) = owner.replacement {
-            if let Some(old) = self.entries.insert(owner.id, replacement) {
+            let old = self.entries.insert(owner.id.clone(), replacement.clone());
+            if let Some(old) = &old {
+                self.remove_receipt(&owner.id, old);
+            }
+            self.index_receipt(&owner.id, &replacement);
+            if let Some(old) = old {
                 self.retired.records.push(old);
             }
         } else {
@@ -629,6 +698,7 @@ impl EnvironmentDirectory {
                 .get_or_insert_with(|| vec![0; Self::RETIREMENT_FENCES].into_boxed_slice());
             fences[slot] = fences[slot].wrapping_add(1);
             if let Some(old) = self.entries.remove(&owner.id) {
+                self.remove_receipt(&owner.id, &old);
                 self.retired.records.push(old);
             }
             self.seeded_revisions.remove(&owner.id);
@@ -661,7 +731,12 @@ impl EnvironmentDirectory {
                 }
             }
             self.seeded_revisions.remove(&id);
-            if let Some(old) = self.entries.insert(id, value) {
+            let old = self.entries.insert(id.clone(), value.clone());
+            if let Some(old) = &old {
+                self.remove_receipt(&id, old);
+            }
+            self.index_receipt(&id, &value);
+            if let Some(old) = old {
                 self.retired.records.push(old);
             }
         }
@@ -678,6 +753,7 @@ impl EnvironmentDirectory {
             }
             self.seeded_revisions.remove(&id);
             if let Some(old) = self.entries.remove(&id) {
+                self.remove_receipt(&id, &old);
                 self.retired.records.push(old);
             }
         }
@@ -1730,5 +1806,89 @@ mod tests {
 
         assert_eq!(page.entries.len(), 100);
         assert_eq!(page.next_after.as_deref(), Some("environment-00990"));
+    }
+
+    #[test]
+    fn request_receipt_index_tracks_reset_delta_and_put() {
+        let mut directory = EnvironmentDirectory::default();
+        let mut first = entry("env-a", 1, 1);
+        first.record.as_mut().unwrap().creation_request_id = "req-a".into();
+        directory
+            .update(frame(7, 1, 0, true, vec![first], vec![]))
+            .unwrap();
+        assert!(directory
+            .get_by_request_id("tenant", "req-a")
+            .unwrap()
+            .is_some());
+
+        let mut second = entry("env-b", 1, 1);
+        second.record.as_mut().unwrap().creation_request_id = "req-b".into();
+        directory
+            .update(frame(7, 2, 1, false, vec![second], vec![]))
+            .unwrap();
+        assert!(directory
+            .get_by_request_id("tenant", "req-b")
+            .unwrap()
+            .is_some());
+
+        let mut replaced = entry("env-a", 1, 2);
+        replaced.record.as_mut().unwrap().creation_request_id = "req-a2".into();
+        directory
+            .update(frame(7, 3, 2, false, vec![replaced], vec![]))
+            .unwrap();
+        assert!(directory
+            .get_by_request_id("tenant", "req-a")
+            .unwrap()
+            .is_none());
+        assert!(directory
+            .get_by_request_id("tenant", "req-a2")
+            .unwrap()
+            .is_some());
+
+        directory
+            .update(frame(7, 4, 3, false, vec![], vec!["env-a"]))
+            .unwrap();
+        assert!(directory
+            .get_by_request_id("tenant", "req-a2")
+            .unwrap()
+            .is_none());
+
+        let mut owner = entry("env-c", 1, 1);
+        owner.record.as_mut().unwrap().creation_request_id = "req-c".into();
+        directory
+            .put(pb::GetEnvironmentResponse {
+                record: owner.record,
+                node_address: owner.node_address,
+                relay_address: owner.relay_address,
+            })
+            .unwrap();
+        assert!(directory
+            .get_by_request_id("tenant", "req-c")
+            .unwrap()
+            .is_some());
+
+        let mut deleted = entry("env-c", 1, 2);
+        deleted.record.as_mut().unwrap().creation_request_id = "req-c".into();
+        deleted.record.as_mut().unwrap().state = pb::EnvironmentState::Deleted as i32;
+        deleted.record.as_mut().unwrap().resources_held = false;
+        directory
+            .put(pb::GetEnvironmentResponse {
+                record: deleted.record,
+                node_address: deleted.node_address,
+                relay_address: deleted.relay_address,
+            })
+            .unwrap();
+        assert!(directory
+            .get_by_request_id("tenant", "req-c")
+            .unwrap()
+            .is_none());
+
+        directory
+            .update(frame(8, 1, 0, true, vec![], vec![]))
+            .unwrap();
+        assert!(directory
+            .get_by_request_id("tenant", "req-b")
+            .unwrap()
+            .is_none());
     }
 }

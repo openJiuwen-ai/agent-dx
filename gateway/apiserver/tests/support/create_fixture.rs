@@ -11,6 +11,7 @@ struct State {
     create_calls: AtomicUsize,
     lookups: AtomicUsize,
     response_error: AtomicUsize,
+    response_terminal: AtomicBool,
     auth_error: AtomicUsize,
     control_error: AtomicUsize,
     control_read_calls: AtomicUsize,
@@ -225,7 +226,20 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
         }
         let error = tonic::Code::from_i32(self.0.response_error.load(Ordering::SeqCst) as i32);
         if error != tonic::Code::Ok {
-            return Err(Status::new(error, "injected missing create response"));
+            let terminal = self.0.response_terminal.load(Ordering::SeqCst);
+            let message = if terminal {
+                adx_error::CREATE_TERMINAL_MESSAGE
+            } else {
+                "injected missing create response"
+            };
+            let mut status = Status::new(error, message);
+            if terminal {
+                status.metadata_mut().insert(
+                    "adx-create-terminal-unpublished",
+                    "true".parse().unwrap(),
+                );
+            }
+            return Err(status);
         }
         Ok(Response::new(pb::EnvironmentResult { newly_created, record: Some(record), durability: pb::Durability::Published as i32 , ..Default::default()}))
     }
@@ -637,7 +651,12 @@ impl Fixture {
     async fn with_claim_mode(retention: u64, local_first: bool, persist: Option<bool>) -> Self {
         Self::with_resources(retention, local_first, persist, Value::Null).await
     }
-    async fn with_resources(retention: u64, local_first: bool, persist: Option<bool>, ratios: Value) -> Self {
+    async fn with_resources(
+        retention: u64,
+        local_first: bool,
+        persist: Option<bool>,
+        ratios: Value,
+    ) -> Self {
         adx_transport::install_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();

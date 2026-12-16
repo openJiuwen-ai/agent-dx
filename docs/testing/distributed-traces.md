@@ -20,10 +20,14 @@ JSON、SSE 和内嵌创建共用此埋点；重放也记录本次调用耗时，
 `environment.create.outcome` 区分 success、failure、unknown、cancelled，失败结果标记 Error；
 unknown/cancelled 不表示已确认实例创建失败。`environment_create_completed` 日志使用同一服务边界。
 创建终结时同时写入 `result`、`error.code`、`error.message`、`instance_id`、`user.id`（当前取租户）
-与 `newly_created`；阶段 Span（`apiserver.create`、`coordinator.create_environment`、`node.create_environment`、
+与 `newly_created`；成功路径从返回记录补充 `environment.stage`、`environment.status`、`runtime.id`
+（存在时）及 `failure.reason`（存在时），失败路径从终态 metadata 补充 `environment.stage`、
+`failure.reason` 与 `create.attempt`；`retry.count`/`schedule.attempts` 继续记录 Coordinator 调度重试。
+阶段 Span（`apiserver.create`、`coordinator.create_environment`、`node.create_environment`、
 `environment.execute`、`environment.runtime.*`、`environment.state.commit`）写入 `environment.id`，
 失败分支写入 `result=fail` 与有界错误信息。`environment.runtime.start` 内部另有 `sandbox.create` Span，
-记录 `sandbox.backend`、`environment.id` 与结果。
+记录 `sandbox.backend`、`environment.id` 与结果。可确认的终态创建失败按 `(tenant, environment id, spec)`
+在有限窗口内缓存并快速拒绝，重复请求只产生入口与 `environment.create` Span，并标记 `create.terminal_cache=hit`。
 SDK 连接、传输、重试退避、身份认证和参数转换不计入此服务耗时；完整 SDK 调用仍需客户端计时。
 SSE 保留请求上下文，在最终结果交给流之前完成创建 Span，客户端读取耗时另算。
 
@@ -35,11 +39,25 @@ sandboxd 是独立运行时服务。本版本在 adxlet→sandboxd 的 gRPC 边�
 
 ## 入口相关性 ID 与 Span 内容边界
 
-HTTP 入口同时接受 W3C `traceparent`/`tracestate`。`traceparent` 能解析出有效远端上下文时，入口 Span 使用该上下文作为父节点；没有有效 `traceparent`（缺失、格式非法或超长）时，入口按 `X-Trace-Id`（其次 `X-Request-Id`）确定性地派生 32 位十六进制 Trace ID；两个头都不存在时仍生成新的根 Trace。处于记录态的请求在响应中回写 `X-Trace-Id`，便于用同一编号检索日志与 Trace；关闭态不添加该响应头。
+HTTP 入口同时接受 W3C `traceparent`/`tracestate`。`traceparent` 能解析出有效远端上下文时，入口 Span 使用该上下文作为父节点；没有有效 `traceparent`（缺失、格式非法或超长）时，入口按 `X-Trace-Id`（其次 `X-Request-Id`）确定性地派生 32 位十六进制 Trace ID；两个头都不存在时仍生成新的根 Trace。提取前将 4 段、2 位十六进制 flags 归一化为 `flags & 0x01`（如 OTel Python 的 `03` 归一化为 `01`，`02` 归一化为 `00`），以兼容 OTel Rust 0.31；畸形头仍按无效处理。处于记录态的请求在响应中回写 `X-Trace-Id`，便于用同一编号检索日志与 Trace；关闭态不添加该响应头。
 
 Span 字符串属性超过 1024 字节时保留首尾并插入省略号；请求体、文件内容、URL 和凭据不得写入属性。失败 Span 可记录 `exception` 事件（`exception.type` / `exception.message`），并使用有界错误描述作为状态消息。
 
 请求作用域内（`Trace::run` 或 `scope` 仍在执行）的组件日志自动附加 `trace_id`/`span_id`：JSON 日志写入同名字段，文本日志追加在行尾。作用域外的日志（例如异步关闭回调）需要显式传递编号。WebSocket 握手或 JSON 隧道头需要携带上下文时使用 `adx_observability::trace::propagation_headers()`；CONNECT 建立后的字节流是 L4 透传，不解析也不注入，只有 CONNECT 头与握手帧可以携带 `traceparent`。
+
+## 轮询与权威对账裁剪
+
+`GET /api/instances?instance_id=...` 入口 Span，以及轮询路径触发目录刷新时的
+`apiserver.get_environment`、`coordinator.get_environment` Span，打标 `telemetry.kind=poll`、`telemetry.poll=true`、
+`poll.attempt=1` 与 `environment.id`；生命周期路径的刷新调用不打该标记。导出层在 Span 结束时过滤成功（非 Error 状态）的例行
+poll Span 及其未标记后代；错误 Span 及其祖先、非成功 HTTP 响应与 lifecycle Span 保留。
+该过滤只在导出批处理边界执行，不按 Span 名一刀切。
+
+`environment.authority_reconcile` 在 `reconcile.reason` 记录
+`missing_record|not_published|record_mismatch|fenced|retired`，并在 `reconcile.diff`
+记录第一个不一致的顶层字段名（不写字段值）。局部 revision 更新而 catalog 较旧且未请求
+recovery 的 no-op 轮次不导出 Span；未预期错误在 passive 检查不建 Span 时仍补建带
+`environment.id`、`reconcile.reason=error` 与 `result=error` 的错误 Span。
 
 ## 配置与部署
 
@@ -65,7 +83,7 @@ adxlet 同时把这些变量写入 `execd_env`，并补 `ADX_NODE_ID` 与 `ADX_E
 
 每个 Span 的资源属性包含 `service.name`、`service.instance.id`、`node.id`（存在 `ADX_NODE_ID` 时）与 `adx_env`（存在 `ADX_ENV` 时）；嵌入 Ingress 的 Span 另带 `adx.component=ingress`。`build/observability/collector.json` 的 traces 流水线通过 `resource/adx` 处理器补齐 `adx_env` 与 `adx.node.id`。
 
-`ADX_TRACE_SAMPLE_RATIO` 在 0–1 之间。开启时使用父采样决定，根请求按比例采样；要完全关闭导出，应设置 `ADX_TRACE_ENABLED=false`。不合法的布尔值或比例使启动失败。
+`ADX_TRACE_SAMPLE_RATIO` 在 0–1 之间。开启时使用父采样决定，根请求按比例采样；要完全关闭导出，应设置 `ADX_TRACE_ENABLED=false`。不合法的布尔值或比例使启动失败。`ADX_TRACE_ENABLED=true` 时必须显式配置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`（或通用 `OTEL_EXPORTER_OTLP_ENDPOINT`，自动追加 `/v1/traces`）；缺失或非法 endpoint 使启动失败，不再静默回退 `localhost:4318`。启动日志在日志订阅者就绪后输出一次解析后的 endpoint（不打印查询参数或凭据）。
 
 `build/observability/collector.json` 增加 OTLP HTTP 接收及 Trace 导出流水线，默认监听 `127.0.0.1:4318`。节点服务可访问本机 Collector；Execd 使用 adxlet 配置的 `execd_env` 设置上述变量，地址须为实例网络可达的节点/Collector 地址，不能把实例自己的 localhost 当作宿主 Collector。按部署的私网边界调整监听地址和访问规则。
 

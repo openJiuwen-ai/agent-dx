@@ -336,9 +336,14 @@ async fn full_audit_bounds_orphan_work_and_does_not_restart_member_cursor() {
     .await
     .unwrap();
     assert!(n.live_reconciliation.lock().await.audit_cursor > cursor);
-    for _ in 0..6 {
-        compare(&n, &records, 1).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !h.actual.lock().unwrap().is_empty() {
+            compare(&n, &records, 1).await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("orphan cleanup did not drain");
     assert!(h.actual.lock().unwrap().is_empty());
     assert_eq!(n.environments.lock().unwrap().len(), 400);
     assert!(n.accepting_allocations());

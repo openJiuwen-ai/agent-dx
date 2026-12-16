@@ -154,6 +154,17 @@ async fn authority_cycles_are_silent_until_cleanup_failure_or_state_change() {
     assert!(authority.cycle(&node).await.is_err());
     provider.force_flush().unwrap();
     let after_conflict = exporter.get_finished_spans().unwrap();
+    let reconcile = after_conflict[before_pending..]
+        .iter()
+        .find(|span| span.name == "environment.authority_reconcile")
+        .expect("record mismatch must be traced");
+    assert!(reconcile.attributes.iter().any(|attribute| {
+        attribute.key.as_str() == "reconcile.reason"
+            && attribute.value.to_string() == "not_published"
+    }));
+    assert!(reconcile.attributes.iter().any(|attribute| {
+        attribute.key.as_str() == "reconcile.diff" && attribute.value.to_string() == "spec"
+    }));
     assert!(after_conflict[before_pending..]
         .iter()
         .any(|span| matches!(span.status, Status::Error { .. })));

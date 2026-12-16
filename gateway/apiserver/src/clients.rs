@@ -639,21 +639,40 @@ impl Clients {
         timeout: Duration,
         future: impl Future<Output = Result<Response<T>, Status>>,
     ) -> Result<T, Status> {
+        self.rpc_with_timeout_for_environment(name, None, false, timeout, future)
+            .await
+    }
+
+    async fn rpc_with_timeout_for_environment<T>(
+        &self,
+        name: &'static str,
+        environment_id: Option<&str>,
+        poll: bool,
+        timeout: Duration,
+        future: impl Future<Output = Result<Response<T>, Status>>,
+    ) -> Result<T, Status> {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| Status::unavailable(format!("{name}: RPC timeout is too large")))?;
         // Heap-own generated RPC futures before constructing another async
         // helper frame; carrying them by value can overflow normal workers.
-        self.rpc_until(name, deadline, Box::pin(future)).await
+        self.rpc_until(name, deadline, environment_id, poll, Box::pin(future))
+            .await
     }
 
     async fn rpc_until<T>(
         &self,
         name: &'static str,
         deadline: tokio::time::Instant,
+        environment_id: Option<&str>,
+        poll: bool,
         future: Pin<Box<impl Future<Output = Result<Response<T>, Status>>>>,
     ) -> Result<T, Status> {
-        trace::Trace::child(name)
+        let mut trace = trace::Trace::child(name);
+        if poll {
+            trace.mark_poll(environment_id);
+        }
+        trace
             .run_result(async {
                 let result = match tokio::time::timeout_at(deadline, future).await {
                     Ok(result) => result
@@ -853,6 +872,29 @@ impl Clients {
         if !refresh {
             return self.cached_owner("owner_lookup", id, caller, false).await.0;
         }
+        self.refresh_owner(id, caller, false).await
+    }
+
+    /// Status poll lookup: only the configured poll path marks refresh spans.
+    pub async fn poll_owner(
+        &self,
+        id: &str,
+        caller: &pb::CallerContext,
+    ) -> Result<pb::GetEnvironmentResponse, Status> {
+        match self.cached_owner("owner_lookup", id, caller, false).await.0 {
+            Err(error) if matches!(error.code(), Code::NotFound | Code::Unavailable) => {
+                self.refresh_owner(id, caller, true).await
+            }
+            result => result,
+        }
+    }
+
+    async fn refresh_owner(
+        &self,
+        id: &str,
+        caller: &pb::CallerContext,
+        poll: bool,
+    ) -> Result<pb::GetEnvironmentResponse, Status> {
         let v = self
             .with_primary_retry(self.config.timeout(), true, |timeout| async move {
                 let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
@@ -862,9 +904,17 @@ impl Clients {
                     environment_id: id.into(),
                     caller: Some(caller.clone()),
                 });
+                if poll {
+                    let _ = request.metadata_mut().insert(
+                        trace::TELEMETRY_KIND_METADATA,
+                        tonic::metadata::MetadataValue::from_static(trace::POLL_TELEMETRY_KIND),
+                    );
+                }
                 request.set_timeout(timeout);
-                self.rpc_with_timeout(
+                self.rpc_with_timeout_for_environment(
                     "apiserver.get_environment",
+                    Some(id),
+                    poll,
                     timeout,
                     client.get_environment(request),
                 )
@@ -910,6 +960,28 @@ impl Clients {
             result
         })
         .await
+    }
+
+    /// Whether this tenant already has a visible directory record for the
+    /// original create request id. Replay resolution must precede name-based
+    /// terminal rejection.
+    pub(crate) async fn has_create_receipt(
+        &self,
+        caller: &pb::CallerContext,
+        request_id: &str,
+    ) -> Result<bool, Status> {
+        if request_id.is_empty() {
+            return Ok(false);
+        }
+        let entry = self
+            .read_environment_directory("receipt", false, |directory| {
+                directory.get_by_request_id(&caller.tenant_id, request_id)
+            })
+            .await??;
+        match entry {
+            Some(entry) => is_visible(&entry, caller),
+            None => Ok(false),
+        }
     }
 
     /// Apply entrypoint filters before the common directory counts a page.

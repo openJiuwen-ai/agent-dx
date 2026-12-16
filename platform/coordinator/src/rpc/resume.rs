@@ -65,7 +65,7 @@ impl CoordinatorRpc {
         let service = self.clone();
         let id = id.to_owned();
         let caller = caller.cloned();
-        let completion = tokio::spawn(async move {
+        let completion = tokio::spawn(adx_observability::trace::with_current_context(async move {
             let _publication = service
                 .resume_publication(&id, wait_for_publication)
                 .await?;
@@ -240,7 +240,7 @@ impl CoordinatorRpc {
             }
             let current = ReconciliationEvidence::capture(&state, &id).map_err(status)?;
             Ok((admission, current))
-        });
+        }));
         match completion.await {
             Ok(result) => result,
             Err(_) => {
