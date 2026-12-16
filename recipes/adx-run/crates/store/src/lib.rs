@@ -18,6 +18,8 @@ pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
 pub use aliases::PoolIntent;
 mod service_pool;
+mod service_scale;
+mod settings;
 pub use service_pool::{
     RuntimeDeletionRetention, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase,
 };
