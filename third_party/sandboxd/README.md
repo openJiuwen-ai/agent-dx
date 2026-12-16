@@ -11,8 +11,7 @@
 The pinned protocol supplies `StartResponse.sandbox_ip` as field 4 and the
 Checkpoint RPC. Unknown Start outcomes converge through periodic inventory
 and physical-ID Delete, including instances that appear after an empty scan. Adxlet generates its sandboxd client from this file.
-Build and E2E inputs must use this same revision, rather than an independently
-maintained control-plane copy of the backend API.
+The E2E build and its OBS bundles use this same revision.
 
 ## CI binary bundle
 
@@ -33,13 +32,23 @@ per-file SHA256 and each executable's ELF machine. It rejects unsafe or duplicat
 tar entries and installs the directory only after verification. Download or
 verification failure stops package assembly.
 
-Both bundles use the clean pinned sandboxd revision and the four Make targets in
-`build/e2e/build_backend.py`, with the pinned runc and Redis 7.2.5 CLI. Updating this dependency requires matching source
-and verified archive pins. To include the backend in the ADX release, build with
-`ADX_WITH_SANDBOXD=1 make platform-release`. This adds the backend to
-`runtime/sandboxd/`, includes the complete architecture-pinned AKernel gVisor `release-20261012.0-akernel.4` bundles (runsc, containerd shim, and adjacent `gvisor-bin` helpers),
-and ships the systemd unit and example configuration described
-in the [standalone deployment guide](../../docs/deployment/standalone.md#使用随包的-sandboxd).
+## Platform release
+
+`ADX_WITH_SANDBOXD=1 make platform-release` includes the backend under
+`runtime/sandboxd/` alongside runsc, the containerd shim and all gVisor helpers.
+The [gVisor download pins](../../build/release/download_runsc.py) depend on the
+target architecture.
+
+- Linux amd64 bundles [sandboxd #134](https://github.com/inclusionAI/sandboxd/pull/134)
+  with [gVisor test4](https://gitcode.com/zhouyuhw/gvisor/commit/f07eb495442ee04cfb9f72cec0880cc95f63c22d).
+  The [release pin](release-amd64.json) records the source and verified
+  archive for this temporary runtime. The package carries it as
+  `third_party/sandboxd/source.json`.
+- Linux arm64 retains the CI backend and AKernel `release-20261012.0-akernel.4`.
+
+The vendored client protocol and the OBS bundles used by CI remain pinned
+to the revision at the top of this page. Installation instructions are in
+the [standalone deployment guide](../../docs/deployment/standalone.md#使用随包的-sandboxd).
 
 For native cleanup qualification, point `ADX_SANDBOXD_TEST_SOCKET` at a dedicated,
 empty backend and set `ADX_SANDBOXD_TEST_IMAGE` to a reachable image. Optional

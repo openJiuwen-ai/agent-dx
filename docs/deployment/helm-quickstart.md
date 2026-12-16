@@ -59,13 +59,13 @@ kubectl -n adx-demo get pods,services
 
 ### 按需加载快照内存
 
-Core Helm 默认开启内存按需加载。构建 Linux amd64 Node 镜像时，用 `build/release/prepare_node_runtime.py` 准备配套的 sandboxd 和 runsc，将输出目录作为原有镜像构建的 `--backend` 输入。对于内存页单独存放的未压缩快照，沙箱可以先恢复运行，后续访问尚未加载的内存页时再读取。沙箱运行期间请保留快照的内存文件。
+Core Helm 默认开启内存按需加载。Linux amd64 使用 `ADX_WITH_SANDBOXD=1 make platform-release` 生成的发布包。制作 Node 镜像时，把包中 `runtime/sandboxd/` 的内容完整复制到 `/opt/adx/backend/`，其中已包含配套的 sandboxd、runsc 和辅助程序。对于内存页单独存放的未压缩快照，沙箱可以先恢复运行，后续访问尚未加载的内存页时再读取。沙箱运行期间请保留快照的内存文件。
 
 开启后，Node 在启动 sandboxd 前检查实际使用的 runsc 是否支持按需参数。若设置过 `node.checkpoint_runtime_binaries.runsc`，请确认路径指向配套版本。旧版 runsc 在创建新沙箱时就会拒绝这些参数。
 
 升级前请检查存量快照是否记录了 runsc 文件指纹。若已记录，更换二进制后即使新版能读取快照文件，adxlet 仍会拒绝指纹不匹配的恢复请求，Coordinator 在跨节点接管时也会检查。请为这些快照保留原运行时及匹配的 EROFS。关闭开关不会跳过这些检查。
 
-使用旧镜像或需要全量恢复时，在安装或升级前将以下配置合并到原有 values 中。切换此选项不会转换已有快照的格式。
+使用原有 ARM64 运行时、旧镜像或需要全量恢复时，在安装或升级前将以下配置合并到原有 values 中。切换此选项不会转换已有快照的格式。
 
 ```yaml
 node:

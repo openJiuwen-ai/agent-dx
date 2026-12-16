@@ -1,0 +1,16 @@
+{
+  "repository": "https://github.com/hky1999/sandboxd.git",
+  "revision": "b8beedcc0eca852a1f288f1857372aa8b23e91fe",
+  "files": [
+    {
+      "source": "LICENSE",
+      "vendored": "LICENSE",
+      "sha256": "0b81e2ea9cf9c447b3317b84e5bbaca9f3cf98a5d08ef8d754a3286f21c3392a"
+    }
+  ],
+  "artifact": {
+    "url": "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-sb134-b8beedcc-amd64.1/backend-b8beedcc0eca-linux-amd64.tar.gz",
+    "sha256": "ada17d1f4905b800eeb210d85d04520b59d2c4ea01cc2174f4560162d2be4805",
+    "bytes": 32427871
+  }
+}

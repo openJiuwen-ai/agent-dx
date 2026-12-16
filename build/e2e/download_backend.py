@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Install a checksum-pinned OBS backend bundle, publishing only verified files."""
+"""Install a checksum-pinned backend bundle, publishing only verified files."""
 
 import argparse
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -11,9 +12,10 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from verify_backend import BACKEND_BINARIES, ROOT, sha, verify
+from verify_backend import BACKEND_BINARIES, ROOT, sha, verify_files
 
 PIN = ROOT / "third_party/sandboxd/artifacts.json"
+AMD64_RELEASE = ROOT / "third_party/sandboxd/release-amd64.json"
 MACHINES = {"x86_64-unknown-linux-gnu": 62, "aarch64-unknown-linux-gnu": 183}
 
 
@@ -40,6 +42,10 @@ def artifact_for(target, pin):
         and not parsed.query
         and not parsed.fragment
     )
+    return checked_artifact(artifact, valid_url), source["revision"]
+
+
+def checked_artifact(artifact, valid_url):
     size = artifact.get("bytes")
     digest = artifact.get("sha256", "")
     if (
@@ -48,14 +54,17 @@ def artifact_for(target, pin):
         or size <= 0
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
     ):
-        raise ValueError("invalid OBS backend artifact pin")
+        raise ValueError("invalid backend artifact pin")
     return artifact
 
 
 def fetch_archive(url, output):
+    curl = shutil.which("curl")
+    if curl is None:
+        raise FileNotFoundError("curl is required to download the sandboxd backend")
     subprocess.run(
         [
-            "curl",
+            curl,
             "--fail",
             "--location",
             "--silent",
@@ -123,18 +132,32 @@ def verify_elf(directory, target):
             raise ValueError("backend ELF architecture mismatch: " + name)
 
 
-def install(output, target, pin=PIN):
+def install(output, target, pin=PIN, *, platform_release=False):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("backend output already exists")
-    artifact = artifact_for(target, pin)
+    if platform_release and target == "x86_64-unknown-linux-gnu":
+        # Keep the temporary GitCode release separate from the OBS-only CI pins.
+        source = json.loads(AMD64_RELEASE.read_text())
+        artifact = source["artifact"]
+        revision = source["revision"]
+        if not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise ValueError("invalid sandboxd release revision")
+        valid_url = re.fullmatch(
+            r"https://gitcode\.com/zhouyuhw/agent-dx/releases/download/[A-Za-z0-9._-]+/"
+            rf"backend-{revision[:12]}-linux-amd64\.tar\.gz",
+            artifact["url"],
+        )
+        checked_artifact(artifact, valid_url)
+    else:
+        artifact, revision = artifact_for(target, pin)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix=".backend-", dir=output.parent
     ) as temporary:
         staging = Path(temporary)
         archive = staging / "backend.tar.gz"
-        print("Download pinned OBS backend:", artifact["url"], flush=True)
+        logging.info("Download pinned backend: %s", artifact["url"])
         fetch_archive(artifact["url"], archive)
         if (
             archive.stat().st_size != artifact["bytes"]
@@ -144,16 +167,19 @@ def install(output, target, pin=PIN):
         payload = staging / "payload"
         payload.mkdir()
         unpack(archive, payload)
-        verify(payload, target)
+        verify_files(payload, target, revision)
         verify_elf(payload, target)
         payload.rename(output)
-    print("OBS backend installed:", output, flush=True)
+    logging.info("Backend installed: %s", output)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--pin", type=Path, default=PIN)
+    pins = parser.add_mutually_exclusive_group()
+    pins.add_argument("--pin", type=Path, default=PIN)
+    pins.add_argument("--platform-release", action="store_true")
     args = parser.parse_args()
-    install(args.directory, args.target, args.pin)
+    install(args.directory, args.target, args.pin, platform_release=args.platform_release)

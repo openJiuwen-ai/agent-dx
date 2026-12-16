@@ -131,29 +131,16 @@ these checks or make newer checkpoints readable by an older runtime.
 
 ### Preparing the Linux amd64 Node runtime
 
-Use the existing Node image build. Keep the platform binaries and Execd
-filesystem from `make platform-release`. For the backend input, run this
-command from the agent-dx repository root with Python 3 and curl:
+Run `ADX_WITH_SANDBOXD=1 make platform-release` with the usual release inputs.
+The [release build](../../build/release/build.sh) downloads and verifies the
+paired sandboxd and gVisor test bundles. Copy the complete
+`runtime/sandboxd/` directory from the package to `/opt/adx/backend/` in
+the Node image. Keep the matching Execd EROFS and any older payloads still
+in use. Point `images.node` at that image and `runtime_payload_path` at
+`/opt/adx/runtime/<sha256>.erofs`. Standalone Nodes also need `adx-relay`.
 
-```bash
-work=$(mktemp -d)
-python3 build/release/prepare_node_runtime.py --output "$work/backend"
-```
-
-Pass `--backend "$work/backend"` to the Node image builder's
-`prepare_context.py` alongside the usual `--package`, `--init` and `--payload`
-inputs. Keep using your existing Node Dockerfile.
-This replaces the separate sandboxd and runsc download steps. The
-[preparation script](../../build/release/prepare_node_runtime.py) verifies
-both archives and produces a complete directory with sandboxd, runsc, the
-shim, `gvisor-bin/` helpers and `runsc-release.json`. Keep these files together
-under `/opt/adx/backend/`. Do not overlay another runsc bundle.
-
-Keep older EROFS payloads still referenced by sandboxes. For
-`node.mode=standalone`, ensure the image also includes `/opt/adx/bin/adx-relay`.
-Set `images.node` to the resulting image and
-`runtime_payload_path` to the matching `/opt/adx/runtime/<sha256>.erofs`.
-The standalone option `ADX_WITH_SANDBOXD=1` retains its own runtime pins.
+Linux arm64 packages retain their previous runtime. Set
+`node.demand_restore: false` when using those images.
 
 ## Node checkpoint recovery
 

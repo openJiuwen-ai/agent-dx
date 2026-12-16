@@ -11,19 +11,21 @@ from pathlib import Path, PurePosixPath
 
 from package_manifest import GVISOR_BINARIES
 
-# Exact published release bytes, built from akernel-dev/gvisor@49590af731d7.
-RELEASE = "release-20261012.0-akernel.4"
+# Linux amd64 pairs gVisor f07eb495442e with the sandboxd platform release.
+ARM64_SHA256 = "4a8d5ec86c1e7ced8aee8960362aa53897c69dfc19e14518dce4aba78fc95e1b"
 ARTIFACTS = {
     "x86_64-unknown-linux-gnu": (
-        "amd64",
-        "427e78daf83d784c52527312f196baf991b73f9eb4daf9e69e474eb82650dc26",
-        "8d90dfe8a7c91927030a52066473be1f895880463346ec8c63fe6ed4d22c77ba018"
-        "69e06ae65dad5aa776f9122a16b17096b11d77fe2b3ae3442560d5063cfc3",
+        "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
+        "release-20261216.0-adx-pr24.70a2aed.test4/gvisor-amd64.tar.bz2",
+        "b8c27c2276796f254304abf369659b3f463d8cff81bbd0abddbb5af662d5ebe8",
+        "3b8e5115ed5f962547dc28e85254c27ed0b4751056c3576f6143f64c5a72870a"
+        "2731ac0b99fbd417d39bb9d483a14ba1bb2ff1925bb03274a7798d28d4d2f641",
         62,
     ),
     "aarch64-unknown-linux-gnu": (
-        "arm64",
-        "4a8d5ec86c1e7ced8aee8960362aa53897c69dfc19e14518dce4aba78fc95e1b",
+        "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/"
+        f"release-20261012.0-akernel.4/linux/arm64/{ARM64_SHA256}/gvisor-arm64.tar.bz2",
+        ARM64_SHA256,
         "52447bf2b84abab428e23ae77c96c7f3fa941aed7cc833a14e25ff41cd7bcf1e931"
         "c85aaa7c6e88a74b6ee0cb412e1774f96cfe204a98de20d230cb8ca0a505b",
         183,
@@ -32,14 +34,7 @@ ARTIFACTS = {
 
 
 def download(target, output):
-    arch, sha256, digest, machine = ARTIFACTS[target]
-    url = (f"https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/"
-           f"{RELEASE}/linux/{arch}/{sha256}/gvisor-{arch}.tar.bz2")
-    download_bundle(url, output, sha256, digest, machine)
-
-
-def download_bundle(url, output, sha256, digest, machine):
-    """Install a verified bundle and return its archive size for release metadata."""
+    url, sha256, digest, machine = ARTIFACTS[target]
     destinations = [output.parent / name for name in ("gvisor-bin", "containerd-shim-runsc-v1")] + [output]
     if any(path.exists() or path.is_symlink() for path in destinations):
         raise ValueError("gVisor output already exists")
@@ -99,7 +94,6 @@ def download_bundle(url, output, sha256, digest, machine):
                 else:
                     destination.unlink()
             raise
-        return len(data)
 
 
 if __name__ == "__main__":

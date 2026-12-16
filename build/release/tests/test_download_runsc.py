@@ -39,7 +39,8 @@ class DownloadTests(unittest.TestCase):
                 bundle.addfile(item, io.BytesIO(data))
         digest = hashlib.sha512(archive.read_bytes()).hexdigest()
         pins = {"fixture": (
-            "amd64", hashlib.sha256(archive.read_bytes()).hexdigest(), "0" * 128 if bad_checksum else digest, 62,
+            "https://example.invalid/gvisor.tar.bz2", hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "0" * 128 if bad_checksum else digest, 62,
         )}
         destination = root / "runtime/runsc"
         destination.parent.mkdir()
@@ -50,6 +51,22 @@ class DownloadTests(unittest.TestCase):
         with patch.object(runsc, "ARTIFACTS", pins), patch.object(runsc.subprocess, "run", side_effect=curl):
             runsc.download("fixture", destination)
         return destination
+
+    def test_downloads_are_pinned_by_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for target, url in (
+                ("x86_64-unknown-linux-gnu",
+                 "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
+                 "release-20261216.0-adx-pr24.70a2aed.test4/gvisor-amd64.tar.bz2"),
+                ("aarch64-unknown-linux-gnu",
+                 "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/"
+                 "release-20261012.0-akernel.4/linux/arm64/"
+                 "4a8d5ec86c1e7ced8aee8960362aa53897c69dfc19e14518dce4aba78fc95e1b/gvisor-arm64.tar.bz2"),
+            ):
+                with self.subTest(target=target), patch.object(runsc.subprocess, "run", side_effect=OSError) as curl:
+                    with self.assertRaises(OSError):
+                        runsc.download(target, Path(directory) / "runsc")
+                    self.assertEqual(curl.call_args.args[0][-1], url)
 
     def test_complete_release_is_installed_with_executable_helpers(self):
         with tempfile.TemporaryDirectory() as directory:

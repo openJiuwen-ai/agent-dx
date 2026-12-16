@@ -114,7 +114,7 @@ if [[ "$AFS_WITH_HIXL" == "1" ]]; then
 fi
 if [[ "${ADX_WITH_SANDBOXD:-0}" == "1" ]]; then
   echo "--- :package: Prepare pinned sandboxd backend"
-  "$PYTHON" build/e2e/download_backend.py --directory "$stage/sandboxd" --target "$host"
+  "$PYTHON" build/e2e/download_backend.py --directory "$stage/sandboxd" --target "$host" --platform-release
   "$PYTHON" build/release/download_runsc.py --target "$host" --output "$stage/runsc"
   package_args+=(--backend-dir "$stage/sandboxd" --runsc "$stage/runsc")
 fi

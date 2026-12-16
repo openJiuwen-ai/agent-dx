@@ -51,7 +51,7 @@ class BackendObsTests(unittest.TestCase):
             "fetch_archive",
             side_effect=lambda url, path: shutil.copyfile(self.archive, path),
         )
-        self.fetch.start()
+        self.download = self.fetch.start()
         self.addCleanup(self.fetch.stop)
 
     def pack(self, extra=None, omit=None):
@@ -81,6 +81,47 @@ class BackendObsTests(unittest.TestCase):
 
     def install(self):
         backend.install(self.output, TARGET, self.pin)
+
+    def test_platform_release_uses_its_amd64_pin_only(self):
+        release_pin = json.loads(backend.AMD64_RELEASE.read_text())
+        self.assertEqual(release_pin["revision"], "b8beedcc0eca852a1f288f1857372aa8b23e91fe")
+        self.assertEqual(
+            release_pin["artifact"]["url"],
+            "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-sb134-b8beedcc-amd64.1/"
+            "backend-b8beedcc0eca-linux-amd64.tar.gz",
+        )
+        self.assertNotEqual(release_pin["revision"], self.revision)
+        self.manifest["sandboxd_revision"] = release_pin["revision"]
+        self.pack()
+        release_pin["artifact"].update(bytes=self.archive.stat().st_size, sha256=backend.sha(self.archive))
+        path = self.root / "release.json"
+        path.write_text(json.dumps(release_pin))
+        with patch.object(backend, "AMD64_RELEASE", path):
+            backend.install(self.output, TARGET, platform_release=True)
+            self.assertEqual(self.download.call_args.args[0], release_pin["artifact"]["url"])
+            self.assertTrue((self.output / "sandboxd").is_file())
+            with self.assertRaisesRegex(ValueError, "revision or architecture mismatch"):
+                backend.install(self.root / "other", TARGET, self.pin)
+
+    def test_platform_release_preserves_arm64_pin(self):
+        with patch.object(backend, "fetch_archive", side_effect=OSError("stop before transfer")) as fetch:
+            with self.assertRaisesRegex(OSError, "stop before transfer"):
+                backend.install(self.output, "aarch64-unknown-linux-gnu", platform_release=True)
+        pins = json.loads(backend.PIN.read_text())["artifacts"]
+        self.assertEqual(fetch.call_args.args[0], pins["aarch64-unknown-linux-gnu"]["url"])
+
+    def test_release_pin_cannot_redirect_the_obs_downloader(self):
+        data = json.loads(self.pin.read_text())
+        release = json.loads(backend.AMD64_RELEASE.read_text())
+        data["artifacts"][TARGET]["url"] = release["artifact"]["url"]
+        self.pin.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "artifact pin"):
+            self.install()
+        release["artifact"]["url"] = "https://example.invalid/backend.tar.gz"
+        self.pin.write_text(json.dumps(release))
+        with patch.object(backend, "AMD64_RELEASE", self.pin), self.assertRaisesRegex(ValueError, "artifact pin"):
+            backend.install(self.output, TARGET, platform_release=True)
+        self.assertFalse(self.output.exists())
 
     def test_verified_bundle_is_installed_with_executable_modes(self):
         self.install()
