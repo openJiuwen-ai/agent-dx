@@ -312,6 +312,11 @@ impl CoordinatorRpc {
         let candidates = self
             .maintenance_candidates(maintenance::Cursor::Dormant, epoch, generation, |stored| {
                 Session::retirable(stored)
+                    && stored.resume.is_none()
+                    && !stored
+                        .detached_storage
+                        .as_ref()
+                        .is_some_and(|detached| detached.active_obligation)
                     && stored
                         .result
                         .as_ref()
@@ -557,7 +562,8 @@ impl CoordinatorRpc {
                         .map(|intent| intent.rejected_nodes.clone())
                         .unwrap_or_default();
                     let source_id = &stored.assignment.node_id;
-                    let source_available = stored.invalidated
+                    let source_available = stored.detached_storage.is_none()
+                        && stored.invalidated
                         && state.nodes.get(source_id).is_some_and(|node| {
                             node.node.available
                                 && !node.scheduling_paused
@@ -680,11 +686,20 @@ impl CoordinatorRpc {
                 ) {
                     return Err(Status::failed_precondition("execution is not resumable"));
                 }
-                let node = state
-                    .nodes
-                    .get(&stored.assignment.node_id)
-                    .cloned()
-                    .ok_or_else(|| Status::unavailable("owner node missing"))?;
+                // DetachedStorage environments have no physical owner node until cross-node
+                // scheduling places them on a compatible healthy worker; skip the stale
+                // historical node_id lookup instead of failing with "owner node missing".
+                let Some(node) = state.nodes.get(&stored.assignment.node_id).cloned() else {
+                    if stored.detached_storage.is_some() {
+                        drop(state);
+                        if !wait_for_ready {
+                            return Err(Status::unavailable("resume remains pending"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    return Err(Status::unavailable("owner node missing"));
+                };
                 if record.state == EnvironmentState::Running
                     && stored.resume.is_none()
                     && !stored.invalidated

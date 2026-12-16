@@ -3,9 +3,16 @@
 use super::*;
 
 pub(super) const LUA: &str = r#"
+local function effective_owner_node(raw)
+  if not raw or raw == '' then return false end
+  local decoded=cjson.decode(raw)
+  if decoded.detached_storage ~= nil and decoded.detached_storage ~= cjson.null then return false end
+  return decoded.assignment.node_id
+end
 local function environment_member(field, value, add)
   if string.sub(field,1,12) ~= 'environment:' or not value or value == '' then return end
-  local node=cjson.decode(value).assignment.node_id
+  local node=effective_owner_node(value)
+  if not node then return end
   local key=KEYS[1] .. ':node-members:' .. node
   local id=string.sub(field,13)
   if add then
@@ -18,12 +25,20 @@ end
 local function environment_put(field,value)
   if string.sub(field,1,12) == 'environment:' then
     local old=redis.call('HGET',KEYS[1],field)
-    local previous=old and cjson.decode(old).assignment.node_id or false
-    local next=cjson.decode(value).assignment.node_id
+    local previous=effective_owner_node(old)
+    local next=effective_owner_node(value)
     if previous ~= next then
       environment_member(field,old,false)
       environment_member(field,value,true)
-      if previous then redis.call('HINCRBY',KEYS[1],'node-ownership:' .. previous,1) end
+      if previous then
+        redis.call('HINCRBY',KEYS[1],'node-ownership:' .. previous,1)
+        redis.call('HINCRBY',KEYS[1],'elasticity-occupancy-seq:' .. previous,1)
+      end
+      if next then
+        redis.call('HINCRBY',KEYS[1],'elasticity-occupancy-seq:' .. next,1)
+      end
+    elseif next then
+      redis.call('HINCRBY',KEYS[1],'elasticity-occupancy-seq:' .. next,1)
     end
   end
   redis.call('HSET',KEYS[1],field,value)
@@ -31,8 +46,12 @@ end
 local function environment_remove(field)
   if string.sub(field,1,12) == 'environment:' then
     local old=redis.call('HGET',KEYS[1],field)
+    local previous=effective_owner_node(old)
     environment_member(field,old,false)
-    if old then redis.call('HINCRBY',KEYS[1],'node-ownership:' .. cjson.decode(old).assignment.node_id,1) end
+    if previous then
+      redis.call('HINCRBY',KEYS[1],'node-ownership:' .. previous,1)
+      redis.call('HINCRBY',KEYS[1],'elasticity-occupancy-seq:' .. previous,1)
+    end
   end
   redis.call('HDEL',KEYS[1],field)
 end

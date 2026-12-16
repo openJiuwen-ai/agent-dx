@@ -67,6 +67,7 @@ async fn delayed_retry_and_discard_leave_state_available_and_reject_replacement(
             spec: spec.clone(),
             assignment: assignment.clone(),
             result: None,
+            detached_storage: None,
         };
         {
             let mut state = rpc.0.state.lock().await;

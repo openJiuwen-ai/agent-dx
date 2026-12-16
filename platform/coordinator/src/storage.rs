@@ -16,6 +16,8 @@ mod business_summary;
 mod collection;
 mod create_receipts;
 mod credentials;
+pub(crate) mod elasticity;
+pub use elasticity::{DetachOutcome, ElasticityControlState};
 mod failure;
 pub use failure::NodeFailure;
 pub(crate) use failure::NodeLoss;
@@ -338,6 +340,10 @@ pub struct StoredEnvironment {
     pub recovery: Option<Recovery>,
     #[serde(default)]
     pub invalidated: bool,
+    /// Typed detached location: historical `assignment` remains as immutable
+    /// provenance for storage invariants, while effective physical owner is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_storage: Option<crate::elasticity::DetachedStorage>,
     pub spec: EnvironmentSpec,
     pub assignment: Assignment,
     pub result: Option<EnvironmentRecord>,
@@ -395,6 +401,15 @@ impl DeletedReceipt {
     }
 }
 impl StoredEnvironment {
+    /// Effective physical owner node. Returns `None` when the environment has been
+    /// atomically unbound into `DetachedStorage` (historical `assignment` stays as provenance).
+    pub fn effective_physical_owner(&self) -> Option<&str> {
+        if self.detached_storage.is_some() {
+            None
+        } else {
+            Some(self.assignment.node_id.as_str())
+        }
+    }
     pub(crate) fn tracks_failure_age(&self) -> bool {
         // A quota termination keeps its record and its name until an explicit
         // plain delete; automatic GC must never release it.
@@ -522,6 +537,18 @@ impl StoredEnvironment {
         }) {
             return Err(Error::Conflict);
         }
+        if let Some(detached) = &self.detached_storage {
+            detached.validate(&self.assignment.node_id, self.assignment.generation)?;
+            if !self.invalidated
+                || self.resources_held()
+                || self
+                    .result
+                    .as_ref()
+                    .is_none_or(|r| r.state != EnvironmentState::Paused)
+            {
+                return Err(Error::Conflict);
+            }
+        }
         Ok(())
     }
 }
@@ -541,6 +568,7 @@ pub struct StoredSnapshot {
     pub revision: u64,
     pub nodes: BTreeMap<String, StoredNode>,
     pub environments: BTreeMap<String, StoredEnvironment>,
+    pub tombstones: BTreeMap<String, crate::elasticity::NodeTombstone>,
 }
 impl StoredSnapshot {
     pub fn validate(&self) -> Result<()> {
@@ -551,6 +579,9 @@ impl StoredSnapshot {
             return Err(Error::Conflict);
         }
         for (id, n) in &self.nodes {
+            if self.tombstones.contains_key(id) {
+                return Err(Error::Conflict);
+            }
             n.node.validate()?;
             if id != &n.node.id
                 || n.shard_id >= self.shard_count
@@ -560,20 +591,32 @@ impl StoredSnapshot {
                 return Err(Error::Conflict);
             }
         }
+        for (id, tombstone) in &self.tombstones {
+            tombstone.validate()?;
+            if id != &tombstone.node_id {
+                return Err(Error::Conflict);
+            }
+        }
         for (id, i) in &self.environments {
             if cancelled() {
                 return Err(Error::Unavailable("standby validation cancelled".into()));
             }
             i.validate()?;
-            let n = self
-                .nodes
-                .get(&i.assignment.node_id)
-                .ok_or(Error::Conflict)?;
-            if id != &i.spec.id
-                || i.assignment.shard_id != n.shard_id
-                || i.assignment.generation > self.generation
-            {
+            if id != &i.spec.id || i.assignment.generation > self.generation {
                 return Err(Error::Conflict);
+            }
+            match self.nodes.get(&i.assignment.node_id) {
+                Some(n) => {
+                    if i.assignment.shard_id != n.shard_id {
+                        return Err(Error::Conflict);
+                    }
+                }
+                None if i.detached_storage.is_some() => {
+                    if i.assignment.shard_id >= self.shard_count {
+                        return Err(Error::Conflict);
+                    }
+                }
+                None => return Err(Error::Conflict),
             }
         }
         Ok(())
@@ -586,6 +629,12 @@ impl StoredSnapshot {
             .environments
             .values()
             .filter_map(|i| {
+                if i.detached_storage.is_some()
+                    || self.tombstones.contains_key(&i.assignment.node_id)
+                {
+                    return None;
+                }
+                let node = self.nodes.get(&i.assignment.node_id)?;
                 i.result
                     .as_ref()
                     .filter(|r| {
@@ -593,15 +642,12 @@ impl StoredSnapshot {
                             && i.volume_execution.as_ref().is_none_or(|execution| {
                                 !execution.released && execution.runtime_id == r.runtime.id
                             })
-                            && self.nodes[&r.assignment.node_id]
-                                .session
-                                .as_ref()
-                                .is_none_or(|s| s.routable)
+                            && node.session.as_ref().is_none_or(|s| s.routable)
                     })
                     .map(|r| Route {
                         environment_id: r.spec.id.clone(),
                         node_id: r.assignment.node_id.clone(),
-                        proxy_address: self.nodes[&r.assignment.node_id].proxy_address.clone(),
+                        proxy_address: node.proxy_address.clone(),
                         generation: r.assignment.generation,
                         environment_revision: r.revision,
                     })
@@ -1136,6 +1182,7 @@ impl RedisStore {
             if ARGV[3] == '' then if old then return 0 end
             elseif old ~= ARGV[3] then return 0 end
             if not old and string.sub(ARGV[2],1,5) == 'node:' and redis.call('HEXISTS',KEYS[1],'retired-node:' .. string.sub(ARGV[2],6)) ~= 0 then return 0 end
+            if string.sub(ARGV[2],1,5) == 'node:' and redis.call('HEXISTS',KEYS[1],'elasticity-tombstone:' .. string.sub(ARGV[2],6)) ~= 0 then return 0 end
             local facts = cjson.decode(ARGV[7])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
             if ARGV[8] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[8] then return 0 end
@@ -1516,6 +1563,7 @@ fn snapshot_until(
         revision: h.revision,
         nodes: BTreeMap::new(),
         environments: BTreeMap::new(),
+        tombstones: BTreeMap::new(),
     };
     for (key, value) in raw {
         if cancelled() {
@@ -1527,6 +1575,24 @@ fn snapshot_until(
             out.environments.insert(id.into(), decode(value)?);
         } else if key == UPGRADE {
             decode::<UpgradeTask>(value)?.validate()?;
+        } else if let Some(id) = key.strip_prefix(elasticity::TOMBSTONE_PREFIX) {
+            let tombstone: crate::elasticity::NodeTombstone = decode(value)?;
+            tombstone.validate()?;
+            out.tombstones.insert(id.into(), tombstone);
+        } else if key.starts_with(elasticity::DRAIN_PREFIX) {
+            decode::<crate::elasticity::DrainLease>(value)?.validate()?;
+        } else if key.starts_with(elasticity::MIGRATION_PREFIX) {
+            let mig: crate::elasticity::MigrationRecord = decode(value)?;
+            mig.validate()?;
+            out.generation = out.generation.max(mig.grant.target_generation);
+        } else if key.starts_with(elasticity::GAP_HINT_PREFIX) {
+            decode::<crate::elasticity::GapHint>(value)?.validate()?;
+        } else if key.starts_with(elasticity::OCCUPANCY_SEQ_PREFIX)
+            || key == elasticity::PERMIT_COUNTER_FIELD
+        {
+            value
+                .parse::<u64>()
+                .map_err(|_| Error::Unavailable("corrupt elasticity sequence field".into()))?;
         } else if key != HEADER
             && key != "epoch"
             && key != "claim-fence"
@@ -1994,21 +2060,23 @@ impl Session {
         let field = format!("node:{}", node.id);
         for _ in 0..ATTEMPTS {
             let retired_field = format!("retired-node:{}", node.id);
+            let tombstone_key = elasticity::tombstone_field(&node.id);
             let departed_field = node_retirement::departure_field(
                 &node.id,
                 session.as_ref().map_or("", |s| s.id.as_str()),
             );
-            let [header_value, node_value, retired_value, departed, upgrade_value] = self
-                .store
-                .fields([
-                    HEADER.into(),
-                    field.clone(),
-                    retired_field.clone(),
-                    departed_field,
-                    UPGRADE.into(),
-                ])
-                .await?;
-            if departed.is_some() {
+            let [header_value, node_value, retired_value, departed, upgrade_value, tombstone_value] =
+                self.store
+                    .fields([
+                        HEADER.into(),
+                        field.clone(),
+                        retired_field.clone(),
+                        departed_field,
+                        UPGRADE.into(),
+                        tombstone_key,
+                    ])
+                    .await?;
+            if departed.is_some() || tombstone_value.is_some() {
                 return Err(Error::Conflict);
             }
             let header = self.header(&header_value)?;
@@ -2448,6 +2516,7 @@ impl Session {
             spec,
             assignment,
             result: None,
+            detached_storage: None,
         };
         record.validate()?;
         if record.assignment.generation >> 32 == self.epoch {

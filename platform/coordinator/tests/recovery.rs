@@ -96,12 +96,14 @@ fn saved() -> StoredSnapshot {
                 failed_since_unix_seconds: None,
                 recovery: None,
                 invalidated: false,
+                detached_storage: None,
                 spec: request,
                 assignment,
                 result: None,
             },
         )]
         .into(),
+        tombstones: Default::default(),
     }
 }
 #[test]

@@ -198,6 +198,7 @@ impl Session {
                     generation,
                     devices: candidate.devices.clone(),
                 },
+                detached_storage: None,
             };
             record.validate()?;
 
@@ -405,6 +406,7 @@ impl Session {
                             generation,
                             devices: candidate.devices.clone(),
                         },
+                        detached_storage: None,
                     };
                     record.validate()?;
                     if volumes::has_volumes(spec) {

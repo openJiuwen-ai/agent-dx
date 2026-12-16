@@ -76,6 +76,7 @@ async fn seed(redis: &common::Redis, count: usize) -> RedisStore {
         volume_execution: None,
         resume: None,
         failed_since_unix_seconds: None,
+        detached_storage: None,
     };
     let mut template = template;
     template.result = Some(adx_core::EnvironmentRecord {

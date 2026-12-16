@@ -157,6 +157,7 @@ impl Reservation {
                 spec: self.spec.clone(),
                 assignment: self.assignment.clone(),
                 result: None,
+                detached_storage: None,
             },
             fence_source: false,
         })
