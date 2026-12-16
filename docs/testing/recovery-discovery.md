@@ -1,6 +1,6 @@
 # Coordinator 发现、节点心跳与重启对账
 
-2026-09-15。实现范围是创建／删除状态子集的服务发现、节点存活管理和本机控制器恢复。Environment 状态机仍属于 adxlet。
+本文介绍 Coordinator 服务发现、节点存活管理和本机控制器恢复。
 
 ## 模块与调用链
 
@@ -11,12 +11,12 @@
 | `coordinator/rpc.rs` | 心跳时效、注册／对账握手、完整节点目录、过期节点关闭调度、拒绝旧进程提交 |
 | `adxlet/reconciliation.rs` | 校验权威目录与运行时清单，恢复资源账本／控制器，清理确认未归属的运行时 |
 | `adxlet/controller.rs` | 串行恢复运行实例的本机绑定；清理缺失或未提交的启动并提交失败结果 |
-| `environment-api/internal/discovery` | Go Redis 发现与连接级 gRPC resolver；Coordinator／认证客户端共用连接 |
+| `gateway/apiserver/src/clients.rs` | API Server 查询 Coordinator 地址，缓存和刷新 RPC 连接 |
 | 三个服务进程入口 | 配置加载、续期／心跳循环、连接替换、重启对账装配 |
 
 ```text
-Coordinator 启动 → Redis 建立新 epoch → 恢复资源占用、节点置为不可达
-            → 监听 RPC → 发布并续期 Coordinator 地址
+Coordinator 取得主租约 → Redis 建立新 epoch → 绑定租约并恢复状态
+            → 首次发布配置的 Coordinator 地址 → 服务期间独立续期
 
 Node 启动 → Redis 发现 Coordinator → 注册 session_id（对账中、关闭新分配）
           → InspectNode 获取本节点完整目录
@@ -25,9 +25,9 @@ Node 启动 → Redis 发现 Coordinator → 注册 session_id（对账中、关
           → 后续心跳开放准入
 ```
 
-配置示例在 `build/config/examples/`。Coordinator 的 `advertised_address` 为带明确端口的 HTTPS 地址，`discovery_ttl_seconds` 默认 15 秒。Node 与 API Server 的 `discovery` 指定 Redis URL 和 namespace；也保留显式 `coordinator_address` 配置，两者互斥。Node 按 `report_interval_seconds` 查询发现并上报；API Server 按 `discovery.poll_seconds` 刷新。mTLS 仍使用部署环境提供的 CA／证书和组件身份映射。
+配置示例在 `build/config/examples/`。Coordinator 的 `advertised_address` 支持带明确端口的 HTTP(S) 地址或 `auto`，省略时不发布。`discovery_ttl_seconds` 默认 15 秒。Node 与 API Server 的 `discovery` 指定 Redis URL 和 namespace；也保留显式 `coordinator_address` 配置，两者互斥。Node 按 `report_interval_seconds` 查询发现并上报；API Server 按 `discovery.poll_seconds` 刷新。mTLS 仍使用部署环境提供的 CA／证书和组件身份映射。
 
-Redis 地址记录位于 `adx:{namespace}:coordinator:v1`，包含 schema、epoch、address。读取时同时读取 `control:v1` 的 header，精确比较 u64 epoch；旧 Coordinator 即使还留下未过期地址，也不再是有效发现结果。发布使用当前 Session 的 CAS，旧 epoch 不能覆盖新进程地址。这不提供选主或主备切换。
+Redis 地址记录位于 `adx:{namespace}:coordinator:v1`，包含 schema、epoch、address。读取时同时读取 `control:v1` 的 header，精确比较 u64 epoch；旧 Coordinator 即使还留下未过期地址，也不再是有效发现结果。主 Coordinator 在就绪前首次发布地址，服务期间每隔发现 TTL 的三分之一续期一次。续期不等待节点探测或退役回收。Redis 在同一次写入中校验控制记录、租约持有者、绑定的 epoch 和租约有效期。进入排水后停止续期，已发布的地址按 TTL 过期或由新主替换。
 
 发现或实例目录流暂时失败不清空 API Server 最近完成同步的 Environment 目录。已有节点操作仍可按缓存的 generation 直达 Node 并由节点复核；新 Coordinator 地址出现后 resolver 重连，首帧全量替换旧目录。revision 断档或非法 epoch 增量会清空目录并等待新的全量帧。认证缓存继续受其 TTL 和密钥到期时间限制。
 
@@ -35,9 +35,11 @@ Redis 地址记录位于 `adx:{namespace}:coordinator:v1`，包含 schema、epoc
 
 节点每次启动生成 `session_id`，每次报告递增 `heartbeat_sequence`。相同序号且相同请求可重试，但不会延长存活期限；倒退序号或同序号不同内容被拒绝。正常进程重启可在心跳期限内接续：Coordinator 通过 mTLS 向原注册地址调用 `NodeService.GetSession`，确认该地址已由新会话服务，才接受新会话并要求对账；旧会话立即被拒收。地址改变或复核不通过时不能提前接续。
 
-Coordinator 使用单调时钟判断心跳是否过期，`heartbeat_timeout_seconds` 默认 30 秒。过期后在同一 Redis 操作中关闭节点调度/路由，将其未删除的旧执行标记为失效 Failed 并释放逻辑资源占用；保留执行身份与 checkpoint 元数据供对账及后续恢复使用。节点仍不可调度，容量不会因此重新投入分配。维护开关／容量不足与节点是否可路由分别存储，因此停止新调度不等同于下线已有实例。本阶段最初验证的是 Coordinator 路由视图；后续的 [路由发布阶段](route-publication.md) 已接入 Ingress 全量／增量订阅。
+Coordinator 使用单调时钟判断心跳是否过期，`heartbeat_timeout_seconds` 默认 30 秒。已在本进程注册的节点心跳过期后，Coordinator 关闭其调度和路由，撤销旧执行的归属。没有恢复请求的 Paused Environment 保留休眠意图和恢复点。维护开关、容量不足与节点是否可路由分别存储，停止新调度不等同于下线已有实例。
 
-节点回来后重新进入对账握手；Coordinator 重启后同样要求重新对账。恢复的节点从 Coordinator 加载目录完成时起有一个心跳超时周期的报到期限，期间路由关闭；逾期未报到的旧执行失效，迟到注册和结果提交也先检查期限。第一阶段继续发送关闭准入的心跳；账本可信后，即使单实例补交未完成，也按本机实际容量上报可分配状态。CommitEnvironment 校验节点证书、当前进程 session、完整 Assignment、不可变 Spec 字段和 revision。Coordinator 派发 Create 也携带目标 Node session，节点拒绝发送给旧进程身份的迟到请求。
+Coordinator 重启后，未显式注销的旧会话有一个心跳超时周期的报到宽限期。逾期未报到时，Coordinator 探测旧地址，连续失败达到 `unconfirmed_probe_failures`（默认 3 次）或达到 `unconfirmed_retention_seconds`（默认 600 秒）的保留上限后才判失。探测期间重新注册的会话不会被迟到的探测结果撤销。Helm 的 `node.shutdown_mode` 默认为 `preserve`，该模式下 adxlet 保留会话并跳过显式注销，缩容后可能仍有旧地址需要探测。
+
+节点需要重新对账时，第一阶段继续发送关闭准入的心跳；账本可信后，即使单实例补交未完成，也按本机实际容量上报可分配状态。CommitEnvironment 校验节点证书、当前进程 session、完整 Assignment、不可变 Spec 字段和 revision。Coordinator 派发 Create 也携带目标 Node session，节点拒绝发送给旧进程身份的迟到请求。
 
 `InspectNode` 返回需要节点继续管理或清理的当前目录。尚未完成、运行中、暂停中和 `Failed` 记录均返回；Failed 即使已释放资源或归属失效，也需要控制器清理残留并受理显式删除。失效结果受存储校验限制，只能保持 Failed 或提交 Deleted，不能重新发布 Running、占用资源或触发重启。已完成且不占资源、不等待重启的 Deleted 不再下发，其完整记录在持久化时退役。节点会清理实际运行时清单中没有当前权威归属的执行。Failed 元数据尚无自动 GC；大量 Failed 累积的目录大小仍是独立容量边界，不能以过滤记录代替可执行的删除契约。权威 Deleted 提交成功后同时清除 Coordinator 内存中的失效调度标记，使同名新请求可再次进入中心队列；Failed 未删除时仍保持冲突保护。
 
@@ -77,7 +79,9 @@ ADX_TEST_REDIS_SERVER=/path/to/redis-server python3 build/ci/run.py control-rpc 
 ADX_TEST_REDIS_SERVER=/path/to/redis-server ADX_TEST_APISERVER=/path/to/adx-apiserver python3 build/ci/run.py api-control --jobs 2
 ```
 
-本地红灯、回归、真实 Redis、mTLS RPC 和 Go 进程验证证据保存于 `out/ci/recovery-discovery/`。红灯首先确认 RuntimeObservation／inventory／reconcile 接口缺失。真实 Redis 检查发现过期与 epoch 切换，RPC 检查心跳重复／过期／重新对账／旧 session 拒绝，Node 测试检查不重新启动、资源恢复、未提交实例清理以及失败时保留占用。
+`storage` 套件的 `discovery_survives_slow_probes_after_scale_in_and_two_restarts` 使用真实 Redis 和 Coordinator 子进程。测试从 8 个节点缩到 6 个，连续两次启动 Coordinator。每次让旧地址的探测跨过两个发现 TTL，检查当前代次的地址、调度队列、可调度节点、Environment 目录初始同步和暂停记录。节点上报和 API Server 订阅使用 gRPC 测试客户端。
+
+早期本地红灯、回归、真实 Redis、mTLS RPC 和 Go 进程验证证据保存于 `out/ci/recovery-discovery/`。红灯首先确认 RuntimeObservation／inventory／reconcile 接口缺失。真实 Redis 检查发现过期与 epoch 切换，RPC 检查心跳重复／过期／重新对账／旧 session 拒绝，Node 测试检查不重新启动、资源恢复、未提交实例清理以及失败时保留占用。
 
 这些是组件与服务协作验证：运行时、Execd 就绪与本机路由部分使用测试后端。后续 [路由发布阶段](route-publication.md) 已接入 Ingress 订阅与 Relay 完整启动同步。真实 sandboxd、统一 supervisor 和两节点 SDK 链路已通过 [Buildkite #21](2026-09-17-observability-k8s.md)；本段所列早期组件结果仍不等同于该 E2E。
 

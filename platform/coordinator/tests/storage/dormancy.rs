@@ -1,6 +1,6 @@
 use super::*;
 
-async fn paused_fixture() -> (
+pub(super) async fn paused_fixture() -> (
     common::Redis,
     adx_coordinator::storage::Session,
     EnvironmentRecord,
@@ -392,7 +392,7 @@ async fn failure_recovery_intermediate_pause_does_not_become_user_dormancy() {
     assert!(interrupted.recovery_point(1).is_some());
 }
 
-async fn maintenance_register(
+pub(super) async fn maintenance_register(
     session: &adx_coordinator::storage::Session,
     id: &str,
     sid: &str,
