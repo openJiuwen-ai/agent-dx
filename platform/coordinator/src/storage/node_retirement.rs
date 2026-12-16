@@ -312,7 +312,17 @@ impl Session {
                 return Err(Error::Conflict);
             }
         }
-        let [header, upgrade_value] = self.store.fields([HEADER.into(), UPGRADE.into()]).await?;
+        let [header, upgrade_value, tombstone_value] = self
+            .store
+            .fields([
+                HEADER.into(),
+                UPGRADE.into(),
+                elasticity::tombstone_field(&node.id),
+            ])
+            .await?;
+        if tombstone_value.is_some() {
+            return Err(Error::Conflict);
+        }
         let mut next_header = self.header(&header)?;
         next_header.advance()?;
         let upgrade = upgrade_value
@@ -379,6 +389,7 @@ impl Session {
             if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[6] then return 0 end
             if redis.call('HGET',KEYS[1],'header') ~= ARGV[7] then return 0 end
             if redis.call('HEXISTS',KEYS[1],'node:' .. ARGV[2]) ~= 0 then return 0 end
+            if redis.call('HEXISTS',KEYS[1],'elasticity-tombstone:' .. ARGV[2]) ~= 0 then return 0 end
             if redis.call('HGET',KEYS[1],'retired-node:' .. ARGV[2]) ~= ARGV[3] then return 0 end
             redis.call('HSET',KEYS[1],'node:' .. ARGV[2],ARGV[4])
             redis.call('HDEL',KEYS[1],'retired-node:' .. ARGV[2])

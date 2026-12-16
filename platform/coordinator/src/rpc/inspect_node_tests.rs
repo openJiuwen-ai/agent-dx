@@ -168,6 +168,7 @@ async fn seed_reference_fixture(rpc: &CoordinatorRpc) {
         revision: 0,
         nodes: state.nodes.clone(),
         environments: BTreeMap::new(),
+        tombstones: Default::default(),
     };
     saved.environments = state
         .lifecycle

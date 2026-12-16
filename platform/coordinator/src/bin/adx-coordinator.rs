@@ -559,15 +559,17 @@ async fn run_primary(
             / 3)
         .max(1),
     );
-    let maintenance_ttl = Duration::from_secs(config.discovery_ttl_seconds);
+    let discovery_ttl = Duration::from_secs(config.discovery_ttl_seconds);
+    let discovery_tick = Duration::from_secs((config.discovery_ttl_seconds / 3).max(1));
     let maintenance_retention = Duration::from_secs(config.node_retention_seconds);
-    let maintenance_advertised = config.advertised_address.clone();
-    let maintenance_namespace = config.namespace.clone();
+    let discovery_advertised = config.advertised_address.clone();
+    let discovery_namespace = config.namespace.clone();
     let maintenance_rpc = rpc.clone();
-    let maintenance_session = session.clone();
+    let discovery_session = session.clone();
     let mut maintenance_stop = stop_rx.clone();
     let mut maintenance = tokio::spawn(async move {
         let mut tick = tokio::time::interval(maintenance_tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
@@ -587,9 +589,28 @@ async fn run_primary(
             {
                 adx_observability::warn!(%error, "offline node retirement deferred");
             }
-            if let Some(address) = &maintenance_advertised {
-                if let Err(error) = maintenance_session
-                    .advertise(&maintenance_namespace, address, maintenance_ttl)
+        }
+    });
+    // Discovery TTL renewal runs independently of node expiry probes and
+    // retirement scans so offline workers can never starve Coordinator discovery (#635).
+    // `Session::advertise` checks epoch and primary lease atomically in Redis Lua.
+    let mut discovery_stop = stop_rx.clone();
+    let mut discovery_renewal = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(discovery_tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = discovery_stop.changed() => {
+                    if changed.is_err() || *discovery_stop.borrow() {
+                        return;
+                    }
+                }
+                _ = tick.tick() => {}
+            }
+            if let Some(address) = &discovery_advertised {
+                if let Err(error) = discovery_session
+                    .advertise(&discovery_namespace, address, discovery_ttl)
                     .await
                 {
                     adx_observability::warn!("Coordinator discovery renewal unavailable: {error}");
@@ -852,6 +873,7 @@ async fn run_primary(
                 &stop_tx,
                 [
                     ("maintenance", &mut maintenance),
+                    ("discovery_renewal", &mut discovery_renewal),
                     ("recovery", &mut recovery),
                     ("preparation", &mut preparation),
                     ("collection", &mut collection),
@@ -878,6 +900,10 @@ async fn run_primary(
         }),
         result = &mut maintenance => Some(match result {
             Ok(()) => std::io::Error::other("maintenance task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut discovery_renewal => Some(match result {
+            Ok(()) => std::io::Error::other("discovery renewal task ended").into(),
             Err(error) => error.into(),
         }),
         _result = &mut route_task => Some(std::io::Error::other("route task ended").into()),
@@ -929,6 +955,7 @@ async fn run_primary(
     // other exit they must not keep writing after the primary role ends.
     renewer.abort();
     maintenance.abort();
+    discovery_renewal.abort();
     recovery.abort();
     preparation.abort();
     resume.abort();

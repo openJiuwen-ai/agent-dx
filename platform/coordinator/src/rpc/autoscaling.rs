@@ -6,6 +6,14 @@ use pb::NodeAdmissionBlocker as Blocker;
 // Bound diagnostic work per query independently of protobuf enum numbering.
 const MAX_REPORTED_ADMISSION_BLOCKERS: usize = 32;
 
+pub(super) fn node_admission_snapshot(
+    node: &StoredNode,
+    live: Option<&LiveNode>,
+    heartbeat_timeout: Duration,
+) -> NodeAdmission {
+    node_admission(node, live, heartbeat_timeout)
+}
+
 fn node_admission(
     node: &StoredNode,
     live: Option<&LiveNode>,
@@ -193,7 +201,7 @@ impl CoordinatorRpc {
                 || query
                     .node_id
                     .as_ref()
-                    .is_some_and(|id| id != &stored.assignment.node_id)
+                    .is_some_and(|id| stored.effective_physical_owner() != Some(id.as_str()))
                 || query
                     .tenant_id
                     .as_ref()
@@ -218,6 +226,7 @@ impl CoordinatorRpc {
                     restart_pending: record.restart_pending,
                     resume_pending: stored.resume.is_some(),
                     recovery_pending: stored.recovery.as_ref().is_some_and(|r| r.pending),
+                    detached: stored.detached_storage.is_some(),
                 });
             }
             count += 1;
@@ -325,6 +334,7 @@ mod tests {
             failed_since_unix_seconds: None,
             recovery: None,
             invalidated: false,
+            detached_storage: None,
             result: None,
         }
     }

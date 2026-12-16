@@ -33,6 +33,7 @@ fn pending(spec: EnvironmentSpec, assignment: adx_core::Assignment) -> StoredEnv
         invalidated: false,
         spec,
         assignment,
+        detached_storage: None,
         result: None,
     }
 }

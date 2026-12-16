@@ -19,6 +19,7 @@ mod create_dispatch;
 mod create_inspection;
 mod create_recovery;
 mod create_replay;
+mod elasticity;
 mod environment_control;
 mod host_path_policy;
 #[cfg(test)]
@@ -351,6 +352,10 @@ struct State {
     live: BTreeMap<String, LiveNode>,
     recovering: BTreeMap<String, RecoveryWatch>,
     retired_sessions: BTreeSet<(String, String)>,
+    tombstoned_nodes: BTreeMap<String, crate::elasticity::NodeTombstone>,
+    queue_seq: u64,
+    live_seq: u64,
+    queue_rebuilt: bool,
     scheduling_deadlines: BTreeMap<String, tokio::time::Instant>,
     // Local ownership CAS batches run outside the state lock. Cancellation must
     // wait until their result has been synchronized or authoritatively fenced.
@@ -1117,6 +1122,10 @@ impl CoordinatorRpc {
                 live: BTreeMap::new(),
                 recovering,
                 retired_sessions: departed_sessions,
+                tombstoned_nodes: saved.tombstones,
+                queue_seq: 0,
+                live_seq: 0,
+                queue_rebuilt: true,
                 scheduling_deadlines: BTreeMap::new(),
                 claims_in_flight: BTreeMap::new(),
                 claims_by_node: BTreeMap::new(),
@@ -1354,28 +1363,46 @@ impl CoordinatorRpc {
                 .nodes
                 .iter()
                 .filter(|(id, node)| {
-                    node.session.is_some() && state.unconfirmed(id, self.0.heartbeat_timeout)
+                    !state.tombstoned_nodes.contains_key(*id)
+                        && node.session.is_some()
+                        && state.unconfirmed(id, self.0.heartbeat_timeout)
                 })
                 .filter_map(|(id, node)| {
                     Some((
                         id.clone(),
                         node.session.as_ref()?.id.clone(),
                         state.recovering.get(id)?.since,
+                        node.address.clone(),
                     ))
                 })
                 .collect()
         };
-        for (id, session_id, since) in unconfirmed {
-            let alive = self.probe_unconfirmed_node(&id).await;
+        // Bounded concurrent, off-lock liveness probes (per-node <= 3s) prevent
+        // offline historical nodes from blocking Coordinator maintenance or TTL renewal (#635).
+        const UNCONFIRMED_PROBE_CONCURRENCY: usize = 8;
+        let probed: Vec<_> = {
+            use futures_util::StreamExt;
+            futures_util::stream::iter(unconfirmed.into_iter().map(
+                |(id, session_id, since, address)| async move {
+                    let alive = self.probe_unconfirmed_node_at(&id, &address).await;
+                    (id, session_id, since, alive)
+                },
+            ))
+            .buffer_unordered(UNCONFIRMED_PROBE_CONCURRENCY)
+            .collect()
+            .await
+        };
+        for (id, session_id, since, alive) in probed {
             let lost = {
                 // The node may have registered while the probe was in
                 // flight; retention then ended on its own.
                 let mut state = self.0.state.lock().await;
-                if state
-                    .nodes
-                    .get(&id)
-                    .and_then(|n| n.session.as_ref())
-                    .is_none_or(|s| s.id != session_id)
+                if state.tombstoned_nodes.contains_key(&id)
+                    || state
+                        .nodes
+                        .get(&id)
+                        .and_then(|n| n.session.as_ref())
+                        .is_none_or(|s| s.id != session_id)
                 {
                     continue;
                 }
@@ -1412,35 +1439,37 @@ impl CoordinatorRpc {
     }
 
     /// Liveness probe for an unconfirmed recovered node: the process at its
-    /// stored address must answer and identify as the same node. A restarted
-    /// node answers with a new session id; that is still the node, and its
-    /// registration reconciles the facts.
-    async fn probe_unconfirmed_node(&self, id: &str) -> bool {
-        let address = {
-            let state = self.0.state.lock().await;
-            match state.nodes.get(id) {
-                Some(node) if !node.address.is_empty() => node.address.clone(),
-                _ => return false,
+    /// stored address must answer and identify as the same node within <= 3s.
+    /// Runs completely outside the Coordinator `State` lock.
+    async fn probe_unconfirmed_node_at(&self, id: &str, address: &str) -> bool {
+        const MAX_UNCONFIRMED_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+        if address.is_empty() {
+            return false;
+        }
+        let probe_timeout = self.0.timeout.min(MAX_UNCONFIRMED_PROBE_TIMEOUT);
+        let probe = async {
+            let Ok(endpoint) = self.0.node_tls.endpoint(address) else {
+                return false;
+            };
+            let Ok(channel) = endpoint
+                .connect_timeout(probe_timeout)
+                .timeout(probe_timeout)
+                .connect()
+                .await
+            else {
+                return false;
+            };
+            match pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel))
+                .get_session(pb::GetNodeSessionRequest {})
+                .await
+            {
+                Ok(actual) => actual.into_inner().node_id == id,
+                Err(_) => false,
             }
         };
-        let Ok(endpoint) = self.0.node_tls.endpoint(&address) else {
-            return false;
-        };
-        let Ok(channel) = endpoint
-            .connect_timeout(self.0.timeout)
-            .timeout(self.0.timeout)
-            .connect()
+        tokio::time::timeout(probe_timeout, probe)
             .await
-        else {
-            return false;
-        };
-        match pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel))
-            .get_session(pb::GetNodeSessionRequest {})
-            .await
-        {
-            Ok(actual) => actual.into_inner().node_id == id,
-            Err(_) => false,
-        }
+            .unwrap_or(false)
     }
 
     async fn expire_local_reservations(&self) -> Result<()> {
@@ -2952,6 +2981,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             }
             let mut state = service.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
+            // Irreversible NodeTombstone blocks both old sessions and restarted new sessions.
+            if state.tombstoned_nodes.contains_key(&r.node_id) {
+                return Err(Status::failed_precondition(
+                    "node is permanently tombstoned",
+                ));
+            }
             if state.nodes.get(&r.node_id).is_some_and(|n| {
                 n.retirement.as_ref().is_some_and(|r| r.unregistered)
                     && n.session.as_ref().is_some_and(|s| s.id == r.session_id)
@@ -3497,6 +3532,7 @@ mod reconciliation_tests {
                 restart_attempts: 0,
                 restart_pending: false,
             }),
+            detached_storage: None,
         };
         assert!(
             requires_node_reconciliation(&environment),

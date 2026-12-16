@@ -373,6 +373,11 @@ impl Session {
             if &stored_environment.assignment != previous {
                 return Err(Error::Conflict);
             }
+            if let Some(detached) = &stored_environment.detached_storage {
+                if replacement.generation <= detached.generation_floor {
+                    return Err(Error::Conflict);
+                }
+            }
             if previous.node_id == replacement.node_id
                 && (!stored_environment.invalidated
                     || stored_environment.resume_point(now).is_none()
@@ -485,6 +490,7 @@ impl Session {
                 restart_pending: false,
             });
             stored_environment.assignment = replacement.clone();
+            stored_environment.detached_storage = None;
             stored_environment.volume_execution = None;
             stored_environment.invalidated = false;
             if let Some(intent) = &mut stored_environment.resume {

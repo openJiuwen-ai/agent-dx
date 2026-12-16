@@ -39,6 +39,7 @@ struct Prepared {
     scheduler: Coordinator,
     specs: BTreeMap<String, EnvironmentSpec>,
     nodes: BTreeMap<String, StoredNode>,
+    tombstones: BTreeMap<String, crate::elasticity::NodeTombstone>,
     failed: BTreeSet<String>,
     environments: lifecycle::EnvironmentCatalog,
     metrics: metrics::Published,
@@ -147,6 +148,7 @@ impl Prepared {
             scheduler,
             specs,
             nodes: saved.nodes,
+            tombstones: saved.tombstones,
             failed,
             environments: lifecycle.environments.build(saved.environments),
             metrics,
@@ -285,10 +287,15 @@ impl Inner {
             std::mem::swap(&mut state.scheduler, &mut next.scheduler);
             std::mem::swap(&mut state.specs, &mut next.specs);
             std::mem::swap(&mut state.nodes, &mut next.nodes);
+            std::mem::swap(&mut state.tombstoned_nodes, &mut next.tombstones);
             std::mem::swap(&mut state.failed_environments, &mut next.failed);
             std::mem::swap(&mut state.volume_waiters, &mut next.waiters);
             state.live = old.live;
             state.recovering = old.recovering;
+            let tombstoned: BTreeSet<String> = state.tombstoned_nodes.keys().cloned().collect();
+            state.live.retain(|id, _| !tombstoned.contains(id));
+            state.recovering.retain(|id, _| !tombstoned.contains(id));
+            state.queue_rebuilt = true;
             let old_catalog = lifecycle.environments.install(next.environments);
             metrics_result = state.metrics.install(&next.metrics);
             state.recovery_backoff = claims::RecoveryBackoff::default();

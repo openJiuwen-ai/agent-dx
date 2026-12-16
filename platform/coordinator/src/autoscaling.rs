@@ -62,6 +62,8 @@ pub(crate) struct InstanceView {
     pub restart_pending: bool,
     pub resume_pending: bool,
     pub recovery_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
 }
 
 #[derive(Serialize)]
@@ -308,6 +310,49 @@ pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::i
                             Err(_) => Err(Status::invalid_argument(
                                 "upgrade body exceeds limit or cannot be read",
                             )),
+                        }
+                    } else if request.uri().path().starts_with("/v2/elasticity/") {
+                        let (parts, body) = request.into_parts();
+                        let mut query = HashMap::new();
+                        let mut duplicate_query = false;
+                        for (key, value) in
+                            url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes())
+                        {
+                            if query.insert(key.into_owned(), value.into_owned()).is_some() {
+                                duplicate_query = true;
+                                break;
+                            }
+                        }
+                        if duplicate_query {
+                            Err(Status::invalid_argument("duplicate query parameter"))
+                        } else {
+                            match Limited::new(body, 262_144).collect().await {
+                                Ok(body) => {
+                                    let raw = body.to_bytes();
+                                    let parsed = if raw.is_empty() {
+                                        Ok(Value::Null)
+                                    } else {
+                                        serde_json::from_slice::<Value>(&raw)
+                                    };
+                                    match parsed {
+                                        Ok(value) => coordinator
+                                            .elasticity_http(
+                                                &parts.method,
+                                                parts.uri.path(),
+                                                &query,
+                                                value,
+                                            )
+                                            .await
+                                            .map_err(adx_protocol::status),
+                                        Err(_) => Err(Status::invalid_argument(
+                                            "JSON elasticity request required",
+                                        )),
+                                    }
+                                }
+                                Err(_) => Err(Status::invalid_argument(
+                                    "elasticity body exceeds limit or cannot be read",
+                                )),
+                            }
                         }
                     } else {
                         dispatch(&coordinator, request.method(), request.uri()).await
