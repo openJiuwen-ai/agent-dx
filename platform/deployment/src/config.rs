@@ -473,6 +473,16 @@ fn ingress_process_mode(service: &Service, ingress_declared: bool) -> Result<Ing
     }
 }
 
+// install.sh links <prefix>/current to a release. Container images use the
+// prefix directly. Keep the configured path so upgrades cannot move the cache.
+fn execd_root(package: &Path) -> PathBuf {
+    package
+        .parent()
+        .filter(|_| package.ends_with("current"))
+        .unwrap_or(package)
+        .join("runtime/execd")
+}
+
 impl Deployment {
     pub fn load(path: &Path) -> Result<Self> {
         if !matches!(
@@ -490,6 +500,18 @@ impl Deployment {
                 .map_err(|error| format!("invalid profile configuration: {error}"))?;
             resolve_profile(profile)?
         } else {
+            let runtime = &value["runtime_profile"];
+            if runtime.get("bootstrap").is_none() && runtime["rootfs"]["type"] == "local" {
+                let package = value["package_dir"].as_str().ok_or("missing package_dir")?;
+                let entry = runtime["rootfs"]["runtime_class"]
+                    .as_str()
+                    .and_then(adx_core::runtime_profile::bind_entry)
+                    .ok_or("unsupported runtime class for local bootstrap")?;
+                value["runtime_profile"]["bootstrap"] = serde_json::json!({
+                    "type": "bind", "root": execd_root(Path::new(package)),
+                    "target": "/__adx", "entrypoint": [entry]
+                });
+            }
             serde_json::from_value(value)
                 .map_err(|error| format!("invalid deployment configuration: {error}"))?
         };
@@ -1103,6 +1125,13 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
     deployment.with_afs = input.with_afs;
     deployment.artifacts_file = input.artifacts_file;
     if let Some(value) = input.package_dir {
+        if let Some(runtime) = &mut deployment.runtime_profile {
+            runtime.bootstrap.root = execd_root(&value).display().to_string();
+            runtime.rootfs.path = value
+                .join("runtime/adx-runtime-rootfs.img")
+                .display()
+                .to_string();
+        }
         deployment.package_dir = value;
     }
     if let Some(value) = input.state_dir {
@@ -1148,6 +1177,12 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             .map_err(|error| format!("invalid tracing override: {error}"))?;
     }
     if let Some(patch) = input.runtime_profile {
+        if let (Some(runtime), Some(class)) = (
+            &mut deployment.runtime_profile,
+            patch["rootfs"]["runtime_class"].as_str(),
+        ) {
+            runtime.select_runtime(class);
+        }
         let mut environment = serde_json::to_value(&deployment.runtime_profile)?;
         merge_value(&mut environment, patch);
         deployment.runtime_profile = serde_json::from_value(environment)

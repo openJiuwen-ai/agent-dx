@@ -126,7 +126,7 @@ finally:
     environment.kill()
 ```
 
-The packaged Linux rootfs contains no Execd. Ordinary runsc nodes mount Execd and a separate namespace init read-only for both default and custom roots. The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
+The packaged Linux rootfs contains no Execd. For local roots, `adxctl` derives the Execd directory from `package_dir` unless you specify `runtime_profile.bootstrap`. Ordinary runsc nodes mount Execd and a separate namespace init read-only for both default and custom roots. The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
 
 ## 🏗️ Deployment options
 

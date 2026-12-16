@@ -120,7 +120,7 @@ finally:
     environment.kill()
 ```
 
-镜像必须由当前 sandboxd 和 [ADX Runtime Environment](docs/deployment/runtime-environment.md) 支持。暂停恢复、可复用快照、放置约束、挂载、网络、数据面安全和重试语义见 [Environment SDK 指南](platform/sdk/environment/python/README.md)。
+使用本地根文件系统时，可以省略 `runtime_profile.bootstrap`，由 `adxctl` 根据 `package_dir` 推导 Execd 目录。显式配置优先。镜像必须由当前 sandboxd 和 [ADX Runtime Environment](docs/deployment/runtime-environment.md) 支持。暂停恢复、可复用快照、放置约束、挂载、网络、数据面安全和重试语义见 [Environment SDK 指南](platform/sdk/environment/python/README.md)。
 
 ## 🏗️ 部署组合
 

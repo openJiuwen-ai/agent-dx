@@ -11,17 +11,14 @@
       "path": "/opt/adx/current/runtime/adx-runtime-rootfs.img",
       "readonly": false
     },
-    "bootstrap": {
-      "type": "bind",
-      "root": "/opt/adx/runtime/execd",
-      "target": "/__adx",
-      "entrypoint": ["/__adx_init/adx-init"],
-      "image_process_config": "/etc/adx-image-process.json"
-    },
     "env": {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
   }
 }
 ```
+
+对于本地 RootFS，`adxctl` 的完整 YAML 和 profile 配置都可省略整个 `runtime_profile.bootstrap`。上例省略了该字段。若 `package_dir` 的最后一段为 `current`，安装前缀取其父目录，否则取 `package_dir` 本身。加载时不解析软链接。例如 `/srv/adx/current` 和 `/srv/adx` 都默认使用 `/srv/adx/runtime/execd`。profile 的默认根镜像随包目录变化，显式指定的 `rootfs.path` 保持不变。
+
+显式配置优先。自定义目录可指定 `bootstrap: {type: bind, root: /data/runtime/execd, target: /__adx, entrypoint: [/__adx_init/adx-init]}`。无效的显式配置会报错。直接启动服务时仍需提供完整的运行环境配置。
 
 OCI 配置使用同一个 digest 引用作为默认 rootfs 和自定义镜像的 bootstrap：
 

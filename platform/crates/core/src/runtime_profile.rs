@@ -54,7 +54,7 @@ fn absolute(value: &str) -> bool {
 pub const INIT_ENTRY: &str = "/__adx_init/adx-init";
 pub const EXECD_ENTRY: &str = "/__adx/usr/local/bin/adx-execd";
 
-fn bind_entry(runtime: &str) -> Option<&'static str> {
+pub fn bind_entry(runtime: &str) -> Option<&'static str> {
     match runtime {
         "runsc" => Some(INIT_ENTRY),
         "runc" | "supervisor" | "conch" => Some(EXECD_ENTRY),

@@ -1185,6 +1185,41 @@ fn shipped_role_deployment_examples_are_valid() {
 }
 
 #[test]
+fn bootstrap_defaults_follow_package_layout_and_preserve_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    let full = MINIMAL_YAML.replace("/opt/adx", "/srv/adx");
+    let profile = "schema_version: 1\nprofile: standalone\npackage_dir: /srv/adx/current\n";
+    for base in [&full[..], profile] {
+        let config = format!("{base}runtime_profile:\n  rootfs: {{type: local, runtime_class: runsc, path: /custom.img}}\n");
+        std::fs::write(&path, config.replace("runsc", "supervisor")).unwrap();
+        let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+        assert_eq!(
+            runtime.bootstrap.entrypoint,
+            [adx_core::runtime_profile::EXECD_ENTRY]
+        );
+        std::fs::write(&path, format!("{config}  bootstrap: {{root: relative}}")).unwrap();
+        assert!(Deployment::load(&path).is_err());
+        for (extra, expected) in [
+            ("", "/srv/adx/runtime/execd"),
+            ("  bootstrap: {type: bind, root: /custom/execd, target: /__adx, entrypoint: [/__adx_init/adx-init]}", "/custom/execd"),
+        ] {
+            std::fs::write(&path, format!("{config}{extra}")).unwrap();
+            let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+            assert_eq!(runtime.bootstrap.root, expected);
+            assert_eq!(runtime.rootfs.path, "/custom.img");
+        }
+    }
+    std::fs::write(&path, profile).unwrap();
+    let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+    assert_eq!(runtime.bootstrap.root, "/srv/adx/runtime/execd");
+    assert_eq!(
+        runtime.rootfs.path,
+        "/srv/adx/current/runtime/adx-runtime-rootfs.img"
+    );
+}
+
+#[test]
 fn common_environment_is_rendered_to_node_and_api() {
     let root = tempfile::tempdir().unwrap();
     let environment = json!({"rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/adx/root.img","readonly":false},
