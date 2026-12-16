@@ -219,26 +219,22 @@ class CoreHelmChartTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
                 _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
 
-    def test_node_demand_restore_is_opt_in_runsc_config(self):
-        for extra in (None, ["node.demand_restore=false"]):
-            with self.subTest(extra=extra):
-                runtime = tomllib.loads(_node_files(extra)["config.toml"])["plugin"]["runtime"]
-                self.assertEqual(runtime["runsc"], {"platform": "systrap"})
+    def test_node_demand_restore_defaults_to_enabled(self):
+        demand = {"platform": "systrap", "lazy_demand_only": True, "restore_map_unit": 65536}
+        legacy = {"platform": "systrap"}
+        path = "/usr/local/bin/runsc"
+        custom = [f"node.checkpoint_runtime_binaries.runsc={path}", "node.oci_zero_ref_ttl=240h"]
 
-        runsc_path = "/usr/local/bin/runsc"
-        config = tomllib.loads(_node_files([
-            "node.demand_restore=true",
-            f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
-            "node.oci_zero_ref_ttl=240h",
-        ])["config.toml"])
-        runtime = config["plugin"]["runtime"]
-        self.assertEqual(runtime["runsc"], {
-            "platform": "systrap",
-            "lazy_demand_only": True,
-            "restore_map_unit": 65536,
-        })
-        self.assertEqual(runtime["runtime_binary"]["runsc"], runsc_path)
-        self.assertEqual(config["plugin"]["image"]["oci_zero_ref_ttl"], "240h")
+        for extra, expected in (
+            ([], demand),
+            (["node.demand_restore=true"], demand),
+            (["node.demand_restore=false"], legacy),
+        ):
+            with self.subTest(extra=extra):
+                config = tomllib.loads(_node_files(extra + custom)["config.toml"])["plugin"]
+                self.assertEqual(config["runtime"]["runsc"], expected)
+                self.assertEqual(config["runtime"]["runtime_binary"]["runsc"], path)
+                self.assertEqual(config["image"]["oci_zero_ref_ttl"], "240h")
 
         for value in ('"true"', '"false"'):
             with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "demand_restore"):

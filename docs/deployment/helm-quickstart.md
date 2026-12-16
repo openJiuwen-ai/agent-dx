@@ -57,30 +57,16 @@ kubectl -n adx-demo get pods,services
 
 默认的 `ingress.mode: standalone` 创建独立的通用 Ingress。等待 `redis`、`coordinator`、`apiserver`、`ingress` 和 `adx-node-0` 就绪。该示例的 Redis 和 Node 使用 `emptyDir`，Pod 被替换时会丢失各自的本地状态。需要持久存储或 SFS 时，按 [Core Chart 配置](../../deploy/helm/README.md) 配置相应存储后再承载业务。
 
-### 按需加载 runsc 快照内存
+### 按需加载快照内存
 
-如果快照未压缩且内存页单独存放，可以让沙箱先恢复运行，访问尚未载入的内存时再读相应的页。运行期间需保留快照的内存文件。
+Core Helm 默认开启内存按需加载。部署时使用已配套 sandboxd 和 runsc 的 Node 镜像即可。对于内存页单独存放的未压缩快照，沙箱可以先恢复运行，后续访问尚未加载的内存页时再读取。沙箱运行期间请保留快照的内存文件。
 
-仓库默认的运行时尚不支持此功能。已有兼容的 Node 镜像时可以直接使用。要测试 [test3 版 gVisor 和 sandboxd](https://gitcode.com/zhouyuhw/agent-dx/releases/tag/adx-demand-pr24-test3-sb134-amd64)，请在仓库根目录执行以下命令。将示例地址换成现有 Linux amd64 ADX Node 镜像和新的输出标签。构建机需要 Bash、curl、sha256sum、Python 3 和 Docker。
-
-```bash
-make node-demand-image \
-  NODE_IMAGE=registry.example.com/team/adx-node:v1 \
-  OUTPUT_IMAGE=registry.example.com/team/adx-node:v1-demand
-```
-
-该命令先校验接入包，再按包内清单校验两份制品，并将它们安装到镜像的 `/opt/adx/backend/`。可以通过 `NODE_KIT_URL`、`GVISOR_URL`、`SANDBOXD_URL` 分别指定相同文件的 HTTPS 镜像地址。构建只生成本地镜像，不会推送或更新集群。
-
-将新镜像推送到节点可访问的仓库，先验证现有快照能用新镜像恢复，再把以下两项合并到原有 values。若已设置 `images.adx-node`，请更新这个优先级更高的值。若自定义了 `node.checkpoint_runtime_binaries.runsc`，请确认它指向镜像中的新版 runsc。
+使用旧镜像或需要全量恢复时，在安装或升级前将以下配置合并到原有 values 中。切换此选项不会转换已有快照的格式。
 
 ```yaml
-images:
-  node: registry.example.com/team/adx-node:v1-demand
 node:
-  demand_restore: true
+  demand_restore: false
 ```
-
-省略该选项或设为 `false` 时，sandboxd 配置保持不变。开启后，按节点升级流程更新 Pod。检查新 Pod 的 `/work/sandboxd/config.toml`，确认 `[plugin.runtime.runsc]` 下出现 `lazy_demand_only = true` 和 `restore_map_unit = 65536`。
 
 ## 启动第一个 Environment
 

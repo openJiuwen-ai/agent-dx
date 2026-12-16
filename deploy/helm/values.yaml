@@ -96,9 +96,8 @@ node:
     enabled: true
   checkpoint_storage:
     enabled: false
-  # Opt in to loading checkpoint pages on demand with a compatible sandboxd and runsc.
-  # The default Node runtime does not support this option.
-  # demand_restore: true
+  # Set false for full restore or when the Node image lacks compatible sandboxd and runsc.
+  demand_restore: true
 
 node_identities:
   capacity: 1

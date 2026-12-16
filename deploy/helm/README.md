@@ -107,31 +107,15 @@ time-based eviction. Disk pressure can still evict unreferenced entries.
 
 ## Node demand restore
 
-For uncompressed runsc checkpoints with a separate pages file, set
-`node.demand_restore: true` to let the sandbox resume before reading all pages.
-The Chart sets `lazy_demand_only = true` and `restore_map_unit = 65536` under
-`[plugin.runtime.runsc]`. This requests background restore without eager page
-prefetching. Omitting the option or setting it to `false` leaves the sandboxd
-configuration unchanged.
+Core Helm enables demand restore by default. Use a Node image that bundles
+compatible sandboxd and runsc versions. The Chart configures the runtime
+already in the image. It does not install or upgrade binaries.
 
-Supply a Node image with sandboxd and runsc binaries that support these options.
-The default runtime pins lack this support. Helm does not install new binaries
-or migrate checkpoints. Keep the backing pages file available while the sandbox runs.
-
-To build an opt-in Linux amd64 test image, start with a complete Core Node
-image. Set `NODE_IMAGE` to its reference and `OUTPUT_IMAGE` to a new tag.
-Run from the repository root with Bash, curl, sha256sum, Python 3 and Docker:
-
-```bash
-make node-demand-image NODE_IMAGE="$NODE_IMAGE" OUTPUT_IMAGE="$OUTPUT_IMAGE"
-```
-
-The target verifies the [test3 kit](https://gitcode.com/zhouyuhw/agent-dx/releases/tag/adx-demand-pr24-test3-sb134-amd64)
-before using its Dockerfile and SHA-256 manifests to install the sandboxd and
-gVisor bundles. Set `NODE_KIT_URL`, `SANDBOXD_URL` or `GVISOR_URL` to use
-HTTPS mirrors of the same files. The target builds locally only. Publish the
-image separately, set `images.node` (or the higher-priority `images.adx-node`)
-to the new image, and verify existing checkpoints before rollout.
+For uncompressed checkpoints with a separate pages file, runsc can resume
+the sandbox before reading all pages. Keep the pages file available for the
+lifetime of the restored sandbox. Set `node.demand_restore: false` to use
+full restore or before deploying an older image. This omits both demand
+restore settings from the sandboxd configuration.
 
 ## Node checkpoint recovery
 
