@@ -2313,13 +2313,15 @@ fn continuation_active(state: &State) -> bool {
 /// Push every expired pending call wait to a fresh budget (restore re-arm).
 /// Unarmed cells — streaming uploads whose response budget has not armed
 /// yet — read as unexpired and are skipped; their budget arms after the
-/// upload completes.
+/// upload completes.  Session-less waits are never re-armed: without the
+/// resumable session there is no freeze-survival feature, and an ordinary
+/// checkpoint must not extend their master deadline.
 fn re_arm_pending_deadlines(state: &Arc<State>) -> usize {
     let now = tokio::time::Instant::now();
     let mut re_armed = 0usize;
     let pending = state.pending_http.lock().unwrap();
     for entry in pending.values() {
-        if entry.deadline.get() <= now {
+        if entry.session_id.is_some() && entry.deadline.get() <= now {
             entry.deadline.push(now + state.http_timeout);
             re_armed += 1;
         }
@@ -2418,16 +2420,25 @@ fn replay_call_acks(state: &Arc<State>, generation: u64) {
 /// exit forgets to notify. Outside a checkpoint cycle (ordinary traffic)
 /// the deadline stands exactly as configured — no park, no extra accepted
 /// responses.
+///
+/// `freeze_survival_eligible` gates the park: only resumable sessions
+/// (the reverse-tunnel freeze-survival feature) may outlive their deadline
+/// across a cycle.  Session-less waits (V1 legacy, non-resumable V2) keep
+/// the master deadline under EVERY checkpoint — an ordinary manual
+/// prepare with the pause feature nowhere in play must not change their
+/// observable behavior (merge requirement: feature off == master).
 async fn wait_response_rearmable(
     state: &Arc<State>,
     deadline: &DeadlineCell,
     rx: &mut oneshot::Receiver<Result<TunnelResponse, String>>,
+    freeze_survival_eligible: bool,
 ) -> Result<Result<Result<TunnelResponse, String>, oneshot::error::RecvError>, &'static str> {
     loop {
         match tokio::time::timeout_at(deadline.get(), &mut *rx).await {
             Ok(resolved) => return Ok(resolved),
             Err(_elapsed) => {
-                if !state.checkpoint_in_flight.load(Ordering::Acquire) {
+                if !freeze_survival_eligible || !state.checkpoint_in_flight.load(Ordering::Acquire)
+                {
                     return Err("tunnel wait deadline expired");
                 }
                 // Register interest BEFORE re-checking the flag: a cycle
@@ -3474,7 +3485,8 @@ async fn proxy_streaming_http_request(
     deadline.push(tokio::time::Instant::now() + state.http_timeout);
 
     let mut response_rx = response_rx;
-    let wait_result = wait_response_rearmable(&state, &deadline, &mut response_rx).await;
+    let wait_result =
+        wait_response_rearmable(&state, &deadline, &mut response_rx, session_id.is_some()).await;
     call_guard.disarm();
 
     let streaming_response = match wait_result {
@@ -3758,7 +3770,8 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
     }
 
     let mut rx = rx;
-    let result = wait_response_rearmable(&state, &deadline, &mut rx).await;
+    let result =
+        wait_response_rearmable(&state, &deadline, &mut rx, cached_session.is_some()).await;
     call_guard.disarm();
 
     let (status, headers, response_body) = match result {
@@ -4797,7 +4810,10 @@ mod tests {
             State::with_http_timeout(Duration::from_millis(200)),
         ))
         .await;
-        let mut client = connect_v2_client(ws_port).await;
+        // Resumable session: freeze survival is the feature this test
+        // exercises; session-less waits no longer park (master deadline).
+        let mut client =
+            connect_resumable_v2_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff").await;
 
         // Shape 1: the deadline expires under the flag and the wait parks;
         // the restore handoff re-arms it to a fresh budget, then concludes
@@ -4880,7 +4896,9 @@ mod tests {
         // land long before it.
         let state = Arc::new(State::with_http_timeout(Duration::from_millis(100)));
         let (ws_port, http_port, _handle) = spawn_test_server_with_state(state.clone()).await;
-        let mut client = connect_v2_client(ws_port).await;
+        // Resumable session: the fallback bounds the FEATURE's park.
+        let mut client =
+            connect_resumable_v2_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff").await;
         let started = Instant::now();
 
         let request = tokio::spawn(async move { http_get(http_port, "/grace-none").await });
@@ -4927,7 +4945,10 @@ mod tests {
             ..State::with_http_timeout(Duration::from_millis(50))
         });
         let (ws_port, http_port, _handle) = spawn_test_server_with_state(state.clone()).await;
-        let mut client = connect_v2_client(ws_port).await;
+        // Resumable session: the fallback bounds the FEATURE's park;
+        // session-less waits never park (master deadline).
+        let mut client =
+            connect_resumable_v2_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff").await;
         let started = Instant::now();
 
         let request = tokio::spawn(async move { http_get(http_port, "/grace-stuck").await });
@@ -4954,6 +4975,52 @@ mod tests {
             elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(1000),
             "504 landed at {elapsed:?}; the fallback bound is 150 ms"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_checkpoint_keeps_master_deadline_for_plain_waits() {
+        // Review regression (P2 / merge blocker): the park flag lights for ANY
+        // checkpoint cycle — including an ordinary manual prepare with the
+        // pause feature nowhere in play.  A non-resumable caller then kept
+        // accepting late responses past its configured deadline (200 @2.43 s
+        // where master 504s at 2.00 s).  Park and re-arm eligibility follow
+        // the WAIT: only resumable sessions participate in freeze survival;
+        // session-less (V1 / non-resumable V2) waits keep the master
+        // deadline under every checkpoint.
+        let (ws_port, http_port, state) = spawn_test_server_with_state(Arc::new(
+            State::with_http_timeout(Duration::from_millis(200)),
+        ))
+        .await;
+        let mut client = connect_v2_client(ws_port).await; // non-resumable
+        let started = Instant::now();
+
+        let request = tokio::spawn(async move { http_get(http_port, "/plain-checkpoint").await });
+        let _id = match next_frame(&mut client).await {
+            Frame::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/plain-checkpoint");
+                id
+            }
+            other => panic!("expected http_req, got {other:?}"),
+        };
+        // An ordinary checkpoint cycle lights the flag for the whole window
+        // in which the deadline expires.
+        state.checkpoint_in_flight.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let response = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("the plain wait must settle")
+            .unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 504"),
+            "response={response:?}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "504 landed at {elapsed:?}; an ordinary checkpoint must not grant the freeze grace"
+        );
+        state.conclude_checkpoint_cycle();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

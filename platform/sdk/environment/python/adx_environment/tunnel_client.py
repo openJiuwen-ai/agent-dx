@@ -579,11 +579,18 @@ class TunnelClient:
                 #     every point, including the interval remainder.
                 probe_task: Optional["asyncio.Future"] = None
                 last_probe_started: Optional[float] = None
+                # The resume signal is per-PAUSE-cycle state: clear any set
+                # left over from the previous cycle BEFORE entering this
+                # one — a stale set would complete every wait instantly and
+                # spin the loop (review: 48,355 zero-timeout iterations in
+                # the second pause cycle).
+                resume_signal = self._iwp_trigger.resume_signal
+                if resume_signal is not None:
+                    resume_signal.clear()
                 while (
                     not self._stopping.is_set()
                     and self._iwp_trigger.in_self_pause
                 ):
-                    resume_signal = self._iwp_trigger.resume_signal
                     now = time.monotonic()
                     # (Re)arm a single-flight probe when the interval allows.
                     # None = no probe yet (the first start is always due).
@@ -601,14 +608,6 @@ class TunnelClient:
                             )
                         )
                         last_probe_started = now
-                    # The wait window ends at the next allowed probe start
-                    # (the interval remainder), never earlier.
-                    next_slot = (
-                        last_probe_started + _IWP_POLL_INTERVAL
-                        if last_probe_started is not None
-                        else now
-                    )
-                    wait_timeout = max(0.0, min(_IWP_POLL_INTERVAL, next_slot - now))
                     if resume_signal is not None:
                         # Register interest BEFORE re-checking the
                         # self-pause: a resume landing between the loop
@@ -620,6 +619,12 @@ class TunnelClient:
                         )
                         wait_set = {signal_task}
                         if probe_task is not None:
+                            # A probe slower than the interval keeps the
+                            # loop parked ON the probe — the wait never
+                            # degenerates to zero-timeout spins while the
+                            # single-flight result is still pending
+                            # (review: 31,251 zero-timeout waits for one
+                            # 13 s probe).
                             wait_set.add(probe_task)
                         try:
                             # FIRST_COMPLETED (asyncio.wait's default
@@ -628,7 +633,7 @@ class TunnelClient:
                             # even while a probe is open.
                             await asyncio.wait(
                                 wait_set,
-                                timeout=wait_timeout,
+                                timeout=_IWP_POLL_INTERVAL,
                                 return_when=asyncio.FIRST_COMPLETED,
                             )
                         finally:
@@ -645,7 +650,11 @@ class TunnelClient:
                             probe_task = None  # completed: allow the next arm
                             if state == "running":
                                 # External resume: adopt it and reconnect.
-                                self._iwp_trigger.exit_self_pause()
+                                # No re-evaluation: the still-collecting
+                                # inference that prompted this resume must
+                                # not immediately re-pause the freshly
+                                # restored environment (review P1).
+                                self._iwp_trigger.exit_self_pause(evaluate=False)
                                 break
                     else:
                         wait_set = set()
@@ -653,17 +662,17 @@ class TunnelClient:
                             wait_set.add(probe_task)
                         if wait_set:
                             await asyncio.wait(
-                                wait_set, timeout=wait_timeout
+                                wait_set, timeout=_IWP_POLL_INTERVAL
                             )
                         else:
-                            await asyncio.sleep(wait_timeout or _IWP_POLL_INTERVAL)
+                            await asyncio.sleep(_IWP_POLL_INTERVAL)
                         if not self._iwp_trigger.in_self_pause:
                             break
                         if probe_task is not None and probe_task.done():
                             state = _probe_state(probe_task)
                             probe_task = None
                             if state == "running":
-                                self._iwp_trigger.exit_self_pause()
+                                self._iwp_trigger.exit_self_pause(evaluate=False)
                                 break
                 if probe_task is not None and not probe_task.done():
                     probe_task.cancel()

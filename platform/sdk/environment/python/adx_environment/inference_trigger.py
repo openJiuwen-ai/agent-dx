@@ -194,14 +194,24 @@ class InferenceWaitTrigger:
         self.metrics.self_pause_entered(self._clock())
         self.metrics.incr("pause_attempt")
 
-    def exit_self_pause(self) -> None:
-        """Wiring marks resume complete (or an external Running poll found)."""
+    def exit_self_pause(self, evaluate: bool = True) -> None:
+        """Wiring marks resume complete (or an external Running poll found).
+
+        ``evaluate=False`` suppresses the re-evaluation pass: the caller
+        adopting an EXTERNAL resume for an inference that is still being
+        collected must not immediately re-pause on that same wait — the
+        resumed environment first gets to serve the caller (review P1:
+        exit -> evaluate fired a second checkpoint 2 ms after Running was
+        observed, stranding the request that prompted the resume).  New
+        work re-arms evaluation through its own registration events.
+        """
         self._self_pause = False
         self.metrics.self_pause_exited(self._clock())
         signal = self._resume_signal
         if signal is not None:
             signal.set()
-        self.evaluate()
+        if evaluate:
+            self.evaluate()
 
     @property
     def in_self_pause(self) -> bool:

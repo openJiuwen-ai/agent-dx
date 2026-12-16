@@ -871,6 +871,165 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
             self.platform.probe_delay = 0.0
             _ControllableUpstream.release.set()
 
+    async def test_slow_probe_does_not_spin_the_event_loop(self):
+        # Review P2: while a probe ran longer than the interval, the wait
+        # timeout computed to zero and the loop spun — 31,251 zero-timeout
+        # waits for one 13 s probe.  The loop must PARK on the outstanding
+        # probe; iteration count stays tiny and CPU stays flat.
+        self.execd.protocol_version = 3
+        _ControllableUpstream.release.clear()
+        await self._start_client(threshold=0.0)
+        await self.execd.send_req("spin")
+        ok = await self._wait(lambda: "pause" in self.platform.order)
+        self.assertTrue(ok, "pause never fired")
+
+        # A probe far slower than the (short) interval: the loop parks on
+        # the in-flight probe instead of spinning.
+        self.platform.probe_delay = 1.0
+        tcmod._IWP_POLL_INTERVAL = 0.1
+        # Loop-pressure canary: a task that ticks a counter while
+        # sharing the client loop.  A spinning suppression loop
+        # starves everything else on the loop (the review measured
+        # 31,251 zero-timeout waits in one 13 s probe); a parked loop
+        # lets the canary run at full cadence.
+        ticks = 0
+        stop = asyncio.Event()
+        async def canary():
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.02)
+        canary_task = asyncio.get_running_loop().create_task(canary())
+        await asyncio.sleep(2.2)
+        stop.set()
+        await canary_task
+        self.assertGreater(
+            ticks, 40,
+            f"canary starved ({ticks} ticks/2.2 s): the suppression loop is spinning",
+        )
+        calls = self.platform.probe_calls
+        self.assertLessEqual(
+            calls,
+            4,
+            f"loop spun while the probe was in flight: {calls} probes "
+            "started inside 2.2 s of a 1.0 s probe",
+        )
+        _ControllableUpstream.release.set()
+        ok = await self._wait(lambda: len(self.execd.conns) >= 2, timeout=15)
+        self.assertTrue(ok, "parked loop never reconnected after resume")
+        self.platform.probe_delay = 0.0
+
+    async def test_second_pause_cycle_does_not_spin_on_stale_signal(self):
+        # Review P2: the resume signal left set from the PREVIOUS pause
+        # cycle completed every wait instantly in the next cycle — 48,355
+        # zero-timeout iterations on the second inference.  Entering a new
+        # suppression must clear stale signal state; the second cycle
+        # paces itself by the interval like the first.
+        self.execd.protocol_version = 3
+        await self._start_client(threshold=0.0)
+
+        # ── cycle 1 ──
+        _ControllableUpstream.release.clear()
+        await self.execd.send_req("c1")
+        ok = await self._wait(lambda: "pause" in self.platform.order)
+        self.assertTrue(ok, "cycle-1 pause never fired")
+        self.platform.probe_calls = 0
+        tcmod._IWP_POLL_INTERVAL = 0.5
+        self.platform.probe_delay = 0.02  # fast Paused responses
+        await asyncio.sleep(1.2)
+        c1_calls = self.platform.probe_calls
+        _ControllableUpstream.release.set()
+        ok = await self._wait(lambda: len(self.execd.conns) >= 2, timeout=15)
+        self.assertTrue(ok, "cycle 1 never reconnected")
+        ok = await self._wait(lambda: bool(self.execd.resps("c1")), timeout=15)
+        self.assertTrue(ok, "cycle-1 call never delivered")
+
+        # ── cycle 2: the signal from cycle 1 is set-and-stale ──
+        _ControllableUpstream.release.clear()
+        # A NEW inference body (not the c1 fingerprint: a cached
+        # replay is deliberately ineligible for pause — the rescue
+        # regression pins that), so cycle 2 is a genuinely fresh
+        # collection-eligible inference.
+        await self.execd.send_req(
+            "c2", body=json.dumps({
+                "model": "test",
+                "messages": [{"role": "user", "content": "q2"}],
+                "stream": True,
+            }).encode(),
+        )
+        ok = await self._wait(lambda: self.platform.order.count("pause") >= 2)
+        self.assertTrue(ok, "cycle-2 pause never fired")
+        self.platform.probe_calls = 0
+        await asyncio.sleep(1.2)
+        c2_calls = self.platform.probe_calls
+        _ControllableUpstream.release.set()
+        ok = await self._wait(lambda: bool(self.execd.resps("c2")), timeout=15)
+        self.assertTrue(ok, "cycle-2 call never delivered")
+        tcmod._IWP_POLL_INTERVAL = 0.1
+        self.platform.probe_delay = 0.0
+
+        # Both cycles paced identically by the interval (a stale-set signal
+        # would send c2's probe count to the hundreds).
+        self.assertLessEqual(c1_calls, 4, f"cycle 1 spun: {c1_calls}")
+        self.assertLessEqual(c2_calls, 4, f"cycle 2 spun on stale signal: {c2_calls}")
+
+    async def test_external_resume_does_not_refreeze_pending_inference(self):
+        # Review P1: adopting an external Running result called evaluate()
+        # synchronously; the still-collecting inference (whose V3 age clock
+        # survived the reconnect) re-qualified and a SECOND checkpoint fired
+        # 2 ms after Running was observed — one request, two pauses, the
+        # restored tunnel stranded again.  The adoption must not re-evaluate:
+        # exactly one pause per request, and the restored environment serves
+        # the very next request.
+        self.execd.protocol_version = 3
+        _ControllableUpstream.release.clear()
+        await self._start_client(threshold=0.0)
+        await self.execd.send_req("refreeze")
+        ok = await self._wait(lambda: "pause" in self.platform.order)
+        self.assertTrue(ok, "pause never fired")
+
+        # External restore + a probe slower than the interval: the ONLY
+        # exit from suppression is the adopted Running result, WHILE the
+        # original upstream collection is still open.
+        self.platform.probe_delay = 1.3
+        tcmod._IWP_POLL_INTERVAL = 0.5
+        await asyncio.sleep(0.3)
+        self.platform.state = "running"
+        try:
+            ok = await self._wait(lambda: len(self.execd.conns) >= 2, timeout=10)
+            self.assertTrue(ok, "external resume never adopted")
+
+            # The still-collecting inference must NOT trigger a second
+            # pause while the environment serves it.
+            snap = self.client._iwp_metrics.snapshot()
+            self.assertEqual(
+                snap["pause_attempt"],
+                1,
+                f"re-freeze after external resume: {snap['pause_attempt']} attempts",
+            )
+            self.assertFalse(self.client._iwp_trigger.in_self_pause)
+
+            # While the upstream is STILL open, no second pause
+            # fires (the environment keeps serving this collection).
+            await asyncio.sleep(1.0)
+            snap2 = self.client._iwp_metrics.snapshot()
+            self.assertEqual(
+                snap2["pause_attempt"],
+                1,
+                f"re-freeze while collecting: {snap2['pause_attempt']} attempts",
+            )
+            self.assertFalse(self.client._iwp_trigger.in_self_pause)
+        finally:
+            tcmod._IWP_POLL_INTERVAL = 0.1
+            self.platform.probe_delay = 0.0
+            _ControllableUpstream.release.set()
+
+        # Delivery completes after the release (the held upstream was
+        # the point): exactly one upstream POST for the whole cycle.
+        ok = await self._wait(lambda: bool(self.execd.resps("refreeze")), timeout=15)
+        self.assertTrue(ok, "the pending inference never delivered")
+        self.assertEqual(_ControllableUpstream.posts, 1)
+
     async def test_reconnect_wakes_immediately_after_sdk_resume(self):
         # Review P2: the reconnect-suppression poll kept sleeping its full
         # interval after a successful SDK-driven resume — the environment
