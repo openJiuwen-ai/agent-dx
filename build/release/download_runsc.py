@@ -33,6 +33,12 @@ ARTIFACTS = {
 
 def download(target, output):
     arch, sha256, digest, machine = ARTIFACTS[target]
+    url = (f"https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/"
+           f"{RELEASE}/linux/{arch}/{sha256}/gvisor-{arch}.tar.bz2")
+    download_bundle(url, output, sha256, digest, machine)
+
+
+def download_bundle(url, output, sha256, digest, machine):
     destinations = [output.parent / name for name in ("gvisor-bin", "containerd-shim-runsc-v1")] + [output]
     if any(path.exists() or path.is_symlink() for path in destinations):
         raise ValueError("gVisor output already exists")
@@ -40,8 +46,6 @@ def download(target, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         staging = Path(directory)
         archive = staging / "gvisor.tar.bz2"
-        url = (f"https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/"
-               f"{RELEASE}/linux/{arch}/{sha256}/gvisor-{arch}.tar.bz2")
         curl = shutil.which("curl")
         if curl is None:
             raise FileNotFoundError("curl is required to download runsc")

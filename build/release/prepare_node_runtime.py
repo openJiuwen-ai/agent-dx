@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Prepare the matching Linux amd64 sandboxd and gVisor bundles for a Node image."""
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from download_runsc import download_bundle
+from package_manifest import GVISOR_BINARIES
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e"))
+from download_backend import MACHINES, fetch_archive, unpack, verify_elf
+from verify_backend import sha, verify_files
+
+sys.path.pop(0)
+
+# Temporary Node release. The standalone and E2E builds retain their existing pins.
+BASE = "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-demand-pr24-test3-sb134-amd64/"
+TARGET = "x86_64-unknown-linux-gnu"
+SANDBOXD_REVISION = "b8beedcc0eca852a1f288f1857372aa8b23e91fe"
+BACKEND_URL = BASE + "backend-b8beedcc0eca-linux-amd64.tar.gz"
+BACKEND_BYTES = 32480345
+BACKEND_SHA256 = "6893a0361e4293226d22d073b7c62b6c5f54fa1dcf7355f4e34201fbe8e560db"
+GVISOR_URL = BASE + "gvisor-amd64.tar.bz2"
+GVISOR_SHA256 = "365b37be9def26fa3b88976655bb169454fa1ab8a888c8c5c39290bc03c337f0"
+GVISOR_SHA512 = (
+    "ac313f81cf244ccfd9bc4b727af21d9aecff7c2948623853facefa2aa5d3085d"
+    "19352b2e5ed1ac465fe20b15f40a890882ad19843ac54d551f909268cf135d76"
+)
+GVISOR_SOURCE_COMMIT = "70a2aed22821d97f1b6e2b80c66878bfec4b1691"
+GVISOR_RELEASE_TAG = "release-20261215.0-adx-pr24.70a2aed.test3"
+
+
+def prepare(output):
+    if output.exists() or output.is_symlink():
+        raise ValueError("node runtime output already exists")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".node-runtime-", dir=output.parent) as temporary:
+        staging = Path(temporary)
+        archive = staging / "backend.tar.gz"
+        fetch_archive(BACKEND_URL, archive)
+        if archive.stat().st_size != BACKEND_BYTES or sha(archive) != BACKEND_SHA256:
+            raise ValueError("backend archive integrity mismatch")
+        payload = staging / "payload"
+        payload.mkdir()
+        unpack(archive, payload)
+        verify_files(payload, TARGET, SANDBOXD_REVISION)
+        verify_elf(payload, TARGET)
+        download_bundle(GVISOR_URL, payload / "runsc", GVISOR_SHA256, GVISOR_SHA512, MACHINES[TARGET])
+        metadata = {
+            "repository": "akernel-dev/gvisor",
+            "release_tag": GVISOR_RELEASE_TAG,
+            "source_commit": GVISOR_SOURCE_COMMIT,
+            "patch": "gvisor-pr24-adx-compat-v3.patch",
+            "architecture": "amd64",
+            "files": sorted(GVISOR_BINARIES),
+            "sandboxd_revision": SANDBOXD_REVISION,
+        }
+        (payload / "runsc-release.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        payload.rename(output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    prepare(args.output)

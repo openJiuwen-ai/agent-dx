@@ -111,6 +111,11 @@ Core Helm enables demand restore by default. Use a Node image that bundles
 compatible sandboxd and runsc versions. The Chart configures the runtime
 already in the image. It does not install or upgrade binaries.
 
+For Linux amd64 Node images, the image builder can use the
+[paired runtime preparation script](../../build/release/prepare_node_runtime.py).
+It verifies the two bundles before publishing the backend directory.
+These test artifacts are separate from the standalone and E2E releases.
+
 For uncompressed checkpoints with a separate pages file, runsc can resume
 the sandbox before reading all pages. Keep the pages file available for the
 lifetime of the restored sandbox. Set `node.demand_restore: false` to use
