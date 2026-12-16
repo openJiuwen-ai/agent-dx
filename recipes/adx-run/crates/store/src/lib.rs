@@ -218,11 +218,13 @@ enum Expiration {
 }
 
 impl Transaction {
-    pub(crate) fn retain(self, key: &Key, retention_ms: u64) -> Result<Self> {
+    /// Expire the written key `retention_ms` after the commit.
+    pub fn retain(self, key: &Key, retention_ms: u64) -> Result<Self> {
         self.with_expiration(key, Expiration::AfterMs(retention_ms))
     }
 
-    pub(crate) fn expire_at(self, key: &Key, deadline_unix_ms: u64) -> Result<Self> {
+    /// Expire the written key at the given absolute Unix millisecond deadline.
+    pub fn expire_at(self, key: &Key, deadline_unix_ms: u64) -> Result<Self> {
         self.with_expiration(key, Expiration::AtUnixMs(deadline_unix_ms))
     }
 
