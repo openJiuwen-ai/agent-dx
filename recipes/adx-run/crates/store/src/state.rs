@@ -61,19 +61,9 @@ struct PageCursor {
 }
 
 #[derive(Clone)]
-/// Key of a shared alias pool: (tenant, template, alias).
-pub(crate) type PoolKey = [String; 3];
-type RequestKey = [String; 3];
-#[derive(Default)]
-pub(crate) struct LocalQueue {
-    wake: std::sync::Arc<tokio::sync::Notify>,
-    pending: std::collections::BTreeMap<RequestKey, std::sync::Weak<tokio::sync::Notify>>,
-}
-pub(crate) type LocalWaiters = std::collections::BTreeMap<PoolKey, LocalQueue>;
-
 pub struct AgentState {
     pub(crate) pool_wake: tokio::sync::broadcast::Sender<[String; 3]>,
-    pub(crate) waiters: Arc<Mutex<LocalWaiters>>,
+    pub(crate) waiters: Arc<Mutex<crate::waiting::LocalWaiters>>,
     pub(crate) store: Arc<dyn Repository>,
     templates: Arc<Mutex<BoundedCache<Key, TemplateCell>>>,
     pub(crate) candidate_cursors: Arc<Mutex<CandidateCursors>>,
