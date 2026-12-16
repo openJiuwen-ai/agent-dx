@@ -54,7 +54,8 @@ fn unselected_prepared_segment(dir: &Path, manifest: &Current) -> Result<Option<
             record_hash: hash,
         };
         if wal_name(base)? != name.as_ref()
-            || header(&mut file, manifest.identity, base)?
+            || header(&mut file, manifest.identity, base)
+                .map_err(|error| recovery_context(error, "prepared segment header"))?
                 != (Tail {
                     generation: 0,
                     tip: base,
@@ -133,23 +134,25 @@ fn replay_segment(
     cursor: &mut ReplayCursor<'_>,
 ) -> Result<ScannedSegment> {
     if segment.base != cursor.tip || segment.base_revision != cursor.revision {
-        return Err(invalid_log("WAL segment base/revision gap"));
+        return Err(recovery_refusal("WAL segment base/revision gap"));
     }
     let name = wal_name(segment.base)?;
     let mut file = open_file(&dir.join(&name), false).map_err(|error| {
         invalid_log(format!(
-            "{name} offset 0 at base sequence {} required segment: {error}",
-            segment.base.sequence
+            "{name} offset 0 at base sequence {} required segment: {}",
+            segment.base.sequence,
+            error.message()
         ))
     })?;
-    let declared = header(&mut file, identity, segment.base)?;
+    let declared = header(&mut file, identity, segment.base)
+        .map_err(|error| recovery_context(error, "segment header"))?;
     let length = file.metadata()?.len();
     if declared.end > length
         || segment
             .sealed
             .is_some_and(|(tail, _)| declared != tail || length != tail.end)
     {
-        return Err(invalid_log(format!(
+        return Err(recovery_refusal(format!(
             "{name} sealed/declared durable content missing or changed"
         )));
     }
@@ -162,8 +165,9 @@ fn replay_segment(
         file.seek(SeekFrom::Start(offset))?;
         let mut prefix = [0; 8];
         file.read_exact(&mut prefix)?;
-        let size = frame_length(&prefix, limits.record_max_bytes)
-            .map_err(|error| invalid_log(format!("{name} offset {offset}: {error}")))?;
+        let size = frame_length(&prefix, limits.record_max_bytes).map_err(|error| {
+            recovery_refusal(format!("{name} offset {offset}: {}", log_detail(&error)))
+        })?;
         if size as u64 > length - offset {
             break;
         }
@@ -185,13 +189,13 @@ fn replay_segment(
                 ))
             })
             .map_err(|error| {
-                log_context(
+                recovery_context(
                     error,
                     format!("{name} offset {offset} after sequence {}", tip.sequence),
                 )
             })?;
         if record.revision_before() != revision {
-            return Err(invalid_log(format!(
+            return Err(recovery_refusal(format!(
                 "{name} offset {offset} after sequence {}: business revision gap; expected {revision}, found before {} after {}",
                 tip.sequence,
                 record.revision_before(),
@@ -212,18 +216,20 @@ fn replay_segment(
         }
         if offset == declared.end {
             if cursor.tip != declared.tip {
-                return Err(invalid_log(format!(
+                return Err(recovery_refusal(format!(
                     "{name} declared tail hash/sequence mismatch"
                 )));
             }
             matched = true;
         }
         if offset > declared.end && !matched {
-            return Err(invalid_log(format!("{name} declared tail inside record")));
+            return Err(recovery_refusal(format!(
+                "{name} declared tail inside record"
+            )));
         }
     }
     if !matched || offset < declared.end {
-        return Err(invalid_log(format!(
+        return Err(recovery_refusal(format!(
             "{name} declared durable content incomplete"
         )));
     }
@@ -333,7 +339,7 @@ pub(super) fn replay(
                 || scanned.offset != sealed.end
                 || cursor.revision != business
             {
-                return Err(invalid_log(format!(
+                return Err(recovery_refusal(format!(
                     "{} seal/revision mismatch",
                     scanned.name
                 )));
