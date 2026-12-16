@@ -481,13 +481,12 @@ mod tests {
         .await
         .unwrap();
         let session = store.begin(1).await.unwrap();
-        let rpc = CoordinatorRpc::with_heartbeat_timeout(
+        let rpc = CoordinatorRpc::new(
             session.clone(),
             Placement::Pack,
             Peers::network(),
             RpcClient::network(Principal::Coordinator),
             Duration::from_secs(3),
-            Duration::from_millis(150),
         )
         .await
         .unwrap();
@@ -646,8 +645,12 @@ mod tests {
         assert_eq!(active["state"], "active");
         assert_eq!(active["accepting_allocations"], false);
 
-        // Wait past heartbeat_timeout and run real expiration sweep: env-live must survive.
-        tokio::time::sleep(Duration::from_millis(220)).await;
+        // Age only the old heartbeat so Redis latency during release cannot also
+        // exhaust a shortened timeout for the replacement session.
+        {
+            let mut state = rpc.0.state.lock().await;
+            state.live.get_mut("node").unwrap().last_seen -= rpc.0.heartbeat_timeout;
+        }
         rpc.expire_nodes().await.unwrap();
         let snap_after_expire = session.snapshot().await.unwrap();
         let env_after_expire = &snap_after_expire.environments["env-live"];
