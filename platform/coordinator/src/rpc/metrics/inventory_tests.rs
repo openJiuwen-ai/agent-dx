@@ -39,7 +39,8 @@ fn inventory_counts_raw_values_and_escaped_fields_per_environment() {
         ("d".into(), "x".repeat(128)),
         ("e".into(), "\"".repeat(42) + "a"), // 96 escaped bytes: skip
         ("f".into(), "\n".repeat(42)),       // 95 escaped bytes: exact fit
-        ("g".into(), "x".into()),
+        ("g".into(), "\"".repeat(64)),       // no budget left
+        ("h-".into(), "invalid".into()),
     ]
     .into();
     let mut inventory = enabled_inventory();
@@ -55,4 +56,5 @@ fn inventory_counts_raw_values_and_escaped_fields_per_environment() {
         assert!(!text.contains(label), "{label}");
     }
     assert!(text.contains("adx_environment_labels_dropped{reason=\"size_limit\"} 6\n"));
+    assert!(text.contains("adx_environment_labels_dropped{reason=\"invalid_key\"} 2\n"));
 }

@@ -391,8 +391,7 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(coord_cfg["advertised_address"], "auto")
         self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
         self.assertEqual(coord_cfg["autoscaling_listen"], "127.0.0.1:19092")
-        self.assertFalse(coord_cfg["metrics"]["export_environment_labels"])
-        self.assertEqual(coord_cfg["metrics"]["environment_labels_max_bytes"], 512)
+        self.assertNotIn("metrics", coord_cfg)
 
         ingress_deploy = index[("Deployment", "ingress")]
         self.assertEqual(

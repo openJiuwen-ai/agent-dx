@@ -43,7 +43,11 @@ Coordinator 每次抓取为当前目录中的每个 Environment 输出一条 `ad
 此端点没有用户 API Key 鉴权，监控读者能看到各租户的明细。启用前应确认访问范围，
 不要将凭据或敏感数据写入 Label（包括 E2B metadata）。
 
-在 [Coordinator 服务配置](../../build/config/examples/deployment-coordinator.yaml) 的
+`metrics` 是可选配置，省略时关闭业务 Label 透传，`tenant_id` 仍会导出。
+Helm 在透传关闭时省略整个 `metrics` 配置块，即使单独设置了预算也一样。
+旧版 Coordinator 会拒绝未知字段，请先升级所有 Coordinator 副本，再开启透传。
+
+如需开启，在 [Coordinator 服务配置](../../build/config/examples/deployment-coordinator.yaml) 的
 `config` 下加入以下配置，保留已有的 `metrics_listen`。使用精简 profile 时，
 对应位置是 `service_overrides.coordinator.config.metrics`。Helm 用户在
 [`coordinator.metrics`](../../deploy/helm/values.yaml) 下设置相同字段。

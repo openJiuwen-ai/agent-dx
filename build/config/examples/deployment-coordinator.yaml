@@ -52,9 +52,6 @@ services:
       failed_retention_seconds: 600
       discovery_ttl_seconds: 15
       metrics_listen: 127.0.0.1:19090
-      metrics:
-        export_environment_labels: false
-        environment_labels_max_bytes: 512
       autoscaling_listen: 127.0.0.1:19092
 logging:
   enabled: true

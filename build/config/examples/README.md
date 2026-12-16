@@ -164,9 +164,10 @@ total 1 GiB budget. See [Runtime logs](../../../docs/testing/runtime-logs.md)
 for backend limits on files belonging to running Runtimes.
 
 Coordinator always includes the platform `tenant_id` in `adx_environment_info`.
-Set `metrics.export_environment_labels: true` in the Coordinator service config
-to export eligible Environment labels as `label_*` on the private detail endpoint.
-This defaults to off. Each raw value is limited to 128 UTF-8 bytes and
+The Coordinator service configuration can omit `metrics`. Label export defaults
+to off. Set `metrics.export_environment_labels: true` to export eligible Environment
+labels as `label_*` on the private detail endpoint.
+Each raw value is limited to 128 UTF-8 bytes and
 `metrics.environment_labels_max_bytes` defaults to 512 encoded bytes per Environment.
 See [label rules and Job queries](../../../docs/testing/observability-capacity.md).
 

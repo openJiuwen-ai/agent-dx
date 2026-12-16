@@ -1055,7 +1055,7 @@ mod tests {
             "../../../../build/config/examples/coordinator.json"
         ))
         .unwrap();
-        example.as_object_mut().unwrap().remove("metrics");
+        assert!(example.get("metrics").is_none());
         let config: super::Config = serde_json::from_value(example.clone()).unwrap();
         assert!(!config.metrics.export_environment_labels);
         assert_eq!(config.metrics.environment_labels_max_bytes, 512);

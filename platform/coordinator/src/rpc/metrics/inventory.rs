@@ -45,12 +45,14 @@ impl Inventory {
                     self.invalid_key += 1;
                     continue;
                 }
-                if value.len() > MAX_VALUE_BYTES {
+                // Escaping can only grow the value. Skip impossible fits before allocating.
+                let overhead = ",label_=\"\"".len() + key.len();
+                if value.len() > MAX_VALUE_BYTES || overhead + value.len() > remaining {
                     self.size_limit += 1;
                     continue;
                 }
                 let escaped = escape_label_value(value);
-                let bytes = ",label_=\"\"".len() + key.len() + escaped.len();
+                let bytes = overhead + escaped.len();
                 if bytes > remaining {
                     self.size_limit += 1;
                     continue;

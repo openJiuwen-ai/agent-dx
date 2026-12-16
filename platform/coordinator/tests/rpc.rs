@@ -502,7 +502,12 @@ async fn lifecycle_rpc_scenario() {
     )
     .unwrap();
     servers.0.push(tokio::spawn(async move {
-        adx_coordinator::metrics::serve(metrics_listener, metrics_rpc, metrics_lease)
+        use adx_coordinator::metrics::{serve_configured, EnvironmentMetricsConfig};
+        let config = EnvironmentMetricsConfig {
+            export_environment_labels: true,
+            ..Default::default()
+        };
+        serve_configured(metrics_listener, metrics_rpc, metrics_lease, None, config)
             .await
             .unwrap();
     }));
@@ -608,9 +613,15 @@ async fn lifecycle_rpc_scenario() {
         channel(ma, "apiserver").await,
     );
     let mut duplicate = frontend.clone();
+    let mut request = create("first");
+    let first_spec = request.spec.as_mut().unwrap();
+    first_spec
+        .scheduling
+        .get_or_insert_with(Default::default)
+        .labels = [("jobid".into(), "job-001".into())].into();
     let (a, b) = tokio::join!(
-        frontend.create_environment(create("first")),
-        duplicate.create_environment(create("first"))
+        frontend.create_environment(request.clone()),
+        duplicate.create_environment(request)
     );
     let first = a.unwrap().into_inner();
     let second = b.unwrap().into_inner();
@@ -623,7 +634,12 @@ async fn lifecycle_rpc_scenario() {
     assert_eq!(first.durability, pb::Durability::Published as i32);
     assert_eq!(backend.started.load(Ordering::SeqCst), 1);
     let first_record = first.record.unwrap();
+    let detail = try_scrape_path(metrics_address, "/metrics/environments")
+        .await
+        .unwrap();
+    assert!(detail.contains(r#"label_jobid="job-001""#), "{detail}");
     let metrics = scrape_metrics(metrics_address).await;
+    assert!(!metrics.contains("label_jobid"));
     assert!(metrics.contains("adx_environment_created_total 1\n"));
     // Re-publishing the same durable Running result must not create a second event.
     node_coordinator
