@@ -26,18 +26,9 @@ pub(crate) struct AdmissionScan {
     pub(crate) queued: bool,
 }
 
-pub(crate) enum Selection<'a> {
-    Admission {
-        pool: &'a PoolIntent,
-        queue: &'a crate::waiting::Queue,
-        scan: &'a mut AdmissionScan,
-    },
-    Rebuild,
-}
-
 const RECEIPT_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
-pub(crate) fn session_key(scope: &SessionScope) -> Result<Key> {
+fn session_key(scope: &SessionScope) -> Result<Key> {
     Key::new(
         "service-session",
         &[&scope.tenant, &scope.template, &scope.alias, &scope.session],
@@ -57,7 +48,7 @@ pub(crate) fn receipt_key(scope: &SessionScope, request_id: &str) -> Result<Key>
     )
 }
 
-pub(crate) fn active_key(scope: &SessionScope, mapping: &SessionMapping) -> Result<Key> {
+fn active_key(scope: &SessionScope, mapping: &SessionMapping) -> Result<Key> {
     Key::new(
         "service-active-session",
         &[
@@ -93,7 +84,7 @@ fn missing(key: &Key) -> Check {
 }
 
 impl AgentState {
-    pub(crate) async fn detach_session(
+    async fn detach_session(
         &self,
         scope: &SessionScope,
         mapping: &SessionMapping,
@@ -209,25 +200,17 @@ impl AgentState {
                     .idle_deadline_unix_ms
                     .is_some_and(|expiry| expiry <= now)
                 {
-                    self.expire_idle_session(&session_key, record, session)
+                    self.release_idle_session(&session_key, record, session, now)
                         .await?;
                     // Re-read the pool and Session before admitting against the current alias.
                     continue;
                 }
-                if request
-                    .member_id
-                    .as_ref()
-                    .is_some_and(|id| id != &session.mapping.member_id)
-                {
-                    return Err(Error::Conflict(
-                        "requested member differs from Session affinity".into(),
-                    ));
-                }
             }
-            let (session_check, saved) = match stored {
-                Some((row, saved)) => (check(&session_key, &row), Some(saved)),
-                None => (missing(&session_key), None),
-            };
+            let existing = stored.as_ref().map(|(_, s)| s);
+            let session_check = stored.as_ref().map_or_else(
+                || missing(&session_key),
+                |(row, _)| check(&session_key, row),
+            );
             let queue_key = queue_check.key.clone();
             let mut checks = vec![
                 check(&pool_key, &pool_record),
@@ -235,40 +218,12 @@ impl AgentState {
                 session_check,
                 queue_check,
             ];
-            if pool.control.retiring && saved.is_none() {
+            if pool.control.retiring && existing.is_none() {
                 return Err(Error::Unavailable("service pool is retiring".into()));
             }
-            let mut old_attachment = None;
-            let replacing = if let Some(session) = saved
-                .as_ref()
-                .filter(|session| session.phase == SessionPhase::RecoveryRequired)
-            {
-                if pool.control.retiring {
-                    return Err(Error::Conflict("service pool is retiring".into()));
-                }
-                if session.in_flight != 0 {
-                    return Ok(Admission::WaitingForReplacement);
-                }
-                if !session.member_detached {
-                    let key = mapped_member_key(scope, &session.mapping)?;
-                    let Some((record, member)) =
-                        self.load::<ServiceMember>(&key).await?.filter(|(_, m)| {
-                            m.matches_mapping(&session.mapping) && m.old_runtime_stopped()
-                        })
-                    else {
-                        return Ok(Admission::WaitingForReplacement);
-                    };
-                    old_attachment = Some((key, record, member, session.mapping.clone()));
-                }
-                true
-            } else {
-                false
-            };
-            let existing = saved.as_ref().filter(|_| !replacing);
-            let pinned = request
-                .member_id
-                .as_deref()
-                .or_else(|| existing.map(|s| s.mapping.member_id.as_str()));
+            let pinned = existing
+                .map(|s| s.mapping.member_id.as_str())
+                .or(request.member_id.as_deref());
             let directed = if let Some(id) = pinned {
                 let k = member_key(&scope.tenant, &scope.template, &scope.alias, id)?;
                 let Some((row, member)) = self.load::<ServiceMember>(&k).await? else {
@@ -278,6 +233,22 @@ impl AgentState {
                         Ok(Admission::WaitingForReplacement)
                     };
                 };
+                if let Some((record, session)) = &stored {
+                    if member.can_release(session) {
+                        self.release_idle_session(&session_key, record, session, now)
+                            .await?;
+                        continue;
+                    }
+                    if request
+                        .member_id
+                        .as_deref()
+                        .is_some_and(|requested| requested != id)
+                    {
+                        return Err(Error::Conflict(
+                            "requested member differs from Session affinity".into(),
+                        ));
+                    }
+                }
                 if request.member_id.is_some() && !member.ready_for_admission() {
                     return Err(Error::Unavailable("requested member unavailable".into()));
                 }
@@ -308,19 +279,8 @@ impl AgentState {
             let candidate = if pinned.is_some() || !turn {
                 directed.filter(|(_, _, m)| existing.is_none_or(|s| m.can_route(&s.mapping)))
             } else {
-                let exclude = saved.as_ref().map(|s| s.mapping.member_id.as_str());
-                self.new_session_candidate(
-                    scope,
-                    &version,
-                    exclude,
-                    Selection::Admission {
-                        pool: &pool,
-                        queue: &queue,
-                        scan,
-                    },
-                    now,
-                )
-                .await?
+                self.new_session_candidate(scope, &version, &pool, &queue, scan, now)
+                    .await?
             };
             if candidate.is_none() && pinned.is_some() {
                 return Ok(Admission::WaitingForReplacement);
@@ -351,14 +311,16 @@ impl AgentState {
                     owner: request.owner.clone(),
                     version,
                     pinned: pinned.map(str::to_owned),
+                    directed: request.member_id.is_some(),
                     until,
                     live_until: now.saturating_add(500),
                     since: now,
                 });
                 self.renew_waiters(scope, &mut queue, now).await;
                 let mut writes = vec![put(&queue_key, &queue)?];
-                if let Some(mut session) =
-                    saved.filter(|s| !replacing && s.idle_deadline_unix_ms.is_some())
+                if let Some(mut session) = stored
+                    .map(|(_, s)| s)
+                    .filter(|s| s.idle_deadline_unix_ms.is_some())
                 {
                     session.idle_deadline_unix_ms = None;
                     writes.push(put(&session_key, &session)?);
@@ -370,18 +332,12 @@ impl AgentState {
                 return Ok(Admission::Full { until });
             };
             member.idle_since_ms = None;
-            let attach = replacing || saved.is_none();
-            let idle_cutoff = saved
-                .as_ref()
-                .and_then(|session| session.idle_deadline_unix_ms);
+            let attach = existing.is_none();
+            let idle_cutoff = existing.and_then(|s| s.idle_deadline_unix_ms);
             let ttl = request.effective_ttl_seconds();
-            let (mapping, in_flight, member_detached) = match saved.filter(|_| !replacing) {
-                Some(session) => (session.mapping, session.in_flight, session.member_detached),
-                None => (
-                    member.session_mapping(uuid::Uuid::new_v4().to_string())?,
-                    0,
-                    false,
-                ),
+            let (mapping, in_flight) = match stored {
+                Some((_, session)) => (session.mapping, session.in_flight),
+                None => (member.session_mapping(uuid::Uuid::new_v4().to_string())?, 0),
             };
             let mut session = Session {
                 scope: scope.clone(),
@@ -395,7 +351,6 @@ impl AgentState {
                 in_flight,
                 idle_deadline_unix_ms: None,
                 last_activity_unix_ms: now,
-                member_detached,
             };
             increment(&mut session.in_flight)?;
             increment(&mut member.running_requests)?;
@@ -421,28 +376,11 @@ impl AgentState {
                 queue.admitted(request, &member.binding.binding_id);
                 writes.push(put(&queue_key, &queue)?);
             }
-            let mut deletes = Vec::new();
-            if let Some((old_key, old_record, mut old_member, previous_mapping)) = old_attachment {
-                if !self
-                    .detach_session(
-                        scope,
-                        &previous_mapping,
-                        &mut old_member,
-                        &mut checks,
-                        &mut deletes,
-                    )
-                    .await?
-                {
-                    continue;
-                }
-                checks.push(check(&old_key, &old_record));
-                writes.push(put(&old_key, &old_member)?);
-            }
             if attach {
                 member.attach_session(&session, &mut checks, &mut writes)?;
             }
             writes.push(put(&key, &member)?);
-            let tx = Transaction::with_deletes(checks, writes, deletes)?.with_time_bounds(
+            let tx = Transaction::new(checks, writes)?.with_time_bounds(
                 None,
                 Some(idle_cutoff.map_or(deadline, |cutoff| cutoff.min(deadline))),
             );
@@ -529,33 +467,28 @@ impl AgentState {
             .transpose()
     }
 
-    pub(crate) async fn new_session_candidate(
+    async fn new_session_candidate(
         &self,
         scope: &SessionScope,
         version: &str,
-        exclude_member: Option<&str>,
-        selection: Selection<'_>,
+        pool: &PoolIntent,
+        queue: &crate::waiting::Queue,
+        scan: &mut AdmissionScan,
         now: u64,
     ) -> Result<Option<(Key, Record, ServiceMember)>> {
         let key = (
             Index::service_members(&scope.tenant, &scope.template, &scope.alias),
             version.to_owned(),
         );
-        let (limit, pinned, total, scan) = match selection {
-            Selection::Admission { pool, queue, scan } => (
-                pool.policy.target_concurrency,
-                queue.pinned_counts(),
-                pool.allocated_by_version
-                    .values()
-                    .copied()
-                    .map(u64::from)
-                    .sum::<u64>(),
-                Some(scan),
-            ),
-            // An explicit rebuild still searches the entire pool.
-            Selection::Rebuild => (u32::MAX, Default::default(), u64::MAX, None),
-        };
-        let rotate = scan.is_some() && total > CANDIDATE_PAGE as u64;
+        let limit = pool.policy.target_concurrency;
+        let pinned = queue.pinned_counts();
+        let total = pool
+            .allocated_by_version
+            .values()
+            .copied()
+            .map(u64::from)
+            .sum::<u64>();
+        let rotate = total > CANDIDATE_PAGE as u64;
         // The cursor is just a local hint. Never hold its lock over Store I/O.
         let start = if rotate {
             self.candidate_cursors
@@ -586,15 +519,13 @@ impl AgentState {
                 rows.last().map(|(k, _)| k.clone())
             };
             // Spread equal-capacity choices across replicas sharing a page.
-            if scan.is_some() && rows.len() > 1 {
+            if rows.len() > 1 {
                 let offset = usize::from(uuid::Uuid::new_v4().as_bytes()[0]) % rows.len();
                 rows.rotate_left(offset);
             }
             for (_, record) in rows {
                 let member: ServiceMember = record.decode()?;
-                if member.binding.template_ref.name() != version
-                    || exclude_member == Some(member.binding.binding_id.as_str())
-                {
+                if member.binding.template_ref.name() != version {
                     continue;
                 }
                 let free = member.free_slots(limit, &pinned, now);
@@ -603,15 +534,14 @@ impl AgentState {
                     candidate = Some((member.key()?, record, member));
                 }
             }
-            if scan.is_some() && (candidate.is_some() || pages == ADMISSION_PAGES || remaining == 0)
-            {
+            if candidate.is_some() || pages == ADMISSION_PAGES || remaining == 0 {
                 break;
             }
             if end && start.is_none() {
                 break;
             }
         }
-        if let Some(scan) = scan.filter(|_| candidate.is_none()) {
+        if candidate.is_none() {
             let unread = scan.unread.get_or_insert(total);
             let visited = total - remaining;
             *unread = unread.saturating_sub(visited);
@@ -627,19 +557,15 @@ impl AgentState {
         Ok(candidate)
     }
 
-    async fn expire_idle_session(&self, key: &Key, record: &Record, saved: &Session) -> Result<()> {
+    async fn release_idle_session(
+        &self,
+        key: &Key,
+        record: &Record,
+        saved: &Session,
+        now: u64,
+    ) -> Result<()> {
         if saved.in_flight != 0 {
             return Err(Error::Corrupt("active session has an idle deadline".into()));
-        }
-        let cutoff = saved
-            .idle_deadline_unix_ms
-            .ok_or_else(|| Error::Corrupt("missing idle cutoff".into()))?;
-        if saved.member_detached {
-            let tx =
-                Transaction::with_deletes(vec![check(key, record)], vec![], vec![key.clone()])?
-                    .with_time_bounds(Some(cutoff), None);
-            self.store.commit(&tx).await?;
-            return Ok(());
         }
         let member_key = mapped_member_key(&saved.scope, &saved.mapping)?;
         let member_record = self.store.get(&member_key).await?;
@@ -650,6 +576,12 @@ impl AgentState {
         let member_record =
             member_record.ok_or_else(|| Error::Corrupt("session member missing".into()))?;
         let mut member: ServiceMember = member_record.decode()?;
+        let cutoff = saved
+            .idle_deadline_unix_ms
+            .filter(|&deadline| deadline <= now);
+        if cutoff.is_none() && !member.can_release(saved) {
+            return Ok(());
+        }
         if let Err(error) = decrement(&mut member.sessions) {
             // The old Session may be gone and its active key may already belong to a new Session.
             let unchanged = self
@@ -659,21 +591,33 @@ impl AgentState {
                 .is_some_and(|current| current.revision == record.revision);
             return if unchanged { Err(error) } else { Ok(()) };
         }
-        let tx = Transaction::with_deletes(
-            vec![
-                check(key, record),
-                check(&member_key, &member_record),
-                check(&active, &active_record),
-            ],
-            vec![put(&member_key, &member)?],
-            vec![key.clone(), active],
-        )?
-        .with_time_bounds(Some(cutoff), None);
-        self.store.commit(&tx).await?;
+        let mut checks = vec![
+            check(key, record),
+            check(&member_key, &member_record),
+            check(&active, &active_record),
+        ];
+        let mut writes = vec![put(&member_key, &member)?];
+        if cutoff.is_none() {
+            let s = &saved.scope;
+            let (qcheck, mut queue) = self
+                .queue_snapshot(&s.tenant, &s.template, &s.alias)
+                .await?;
+            queue.prune(now);
+            if queue.unpin(&s.session, now) {
+                writes.push(put(&qcheck.key, &queue)?);
+            }
+            checks.push(qcheck);
+        }
+        let tx = Transaction::with_deletes(checks, writes, vec![key.clone(), active])?
+            .with_time_bounds(cutoff, None);
+        if self.store.commit(&tx).await? && cutoff.is_none() {
+            let s = &saved.scope;
+            self.notify_pool(&s.tenant, &s.template, &s.alias).await;
+        }
         Ok(())
     }
 
-    /// Mark affinities for an invalidated execution and retain their original mapping evidence.
+    /// Fence the failed runtime on the member. Affinities remain pinned until teardown is proven.
     pub async fn mark_service_runtime_failed(
         &self,
         saved: &ServiceMember,
@@ -700,36 +644,12 @@ impl AgentState {
             // Older Activators use this field to skip deleting the Environment.
             member.old_runtime_terminated |= evidence == RuntimeFailureEvidence::EnvironmentDeleted;
             member.runtime_teardown_confirmed |= evidence == RuntimeFailureEvidence::RuntimeStopped;
-            if !self
-                .store
+            self.store
                 .commit(&Transaction::new(
                     vec![check(&key, &record)],
                     vec![put(&key, &member)?],
                 )?)
-                .await?
-            {
-                return Ok(());
-            }
-        }
-        let mut rows = self.scan(member.activity_index("service-active-session"));
-        while let Some(record) = rows.next().await? {
-            let session: SessionScope = record.decode()?;
-            let key = session_key(&session)?;
-            let Some((record, mut session)) = self.load::<Session>(&key).await? else {
-                continue;
-            };
-            if session.phase == SessionPhase::Active
-                && session.mapping.binding_generation == member.generation
-                && Some(&session.mapping.runtime_id) == member.runtime_id.as_ref()
-            {
-                session.phase = SessionPhase::RecoveryRequired;
-                self.store
-                    .commit(&Transaction::new(
-                        vec![check(&key, &record)],
-                        vec![put(&key, &session)?],
-                    )?)
-                    .await?;
-            }
+                .await?;
         }
         Ok(())
     }
@@ -743,107 +663,30 @@ impl AgentState {
         let mut sessions = self.scan(member.activity_index("service-active-session"));
         while let Some(row) = sessions.next().await? {
             let scope = row.decode()?;
-            if member.phase == ServiceMemberPhase::Draining && member.old_runtime_stopped() {
-                self.detach_stopped_member_session(&scope, member).await?;
-            } else {
-                self.sweep_idle_session(&scope).await?;
-            }
+            self.sweep_idle_session(&scope, member).await?;
         }
         Ok(())
     }
 
-    async fn detach_stopped_member_session(
-        &self,
-        scope: &SessionScope,
-        saved: &ServiceMember,
-    ) -> Result<()> {
-        let key = session_key(scope)?;
-        let member_key = member_key(
-            &scope.tenant,
-            &scope.template,
-            &scope.alias,
-            &saved.binding.binding_id,
-        )?;
-        for _ in 0..limits::CAS_ATTEMPTS {
-            let Some((record, mut session)) = self.load::<Session>(&key).await? else {
-                return Ok(());
-            };
-            if session.member_detached
-                || !saved.matches_mapping(&session.mapping)
-                || session.in_flight != 0
-                || !matches!(
-                    session.phase,
-                    SessionPhase::Active | SessionPhase::RecoveryRequired
-                )
-            {
-                return Ok(());
-            }
-            let Some((member_record, mut member)) = self.load::<ServiceMember>(&member_key).await?
-            else {
-                return Ok(());
-            };
-            if member.generation != saved.generation
-                || member.runtime_id != saved.runtime_id
-                || member.phase != ServiceMemberPhase::Draining
-                || !member.old_runtime_stopped()
-                || member.running_requests != 0
-            {
-                return Ok(());
-            }
-            let mut checks = vec![check(&key, &record), check(&member_key, &member_record)];
-            let mut deletes = Vec::new();
-            if !self
-                .detach_session(
-                    scope,
-                    &session.mapping,
-                    &mut member,
-                    &mut checks,
-                    &mut deletes,
-                )
-                .await?
-            {
-                continue;
-            }
-            let deadline = if let Some(deadline) = session.idle_deadline_unix_ms {
-                deadline
-            } else {
-                // Settlement defers idle expiry while this session has waiters.
-                // Fence their deadlines with the same CAS as member detachment.
-                let (qcheck, mut queue) = self
-                    .queue_snapshot(&scope.tenant, &scope.template, &scope.alias)
-                    .await?;
-                let now = self.store.time_ms().await?;
-                queue.prune(now);
-                checks.push(qcheck);
-                let deadline = queue.detached_deadline(&session, now)?;
-                session.idle_deadline_unix_ms = Some(deadline);
-                deadline
-            };
-            session.phase = SessionPhase::RecoveryRequired;
-            session.member_detached = true;
-            let tx = Transaction::with_deletes(
-                checks,
-                vec![put(&key, &session)?, put(&member_key, &member)?],
-                deletes,
-            )?
-            .expire_at(&key, deadline)?;
-            if self.store.commit(&tx).await? {
-                return Ok(());
-            }
-        }
-        Err(Error::Conflict("session detachment contention".into()))
-    }
-
-    async fn sweep_idle_session(&self, scope: &SessionScope) -> Result<()> {
+    async fn sweep_idle_session(&self, scope: &SessionScope, member: &ServiceMember) -> Result<()> {
         let key = session_key(scope)?;
         let Some((record, session)) = self.load::<Session>(&key).await? else {
             return Ok(());
         };
         let now = self.store.time_ms().await?;
-        if session.phase == SessionPhase::Active
-            && session.in_flight == 0
-            && session.idle_deadline_unix_ms.is_none()
+        if session.in_flight != 0 || !member.matches_mapping(&session.mapping) {
+            return Ok(());
+        }
+        if member.old_runtime_stopped()
+            || session
+                .idle_deadline_unix_ms
+                .is_some_and(|cutoff| now >= cutoff)
         {
+            return self
+                .release_idle_session(&key, &record, &session, now)
+                .await;
+        }
+        if session.idle_deadline_unix_ms.is_none() {
             let (qcheck, mut queue) = self
                 .queue_snapshot(&scope.tenant, &scope.template, &scope.alias)
                 .await?;
@@ -859,16 +702,6 @@ impl AgentState {
                     )?)
                     .await?;
             }
-            return Ok(());
-        }
-        if matches!(
-            session.phase,
-            SessionPhase::Active | SessionPhase::RecoveryRequired
-        ) && session
-            .idle_deadline_unix_ms
-            .is_some_and(|cutoff| now >= cutoff)
-        {
-            self.expire_idle_session(&key, &record, &session).await?;
         }
         Ok(())
     }
@@ -1073,9 +906,10 @@ impl AgentState {
                 )
                 .await?;
             queue.prune(now);
-            checks.push(qcheck);
             let mut writes = vec![put(&receipt_key, &receipt)?];
-            if session.in_flight == 0 && session.phase == SessionPhase::Closing {
+            if session.in_flight == 0
+                && (session.phase == SessionPhase::Closing || member.can_release(&session))
+            {
                 if !self
                     .detach_session(
                         &session.scope,
@@ -1087,6 +921,9 @@ impl AgentState {
                     .await?
                 {
                     continue;
+                }
+                if queue.unpin(&session.scope.session, now) {
+                    writes.push(put(&qcheck.key, &queue)?);
                 }
                 deletes.push(session_key.clone());
             } else {
@@ -1103,6 +940,7 @@ impl AgentState {
                 }
                 writes.push(put(&session_key, &session)?);
             }
+            checks.push(qcheck);
             writes.push(put(&member_key, &member)?);
             let tx = Transaction::with_deletes(checks, writes, deletes)?
                 .with_time_bounds(
@@ -1139,7 +977,7 @@ impl AgentState {
     }
 }
 
-pub(crate) fn mapped_member_key(scope: &SessionScope, mapping: &SessionMapping) -> Result<Key> {
+fn mapped_member_key(scope: &SessionScope, mapping: &SessionMapping) -> Result<Key> {
     member_key(
         &scope.tenant,
         &scope.template,
@@ -1162,19 +1000,26 @@ impl ServiceMember {
         ))
     }
 
+    fn can_release(&self, session: &Session) -> bool {
+        self.old_runtime_stopped()
+            && self.running_requests == 0
+            && session.in_flight == 0
+            && self.matches_mapping(&session.mapping)
+    }
+
     fn matches_mapping(&self, m: &SessionMapping) -> bool {
         self.binding.binding_id == m.member_id
             && self.generation == m.binding_generation
             && self.environment_id == m.environment_id
             && self.runtime_id.as_ref() == Some(&m.runtime_id)
     }
-    pub(crate) fn can_route(&self, m: &SessionMapping) -> bool {
+    fn can_route(&self, m: &SessionMapping) -> bool {
         (self.ready_for_admission()
             || (self.phase == ServiceMemberPhase::Draining && self.draining_ready))
             && self.matches_mapping(m)
     }
 
-    pub(crate) fn session_mapping(&self, revision: String) -> Result<SessionMapping> {
+    fn session_mapping(&self, revision: String) -> Result<SessionMapping> {
         Ok(SessionMapping {
             version: self.binding.template_ref.name().into(),
             member_id: self.binding.binding_id.clone(),

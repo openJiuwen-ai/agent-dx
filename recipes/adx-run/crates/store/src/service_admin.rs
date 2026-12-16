@@ -1,14 +1,14 @@
 //! Scoped administration for the durable alias pool and its sessions.
 use crate::{
-    session::{mapped_member_key, receipt_key, session_key},
+    session::receipt_key,
     state::{check, put},
-    AgentState, Check, Error, Key, PoolIntent, Record, Result, Revision, ServiceMember,
-    ServiceMemberPhase, Transaction,
+    AgentState, Check, Error, Key, PoolIntent, Record, Result, Revision, ServiceMemberPhase,
+    Transaction,
 };
 use adx_agent_core::{
     activator::AliasRequest,
     service_pool::{PoolAction, PoolCommand, PoolOperation, PoolQuery, PoolQueryKind},
-    session::{Receipt, Session, SessionPhase, SessionScope},
+    session::{Receipt, SessionScope},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -186,138 +186,32 @@ impl AgentState {
                 .load::<PoolIntent>(&pool_key)
                 .await?
                 .ok_or_else(|| Error::Invalid("service pool does not exist".into()))?;
-            let mut operation = PoolOperation {
+            let operation = PoolOperation {
                 operation_id: input.operation_id.clone(),
                 revision: Revision::new().as_str().into(),
                 status: "accepted".into(),
             };
-            let mut checks = vec![
+            let checks = vec![
                 check(&pool_key, &pool_record),
                 Check {
                     key: op_key.clone(),
                     expected: None,
                 },
             ];
-            let mut writes = Vec::new();
-            let mut deletes = Vec::new();
-            match &input.action {
-                PoolAction::Scale { .. } | PoolAction::Retire => {
-                    if pool.scale_revision != input.expected_revision {
-                        return Err(Error::Conflict("service pool revision changed".into()));
-                    }
-                    if let PoolAction::Scale { target } = &input.action {
-                        if pool.control.retiring {
-                            return Err(Error::Conflict("service pool is retiring".into()));
-                        }
-                        pool.control.manual_target = *target;
-                    } else {
-                        pool.control.retiring = true;
-                    }
-                    pool.reset_targets()?;
-                    pool.scale_revision = operation.revision.clone();
-                    writes.push(put(&pool_key, &pool)?);
-                }
-                action @ (PoolAction::Recover { session_id }
-                | PoolAction::Rebuild { session_id, .. }) => {
-                    let scope = scoped_session(&input.scope, session_id)?;
-                    let key = session_key(&scope)?;
-                    let (record, mut session) = self
-                        .load::<Session>(&key)
-                        .await?
-                        .ok_or_else(|| Error::Invalid("session does not exist".into()))?;
-                    if session.mapping.revision != input.expected_revision {
-                        return Err(Error::Conflict("session mapping revision changed".into()));
-                    }
-                    let old_member = mapped_member_key(&scope, &session.mapping)?;
-                    checks.push(check(&key, &record));
-                    let mut attached = if session.member_detached {
-                        None
-                    } else {
-                        let old_record = self.store.get(&old_member).await?.ok_or_else(|| {
-                            Error::Conflict("session member no longer exists".into())
-                        })?;
-                        checks.push(check(&old_member, &old_record));
-                        Some(old_record.decode::<ServiceMember>()?)
-                    };
-                    match action {
-                        PoolAction::Recover { .. }
-                            if session.phase == SessionPhase::RecoveryRequired =>
-                        {
-                            if !attached
-                                .as_ref()
-                                .is_some_and(|m| m.can_route(&session.mapping))
-                            {
-                                return Err(Error::Conflict(
-                                    "original runtime has not recovered".into(),
-                                ));
-                            }
-                            session.phase = SessionPhase::Active;
-                        }
-                        PoolAction::Rebuild {
-                            accept_context_loss: true,
-                            ..
-                        } if session.phase == SessionPhase::RecoveryRequired
-                            && session.in_flight == 0
-                            && attached
-                                .as_ref()
-                                .is_none_or(ServiceMember::old_runtime_stopped)
-                            && !pool.control.retiring =>
-                        {
-                            let version =
-                                pool.config.select(&scope.session).map_err(Error::Invalid)?;
-                            let (candidate, candidate_record, mut replacement) = self
-                                .new_session_candidate(
-                                    &scope,
-                                    version,
-                                    Some(&session.mapping.member_id),
-                                    crate::session::Selection::Rebuild,
-                                    self.store.time_ms().await?,
-                                )
-                                .await?
-                                .ok_or_else(|| {
-                                    Error::Unavailable("no ready replacement session member".into())
-                                })?;
-                            checks.push(check(&candidate, &candidate_record));
-                            if let Some(member) = attached.as_mut() {
-                                if !self
-                                    .detach_session(
-                                        &scope,
-                                        &session.mapping,
-                                        member,
-                                        &mut checks,
-                                        &mut deletes,
-                                    )
-                                    .await?
-                                {
-                                    continue;
-                                }
-                                writes.push(put(&old_member, &*member)?);
-                            }
-                            session.mapping =
-                                replacement.session_mapping(operation.revision.clone())?;
-                            session.phase = SessionPhase::Active;
-                            session.member_detached = false;
-                            replacement.attach_session(&session, &mut checks, &mut writes)?;
-                            writes.push(put(&candidate, &replacement)?);
-                        }
-                        _ => {
-                            return Err(Error::Conflict(
-                                "session state does not permit requested operation".into(),
-                            ))
-                        }
-                    }
-                    let now = self.store.time_ms().await?;
-                    if session.in_flight == 0 {
-                        session.idle_deadline_unix_ms = Some(
-                            now.saturating_add(u64::from(session.effective_ttl_seconds) * 1000),
-                        );
-                    }
-                    session.last_activity_unix_ms = now;
-                    writes.push(put(&key, &session)?);
-                    operation.revision = session.mapping.revision;
-                    operation.status = "complete".into();
-                }
+            if pool.scale_revision != input.expected_revision {
+                return Err(Error::Conflict("service pool revision changed".into()));
             }
+            if let PoolAction::Scale { target } = &input.action {
+                if pool.control.retiring {
+                    return Err(Error::Conflict("service pool is retiring".into()));
+                }
+                pool.control.manual_target = *target;
+            } else {
+                pool.control.retiring = true;
+            }
+            pool.reset_targets()?;
+            pool.scale_revision = operation.revision.clone();
+            let mut writes = vec![put(&pool_key, &pool)?];
             writes.push(put(
                 &op_key,
                 &SavedCommand {
@@ -325,7 +219,7 @@ impl AgentState {
                     operation: operation.clone(),
                 },
             )?);
-            let tx = Transaction::with_deletes(checks, writes, deletes)?;
+            let tx = Transaction::new(checks, writes)?;
             match self.store.commit(&tx).await {
                 Ok(true) => return Ok(operation),
                 Ok(false) => {}

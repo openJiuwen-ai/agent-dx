@@ -149,13 +149,12 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 | 退役 | `POST /retire`，提交池修订和操作 ID |
 | 查询操作 | `GET /operations/{operationId}`，接受的异步请求返回 202 和 `Location` |
 | 查看会话和收据 | `GET /sessions/{sessionId}` 或 `GET /sessions/{sessionId}/requests/{requestId}` |
-| 恢复或重建 | `POST /sessions/{sessionId}/recover` 或 `POST /sessions/{sessionId}/rebuild`，提交 `expected_revision`（会话映射修订）和操作 ID。重建另传 `accept_context_loss: true`。 |
 
 切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。权重归零或已移除版本的目标数为零。池满时仍保留新版本的预留目标，旧成员确认删除后才释放物理名额。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。
 
-Platform 确认原 Runtime 已拆除后，故障成员自动进入排空，即使池目标副本数没有变化。原 Runtime 的在途收据结算后，控制器解除旧 Session 与成员的容量占用关系。确认 Environment 删除后，释放旧成员的物理名额，并按当前版本目标补建。仅有路由超时或尚未确认拆除时，保留原成员的名额。
+Platform 确认原 Runtime 已停止后，故障成员自动排空。在途请求全部结清后，Store 删除旧会话映射和活跃索引，释放成员的会话名额，无需等待会话 TTL 到期。确认 Environment 删除后，池释放物理名额并按当前版本目标补建。单纯的路由超时、健康检查失败或查询不到 Environment 都不能证明原 Runtime 已停止。
 
-解除占用的 Session 显示为 `recovery_required` 和 `member_detached: true`，旧映射和已结算收据仍可查询。已有空闲截止时间保持不变。若结算时同一 Session 仍有请求排队，解绑时按最后一个有效等待截止时间加原 Session TTL 设置过期时间；解绑时已无人等待则从解绑时起算。提前取消绑定到旧成员的等待请求时，按剩余等待截止时间收短保留期，最后一个取消后从取消时起算。到期前，携带同一 `sessionId` 和新请求 ID 的请求会在自身时限内等待旧 runtime 停止、在途请求结算和替代成员 Ready。条件满足后，准入事务按当前别名更新映射，业务请求使用新 Binding 发出，从新的运行时上下文开始。旧请求 ID 保留原收据。也可通过 `/rebuild` 提前重建映射。池与成员的会话计数只包含仍占用成员的 Session。
+解绑后查询会话返回 404。使用相同 `sessionId` 和新请求 ID 发起请求时，系统按当前别名选择健康成员。未指定成员的排队请求沿用原等待截止时间。新实例没有旧实例的内存上下文，已结算的请求收据仍独立保留 24 小时。
 
 ## SSH 交互终端
 

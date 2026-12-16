@@ -665,14 +665,8 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
 
 #[tokio::test]
 async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
-    use adx_agent_core::{
-        activator::AliasRequest,
-        service_pool::{PoolAction, PoolCommand},
-        session::{Admission, SessionPhase},
-    };
-    use std::sync::atomic::AtomicU64;
-    let clock = Arc::new(AtomicU64::new(adx_agent_core::unix_time_millis()));
-    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+    use adx_agent_core::session::Admission;
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let draft = shared_draft(0);
@@ -702,7 +696,6 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
         .complete_service_request(&idle_request, &idle_receipt.admission_id)
         .await
         .unwrap();
-    let idle_before = state.session(&idle_request.scope).await.unwrap().unwrap();
 
     platform.fail(&old.environment_id);
     for _ in 0..2 {
@@ -711,6 +704,16 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     let failed = members().await.unwrap().remove(0).1;
     assert_eq!(failed.phase, ServiceMemberPhase::Failed);
     assert!(!failed.old_runtime_stopped());
+    assert_eq!(
+        state
+            .session(&request.scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .mapping,
+        receipt.mapping
+    );
+    assert!(state.session(&idle_request.scope).await.unwrap().is_some());
     assert!(platform.deletions.lock().unwrap().is_empty());
 
     platform.confirm_deleted(platform.take_deleted(&old.environment_id));
@@ -726,12 +729,8 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
         .unwrap()
         .is_none());
     assert!(state.binding(&old.binding).await.unwrap().is_none());
-    let detached = state.session(&request.scope).await.unwrap().unwrap();
-    assert_eq!(detached.phase, SessionPhase::RecoveryRequired);
-    assert!(detached.member_detached);
-    assert_eq!(detached.mapping, receipt.mapping);
-    assert_eq!(detached.in_flight, 0);
-    assert!(detached.idle_deadline_unix_ms.unwrap() > deadline);
+    assert!(state.session(&request.scope).await.unwrap().is_none());
+    assert!(state.session(&idle_request.scope).await.unwrap().is_none());
     let pool = prod_pool(&state).await;
     assert_eq!(pool.target_by_version, pool.allocated_by_version);
     assert_eq!(pool.physical_members(), 1);
@@ -756,36 +755,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
         state.try_admit_service(&request, deadline).await.unwrap(),
         Admission::Duplicate(_)
     ));
-    state
-        .command_service_pool(&PoolCommand {
-            scope: AliasRequest {
-                tenant: "tenant".into(),
-                template: "chat".into(),
-                alias: "prod".into(),
-            },
-            operation_id: "reset-with-context-loss".into(),
-            expected_revision: detached.mapping.revision,
-            action: PoolAction::Rebuild {
-                session_id: request.scope.session,
-                accept_context_loss: true,
-            },
-        })
-        .await
-        .unwrap();
-    let rebound = state.session(&detached.scope).await.unwrap().unwrap();
-    assert!(!rebound.member_detached);
-    assert_eq!(rebound.mapping.environment_id, replacement.environment_id);
-    let idle_detached = state.session(&idle_request.scope).await.unwrap().unwrap();
-    assert_eq!(
-        idle_detached.idle_deadline_unix_ms,
-        idle_before.idle_deadline_unix_ms
-    );
-    let original_cutoff = idle_before.idle_deadline_unix_ms.unwrap();
-    clock.store(original_cutoff - 1, Ordering::SeqCst);
-    assert!(state.session(&idle_request.scope).await.unwrap().is_some());
-    clock.store(original_cutoff, Ordering::SeqCst);
-    assert!(state.session(&idle_request.scope).await.unwrap().is_none());
-    let new = reserve(&state, &idle_request, original_cutoff + 10_000).await;
+    let new = reserve(&state, &idle_request, deadline).await;
     assert_eq!(new.mapping.environment_id, replacement.environment_id);
     assert_ne!(new.mapping.revision, idle_receipt.mapping.revision);
 }

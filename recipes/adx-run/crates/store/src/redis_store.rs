@@ -109,7 +109,7 @@ for i = 1, count do
   elseif replacement ~= '' then
     local expiration = expirations[tostring(i)]
     if expiration then
-      redis.call('SET', key, replacement, expiration[1], expiration[2])
+      redis.call('SET', key, replacement, 'PX', expiration)
     else
       redis.call('SET', key, replacement)
     end
@@ -387,11 +387,8 @@ impl Repository for RedisRepository {
             .iter()
             .enumerate()
             .filter_map(|(index, check)| {
-                let argument = match tx.expirations.get(&check.key)? {
-                    Expiration::AfterMs(ttl) => ("PX", ttl.to_string()),
-                    Expiration::AtUnixMs(deadline) => ("PXAT", deadline.to_string()),
-                };
-                Some(((index + 1).to_string(), argument))
+                let ttl = tx.expirations.get(&check.key)?;
+                Some(((index + 1).to_string(), ttl.to_string()))
             })
             .collect();
         command.arg(

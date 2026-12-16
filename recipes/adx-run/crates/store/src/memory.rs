@@ -65,10 +65,7 @@ impl Repository for MemoryRepository {
         for put in &tx.puts {
             state.records.insert(put.key.0.clone(), put.record.clone());
             if let Some(expiration) = tx.expirations.get(&put.key) {
-                let deadline = match expiration {
-                    Expiration::AfterMs(ttl) => now.saturating_add(*ttl),
-                    Expiration::AtUnixMs(deadline) => *deadline,
-                };
+                let deadline = now.saturating_add(*expiration);
                 state.expirations.insert(put.key.0.clone(), deadline);
             } else {
                 state.expirations.remove(&put.key.0);

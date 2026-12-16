@@ -237,17 +237,8 @@ pub struct PoolQuery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PoolAction {
-    Scale {
-        target: Option<u32>,
-    },
+    Scale { target: Option<u32> },
     Retire,
-    Recover {
-        session_id: String,
-    },
-    Rebuild {
-        session_id: String,
-        accept_context_loss: bool,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -92,7 +92,6 @@ pub struct SessionMapping {
 pub enum SessionPhase {
     Active,
     Closing,
-    RecoveryRequired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,9 +103,6 @@ pub struct Session {
     pub in_flight: u32,
     pub idle_deadline_unix_ms: Option<u64>,
     pub last_activity_unix_ms: u64,
-    /// The original runtime stopped and this affinity no longer holds a member slot.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub member_detached: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

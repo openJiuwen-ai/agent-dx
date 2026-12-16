@@ -20,7 +20,6 @@ struct OperationInput {
     expected_revision: String,
     mode: Option<ScaleMode>,
     target: Option<u32>,
-    accept_context_loss: Option<bool>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -137,11 +136,7 @@ impl AgentApi {
         }
         if !matches!(
             (&head.method, action),
-            (&Method::PUT, ["scale"])
-                | (
-                    &Method::POST,
-                    ["retire"] | ["sessions", _, "recover" | "rebuild"]
-                )
+            (&Method::PUT, ["scale"]) | (&Method::POST, ["retire"])
         ) {
             return Err(Error::NotFound);
         }
@@ -159,13 +154,6 @@ impl AgentApi {
                 },
             },
             ["retire"] => PoolAction::Retire,
-            ["sessions", session, "recover"] => PoolAction::Recover {
-                session_id: segment(session)?,
-            },
-            ["sessions", session, "rebuild"] => PoolAction::Rebuild {
-                session_id: segment(session)?,
-                accept_context_loss: input.accept_context_loss == Some(true),
-            },
             _ => return Err(Error::NotFound),
         };
         let operation = self

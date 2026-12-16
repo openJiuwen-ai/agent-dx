@@ -647,101 +647,67 @@ async fn waiting_sessions_are_live_deduplicated_scoped_and_never_count_pinned_tr
     assert_eq!(state.waiting_counts(&pool).await.unwrap(), (0, 0));
 }
 #[tokio::test]
-async fn authorized_recovery_checks_original_execution_before_rebuilding_affinity() {
-    use adx_agent_core::service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind};
-    let a = AgentState::new(Arc::new(MemoryRepository::default()));
-    ready_pool(&a, "tenant", "prod").await;
-    let one = request("tenant", "prod", "pinned", "one", Some(120));
-    let deadline = adx_agent_core::unix_time_millis() + 30_000;
+async fn failover_requires_confirmed_stop_and_settlement() {
+    let (a, _) = timed_pool(1000).await;
+    let deadline = 10_000;
+    let one = request("tenant", "prod", "s", "one", Some(120));
     let first = reserve(&a, &one, deadline).await;
-    complete(&a, &one, &first).await;
-    let automatic = request("tenant", "prod", "auto-pinned", "one", Some(120));
-    let automatic_first = reserve(&a, &automatic, deadline).await;
-    complete(&a, &automatic, &automatic_first).await;
     let old = member_for(&a, &first).await;
+    let mut idle = request("tenant", "prod", "idle", "first", Some(120));
+    let idle_receipt = reserve(&a, &idle, deadline).await;
+    complete(&a, &idle, &idle_receipt).await;
+    idle.request_id = "after-stop".into();
+    let mut pool = read_pool(&a, "prod").await;
+    pool.policy.max_replicas = 2;
+    pool.policy.reserved_replicas = 2;
+    let alias = apply_pool(&a, pool, "expand").await;
+    let other = allocate(&a, &alias, "1").await.unwrap();
+    mark_ready(&a, &other, "runtime2").await;
+    let next = request("tenant", "prod", "s", "next", Some(120));
+
     a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::Unconfirmed)
         .await
         .unwrap();
-    assert_eq!(
-        saved_session(&a, &one).await.phase,
-        SessionPhase::RecoveryRequired
-    );
-    let scope = prod_scope();
-    let recover = PoolCommand {
-        scope: scope.clone(),
-        operation_id: "recover".into(),
-        expected_revision: first.mapping.revision.clone(),
-        action: PoolAction::Recover {
-            session_id: "pinned".into(),
-        },
-    };
-    assert!(a.command_service_pool(&recover).await.is_err());
-    let unknown = member_for(&a, &first).await;
-    mark_ready(&a, &unknown, "runtime").await;
-    a.command_service_pool(&recover).await.unwrap();
+    assert!(matches!(
+        a.try_admit_service(&next, deadline).await.unwrap(),
+        Admission::WaitingForReplacement
+    ));
+    complete(&a, &one, &first).await;
+    a.sweep_service_activity(&member_for(&a, &first).await)
+        .await
+        .unwrap();
     assert_eq!(saved_session(&a, &one).await.mapping, first.mapping);
+    assert!(matches!(
+        a.try_admit_service(&next, deadline).await.unwrap(),
+        Admission::WaitingForReplacement
+    ));
 
-    let mut pool = read_pool(&a, "prod").await;
-    pool.policy.max_replicas = 2;
-    let alias = apply_pool(&a, pool, "allow-second").await;
-    let pool = read_pool(&a, "prod").await;
-    a.command_service_pool(&PoolCommand {
-        scope: scope.clone(),
-        operation_id: "manual-two".into(),
-        expected_revision: pool.scale_revision,
-        action: PoolAction::Scale { target: Some(2) },
-    })
-    .await
-    .unwrap();
-    let replacement = allocate(&a, &alias, "1").await.unwrap();
-    mark_ready(&a, &replacement, "runtime2").await;
+    // The same runtime becoming healthy again preserves affinity.
+    mark_ready(&a, &member_for(&a, &first).await, "runtime").await;
+    let second = reserve(&a, &next, deadline).await;
+    assert_eq!(second.mapping, first.mapping);
     a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::RuntimeStopped)
         .await
         .unwrap();
-    let next = request("tenant", "prod", "auto-pinned", "next", Some(120));
-    let rebound = reserve(&a, &next, deadline).await;
-    assert_eq!(rebound.mapping.runtime_id, "runtime2");
-    assert_ne!(rebound.mapping.revision, automatic_first.mapping.revision);
+    let fresh = request("tenant", "prod", "s", "fresh", None);
     assert!(matches!(
-        a.try_admit_service(&automatic, deadline).await.unwrap(),
-        Admission::Duplicate(receipt) if receipt.mapping == automatic_first.mapping
+        a.try_admit_service(&fresh, deadline).await.unwrap(),
+        Admission::WaitingForReplacement
     ));
-    complete(&a, &next, &rebound).await;
-    let saved = saved_session(&a, &automatic).await;
-    assert_eq!(saved.phase, SessionPhase::Active);
-    assert_eq!(saved.mapping, rebound.mapping);
-    assert_eq!(saved.in_flight, 0);
-    let rebuild = PoolCommand {
-        operation_id: "rebuild".into(),
-        action: PoolAction::Rebuild {
-            session_id: "pinned".into(),
-            accept_context_loss: true,
-        },
-        ..recover
-    };
-    let updated = a.command_service_pool(&rebuild).await.unwrap();
-    assert_ne!(updated.revision, first.mapping.revision);
+    complete(&a, &next, &second).await;
+    assert!(a.session(&one.scope).await.unwrap().is_none());
+    // A request arriving before the next sweep also releases an idle mapping.
     assert_eq!(
-        a.command_service_pool(&rebuild).await.unwrap().revision,
-        updated.revision
+        reserve(&a, &idle, deadline).await.mapping.runtime_id,
+        "runtime2"
     );
-    complete(&a, &one, &first).await;
-    let saved = saved_session(&a, &one).await;
-    assert_eq!(saved.mapping.runtime_id, "runtime2");
-    assert_eq!(saved.in_flight, 0);
-    let receipt = a
-        .query_service_pool(&PoolQuery {
-            scope,
-            query: PoolQueryKind::Receipt {
-                session_id: "pinned".into(),
-                request_id: "one".into(),
-            },
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(receipt["phase"], "completed");
-    assert_eq!(receipt["mapping_revision"], first.mapping.revision);
+    let rebound = reserve(&a, &fresh, deadline).await;
+    assert_eq!(rebound.mapping.runtime_id, "runtime2");
+    assert!(
+        matches!(a.try_admit_service(&one, deadline).await.unwrap(), Admission::Duplicate(r) if r.mapping == first.mapping)
+    );
+    complete(&a, &next, &second).await;
+    assert_eq!(saved_session(&a, &fresh).await.in_flight, 1);
 }
 
 #[tokio::test]
@@ -1132,6 +1098,15 @@ async fn stopped_with_waiter(
     else {
         panic!("second request should queue")
     };
+    let mut directed = request("tenant", "prod", "s", "directed", None);
+    directed.member_id = Some(old.binding.binding_id.clone());
+    assert!(matches!(
+        ingress
+            .try_admit_service(&directed, deadline)
+            .await
+            .unwrap(),
+        Admission::Full { .. }
+    ));
     controller
         .mark_service_runtime_failed(&old, RuntimeFailureEvidence::RuntimeStopped)
         .await
@@ -1143,10 +1118,19 @@ async fn stopped_with_waiter(
         .unwrap();
     assert_eq!(stopped.phase, ServiceMemberPhase::Draining);
     controller.sweep_service_activity(&stopped).await.unwrap();
-    let saved = saved_session(ingress, &one).await;
-    assert!(saved.member_detached);
-    assert_eq!(saved.phase, SessionPhase::RecoveryRequired);
-    assert_eq!(saved.idle_deadline_unix_ms, Some(until + 1000));
+    assert!(ingress.session(&one.scope).await.unwrap().is_none());
+    assert_eq!(
+        ingress
+            .waiting_counts(&read_pool(ingress, "prod").await)
+            .await
+            .unwrap(),
+        (1, 1)
+    );
+    assert!(ingress
+        .try_admit_service(&directed, deadline)
+        .await
+        .is_err());
+    assert!(ingress.cancel_wait(&directed).await.unwrap());
     let member = member_for(controller, &receipt).await;
     assert_eq!((member.running_requests, member.sessions), (0, 0));
     (waiting, member, until)
@@ -1158,29 +1142,22 @@ async fn stopped_member_is_released_on_waiter_cancellation_or_timeout() {
         let clock = Arc::new(AtomicU64::new(10_000));
         let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
         let (waiter, member, until) = stopped_with_waiter(&state, &state).await;
-        let end = if cancel {
+        if cancel {
             clock.store(10_100, Ordering::SeqCst);
             assert!(state.cancel_wait(&waiter).await.unwrap());
-            10_100
         } else {
             clock.store(until, Ordering::SeqCst);
             assert!(matches!(
                 state.try_admit_service(&waiter, until).await.unwrap(),
                 Admission::DeadlineElapsed { until: t } if t == until
             ));
-            until
-        };
+        }
         state.sweep_service_activity(&member).await.unwrap();
         assert!(state
             .begin_service_member_delete(&member)
             .await
             .unwrap()
             .is_some());
-        assert_eq!(
-            saved_session(&state, &waiter).await.idle_deadline_unix_ms,
-            Some(end + 1000)
-        );
-        clock.store(end + 1000, Ordering::SeqCst);
         assert!(state.session(&waiter.scope).await.unwrap().is_none());
     }
 }
@@ -1195,15 +1172,9 @@ async fn full_pool_cutover_and_stopped_waiter_across_redis_clients() {
     let (a, b) = redis_clients().await;
     let ingress = AgentState::new(a);
     let controller = AgentState::new(b);
-    let (waiter, member, until) = stopped_with_waiter(&ingress, &controller).await;
+    let (waiter, member, _) = stopped_with_waiter(&ingress, &controller).await;
     assert!(ingress.cancel_wait(&waiter).await.unwrap());
-    assert!(
-        saved_session(&controller, &waiter)
-            .await
-            .idle_deadline_unix_ms
-            .unwrap()
-            < until + 1000
-    );
+    assert!(controller.session(&waiter.scope).await.unwrap().is_none());
     assert!(controller
         .begin_service_member_delete(&member)
         .await
