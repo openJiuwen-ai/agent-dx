@@ -6,7 +6,7 @@
 
 - 操作端需要 Helm、kubectl、curl 和 Python 3。以下命令从主仓根目录执行，使用 kubectl 当前的集群 context。
 - Kubernetes 必须允许 `adx-node` 以 privileged 和 root 运行。能调度 Node 的 Linux Worker 需支持 EROFS、bridge netfilter，以及独立的 mount 和 cgroup 命名空间。使用 cgroup v2 时，需提供 `cpu`、`memory`、`pids` 控制器。
-- 准备与 Chart 和 Worker 架构匹配的 Control、Node 镜像。Control 需要在 `/opt/adx/bin` 提供 `adxctl`、`adx-coordinator`、`adx-apiserver` 和 `adx-ingress`。Node 需要在 `/opt/adx/bin` 提供 `adxctl` 和 `adxlet`，在 `/opt/adx/backend` 提供 `sandboxd` 和 `runsc`，并包含 `/usr/bin/tini`、Python 3、运行时系统工具及配套 Execd EROFS 文件。平台二进制和 EROFS 的构建入口为仓库根目录的 `make platform-release`。 [运行环境](runtime-environment.md) · [构建 Linux amd64 Node 镜像](../../deploy/helm/README.md#building-the-linux-amd64-node-image)
+- 准备与 Chart 和 Worker 架构匹配的 Control、Node 镜像。Control 需要在 `/opt/adx/bin` 提供 `adxctl`、`adx-coordinator`、`adx-apiserver` 和 `adx-ingress`。Node 需要在 `/opt/adx/bin` 提供 `adxctl` 和 `adxlet`，在 `/opt/adx/backend` 提供 `sandboxd` 和 `runsc`，并包含 `/usr/bin/tini`、Python 3、运行时系统工具及配套 Execd EROFS 文件。平台二进制和 EROFS 的构建入口为仓库根目录的 `make platform-release`。 [运行环境](runtime-environment.md) · [准备 Linux amd64 Node 运行时](../../deploy/helm/README.md#preparing-the-linux-amd64-node-runtime)
 
 在 Worker 上加载 `br_netfilter`、`erofs` 模块，或确认对应功能已编入内核：
 
@@ -59,7 +59,7 @@ kubectl -n adx-demo get pods,services
 
 ### 按需加载快照内存
 
-Core Helm 默认开启内存按需加载。部署时使用已配套 sandboxd 和 runsc 的 Node 镜像即可。对于内存页单独存放的未压缩快照，沙箱可以先恢复运行，后续访问尚未加载的内存页时再读取。沙箱运行期间请保留快照的内存文件。
+Core Helm 默认开启内存按需加载。构建 Linux amd64 Node 镜像时，用 `build/release/prepare_node_runtime.py` 准备配套的 sandboxd 和 runsc，将输出目录作为原有镜像构建的 `--backend` 输入。对于内存页单独存放的未压缩快照，沙箱可以先恢复运行，后续访问尚未加载的内存页时再读取。沙箱运行期间请保留快照的内存文件。
 
 开启后，Node 在启动 sandboxd 前检查实际使用的 runsc 是否支持按需参数。若设置过 `node.checkpoint_runtime_binaries.runsc`，请确认路径指向配套版本。旧版 runsc 在创建新沙箱时就会拒绝这些参数。
 

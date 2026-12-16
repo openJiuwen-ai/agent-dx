@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the matching Linux amd64 sandboxd and gVisor bundles for a Node image."""
+"""Prepare the verified Linux amd64 --backend directory for the existing Node image build."""
 
 import argparse
 import json
@@ -17,12 +17,12 @@ from verify_backend import sha, verify_files
 sys.path.pop(0)
 
 # Temporary Node release. The standalone and E2E builds retain their existing pins.
-BACKEND_BASE = "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-demand-pr24-test3-sb134-amd64/"
+BACKEND_BASE = "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-sb134-b8beedcc-amd64.1/"
 TARGET = "x86_64-unknown-linux-gnu"
 SANDBOXD_REVISION = "b8beedcc0eca852a1f288f1857372aa8b23e91fe"
 BACKEND_URL = BACKEND_BASE + "backend-b8beedcc0eca-linux-amd64.tar.gz"
-BACKEND_BYTES = 32480345
-BACKEND_SHA256 = "6893a0361e4293226d22d073b7c62b6c5f54fa1dcf7355f4e34201fbe8e560db"
+BACKEND_BYTES = 32427871
+BACKEND_SHA256 = "ada17d1f4905b800eeb210d85d04520b59d2c4ea01cc2174f4560162d2be4805"
 
 GVISOR_REPOSITORY = "zhouyuhw/gvisor"
 GVISOR_UPSTREAM_COMMIT = "70a2aed22821d97f1b6e2b80c66878bfec4b1691"
@@ -51,13 +51,14 @@ def prepare(output):
         unpack(archive, payload)
         verify_files(payload, TARGET, SANDBOXD_REVISION)
         verify_elf(payload, TARGET)
-        download_bundle(GVISOR_URL, payload / "runsc", GVISOR_SHA256, GVISOR_SHA512, MACHINES[TARGET])
+        size = download_bundle(GVISOR_URL, payload / "runsc", GVISOR_SHA256, GVISOR_SHA512, MACHINES[TARGET])
         metadata = {
             "repository": GVISOR_REPOSITORY,
             "release_tag": GVISOR_RELEASE_TAG,
             "source_commit": GVISOR_SOURCE_COMMIT,
             "upstream_commit": GVISOR_UPSTREAM_COMMIT,
             "architecture": "amd64",
+            "archive": {"url": GVISOR_URL, "bytes": size, "sha256": GVISOR_SHA256},
             "files": sorted(GVISOR_BINARIES),
             "sandboxd_revision": SANDBOXD_REVISION,
         }
@@ -67,6 +68,6 @@ def prepare(output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="New directory for the Node --backend input")
     args = parser.parse_args()
     prepare(args.output)

@@ -129,25 +129,31 @@ new runsc can read the files. Keep the original runtime and matching EROFS
 available for those checkpoints. Disabling demand restore does not bypass
 these checks or make newer checkpoints readable by an older runtime.
 
-### Building the Linux amd64 Node image
+### Preparing the Linux amd64 Node runtime
 
-Image maintainers can build from the repository root with Docker BuildKit.
-Use the Linux amd64 output directory from `make platform-release` as
-`ADX_RELEASE_OUTPUT` and choose a new tag.
+Use the existing Node image build. Keep the platform binaries and Execd
+filesystem from `make platform-release`. For the backend input, run this
+command from the agent-dx repository root with Python 3 and curl:
 
 ```bash
-docker build --platform linux/amd64 \
-  --build-context platform="${ADX_RELEASE_OUTPUT:?set the platform release directory}" \
-  -f build/images/Dockerfile.node -t adx-node:pr24-test4 build
+work=$(mktemp -d)
+python3 build/release/prepare_node_runtime.py --output "$work/backend"
 ```
 
-The [Node Dockerfile](../../build/images/Dockerfile.node) runs the
-[runtime preparation script](../../build/release/prepare_node_runtime.py)
-to download and verify both test bundles. It installs the Execd filesystem
-at `/opt/adx/runtime/<rootfs_sha256>.erofs` using the digest from
-`runtime/adx-runtime-rootfs.json` in the platform release. Use that path for
-`runtime_payload_path`. This build includes one EROFS payload. Check existing
-sandboxes for dependencies on older payloads before replacing a Node image.
+Pass `--backend "$work/backend"` to the Node image builder's
+`prepare_context.py` alongside the usual `--package`, `--init` and `--payload`
+inputs. Keep using your existing Node Dockerfile.
+This replaces the separate sandboxd and runsc download steps. The
+[preparation script](../../build/release/prepare_node_runtime.py) verifies
+both archives and produces a complete directory with sandboxd, runsc, the
+shim, `gvisor-bin/` helpers and `runsc-release.json`. Keep these files together
+under `/opt/adx/backend/`. Do not overlay another runsc bundle.
+
+Keep older EROFS payloads still referenced by sandboxes. For
+`node.mode=standalone`, ensure the image also includes `/opt/adx/bin/adx-relay`.
+Set `images.node` to the resulting image and
+`runtime_payload_path` to the matching `/opt/adx/runtime/<sha256>.erofs`.
+The standalone option `ADX_WITH_SANDBOXD=1` retains its own runtime pins.
 
 ## Node checkpoint recovery
 

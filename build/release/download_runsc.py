@@ -39,6 +39,7 @@ def download(target, output):
 
 
 def download_bundle(url, output, sha256, digest, machine):
+    """Install a verified bundle and return its archive size for release metadata."""
     destinations = [output.parent / name for name in ("gvisor-bin", "containerd-shim-runsc-v1")] + [output]
     if any(path.exists() or path.is_symlink() for path in destinations):
         raise ValueError("gVisor output already exists")
@@ -98,6 +99,7 @@ def download_bundle(url, output, sha256, digest, machine):
                 else:
                     destination.unlink()
             raise
+        return len(data)
 
 
 if __name__ == "__main__":

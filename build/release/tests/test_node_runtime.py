@@ -65,11 +65,20 @@ class NodeRuntimeTests(unittest.TestCase):
         info = json.loads((self.output / "runsc-release.json").read_text())
         self.assertEqual(info["release_tag"], "release-20261216.0-adx-pr24.70a2aed.test4")
         self.assertEqual(info["architecture"], "amd64")
-        self.assertIn("gvisor-bin/gvisor_sentry", info["files"])
+        self.assertEqual(info["files"], sorted(GVISOR_BINARIES))
+        self.assertEqual(info["sandboxd_revision"], node.SANDBOXD_REVISION)
+        self.assertEqual(info["archive"]["url"], self.calls[-1])
+        self.assertEqual(info["archive"]["bytes"], len(self.assets[node.GVISOR_URL]))
+        self.assertEqual(info["archive"]["sha256"], node.GVISOR_SHA256)
 
     def test_download_and_runtime_metadata_point_to_the_reviewed_release(self):
         node.prepare(self.output)
         info = json.loads((self.output / "runsc-release.json").read_text())
+        self.assertEqual(
+            self.calls[0],
+            "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-sb134-b8beedcc-amd64.1/"
+            "backend-b8beedcc0eca-linux-amd64.tar.gz",
+        )
         self.assertEqual(info["source_commit"], "f07eb495442ee04cfb9f72cec0880cc95f63c22d")
         self.assertEqual(info["upstream_commit"], "70a2aed22821d97f1b6e2b80c66878bfec4b1691")
         self.assertEqual(
