@@ -240,6 +240,35 @@ class CoreHelmChartTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "demand_restore"):
                 _render_core(extra_json=[f"node.demand_restore={value}"])
 
+    def test_node_checks_demand_flags_on_the_configured_runsc(self):
+        for extra, expected in (
+            ([], "/opt/adx/backend/runsc"),
+            (["node.checkpoint_runtime_binaries.runsc=/custom/runsc"], "/custom/runsc"),
+            (["node.demand_restore=false"], None),
+        ):
+            with self.subTest(extra=extra):
+                files = _node_files(extra)
+                namespace = {"__name__": "node_start"}
+                with patch.object(Path, "read_text", return_value=files["config.json"]):
+                    exec(compile(files["start.py"], "node-start.py", "exec"), namespace)
+                with patch.object(subprocess, "run") as run:
+                    namespace["verify_demand_restore"]()
+                    if expected is None:
+                        run.assert_not_called()
+                        continue
+                    runtime = tomllib.loads(files["config.toml"])["plugin"]["runtime"]
+                    self.assertEqual(expected, runtime["runtime_binary"]["runsc"])
+                    unit = runtime["runsc"]["restore_map_unit"]
+                    run.assert_called_once_with(
+                        [expected, "--restore-page-prefetch=none", f"--restore-map-unit={unit}", "help"],
+                        check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    )
+                    for failure in (subprocess.CalledProcessError(2, expected), subprocess.TimeoutExpired(expected, 10),
+                                    FileNotFoundError(expected)):
+                        run.side_effect = failure
+                        with self.assertRaisesRegex(RuntimeError, f"{expected}.*node.demand_restore=false"):
+                            namespace["verify_demand_restore"]()
+
     def test_node_workload_is_independent_of_control_image_updates(self):
         original = _by_kind_name(_render_core())
         updated = _by_kind_name(_render_core(extra=["images.control=example.invalid/adx-control:v2"]))

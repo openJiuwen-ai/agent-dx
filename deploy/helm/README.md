@@ -117,6 +117,18 @@ lifetime of the restored sandbox. Set `node.demand_restore: false` to use
 full restore or before deploying an older image. This omits both demand
 restore settings from the sandboxd configuration.
 
+When enabled, Node startup checks the configured runsc path with both flags
+before starting sandboxd. An old runsc would reject them even when creating a
+new sandbox. Check custom `node.checkpoint_runtime_binaries.runsc` overrides
+when upgrading. A successful check confirms flag support only.
+
+Before replacing Nodes, check whether existing checkpoints record the runsc
+digest. If so, adxlet compares it on resume and Coordinator checks it on
+cross-node recovery. Changing the binary changes that digest even when the
+new runsc can read the files. Keep the original runtime and matching EROFS
+available for those checkpoints. Disabling demand restore does not bypass
+these checks or make newer checkpoints readable by an older runtime.
+
 ### Building the Linux amd64 Node image
 
 Image maintainers can build from the repository root with Docker BuildKit.
@@ -126,7 +138,7 @@ Use the Linux amd64 output directory from `make platform-release` as
 ```bash
 docker build --platform linux/amd64 \
   --build-context platform="${ADX_RELEASE_OUTPUT:?set the platform release directory}" \
-  -f build/images/Dockerfile.node -t adx-node:pr24-test3 build
+  -f build/images/Dockerfile.node -t adx-node:pr24-test4 build
 ```
 
 The [Node Dockerfile](../../build/images/Dockerfile.node) runs the

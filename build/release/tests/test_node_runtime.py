@@ -63,14 +63,14 @@ class NodeRuntimeTests(unittest.TestCase):
         for name in (*SANDBOXD_BINARIES, *GVISOR_BINARIES):
             self.assertTrue((self.output / name).is_file(), name)
         info = json.loads((self.output / "runsc-release.json").read_text())
-        self.assertEqual(info["release_tag"], node.GVISOR_RELEASE_TAG)
+        self.assertEqual(info["release_tag"], "release-20261216.0-adx-pr24.70a2aed.test4")
         self.assertEqual(info["architecture"], "amd64")
         self.assertIn("gvisor-bin/gvisor_sentry", info["files"])
 
     def test_download_and_runtime_metadata_point_to_the_reviewed_release(self):
         node.prepare(self.output)
         info = json.loads((self.output / "runsc-release.json").read_text())
-        self.assertEqual(info["source_commit"], "27c667e28be0d00c8469d11eede35bedd12151cd")
+        self.assertEqual(info["source_commit"], "f07eb495442ee04cfb9f72cec0880cc95f63c22d")
         self.assertEqual(info["upstream_commit"], "70a2aed22821d97f1b6e2b80c66878bfec4b1691")
         self.assertEqual(
             self.calls[-1],
