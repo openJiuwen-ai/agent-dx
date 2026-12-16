@@ -96,7 +96,7 @@ node:
     enabled: true
   checkpoint_storage:
     enabled: false
-  # Set false for full restore or when the Node image lacks compatible sandboxd and runsc.
+  # Set false for full restore with the same runtime.
   demand_restore: true
 
 node_identities:

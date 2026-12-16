@@ -113,14 +113,15 @@ already in the image. It does not install or upgrade binaries.
 
 For uncompressed checkpoints with a separate pages file, runsc can resume
 the sandbox before reading all pages. Keep the pages file available for the
-lifetime of the restored sandbox. Set `node.demand_restore: false` to use
-full restore or before deploying an older image. This omits both demand
-restore settings from the sandboxd configuration.
+lifetime of the restored sandbox. Set `node.demand_restore: false` for full
+restore with the same runtime. This omits both demand restore settings
+from the sandboxd configuration.
 
-When enabled, Node startup checks the configured runsc path with both flags
-before starting sandboxd. An old runsc would reject them even when creating a
-new sandbox. Check custom `node.checkpoint_runtime_binaries.runsc` overrides
-when upgrading. A successful check confirms flag support only.
+On Linux amd64, both modes require a compatible runsc. Before starting
+sandboxd, the Node checks that the selected runsc accepts both flags.
+If the check fails, update the Node image or correct the
+`node.checkpoint_runtime_binaries.runsc` override. The check confirms flag
+support only.
 
 Before replacing Nodes, check whether existing checkpoints record the runsc
 digest. If so, adxlet compares it on resume and Coordinator checks it on

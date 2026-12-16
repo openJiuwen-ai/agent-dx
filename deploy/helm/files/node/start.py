@@ -3,6 +3,7 @@ from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -85,8 +86,9 @@ def prepare_sandboxd_config():
     (W / 'resolv.conf').write_text(resolver)
 
 
-def verify_demand_restore():
-    if not N.get('demand_restore'):
+def verify_runsc():
+    # The arm64 package still ships the previous runsc for full restore.
+    if platform.machine() == 'aarch64' and not N.get('demand_restore'):
         return
     runsc = N.get('checkpoint_runtime_binaries', {}).get('runsc', str(B / 'runsc'))
     try:
@@ -96,8 +98,7 @@ def verify_demand_restore():
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(
-            f'{runsc} failed the demand restore check. Use a compatible Node image and runsc path '
-            'or set node.demand_restore=false.'
+            f'{runsc} failed the runtime check. Use a compatible Node image and check the runsc path.'
         ) from exc
 
 
@@ -188,7 +189,7 @@ def main():
     os.environ['RUNSC_AKERNEL'] = '1'
     default_path = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
     os.environ['PATH'] = str(B) + os.pathsep + os.environ.get('PATH', default_path)
-    verify_demand_restore()
+    verify_runsc()
     backend = supervisor = None
     stopping = False
 
