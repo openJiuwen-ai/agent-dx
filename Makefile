@@ -69,6 +69,7 @@ endif
 .PHONY: help cargo-cache-info cargo-cache-env cargo-cache-isolated-env generate build test rust-check rust-test afs-check afs-build afs-build-identity afs-archive afs-lint afs-all-features-lint afs-test scheduler-bench python-test environment-sdk-test admin-test package ci data-plane-gateway data-plane-gateway-dev data-plane-gateway-ut
 help:
 	@echo 'generate | build | test | package | ci SUITE=<suite>; set ADX_WITH_AFS=1 for Agent FS (AFS); tests: rust-check rust-test scheduler-bench python-test; cache: cargo-cache-info cargo-cache-env cargo-cache-isolated-env'
+	@echo 'Node image for demand restore: make node-demand-image NODE_IMAGE=<base> OUTPUT_IMAGE=<new-tag>'
 	@echo 'Python precheck: make python-check PYTHON_CHECK_BASE=<target-branch-ref> (requires uv)'
 	@echo 'Documentation and OpenAPI YAML: make docs-check (install build/docs/requirements.txt in the selected PYTHON environment)'
 cargo-cache-info:
@@ -175,6 +176,10 @@ admin-test:
 ci:
 	$(PYTHON) build/ci/run.py $(SUITE) --jobs $(JOBS)
 test: docs-check rust-check rust-test python-test
+.PHONY: node-demand-image
+node-demand-image:
+	bash build/images/build-node-demand.sh
+
 package:
 	PYTHON='$(PYTHON)' bash platform/sdk/environment/python/build.sh '$(OUT)/wheels'
 	PYTHON='$(PYTHON)' bash tools/admin/build.sh '$(OUT)/wheels'

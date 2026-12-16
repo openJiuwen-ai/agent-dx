@@ -61,9 +61,21 @@ kubectl -n adx-demo get pods,services
 
 如果快照未压缩且内存页单独存放，可以让沙箱先恢复运行，访问尚未载入的内存时再读相应的页。运行期间需保留快照的内存文件。
 
-仓库默认的运行时尚不支持此功能。启用前，先为 `images.node` 准备支持按需加载的 sandboxd 和 runsc，并确认新镜像能恢复已有快照。Helm 不会替换二进制或迁移快照。
+仓库默认的运行时尚不支持此功能。已有兼容的 Node 镜像时可以直接使用。要测试 [test3 版 gVisor 和 sandboxd](https://gitcode.com/zhouyuhw/agent-dx/releases/tag/adx-demand-pr24-test3-sb134-amd64)，请在仓库根目录执行以下命令。将示例地址换成现有 Linux amd64 ADX Node 镜像和新的输出标签。构建机需要 Bash、curl、sha256sum、Python 3 和 Docker。
+
+```bash
+make node-demand-image \
+  NODE_IMAGE=registry.example.com/team/adx-node:v1 \
+  OUTPUT_IMAGE=registry.example.com/team/adx-node:v1-demand
+```
+
+该命令先校验接入包，再按包内清单校验两份制品，并将它们安装到镜像的 `/opt/adx/backend/`。可以通过 `NODE_KIT_URL`、`GVISOR_URL`、`SANDBOXD_URL` 分别指定相同文件的 HTTPS 镜像地址。构建只生成本地镜像，不会推送或更新集群。
+
+将新镜像推送到节点可访问的仓库，先验证现有快照能用新镜像恢复，再把以下两项合并到原有 values。若已设置 `images.adx-node`，请更新这个优先级更高的值。若自定义了 `node.checkpoint_runtime_binaries.runsc`，请确认它指向镜像中的新版 runsc。
 
 ```yaml
+images:
+  node: registry.example.com/team/adx-node:v1-demand
 node:
   demand_restore: true
 ```
