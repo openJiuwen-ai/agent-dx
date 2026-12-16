@@ -71,6 +71,20 @@ def _apiserver_configs(docs):
 
 
 class CoreHelmChartTests(unittest.TestCase):
+    def test_environment_label_export_reaches_coordinator(self):
+        docs = _render_core(extra=[
+            "coordinator.metrics.export_environment_labels=true",
+            "coordinator.metrics.environment_labels_max_bytes=320",
+        ])
+        config_map = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
+        )
+        service = json.loads(config_map["data"]["deployment.yaml"])["services"][0]
+        self.assertEqual(service["config"]["metrics"], {
+            "export_environment_labels": True,
+            "environment_labels_max_bytes": 320,
+        })
+
     def test_coordinator_mounts_configured_ingress_peer_key(self):
         objects = _render_core(
             mode="disabled", extra=["secrets.ingress_der_key=run-ingress.der"]
@@ -377,6 +391,8 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(coord_cfg["advertised_address"], "auto")
         self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
         self.assertEqual(coord_cfg["autoscaling_listen"], "127.0.0.1:19092")
+        self.assertFalse(coord_cfg["metrics"]["export_environment_labels"])
+        self.assertEqual(coord_cfg["metrics"]["environment_labels_max_bytes"], 512)
 
         ingress_deploy = index[("Deployment", "ingress")]
         self.assertEqual(

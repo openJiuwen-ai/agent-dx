@@ -3,8 +3,23 @@ use adx_core::{
     scheduling::{Device, DeviceAllocation, DeviceKind, DeviceLedger},
     ResourceLedger, Resources,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
+
+/// Escape a Prometheus text label value, borrowing plain values unchanged.
+pub fn escape_label_value(value: &str) -> Cow<'_, str> {
+    if value.contains(['\\', '"', '\n']) {
+        Cow::Owned(
+            value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n"),
+        )
+    } else {
+        Cow::Borrowed(value)
+    }
+}
 
 #[derive(Default)]
 pub struct Text {
@@ -78,10 +93,7 @@ impl Text {
         labels
             .iter()
             .map(|(key, value)| {
-                let escaped = value
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\n', "\\n");
+                let escaped = escape_label_value(value);
                 format!("{key}=\"{escaped}\"")
             })
             .collect::<Vec<_>>()

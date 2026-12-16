@@ -47,11 +47,18 @@ use tonic::{
 
 // A single attempt also serves process-startup polling, before the listener exists.
 async fn try_scrape_metrics(address: std::net::SocketAddr) -> Option<String> {
+    try_scrape_path(address, "/metrics").await
+}
+
+async fn try_scrape_path(address: std::net::SocketAddr, path: &str) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut socket = tokio::net::TcpStream::connect(address).await.ok()?;
         socket
-            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .await
             .ok()?;
         let mut response = Vec::new();
@@ -1290,6 +1297,7 @@ async fn coordinator_process_loads_configuration_and_restores_bootstrap_credenti
     let key_file = directory.path().join("bootstrap.key");
     std::fs::write(&key_file, &key).unwrap();
     let config = serde_json::json!({
+        "metrics":{"export_environment_labels":true},
         "listen":address.to_string(),"metrics_listen":metrics_address.to_string(),"advertised_address":format!("https://{address}"),"discovery_ttl_seconds":3,"redis_url":redis.url,"namespace":"process","scheduler_shards":1,"placement":"pack","rpc_timeout_seconds":2,"lease_seconds":1,
         "tls":{"ca":tls.join("ca.pem"),"certificate":tls.join("coordinator.pem"),"private_key":tls.join("coordinator.key"),"server_name":"localhost","peers":{"apiserver":tls.join("apiserver.der"),"node:node":tls.join("node.der")}},
         "bootstrap_credentials":[{"key_file":key_file,"tenant_id":"admin","administrator":true,"expires_at_unix_seconds":0}]
@@ -1328,6 +1336,10 @@ async fn coordinator_process_loads_configuration_and_restores_bootstrap_credenti
         assert!(!scrape_metrics(metrics_address)
             .await
             .contains("adx_coordinator_deleted_records"));
+        let detail = try_scrape_path(metrics_address, "/metrics/environments")
+            .await
+            .unwrap();
+        assert!(detail.contains("adx_environment_labels_dropped{reason=\"size_limit\"} 0\n"));
         let discovery =
             adx_discovery::RedisDiscovery::new(&redis.url, "process", Duration::from_secs(1))
                 .unwrap();

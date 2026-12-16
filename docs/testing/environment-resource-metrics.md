@@ -27,6 +27,8 @@ CPU/内存使用由 RuntimeDriver 采样。常规 `/metrics` 提供节点与运�
 
 Coordinator导出当前已应用的目录与调度账本，不在抓取时访问Redis。状态锁繁忙或需要权威恢复时返回503，让采集器标记该次抓取不可用，避免输出假零。跨组件采样并非原子快照：Coordinator反映最近提交，节点故障降级期间两端允许出现差异。
 
+Coordinator 的明细指标 `adx_environment_info` 始终带有平台 `tenant_id`。如需按 Job 汇总沙箱，可通过 `metrics.export_environment_labels` 开启业务 Label 透传。详见[配置、导出限制和 PromQL 示例](observability-capacity.md)。
+
 ## 采集示例
 
 外部Prometheus兼容采集器的静态配置示例（与进程同主机时）：

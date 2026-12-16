@@ -163,6 +163,13 @@ Terminated Runtime logs are retained for 24 hours, with at most 50 pairs and a
 total 1 GiB budget. See [Runtime logs](../../../docs/testing/runtime-logs.md)
 for backend limits on files belonging to running Runtimes.
 
+Coordinator always includes the platform `tenant_id` in `adx_environment_info`.
+Set `metrics.export_environment_labels: true` in the Coordinator service config
+to export eligible Environment labels as `label_*` on the private detail endpoint.
+This defaults to off. Each raw value is limited to 128 UTF-8 bytes and
+`metrics.environment_labels_max_bytes` defaults to 512 encoded bytes per Environment.
+See [label rules and Job queries](../../../docs/testing/observability-capacity.md).
+
 Coordinator examples enable `autoscaling_listen: 127.0.0.1:19092` for direct HTTP queue, node admission and node Environment queries. This endpoint has no authentication or authorization checks. See [Coordinator autoscaling HTTP](../../../docs/deployment/coordinator-autoscaling.md) for request and shutdown semantics.
 
 The optional adxlet setting `max_concurrent_checkpoints` limits simultaneous lifecycle Pause captures per `adxlet` and defaults to 100. Deployments with large snapshots or slower local storage can set a lower per-`adxlet` value. A request whose checkpoint budget expires while waiting for a slot returns unavailable before workload preparation or route retirement.

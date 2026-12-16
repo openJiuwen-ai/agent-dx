@@ -45,6 +45,8 @@ struct Config {
     #[serde(default)]
     metrics_listen: Option<SocketAddr>,
     #[serde(default)]
+    metrics: adx_coordinator::metrics::EnvironmentMetricsConfig,
+    #[serde(default)]
     autoscaling_listen: Option<SocketAddr>,
     #[serde(default)]
     readiness_listen: Option<SocketAddr>,
@@ -510,11 +512,12 @@ async fn run_primary(
     };
     let metrics = async move {
         if let Some(listener) = metrics_listener {
-            adx_coordinator::metrics::serve_with_memory(
+            adx_coordinator::metrics::serve_configured(
                 listener,
                 metrics_rpc,
                 metrics_lease,
-                memory_metrics,
+                Some(memory_metrics),
+                config.metrics,
             )
             .await?;
         }
@@ -1045,6 +1048,27 @@ mod tests {
         time::Duration,
     };
     use tokio::sync::{oneshot, Notify};
+
+    #[test]
+    fn coordinator_inventory_settings_are_optional_and_strict() {
+        let mut example: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../build/config/examples/coordinator.json"
+        ))
+        .unwrap();
+        example.as_object_mut().unwrap().remove("metrics");
+        let config: super::Config = serde_json::from_value(example.clone()).unwrap();
+        assert!(!config.metrics.export_environment_labels);
+        assert_eq!(config.metrics.environment_labels_max_bytes, 512);
+        example["metrics"] = serde_json::json!({
+            "export_environment_labels": true,
+            "environment_labels_max_bytes": 320,
+        });
+        let config: super::Config = serde_json::from_value(example.clone()).unwrap();
+        assert!(config.metrics.export_environment_labels);
+        assert_eq!(config.metrics.environment_labels_max_bytes, 320);
+        example["metrics"]["typo"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<super::Config>(example).is_err());
+    }
 
     #[test]
     fn explicit_advertised_address_passes_through() {

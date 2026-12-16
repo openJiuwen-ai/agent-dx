@@ -1076,12 +1076,18 @@ fn metrics_endpoints_are_preserved_by_deployment_rendering() {
         (Role::Adxlet, "127.0.0.1:19091"),
         (Role::Coordinator, "127.0.0.1:19090"),
     ] {
-        deployment
+        let service = deployment
             .services
             .iter_mut()
             .find(|service| service.role == role)
-            .unwrap()
-            .config["metrics_listen"] = json!(address);
+            .unwrap();
+        service.config["metrics_listen"] = json!(address);
+        if role == Role::Coordinator {
+            service.config["metrics"] = json!({
+                "export_environment_labels": true,
+                "environment_labels_max_bytes": 320,
+            });
+        }
     }
     let output_directory = root.path().join("metrics-config");
     deployment.render(&output_directory).unwrap();
@@ -1091,6 +1097,12 @@ fn metrics_endpoints_are_preserved_by_deployment_rendering() {
         )
         .unwrap();
         assert_eq!(config["metrics_listen"], format!("127.0.0.1:{port}"));
+        if id == "coordinator" {
+            assert_eq!(config["metrics"]["export_environment_labels"], true);
+            assert_eq!(config["metrics"]["environment_labels_max_bytes"], 320);
+        } else {
+            assert!(config.get("metrics").is_none());
+        }
     }
 }
 

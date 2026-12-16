@@ -31,9 +31,63 @@ Schedule 显示两种状态的当前数量、趋势和节点分布。当前数�
 Recovering、Invalidated 和其他过渡状态不算作 Running 或 Paused。
 
 可选 Environment 明细页读取 Coordinator 的 `/metrics/environments`：
-`adx_environment_info{environment_id,node_id,state}=1`。它独立于运行时资源采样，
+`adx_environment_info{environment_id,node_id,state,tenant_id}=1`。它独立于运行时资源采样，
 Paused 或尚无资源样本的实例仍可列出。资源采样仅覆盖执行中的 runtime；暂停停止
 屏障确认后移除旧样本，不把暂停前 CPU/内存展示为当前值。
+
+## 按租户和业务 Label 汇总沙箱
+
+Coordinator 每次抓取为当前目录中的每个 Environment 输出一条 `adx_environment_info`。
+`tenant_id` 始终来自平台记录。业务 Label 默认关闭，只在 Coordinator 的
+`/metrics/environments` 明细中按需导出。常规 `/metrics`、创建结果和 adxlet 资源指标保持原有维度。
+此端点没有用户 API Key 鉴权，监控读者能看到各租户的明细。启用前应确认访问范围，
+不要将凭据或敏感数据写入 Label（包括 E2B metadata）。
+
+在 [Coordinator 服务配置](../../build/config/examples/deployment-coordinator.yaml) 的
+`config` 下加入以下配置，保留已有的 `metrics_listen`。使用精简 profile 时，
+对应位置是 `service_overrides.coordinator.config.metrics`。Helm 用户在
+[`coordinator.metrics`](../../deploy/helm/values.yaml) 下设置相同字段。
+更新所有 Coordinator 副本并重启生效，按下节配置明细采集。
+
+```yaml
+metrics:
+  export_environment_labels: true
+  environment_labels_max_bytes: 512
+```
+
+创建时通过 Python SDK 传入 `labels={"jobid": "job-001"}`，或通过 E2B 传入同名
+`metadata`。例如租户 `east` 的一个运行中沙箱会导出以下样本。
+
+```text
+adx_environment_info{environment_id="default-worker",node_id="node-1",state="Running",tenant_id="east",label_jobid="job-001"} 1
+```
+
+在明细数据源执行以下 PromQL，按部署环境、租户和 Job 统计当前运行数。
+将 `state` 加入分组并去掉 `state="Running"` 可查看各状态数量。已删除的沙箱会从清单移除。
+
+```promql
+sum by (adx_env, tenant_id, label_jobid) (
+  adx_environment_info{state="Running", label_jobid!=""}
+)
+```
+
+### 导出约束
+
+- Key 必须完整匹配 `[A-Za-z0-9_]+`。统一添加 `label_` 前缀，保留大小写。
+  `123` 导出为 `label_123`，`state` 导出为 `label_state`，不会覆盖平台字段。
+  `job-id`、`job.id` 会跳过，只有 `job_id` 会生成 `label_job_id`。
+- 单个 Value 按转义前的 UTF-8 字节数计算，上限 **128 B**。反斜杠、双引号和换行在输出时转义。
+- 每个沙箱的业务 Label 总预算 `environment_labels_max_bytes` 默认 **512 B**，允许设为 0。
+  预算按转义后的 UTF-8 文本计入每项的逗号、前缀、Key、等号、引号和 Value。固定字段不占预算。
+  例如 `,label_jobid=""` 占 15 B，36 B 的 UUID 合计占 51 B。
+- 沿用原始 Key 字典序逐项处理，不按长度排序。刚好达到上限的字段保留。
+  超限时跳过整个字段，不截断、不扣减预算，继续检查后续字段。这些约束只影响导出，
+  不修改存储和调度所用的 Label。`jobid` 没有特殊优先级，排在前面的字段也可能耗尽预算。
+
+开启透传后，同一端点的 Gauge `adx_environment_labels_dropped` 统计**本次抓取**所有沙箱
+跳过的字段数。Key 不合规计入 `reason="invalid_key"`，Value 超长或剩余预算不足计入
+`reason="size_limit"`。每个字段只计一次。关闭透传时不输出该 Gauge。
+上面的查询排除了缺失或为空的 Job ID，数量偏少时请核对 Key、开关和跳过统计。
 
 ## 指标分层与保留
 
