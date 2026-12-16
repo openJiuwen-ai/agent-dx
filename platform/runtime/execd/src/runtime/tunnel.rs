@@ -343,6 +343,12 @@ struct PendingHttpResponse {
     /// a stable session id and is rebound to the new generation after reconnect.
     generation: Option<u64>,
     session_id: Option<String>,
+    /// Freeze survival (park, deadline re-arm, cache clock unification) is
+    /// keyed to the FEATURE's explicit opt-in: the negotiated call-registry
+    /// capability.  Resumable sessions WITHOUT it (master SDK, policy
+    /// omitted/None) keep master semantics under every checkpoint —
+    /// resumability alone is not feature consent.
+    freeze_survival_eligible: bool,
     deadline: DeadlineCell,
     sender: oneshot::Sender<Result<TunnelResponse, String>>,
 }
@@ -2250,9 +2256,10 @@ fn cleanup_expired_requests(state: &Arc<State>) {
             .iter()
             .filter(|(id, cached)| {
                 match ph.get(*id).filter(|pending| {
-                    // Only waits a restore actually re-arms (resumable
-                    // sessions) may extend their cache's replay life.
-                    pending.session_id.is_some()
+                    // Only waits a restore actually re-arms (feature-opted
+                    // registry sessions) may extend their cache's replay
+                    // life; resumability alone is not feature consent.
+                    pending.freeze_survival_eligible
                 }) {
                     Some(pending) => pending.deadline.get() <= deadline_now,
                     None => now.duration_since(cached.created_at) > cached.ttl,
@@ -2321,7 +2328,7 @@ fn re_arm_pending_deadlines(state: &Arc<State>) -> usize {
     let mut re_armed = 0usize;
     let pending = state.pending_http.lock().unwrap();
     for entry in pending.values() {
-        if entry.session_id.is_some() && entry.deadline.get() <= now {
+        if entry.freeze_survival_eligible && entry.deadline.get() <= now {
             entry.deadline.push(now + state.http_timeout);
             re_armed += 1;
         }
@@ -2421,12 +2428,13 @@ fn replay_call_acks(state: &Arc<State>, generation: u64) {
 /// the deadline stands exactly as configured — no park, no extra accepted
 /// responses.
 ///
-/// `freeze_survival_eligible` gates the park: only resumable sessions
-/// (the reverse-tunnel freeze-survival feature) may outlive their deadline
-/// across a cycle.  Session-less waits (V1 legacy, non-resumable V2) keep
-/// the master deadline under EVERY checkpoint — an ordinary manual
-/// prepare with the pause feature nowhere in play must not change their
-/// observable behavior (merge requirement: feature off == master).
+/// `freeze_survival_eligible` gates the park: only sessions that
+/// negotiated the call-registry capability (the pause feature's explicit
+/// opt-in) may outlive their deadline across a cycle.  Every other wait —
+/// V1 legacy, non-resumable V2, AND resumable sessions without the
+/// registry bit (master SDK, policy omitted/None) — keeps the master
+/// deadline under EVERY checkpoint (merge requirement: feature off ==
+/// master; resumability alone is not feature consent).
 async fn wait_response_rearmable(
     state: &Arc<State>,
     deadline: &DeadlineCell,
@@ -3364,6 +3372,7 @@ async fn proxy_streaming_http_request(
         PendingHttpResponse {
             generation: Some(generation),
             session_id: session_id.clone(),
+            freeze_survival_eligible: protocol.call_registry,
             deadline: deadline.clone(),
             sender: response_tx,
         },
@@ -3486,7 +3495,7 @@ async fn proxy_streaming_http_request(
 
     let mut response_rx = response_rx;
     let wait_result =
-        wait_response_rearmable(&state, &deadline, &mut response_rx, session_id.is_some()).await;
+        wait_response_rearmable(&state, &deadline, &mut response_rx, protocol.call_registry).await;
     call_guard.disarm();
 
     let streaming_response = match wait_result {
@@ -3710,6 +3719,11 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
         body: b64().encode(&body),
     };
     let deadline = DeadlineCell::new(tokio::time::Instant::now() + state.http_timeout);
+    // Freeze survival follows the feature's opt-in bit, never the session.
+    let freeze_survival_eligible = match &connection {
+        ConnectionProtocol::Streaming { protocol, .. } => protocol.call_registry,
+        _ => false,
+    };
     let (tx, rx) = oneshot::channel();
     state.pending_http.lock().unwrap().insert(
         id.clone(),
@@ -3726,6 +3740,7 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
                 } if protocol.resumable => session_id.clone(),
                 _ => None,
             },
+            freeze_survival_eligible,
             deadline: deadline.clone(),
             sender: tx,
         },
@@ -3771,7 +3786,7 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
 
     let mut rx = rx;
     let result =
-        wait_response_rearmable(&state, &deadline, &mut rx, cached_session.is_some()).await;
+        wait_response_rearmable(&state, &deadline, &mut rx, freeze_survival_eligible).await;
     call_guard.disarm();
 
     let (status, headers, response_body) = match result {
@@ -4540,6 +4555,22 @@ mod tests {
         }
     }
 
+    /// Read until a non-V3-control frame arrives (registry clients also
+    /// see CallAck / PendingCalls traffic).
+    async fn skip_control_frames<S>(ws: &mut S) -> Frame
+    where
+        S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        loop {
+            match next_frame(ws).await {
+                Frame::CallAck { .. } | Frame::PendingCalls { .. } | Frame::Window { .. } => {
+                    continue
+                }
+                other => return other,
+            }
+        }
+    }
+
     async fn http_get(port: u16, path: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -4659,7 +4690,7 @@ mod tests {
             spawn_test_server_with_http_timeout(Duration::from_millis(500)).await;
         let mut client = connect_v2_client(ws_port).await;
         let request = tokio::spawn(async move { http_get(http_port, "/slow-success").await });
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq { id, path, .. } => {
                 assert_eq!(path, "/slow-success");
                 id
@@ -4714,7 +4745,7 @@ mod tests {
             String::from_utf8_lossy(&response).into_owned()
         });
 
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReqBegin { id, path, .. } => {
                 assert_eq!(path, "/slow-upload");
                 id
@@ -4810,16 +4841,17 @@ mod tests {
             State::with_http_timeout(Duration::from_millis(200)),
         ))
         .await;
-        // Resumable session: freeze survival is the feature this test
-        // exercises; session-less waits no longer park (master deadline).
+        // Registry session: freeze survival is the feature this test
+        // exercises; sessions without the opt-in bit keep master timing.
         let mut client =
-            connect_resumable_v2_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff").await;
+            connect_resumable_v3_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff", true)
+                .await;
 
         // Shape 1: the deadline expires under the flag and the wait parks;
         // the restore handoff re-arms it to a fresh budget, then concludes
         // the cycle (wake) — the response still fits the new budget.
         let request = tokio::spawn(async move { http_get(http_port, "/grace-rearm").await });
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq { id, path, .. } => {
                 assert_eq!(path, "/grace-rearm");
                 id
@@ -4855,7 +4887,7 @@ mod tests {
         // Shape 2: a racing response while parked (before any re-arm) is
         // delivered, not 504'd.
         let request = tokio::spawn(async move { http_get(http_port, "/grace-race").await });
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq { id, path, .. } => {
                 assert_eq!(path, "/grace-race");
                 id
@@ -4896,9 +4928,10 @@ mod tests {
         // land long before it.
         let state = Arc::new(State::with_http_timeout(Duration::from_millis(100)));
         let (ws_port, http_port, _handle) = spawn_test_server_with_state(state.clone()).await;
-        // Resumable session: the fallback bounds the FEATURE's park.
+        // Registry session: the fallback bounds the FEATURE's park.
         let mut client =
-            connect_resumable_v2_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff").await;
+            connect_resumable_v3_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff", true)
+                .await;
         let started = Instant::now();
 
         let request = tokio::spawn(async move { http_get(http_port, "/grace-none").await });
@@ -4945,10 +4978,11 @@ mod tests {
             ..State::with_http_timeout(Duration::from_millis(50))
         });
         let (ws_port, http_port, _handle) = spawn_test_server_with_state(state.clone()).await;
-        // Resumable session: the fallback bounds the FEATURE's park;
-        // session-less waits never park (master deadline).
+        // Registry session: the fallback bounds the FEATURE's park;
+        // sessions without the opt-in bit never park (master deadline).
         let mut client =
-            connect_resumable_v2_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff").await;
+            connect_resumable_v3_client(ws_port, "00112233-4455-4677-8899-aabbccddeeff", true)
+                .await;
         let started = Instant::now();
 
         let request = tokio::spawn(async move { http_get(http_port, "/grace-stuck").await });
@@ -4984,9 +5018,8 @@ mod tests {
         // pause feature nowhere in play.  A non-resumable caller then kept
         // accepting late responses past its configured deadline (200 @2.43 s
         // where master 504s at 2.00 s).  Park and re-arm eligibility follow
-        // the WAIT: only resumable sessions participate in freeze survival;
-        // session-less (V1 / non-resumable V2) waits keep the master
-        // deadline under every checkpoint.
+        // the feature's opt-in bit; session-less (V1 / non-resumable V2)
+        // waits keep the master deadline under every checkpoint.
         let (ws_port, http_port, state) = spawn_test_server_with_state(Arc::new(
             State::with_http_timeout(Duration::from_millis(200)),
         ))
@@ -5024,6 +5057,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumable_session_without_registry_keeps_master_deadline() {
+        // The reviewer's matrix cell that a session-based gate misses: a
+        // RESUMABLE session that never negotiated the call-registry bit
+        // (master SDK, or this SDK with the policy omitted / None).  A late
+        // response during an ordinary checkpoint must still lose to the
+        // configured deadline — resumability alone is not feature consent.
+        let (ws_port, http_port, state) = spawn_test_server_with_state(Arc::new(
+            State::with_http_timeout(Duration::from_millis(200)),
+        ))
+        .await;
+        let session_id = "00112233-4455-4677-8899-aabbccddeeff";
+        // Resumable V2 WITHOUT the registry bit — the master-SDK shape.
+        let mut client = connect_resumable_v2_client(ws_port, session_id).await;
+        let started = Instant::now();
+
+        let request =
+            tokio::spawn(async move { http_get(http_port, "/resumable-no-registry").await });
+        let timed_out_id = match next_frame(&mut client).await {
+            Frame::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/resumable-no-registry");
+                id
+            }
+            other => panic!("expected http_req, got {other:?}"),
+        };
+        // Ordinary checkpoint lights the flag across the deadline window;
+        // a late response then arrives (the reviewer's 1.2 s / 2.4 s shape).
+        state.checkpoint_in_flight.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        client
+            .send(
+                Frame::HttpResp {
+                    id: timed_out_id,
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b64().encode(b"late"),
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("the resumable-without-registry wait must settle")
+            .unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 504"),
+            "response={response:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "504 landed at {:?}; a resumable session without the registry bit must not gain the freeze grace",
+            started.elapsed()
+        );
+        state.conclude_checkpoint_cycle();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restored_deadline_keeps_cached_request_alive_across_reconnect() {
         // Review regression (P1): restore re-arms pending_http's deadline,
         // but the cached request expired at created_at+ttl — the cleanup at
@@ -5036,7 +5127,9 @@ mod tests {
         ))
         .await;
         let session_id = "00112233-4455-4677-8899-aabbccddeeff";
-        let mut client = connect_resumable_v2_client(ws_port, session_id).await;
+        // Registry session: the deadline re-arm (and the cache clock
+        // following it) is the feature path under test.
+        let mut client = connect_resumable_v3_client(ws_port, session_id, true).await;
 
         let request = tokio::spawn(async move { http_get(http_port, "/ttl-rearm").await });
         let request_id = match next_frame(&mut client).await {
@@ -5060,17 +5153,18 @@ mod tests {
         drop(client);
         tokio::time::sleep(Duration::from_millis(150)).await;
 
-        let mut resumed = connect_resumable_v2_client(ws_port, session_id).await;
-        let resent_id = match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut resumed))
-            .await
-            .expect("reconnect must resend the still-live request")
-        {
-            Frame::HttpReq { id, path, .. } => {
-                assert_eq!(path, "/ttl-rearm");
-                id
-            }
-            other => panic!("expected resent http_req, got {other:?}"),
-        };
+        let mut resumed = connect_resumable_v3_client(ws_port, session_id, true).await;
+        let resent_id =
+            match tokio::time::timeout(Duration::from_secs(2), skip_control_frames(&mut resumed))
+                .await
+                .expect("reconnect must resend the still-live request")
+            {
+                Frame::HttpReq { id, path, .. } => {
+                    assert_eq!(path, "/ttl-rearm");
+                    id
+                }
+                other => panic!("expected resent http_req, got {other:?}"),
+            };
         assert_eq!(resent_id, request_id, "the resend keeps the request id");
 
         resumed
@@ -5106,7 +5200,7 @@ mod tests {
         let mut client = connect_v3_client(ws_port).await;
 
         let request = tokio::spawn(async move { http_get(http_port, "/lost-channel").await });
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq { id, path, .. } => {
                 assert_eq!(path, "/lost-channel");
                 id
@@ -5163,7 +5257,7 @@ mod tests {
         let mut client = connect_client(ws_port).await;
 
         let request = tokio::spawn(async move { http_get(http_port, "/v1-ttl").await });
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq { id, path, .. } => {
                 assert_eq!(path, "/v1-ttl");
                 id
@@ -5349,7 +5443,7 @@ mod tests {
         let mut client = connect_resumable_v3_client(ws_port, session_id, false).await;
 
         let request = tokio::spawn(async move { http_get(http_port, "/v3-plain").await });
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq { id, path, .. } => {
                 assert_eq!(path, "/v3-plain");
                 id
@@ -5663,7 +5757,7 @@ mod tests {
             )
             .await
         });
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq {
                 id, headers, body, ..
             } => {
@@ -5811,7 +5905,7 @@ mod tests {
             raw_http(http_port, &raw).await
         });
 
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReqBegin {
                 id,
                 method,
@@ -5938,7 +6032,7 @@ mod tests {
             raw_http(http_port, &raw).await
         });
 
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReqBegin { id, path, .. } => {
                 assert_eq!(path, "/cl-receipt");
                 id
@@ -6126,7 +6220,7 @@ mod tests {
         raw.extend_from_slice(&payload);
         downstream.write_all(&raw).await.unwrap();
 
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReqBegin { id, path, .. } => {
                 assert_eq!(path, "/cancel-upload");
                 id
@@ -6271,7 +6365,7 @@ mod tests {
         let mut client = connect_v2_client(ws_port).await;
         let request = tokio::spawn(async move { http_get(http_port, "/events").await });
 
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq {
                 id, method, path, ..
             } => {
@@ -6344,7 +6438,7 @@ mod tests {
         let (ws_port, http_port) = spawn_test_server().await;
         let mut client = connect_v2_client(ws_port).await;
         let request = tokio::spawn(async move { http_get(http_port, "/mismatch").await });
-        let id = match next_frame(&mut client).await {
+        let id = match skip_control_frames(&mut client).await {
             Frame::HttpReq { id, .. } => id,
             other => panic!("expected fast-path request, got {other:?}"),
         };
@@ -6445,7 +6539,7 @@ mod tests {
         let (ws_port, http_port) = spawn_test_server().await;
         let mut client = connect_client(ws_port).await;
         let task = tokio::spawn(async move {
-            let id = match next_frame(&mut client).await {
+            let id = match skip_control_frames(&mut client).await {
                 Frame::HttpReq { id, .. } => id,
                 o => panic!("{o:?}"),
             };
@@ -6471,7 +6565,7 @@ mod tests {
         let (ws_port, http_port) = spawn_test_server().await;
         let mut client = connect_v2_client(ws_port).await;
         let upstream = tokio::spawn(async move {
-            let id = match next_frame(&mut client).await {
+            let id = match skip_control_frames(&mut client).await {
                 Frame::WsConnect { id, path, .. } => {
                     assert_eq!(path, "/fragmented");
                     id
@@ -6517,7 +6611,7 @@ mod tests {
         let (ws_port, http_port) = spawn_test_server().await;
         let mut client = connect_client(ws_port).await;
         let task = tokio::spawn(async move {
-            let id = match next_frame(&mut client).await {
+            let id = match skip_control_frames(&mut client).await {
                 Frame::WsConnect { id, path, .. } => {
                     assert_eq!(path, "/chat");
                     id
@@ -6565,7 +6659,7 @@ mod tests {
             let (ws_port, http_port) = spawn_test_server().await;
             let mut client = connect_client(ws_port).await;
             let task = tokio::spawn(async move {
-                let id = match next_frame(&mut client).await {
+                let id = match skip_control_frames(&mut client).await {
                     Frame::WsConnect { id, .. } => id,
                     other => panic!("expected connect, got {other:?}"),
                 };
@@ -6630,7 +6724,7 @@ mod tests {
         let payload = vec![0x5a; 100_000];
         let expected = payload.clone();
         let task = tokio::spawn(async move {
-            let id = match next_frame(&mut client).await {
+            let id = match skip_control_frames(&mut client).await {
                 Frame::WsConnect { id, path, .. } => {
                     assert_eq!(path, "/binary");
                     id
