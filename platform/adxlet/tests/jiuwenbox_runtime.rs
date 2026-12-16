@@ -23,7 +23,12 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::UnixListener, sync::Semaphore, task::JoinHandle, time::Instant};
+use tokio::{
+    net::UnixListener,
+    sync::{oneshot, Semaphore},
+    task::JoinHandle,
+    time::Instant,
+};
 
 const CREATE_BUDGET: Duration = Duration::from_secs(10);
 
@@ -55,10 +60,17 @@ impl HostOperations for Host {
     }
 }
 
+struct InventoryGate {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
 struct Backend {
     refs: Mutex<BTreeMap<String, Value>>,
     physical: Arc<Mutex<BTreeMap<String, Value>>>,
     calls: Mutex<Vec<(String, String, Value)>>,
+    next_inventory: Mutex<Option<InventoryGate>>,
+    deleted: Mutex<Option<oneshot::Sender<String>>>,
     entered: Semaphore,
     release: Semaphore,
     reject_create: AtomicBool,
@@ -80,6 +92,8 @@ impl Backend {
             refs: Mutex::default(),
             physical,
             calls: Mutex::default(),
+            next_inventory: Mutex::default(),
+            deleted: Mutex::default(),
             entered: Semaphore::new(0),
             release: Semaphore::new(1),
             reject_create: AtomicBool::new(false),
@@ -162,6 +176,11 @@ impl Backend {
                     .cloned()
                     .collect::<Vec<_>>())
             } else {
+                let gate = self.next_inventory.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.send(()).unwrap();
+                    gate.release.await.unwrap();
+                }
                 json!(self
                     .refs
                     .lock()
@@ -189,6 +208,9 @@ impl Backend {
                 } else {
                     self.refs.lock().unwrap().remove(id);
                     self.physical.lock().unwrap().remove(id);
+                    if let Some(deleted) = self.deleted.lock().unwrap().take() {
+                        deleted.send(id.to_owned()).unwrap();
+                    }
                     code = StatusCode::NO_CONTENT;
                     Value::Null
                 }
@@ -2125,17 +2147,41 @@ async fn native_orphan_budget_progresses_past_a_failed_delete() {
 #[tokio::test]
 async fn native_orphan_waits_for_a_complete_authority_transfer() {
     use adx_protocol::control as pb;
+    const WATCHDOG: Duration = Duration::from_secs(10);
     let fixture = Fixture::new();
-    let driver = fixture.driver().await;
+    let driver = fixture
+        .driver_with_timeout(LaunchConfig::default().rpc_timeout)
+        .await;
     let node = authority::manager(Arc::new(driver));
     let mut authority = authority::Fixture::new().await;
-    authority.cycle(&node).await.unwrap();
+    let (entered, inventory) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    *fixture.backend.next_inventory.lock().unwrap() = Some(InventoryGate {
+        entered,
+        release: resume,
+    });
+    tokio::time::timeout(WATCHDOG, async {
+        tokio::join!(async { authority.cycle(&node).await.unwrap() }, async {
+            inventory.await.unwrap();
+            assert!(!node.accepting_allocations());
+            release.send(()).unwrap();
+        });
+    })
+    .await
+    .expect("startup did not finish the inventory handshake");
+    assert!(node.accepting_allocations());
+
     inject_native_orphan(&fixture, "conch", "adx-wait");
+    let (deleted, deletion) = oneshot::channel();
+    *fixture.backend.deleted.lock().unwrap() = Some(deleted);
+    let queued = node.reconciliation_stats().queued;
     *authority.authority.inspection_pages.lock().unwrap() = vec![pb::InspectNodeResponse {
         references_version: "0/1/1".into(),
         ..Default::default()
     }];
-    assert!(authority.cycle(&node).await.is_err());
+    let error = authority.cycle(&node).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DataLoss);
+    assert_eq!(node.reconciliation_stats().queued, queued);
     assert!(fixture
         .backend
         .refs
@@ -2151,10 +2197,16 @@ async fn native_orphan_waits_for_a_complete_authority_transfer() {
         .any(|(method, _, _)| method == "DELETE"));
     assert!(node.accepting_allocations());
     authority.authority.inspection_pages.lock().unwrap().clear();
-    for _ in 0..4 {
-        let _ = authority.cycle(&node).await;
-    }
+    // The sample reports an unknown execution even as the complete view authorizes cleanup.
+    let error = authority.cycle(&node).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    let id = tokio::time::timeout(WATCHDOG, deletion)
+        .await
+        .expect("native orphan deletion did not finish")
+        .unwrap();
+    assert_eq!(id, "adx-wait");
     assert!(fixture.backend.refs.lock().unwrap().is_empty());
+    assert!(fixture.native.physical.lock().unwrap().is_empty());
 }
 #[tokio::test]
 async fn native_orphan_collection_serializes_with_creation_of_the_same_backend_id() {
