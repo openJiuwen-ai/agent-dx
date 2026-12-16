@@ -164,8 +164,13 @@ async fn receive(
 ) -> Result<()> {
     loop {
         let event = subscription.recv().await?;
-        if let MetadataChange::Binding(scope) = &event {
-            activator.invalidate(scope).await;
+        match &event {
+            MetadataChange::Pool(key) => {
+                activator.state.wake_capacity_planner(key.clone());
+                continue;
+            }
+            MetadataChange::Binding(scope) => activator.invalidate(scope).await,
+            MetadataChange::Alias { .. } => {}
         }
         // A lagged reader must drop its cached baseline and recover all owned shards.
         tx.try_send(event)

@@ -17,11 +17,12 @@ mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
 pub use aliases::PoolIntent;
+mod service_admin;
 mod service_pool;
-mod waiting;
-mod session;
 mod service_scale;
+mod session;
 mod settings;
+mod waiting;
 pub use service_pool::{
     RuntimeDeletionRetention, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase,
 };
