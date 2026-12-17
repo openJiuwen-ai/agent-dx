@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for file in [
         "environment.proto",
         "environment_types.proto",
+        "access_control.proto",
         "snapshot.proto",
         "snapshot_preparation.proto",
         "volume.proto",
@@ -31,7 +32,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .skip_debug(".adx.control.v1.EnvironmentCompatibility")
         .skip_debug(".adx.control.v1.EnvdServiceConfig")
         .skip_debug(".adx.control.v1.SandboxRouteCompatibility")
-        .compile_protos(&[proto.join("environment.proto")], std::slice::from_ref(&proto))?;
+        .compile_protos(
+            &[
+                proto.join("environment.proto"),
+                proto.join("access_control.proto"),
+            ],
+            std::slice::from_ref(&proto),
+        )?;
     println!(
         "cargo:rerun-if-changed={}",
         proto.join("node.proto").display()

@@ -6,8 +6,8 @@ component=${1:?component}
 # regressions are listed explicitly below.
 case "$component" in
   platform)
-    packages=(adx-deployment adx-coordinator adxlet adx-core adx-checkpoint-storage adx-scheduling adx-protocol adx-discovery
-              adx-error adx-observability adx-process adx-transport)
+    packages=(adx-deployment adx-coordinator adxlet adx-core adx-credential-provider adx-checkpoint-storage adx-scheduling
+              adx-protocol adx-discovery adx-error adx-observability adx-process adx-transport)
     export RUST_TEST_THREADS=1
     export ADX_TEST_REDIS_SERVER="${ADX_TEST_REDIS_SERVER:-${ADX_REDIS_SERVER:-redis-server}}"
     export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/redis-component"

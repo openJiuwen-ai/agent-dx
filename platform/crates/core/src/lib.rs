@@ -1,6 +1,8 @@
 //! Environment, runtime, and resource contracts shared by the control plane.
 
+pub mod access_control;
 pub mod checkpoint;
+pub mod egress_ca;
 pub mod lifecycle;
 pub mod runtime_profile;
 pub mod snapshot_preparation;

@@ -69,6 +69,7 @@ agent-dx/
 │   ├── adxlet/                   # Rust 本机生命周期和后端/存储适配
 │   ├── crates/
 │   │   ├── core/                  # Environment、资源、恢复点、调度纯类型
+│   │   ├── credential-provider/   # 访问控制凭据提供方（mock）与租约缓存
 │   │   ├── protocol/              # gRPC 生成、转换与组件身份
 │   │   ├── discovery/             # Redis 服务地址发现
 │   │   └── scheduling/            # Filter / Score、快照与查询索引
