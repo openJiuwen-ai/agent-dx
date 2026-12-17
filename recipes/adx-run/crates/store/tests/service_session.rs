@@ -90,7 +90,6 @@ async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
         "operation_id": "enable",
         "service_pool": {
             "reserved_replicas":1, "max_replicas":1,
-            "target_cpu_percent":65, "target_memory_percent":70,
             "target_concurrency":8
         }
     }))

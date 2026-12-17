@@ -44,8 +44,6 @@ pub struct ServiceMember {
     pub running_requests: u32,
     pub sessions: u32,
     pub idle_since_ms: Option<u64>,
-    pub overloaded_until_ms: Option<u64>,
-    pub overload_since_ms: Option<u64>,
     pub created_ms: u64,
     pub ready_ms: Option<u64>,
 }
@@ -75,9 +73,8 @@ impl ServiceMember {
         &self,
         limit: u32,
         pinned: &std::collections::BTreeMap<&str, u32>,
-        now: u64,
     ) -> u32 {
-        if !self.ready_for_admission() || self.overloaded_until_ms.is_some_and(|t| t > now) {
+        if !self.ready_for_admission() {
             return 0;
         }
         limit.saturating_sub(self.running_requests).saturating_sub(
@@ -571,8 +568,6 @@ impl AgentState {
             running_requests: 0,
             sessions: 0,
             idle_since_ms: None,
-            overloaded_until_ms: None,
-            overload_since_ms: None,
             created_ms: self.store.time_ms().await?,
             ready_ms: None,
         };

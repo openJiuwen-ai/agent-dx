@@ -26,9 +26,9 @@ fn settings_are_validated_after_merging() {
     let defaults = PoolSettings::default();
     assert_eq!(defaults.scale_in_window_seconds, 60);
     assert!(defaults
-        .patch(&serde_json::json!({"scale_in_window_seconds":15}))
+        .patch(&serde_json::json!({"scale_in_window_seconds":0}))
         .unwrap_err()
-        .contains("15"));
+        .contains("0"));
     assert!(defaults
         .patch(&serde_json::json!({"reserved_replicas":1}))
         .is_err());
@@ -36,7 +36,7 @@ fn settings_are_validated_after_merging() {
         defaults
             .patch(&serde_json::json!({"scale_in_window_seconds":120}))
             .unwrap()
-            .sample_period_seconds,
-        10
+            .scale_in_window_seconds,
+        120
     );
 }

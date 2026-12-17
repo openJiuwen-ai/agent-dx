@@ -251,7 +251,6 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                     "versions":[{"version":"1", "weight":1}]},
                 "operation_id":"enable",
                 "service_pool": {"reserved_replicas":1, "max_replicas":1,
-                    "target_cpu_percent":65, "target_memory_percent":70,
                     "target_concurrency":8}
             })).unwrap();
             let alias = state.update_alias(&alias).await.unwrap();

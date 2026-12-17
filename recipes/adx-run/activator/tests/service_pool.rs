@@ -300,7 +300,7 @@ fn alias(name: &str, replicas: u32) -> AliasUpdate {
         "operation_id": "initial",
         "service_pool": {
             "reserved_replicas": replicas, "max_replicas": 3,
-            "target_cpu_percent": 65, "target_memory_percent": 70, "target_concurrency":8
+            "target_concurrency":8
         }
     }))
     .unwrap()

@@ -63,19 +63,7 @@ helm template adx-run recipes/adx-run/deploy/helm -f recipes/adx-run/deploy/helm
 
 ## 共享别名
 
-默认只配置 Activator 发现。显式设置 `run.shared_pool: {}` 即可为入口生成 `session_store`，复用 Run 的 Redis 地址、凭据和命名空间。需要资源采样时可使用以下配置。
-
-```yaml
-run:
-  shared_pool:
-    prometheus_url: https://prometheus.internal.example
-    prometheus_allow_plaintext: false
-    prometheus_token: false
-```
-
-Activator 自动管理已配置的共享别名。采样设置可选。共享池管理沿用模板发布的租户认证。启用 `prometheus_token` 时，在 `run.shared_pool.secret` 指定包含 `prometheus-token` 的 Secret。Prometheus URL 应使用 Activator 受信的 CA。共享池生命周期操作与模板、别名管理共用 Run Ingress。共享请求和别名指定成员请求均由准入收据计数。Prometheus 为资源保护提供样本，容量计算直接读取等待组和在途创建。调整采样与回收窗口见[运维配置](../../reference.md#自动扩缩容及运维配置)。
-
-使用明文 Prometheus 查询端时，将 `run.shared_pool.prometheus_url` 设为 HTTP origin，并显式设置 `run.shared_pool.prometheus_allow_plaintext: true`。此选项默认关闭。完整的无 TLS 部署同时需要把 Core、Run Ingress 和 Relay 按 [network 模式](../../../../docs/deployment/no-tls.md) 配置。
+默认只配置 Activator 发现。显式设置 `run.shared_pool: {}` 即可为入口生成 `session_store`，复用 Run 的 Redis 地址、凭据和命名空间。Activator 按共享池的等待会话和可用转发名额扩容，连续空闲后回收。调整回收窗口和冷却时间见[运维配置](../../reference.md#自动扩缩容及运维配置)。
 
 ## 存量 Binding 索引升级
 

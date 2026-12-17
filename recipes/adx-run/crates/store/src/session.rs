@@ -287,7 +287,7 @@ impl AgentState {
             let candidate = if pinned.is_some() || !turn {
                 directed.filter(|(_, _, m)| existing.is_none_or(|s| m.can_route(&s.mapping)))
             } else {
-                self.new_session_candidate(scope, &version, &pool, &queue, scan, now)
+                self.new_session_candidate(scope, &version, &pool, &queue, scan)
                     .await?
             };
             if candidate.is_none() && pinned.is_some() {
@@ -482,7 +482,6 @@ impl AgentState {
         pool: &PoolIntent,
         queue: &crate::waiting::Queue,
         scan: &mut AdmissionScan,
-        now: u64,
     ) -> Result<Option<(Key, Record, ServiceMember)>> {
         let key = (
             Index::service_members(&scope.tenant, &scope.template, &scope.alias),
@@ -537,7 +536,7 @@ impl AgentState {
                 if member.binding.template_ref.name() != version {
                     continue;
                 }
-                let free = member.free_slots(limit, &pinned, now);
+                let free = member.free_slots(limit, &pinned);
                 if free > best {
                     best = free;
                     candidate = Some((member.key()?, record, member));

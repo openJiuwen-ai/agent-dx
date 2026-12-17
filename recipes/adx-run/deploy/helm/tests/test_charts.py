@@ -47,7 +47,7 @@ def _render_core(mode="standalone"):
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
 
-def _render_run(extra=None):
+def _render_run(extra=None, *, shared=False):
     args = [
         "template",
         "adx-run",
@@ -55,6 +55,8 @@ def _render_run(extra=None):
         "--set",
         "images.run=example.invalid/adx-run:v1",
     ]
+    if shared:
+        args.extend(["--set-json", "run.shared_pool={}"])
     for item in extra or []:
         args.extend(["--set", item])
     result = _helm(args)
@@ -69,36 +71,15 @@ def _by_kind_name(docs):
 
 class AdxRunHelmChartTests(unittest.TestCase):
     def test_session_store_requires_explicit_pool_configuration(self):
-        for args in ([], ["run.shared_pool.prometheus_allow_plaintext=false"]):
-            docs = _render_run(args)
+        for shared in (False, True):
+            docs = _render_run(shared=shared)
             config = next(json.loads(doc["data"]["agent.json"]) for doc in docs
                           if doc["kind"] == "ConfigMap" and "agent.json" in doc["data"])
-            self.assertEqual("session_store" in config, bool(args))
-            if args:
+            self.assertEqual("session_store" in config, shared)
+            if shared:
                 discovery = config["activator"]["discovery"]
                 self.assertEqual(config["session_store"],
                                  {k: v for k, v in discovery.items() if k != "refresh_seconds"})
-
-    def test_shared_pool_prometheus_requires_explicit_plaintext(self):
-        docs = _render_run([
-            "core.internal_security=network",
-            "run.shared_pool.prometheus_url=http://adx-prometheus:9090",
-            "run.shared_pool.prometheus_allow_plaintext=true",
-        ])
-        config = next(
-            doc["data"]["activator.json"]
-            for doc in docs
-            if doc["kind"] == "ConfigMap" and "activator.json" in doc["data"]
-        )
-        metrics = json.loads(config)["service_metrics"]
-        self.assertEqual(metrics["url"], "http://adx-prometheus:9090")
-        self.assertTrue(metrics["allow_plaintext"])
-
-        with self.assertRaisesRegex(AssertionError, "prometheus_allow_plaintext=true"):
-            _render_run([
-                "core.internal_security=network",
-                "run.shared_pool.prometheus_url=http://adx-prometheus:9090",
-            ])
 
     def test_run_ingress_mounts_configured_certificate_keys(self):
         objects = _render_run(extra=[

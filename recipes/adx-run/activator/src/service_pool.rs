@@ -1,5 +1,4 @@
 //! Reconcile persisted alias pool members through the public Environment API.
-pub mod metrics;
 use super::*;
 use adx_agent_store::{PoolIntent, ServiceMember, ServiceMemberPhase};
 use std::collections::BTreeMap;
@@ -9,11 +8,12 @@ type PoolKey = [String; 3];
 const BATCH_SIZE: usize = 32;
 
 impl Activator {
-    pub fn start_service_pools(self: &Arc<Self>, metrics: Option<metrics::PrometheusSource>) {
+    pub fn start_service_pools(self: &Arc<Self>) {
         let service = Arc::downgrade(self);
         let mut events = self.state.pool_changes();
         let (wake, mut reconcile) = mpsc::channel::<PoolKey>(1024);
         tokio::spawn(async move {
+            let mut next_alert = Instant::now();
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -22,7 +22,17 @@ impl Activator {
                 let Some(service) = service.upgrade() else {
                     break;
                 };
-                if let Err(error) = service.reconcile_pools(key).await {
+                let mut cutoff = None;
+                if key.is_none() && Instant::now() >= next_alert {
+                    next_alert = Instant::now() + Duration::from_secs(10);
+                    if let (Ok(settings), Ok(now)) = tokio::join!(
+                        service.state.effective_pool_settings(),
+                        service.state.service_time_ms()
+                    ) {
+                        cutoff = now.checked_sub(u64::from(settings.drain_alert_seconds) * 1000);
+                    }
+                }
+                if let Err(error) = service.reconcile_pools(key, cutoff).await {
                     tracing::warn!(%error,"Service pool reconciliation incomplete");
                 }
             }
@@ -61,37 +71,6 @@ impl Activator {
                 }
             }
         });
-        let service = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut previous = std::collections::BTreeMap::new();
-            let mut last_period = None;
-            loop {
-                let Some(service) = service.upgrade() else {
-                    break;
-                };
-                let period = match service.state.effective_pool_settings().await {
-                    Ok(settings) => {
-                        if last_period.replace(settings.sample_period_seconds)
-                            != Some(settings.sample_period_seconds)
-                        {
-                            previous.clear();
-                        }
-                        if let Err(error) = service
-                            .sample_service_capacity(metrics.as_ref(), &mut previous, &settings)
-                            .await
-                        {
-                            tracing::warn!(%error,"Service resource sampling failed");
-                        }
-                        settings.sample_period_seconds
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error,"Settings unavailable");
-                        1
-                    }
-                };
-                tokio::time::sleep(Duration::from_secs(u64::from(period))).await;
-            }
-        });
     }
     async fn plan_capacity(
         &self,
@@ -111,11 +90,11 @@ impl Activator {
         .await
     }
     pub async fn reconcile_service_pools(&self) -> Result<()> {
-        self.reconcile_pools(None).await
+        self.reconcile_pools(None, None).await
     }
-    async fn reconcile_pools(&self, scope: Option<PoolKey>) -> Result<()> {
+    async fn reconcile_pools(&self, scope: Option<PoolKey>, cutoff: Option<u64>) -> Result<()> {
         self.visit_pools(scope, |pool| async move {
-            self.reconcile_service_pool(&pool).await
+            self.reconcile_service_pool(&pool, cutoff).await
         })
         .await
     }
@@ -149,7 +128,7 @@ impl Activator {
         }
     }
 
-    async fn reconcile_service_pool(&self, pool: &PoolIntent) -> Result<()> {
+    async fn reconcile_service_pool(&self, pool: &PoolIntent, cutoff: Option<u64>) -> Result<()> {
         let mut members = self.state.observed_members(pool).await?;
         let drain_order = |member: &ServiceMember| {
             (
@@ -165,6 +144,18 @@ impl Activator {
         });
         let mut live = Vec::with_capacity(members.len());
         for member in members {
+            if member
+                .drain_started_unix_ms
+                .zip(cutoff)
+                .is_some_and(|(since, limit)| since <= limit)
+            {
+                tracing::warn!(
+                    tenant = %pool.config.tenant, template = %pool.config.template, alias = %pool.config.alias,
+                    member = %member.binding.binding_id, phase = ?member.phase,
+                    in_flight = member.running_requests, sessions = member.sessions,
+                    "Service member drain exceeded its observation threshold"
+                );
+            }
             let version = member.binding.template_ref.name();
             let target = pool.target_by_version.get(version).copied().unwrap_or(0);
             let active = pool.active_members(version);

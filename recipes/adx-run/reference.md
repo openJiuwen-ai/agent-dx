@@ -28,7 +28,7 @@ HTTP 和 WebSocket 入口与 Agent v2 管理端点共用监听地址和租户鉴
 
 Run Ingress 直接在共享 Redis 中检查会话归属、请求身份、排队顺序和成员容量，并原子提交绑定与并发名额。请求体保留在收到请求的 Ingress。转发前核对路由、运行代次和收据，长连接续租和结束结算也由该入口提交。共享请求要求显式配置 `session_store`，部署假定 Redis 中的元数据可用且连续。
 
-Activator 负责创建、回收、资源采样和故障查证。它暂时不可用时，已就绪且路由有效的成员仍可接收共享请求，前提是鉴权、Redis 和数据面可用。新增容量和故障改投需等待控制面恢复，等待期限照常生效。
+Activator 负责创建、回收和故障查证。它暂时不可用时，已就绪且路由有效的成员仍可接收共享请求，前提是鉴权、Redis 和数据面可用。新增容量和故障改投需等待控制面恢复，等待期限照常生效。
 
 HTTP 或 WebSocket 请求访问已开启共享池的别名并携带一个 `sessionId` 时，走共享池准入。同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并将会话置为 `closing`。每次成功准入更新有效 TTL。正数 TTL 从最后一项活动确认结束后开始计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
 
@@ -85,15 +85,13 @@ Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{
   "service_pool": {
     "reserved_replicas": 2,
     "max_replicas": 8,
-    "target_cpu_percent": 65,
-    "target_memory_percent": 70,
     "target_concurrency": 6,
     "admission_wait_timeout_ms": 15000
   }
 }
 ```
 
-`reserved_replicas` 是全池保底，可为零。各版本按权重分配预留，余量按小数余数从大到小补齐，平局按数字版本升序。`max_replicas` 限制跨版本可服务实例数。创建中和仍能服务原会话的排空成员预占名额，已隔离且排空、仅待清理的成员不占名额。`target_concurrency` 限制单实例转发并发。准入时预留一个名额，HTTP 流、SSE 或 WebSocket 转发结束后归还。在线调低不会中断存量转发。CPU 和内存阈值均为 1 至 100，用于限制新会话和提示持续过载。
+`reserved_replicas` 是全池保底，可为零。各版本按权重分配预留，余量按小数余数从大到小补齐，平局按数字版本升序。`max_replicas` 限制跨版本可服务实例数。创建中和仍能服务原会话的排空成员预占名额，已隔离且排空、仅待清理的成员不占名额。`target_concurrency` 限制单实例转发并发。准入时预留一个名额，HTTP 流、SSE 或 WebSocket 转发结束后归还。在线调低不会中断存量转发。
 
 ### 自动扩缩容及运维配置
 
@@ -107,9 +105,7 @@ Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{
 
 | 字段 | 默认值（秒） | 作用 |
 | --- | ---: | --- |
-| `sample_period_seconds` | 10 | 资源采样周期，正数 |
-| `scale_out_window_seconds` | 20 | 持续过载观察，至少两个采样周期 |
-| `scale_in_window_seconds` | 60 | 成员连续空闲时间，至少为过载观察窗口，两窗口均须为采样周期的整数倍 |
+| `scale_in_window_seconds` | 60 | 成员连续空闲时间，正数 |
 | `scale_out_cooldown_seconds` | 0 | 流量扩容冷却 |
 | `scale_in_cooldown_seconds` | 0 | 自动缩容冷却 |
 | `drain_alert_seconds` | 60 | 排空告警阈值，正数 |

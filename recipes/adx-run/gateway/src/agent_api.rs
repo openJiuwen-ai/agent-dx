@@ -309,7 +309,8 @@ impl AgentApi {
                 return Err(Error::NotFound);
             };
             let bytes = read_body(body).await?;
-            let input:AliasInput=serde_json::from_slice(&bytes).map_err(|e| Error::Invalid(format!("invalid alias or service_pool field, check the six business fields and remove unknown fields: {e}")))?;
+            let input: AliasInput = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::Invalid(format!("invalid alias or service_pool: {e}")))?;
             let request = adx_agent_core::activator::AliasUpdate {
                 rules_omitted: input.rules.is_none(),
                 config: adx_agent_core::alias::AliasConfig {

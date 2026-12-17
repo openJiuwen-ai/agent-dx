@@ -2072,7 +2072,6 @@ async fn shared_pool(
         "operation_id":"enable",
         "service_pool":{
             "reserved_replicas":members,"max_replicas":members,
-            "target_cpu_percent":80,"target_memory_percent":80,
             "target_concurrency":concurrency
         }
     }))

@@ -16,7 +16,6 @@ fn request(alias: &str, operation_id: &str) -> serde_json::Value {
         "operation_id": operation_id,
         "service_pool": {
             "reserved_replicas":2, "max_replicas":8,
-            "target_cpu_percent":65, "target_memory_percent":70,
             "target_concurrency":8,
             "admission_wait_timeout_ms":1000
         }

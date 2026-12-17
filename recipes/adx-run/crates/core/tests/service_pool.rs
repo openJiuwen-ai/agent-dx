@@ -4,7 +4,6 @@ use serde_json::json;
 fn policy() -> ServicePoolPolicy {
     serde_json::from_value(json!({
         "reserved_replicas": 5, "max_replicas": 8,
-        "target_cpu_percent":65, "target_memory_percent":70,
         "target_concurrency":6
     }))
     .unwrap()

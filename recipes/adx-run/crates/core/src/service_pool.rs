@@ -8,8 +8,6 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 pub struct ServicePoolPolicy {
     pub reserved_replicas: u32,
     pub max_replicas: u32,
-    pub target_cpu_percent: u8,
-    pub target_memory_percent: u8,
     pub target_concurrency: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_timeout_ms: Option<NonZeroU32>,
@@ -33,11 +31,6 @@ impl ServicePoolPolicy {
     /// Rejects invalid capacity, metric and sampling combinations.
     pub fn validate(&self, versions: &[VersionWeight]) -> ValidationResult {
         self.floor(versions)?;
-        if !(1..=100).contains(&self.target_cpu_percent)
-            || !(1..=100).contains(&self.target_memory_percent)
-        {
-            return Err("service pool utilization targets must be between 1 and 100".into());
-        }
         if self.target_concurrency == 0 {
             return Err("service_pool.target_concurrency must be positive".into());
         }
@@ -123,8 +116,6 @@ impl Capacity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PoolSettings {
-    pub sample_period_seconds: u32,
-    pub scale_out_window_seconds: u32,
     pub scale_in_window_seconds: u32,
     pub scale_out_cooldown_seconds: u32,
     pub scale_in_cooldown_seconds: u32,
@@ -133,8 +124,6 @@ pub struct PoolSettings {
 impl Default for PoolSettings {
     fn default() -> Self {
         Self {
-            sample_period_seconds: 10,
-            scale_out_window_seconds: 20,
             scale_in_window_seconds: 60,
             scale_out_cooldown_seconds: 0,
             scale_in_cooldown_seconds: 0,
@@ -155,8 +144,6 @@ impl PoolSettings {
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| format!("changes.{k}={v} must be an unsigned 32-bit integer"))?;
             match k.as_str() {
-                "sample_period_seconds" => next.sample_period_seconds = n,
-                "scale_out_window_seconds" => next.scale_out_window_seconds = n,
                 "scale_in_window_seconds" => next.scale_in_window_seconds = n,
                 "scale_out_cooldown_seconds" => next.scale_out_cooldown_seconds = n,
                 "scale_in_cooldown_seconds" => next.scale_in_cooldown_seconds = n,
@@ -164,16 +151,8 @@ impl PoolSettings {
                 _ => return Err(format!("unknown changes.{k}, remove this field")),
             }
         }
-        let p = next.sample_period_seconds;
-        let out = next.scale_out_window_seconds;
-        let inward = next.scale_in_window_seconds;
-        if p == 0
-            || out / p < 2
-            || !out.is_multiple_of(p)
-            || inward < out
-            || !inward.is_multiple_of(p)
-        {
-            return Err(format!("sample_period_seconds={p} must be positive, scale_out_window_seconds={out} must be at least two periods, scale_in_window_seconds={inward} must be at least the outer window, both must be multiples of the period"));
+        if next.scale_in_window_seconds == 0 {
+            return Err("scale_in_window_seconds=0 must be positive".into());
         }
         if next.drain_alert_seconds == 0 {
             return Err("drain_alert_seconds=0 must be positive".into());

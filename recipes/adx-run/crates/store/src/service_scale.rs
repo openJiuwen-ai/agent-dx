@@ -1,8 +1,7 @@
 //! Capacity is planned from live waiting groups, never from historical rejections.
 use crate::{
     state::{check, put},
-    AgentState, Error, Key, PoolIntent, Result, Revision, ServiceMember,
-    ServiceMemberPhase as Phase, Transaction,
+    AgentState, Error, Key, PoolIntent, Result, Revision, ServiceMemberPhase as Phase, Transaction,
 };
 use adx_agent_core::service_pool::Capacity;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,44 +10,6 @@ fn task_count(count: usize) -> Result<u32> {
     u32::try_from(count).map_err(|_| Error::Corrupt("too many pending creates".into()))
 }
 impl AgentState {
-    pub async fn observe_overload(
-        &self,
-        saved: &ServiceMember,
-        settings: &adx_agent_core::service_pool::PoolSettings,
-        high: bool,
-    ) -> Result<bool> {
-        let key = saved.key()?;
-        let Some((row, mut m)) = self.load::<ServiceMember>(&key).await? else {
-            return Ok(false);
-        };
-        if m.runtime_id != saved.runtime_id || m.phase != Phase::Ready {
-            return Ok(false);
-        }
-        let now = self.store.time_ms().await?;
-        if high {
-            if m.overloaded_until_ms.is_none_or(|t| t <= now) {
-                m.overload_since_ms = Some(now);
-            }
-            m.overloaded_until_ms =
-                Some(now.saturating_add(u64::from(settings.sample_period_seconds) * 2000));
-            m.idle_since_ms = None;
-        } else if m.overloaded_until_ms.take().is_none() {
-            return Ok(false);
-        } else {
-            m.overload_since_ms = None;
-        }
-        let alert = m.overload_since_ms.is_some_and(|start| {
-            now.saturating_sub(start) >= u64::from(settings.scale_out_window_seconds) * 1000
-        });
-        Ok(self
-            .store
-            .commit(&Transaction::new(
-                vec![check(&key, &row)],
-                vec![put(&key, &m)?],
-            )?)
-            .await?
-            && alert)
-    }
     /// Commit against the exact policy, waiting queue, operator revision and member snapshot.
     /// A failed fence leaves the demand pending for the next reconciliation.
     pub async fn plan_service_capacity(&self, saved: &PoolIntent) -> Result<bool> {
@@ -139,9 +100,7 @@ impl AgentState {
             }
             if m.ready_for_admission() {
                 cap.ready += 1;
-                cap.free = cap
-                    .free
-                    .saturating_add(m.free_slots(concurrency, &bound, now));
+                cap.free = cap.free.saturating_add(m.free_slots(concurrency, &bound));
             } else if m.phase == Phase::Starting
                 || (m.phase == Phase::Unknown && m.ready_ms.is_none() && !m.fenced)
             {
@@ -253,8 +212,7 @@ impl AgentState {
                 && m.sessions == 0
                 && m.running_requests == 0
                 && !bound.contains_key(m.binding.binding_id.as_str())
-                && cap.queued == 0
-                && m.overloaded_until_ms.is_none_or(|t| t <= now);
+                && cap.queued == 0;
             let before = m.idle_since_ms;
             m.idle_since_ms = idle.then_some(before.unwrap_or(now));
             let eligible = m.idle_since_ms.is_some_and(|start| {
