@@ -51,15 +51,15 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     let snapshot = one.unwrap();
     assert_eq!(snapshot.revision, two.unwrap().revision);
     let pool = read_pool(&b, "prod").await;
-    assert_eq!(pool.target_by_version, [("1".into(), 2)].into());
+    let saved = serde_json::to_value(&pool).unwrap();
+    assert_eq!(saved["target"], 2);
+    assert!(saved["control"]["pending_creates"].is_array());
+    assert_eq!(saved["control"]["capacity"]["pending"], 0);
     assert_eq!(pool.policy.admission_wait_ms(), 1000);
     let mut beta = request("beta", "op1");
     beta["service_pool"]["reserved_replicas"] = json!(1);
     update_alias(&b, beta).await.unwrap();
-    assert_eq!(
-        read_pool(&a, "beta").await.target_by_version,
-        [("1".into(), 1)].into()
-    );
+    assert_eq!(read_pool(&a, "beta").await.target, 1);
     let mut weight_only = initial.clone();
     weight_only.as_object_mut().unwrap().remove("service_pool");
     weight_only["expected_revision"] = json!(snapshot.revision);
@@ -227,7 +227,7 @@ async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity
     );
     a.plan_service_capacity(&scaled).await.unwrap();
     let manual = read_pool(&a, "prod").await;
-    assert_eq!(manual.target_by_version, [("1".into(), 4)].into());
+    assert_eq!(manual.target, 4);
     let mut stale = cmd.clone();
     stale.operation_id = "stale".into();
     stale.target = None;

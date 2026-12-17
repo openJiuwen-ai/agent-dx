@@ -20,7 +20,8 @@ pub struct PoolIntent {
     #[serde(default)]
     pub control: adx_agent_core::service_pool::ScaleControl,
     pub policy: ServicePoolPolicy,
-    pub target_by_version: std::collections::BTreeMap<String, u32>,
+    pub version: String,
+    pub target: u32,
     #[serde(default)]
     pub allocated_by_version: std::collections::BTreeMap<String, u32>,
     #[serde(default)]
@@ -28,6 +29,26 @@ pub struct PoolIntent {
 }
 
 impl PoolIntent {
+    pub(crate) fn reset_targets(&mut self) -> Result<()> {
+        if self
+            .control
+            .manual_target
+            .is_some_and(|n| n > self.policy.max_replicas || n < self.policy.reserved_replicas)
+        {
+            return Err(Error::Invalid(
+                "manual target must be between reserved_replicas and max_replicas".into(),
+            ));
+        }
+        self.control.capacity = Default::default();
+        self.control.pending_creates.clear();
+        self.target = self.control.manual_target.unwrap_or_else(|| {
+            self.policy
+                .reserved_replicas
+                .max(self.active_members(&self.version))
+        });
+        Ok(())
+    }
+
     pub fn active_members(&self, version: &str) -> u32 {
         self.allocated_by_version
             .get(version)
@@ -41,46 +62,22 @@ impl PoolIntent {
             )
     }
 
-    pub(crate) fn reset_targets(&mut self) -> Result<()> {
-        self.control.capacity.clear();
-        self.control.pending_creates.clear();
-        if self
-            .control
-            .manual_target
-            .is_some_and(|n| n > self.policy.max_replicas || n < self.policy.reserved_replicas)
-        {
-            return Err(Error::Invalid(
-                "manual target must be between reserved_replicas and max_replicas".into(),
-            ));
+    pub fn target_for(&self, version: &str) -> u32 {
+        if version == self.version {
+            self.target
+        } else {
+            0
         }
-        let v = ServicePoolPolicy::active_version(&self.config.versions).map_err(Error::Invalid)?;
-        if self.config.rules.iter().any(|rule| rule.version != v) {
-            return Err(Error::Invalid(
-                "shared service rule targets an inactive version".into(),
-            ));
-        }
-        self.target_by_version = [(
-            v.to_owned(),
-            self.control
-                .manual_target
-                .unwrap_or_else(|| self.policy.reserved_replicas.max(self.active_members(v))),
-        )]
-        .into();
-        Ok(())
     }
-
-    pub fn committed_slots(&self) -> u64 {
+    pub(crate) fn allocated(&self) -> u64 {
         self.allocated_by_version
             .values()
             .copied()
             .map(u64::from)
-            .sum::<u64>()
-            + self
-                .control
-                .pending_creates
-                .values()
-                .map(|ids| ids.len() as u64)
-                .sum::<u64>()
+            .sum()
+    }
+    pub fn committed_slots(&self) -> u64 {
+        self.allocated() + self.control.pending_creates.len() as u64
     }
 }
 
@@ -224,12 +221,20 @@ impl AgentState {
         let mut checks = vec![Check { key, expected }];
         let mut writes = vec![value];
         if let Some(policy) = effective {
+            let version =
+                ServicePoolPolicy::active_version(&config.versions).map_err(Error::Invalid)?;
+            if config.rules.iter().any(|rule| rule.version != version) {
+                return Err(Error::Invalid(
+                    "shared service rule targets an inactive version".into(),
+                ));
+            }
             let (control, draining_by_version, allocated_by_version) = saved_pool
                 .map(|p| (p.control, p.draining_by_version, p.allocated_by_version))
                 .unwrap_or_default();
             let mut intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
-                target_by_version: Default::default(),
+                version: version.to_owned(),
+                target: policy.reserved_replicas,
                 control,
                 config: config.clone(),
                 draining_by_version,

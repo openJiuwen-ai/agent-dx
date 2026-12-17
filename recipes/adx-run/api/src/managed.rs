@@ -31,7 +31,7 @@ impl ManagedService {
     pub async fn query_service_pool(
         &self,
         ctx: &RequestContext,
-        request: &service_pool::PoolQuery,
+        request: &activator::AliasRequest,
     ) -> Result<serde_json::Value> {
         self.control
             .request(ctx, "pools/query", request, false, None)
