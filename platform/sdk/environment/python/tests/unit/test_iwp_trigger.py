@@ -299,5 +299,69 @@ class TriggerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("blocked_throughput", snap)
 
 
+class PolicyValidationTests(unittest.TestCase):
+    """Construction is the trust boundary for the policy knobs."""
+
+    def test_negative_threshold_is_rejected(self):
+        for bad in (-1, -0.001):
+            with self.assertRaises(ValueError):
+                InferenceWaitPolicy(threshold_seconds=bad)
+
+    def test_non_finite_threshold_is_rejected(self):
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                InferenceWaitPolicy(threshold_seconds=bad)
+
+    def test_non_numeric_threshold_is_rejected(self):
+        for bad in (True, "5", None):
+            with self.assertRaises(ValueError):
+                InferenceWaitPolicy(threshold_seconds=bad)
+
+    def test_zero_and_small_positive_thresholds_are_valid(self):
+        # 0 is the deliberate always-eligible smoke value; 0.001 the
+        # sub-timer-resolution value that must behave like 0.
+        for good in (0, 0.0, 0.001, 0.2, 1800, 1800.0):
+            InferenceWaitPolicy(threshold_seconds=good)
+
+
+class SubMillisecondThresholdTests(unittest.IsolatedAsyncioTestCase):
+    """A tiny positive threshold behaves like zero: eligibility on the
+    first evaluation, no timer-resolution weirdness."""
+
+    async def asyncSetUp(self):
+        self.loop = asyncio.get_running_loop()
+        self.tracker = EnvInflightState()
+        self.registry = ParkingRegistry()
+        self.pauses = []
+
+    def _make_trigger(self, threshold):
+        trigger = InferenceWaitTrigger(
+            env_id="tiny",
+            inflight=self.tracker,
+            parking=self.registry,
+            pause_callable=lambda: self.pauses.append("p"),
+            loop=self.loop,
+            policy=InferenceWaitPolicy(threshold_seconds=threshold),
+        )
+        self.tracker.set_event_handler(trigger.on_inflight_event)
+        return trigger
+
+    async def test_sub_millisecond_threshold_eligible_immediately(self):
+        trigger = self._make_trigger(threshold=0.001)
+        self.tracker.register_inference("r1")  # event -> evaluation
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.pauses), 1)
+        snap = trigger.metrics.snapshot()
+        self.assertEqual(snap.get("blocked_age", 0), 0)
+
+    async def test_age_timer_arms_for_small_threshold(self):
+        # The arming path (oldest + threshold - now) must clamp to 0
+        # and fire, not cancel or overflow.
+        self._make_trigger(threshold=0.001)
+        self.tracker.register_inference("r1")
+        await asyncio.sleep(0.3)
+        self.assertEqual(len(self.pauses), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

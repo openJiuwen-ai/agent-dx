@@ -77,6 +77,19 @@ class InferenceWaitPolicy:
     rescue_window_seconds: float = 300.0
 
     def __post_init__(self) -> None:
+        # The age threshold is a duration, not a signed quantity: a
+        # negative value (or NaN/inf) would silently satisfy the age
+        # condition on every evaluation — pause-before-registration for
+        # every inference.  Reject at the trust boundary (construction).
+        threshold = self.threshold_seconds
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise ValueError(
+                "threshold_seconds must be a non-negative number of seconds"
+            )
+        if not (threshold >= 0) or threshold != threshold or threshold == float("inf"):
+            raise ValueError(
+                "threshold_seconds must be a finite, non-negative number of seconds"
+            )
         # Lazy shared throttle state (excluded from dataclass semantics —
         # not a field): built on first use, guarded because triggers are
         # constructed on their TunnelClient threads.
