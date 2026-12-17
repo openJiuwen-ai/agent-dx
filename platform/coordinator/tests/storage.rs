@@ -9,6 +9,8 @@ mod claims;
 mod common;
 #[path = "storage/counter_compaction.rs"]
 mod counter_compaction;
+#[path = "storage/discovery.rs"]
+mod discovery;
 #[path = "storage/dormancy.rs"]
 mod dormancy;
 #[path = "storage/lease.rs"]

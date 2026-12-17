@@ -117,19 +117,13 @@ async fn members(connection: &mut MultiplexedConnection) {
     assert_eq!(actual, (0..COUNT).map(id).collect::<Vec<_>>());
 }
 
-// Advertisement follows expire_nodes in the real maintenance loop. Two new
-// advertisement commands witness two completed expiry passes without sleeps.
-fn advertisements(proxy: &redis_proxy::Proxy) -> usize {
-    proxy
-        .gate
-        .mutations
-        .lock()
+// Idle maintenance need not write to Redis. Only the event emitted after
+// both expiry and retirement succeed witnesses a completed pass.
+fn completed_passes(log: &std::path::Path) -> usize {
+    std::fs::read_to_string(log)
         .unwrap()
-        .iter()
-        .filter(|args| {
-            args.iter()
-                .any(|arg| arg == b"adx:{kill-300}:coordinator:v1")
-        })
+        .lines()
+        .filter(|line| line.contains("node maintenance pass completed"))
         .count()
 }
 
@@ -262,7 +256,8 @@ async fn coordinator_sigkill_after_128_resumes_remaining_172_without_double_rele
         authority(&store, FIRST).await.environments,
         before_kill.environments
     );
-    let mut second = spawn_coordinator(&path, &evidence.join("coordinator-after-restart.log"));
+    let restart_log = evidence.join("coordinator-after-restart.log");
+    let mut second = spawn_coordinator(&path, &restart_log);
     let second_pid = second.id().unwrap();
     assert_ne!(first_pid, second_pid);
     let restored_metrics = wait_metrics(&mut second, monitoring, |text| {
@@ -301,15 +296,15 @@ async fn coordinator_sigkill_after_128_resumes_remaining_172_without_double_rele
         serde_json::to_vec_pretty(&complete.environments).unwrap(),
     )
     .unwrap();
-    let passes = advertisements(&proxy);
+    let passes = completed_passes(&restart_log);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while advertisements(&proxy) < passes + 2 {
+        while completed_passes(&restart_log) < passes + 2 {
             assert!(second.try_wait().unwrap().is_none());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("two more actual maintenance passes completed");
+    .expect("expected two further successful node expiry and retirement passes");
     assert_eq!(
         authority(&store, COUNT).await.environments,
         complete.environments
