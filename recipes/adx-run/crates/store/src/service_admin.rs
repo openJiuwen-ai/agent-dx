@@ -101,7 +101,7 @@ impl AgentState {
                 let Some((_, receipt)) = self.load::<Receipt>(&key).await? else {
                     return Ok(None);
                 };
-                json!({ "admission_id": receipt.admission_id, "request_id": request_id, "phase": receipt.phase,
+                json!({ "admission_id": receipt.admission_id, "request_id": request_id, "phase": receipt.phase,"attempt":receipt.attempt,"unsent":receipt.unsent,
                     "mapping_revision": receipt.mapping.revision, "updated_unix_ms": receipt.updated_unix_ms })
             }
         };

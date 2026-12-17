@@ -187,6 +187,7 @@ fn call(id: &str, session: &str, ttl: Option<u32>) -> AdmissionRequest {
             port: None,
         },
         ttl_seconds: ttl,
+        retry_of: None,
         metadata_digest: None,
     }
 }
@@ -577,7 +578,7 @@ async fn missing_environment_recovers_service_without_claiming_cleanup() {
     assert_eq!(status["in_flight"], 0);
     assert!(
         matches!(state.try_admit_service(&input,deadline).await.unwrap(),
-        Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect)
+        Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect && !saved.unsent)
     );
     let next = reserve(&state, &call("next", "one", None), deadline).await;
     assert_eq!(next.mapping.environment_id, new.environment_id);

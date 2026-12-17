@@ -152,9 +152,29 @@ impl AgentState {
         for _ in 0..limits::CAS_ATTEMPTS {
             scan.more = false;
             let deadline = wait_cutoff.unwrap_or(deadline);
-            if let Some(row) = self.store.get(&receipt_key).await? {
-                return Ok(Admission::Duplicate(checked_receipt(request, &row)?));
-            }
+            let (receipt_check, attempt) = match self.store.get(&receipt_key).await? {
+                Some(row) => {
+                    let prior = checked_receipt(request, &row)?;
+                    if request.retry_of.as_deref() != Some(&prior.admission_id)
+                        || prior.request.owner != request.owner
+                        || !prior.unsent
+                        || prior.phase != ReceiptPhase::Completed
+                    {
+                        return Ok(Admission::Duplicate(prior));
+                    }
+                    (
+                        check(&receipt_key, &row),
+                        prior
+                            .attempt
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Conflict("attempt overflow".into()))?,
+                    )
+                }
+                None if request.retry_of.is_some() => {
+                    return Err(Error::Conflict("prior attempt missing".into()))
+                }
+                None => (missing(&receipt_key), 1),
+            };
             let (pool_record, pool) = self
                 .load::<PoolIntent>(&pool_key)
                 .await?
@@ -201,7 +221,7 @@ impl AgentState {
             let queue_key = queue_check.key.clone();
             let mut checks = vec![
                 check(&pool_key, &pool_record),
-                missing(&receipt_key),
+                receipt_check,
                 session_check,
                 queue_check,
             ];
@@ -327,6 +347,8 @@ impl AgentState {
             increment(&mut session.in_flight)?;
             increment(&mut member.running_requests)?;
             let receipt = Receipt {
+                attempt,
+                unsent: false,
                 admission_id: uuid::Uuid::new_v4().to_string(),
                 request: request.clone(),
                 mapping: session.mapping.clone(),
@@ -382,6 +404,39 @@ impl AgentState {
             }
         }
         Err(Error::Conflict("service admission contention".into()))
+    }
+
+    /// The caller still owns the unconsumed HTTP request. Never infer that
+    /// Forwarding or Suspect receipts are safe to repeat from teardown alone.
+    pub async fn prepare_unsent_retry(&self, request: &AdmissionRequest) -> Result<()> {
+        let Some(previous) = self
+            .read_service_receipt(request, &receipt_key(&request.scope, &request.request_id)?)
+            .await?
+        else {
+            return Err(Error::Conflict("attempt missing".into()));
+        };
+        if previous.request.owner != request.owner
+            || request.retry_of.as_deref() != Some(&previous.admission_id)
+        {
+            return Err(Error::Conflict("attempt owner changed".into()));
+        }
+        if previous.phase == ReceiptPhase::Reserved {
+            let member = self
+                .service_member_by_environment(
+                    &request.scope.tenant,
+                    &previous.mapping.environment_id,
+                )
+                .await?;
+            if member.as_ref().is_some_and(|m| {
+                m.fenced
+                    && m.generation == previous.mapping.binding_generation
+                    && m.runtime_id.as_deref() == Some(&previous.mapping.runtime_id)
+            }) {
+                self.complete_service_request(request, &previous.admission_id)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn has_service_receipt(&self, r: &AdmissionRequest) -> Result<bool> {
@@ -821,6 +876,7 @@ impl AgentState {
             decrement(&mut session.in_flight)?;
             session.last_activity_unix_ms = now;
             receipt.updated_unix_ms = now;
+            receipt.unsent = receipt.phase == ReceiptPhase::Reserved && member.fenced;
             receipt.phase = if receipt.phase == ReceiptPhase::Suspect
                 || (settlement != Settlement::Complete && receipt.phase == ReceiptPhase::Forwarding)
             {

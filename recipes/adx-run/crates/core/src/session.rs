@@ -40,6 +40,8 @@ pub struct AdmissionRequest {
     pub service: ServiceSelector,
     pub ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_digest: Option<String>,
 }
 
@@ -103,6 +105,8 @@ pub enum ReceiptPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
+    pub attempt: u32,
+    pub unsent: bool,
     pub admission_id: String,
     pub request: AdmissionRequest,
     pub mapping: SessionMapping,

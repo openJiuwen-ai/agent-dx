@@ -210,6 +210,9 @@ impl AgentState {
         progress: &RequestProgress,
     ) -> adx_agent_core::error::Result<Receipt> {
         request.validate().map_err(AdmissionError::Invalid)?;
+        if request.retry_of.is_some() {
+            self.prepare_unsent_retry(request).await?;
+        }
         let mut wait_deadline = None;
         let mut scan = crate::session::AdmissionScan::default();
         let mut cancellation = CancelWait {
@@ -229,6 +232,13 @@ impl AgentState {
                 }
                 Admission::QueueFull => return Err(AdmissionError::AdmissionQueueFull),
                 Admission::Duplicate(receipt) => {
+                    if request.retry_of.as_deref() == Some(receipt.admission_id.as_str())
+                        && receipt.phase == adx_agent_core::session::ReceiptPhase::Reserved
+                    {
+                        return Err(AdmissionError::NotReady(
+                            "waiting for old runtime evidence".into(),
+                        ));
+                    }
                     return Err(AdmissionError::Conflict(format!(
                         "request already has an admission receipt in phase {:?}",
                         receipt.phase
