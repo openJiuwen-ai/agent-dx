@@ -746,6 +746,102 @@ async fn failover_requires_isolation_and_settlement() {
 }
 
 #[tokio::test]
+async fn concurrent_and_resource_deficits_do_not_stack_or_survive_policy_removal() {
+    let (state, clock) = timed_pool(100_000).await;
+    let mut pool = read_pool(&state, "prod").await;
+    pool.policy.max_replicas = 5;
+    pool.policy.resource_scaling = Some(
+        serde_json::from_value(json!({
+            "target_cpu_percent":60, "target_memory_percent":80
+        }))
+        .unwrap(),
+    );
+    let alias = apply_pool(&state, pool, "enable-metrics").await;
+    let member = state
+        .service_members(&alias.config, None, 1)
+        .await
+        .unwrap()
+        .remove(0)
+        .1;
+    for t in [100_000, 110_000, 120_000] {
+        clock.store(t, Ordering::SeqCst);
+        state
+            .observe_resource_load(&member, &alias.revision, t, 1600, 1100)
+            .await
+            .unwrap();
+    }
+    let r = request("tenant", "prod", "new", "1", None);
+    assert!(matches!(
+        state.try_admit_service(&r, 150_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    clock.store(120_101, Ordering::SeqCst);
+    state
+        .plan_service_capacity(&read_pool(&state, "prod").await)
+        .await
+        .unwrap();
+    let mut planned = read_pool(&state, "prod").await;
+    assert_eq!(planned.target_by_version["1"], 2);
+    assert_eq!(planned.committed_slots(), 2);
+    planned.policy.resource_scaling = None;
+    apply_pool(&state, planned, "disable-metrics").await;
+    state
+        .observe_resource_load(&member, &alias.revision, 120_101, 2000, 5000)
+        .await
+        .unwrap();
+    let receipt = reserve(&state, &r, 150_000).await;
+    assert_eq!(receipt.mapping.runtime_id, "runtime");
+}
+
+#[tokio::test]
+async fn sustained_resource_pressure_shares_the_existing_budget_and_expires() {
+    for (cpu, memory) in [(2500, 100), (10, 2500)] {
+        let (state, clock) = timed_pool(100_000).await;
+        let mut pool = read_pool(&state, "prod").await;
+        pool.policy.max_replicas = 2;
+        pool.policy.resource_scaling = Some(
+            serde_json::from_value(json!({
+                "target_cpu_percent":50, "target_memory_percent":50
+            }))
+            .unwrap(),
+        );
+        let alias = apply_pool(&state, pool, "resources").await;
+        let get = || read_pool(&state, "prod");
+        let members = || state.service_members(&alias.config, None, 10);
+        for t in [100_000, 110_000, 120_000] {
+            clock.store(t, Ordering::SeqCst);
+            let member = members().await.unwrap().remove(0).1;
+            state
+                .observe_resource_load(&member, &alias.revision, t, cpu, memory)
+                .await
+                .unwrap();
+            state.plan_service_capacity(&get().await).await.unwrap();
+            assert_eq!(
+                get().await.committed_slots(),
+                if t < 120_000 { 1 } else { 2 }
+            );
+        }
+        let planned = get().await;
+        assert_eq!(planned.target_by_version["1"], 2);
+        assert_eq!(planned.control.pending_creates["1"].len(), 1);
+        assert_eq!(state.waiting_counts(&planned).await.unwrap(), (0, 0));
+        if cpu > memory {
+            let (a, b) = tokio::join!(allocate(&state, &alias, "1"), allocate(&state, &alias, "1"));
+            assert_ne!(a.is_some(), b.is_some());
+            state.plan_service_capacity(&get().await).await.unwrap();
+            assert_eq!(get().await.active_members("1"), 2);
+            mark_ready(&state, &a.or(b).unwrap(), "fresh").await;
+        }
+        clock.store(145_000, Ordering::SeqCst);
+        assert!(allocate(&state, &alias, "1").await.is_none());
+        state.plan_service_capacity(&get().await).await.unwrap();
+        clock.store(206_000, Ordering::SeqCst);
+        state.plan_service_capacity(&get().await).await.unwrap();
+        assert_eq!(get().await.target_by_version["1"], 1);
+    }
+}
+
+#[tokio::test]
 async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() {
     let clock = Arc::new(AtomicU64::new(10_000));
     let repo = Arc::new(MemoryRepository::with_clock(clock.clone()));

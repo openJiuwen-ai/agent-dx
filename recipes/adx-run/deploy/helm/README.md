@@ -65,6 +65,31 @@ helm template adx-run recipes/adx-run/deploy/helm -f recipes/adx-run/deploy/helm
 
 默认只配置 Activator 发现。显式设置 `run.shared_pool: {}` 即可为入口生成 `session_store`，复用 Run 的 Redis 地址、凭据和命名空间。Activator 按共享池的等待会话和可用转发名额扩容，连续空闲后回收。调整回收窗口和冷却时间见[运维配置](../../reference.md#自动扩缩容及运维配置)。
 
+## Prometheus
+
+默认不创建 Prometheus。以下配置在安装 Run 的同一命名空间启用可选实例。使用有权限拉取的 Prometheus 镜像替换示例地址。要求 Core 在同一命名空间提供 `adx-node` 无头 Service 和 adxlet HTTP 指标端口 17091。分组件发布时，Prometheus 由 activator 发布管理。
+
+```yaml
+run:
+  shared_pool:
+    prometheus_image: registry.example/prometheus:v3.5.0
+    prometheus_allow_plaintext: true
+```
+
+每 5 秒抓取 `/metrics/environments` 的 CPU、内存与数据年龄。Prometheus 使用临时目录，保留时间 2 小时，重启可能丢失历史数据。只在可信内网显式启用明文，要求集群网络插件执行 NetworkPolicy。Chart 创建 ClusterIP Service，入站策略只允许同命名空间中 app=activator 的 Pod 访问 9090。需要网络策略允许 Prometheus 到 adxlet 的抓取和 DNS。
+
+已有采集服务时，省略 prometheus_image，改用以下设置。查询端应只返回本环境的样本，使用 Activator 信任的服务证书。按需启用 token，提前创建包含 `prometheus-token` 键的 Secret。外部和内置实例不能同时启用。
+
+```yaml
+run:
+  shared_pool:
+    prometheus_url: https://metrics.example
+    prometheus_token: true
+    secret: metrics-reader
+```
+
+确认 Prometheus 的 Targets 显示 adxlet 实例 up，查询 `adx_environment_cpu_usage_seconds_total`、`adx_environment_memory_usage_bytes`、`adx_environment_stats_age_seconds`，三者都要有匹配的 environment_id 和 runtime_id。再发布[资源策略](../../reference.md#可选的-cpu-和内存策略)，观察池的 target_by_version 和 committed_slots。移除采集前先关闭别名资源策略。
+
 ## 存量 Binding 索引升级
 
 空库按正常方式部署。已有 Binding 的集群首次切换到 250 个查询分片和 1,000 个灰度桶时，先结束所有 Alias 灰度，确认每个 Alias 已收敛到单一版本。备份 Agent Store，冻结配置，停流并排空请求，暂停可能拉起旧进程的控制器，将全部旧 Activator 缩到 0。保留 Redis、已有 Environment 和旧索引。普通启动不会补建或校验索引。

@@ -66,7 +66,14 @@
         },
         "shared_pool": {
           "type": "object",
-          "additionalProperties": false
+          "additionalProperties": false,
+          "properties": {
+            "secret": {"type": "string"},
+            "prometheus_image": {"type": "string", "minLength": 1},
+            "prometheus_url": {"type": "string", "pattern": "^$|^https?://"},
+            "prometheus_allow_plaintext": {"type": "boolean"},
+            "prometheus_token": {"type": "boolean"}
+          }
         },
         "timeout_seconds": {
           "type": "integer",

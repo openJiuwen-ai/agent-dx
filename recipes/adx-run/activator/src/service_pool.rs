@@ -1,4 +1,5 @@
 //! Reconcile persisted alias pool members through the public Environment API.
+pub mod metrics;
 use super::*;
 use adx_agent_store::{PoolIntent, ServiceMember, ServiceMemberPhase};
 use std::collections::BTreeMap;
@@ -8,7 +9,7 @@ type PoolKey = [String; 3];
 const BATCH_SIZE: usize = 32;
 
 impl Activator {
-    pub fn start_service_pools(self: &Arc<Self>) {
+    pub fn start_service_pools(self: &Arc<Self>, metrics: Option<metrics::PrometheusSource>) {
         let service = Arc::downgrade(self);
         let mut events = self.state.pool_changes();
         let (wake, mut reconcile) = mpsc::channel::<PoolKey>(1024);
@@ -69,6 +70,38 @@ impl Activator {
                 if let Err(error) = service.plan_capacity(scope, &wake).await {
                     tracing::warn!(%error,"Service capacity planning failed");
                 }
+            }
+        });
+        let Some(source) = metrics else { return };
+        let service = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut previous = std::collections::BTreeMap::new();
+            let mut last_period = None;
+            loop {
+                let Some(service) = service.upgrade() else {
+                    break;
+                };
+                let period = match service.state.effective_pool_settings().await {
+                    Ok(settings) => {
+                        if last_period.replace(settings.sample_period_seconds)
+                            != Some(settings.sample_period_seconds)
+                        {
+                            previous.clear();
+                        }
+                        if let Err(error) = service
+                            .sample_service_capacity(&source, &mut previous, &settings)
+                            .await
+                        {
+                            tracing::warn!(%error,"Service resource sampling failed");
+                        }
+                        settings.sample_period_seconds
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error,"Settings unavailable");
+                        1
+                    }
+                };
+                tokio::time::sleep(Duration::from_secs(u64::from(period))).await;
             }
         });
     }

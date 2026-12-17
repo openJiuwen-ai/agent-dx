@@ -1,0 +1,103 @@
+{{- define "adxrun.prometheus.config" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adx-run-prometheus
+data:
+  prometheus.yml: |
+    scrape_configs:
+      - job_name: adxlet-environments
+        scrape_interval: 5s
+        scrape_timeout: 3s
+        metrics_path: /metrics/environments
+        dns_sd_configs:
+          - names: ["adx-node.{{ .Release.Namespace }}.svc"]
+            type: A
+            port: 17091
+            refresh_interval: 15s
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            regex: 'adx_environment_(cpu_usage_seconds_total|memory_usage_bytes|stats_age_seconds)'
+            action: keep
+{{- end -}}
+{{- $shared := .Values.run.shared_pool | default dict -}}
+{{- if and $shared.prometheus_image (has .Values.deployment_component (list "all" "activator")) }}
+{{ include "adxrun.prometheus.config" . }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adx-run-prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: adx-run-prometheus}
+  template:
+    metadata:
+      labels: {app: adx-run-prometheus}
+      annotations:
+        checksum/config: {{ include "adxrun.prometheus.config" . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: {{ .Values.secrets.registry | quote }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: prometheus
+          image: {{ $shared.prometheus_image | quote }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=2h
+            - --storage.tsdb.retention.size=512MB
+          ports:
+            - {name: http, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+          livenessProbe:
+            httpGet: {path: /-/healthy, port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus, readOnly: true}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - name: config
+          configMap: {name: adx-run-prometheus}
+        - name: data
+          emptyDir: {sizeLimit: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: adx-run-prometheus
+spec:
+  selector: {app: adx-run-prometheus}
+  ports:
+    - {name: http, port: 9090, targetPort: http}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: adx-run-prometheus
+spec:
+  podSelector:
+    matchLabels: {app: adx-run-prometheus}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: activator}
+      ports:
+        - {protocol: TCP, port: 9090}
+{{- end }}

@@ -46,3 +46,18 @@ fn weighted_reservations_can_be_zero() {
     policy.max_replicas = 1;
     assert!(policy.validate(&versions(1, 1)).is_err());
 }
+
+#[test]
+fn resource_targets_are_optional_and_bounded() {
+    assert!(policy().resource_scaling.is_none());
+    for (cpu, memory, valid) in [(1, 100, true), (0, 50, false), (50, 101, false)] {
+        let mut p = policy();
+        p.resource_scaling = Some(
+            serde_json::from_value(json!({
+                "target_cpu_percent":cpu, "target_memory_percent":memory
+            }))
+            .unwrap(),
+        );
+        assert_eq!(p.validate(&versions(1, 1)).is_ok(), valid);
+    }
+}

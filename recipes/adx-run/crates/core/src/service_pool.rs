@@ -10,7 +10,16 @@ pub struct ServicePoolPolicy {
     pub max_replicas: u32,
     pub target_concurrency: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_scaling: Option<ResourceScaling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_timeout_ms: Option<NonZeroU32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceScaling {
+    pub target_cpu_percent: u8,
+    pub target_memory_percent: u8,
 }
 
 impl ServicePoolPolicy {
@@ -31,6 +40,13 @@ impl ServicePoolPolicy {
     /// Rejects invalid capacity, metric and sampling combinations.
     pub fn validate(&self, versions: &[VersionWeight]) -> ValidationResult {
         self.floor(versions)?;
+        if let Some(policy) = self.resource_scaling {
+            if !(1..=100).contains(&policy.target_cpu_percent)
+                || !(1..=100).contains(&policy.target_memory_percent)
+            {
+                return Err("resource utilization targets must be between 1 and 100".into());
+            }
+        }
         if self.target_concurrency == 0 {
             return Err("service_pool.target_concurrency must be positive".into());
         }
@@ -116,14 +132,26 @@ impl Capacity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PoolSettings {
+    #[serde(default = "sample_period")]
+    pub sample_period_seconds: u32,
+    #[serde(default = "overload_window")]
+    pub scale_out_window_seconds: u32,
     pub scale_in_window_seconds: u32,
     pub scale_out_cooldown_seconds: u32,
     pub scale_in_cooldown_seconds: u32,
     pub drain_alert_seconds: u32,
 }
+fn sample_period() -> u32 {
+    10
+}
+fn overload_window() -> u32 {
+    20
+}
 impl Default for PoolSettings {
     fn default() -> Self {
         Self {
+            sample_period_seconds: sample_period(),
+            scale_out_window_seconds: overload_window(),
             scale_in_window_seconds: 60,
             scale_out_cooldown_seconds: 0,
             scale_in_cooldown_seconds: 0,
@@ -144,12 +172,21 @@ impl PoolSettings {
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| format!("changes.{k}={v} must be an unsigned 32-bit integer"))?;
             match k.as_str() {
+                "sample_period_seconds" => next.sample_period_seconds = n,
+                "scale_out_window_seconds" => next.scale_out_window_seconds = n,
                 "scale_in_window_seconds" => next.scale_in_window_seconds = n,
                 "scale_out_cooldown_seconds" => next.scale_out_cooldown_seconds = n,
                 "scale_in_cooldown_seconds" => next.scale_in_cooldown_seconds = n,
                 "drain_alert_seconds" => next.drain_alert_seconds = n,
                 _ => return Err(format!("unknown changes.{k}, remove this field")),
             }
+        }
+        if !(1..=300).contains(&next.sample_period_seconds)
+            || next.scale_out_window_seconds < 2 * next.sample_period_seconds
+        {
+            return Err(
+                "sample period must be 1-300s and overload window at least two samples".into(),
+            );
         }
         if next.scale_in_window_seconds == 0 {
             return Err("scale_in_window_seconds=0 must be positive".into());
