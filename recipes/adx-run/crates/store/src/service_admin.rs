@@ -1,24 +1,12 @@
 //! Scoped administration for the durable alias pool and its sessions.
-use crate::{
-    session::receipt_key,
-    state::{check, put},
-    AgentState, Check, Error, Key, PoolIntent, Record, Result, Revision, ServiceMemberPhase,
-    Transaction,
-};
+use crate::{session::receipt_key, AgentState, Error, Result, ServiceMemberPhase};
 use adx_agent_core::{
     activator::AliasRequest,
-    service_pool::{PoolAction, PoolCommand, PoolOperation, PoolQuery, PoolQueryKind},
+    service_pool::{PoolQuery, PoolQueryKind},
     session::{Receipt, SessionScope},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-
-#[derive(Serialize, Deserialize)]
-struct SavedCommand {
-    input: PoolCommand,
-    operation: PoolOperation,
-}
 
 fn keys(scope: &AliasRequest) -> Result<[&str; 3]> {
     for (value, label) in [(&scope.tenant, "tenant"), (&scope.template, "template")] {
@@ -26,12 +14,6 @@ fn keys(scope: &AliasRequest) -> Result<[&str; 3]> {
     }
     adx_agent_core::alias_name(&scope.alias).map_err(Error::Invalid)?;
     Ok([&scope.tenant, &scope.template, &scope.alias])
-}
-
-fn operation_key(scope: &AliasRequest, id: &str) -> Result<Key> {
-    let [tenant, template, alias] = keys(scope)?;
-    adx_agent_core::identifier(id, "operation ID").map_err(Error::Invalid)?;
-    Key::new("service-pool-operation", &[tenant, template, alias, id])
 }
 
 fn scoped_session(scope: &AliasRequest, session: &str) -> Result<SessionScope> {
@@ -102,31 +84,6 @@ impl AgentState {
                 page.truncate(*page_size);
                 json!({ "members": page.into_iter().map(|(_, member)| member).collect::<Vec<_>>(), "next_page_token": next })
             }
-            PoolQueryKind::Operation { operation_id } => {
-                let key = operation_key(&request.scope, operation_id)?;
-                let Some(record) = self.store.get(&key).await? else {
-                    return Ok(None);
-                };
-                if let Ok(saved) = record.decode::<SavedCommand>() {
-                    let mut operation = saved.operation;
-                    if operation.status == "accepted" {
-                        let status = match &saved.input.action {
-                            _ if operation.revision != pool.scale_revision => "superseded",
-                            PoolAction::Retire if pool.committed_slots() == 0 => "complete",
-                            PoolAction::Scale { .. }
-                                if self.service_targets_ready(&pool).await? =>
-                            {
-                                "complete"
-                            }
-                            _ => "accepted",
-                        };
-                        operation.status = status.into();
-                    }
-                    json!({ "operation": operation })
-                } else {
-                    json!({ "operation_id": operation_id, "status": "committed", "snapshot": record.value["snapshot"] })
-                }
-            }
             PoolQueryKind::Session { session_id } => {
                 let scope = scoped_session(&request.scope, session_id)?;
                 let Some(session) = self.session(&scope).await? else {
@@ -144,110 +101,10 @@ impl AgentState {
                 let Some((_, receipt)) = self.load::<Receipt>(&key).await? else {
                     return Ok(None);
                 };
-                json!({ "admission_id": receipt.admission_id, "request_id": request_id, "phase": receipt.phase,"attempt":receipt.attempt,"unsent":receipt.unsent,
+                json!({ "admission_id": receipt.admission_id, "request_id": request_id, "phase": receipt.phase,
                     "mapping_revision": receipt.mapping.revision, "updated_unix_ms": receipt.updated_unix_ms })
             }
         };
         Ok(Some(value))
     }
-
-    async fn service_targets_ready(&self, pool: &PoolIntent) -> Result<bool> {
-        let expected: u64 = pool
-            .target_by_version
-            .values()
-            .copied()
-            .map(u64::from)
-            .sum();
-        if pool.committed_slots() != expected {
-            return Ok(false);
-        }
-        let mut remaining = pool.target_by_version.clone();
-        for m in self.observed_members(pool).await? {
-            if m.phase == ServiceMemberPhase::Deleting {
-                continue;
-            }
-            if !m.ready_for_admission() {
-                return Ok(false);
-            }
-            let Some(n) = remaining
-                .get_mut(m.binding.template_ref.name())
-                .filter(|n| **n > 0)
-            else {
-                return Ok(false);
-            };
-            *n -= 1;
-        }
-        Ok(remaining.values().all(|n| *n == 0))
-    }
-
-    pub async fn command_service_pool(&self, input: &PoolCommand) -> Result<PoolOperation> {
-        let op_key = operation_key(&input.scope, &input.operation_id)?;
-        let fingerprint =
-            serde_json::to_value(input).map_err(|error| Error::Invalid(error.to_string()))?;
-        let pool_key = Key::new("service-pool", &keys(&input.scope)?)?;
-        for _ in 0..adx_agent_core::limits::CAS_ATTEMPTS {
-            if let Some(record) = self.store.get(&op_key).await? {
-                return read_command(record, &fingerprint);
-            }
-            let (pool_record, mut pool) = self
-                .load::<PoolIntent>(&pool_key)
-                .await?
-                .ok_or_else(|| Error::Invalid("service pool does not exist".into()))?;
-            let operation = PoolOperation {
-                operation_id: input.operation_id.clone(),
-                revision: Revision::new().as_str().into(),
-                status: "accepted".into(),
-            };
-            let checks = vec![
-                check(&pool_key, &pool_record),
-                Check {
-                    key: op_key.clone(),
-                    expected: None,
-                },
-            ];
-            if pool.scale_revision != input.expected_revision {
-                return Err(Error::Conflict("service pool revision changed".into()));
-            }
-            if let PoolAction::Scale { target } = &input.action {
-                if pool.control.retiring {
-                    return Err(Error::Conflict("service pool is retiring".into()));
-                }
-                pool.control.manual_target = *target;
-            } else {
-                pool.control.retiring = true;
-            }
-            pool.reset_targets()?;
-            pool.scale_revision = operation.revision.clone();
-            let mut writes = vec![put(&pool_key, &pool)?];
-            writes.push(put(
-                &op_key,
-                &SavedCommand {
-                    input: input.clone(),
-                    operation: operation.clone(),
-                },
-            )?);
-            let tx = Transaction::new(checks, writes)?;
-            match self.store.commit(&tx).await {
-                Ok(true) => return Ok(operation),
-                Ok(false) => {}
-                Err(error @ Error::OutcomeUnknown(_)) => {
-                    return match self.store.get(&op_key).await {
-                        Ok(Some(record)) => read_command(record, &fingerprint),
-                        _ => Err(error),
-                    };
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(Error::Conflict("service pool operation contention".into()))
-    }
-}
-
-fn read_command(record: Record, input: &Value) -> Result<PoolOperation> {
-    if record.value.get("input") != Some(input) {
-        return Err(Error::Conflict(
-            "operation ID was already used with different parameters".into(),
-        ));
-    }
-    Ok(record.decode::<SavedCommand>()?.operation)
 }

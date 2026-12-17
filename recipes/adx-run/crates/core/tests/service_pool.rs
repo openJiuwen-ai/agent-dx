@@ -23,28 +23,11 @@ fn versions(a: u64, b: u64) -> [VersionWeight; 2] {
 }
 
 #[test]
-fn weighted_reservations_can_be_zero() {
-    let mut policy = policy();
-    let targets = policy.weighted_targets(&versions(80, 20), 5).unwrap();
-    assert_eq!(targets, [("7".into(), 4), ("8".into(), 1)].into());
-    let targets = policy.weighted_targets(&versions(1, 1), 5).unwrap();
-    assert_eq!(targets, [("7".into(), 3), ("8".into(), 2)].into());
-    let targets = policy.weighted_targets(&versions(0, 100), 5).unwrap();
-    assert_eq!(targets, [("8".into(), 5)].into());
-    policy.reserved_replicas = 1;
-    assert_eq!(policy.floor(&versions(1, 1)).unwrap(), 1);
-    assert_eq!(
-        policy.weighted_targets(&versions(80, 20), 1).unwrap()["8"],
-        0
-    );
-    policy.reserved_replicas = 0;
-    assert_eq!(
-        policy.weighted_targets(&versions(80, 20), 0).unwrap()["7"],
-        0
-    );
-    policy.reserved_replicas = 1;
-    policy.max_replicas = 1;
-    assert!(policy.validate(&versions(1, 1)).is_err());
+fn shared_alias_admits_only_one_active_version() {
+    let p = policy();
+    assert!(p.validate(&versions(1, 1)).is_err());
+    assert!(p.validate(&versions(0, 0)).is_err());
+    assert!(p.validate(&versions(0, 1)).is_ok());
 }
 
 #[test]
@@ -58,6 +41,6 @@ fn resource_targets_are_optional_and_bounded() {
             }))
             .unwrap(),
         );
-        assert_eq!(p.validate(&versions(1, 1)).is_ok(), valid);
+        assert_eq!(p.validate(&versions(1, 0)).is_ok(), valid);
     }
 }

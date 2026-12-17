@@ -14,6 +14,39 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[derive(Clone, Copy)]
+pub(crate) struct QueueLimits {
+    pub session: usize,
+    pub pool: usize,
+}
+
+impl Default for QueueLimits {
+    fn default() -> Self {
+        Self {
+            session: 32,
+            pool: 1000,
+        }
+    }
+}
+
+impl QueueLimits {
+    fn read(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self> {
+        let limit = |key: &str, fallback| match get(key) {
+            None => Ok(fallback),
+            Some(value) => value
+                .to_str()
+                .and_then(|s| s.parse::<std::num::NonZeroU32>().ok())
+                .and_then(|n| usize::try_from(n.get()).ok())
+                .ok_or_else(|| Error::Invalid(format!("{key} must be a positive integer"))),
+        };
+        let defaults = Self::default();
+        Ok(Self {
+            session: limit("ADX_RUN_SESSION_QUEUE_LIMIT", defaults.session)?,
+            pool: limit("ADX_RUN_POOL_QUEUE_LIMIT", defaults.pool)?,
+        })
+    }
+}
+
 type PoolKey = [String; 3];
 type RequestKey = [String; 3];
 #[derive(Default)]
@@ -28,13 +61,9 @@ pub(crate) struct Waiter {
     pub session: String,
     pub id: String,
     pub owner: String,
-    pub version: String,
     pub pinned: Option<String>,
-    /// Only an explicit Binding ID survives loss of session affinity.
-    pub directed: bool,
     pub until: u64,
     pub live_until: u64,
-    pub since: u64,
 }
 impl Waiter {
     fn key(&self) -> RequestKey {
@@ -74,7 +103,7 @@ impl Queue {
     pub fn unpin(&mut self, session: &str, now: u64) -> bool {
         let mut changed = false;
         for w in &mut self.items {
-            if w.session == session && !w.directed && w.pinned.take().is_some() {
+            if w.session == session && w.pinned.take().is_some() {
                 changed = true;
             }
         }
@@ -90,11 +119,15 @@ impl Queue {
         }
         counts
     }
-    pub fn turn(&self, r: &AdmissionRequest, version: &str, pinned: Option<&str>) -> bool {
-        self.items
+    // FIFO order survives first binding. A waiter on another member does
+    // not compete for this slot. New sessions can use any active member.
+    pub fn earlier(&self, request: &AdmissionRequest) -> &[Waiter] {
+        let pos = self
+            .items
             .iter()
-            .find(|w| w.pinned.as_deref() == pinned && (pinned.is_some() || w.version == version))
-            .is_none_or(|w| w.matches(r) && w.owner == r.owner)
+            .position(|w| w.matches(request))
+            .unwrap_or(self.items.len());
+        &self.items[..pos]
     }
     pub fn admitted(&mut self, r: &AdmissionRequest, id: &str) {
         if self
@@ -109,15 +142,13 @@ impl Queue {
             return;
         }
         self.items.retain(|w| !w.matches(r));
-        // Move the just-served session behind the others, preserving FIFO order.
-        let mut same: Vec<_> = self
+        for w in self
             .items
-            .extract_if(.., |w| w.session == r.scope.session && !w.directed)
-            .collect();
-        for w in &mut same {
+            .iter_mut()
+            .filter(|w| w.session == r.scope.session)
+        {
             w.pinned = Some(id.to_owned());
         }
-        self.items.extend(same);
     }
 }
 struct CancelWait<'a> {
@@ -141,8 +172,9 @@ impl Drop for CancelWait<'_> {
 impl AgentState {
     /// A remote completion or newly ready member may unblock a local queue head.
     /// One subscription per Ingress watches all pools. The lease timer covers missed events.
-    pub fn ingress(store: Arc<crate::RedisRepository>) -> Self {
-        let state = Self::new(store.clone());
+    pub fn ingress(store: Arc<crate::RedisRepository>) -> Result<Self> {
+        let mut state = Self::new(store.clone());
+        state.queue_limits = QueueLimits::read(|key| std::env::var_os(key))?;
         let waiters = Arc::downgrade(&state.waiters);
         tokio::spawn(async move {
             while waiters.strong_count() > 0 {
@@ -167,7 +199,7 @@ impl AgentState {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
-        state
+        Ok(state)
     }
 
     /// Wait at the Ingress that owns the request body. A retry retains the original deadline.
@@ -178,9 +210,6 @@ impl AgentState {
         progress: &RequestProgress,
     ) -> adx_agent_core::error::Result<Receipt> {
         request.validate().map_err(AdmissionError::Invalid)?;
-        if request.retry_of.is_some() {
-            self.prepare_unsent_retry(request).await?;
-        }
         let mut wait_deadline = None;
         let mut scan = crate::session::AdmissionScan::default();
         let mut cancellation = CancelWait {
@@ -200,13 +229,6 @@ impl AgentState {
                 }
                 Admission::QueueFull => return Err(AdmissionError::AdmissionQueueFull),
                 Admission::Duplicate(receipt) => {
-                    if request.retry_of.as_deref() == Some(receipt.admission_id.as_str())
-                        && receipt.phase == adx_agent_core::session::ReceiptPhase::Reserved
-                    {
-                        return Err(AdmissionError::NotReady(
-                            "waiting for old runtime evidence".into(),
-                        ));
-                    }
                     return Err(AdmissionError::Conflict(format!(
                         "request already has an admission receipt in phase {:?}",
                         receipt.phase
@@ -398,7 +420,7 @@ impl AgentState {
             if next.is_some() {
                 changed |= w.renew(now);
             }
-            let first = heads.insert((w.pinned.is_some(), w.pinned.as_ref().unwrap_or(&w.version)));
+            let first = heads.insert(w.pinned.as_deref());
             if let Some(next) = next.filter(|_| first) {
                 next.notify_one();
             }
@@ -420,5 +442,31 @@ impl AgentState {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QueueLimits;
+
+    #[test]
+    fn queue_limits_default_and_override_independently() {
+        let defaults = QueueLimits::read(|_| None).unwrap();
+        assert_eq!((defaults.session, defaults.pool), (32, 1000));
+        let custom = QueueLimits::read(|key| {
+            Some(
+                if key == "ADX_RUN_SESSION_QUEUE_LIMIT" {
+                    "5"
+                } else {
+                    "17"
+                }
+                .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!((custom.session, custom.pool), (5, 17));
+        for invalid in ["", "zero", "0", "-1", "4294967296"] {
+            assert!(QueueLimits::read(|_| Some(invalid.into())).is_err());
+        }
     }
 }

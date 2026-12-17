@@ -4,7 +4,7 @@ use adx_agent_core::activator::{AliasSnapshot, AliasUpdate};
 use adx_agent_store::{AgentState, MemoryRepository, Repository};
 use serde_json::json;
 use std::sync::{atomic::Ordering, Arc};
-use support::{allocate, prod_scope, read_pool, redis_clients, shared_draft, LoseCommitReply};
+use support::{allocate, read_pool, redis_clients, shared_draft, LoseCommitReply};
 
 fn request(alias: &str, operation_id: &str) -> serde_json::Value {
     json!({
@@ -38,8 +38,8 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     });
     let a = AgentState::new(dropped.clone());
     let b = AgentState::new(second);
-    let draft = shared_draft(5000);
-    let version = a.publish("tenant", &draft).await.unwrap();
+    let draft = shared_draft();
+    a.publish("tenant", &draft).await.unwrap();
     assert!(a
         .service_pool("tenant", "chat", "prod")
         .await
@@ -52,7 +52,7 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     assert_eq!(snapshot.revision, two.unwrap().revision);
     let pool = read_pool(&b, "prod").await;
     assert_eq!(pool.target_by_version, [("1".into(), 2)].into());
-    assert_eq!(pool.policy.admission_wait_ms(&version), 1000);
+    assert_eq!(pool.policy.admission_wait_ms(), 1000);
     let mut beta = request("beta", "op1");
     beta["service_pool"]["reserved_replicas"] = json!(1);
     update_alias(&b, beta).await.unwrap();
@@ -67,11 +67,7 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     weight_only["config"]["versions"][0]["weight"] = json!(42);
     let updated = update_alias(&b, weight_only).await.unwrap();
     assert_eq!(
-        updated
-            .service_pool
-            .as_ref()
-            .unwrap()
-            .admission_wait_ms(&version),
+        updated.service_pool.as_ref().unwrap().admission_wait_ms(),
         1000
     );
     assert!(a.update_alias(&update).await.is_ok());
@@ -91,10 +87,7 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
         .remove("admission_wait_timeout_ms");
     dropped.armed.store(true, Ordering::SeqCst);
     let cleared = update_alias(&a, clear.clone()).await.unwrap();
-    assert_eq!(
-        cleared.service_pool.unwrap().admission_wait_ms(&version),
-        5000
-    );
+    assert_eq!(cleared.service_pool.unwrap().admission_wait_ms(), 2000);
     clear["service_pool"]["reserved_replicas"] = json!(1);
     assert!(update_alias(&b, clear).await.is_err());
 }
@@ -117,7 +110,7 @@ async fn independent_pools_never_enter_the_ordinary_binding_index() {
     let store = Arc::new(MemoryRepository::default());
     let a = AgentState::new(store.clone());
     let b = AgentState::new(store);
-    let mut draft = shared_draft(0);
+    let mut draft = shared_draft();
     a.publish("tenant", &draft).await.unwrap();
     draft.image = "chat:2".into();
     a.publish("tenant", &draft).await.unwrap();
@@ -206,44 +199,4 @@ async fn independent_pools_never_enter_the_ordinary_binding_index() {
     prod["config"]["versions"] = json!([{"version":"1","weight":0},{"version":"2","weight":1}]);
     let switched = update_alias(&a, prod).await.unwrap();
     assert!(allocate(&a, &switched, "2").await.is_none());
-}
-
-#[tokio::test]
-async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity() {
-    use adx_agent_core::service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind};
-    let a = AgentState::new(Arc::new(MemoryRepository::default()));
-    let draft = shared_draft(0);
-    a.publish("tenant", &draft).await.unwrap();
-    update_alias(&a, request("prod", "op1")).await.unwrap();
-    let scaled = read_pool(&a, "prod").await;
-    let scope = prod_scope();
-    let cmd = PoolCommand {
-        scope: scope.clone(),
-        operation_id: "manual".into(),
-        expected_revision: scaled.scale_revision.clone(),
-        action: PoolAction::Scale { target: Some(4) },
-    };
-    let op = a.command_service_pool(&cmd).await.unwrap();
-    assert_eq!(
-        a.command_service_pool(&cmd).await.unwrap().revision,
-        op.revision
-    );
-    a.plan_service_capacity(&scaled).await.unwrap();
-    let manual = read_pool(&a, "prod").await;
-    assert_eq!(manual.target_by_version, [("1".into(), 4)].into());
-    let mut stale = cmd.clone();
-    stale.operation_id = "stale".into();
-    stale.action = PoolAction::Retire;
-    assert!(a.command_service_pool(&stale).await.is_err());
-    let status = a
-        .query_service_pool(&PoolQuery {
-            scope,
-            query: PoolQueryKind::Operation {
-                operation_id: "manual".into(),
-            },
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status["operation"]["revision"], op.revision);
 }

@@ -26,11 +26,8 @@ impl Activator {
                 let mut cutoff = None;
                 if key.is_none() && Instant::now() >= next_alert {
                     next_alert = Instant::now() + Duration::from_secs(10);
-                    if let (Ok(settings), Ok(now)) = tokio::join!(
-                        service.state.effective_pool_settings(),
-                        service.state.service_time_ms()
-                    ) {
-                        cutoff = now.checked_sub(u64::from(settings.drain_alert_seconds) * 1000);
+                    if let Ok(now) = service.state.service_time_ms().await {
+                        cutoff = now.checked_sub(60_000);
                     }
                 }
                 if let Err(error) = service.reconcile_pools(key, cutoff).await {
@@ -76,32 +73,21 @@ impl Activator {
         let service = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut previous = std::collections::BTreeMap::new();
-            let mut last_period = None;
+
             loop {
                 let Some(service) = service.upgrade() else {
                     break;
                 };
-                let period = match service.state.effective_pool_settings().await {
-                    Ok(settings) => {
-                        if last_period.replace(settings.sample_period_seconds)
-                            != Some(settings.sample_period_seconds)
-                        {
-                            previous.clear();
-                        }
-                        if let Err(error) = service
-                            .sample_service_capacity(&source, &mut previous, &settings)
-                            .await
-                        {
-                            tracing::warn!(%error,"Service resource sampling failed");
-                        }
-                        settings.sample_period_seconds
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error,"Settings unavailable");
-                        1
-                    }
-                };
-                tokio::time::sleep(Duration::from_secs(u64::from(period))).await;
+                if let Err(error) = service
+                    .sample_service_capacity(&source, &mut previous)
+                    .await
+                {
+                    tracing::warn!(%error,"Service resource sampling failed");
+                }
+                tokio::time::sleep(Duration::from_millis(
+                    adx_agent_core::service_pool::RESOURCE_SAMPLE_MS,
+                ))
+                .await;
             }
         });
     }

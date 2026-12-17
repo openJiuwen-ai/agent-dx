@@ -3476,10 +3476,12 @@ where
             Ok(parts) => parts,
             Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
         };
-    let lease_cancelled = observer.as_ref().map(|observer| observer.cancelled.clone());
+    let lease_cancelled = observer.as_ref().map(|observer| observer.lease.clone());
     if !current()
         || cancelled.as_ref().is_some_and(|flag| *flag.borrow())
-        || lease_cancelled.as_ref().is_some_and(|flag| *flag.borrow())
+        || lease_cancelled
+            .as_ref()
+            .is_some_and(|lease| tokio::time::Instant::now() >= *lease.borrow())
     {
         return error_response(IngressOpenError::RouteChanged);
     }
@@ -3488,10 +3490,16 @@ where
     // Keep the driver with the observer for non-upgraded session requests.
     // Its trace can outlive the request span.
     let driver = tokio::spawn(adx_observability::trace::with_current_context(async move {
+        let drive = async {
+            tokio::select! {
+                biased;
+                _ = super::forward_observer::lease_expired(connection_lease) => Ok(()),
+                result = connection.with_upgrades() => result,
+            }
+        };
         tokio::select! {
             _ = wait_for_route_cancellation(connection_cancelled) => {}
-            _ = wait_for_route_cancellation(connection_lease) => {}
-            result = connection.with_upgrades() => {
+            result = drive => {
                 if let Err(error) = result {
                     tracing::debug!(%error, upstream = upstream_name, "upstream HTTP connection closed");
                 }
@@ -3549,7 +3557,7 @@ where
                 };
                 let end = tokio::select! {
                     biased;
-                    _ = wait_for_route_cancellation(lease_cancelled) => ForwardEnd::Uncertain,
+                    _ = super::forward_observer::lease_expired(lease_cancelled) => ForwardEnd::Uncertain,
                     result = relay_until_cancelled(relay, cancelled) => {
                         if result.is_ok() { ForwardEnd::Complete } else { ForwardEnd::Uncertain }
                     }

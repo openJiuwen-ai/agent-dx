@@ -106,92 +106,8 @@ impl Environment for Platform {
     }
 }
 
-#[tokio::test]
-async fn healthy_member_retires_after_lost_ingress_without_external_stop() {
-    use adx_agent_core::{
-        activator::AliasRequest,
-        service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
-        session::ReceiptUpdateKind,
-    };
-    let clock = Arc::new(std::sync::atomic::AtomicU64::new(
-        adx_agent_core::unix_time_millis(),
-    ));
-    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
-    let platform = Arc::new(Platform::default());
-    let service = Activator::new(state.clone(), platform.clone());
-    let draft = shared_draft(0);
-    state.publish("tenant", &draft).await.unwrap();
-    let update = alias("prod", 1);
-    service.update_alias(&update).await.unwrap();
-    service.reconcile_service_pools().await.unwrap();
-    let member = first_member(&state, &update).await;
-    let id = &member.environment_id;
-    ready_member(&platform, id);
-    service.reconcile_service_pools().await.unwrap();
-    let request = call("request", "one", Some(0));
-    let deadline = adx_agent_core::unix_time_millis() + 20_000;
-    let receipt = reserve(&state, &request, deadline).await;
-    state
-        .transition_receipt(&receipt, ReceiptUpdateKind::Forwarding, deadline)
-        .await
-        .unwrap();
-    let scope = AliasRequest {
-        tenant: "tenant".into(),
-        template: "chat".into(),
-        alias: "prod".into(),
-    };
-    let pool = prod_pool(&state).await;
-    let retire = state
-        .command_service_pool(&PoolCommand {
-            scope: scope.clone(),
-            operation_id: "retire".into(),
-            expected_revision: pool.scale_revision,
-            action: PoolAction::Retire,
-        })
-        .await
-        .unwrap();
-    let receipt_query = PoolQuery {
-        scope: scope.clone(),
-        query: PoolQueryKind::Receipt {
-            session_id: "one".into(),
-            request_id: "request".into(),
-        },
-    };
-
-    let read_receipt = async || {
-        state
-            .query_service_pool(&receipt_query)
-            .await
-            .unwrap()
-            .unwrap()
-    };
-    service.reconcile_service_pools().await.unwrap();
-    assert_eq!(read_receipt().await["phase"], "forwarding");
-    assert_eq!(prod_pool(&state).await.committed_slots(), 1);
-    clock.fetch_add(16_000, Ordering::SeqCst);
-    let recovered = Activator::new(state.clone(), platform.clone());
-    for _ in 0..3 {
-        recovered.reconcile_service_pools().await.unwrap();
-    }
-    assert_eq!(read_receipt().await["phase"], "suspect");
-    assert!(state.session(&request.scope).await.unwrap().is_none());
-    assert_eq!(prod_pool(&state).await.committed_slots(), 0);
-    assert_eq!(*platform.deletions.lock().unwrap(), vec![id.clone()]);
-    let status = state
-        .query_service_pool(&PoolQuery {
-            scope,
-            query: PoolQueryKind::Operation {
-                operation_id: retire.operation_id,
-            },
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status["operation"]["status"], "complete");
-}
-
 async fn two_version_alias(state: &AgentState, service: &Activator) -> AliasUpdate {
-    let draft = shared_draft(0);
+    let draft = shared_draft();
     for _ in 0..2 {
         state.publish("tenant", &draft).await.unwrap();
     }
@@ -271,23 +187,18 @@ fn call(id: &str, session: &str, ttl: Option<u32>) -> AdmissionRequest {
             port: None,
         },
         ttl_seconds: ttl,
-        member_id: None,
-        retry_of: None,
-        transient: false,
         metadata_digest: None,
     }
 }
 
-fn shared_draft(wait_ms: u32) -> TemplateDraft {
-    let mut draft: TemplateDraft = serde_json::from_value(json!({
+fn shared_draft() -> TemplateDraft {
+    serde_json::from_value(json!({
         "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
         "resources":{"cpu_millis":1000,"memory_mib":512},
         "shared_service":true,"service":[{"protocol":"http","port":8080}],
         "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
     }))
-    .unwrap();
-    draft.admission_wait_timeout_ms = std::num::NonZeroU32::new(wait_ms);
-    draft
+    .unwrap()
 }
 
 fn alias(name: &str, replicas: u32) -> AliasUpdate {
@@ -312,7 +223,7 @@ async fn pool_reuses_stable_id_and_admits_ready_runtime_without_gateway() {
     let platform = Arc::new(Platform::default());
     let a = Activator::new(state.clone(), platform.clone());
     let b = Activator::new(state.clone(), platform.clone());
-    let draft = shared_draft(0);
+    let draft = shared_draft();
     state.publish("tenant", &draft).await.unwrap();
     a.reconcile_service_pools().await.unwrap();
     assert!(platform.attempts.lock().unwrap().is_empty());
@@ -380,7 +291,7 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
     let clock = Arc::new(AtomicU64::new(1000));
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
     let service = Activator::new(state.clone(), Arc::new(Platform::default()));
-    let draft = shared_draft(4000);
+    let draft = shared_draft();
     state.publish("tenant", &draft).await.unwrap();
     let mut update = alias("prod", 1);
     let policy = update.service_pool.as_mut().unwrap();
@@ -666,7 +577,7 @@ async fn missing_environment_recovers_service_without_claiming_cleanup() {
     assert_eq!(status["in_flight"], 0);
     assert!(
         matches!(state.try_admit_service(&input,deadline).await.unwrap(),
-        Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect && !saved.unsent)
+        Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect)
     );
     let next = reserve(&state, &call("next", "one", None), deadline).await;
     assert_eq!(next.mapping.environment_id, new.environment_id);

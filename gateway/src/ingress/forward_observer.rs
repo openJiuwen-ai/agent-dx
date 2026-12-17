@@ -16,9 +16,31 @@ pub enum ForwardEnd {
     Uncertain,
 }
 
+// Check on every poll, even after a suspended process wakes with buffered
+// I/O ready and the task responsible for renewal has not yet run.
+pub(super) async fn lease_expired(lease: Option<watch::Receiver<tokio::time::Instant>>) {
+    use std::future::{poll_fn, Future};
+    let Some(mut lease) = lease else {
+        return std::future::pending().await;
+    };
+    loop {
+        let until = *lease.borrow_and_update();
+        let mut changed = std::pin::pin!(lease.changed());
+        let renewed = poll_fn(|cx| match changed.as_mut().poll(cx) {
+            Poll::Pending if tokio::time::Instant::now() >= until => Poll::Ready(false),
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(value) => Poll::Ready(value.is_ok()),
+        })
+        .await;
+        if !renewed {
+            return;
+        }
+    }
+}
+
 pub struct ForwardObserver {
     finish: Option<Box<dyn FnOnce(ForwardEnd) + Send>>,
-    pub(super) cancelled: watch::Receiver<bool>,
+    pub(super) lease: watch::Receiver<tokio::time::Instant>,
     pub(super) sent: bool,
     pub(super) http_driver: Option<JoinHandle<()>>,
     pub(super) upstream_cancellation: Option<Arc<StreamCancellation>>,
@@ -26,12 +48,12 @@ pub struct ForwardObserver {
 
 impl ForwardObserver {
     pub fn new(
-        cancelled: watch::Receiver<bool>,
+        lease: watch::Receiver<tokio::time::Instant>,
         finish: impl FnOnce(ForwardEnd) + Send + 'static,
     ) -> Self {
         Self {
             finish: Some(Box::new(finish)),
-            cancelled,
+            lease,
             sent: false,
             http_driver: None,
             upstream_cancellation: None,
@@ -99,6 +121,19 @@ impl Body for ObservedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let Some(observer) = self.observer.as_ref() else {
+            return Poll::Ready(None);
+        };
+        if tokio::time::Instant::now() >= *observer.lease.borrow() {
+            if let Some(mut observer) = self.observer.take() {
+                observer.finish(ForwardEnd::Uncertain);
+            }
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "forwarding lease expired",
+            )
+            .into())));
+        }
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         let outcome = match &frame {
             Poll::Ready(Some(Err(_))) => Some(ForwardEnd::Uncertain),
@@ -136,9 +171,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_lease_drops_buffered_frames_before_the_renewal_task_runs() {
+        let (_keep_alive, expired) = watch::channel(tokio::time::Instant::now());
+        let observer = ForwardObserver::new(expired, |_| {});
+        let mut stream = ObservedBody::new(body(), observer);
+        assert!(stream.frame().await.unwrap().is_err());
+        assert!(stream.frame().await.is_none());
+    }
+
+    #[tokio::test]
     async fn forwarding_receipt_follows_stream_completion_and_cancellation() {
         for consume in [true, false] {
-            let (_cancel, cancelled) = watch::channel(false);
+            let (_cancel, cancelled) =
+                watch::channel(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
             let (send, mut result) = oneshot::channel();
             let mut observer = ForwardObserver::new(cancelled, move |end| {
                 let _ = send.send(end);

@@ -63,6 +63,7 @@ struct PageCursor {
 #[derive(Clone)]
 pub struct AgentState {
     pub(crate) pool_wake: tokio::sync::broadcast::Sender<[String; 3]>,
+    pub(crate) queue_limits: crate::waiting::QueueLimits,
     pub(crate) waiters: Arc<Mutex<crate::waiting::LocalWaiters>>,
     pub(crate) store: Arc<dyn Repository>,
     templates: Arc<Mutex<BoundedCache<Key, TemplateCell>>>,
@@ -116,6 +117,7 @@ impl AgentState {
         Self {
             store,
             pool_wake: tokio::sync::broadcast::channel(1024).0,
+            queue_limits: Default::default(),
             waiters: Default::default(),
             candidate_cursors: Arc::new(Mutex::new(BoundedCache::new(1024))),
             templates: Arc::new(Mutex::new(BoundedCache::new(TEMPLATE_CACHE_ENTRIES))),

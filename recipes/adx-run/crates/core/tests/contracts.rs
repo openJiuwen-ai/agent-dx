@@ -188,32 +188,21 @@ fn healthcheck_rejects_zero_failure_threshold() {
 }
 
 #[test]
-fn shared_service_publication_freezes_optional_wait_budget() {
+fn shared_service_publication_requires_isolated_ready_service() {
     let mut wire = template();
     wire.as_object_mut().unwrap().remove("version");
     wire["shared_service"] = json!(true);
-    wire["admission_wait_timeout_ms"] = json!(5000);
     wire["readiness_probe"] = json!({"http_get":{"port":8080,"path":"/ready"}});
     let draft: TemplateDraft = serde_json::from_value(wire.clone()).unwrap();
     draft.validate().unwrap();
     let published = draft.with_version("7".into());
     let value = serde_json::to_value(&published).unwrap();
     assert_eq!(value["shared_service"], true);
-    assert_eq!(value["admission_wait_timeout_ms"], 5000);
-    assert_eq!(
-        serde_json::to_value(TemplateDraft::from(&published)).unwrap()["admission_wait_timeout_ms"],
-        5000
-    );
     let legacy =
         serde_json::to_value(serde_json::from_value::<TemplateVersion>(template()).unwrap())
             .unwrap();
     assert!(legacy.get("shared_service").is_none());
-    assert!(legacy.get("admission_wait_timeout_ms").is_none());
     for (field, invalid) in [
-        ("admission_wait_timeout_ms", json!(0)),
-        ("admission_wait_timeout_ms", json!(-1)),
-        ("admission_wait_timeout_ms", json!(1.5)),
-        ("admission_wait_timeout_ms", json!(4294967296_u64)),
         ("readiness_probe", json!(null)),
         ("service", json!([])),
         ("lifecycle", json!({"idle_timeout_seconds":60})),

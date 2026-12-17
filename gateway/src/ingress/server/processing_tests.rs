@@ -81,7 +81,8 @@ async fn disconnected_http_client_settles_after_upstream_closes() {
         let (frontend, mut client) = tokio::io::duplex(4096);
         let (backend, mut peer) = tokio::io::duplex(4096);
         let backend = std::sync::Mutex::new(Some(backend));
-        let (_cancel, cancelled) = watch::channel(false);
+        let (_cancel, cancelled) =
+            watch::channel(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
         let (finish, completed) = tokio::sync::oneshot::channel();
         let finish = std::sync::Mutex::new(Some(finish));
         let service = service_fn(move |request| {

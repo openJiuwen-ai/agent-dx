@@ -113,7 +113,7 @@ impl AgentApi {
                 Duration::from_secs(3),
             )
             .await?;
-            managed = managed.with_sessions(adx_agent_store::AgentState::ingress(Arc::new(store)));
+            managed = managed.with_sessions(adx_agent_store::AgentState::ingress(Arc::new(store))?);
         }
         Ok(Self {
             managed: Arc::new(managed),

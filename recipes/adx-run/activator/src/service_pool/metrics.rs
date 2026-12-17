@@ -1,6 +1,6 @@
 //! Bulk Prometheus sampling for alias-managed Environment generations.
 use crate::{Activator, Error, Result};
-use adx_agent_core::service_pool::PoolSettings;
+use adx_agent_core::service_pool::RESOURCE_SAMPLE_MS;
 use adx_agent_core::transport::{service_origin, validate_service_token};
 use adx_agent_store::{PoolIntent, ServiceMemberPhase};
 use serde::Deserialize;
@@ -196,14 +196,13 @@ impl Activator {
         &self,
         source: &PrometheusSource,
         previous: &mut RuntimeHistory,
-        settings: &PoolSettings,
     ) -> Result<()> {
         let now = self.state.service_time_ms().await?;
         let samples = source.samples(now).await?;
         let history = &*previous;
         let current = &samples;
         self.visit_pools(None, |pool| async move {
-            self.sample_service_alias(&pool, now, current, settings, history)
+            self.sample_service_alias(&pool, now, current, history)
                 .await
         })
         .await?;
@@ -215,13 +214,7 @@ impl Activator {
                 history.0 = Some(std::mem::replace(&mut history.1, new));
             }
         }
-        previous.retain(|_, (_, sample)| {
-            fresh(
-                sample,
-                now,
-                u64::from(settings.sample_period_seconds) * 1000,
-            )
-        });
+        previous.retain(|_, (_, sample)| fresh(sample, now, RESOURCE_SAMPLE_MS));
         Ok(())
     }
 
@@ -230,13 +223,13 @@ impl Activator {
         pool: &PoolIntent,
         now: u64,
         samples: &RuntimeSamples,
-        settings: &PoolSettings,
+
         previous: &RuntimeHistory,
     ) -> Result<()> {
         let Some(policy) = pool.policy.resource_scaling else {
             return Ok(());
         };
-        let period = u64::from(settings.sample_period_seconds) * 1000;
+        let period = RESOURCE_SAMPLE_MS;
         let members = self.state.observed_members(pool).await?;
         for m in members {
             if m.phase != ServiceMemberPhase::Ready {
