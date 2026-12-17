@@ -20,7 +20,8 @@ pub struct PoolIntent {
     #[serde(default)]
     pub control: adx_agent_core::service_pool::ScaleControl,
     pub policy: ServicePoolPolicy,
-    pub target_by_version: std::collections::BTreeMap<String, u32>,
+    pub version: String,
+    pub target: u32,
     #[serde(default)]
     pub allocated_by_version: std::collections::BTreeMap<String, u32>,
     #[serde(default)]
@@ -41,35 +42,22 @@ impl PoolIntent {
             )
     }
 
-    pub(crate) fn reset_targets(&mut self) -> Result<()> {
-        self.control.capacity.clear();
-        self.control.pending_creates.clear();
-        let v = ServicePoolPolicy::active_version(&self.config.versions).map_err(Error::Invalid)?;
-        if self.config.rules.iter().any(|rule| rule.version != v) {
-            return Err(Error::Invalid(
-                "shared service rule targets an inactive version".into(),
-            ));
+    pub fn target_for(&self, version: &str) -> u32 {
+        if version == self.version {
+            self.target
+        } else {
+            0
         }
-        self.target_by_version = [(
-            v.to_owned(),
-            self.policy.reserved_replicas.max(self.active_members(v)),
-        )]
-        .into();
-        Ok(())
     }
-
-    pub fn committed_slots(&self) -> u64 {
+    pub(crate) fn allocated(&self) -> u64 {
         self.allocated_by_version
             .values()
             .copied()
             .map(u64::from)
-            .sum::<u64>()
-            + self
-                .control
-                .pending_creates
-                .values()
-                .map(|ids| ids.len() as u64)
-                .sum::<u64>()
+            .sum()
+    }
+    pub fn committed_slots(&self) -> u64 {
+        self.allocated() + self.control.pending_creates.len() as u64
     }
 }
 
@@ -213,15 +201,26 @@ impl AgentState {
         let mut checks = vec![Check { key, expected }];
         let mut writes = vec![value];
         if let Some(policy) = effective {
+            let version =
+                ServicePoolPolicy::active_version(&config.versions).map_err(Error::Invalid)?;
+            if config.rules.iter().any(|rule| rule.version != version) {
+                return Err(Error::Invalid(
+                    "shared service rule targets an inactive version".into(),
+                ));
+            }
+            let current = saved_pool.as_ref().map_or(0, |p| p.active_members(version));
             let (mut control, draining_by_version, allocated_by_version) = saved_pool
                 .map(|p| (p.control, p.draining_by_version, p.allocated_by_version))
                 .unwrap_or_default();
+            control.capacity = Default::default();
+            control.pending_creates.clear();
             control
                 .startup_ms
                 .retain(|v, _| config.versions.iter().any(|entry| entry.version == *v));
-            let mut intent = PoolIntent {
+            let intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
-                target_by_version: Default::default(),
+                version: version.to_owned(),
+                target: policy.reserved_replicas.max(current),
                 control,
                 config: config.clone(),
                 draining_by_version,
@@ -229,7 +228,6 @@ impl AgentState {
                 alias_revision: snapshot.revision.clone(),
                 policy,
             };
-            intent.reset_targets()?;
             writes.push(put(&pool_key, &intent)?);
             checks.push(Check {
                 key: pool_key,

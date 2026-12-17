@@ -4,10 +4,7 @@ use crate::{
     agent_response::{json_response, session_error_response},
 };
 use adx_agent_api::{request::RequestContext, Error};
-use adx_agent_core::{
-    activator::AliasRequest,
-    service_pool::{PoolQuery, PoolQueryKind},
-};
+use adx_agent_core::activator::AliasRequest;
 use data_plane_gateway::ingress::{response_text, ProxyBody};
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -58,57 +55,15 @@ impl AgentApi {
             template: segment(template)?,
             alias: segment(alias)?,
         };
-        let query = head.uri.query();
-        if head.method == Method::GET {
-            if action != ["members"] && query.is_some() {
-                return Err(Error::Invalid(
-                    "query parameters are only valid for member pagination".into(),
-                ));
-            }
-            let query = match action {
-                [] | [""] => PoolQueryKind::Status,
-                ["members"] => parse_page(query)?,
-                ["sessions", id] => PoolQueryKind::Session {
-                    session_id: segment(id)?,
-                },
-                ["sessions", session, "requests", id] => PoolQueryKind::Receipt {
-                    session_id: segment(session)?,
-                    request_id: segment(id)?,
-                },
-                _ => return Err(Error::NotFound),
-            };
-            let value = self
-                .managed
-                .query_service_pool(context, &PoolQuery { scope, query })
-                .await?;
-            return Ok(json_response(StatusCode::OK, &value, None));
+        if head.method != Method::GET || !matches!(action, [] | [""]) {
+            return Err(Error::NotFound);
         }
-        Err(Error::NotFound)
-    }
-}
-
-fn parse_page(query: Option<&str>) -> Result<PoolQueryKind, Error> {
-    let mut size = None;
-    let mut token = None;
-    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
-        match name.as_ref() {
-            "page_size" if size.is_none() => {
-                size = Some(
-                    value
-                        .parse()
-                        .map_err(|_| Error::Invalid("invalid page_size".into()))?,
-                )
-            }
-            "page_token" if token.is_none() => token = Some(value.into_owned()),
-            _ => {
-                return Err(Error::Invalid(
-                    "duplicate or unknown member pagination parameter".into(),
-                ))
-            }
+        if head.uri.query().is_some() {
+            return Err(Error::Invalid(
+                "pool status does not accept query parameters".into(),
+            ));
         }
+        let value = self.managed.query_service_pool(context, &scope).await?;
+        Ok(json_response(StatusCode::OK, &value, None))
     }
-    Ok(PoolQueryKind::Members {
-        page_size: size.unwrap_or(adx_agent_core::activator::default_page_size()),
-        page_token: token,
-    })
 }

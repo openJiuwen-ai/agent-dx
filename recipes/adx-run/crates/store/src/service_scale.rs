@@ -34,8 +34,7 @@ impl AgentState {
         let mut checks = vec![check(&key, &record), qcheck.clone()];
         let mut writes = Vec::new();
         let members = self.member_snapshot(c, Some(&mut checks)).await?;
-        let version = adx_agent_core::service_pool::ServicePoolPolicy::active_version(&c.versions)
-            .map_err(Error::Corrupt)?;
+        let version = pool.version.as_str();
         let base = pool.policy.reserved_replicas;
         let mut cap = Capacity::default();
         let mut groups = BTreeSet::new();
@@ -85,12 +84,7 @@ impl AgentState {
         }
         // Reuse reservations from the previous pass. Old versions still occupy
         // slots until they stop serving and their active requests drain.
-        let allocated: u64 = pool
-            .allocated_by_version
-            .values()
-            .copied()
-            .map(u64::from)
-            .sum();
+        let allocated = pool.allocated();
         let budget = u32::try_from(u64::from(pool.policy.max_replicas).saturating_sub(allocated))
             .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
         let active = pool.active_members(version);
@@ -102,20 +96,13 @@ impl AgentState {
             .min(budget);
         let mut target = active.saturating_add(added).max(base);
         let elastic = added.saturating_sub(base.saturating_sub(active));
-        let tasks = pool
-            .control
-            .pending_creates
-            .entry(version.into())
-            .or_default();
+        let tasks = &mut pool.control.pending_creates;
         let previous = task_count(tasks.len())?;
         tasks.resize_with(elastic as usize, || {
             format!("pool-{}", uuid::Uuid::new_v4())
         });
-        if tasks.is_empty() {
-            pool.control.pending_creates.remove(version);
-        }
         cap.pending += elastic;
-        let capacity = [(version.to_owned(), cap)].into();
+        let capacity = cap;
         for mut m in members {
             if m.binding.template_ref.name() != version {
                 continue;
@@ -158,12 +145,12 @@ impl AgentState {
         if queue.due.take().is_some() || queue_dirty {
             writes.push(put(&qcheck.key, &queue)?);
         }
-        let targets = [(version.to_owned(), target)].into();
-        let changed = targets != pool.target_by_version || previous != elastic;
+
+        let changed = target != pool.target || previous != elastic;
         let refresh = pool.control.demand_sequence != queue.sequence;
         pool.control.demand_sequence = queue.sequence;
         if changed {
-            pool.target_by_version = targets;
+            pool.target = target;
             pool.scale_revision = Revision::new().as_str().into();
         }
         if changed || refresh || pool.control.capacity != capacity {

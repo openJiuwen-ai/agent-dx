@@ -77,7 +77,7 @@ pub fn shared_draft() -> TemplateDraft {
     serde_json::from_value(json!({
         "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
         "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true,"service":[{"protocol":"http","port":8080}],
+        "shared_service":true,"service":[{"protocol":"http","port":8080},{"protocol":"ws","port":8081}],
         "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
     }))
     .unwrap()
