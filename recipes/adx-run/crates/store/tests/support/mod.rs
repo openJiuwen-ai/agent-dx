@@ -1,8 +1,5 @@
 //! Shared fixtures for the alias and session store contracts.
-use adx_agent_core::{
-    activator::{AliasRequest, AliasSnapshot},
-    TemplateDraft,
-};
+use adx_agent_core::{activator::AliasSnapshot, TemplateDraft};
 use adx_agent_store::{
     AgentState, Error, Index, Key, PoolIntent, Record, RedisRepository, Repository, Result,
     ServiceMember, Transaction,
@@ -27,14 +24,6 @@ pub async fn redis_clients() -> (Arc<RedisRepository>, Arc<RedisRepository>) {
         )
     };
     (connect().await, connect().await)
-}
-
-pub fn prod_scope() -> AliasRequest {
-    AliasRequest {
-        tenant: "tenant".into(),
-        template: "chat".into(),
-        alias: "prod".into(),
-    }
 }
 
 pub async fn read_pool(state: &AgentState, alias: &str) -> PoolIntent {
@@ -84,14 +73,12 @@ impl Repository for LoseCommitReply {
     }
 }
 
-pub fn shared_draft(wait_ms: u32) -> TemplateDraft {
-    let mut draft: TemplateDraft = serde_json::from_value(json!({
+pub fn shared_draft() -> TemplateDraft {
+    serde_json::from_value(json!({
         "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
         "resources":{"cpu_millis":1000,"memory_mib":512},
         "shared_service":true,"service":[{"protocol":"http","port":8080}],
         "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
     }))
-    .unwrap();
-    draft.admission_wait_timeout_ms = std::num::NonZeroU32::new(wait_ms);
-    draft
+    .unwrap()
 }

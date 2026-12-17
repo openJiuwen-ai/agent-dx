@@ -44,24 +44,17 @@ impl PoolIntent {
     pub(crate) fn reset_targets(&mut self) -> Result<()> {
         self.control.capacity.clear();
         self.control.pending_creates.clear();
-        self.target_by_version.clear();
-        if !self.control.retiring {
-            let total = self
-                .control
-                .manual_target
-                .unwrap_or(self.policy.reserved_replicas);
-            let mut targets = self
-                .policy
-                .weighted_targets(&self.config.versions, total)
-                .map_err(Error::Invalid)?;
-            // Returning to automatic control must not evict active elastic members.
-            if self.control.manual_target.is_none() {
-                for (v, n) in &mut targets {
-                    *n = (*n).max(self.active_members(v));
-                }
-            }
-            self.target_by_version = targets;
+        let v = ServicePoolPolicy::active_version(&self.config.versions).map_err(Error::Invalid)?;
+        if self.config.rules.iter().any(|rule| rule.version != v) {
+            return Err(Error::Invalid(
+                "shared service rule targets an inactive version".into(),
+            ));
         }
+        self.target_by_version = [(
+            v.to_owned(),
+            self.policy.reserved_replicas.max(self.active_members(v)),
+        )]
+        .into();
         Ok(())
     }
 
@@ -220,12 +213,9 @@ impl AgentState {
         let mut checks = vec![Check { key, expected }];
         let mut writes = vec![value];
         if let Some(policy) = effective {
-            let (mut control, draining_by_version, allocated_by_version) = saved_pool
+            let (control, draining_by_version, allocated_by_version) = saved_pool
                 .map(|p| (p.control, p.draining_by_version, p.allocated_by_version))
                 .unwrap_or_default();
-            control
-                .startup_ms
-                .retain(|v, _| config.versions.iter().any(|entry| entry.version == *v));
             let mut intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
                 target_by_version: Default::default(),

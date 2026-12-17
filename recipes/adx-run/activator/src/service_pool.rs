@@ -25,11 +25,8 @@ impl Activator {
                 let mut cutoff = None;
                 if key.is_none() && Instant::now() >= next_alert {
                     next_alert = Instant::now() + Duration::from_secs(10);
-                    if let (Ok(settings), Ok(now)) = tokio::join!(
-                        service.state.effective_pool_settings(),
-                        service.state.service_time_ms()
-                    ) {
-                        cutoff = now.checked_sub(u64::from(settings.drain_alert_seconds) * 1000);
+                    if let Ok(now) = service.state.service_time_ms().await {
+                        cutoff = now.checked_sub(60_000);
                     }
                 }
                 if let Err(error) = service.reconcile_pools(key, cutoff).await {

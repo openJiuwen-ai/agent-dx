@@ -16,7 +16,7 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-use support::{allocate, prod_scope, read_pool, redis_clients, shared_draft, LoseCommitReply};
+use support::{allocate, read_pool, redis_clients, shared_draft, LoseCommitReply};
 
 async fn saved_session(
     state: &AgentState,
@@ -120,9 +120,6 @@ fn request(
             port: None,
         },
         ttl_seconds: ttl,
-        member_id: None,
-        retry_of: None,
-        transient: false,
         metadata_digest: None,
     }
 }
@@ -191,7 +188,7 @@ async fn alias_sessions_with_two_independent_redis_clients() {
 #[ignore = "requires disposable Redis with notify-keyspace-events K$g"]
 async fn ingress_and_planner_wake_across_redis_connections() {
     let (writer, planner) = redis_clients().await;
-    let ingress = AgentState::ingress(writer);
+    let ingress = AgentState::ingress(writer).unwrap();
     ready_pool(&ingress, "tenant", "prod").await;
     let mut changes = planner.subscribe_changes().await.unwrap();
     let peer = AgentState::new(planner);
@@ -579,7 +576,7 @@ async fn expired_forwarding_releases_capacity_once_without_replay() {
     complete(&a, &two, &second).await;
     assert!(matches!(
         a.try_admit_service(&two, 200_000).await.unwrap(),
-        Admission::Duplicate(saved) if !saved.unsent && saved.phase == adx_agent_core::session::ReceiptPhase::Suspect
+        Admission::Duplicate(saved) if saved.phase == adx_agent_core::session::ReceiptPhase::Suspect
     ));
     for receipt in [&first, &second] {
         assert!(a
@@ -591,13 +588,13 @@ async fn expired_forwarding_releases_capacity_once_without_replay() {
 }
 
 #[tokio::test]
-async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
+async fn a_cutover_keeps_the_alias_budget_for_both_versions() {
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(Arc::new(
         AtomicU64::new(10000),
     ))));
-    state.publish("tenant", &shared_draft(5000)).await.unwrap();
+    state.publish("tenant", &shared_draft()).await.unwrap();
     ready_pool(&state, "tenant", "prod").await;
-    state.publish("tenant", &shared_draft(3000)).await.unwrap();
+    state.publish("tenant", &shared_draft()).await.unwrap();
     let bound = request("tenant", "prod", "old", "old-0", None);
     let deadline = adx_agent_core::unix_time_millis() + 30_000;
     let previous = reserve(&state, &bound, deadline).await;
@@ -621,7 +618,7 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
         assert_eq!(new.mapping.version, "2");
         assert_ne!(new.mapping.environment_id, previous.mapping.environment_id);
     }
-    for (session, expected) in [("old", 5000), ("new", 3000)] {
+    for (session, expected) in [("old", 2000), ("new", 2000)] {
         let later = request("tenant", "prod", session, "overflow", Some(0));
         let Admission::Full { until } = state.try_admit_service(&later, deadline).await.unwrap()
         else {
@@ -810,52 +807,6 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
 }
 
 #[tokio::test]
-async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_stop() {
-    let a = AgentState::new(Arc::new(MemoryRepository::default()));
-    ready_pool(&a, "tenant", "prod").await;
-    let mut r = request("tenant", "prod", "retry", "operation", None);
-    let deadline = adx_agent_core::unix_time_millis() + 120000;
-    let first = reserve(&a, &r, deadline).await;
-    let m = member_for(&a, &first).await;
-    r.retry_of = Some(first.admission_id.clone());
-    assert!(matches!(
-        a.try_admit_service(&r, deadline).await.unwrap(),
-        Admission::Duplicate(_)
-    ));
-    a.fence_service_member(&m).await.unwrap();
-    let m = a
-        .service_member_by_binding(&m.binding)
-        .await
-        .unwrap()
-        .unwrap();
-    a.sweep_service_activity(&m).await.unwrap();
-    assert!(matches!(
-        a.try_admit_service(&r, deadline).await.unwrap(),
-        Admission::Full { .. }
-    ));
-    let mut external = r.clone();
-    external.retry_of = None;
-    assert!(matches!(
-        a.try_admit_service(&external, deadline).await.unwrap(),
-        Admission::Duplicate(_)
-    ));
-    let mut config = read_pool(&a, "prod").await;
-    config.policy.max_replicas = 2;
-    config.policy.reserved_replicas = 2;
-    let alias = apply_pool(&a, config, "replace").await;
-    let next = allocate(&a, &alias, "1").await.unwrap();
-    mark_ready(&a, &next, "new-runtime").await;
-    let new = reserve(&a, &r, deadline).await;
-    assert_eq!(new.attempt, 2);
-    assert_eq!(new.mapping.runtime_id, "new-runtime");
-    assert!(a
-        .complete_service_request(&external, &first.admission_id)
-        .await
-        .is_err());
-    assert_eq!(saved_session(&a, &r).await.in_flight, 1);
-}
-
-#[tokio::test]
 async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reservations() {
     let (a, clock) = timed_pool(10_000).await;
     let mut initial = read_pool(&a, "prod").await;
@@ -917,119 +868,6 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
     assert_eq!(p.control.capacity["1"].pending, 129);
 }
 
-async fn slow_pool() -> (AgentState, Arc<AtomicU64>) {
-    let (state, clock) = timed_pool(10_000).await;
-    let get = || read_pool(&state, "prod");
-    let mut pool = get().await;
-    pool.policy.reserved_replicas = 5;
-    pool.policy.max_replicas = 6;
-    pool.policy.target_concurrency = 1;
-    let alias = apply_pool(&state, pool, "slow").await;
-    for i in 1..5 {
-        let m = allocate(&state, &alias, "1").await.unwrap();
-        clock.fetch_add(3000, Ordering::SeqCst);
-        mark_ready(&state, &m, &format!("runtime{i}")).await;
-    }
-    (state, clock)
-}
-
-#[tokio::test]
-async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts() {
-    let (state, clock) = slow_pool().await;
-    let get = || read_pool(&state, "prod");
-    for i in 0..6 {
-        let r = request("tenant", "prod", &format!("s{i}"), "req", None);
-        let result = state.try_admit_service(&r, 100_000).await.unwrap();
-        assert_eq!(matches!(result, Admission::Reserved(_)), i < 5);
-    }
-    clock.fetch_add(100, Ordering::SeqCst);
-    state.plan_service_capacity(&get().await).await.unwrap();
-    let pool = get().await;
-    assert_eq!(pool.control.capacity["1"].queued, 1);
-    assert_eq!(pool.committed_slots(), 5);
-}
-
-#[tokio::test]
-async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
-    use adx_agent_core::service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind};
-    let (state, _) = timed_pool(10_000).await;
-    let get = || read_pool(&state, "prod");
-    let mut pool = get().await;
-    let draft = state
-        .template("tenant", "chat", "1")
-        .await
-        .unwrap()
-        .unwrap();
-    state
-        .publish("tenant", &TemplateDraft::from(&draft))
-        .await
-        .unwrap();
-    pool.config.versions[0].weight = 80;
-    pool.config
-        .versions
-        .push(adx_agent_core::alias::VersionWeight {
-            version: "2".into(),
-            weight: 20,
-        });
-    pool.policy.max_replicas = 3;
-    pool.policy.target_concurrency = 1;
-    let alias = apply_pool(&state, pool, "split").await;
-    let scope = prod_scope();
-    for target in [1, 2] {
-        let operation_id = format!("scale-{target}");
-        state
-            .command_service_pool(&PoolCommand {
-                scope: scope.clone(),
-                operation_id: operation_id.clone(),
-                expected_revision: get().await.scale_revision,
-                action: PoolAction::Scale {
-                    target: Some(target),
-                },
-            })
-            .await
-            .unwrap();
-        if target == 1 {
-            let op = state
-                .query_service_pool(&PoolQuery {
-                    scope: scope.clone(),
-                    query: PoolQueryKind::Operation { operation_id },
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(op["operation"]["status"], "complete");
-        }
-    }
-    let m = allocate(&state, &alias, "1").await.unwrap();
-    mark_ready(&state, &m, "second").await;
-    let members = state
-        .service_members(&alias.config, None, 10)
-        .await
-        .unwrap();
-    let first_id = &members
-        .iter()
-        .map(|(_, m)| m.binding.binding_id.clone())
-        .min()
-        .unwrap();
-    let mut pinned = request("tenant", "prod", "pinned", "a", None);
-    pinned.member_id = Some(first_id.clone());
-    let r = reserve(&state, &pinned, 30000).await;
-    let mut next = pinned.clone();
-    next.request_id = "b".into();
-    assert!(matches!(
-        state.try_admit_service(&next, 30000).await.unwrap(),
-        Admission::Full { .. }
-    ));
-    complete(&state, &pinned, &r).await;
-    let sid = (0..50)
-        .map(|i| format!("new-{i}"))
-        .find(|s| alias.config.select(s).unwrap() == "1")
-        .unwrap();
-    let new = request("tenant", "prod", &sid, "c", None);
-    let r = reserve(&state, &new, 30000).await;
-    assert_ne!(&r.mapping.member_id, first_id);
-}
-
 #[tokio::test]
 async fn waiting_is_scoped_and_only_the_next_request_retries() {
     let (state, clock) = timed_pool(10000).await;
@@ -1067,7 +905,7 @@ async fn waiting_is_scoped_and_only_the_next_request_retries() {
 
 async fn full_pool_cutover(state: &AgentState, planner: &AgentState, plan_first: bool) {
     ready_pool(state, "tenant", "prod").await;
-    state.publish("tenant", &shared_draft(3000)).await.unwrap();
+    state.publish("tenant", &shared_draft()).await.unwrap();
     let get = || read_pool(planner, "prod");
     let mut pool = get().await;
     let old = state
@@ -1132,15 +970,6 @@ async fn stopped_with_waiter(
     else {
         panic!("second request should queue")
     };
-    let mut directed = request("tenant", "prod", "s", "directed", None);
-    directed.member_id = Some(old.binding.binding_id.clone());
-    assert!(matches!(
-        ingress
-            .try_admit_service(&directed, deadline)
-            .await
-            .unwrap(),
-        Admission::Full { .. }
-    ));
     controller.fence_service_member(&old).await.unwrap();
     let stopped = controller
         .set_service_member_draining(&old, true)
@@ -1155,13 +984,8 @@ async fn stopped_with_waiter(
             .waiting_counts(&read_pool(ingress, "prod").await)
             .await
             .unwrap(),
-        (1, 1)
+        (1, 0)
     );
-    assert!(ingress
-        .try_admit_service(&directed, deadline)
-        .await
-        .is_err());
-    assert!(ingress.cancel_wait(&directed).await.unwrap());
     let member = member_for(controller, &receipt).await;
     assert_eq!((member.running_requests, member.sessions), (0, 0));
     (waiting, member, until)
@@ -1214,79 +1038,91 @@ async fn full_pool_cutover_and_stopped_waiter_across_redis_clients() {
 }
 
 #[tokio::test]
-async fn slow_start_history_allows_one_cold_start_without_extending_the_wait() {
-    use adx_agent_core::service_pool::{PoolAction, PoolCommand};
-    let (state, clock) = slow_pool().await;
-    let get = || read_pool(&state, "prod");
-    let mut pool = get().await;
-    pool.policy.reserved_replicas = 0;
-    let alias = apply_pool(&state, pool, "no-reserve").await;
-    for target in [Some(0), None] {
-        state
-            .command_service_pool(&PoolCommand {
-                scope: prod_scope(),
-                operation_id: if target.is_some() { "manual" } else { "auto" }.into(),
-                expected_revision: get().await.scale_revision,
-                action: PoolAction::Scale { target },
-            })
-            .await
-            .unwrap();
-        if target.is_some() {
-            for (_, m) in state
-                .service_members(&alias.config, None, 20)
-                .await
-                .unwrap()
-            {
-                let m = state
-                    .set_service_member_draining(&m, true)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let (_, deleting) = state
-                    .begin_service_member_delete(&m)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                state.finish_service_member_delete(&deleting).await.unwrap();
-            }
+async fn fifo_covers_new_and_bound_requests_competing_for_one_slot() {
+    for bound_first in [false, true] {
+        let (state, _) = timed_pool(1000).await;
+        let mut pool = read_pool(&state, "prod").await;
+        pool.policy.target_concurrency = 1;
+        apply_pool(&state, pool, "one").await;
+        let old = request("tenant", "prod", "bound", "0", None);
+        let held = reserve(&state, &old, 5000).await;
+        let bound = request("tenant", "prod", "bound", "1", None);
+        let new = request("tenant", "prod", "other", "2", None);
+        let (first, last) = if bound_first {
+            (bound, new)
+        } else {
+            (new, bound)
+        };
+        for r in [&first, &last] {
+            assert!(matches!(
+                state.try_admit_service(r, 5000).await.unwrap(),
+                Admission::Full { .. }
+            ));
         }
-    }
-    assert_eq!(get().await.committed_slots(), 0);
-    assert_eq!(
-        get().await.control.startup_ms["1"],
-        [0, 3000, 3000, 3000, 3000]
-    );
-    let now = clock.load(Ordering::SeqCst);
-    let until = now + 2000;
-    let input = |session| request("tenant", "prod", session, "req", None);
-    for id in ["first", "second", "third"] {
+        complete(&state, &old, &held).await;
         assert!(matches!(
-            state.try_admit_service(&input(id), now + 10_000).await.unwrap(),
-            Admission::Full { until: t } if t == until
+            state.try_admit_service(&last, 5000).await.unwrap(),
+            Admission::Full { .. }
         ));
+        let first_receipt = reserve(&state, &first, 5000).await;
+        complete(&state, &first, &first_receipt).await;
+        reserve(&state, &last, 5000).await;
     }
-    clock.fetch_add(100, Ordering::SeqCst);
-    for _ in 0..2 {
-        state.plan_service_capacity(&get().await).await.unwrap();
-        assert_eq!(get().await.committed_slots(), 1);
-    }
-    let first = allocate(&state, &alias, "1").await.unwrap();
-    assert!(state
-        .mark_service_creation_started(&first, &Default::default())
+}
+
+#[tokio::test]
+#[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
+async fn two_redis_sweepers_reclaim_only_the_expired_forward() {
+    use adx_agent_core::session::{ReceiptPhase, ReceiptUpdateKind};
+    let (x, y) = redis_clients().await;
+    let (a, b) = (AgentState::new(x), AgentState::new(y));
+    ready_pool(&a, "tenant", "prod").await;
+    let old = request("tenant", "prod", "affinity", "lost", None);
+    let deadline = a.service_time_ms().await.unwrap() + 60_000;
+    let expired = reserve(&a, &old, deadline).await;
+    a.transition_receipt(&expired, ReceiptUpdateKind::Forwarding, deadline)
         .await
-        .unwrap());
-    state.plan_service_capacity(&get().await).await.unwrap();
-    assert_eq!(get().await.committed_slots(), 1);
-    clock.store(until, Ordering::SeqCst);
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(adx_agent_store::LEASE_MS + 100)).await;
+    let new = request("tenant", "prod", "affinity", "live", None);
+    let live = reserve(&b, &new, deadline).await;
+    let m = member_for(&a, &live).await;
+    assert_eq!(m.running_requests, 2);
+    let (first, second) = tokio::join!(a.sweep_service_activity(&m), b.sweep_service_activity(&m));
+    first.unwrap();
+    second.unwrap();
+    assert!(a
+        .transition_receipt(&expired, ReceiptUpdateKind::Renew, deadline)
+        .await
+        .is_err());
+    complete(&a, &old, &expired).await;
+    assert!(
+        matches!(b.try_admit_service(&old, deadline).await.unwrap(), Admission::Duplicate(r) if r.phase == ReceiptPhase::Suspect)
+    );
+    assert_eq!(member_for(&a, &live).await.running_requests, 1);
+    assert_eq!(saved_session(&b, &new).await.in_flight, 1);
+    complete(&b, &new, &live).await;
+    assert_eq!(member_for(&a, &live).await.running_requests, 0);
+}
+
+#[tokio::test]
+async fn a_busy_affinity_does_not_block_a_different_member() {
+    let (s, _) = timed_pool(1000).await;
+    let mut pool = read_pool(&s, "prod").await;
+    pool.policy.target_concurrency = 1;
+    pool.policy.reserved_replicas = 2;
+    pool.policy.max_replicas = 2;
+    let alias = apply_pool(&s, pool, "two").await;
+    let second = allocate(&s, &alias, "1").await.unwrap();
+    mark_ready(&s, &second, "other-runtime").await;
+    let req = |id| request("tenant", "prod", "same", id, None);
+    let held = reserve(&s, &req("held"), 5000).await;
     assert!(matches!(
-        state.try_admit_service(&input("first"), until).await.unwrap(),
-        Admission::DeadlineElapsed { until: t } if t == until
+        s.try_admit_service(&req("next"), 5000).await.unwrap(),
+        Admission::Full { .. }
     ));
-    state.plan_service_capacity(&get().await).await.unwrap();
-    clock.store(now + 3100, Ordering::SeqCst);
-    mark_ready(&state, &first, "cold-runtime").await;
-    let later = input("later");
-    let receipt = reserve(&state, &later, now + 5000).await;
-    assert_eq!(receipt.mapping.runtime_id, "cold-runtime");
-    complete(&state, &later, &receipt).await;
+    let other = reserve(&s, &request("tenant", "prod", "other", "go", None), 5000).await;
+    assert_ne!(other.mapping.member_id, held.mapping.member_id);
+    complete(&s, &req("held"), &held).await;
+    assert_eq!(reserve(&s, &req("next"), 5000).await.mapping, held.mapping);
 }

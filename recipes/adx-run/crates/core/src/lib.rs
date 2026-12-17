@@ -210,9 +210,6 @@ pub struct TemplateDraft {
     /// Opt in to serving isolated Sessions from a shared Harness.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_service: bool,
-    /// Default admission wait for this published version, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission_wait_timeout_ms: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_prepare_snapshot: bool,
     /// Whether a new Environment restored from Golden prefers the snapshot's source node.
@@ -252,9 +249,6 @@ pub struct TemplateVersion {
     /// Opt in to serving isolated Sessions from a shared Harness.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_service: bool,
-    /// Default admission wait for this published version, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission_wait_timeout_ms: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_prepare_snapshot: bool,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
@@ -311,7 +305,6 @@ impl TemplateDraft {
             image: self.image.clone(),
             isolation_runtime: self.isolation_runtime.clone(),
             shared_service: self.shared_service,
-            admission_wait_timeout_ms: self.admission_wait_timeout_ms,
             auto_prepare_snapshot: self.auto_prepare_snapshot,
             prefer_golden_snapshot_source: self.prefer_golden_snapshot_source,
             snapshot_preparation: self
@@ -338,7 +331,6 @@ impl From<&TemplateVersion> for TemplateDraft {
             image: template.image.clone(),
             isolation_runtime: template.isolation_runtime.clone(),
             shared_service: template.shared_service,
-            admission_wait_timeout_ms: template.admission_wait_timeout_ms,
             auto_prepare_snapshot: template.auto_prepare_snapshot,
             prefer_golden_snapshot_source: template.prefer_golden_snapshot_source,
             env: template.env.clone(),

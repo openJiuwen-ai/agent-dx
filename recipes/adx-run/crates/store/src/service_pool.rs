@@ -249,28 +249,12 @@ impl AgentState {
             {
                 return Ok(());
             }
-            let mut checks = vec![check(&key, &record)];
+            let checks = vec![check(&key, &record)];
             let mut writes = Vec::new();
             if phase != ServiceMemberPhase::Ready {
                 member.idle_since_ms = None;
             } else if member.ready_ms.is_none() {
-                let now = self.store.time_ms().await?;
-                member.ready_ms = Some(now);
-                let binding = &member.binding;
-                let pool_key = member.pool_key()?;
-                let (row, mut pool) = self
-                    .load::<PoolIntent>(&pool_key)
-                    .await?
-                    .ok_or_else(|| Error::Conflict("pool removed".into()))?;
-                let history = pool
-                    .control
-                    .startup_ms
-                    .entry(binding.template_ref.name().into())
-                    .or_default();
-                history.push(now.saturating_sub(member.created_ms));
-                history.drain(..history.len().saturating_sub(32));
-                checks.push(check(&pool_key, &row));
-                writes.push(put(&pool_key, &pool)?);
+                member.ready_ms = Some(self.store.time_ms().await?);
             }
             member.phase = phase;
             member.draining_ready = draining_ready;
@@ -610,23 +594,13 @@ impl AgentState {
                 if pending.get(version).is_some_and(Vec::is_empty) {
                     pending.remove(version);
                 }
-                let (settings, _) = self.settings_snapshot().await?;
-                if settings.expected.as_ref().map(|v| v.as_str())
-                    != pool.control.settings_revision.as_deref()
-                {
-                    return Ok(None);
-                }
-                checks.push(settings);
                 let (qcheck, mut queue) = self
                     .queue_snapshot(&alias.tenant, &alias.template, &alias.alias)
                     .await?;
                 let now = self.store.time_ms().await?;
                 if queue.prune(now)
                     || queue.sequence != pool.control.demand_sequence
-                    || !queue
-                        .items
-                        .iter()
-                        .any(|w| w.version == version && w.pinned.is_none())
+                    || !queue.items.iter().any(|w| w.pinned.is_none())
                 {
                     self.notify_pool(&alias.tenant, &alias.template, &alias.alias)
                         .await;

@@ -240,7 +240,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let shared: TemplateDraft = serde_json::from_value(json!({
                 "name": "chat", "image": "chat:1", "isolation_runtime": "runc",
                 "resources": {"cpu_millis": 1000, "memory_mib": 512},
-                "shared_service": true, "admission_wait_timeout_ms": 120,
+                "shared_service": true,
                 "service": [{"protocol": "http", "port": backend_port}, {"protocol": "ws", "port": spring_port.unwrap_or(8081)}],
                 "readiness_probe": {"http_get": {"port": backend_port, "path": "/ready"}}
             })).unwrap();
@@ -251,7 +251,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                     "versions":[{"version":"1", "weight":1}]},
                 "operation_id":"enable",
                 "service_pool": {"reserved_replicas":1, "max_replicas":1,
-                    "target_concurrency":8}
+                    "target_concurrency":8, "admission_wait_timeout_ms":120}
             })).unwrap();
             let alias = state.update_alias(&alias).await.unwrap();
             let member = state.reserve_service_member(&alias.config, &alias.revision, "1", None).await.unwrap().unwrap();
@@ -271,19 +271,15 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 let input = AdmissionRequest {
                     scope: SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S1".into() },
                     request_id: format!("existing-{index}"), owner:"fixture".into(),
-                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), member_id: None,retry_of:None,transient:false,metadata_digest: None,
+                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), metadata_digest: None,
                 };
                 let adx_agent_core::session::Admission::Reserved(receipt) =
                     state.try_admit_service(&input, adx_agent_core::unix_time_millis()+1000).await.unwrap()
                 else { panic!("expected fixture reservation") };
                 occupied.push((input, receipt));
             }
-            let settings = "/api/agent/v2/ops/service-pool/settings";
             let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
             for (path, token, expected) in [
-                (settings, None, hyper::StatusCode::UNAUTHORIZED),
-                (settings, Some("Bearer test-user"), hyper::StatusCode::OK),
-                (settings, Some("Bearer other-user"), hyper::StatusCode::OK),
                 (pool_path, None, hyper::StatusCode::UNAUTHORIZED),
                 (pool_path, Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
                 (pool_path, Some("Bearer test-user"), hyper::StatusCode::OK),
@@ -293,21 +289,6 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                     request = request.header("X-ADX-AUTH", value);
                 }
                 let response = sender.send_request(request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
-                assert_eq!(response.status(), expected);
-                let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
-            }
-            let pool = state.service_pool("tenant", "chat", "prod").await.unwrap().unwrap();
-            for (tenant_key, expected) in [
-                ("Bearer other-user", hyper::StatusCode::BAD_REQUEST),
-                ("Bearer test-user", hyper::StatusCode::ACCEPTED),
-            ] {
-                let scale = hyper::Request::put(format!("{pool_path}/scale"))
-                    .header("Host", "localhost").header("X-ADX-AUTH", tenant_key)
-                    .body(http_body_util::Full::new(bytes::Bytes::from(json!({
-                        "operation_id": "scale-with-tenant-key", "expected_revision": pool.scale_revision,
-                        "mode": "manual", "target": 1
-                    }).to_string()))).unwrap();
-                let response = sender.send_request(scale).await.unwrap();
                 assert_eq!(response.status(), expected);
                 let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
             }

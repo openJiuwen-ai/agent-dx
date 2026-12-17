@@ -63,7 +63,7 @@ helm template adx-run recipes/adx-run/deploy/helm -f recipes/adx-run/deploy/helm
 
 ## 共享别名
 
-默认只配置 Activator 发现。显式设置 `run.shared_pool: {}` 即可为入口生成 `session_store`，复用 Run 的 Redis 地址、凭据和命名空间。Activator 按共享池的等待会话和可用转发名额扩容，连续空闲后回收。调整回收窗口和冷却时间见[运维配置](../../reference.md#自动扩缩容及运维配置)。
+默认只配置 Activator 发现。显式设置 `run.shared_pool: {}` 即可为入口生成 `session_store`，复用 Run 的 Redis 地址、凭据和命名空间。Activator 按共享池的等待会话和可用转发名额扩容，连续空闲后回收。等待队列上限见[运维配置](../../reference.md#自动扩缩容及运维配置)。
 
 ## 存量 Binding 索引升级
 

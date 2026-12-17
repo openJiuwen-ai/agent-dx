@@ -182,13 +182,13 @@ CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 启动配置见 [共享别名成员就绪](../activator/README.md#共享别名成员就绪)。
 
 - 每个 Run Ingress 通过 Coordinator 的路由订阅独立获取转发目标。成员就绪后若本地仍缺少匹配路由，该副本在原请求期限内等待更新。升级时从 Activator 和 Helm 覆盖值中移除旧的路由探测配置。
-- 共享池生命周期操作与模板、别名管理共用 Run Ingress 和租户鉴权。通过可信网关的路由规则限制管理端点的访问，并用网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
+- 共享池查询与模板、别名管理共用 Run Ingress 和租户鉴权。通过可信网关的路由规则限制管理端点的访问，并用网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
 - 最终用户的 Session 访问授权由受信业务入口处理，Harness 按会话隔离请求上下文、工作区与业务凭据。转发可以携带 Harness 所需的业务 Authorization。
 - 并发扩容和空闲缩容使用共享 Redis 中的会话、等待、转发和创建记录。无需额外部署资源采集服务。
-- 先用旧版本排空原有共享池，再用当前版本在独立、空的 Run 存储命名空间发布六字段策略。不要让新旧控制器共写一个池。GET 和 PATCH 运维设置沿用模板鉴权，变更影响同一 Run 命名空间的全部池。详见[自动扩缩容及运维配置](../reference.md#自动扩缩容及运维配置)。
+- 所有 Run Ingress 配置相同的 `ADX_RUN_SESSION_QUEUE_LIMIT` 和 `ADX_RUN_POOL_QUEUE_LIMIT`。省略时分别为 32 和 1000。使用新存储命名空间部署，避免不同协议版本共写。详见[自动扩缩容及运维配置](../reference.md#自动扩缩容及运维配置)。
 
-### 组件重启与退役
+### 组件重启与恢复
 
 本功能假设 Redis 可用且元数据连续。Run 组件重启后从 Redis 读取池、成员、会话、队列和收据。入口失联后，Activator 按 Redis 时间结算过期的转发租约。结果未知的收据保留为 `suspect`，按原请求 ID 查询和核对业务结果，禁止自动重放。
 
-使用管理接口退役别名后，按操作 ID 检查进度。`complete` 表示已归还所有服务名额。另查 `cleanup_pending` 和 Core 中的 Environment 状态确认资源清理进度。不得以服务名额归零推断业务已完成或底层资源已释放。详见[共享池管理](../reference.md#共享池管理)。
+使用 `cleanup_pending` 和 Core 中的 Environment 状态核查资源清理进度。服务名额归零不能证明底层资源已释放。详见[共享池管理](../reference.md#共享池管理)。
