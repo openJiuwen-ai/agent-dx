@@ -6,7 +6,7 @@ use crate::{
 use adx_agent_api::{request::RequestContext, Error};
 use adx_agent_core::{
     activator::AliasRequest,
-    service_pool::{PoolCommand, PoolQuery, PoolQueryKind},
+    service_pool::{PoolCommand, PoolQuery},
 };
 use data_plane_gateway::ingress::{response_text, ProxyBody};
 use http::{Method, Request, Response, StatusCode};
@@ -76,38 +76,28 @@ impl AgentApi {
             template: segment(template)?,
             alias: segment(alias)?,
         };
-        let query = head.uri.query();
+        if head.uri.query().is_some() {
+            return Err(Error::Invalid(
+                "service pool operations do not accept query parameters".into(),
+            ));
+        }
         if head.method == Method::GET {
-            if action != ["members"] && query.is_some() {
-                return Err(Error::Invalid(
-                    "query parameters are only valid for member pagination".into(),
-                ));
-            }
-            let query = match action {
-                [] | [""] => PoolQueryKind::Status,
-                ["members"] => parse_page(query)?,
-                ["operations", id] => PoolQueryKind::Operation {
-                    operation_id: segment(id)?,
-                },
-                ["sessions", id] => PoolQueryKind::Session {
-                    session_id: segment(id)?,
-                },
-                ["sessions", session, "requests", id] => PoolQueryKind::Receipt {
-                    session_id: segment(session)?,
-                    request_id: segment(id)?,
-                },
+            let operation_id = match action {
+                [] | [""] => None,
+                ["operations", id] => Some(segment(id)?),
                 _ => return Err(Error::NotFound),
             };
             let value = self
                 .managed
-                .query_service_pool(context, &PoolQuery { scope, query })
+                .query_service_pool(
+                    context,
+                    &PoolQuery {
+                        scope,
+                        operation_id,
+                    },
+                )
                 .await?;
             return Ok(json_response(StatusCode::OK, &value, None));
-        }
-        if query.is_some() {
-            return Err(Error::Invalid(
-                "service pool operations do not accept query parameters".into(),
-            ));
         }
         if !matches!((&head.method, action), (&Method::PUT, ["scale"])) {
             return Err(Error::NotFound);
@@ -158,30 +148,4 @@ impl AgentApi {
             .insert(http::header::LOCATION, location);
         Ok(response)
     }
-}
-
-fn parse_page(query: Option<&str>) -> Result<PoolQueryKind, Error> {
-    let mut size = None;
-    let mut token = None;
-    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
-        match name.as_ref() {
-            "page_size" if size.is_none() => {
-                size = Some(
-                    value
-                        .parse()
-                        .map_err(|_| Error::Invalid("invalid page_size".into()))?,
-                )
-            }
-            "page_token" if token.is_none() => token = Some(value.into_owned()),
-            _ => {
-                return Err(Error::Invalid(
-                    "duplicate or unknown member pagination parameter".into(),
-                ))
-            }
-        }
-    }
-    Ok(PoolQueryKind::Members {
-        page_size: size.unwrap_or(adx_agent_core::activator::default_page_size()),
-        page_token: token,
-    })
 }

@@ -2,6 +2,8 @@
 
 `AgentState` 保存不可变 Template、AliasConfig 和 AgentBinding 元数据；`Repository` 提供原子条件持久化。生产使用 Redis，`test-memory` 仅供显式启用的测试，不作为故障降级存储。
 
+每个排队请求在入口只注册一次本地通知，重试和分页期间共用该通知。每个活跃池由一个本地任务批量续租；准入以 Redis 中的 FIFO 顺序为准。
+
 Run Ingress 使用独立的 AgentState 连接执行共享请求的准入和结算。会话、排队记录、成员并发和收据采用与 Activator 相同的条件事务。Redis 的 `service-waiters` 键空间通知用于唤醒容量计算，Activator 每秒对账。Run Ingress 订阅 `service-member` 的变更唤醒本地队首，并定期复查队列。
 
 每个 Run Ingress 最多缓存 1024 个池和版本组合的候选分页游标。游标仅用于选择下一页起点，读取成员和提交事务时不持有游标锁。准入冲突后重新读取权威状态，由同一 Redis CAS 校验池、队列、会话、收据和成员版本。
