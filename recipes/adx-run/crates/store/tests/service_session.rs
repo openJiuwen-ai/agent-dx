@@ -868,6 +868,38 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
     assert_eq!(p.control.capacity["1"].pending, 129);
 }
 
+async fn slow_pool() -> (AgentState, Arc<AtomicU64>) {
+    let (state, clock) = timed_pool(10_000).await;
+    let get = || read_pool(&state, "prod");
+    let mut pool = get().await;
+    pool.policy.reserved_replicas = 5;
+    pool.policy.max_replicas = 6;
+    pool.policy.target_concurrency = 1;
+    let alias = apply_pool(&state, pool, "slow").await;
+    for i in 1..5 {
+        let m = allocate(&state, &alias, "1").await.unwrap();
+        clock.fetch_add(3000, Ordering::SeqCst);
+        mark_ready(&state, &m, &format!("runtime{i}")).await;
+    }
+    (state, clock)
+}
+
+#[tokio::test]
+async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts() {
+    let (state, clock) = slow_pool().await;
+    let get = || read_pool(&state, "prod");
+    for i in 0..6 {
+        let r = request("tenant", "prod", &format!("s{i}"), "req", None);
+        let result = state.try_admit_service(&r, 100_000).await.unwrap();
+        assert_eq!(matches!(result, Admission::Reserved(_)), i < 5);
+    }
+    clock.fetch_add(100, Ordering::SeqCst);
+    state.plan_service_capacity(&get().await).await.unwrap();
+    let pool = get().await;
+    assert_eq!(pool.control.capacity["1"].queued, 1);
+    assert_eq!(pool.committed_slots(), 5);
+}
+
 #[tokio::test]
 async fn waiting_is_scoped_and_only_the_next_request_retries() {
     let (state, clock) = timed_pool(10000).await;

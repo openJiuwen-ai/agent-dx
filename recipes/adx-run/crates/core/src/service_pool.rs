@@ -65,6 +65,8 @@ pub struct ScaleControl {
     pub capacity: BTreeMap<String, Capacity>,
     /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
     pub pending_creates: BTreeMap<String, Vec<String>>,
+    /// Creation to first routable observation, oldest first per version.
+    pub startup_ms: BTreeMap<String, Vec<u64>>,
     pub demand_sequence: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

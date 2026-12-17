@@ -213,9 +213,12 @@ impl AgentState {
         let mut checks = vec![Check { key, expected }];
         let mut writes = vec![value];
         if let Some(policy) = effective {
-            let (control, draining_by_version, allocated_by_version) = saved_pool
+            let (mut control, draining_by_version, allocated_by_version) = saved_pool
                 .map(|p| (p.control, p.draining_by_version, p.allocated_by_version))
                 .unwrap_or_default();
+            control
+                .startup_ms
+                .retain(|v, _| config.versions.iter().any(|entry| entry.version == *v));
             let mut intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
                 target_by_version: Default::default(),
