@@ -787,6 +787,20 @@ pub mod runtime {
 }
 pub mod runtime_stream;
 
+/// Remote egress traffic monitor plugin contract (module M13). Node-local
+/// bidirectional streams: the Egress data plane forwards connection
+/// events, the plugin answers one verdict per event.
+pub mod egress_monitor {
+    tonic::include_proto!("adx.egress.monitor.v1");
+}
+
+/// External audit collector contract (module M5). One unary Export per
+/// audit record: the Egress data plane audit sink ships records as they
+/// are produced, the collector acknowledges each landed event.
+pub mod egress_audit {
+    tonic::include_proto!("adx.egress.audit.v1");
+}
+
 impl TryFrom<control::RetentionPolicy> for adx_core::lifecycle::RetentionPolicy {
     type Error = Error;
     fn try_from(value: control::RetentionPolicy) -> Result<Self> {
