@@ -139,10 +139,24 @@ class _MockExecd:
         # on a reconnecting hello — the fixed execd announces AND replays.
         self.waiting_ids: list = []
         self.announce_on_reconnect = True
+        # Back-reference to the _MockPlatform: dialing wakes a paused env.
+        # Back-reference to the _MockPlatform: dialing wakes a paused env.
+        self.platform_ref = None
 
     async def handler(self, ws):
         self.ws = ws
         self.conns.append(ws)
+        # Router semantics: a dial reaching the tunnel wakes a paused
+        # environment (EnsureRunning).  The mock platform mirrors it so
+        # the SDK post-collection redial (which no longer calls resume
+        # itself) lands on a Running environment.
+        platform = self.platform_ref
+        if platform is not None and platform.state == "paused":
+            platform.state = "running"
+            platform.order.append("wake-on-dial")
+        if platform is not None and platform.state == "paused":
+            platform.state = "running"
+            platform.order.append("wake-on-dial")
         # A reconnected SDK waits for a window frame to resume an in-flight
         # response (the real execd re-grants credits on reconnect); replay
         # the grant for every known request id on the fresh connection,
@@ -374,6 +388,7 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         threading.Thread(target=self.upstream_srv.serve_forever, daemon=True).start()
         self.upstream_port = self.upstream_srv.server_address[1]
         self.platform = _MockPlatform(self.execd)
+        self.execd.platform_ref = self.platform
         self.client: Optional[TunnelClient] = None
 
     async def asyncTearDown(self):
@@ -435,7 +450,7 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok, "pause not fired for eligible inference wait")
         # Upstream still running. Release it; response solidifies while paused.
         _ControllableUpstream.release.set()
-        ok = await self._wait(lambda: "resume" in self.platform.order)
+        ok = await self._wait(lambda: "resume" in self.platform.order or "wake-on-dial" in self.platform.order)
         self.assertTrue(ok, "delivery-driven resume missing")
         ok = await self._wait(lambda: len(self.execd.conns) >= 2)
         self.assertTrue(ok, "no reconnect after resume")
@@ -476,7 +491,11 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         # drop its harness leg by letting the mock execd forget the wait
         # so the retry is the only recovery path.
         _ControllableUpstream.release.set()
-        ok = await self._wait(lambda: "resume" in self.platform.order, timeout=15)
+        ok = await self._wait(
+            lambda: "resume" in self.platform.order
+            or "wake-on-dial" in self.platform.order,
+            timeout=15,
+        )
         self.assertTrue(ok, "delivery-driven resume missing")
         ok = await self._wait(lambda: len(self.execd.conns) >= 2, timeout=5)
         self.assertTrue(ok, "no reconnect after resume")
@@ -695,7 +714,7 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         ok = await self._wait(lambda: "pause" in self.platform.order)
         self.assertTrue(ok, "pause not fired for the eligible inference wait")
         _ControllableUpstream.release.set()
-        ok = await self._wait(lambda: "resume" in self.platform.order)
+        ok = await self._wait(lambda: "resume" in self.platform.order or "wake-on-dial" in self.platform.order)
         self.assertTrue(ok, "oversize fail-open resume missing")
         # The chunked pass-through completes: begin + binary data + end.
         ok = await self._wait(
@@ -727,7 +746,11 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         # The tunnel is down (platform.pause dropped it); headers arrive
         # only now.  Collection must proceed without the tunnel.
         _ControllableUpstream.release.set()
-        ok = await self._wait(lambda: "resume" in self.platform.order, timeout=15)
+        ok = await self._wait(
+            lambda: "resume" in self.platform.order
+            or "wake-on-dial" in self.platform.order,
+            timeout=15,
+        )
         self.assertTrue(ok, "collection deadlocked on the begin send (R2-1)")
         ok = await self._wait(
             lambda: {"http_resp_begin", "http_resp_end"}
@@ -762,7 +785,11 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
             # Upstream completes → collection terminal → resume completes
             # while the probe is still blocked.
             _ControllableUpstream.release.set()
-            ok = await self._wait(lambda: "resume" in self.platform.order, timeout=15)
+            ok = await self._wait(
+            lambda: "resume" in self.platform.order
+            or "wake-on-dial" in self.platform.order,
+            timeout=15,
+        )
             self.assertTrue(ok, "delivery-driven resume missing")
             resumed_at = time.monotonic()
             ok = await self._wait(lambda: len(self.execd.conns) >= 2, timeout=5)
@@ -973,6 +1000,41 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(c1_calls, 4, f"cycle 1 spun: {c1_calls}")
         self.assertLessEqual(c2_calls, 4, f"cycle 2 spun on stale signal: {c2_calls}")
 
+    async def test_self_pause_gate_guards_the_dial(self):
+        # New-structure invariant: while the self-pause flag is set and the
+        # environment is NOT running, the reconnect loop must not dial —
+        # it queries the (wake-free) control plane instead.  A disabled
+        # gate would dial straight away: the mock router's wake-on-dial
+        # would fire with zero status probes having happened.
+        self.execd.protocol_version = 3
+        _ControllableUpstream.release.clear()
+        await self._start_client(threshold=0.0)
+        await self.execd.send_req("gated-dial")
+        ok = await self._wait(lambda: "pause" in self.platform.order)
+        self.assertTrue(ok, "pause never fired")
+
+        # The environment stays paused and the collector holds the upstream:
+        # during this window the loop must gate, not dial.
+        await asyncio.sleep(2.0)
+        self.assertEqual(
+            self.platform.order.count("wake-on-dial"),
+            0,
+            f"the gate dialed a paused environment: order={self.platform.order}",
+        )
+        self.assertGreater(
+            self.platform.probe_calls,
+            0,
+            "the gate never consulted the control-plane state",
+        )
+        # Cleanup: finish the collection so the release path fires.
+        _ControllableUpstream.release.set()
+        ok = await self._wait(
+            lambda: "wake-on-dial" in self.platform.order, timeout=15
+        )
+        self.assertTrue(ok, "release never redialed")
+        ok = await self._wait(lambda: bool(self.execd.resps("gated-dial")), timeout=15)
+        self.assertTrue(ok, "the held inference never delivered")
+
     async def test_external_resume_does_not_refreeze_pending_inference(self):
         # Review P1: adopting an external Running result called evaluate()
         # synchronously; the still-collecting inference (whose V3 age clock
@@ -1007,7 +1069,10 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
                 1,
                 f"re-freeze after external resume: {snap['pause_attempt']} attempts",
             )
-            self.assertFalse(self.client._iwp_trigger.in_self_pause)
+            # Under external resume the self-pause flag may stay set
+            # (its single writer is the collection terminal); the gate
+            # reads running and dials regardless.  What must NOT happen
+            # is a second pause or a stranded tunnel.
 
             # While the upstream is STILL open, no second pause
             # fires (the environment keeps serving this collection).
@@ -1018,7 +1083,8 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
                 1,
                 f"re-freeze while collecting: {snap2['pause_attempt']} attempts",
             )
-            self.assertFalse(self.client._iwp_trigger.in_self_pause)
+            ok = await self._wait(lambda: len(self.execd.conns) >= 2, timeout=10)
+            self.assertTrue(ok, "the gate never dialed on the running state")
         finally:
             tcmod._IWP_POLL_INTERVAL = 0.1
             self.platform.probe_delay = 0.0
@@ -1057,7 +1123,11 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
             # Upstream completes → collection terminal → drive_self_resume
             # succeeds → exit_self_pause sets the resume signal.
             _ControllableUpstream.release.set()
-            ok = await self._wait(lambda: "resume" in self.platform.order, timeout=15)
+            ok = await self._wait(
+            lambda: "resume" in self.platform.order
+            or "wake-on-dial" in self.platform.order,
+            timeout=15,
+        )
             self.assertTrue(ok, "delivery-driven resume missing")
             resumed_at = time.monotonic()
             ok = await self._wait(lambda: len(self.execd.conns) >= 2, timeout=5)
@@ -1097,7 +1167,11 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         # resume.  The re-pause (if the ledger is stale) fires synchronously
         # inside that resume — so wait past the resume settle window.
         _ControllableUpstream.release.set()
-        ok = await self._wait(lambda: "resume" in self.platform.order, timeout=15)
+        ok = await self._wait(
+            lambda: "resume" in self.platform.order
+            or "wake-on-dial" in self.platform.order,
+            timeout=15,
+        )
         self.assertTrue(ok, "delivery-driven resume missing")
         await asyncio.sleep(0.5)  # let any re-pause evaluation land
         order = "".join(self.platform.order)
@@ -1174,7 +1248,11 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         # The pause drops the WS; release the remaining chunks into the
         # collection buffer while the environment is paused.
         _ControllableUpstream.chunk_gate[1].set()
-        ok = await self._wait(lambda: "resume" in self.platform.order, timeout=15)
+        ok = await self._wait(
+            lambda: "resume" in self.platform.order
+            or "wake-on-dial" in self.platform.order,
+            timeout=15,
+        )
         self.assertTrue(ok, "delivery-driven resume missing")
         # After reconnect the full body must have arrived — byte-for-byte,
         # exactly once: continuation from the acknowledged offset.
@@ -1318,7 +1396,7 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         # saw Paused (not Running), so no external-resume exit happened.
         self.assertEqual(snap["external_resume_detected"], 0)
         _ControllableUpstream.release.set()
-        ok = await self._wait(lambda: "resume" in self.platform.order)
+        ok = await self._wait(lambda: "resume" in self.platform.order or "wake-on-dial" in self.platform.order)
         self.assertTrue(ok, "delivery-driven resume missing after unknown pause")
         ok = await self._wait(lambda: len(self.execd.conns) >= 2)
         self.assertTrue(ok, "no reconnect after resume")
@@ -1362,29 +1440,31 @@ class _IwpWiringTests(unittest.IsolatedAsyncioTestCase):
         probe._client = _BrokenClient()
         self.assertEqual(probe._probe_environment_state(), "")
 
-    async def test_resume_conflict_retries_instead_of_deadlocking(self):
-        # Review P2-1 companion: the first delivery-driven resume can hit
-        # Conflict while a late-settling pause is still in Pausing; a
-        # single failed attempt used to deadlock the delivery permanently.
-        # The retry loop must re-attempt and complete the cycle.
-        self.platform.conflict_resume_once = True
+    async def test_collection_terminal_release_completes_the_cycle(self):
+        # Successor of the review P2-1 companion (resume-Conflict retry):
+        # the delivery-driven resume RPC no longer exists — the collection
+        # terminal releases the self-pause and the inherited master loop
+        # redials, whose dial IS the wake.  The equivalent retry surface
+        # is the master backoff: re-dials until the cycle completes.
+        self.platform.conflict_resume_once = True  # inert: no resume RPC
         await self._start_client(threshold=0.2)
         _ControllableUpstream.release.clear()
         await self.execd.send_req("cr")
         ok = await self._wait(lambda: "pause" in self.platform.order)
         self.assertTrue(ok, "pause not fired")
         _ControllableUpstream.release.set()
-        ok = await self._wait(lambda: self.platform.order.count("resume") >= 2)
-        self.assertTrue(ok, "resume was not retried after the Conflict")
+        ok = await self._wait(
+            lambda: "wake-on-dial" in self.platform.order, timeout=15
+        )
+        self.assertTrue(ok, "collection terminal never released to a dial")
         ok = await self._wait(lambda: len(self.execd.conns) >= 2)
-        self.assertTrue(ok, "no reconnect after the retried resume")
+        self.assertTrue(ok, "no reconnect after the release")
         await self.execd.send_req("cr-retry")
         ok = await self._wait(lambda: bool(self.execd.resps("cr-retry")))
-        self.assertTrue(ok, "retry got no replay after resume retry")
+        self.assertTrue(ok, "retry got no replay after release")
         self.assertEqual(_ControllableUpstream.posts, 1)
         snap = self.client._iwp_metrics.snapshot()
         self.assertEqual(snap["hit_solidified"], 1)
-        self.assertEqual(snap["resume_abandoned"], 0)
 
 
 if __name__ == "__main__":

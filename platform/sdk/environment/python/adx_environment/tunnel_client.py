@@ -69,7 +69,6 @@ _IWP_POLL_INTERVAL = 12.0
 #: Delivery-driven resume attempts before abandoning the self-pause
 #: fail-open (a resume can hit Conflict while an
 #: unknown-outcome pause is still settling, or the control plane flaps).
-_IWP_RESUME_ATTEMPTS = 5
 #: Slice size the deliverer reads from the cache buffer per step; the
 #: emitter re-splits by the negotiated stream chunk anyway.
 _DELIVER_SLICE_BYTES = 256 * 1024
@@ -196,18 +195,6 @@ def _wake_if_already_settled(entry: ParkingEntry, fut: "asyncio.Future") -> bool
             fut.set_result(entry.response)
         return True
     return False
-
-
-def _probe_state(probe: "asyncio.Future") -> str:
-    """Read a completed status-probe future as a lower-case state string.
-
-    A failed probe reads as "" (the caller holds suppression and retries
-    at the poll cadence).
-    """
-    try:
-        return str(probe.result()).lower()
-    except Exception:
-        return ""
 
 
 class _NoCookieJar(http.cookiejar.CookieJar):
@@ -365,6 +352,10 @@ class TunnelClient:
         self._thread: Optional[threading.Thread] = None
         self._connected = threading.Event()
         self._stopping = threading.Event()
+        # Loop-bound "dial now" signal: the self-pause release path sets
+        # it to skip the remaining reconnect backoff (the collector has
+        # already waited an entire inference; the redial is overdue).
+        self._dial_now: Optional[asyncio.Event] = None
         self._ws: Any = None
         self._policy_reconnect_ws: Any = None
         self._session_id = str(uuid.uuid4())
@@ -418,11 +409,6 @@ class TunnelClient:
     def stop(self) -> None:
         """Signal the tunnel client to stop and wait for the thread."""
         self._stopping.set()
-        trigger = self._iwp_trigger
-        if trigger is not None and self._loop is not None and self._loop.is_running():
-            # Release any reconnect-suppression poll waiting on the resume
-            # signal so shutdown does not block on the poll interval.
-            self._loop.call_soon_threadsafe(trigger.close)
         if self._loop is not None and self._loop.is_running() and self._ws is not None:
             fut = asyncio.run_coroutine_threadsafe(self._ws.close(), self._loop)
             try:
@@ -505,6 +491,7 @@ class TunnelClient:
 
     async def _connect_loop(self, tunnel_ws_url: str) -> None:
         failures = 0
+        self._dial_now = asyncio.Event()
         # Loading CA certificates is expensive; reuse both contexts across reconnects.
         ssl_context = _ssl_context_for_tunnel(tunnel_ws_url)
         http_ssl_context = httpx.create_ssl_context(
@@ -557,128 +544,76 @@ class TunnelClient:
             )
             self._iwp_inflight.set_event_handler(self._iwp_trigger.on_inflight_event)
         while not self._stopping.is_set():
-            # ── reconnect suppression ─────────────────────────────────────
-            # While the trigger considers itself paused, dialing this paused
-            # env would wake it (every dial of a paused env triggers
-            # EnsureRunning on the platform).  Poll the control-plane state
-            # instead; either the delivery-driven resume or an external
-            # resume observed here clears the self-pause and lets us dial.
-            if self._iwp_active and self._iwp_trigger is not None and self._iwp_trigger.in_self_pause:
-                # Invariants of the suppression poll (review hard-won):
-                #   * probe STARTS are paced by _IWP_POLL_INTERVAL, measured
-                #     from the previous start — response latency must never
-                #     amplify the control-plane request rate (a fast Paused
-                #     answer once turned 3 s into 132 probes);
-                #   * at most ONE probe is outstanding per environment, and
-                #     it is never cancelled by a tick: a result slower than
-                #     the interval is still adopted while the same
-                #     self-pause is active (a 13 s Running answer once died
-                #     at every 12 s tick and the SDK suppressed forever);
-                #   * a completed SDK resume (or shutdown) wakes the loop
-                #     immediately — the wait below is interruptible at
-                #     every point, including the interval remainder.
-                probe_task: Optional["asyncio.Future"] = None
-                last_probe_started: Optional[float] = None
-                # The resume signal is per-PAUSE-cycle state: clear any set
-                # left over from the previous cycle BEFORE entering this
-                # one — a stale set would complete every wait instantly and
-                # spin the loop (review: 48,355 zero-timeout iterations in
-                # the second pause cycle).
-                resume_signal = self._iwp_trigger.resume_signal
-                if resume_signal is not None:
-                    resume_signal.clear()
-                while (
-                    not self._stopping.is_set()
-                    and self._iwp_trigger.in_self_pause
-                ):
-                    now = time.monotonic()
-                    # (Re)arm a single-flight probe when the interval allows.
-                    # None = no probe yet (the first start is always due).
-                    interval_elapsed = last_probe_started is None or (
-                        now - last_probe_started >= _IWP_POLL_INTERVAL
+            # ── self-pause gate (read-only) ─────────────────────────────────
+            # self_pause is an OWNERSHIP marker: "this tunnel drop was caused
+            # by our own pause, and the collection that prompted it has not
+            # reached its terminal state yet".  Single writer: the collection
+            # logic clears it and redials; this loop only READS it to decide
+            # whether dialing now would be premature (a dial on a Paused
+            # environment is routed through EnsureRunning — i.e. it wakes the
+            # environment the collector is still feeding from).
+            #
+            # Master's retry cadence (exponential backoff 1→30 s) IS the
+            # pacing for the state probe below: one blocking, wake-free
+            # query per backoff tick (GET /api/instances — no EnsureRunning
+            # anywhere on that chain).  When an external actor resumes the
+            # environment, the next tick sees running and dials.
+            if (
+                self._iwp_active
+                and self._iwp_trigger is not None
+                and self._iwp_trigger.in_self_pause
+                and self._iwp_status is not None
+            ):
+                # Race the probe against the collector's release:
+                # a wedged control plane must not hold the loop past
+                # the collection terminal (the release clears the flag,
+                # making the probe result moot — the dial proceeds).
+                probe = asyncio.ensure_future(
+                    asyncio.get_running_loop().run_in_executor(
+                        None, self._iwp_status
                     )
-                    if (
-                        probe_task is None
-                        and self._iwp_status is not None
-                        and interval_elapsed
-                    ):
-                        probe_task = asyncio.ensure_future(
-                            asyncio.get_running_loop().run_in_executor(
-                                None, self._iwp_status
-                            )
-                        )
-                        last_probe_started = now
-                    if resume_signal is not None:
-                        # Register interest BEFORE re-checking the
-                        # self-pause: a resume landing between the loop
-                        # condition and this registration still wakes the
-                        # wait below (no lost wakeup), and an already-set
-                        # signal wins instantly.
-                        signal_task = asyncio.ensure_future(
-                            resume_signal.wait()
-                        )
-                        wait_set = {signal_task}
-                        if probe_task is not None:
-                            # A probe slower than the interval keeps the
-                            # loop parked ON the probe — the wait never
-                            # degenerates to zero-timeout spins while the
-                            # single-flight result is still pending
-                            # (review: 31,251 zero-timeout waits for one
-                            # 13 s probe).
-                            wait_set.add(probe_task)
-                        try:
-                            # FIRST_COMPLETED (asyncio.wait's default
-                            # return_when is version-sensitive): the signal
-                            # completing must return control immediately
-                            # even while a probe is open.
-                            await asyncio.wait(
-                                wait_set,
-                                timeout=_IWP_POLL_INTERVAL,
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                        finally:
-                            signal_task.cancel()
-                        if not self._iwp_trigger.in_self_pause:
-                            # The resume signal fired: the self-pause is
-                            # over — any probe result still in flight is
-                            # stale for the NEW state and the loop exits.
-                            if probe_task is not None and not probe_task.done():
-                                probe_task.cancel()
-                            break
-                        if probe_task is not None and probe_task.done():
-                            state = _probe_state(probe_task)
-                            probe_task = None  # completed: allow the next arm
-                            if state == "running":
-                                # External resume: adopt it and reconnect.
-                                # No re-evaluation: the still-collecting
-                                # inference that prompted this resume must
-                                # not immediately re-pause the freshly
-                                # restored environment (review P1).
-                                self._iwp_trigger.exit_self_pause(evaluate=False)
-                                break
-                    else:
-                        wait_set = set()
-                        if probe_task is not None:
-                            wait_set.add(probe_task)
-                        if wait_set:
-                            await asyncio.wait(
-                                wait_set, timeout=_IWP_POLL_INTERVAL
-                            )
-                        else:
-                            await asyncio.sleep(_IWP_POLL_INTERVAL)
-                        if not self._iwp_trigger.in_self_pause:
-                            break
-                        if probe_task is not None and probe_task.done():
-                            state = _probe_state(probe_task)
-                            probe_task = None
-                            if state == "running":
-                                self._iwp_trigger.exit_self_pause(evaluate=False)
-                                break
-                if probe_task is not None and not probe_task.done():
-                    probe_task.cancel()
+                )
+                dial_now = self._dial_now
+                race = {probe}
+                if dial_now is not None:
+                    race.add(asyncio.ensure_future(dial_now.wait()))
+                try:
+                    await asyncio.wait(race, timeout=None,
+                                       return_when=asyncio.FIRST_COMPLETED)
+                    if dial_now is not None and dial_now.is_set():
+                        probe.cancel()
+                        dial_now.clear()
+                        failures = 0
+                        continue  # flag already false: dial now
+                    state = str(probe.result()).lower() if probe.done() else ""
+                except Exception:
+                    state = ""
                 if self._stopping.is_set():
                     await self._close_shared_http_client()
                     return
+                if state != "running":
+                    # Still paused (or unknown): this dial would wake the
+                    # environment the collector still depends on.  Skip this
+                    # dial AND honor the inherited backoff — the skip is a
+                    # failed attempt for pacing purposes (a bare continue
+                    # here once turned the gate into a zero-delay spin).
+                    failures += 1
+                    backoff = min(_RECONNECT_DELAY * min(failures, 30), 30)
+                    dial_now = self._dial_now
+                    if dial_now is not None:
+                        # Interruptible: the collector finishing releases
+                        # the wait straight to the dial.
+                        try:
+                            await asyncio.wait_for(dial_now.wait(), timeout=backoff)
+                            dial_now.clear()
+                            failures = 0
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(backoff)
+                    continue
+                # Running: an external resume (operator/platform) has landed.
+                # The dial is safe and is the whole point.
             connected_at = None
             retired = False
             try:
@@ -789,7 +724,26 @@ class TunnelClient:
                 failures += 1
                 if failures == 1 or failures % 10 == 0:
                     self._log_reconnect(logging.WARNING, "TunnelClient disconnected (attempt %d): %s", failures, e)
-                await asyncio.sleep(min(_RECONNECT_DELAY * min(failures, 30), 30))
+                backoff = min(_RECONNECT_DELAY * min(failures, 30), 30)
+                dial_now = self._dial_now
+                if dial_now is not None and dial_now.is_set():
+                    # A collector-driven redial: not a failure — the
+                    # collector already waited out an entire inference.
+                    dial_now.clear()
+                    failures = 0
+                    await asyncio.sleep(backoff)
+                elif dial_now is not None and self._iwp_active:
+                    # Interruptible backoff, but ONLY on the feature
+                    # path (plain master timing stays byte-identical:
+                    # the backoff still flows through asyncio.sleep).
+                    try:
+                        await asyncio.wait_for(dial_now.wait(), timeout=backoff)
+                        dial_now.clear()
+                        failures = 0
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(backoff)
             except ws_exc.InvalidStatus as e:
                 self._connected.clear()
                 failures += 1
@@ -1275,7 +1229,7 @@ class TunnelClient:
                             await spill.put(raw_chunk)
                             progress.set()
                             if iwp_trigger is not None and iwp_trigger.in_self_pause:
-                                await drive_self_resume()
+                                await release_self_pause()
                         else:
                             buf.extend(raw_chunk)
                             progress.set()
@@ -1312,7 +1266,7 @@ class TunnelClient:
                 if iwp_trigger is not None and iwp_trigger.in_self_pause:
                     # Terminal state reached: drive the resume so the
                     # deliverer's queued chunks and end frame flush.
-                    await drive_self_resume()
+                    await release_self_pause()
                 await delivery_task
             finally:
                 if not delivery_task.done():
@@ -1393,7 +1347,7 @@ class TunnelClient:
                             # here and give up this round's pause benefit
                             # instead.
                             if iwp_trigger is not None and iwp_trigger.in_self_pause:
-                                await drive_self_resume()
+                                await release_self_pause()
                             passthrough = await start_passthrough(rid, resp, legacy_headers)
                             if buf:
                                 await emit_response_chunk(rid, passthrough, bytes(buf))
@@ -1625,7 +1579,7 @@ class TunnelClient:
                         # holds the tunnel: drive the resume BEFORE the send —
                         # send_frame blocks on the reconnect that the
                         # suppression gate is holding back.
-                        await drive_self_resume()
+                        await release_self_pause()
                 await send_frame(frame)
             if not iwp or meta is None:
                 return
@@ -1647,22 +1601,17 @@ class TunnelClient:
 
         # ── inference-wait helpers ────────────────────────────────────────────
 
-        async def drive_self_resume() -> None:
-            """投递驱动 resume.
+        async def release_self_pause() -> None:
+            """Release the self-pause ownership once collection is terminal.
 
-            Called once an inference response reached a terminal state.
-            Waits for our own pause() to return first (EnsureRunning
-            rejects Pausing), then resumes on a worker thread and clears the
-            self-pause so the reconnect suppression ends and the harness
-            retry can arrive.
-
-            A failed resume attempt retries at the suppression-poll cadence
-            cadence: the environment may still be settling
-            an unknown-outcome pause (Pausing → Conflict) or the control
-            plane may flap.  One failed attempt used to deadlock the
-            delivery permanently; after ``_IWP_RESUME_ATTEMPTS`` failures
-            the self-pause is abandoned fail-open — the reconnect dial
-            then reconciles the environment through EnsureRunning.
+            Single writer of the self-pause flag: the collection path.  On
+            the terminal state it waits for our own pause() call to finish
+            (the platform rejects concurrent transitions while Pausing),
+            clears the marker, and redials immediately through the public
+            reconnect() — the dial itself carries the wake: the router's
+            EnsureRunning resolves wake + confirm + connect in one atomic
+            pass, so no separate resume RPC is needed.  A failed dial falls
+            into the inherited master backoff loop and self-heals.
             """
             if iwp_trigger is None:
                 return
@@ -1676,30 +1625,14 @@ class TunnelClient:
                     await asyncio.sleep(0.5)
                 if self._stopping.is_set():
                     return
-                for _ in range(_IWP_RESUME_ATTEMPTS):
-                    try:
-                        await asyncio.get_running_loop().run_in_executor(
-                            None, self._iwp_resume
-                        )
-                    except Exception:
-                        logger.debug(
-                            "iwp delivery-driven resume failed; retrying", exc_info=True
-                        )
-                        if self._stopping.is_set():
-                            return
-                        await asyncio.sleep(_IWP_POLL_INTERVAL)
-                        continue
-                    iwp_trigger.exit_self_pause()
-                    return
-                if iwp_trigger.in_self_pause:
-                    iwp_metrics.incr("resume_abandoned")
-                    logger.warning(
-                        "iwp resume abandoned after %d attempts; releasing the "
-                        "self-pause so the reconnect dial reconciles the "
-                        "environment state",
-                        _IWP_RESUME_ATTEMPTS,
-                    )
-                    iwp_trigger.exit_self_pause()
+                iwp_trigger.exit_self_pause(evaluate=False)
+                # No re-evaluation here: the inference whose collection just
+                # completed must not re-pause the environment it is about to
+                # be delivered on (review P1).  New work re-arms evaluation
+                # through its own registration events.
+                dial_now = self._dial_now
+                if dial_now is not None:
+                    dial_now.set()
 
         async def send_solidified(rid: str, resp, record: Optional[CallRecord] = None) -> bool:
             """Send one solidified response for ``rid``; True when fully sent.
@@ -1902,7 +1835,7 @@ class TunnelClient:
             delivers via the fingerprint hit — so only the resume is driven.
             """
             if iwp_trigger is not None and iwp_trigger.in_self_pause:
-                await drive_self_resume()
+                await release_self_pause()
             if request_meta.get(rid) is None:
                 # Generation dropped mid-buffer: skip the own-rid send.
                 return

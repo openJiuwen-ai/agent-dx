@@ -155,14 +155,6 @@ class InferenceWaitTrigger:
         # Self-pause state: set when this trigger fires pause() and kept
         # until the wiring reports resume/external recovery.
         self._self_pause = False
-        # Set on every self-pause exit (and on close): wakes the reconnect
-        # suppression poll immediately instead of letting it sleep out the
-        # full poll interval (review: a successful SDK-driven resume used
-        # to reconnect only at the next 12 s tick while the caller's budget
-        # burned down).
-        self._resume_signal: Optional[asyncio.Event] = (
-            asyncio.Event() if loop is not None else None
-        )
 
         self._single_flight = False
         self._age_timer: Optional[asyncio.TimerHandle] = None
@@ -174,16 +166,6 @@ class InferenceWaitTrigger:
         """Detach: cancel the age timer (worker threads are daemonised)."""
         self._closed = True
         self._cancel_age_timer()
-        signal = self._resume_signal
-        if signal is not None:
-            # Release any suppression-poll waiter so shutdown does not
-            # block on the poll interval.
-            signal.set()
-
-    @property
-    def resume_signal(self) -> Optional[asyncio.Event]:
-        """Event set on self-pause exit; the suppression poll waits on it."""
-        return self._resume_signal
 
     def set_runtime_state(self, running: bool) -> None:
         """Wiring reports the environment lifecycle (resume/terminal/etc.)."""
@@ -220,9 +202,6 @@ class InferenceWaitTrigger:
         """
         self._self_pause = False
         self.metrics.self_pause_exited(self._clock())
-        signal = self._resume_signal
-        if signal is not None:
-            signal.set()
         if evaluate:
             self.evaluate()
 
