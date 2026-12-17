@@ -70,11 +70,8 @@ impl Waiter {
     fn key(&self) -> RequestKey {
         [self.session.clone(), self.id.clone(), self.owner.clone()]
     }
-    fn needs_renewal(&self, now: u64) -> bool {
-        self.live_until <= now.saturating_add(300)
-    }
     fn renew(&mut self, now: u64) -> bool {
-        if !self.needs_renewal(now) {
+        if self.live_until > now.saturating_add(300) {
             return false;
         }
         self.live_until = now.saturating_add(500);
@@ -131,24 +128,22 @@ impl Queue {
         &self.items[..pos]
     }
     pub fn admitted(&mut self, r: &AdmissionRequest, id: &str) {
-        if self
-            .items
-            .iter()
-            .any(|w| w.pinned.is_none() && w.session == r.scope.session)
-        {
+        let mut consumed = false;
+        self.items.retain_mut(|w| {
+            if w.session != r.scope.session {
+                return true;
+            }
+            consumed |= w.pinned.is_none();
+            if w.matches(r) || r.effective_ttl_seconds() == 0 {
+                return false;
+            }
+            if !w.directed {
+                w.pinned = Some(id.to_owned());
+            }
+            true
+        });
+        if consumed {
             self.sequence = self.sequence.saturating_add(1);
-        }
-        if r.effective_ttl_seconds() == 0 {
-            self.items.retain(|w| w.session != r.scope.session);
-            return;
-        }
-        self.items.retain(|w| !w.matches(r));
-        for w in self
-            .items
-            .iter_mut()
-            .filter(|w| w.session == r.scope.session && !w.directed)
-        {
-            w.pinned = Some(id.to_owned());
         }
     }
 }
@@ -211,7 +206,8 @@ impl AgentState {
         progress: &RequestProgress,
     ) -> adx_agent_core::error::Result<Receipt> {
         request.validate().map_err(AdmissionError::Invalid)?;
-        let mut wait_deadline = None;
+        let mut deadline = request_deadline;
+        let mut waiting = None;
         let mut scan = crate::session::AdmissionScan::default();
         let mut cancellation = CancelWait {
             state: self,
@@ -219,7 +215,6 @@ impl AgentState {
         };
         let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 20);
         loop {
-            let deadline = wait_deadline.unwrap_or(request_deadline);
             match self
                 .try_admit_service_with_progress(request, deadline, Some(progress), &mut scan)
                 .await?
@@ -262,18 +257,22 @@ impl AgentState {
                 Admission::Full { until } => {
                     scan.queued = true;
                     cancellation.request.get_or_insert(request);
-                    let stop = *wait_deadline.get_or_insert(until);
+                    // Keep the live request registered across retries, including bounded page scans.
+                    deadline = deadline.min(until);
+                    if waiting.is_none() {
+                        waiting = Some(self.subscribe_slot(request).await);
+                    }
                     if scan.more {
                         // Recheck turn and deadline before reading the next bounded batch.
                         tokio::task::yield_now().await;
                         continue;
                     }
-                    let remaining = stop.saturating_sub(self.service_time_ms().await?);
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(remaining),
-                        self.wait_for_slot(request),
-                    )
-                    .await;
+                    let remaining = deadline.saturating_sub(self.service_time_ms().await?);
+                    if let Some(wake) = &waiting {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(remaining), wake.notified())
+                                .await;
+                    }
                 }
             }
         }
@@ -353,71 +352,67 @@ impl AgentState {
         }
     }
 
-    // One reader per active pool and replica. A dropped HTTP future stops renewing its lease.
-    pub async fn wait_for_slot(&self, r: &AdmissionRequest) {
-        let s = &r.scope;
-        let key = s.pool_key();
-        let next = Arc::new(Notify::new());
-        {
-            let mut pools = self.waiters.lock().await;
-            let start = !pools.contains_key(&key);
-            let local = pools.entry(key.clone()).or_default();
-            local.pending.insert(
-                [s.session.clone(), r.request_id.clone(), r.owner.clone()],
-                Arc::downgrade(&next),
-            );
-            if start {
-                let wake = local.wake.clone();
-                let state = self.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {_=wake.notified()=>{},_=tokio::time::sleep(Duration::from_millis(150))=>{}}
-                        if matches!(state.refresh_waiters(&key).await, Ok(false)) {
-                            break;
-                        }
+    // Each pool has one Redis reader per replica. Dropping the last handle ends renewal.
+    pub async fn subscribe_slot(&self, r: &AdmissionRequest) -> Arc<Notify> {
+        let key = r.scope.pool_key();
+        let mut pools = self.waiters.lock().await;
+        let local = pools.entry(key.clone()).or_insert_with(|| {
+            let local = LocalQueue::default();
+            let wake = local.wake.clone();
+            let state = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    let _ = tokio::time::timeout(Duration::from_millis(150), wake.notified()).await;
+                    if matches!(state.refresh_waiters(&key).await, Ok(false)) {
+                        break;
                     }
-                });
-            }
-        }
-        next.notified().await;
+                }
+            });
+            local
+        });
+        let next = Arc::new(Notify::new());
+        local.pending.insert(
+            [
+                r.scope.session.clone(),
+                r.request_id.clone(),
+                r.owner.clone(),
+            ],
+            Arc::downgrade(&next),
+        );
+        next
     }
-    // Keep local leases alive in the same CAS as a burst of enqueues.
     pub(crate) async fn renew_waiters(&self, scope: &SessionScope, q: &mut Queue, now: u64) {
-        let pools = self.waiters.lock().await;
-        let Some(local) = pools.get(&scope.pool_key()) else {
-            return;
-        };
-        for w in &mut q.items {
-            if w.needs_renewal(now)
-                && local
+        if let Some(local) = self.waiters.lock().await.get(&scope.pool_key()) {
+            for w in &mut q.items {
+                if local
                     .pending
                     .get(&w.key())
                     .is_some_and(|p| p.strong_count() > 0)
-            {
-                w.renew(now);
+                {
+                    w.renew(now);
+                }
             }
         }
     }
     async fn refresh_waiters(&self, key: &PoolKey) -> Result<bool> {
         let [tenant, template, alias] = key;
-        let mut pending = {
-            let mut pools = self.waiters.lock().await;
-            let Some(local) = pools.get_mut(key) else {
-                return Ok(false);
-            };
-            local.pending.retain(|_, w| w.strong_count() > 0);
-            if local.pending.is_empty() {
-                pools.remove(key);
-                return Ok(false);
-            }
-            local.pending.clone()
-        };
         let (check, mut q) = self.queue_snapshot(tenant, template, alias).await?;
         let now = self.store.time_ms().await?;
+        let mut pools = self.waiters.lock().await;
+        let Some(local) = pools.get_mut(key) else {
+            return Ok(false);
+        };
+        local.pending.retain(|_, waiter| waiter.strong_count() > 0);
+        if local.pending.is_empty() {
+            pools.remove(key);
+            return Ok(false);
+        }
+        let mut pending = local.pending.clone();
+        drop(pools);
         let mut changed = q.prune(now);
         let mut heads = BTreeSet::new();
         for w in &mut q.items {
-            let next = pending.remove(&w.key()).and_then(|weak| weak.upgrade());
+            let next = pending.remove(&w.key()).and_then(|n| n.upgrade());
             if next.is_some() {
                 changed |= w.renew(now);
             }
@@ -426,11 +421,9 @@ impl AgentState {
                 next.notify_one();
             }
         }
-        // Wake local waiters removed by a closing session or an expired lease.
-        for weak in pending.values() {
-            if let Some(next) = weak.upgrade() {
-                next.notify_one();
-            }
+        // Expired or revoked waiters must recheck their receipt.
+        for next in pending.values().filter_map(Weak::upgrade) {
+            next.notify_one();
         }
         if changed {
             let write = put(&check.key, &q)?;

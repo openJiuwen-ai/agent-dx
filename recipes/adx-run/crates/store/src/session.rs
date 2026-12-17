@@ -248,7 +248,7 @@ impl AgentState {
                     member.binding.template_ref.name()
                 }
                 (_, Some(session)) => session.mapping.version.as_str(),
-                _ => pool.config.select(&scope.session).map_err(Error::Invalid)?,
+                _ => pool.version.as_str(),
             }
             .to_owned();
             let template = self
@@ -264,8 +264,7 @@ impl AgentState {
             }
             let earlier = queue.earlier(request);
             let available = if let Some((k, row, m)) = directed {
-                let accepts_new =
-                    m.ready_for_admission() && pool.target_by_version.contains_key(&version);
+                let accepts_new = m.ready_for_admission() && pool.version == version;
                 let blocked = earlier.iter().any(|w| match w.pinned.as_deref() {
                     Some(id) => id == m.binding.binding_id,
                     None => accepts_new,
@@ -437,12 +436,7 @@ impl AgentState {
         let limit = pool.policy.target_concurrency;
         let blocked: std::collections::BTreeSet<_> =
             earlier.iter().filter_map(|w| w.pinned.as_deref()).collect();
-        let total = pool
-            .allocated_by_version
-            .values()
-            .copied()
-            .map(u64::from)
-            .sum::<u64>();
+        let total = pool.allocated();
         // A page can contain only retired members even when max_replicas is small.
         let start = self
             .candidate_cursors
