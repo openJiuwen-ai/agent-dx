@@ -245,16 +245,19 @@ impl AgentState {
                 return Ok(Admission::DeadlineElapsed { until: deadline });
             }
             let earlier = queue.earlier(request);
+            let competes = |w: &crate::waiting::Waiter| {
+                pool.config.select(&w.session).is_ok_and(|v| v == version)
+            };
             let available = if let Some((k, row, m)) = directed {
                 let accepts_new =
                     m.ready_for_admission() && pool.target_by_version.contains_key(&version);
                 let blocked = earlier.iter().any(|w| match w.pinned.as_deref() {
                     Some(id) => id == m.binding.binding_id,
-                    None => accepts_new,
+                    None => accepts_new && competes(w),
                 });
                 (!blocked && m.running_requests < pool.policy.target_concurrency)
                     .then_some((k, row, m))
-            } else if earlier.iter().any(|w| w.pinned.is_none()) {
+            } else if earlier.iter().any(|w| w.pinned.is_none() && competes(w)) {
                 None
             } else {
                 self.new_session_candidate(scope, &version, &pool, earlier, scan)

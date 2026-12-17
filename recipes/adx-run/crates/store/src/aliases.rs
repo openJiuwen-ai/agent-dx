@@ -44,17 +44,24 @@ impl PoolIntent {
     pub(crate) fn reset_targets(&mut self) -> Result<()> {
         self.control.capacity.clear();
         self.control.pending_creates.clear();
-        let v = ServicePoolPolicy::active_version(&self.config.versions).map_err(Error::Invalid)?;
-        if self.config.rules.iter().any(|rule| rule.version != v) {
+        let mut targets = self
+            .policy
+            .weighted_targets(&self.config.versions, self.policy.reserved_replicas)
+            .map_err(Error::Invalid)?;
+        if self
+            .config
+            .rules
+            .iter()
+            .any(|r| !targets.contains_key(&r.version))
+        {
             return Err(Error::Invalid(
                 "shared service rule targets an inactive version".into(),
             ));
         }
-        self.target_by_version = [(
-            v.to_owned(),
-            self.policy.reserved_replicas.max(self.active_members(v)),
-        )]
-        .into();
+        for (v, n) in &mut targets {
+            *n = (*n).max(self.active_members(v));
+        }
+        self.target_by_version = targets;
         Ok(())
     }
 

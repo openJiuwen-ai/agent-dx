@@ -600,7 +600,9 @@ impl AgentState {
                 let now = self.store.time_ms().await?;
                 if queue.prune(now)
                     || queue.sequence != pool.control.demand_sequence
-                    || !queue.items.iter().any(|w| w.pinned.is_none())
+                    || !queue.items.iter().any(|w| {
+                        w.pinned.is_none() && alias.select(&w.session).is_ok_and(|v| v == version)
+                    })
                 {
                     self.notify_pool(&alias.tenant, &alias.template, &alias.alias)
                         .await;
