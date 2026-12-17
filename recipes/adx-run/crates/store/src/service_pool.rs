@@ -362,7 +362,7 @@ impl AgentState {
                 .load::<PoolIntent>(&pool_key)
                 .await?
                 .ok_or_else(|| Error::Corrupt("service pool missing".into()))?;
-            let target = pool.target_by_version.get(version).copied().unwrap_or(0);
+            let target = pool.target_for(version);
             let allocated = pool.allocated_by_version.get(version).copied().unwrap_or(0);
             let count = pool.draining_by_version.entry(version.into()).or_default();
             let serving = allocated
@@ -518,12 +518,10 @@ impl AgentState {
             .load::<PoolIntent>(&pool_key)
             .await?
             .ok_or_else(|| Error::Conflict("pool removed".into()))?;
-        let task = pool
-            .control
-            .pending_creates
-            .get(version)
-            .and_then(|ids| ids.last())
-            .cloned();
+        if pool.version != version {
+            return Ok(None);
+        }
+        let task = pool.control.pending_creates.last().cloned();
         let id = task
             .clone()
             .unwrap_or_else(|| format!("pool-{}", uuid::Uuid::new_v4()));
@@ -591,15 +589,10 @@ impl AgentState {
             }
             let mut checks = vec![check(&pool_key, &record)];
             let mut expires = None;
-            let pending = &mut pool.control.pending_creates;
-            let next = pending.get_mut(version).and_then(Vec::pop);
-            if next != task {
+            if pool.control.pending_creates.pop() != task {
                 return Ok(None);
             }
-            if next.is_some() {
-                if pending.get(version).is_some_and(Vec::is_empty) {
-                    pending.remove(version);
-                }
+            if task.is_some() {
                 let (qcheck, mut queue) = self
                     .queue_snapshot(&alias.tenant, &alias.template, &alias.alias)
                     .await?;
@@ -630,8 +623,7 @@ impl AgentState {
                 checks.push(qcheck);
             }
             if pool.committed_slots() >= u64::from(pool.policy.max_replicas)
-                || pool.active_members(version)
-                    >= pool.target_by_version.get(version).copied().unwrap_or(0)
+                || pool.active_members(version) >= pool.target_for(version)
             {
                 return Ok(None);
             }
