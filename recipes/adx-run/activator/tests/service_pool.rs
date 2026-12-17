@@ -514,6 +514,7 @@ async fn failed_member_waits_for_forwarding_then_replaces_at_fixed_target() {
 async fn missing_environment_recovers_service_without_claiming_cleanup() {
     use adx_agent_core::{
         activator::AliasRequest,
+        service_pool::{PoolQuery, PoolQueryKind},
         session::{Admission, ReceiptPhase, ReceiptUpdateKind},
     };
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(
@@ -560,10 +561,13 @@ async fn missing_environment_recovers_service_without_claiming_cleanup() {
     ready_member(&platform, &new.environment_id);
     other.reconcile_service_pools().await.unwrap();
     let status = state
-        .query_service_pool(&AliasRequest {
-            tenant: "tenant".into(),
-            template: "chat".into(),
-            alias: "prod".into(),
+        .query_service_pool(&PoolQuery {
+            scope: AliasRequest {
+                tenant: "tenant".into(),
+                template: "chat".into(),
+                alias: "prod".into(),
+            },
+            query: PoolQueryKind::Status,
         })
         .await
         .unwrap()

@@ -203,7 +203,7 @@ async fn update_alias(
 }
 async fn query_service_pool(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(query): Json<AliasRequest>,
+    Json(query): Json<adx_agent_core::service_pool::PoolQuery>,
 ) -> Response {
     reply(
         activator
