@@ -80,3 +80,10 @@ AgentBinding 的 current 与 secondary 在同一记录内原子更新。prepare_
 
 
 `AgentBinding.creation_attempts`按仍被current/secondary引用的Env ID保存创建请求元数据：`number`、`retry_after_unix_ms`和`backoff_seconds`，缺省为空。首次尝试序号为0；仅上层确认分配前取消时CAS增加序号。旧Env仍活跃的观察只推进退避时间，不改序号。退避为5→10→20→40→60秒封顶；相同原尝试的并发更新只提交一次。记录不保存Platform生命周期、占用快照或历史流水；退休引用清理时移除对应元数据。未知提交仍读回同一Binding，不能盲目重复递增。
+
+Run the optional two-client admission load test from `recipes/adx-run` with
+`ADX_AGENT_TEST_REDIS_URL` pointing to a disposable Redis instance.
+
+```sh
+cargo test -p adx-agent-store --all-features --test service_session admission_load_across_two_ingress_clients -- --ignored --nocapture
+```
