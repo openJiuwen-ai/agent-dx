@@ -5,7 +5,7 @@ mod support;
 use adx_agent_core::{
     activator::{AliasUpdate, ServiceSelector},
     session::{Admission, AdmissionRequest, Receipt, SessionPhase, SessionScope},
-    Protocol, TemplateDraft,
+    Protocol,
 };
 use adx_agent_store::{
     AgentState, MemoryRepository, PoolIntent, Repository, ServiceMember, ServiceMemberPhase,
@@ -73,12 +73,7 @@ async fn timed_pool(now: u64) -> (AgentState, Arc<AtomicU64>) {
 
 async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
     if state.template(tenant, "chat", "1").await.unwrap().is_none() {
-        let draft: TemplateDraft = serde_json::from_value(json!({
-            "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-            "resources":{"cpu_millis":1000,"memory_mib":512},
-            "shared_service":true, "service":[{"protocol":"http","port":8080},{"protocol":"ws","port":8081}],
-            "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-        })).unwrap();
+        let draft = shared_draft();
         state.publish(tenant, &draft).await.unwrap();
     }
     let update: AliasUpdate = serde_json::from_value(json!({
@@ -130,6 +125,15 @@ async fn reserve(state: &AgentState, req: &AdmissionRequest, deadline: u64) -> R
         Admission::Reserved(receipt) => receipt,
         other => panic!("expected reservation for {}, got {other:?}", req.request_id),
     }
+}
+
+async fn fill_member(state: &AgentState, deadline: u64) -> Receipt {
+    let active = |n: usize| request("tenant", "prod", "active", &n.to_string(), None);
+    let first = reserve(state, &active(0), deadline).await;
+    for n in 1..8 {
+        reserve(state, &active(n), deadline).await;
+    }
+    first
 }
 
 async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
@@ -194,11 +198,7 @@ async fn ingress_and_planner_wake_across_redis_connections() {
     let mut changes = planner.subscribe_changes().await.unwrap();
     let peer = AgentState::new(planner);
     let deadline = ingress.service_time_ms().await.unwrap() + 5000;
-    let active = |n: usize| request("tenant", "prod", "active", &n.to_string(), None);
-    let held = reserve(&peer, &active(0), deadline).await;
-    for n in 1..8 {
-        reserve(&peer, &active(n), deadline).await;
-    }
+    let held = fill_member(&peer, deadline).await;
     let next = request("tenant", "prod", "new", "waiting", None);
     assert!(matches!(
         ingress.try_admit_service(&next, deadline).await.unwrap(),
@@ -212,11 +212,9 @@ async fn ingress_and_planner_wake_across_redis_connections() {
         adx_agent_store::MetadataChange::Pool(["tenant".into(), "chat".into(), "prod".into()])
     );
     // The slot is released by another replica. The queue head must wake before the 150 ms fallback.
-    let waiting = ingress.wait_for_slot(&next);
-    tokio::pin!(waiting);
-    tokio::select! { biased; _ = &mut waiting => panic!(), _ = tokio::task::yield_now() => {} }
+    let waiting = ingress.subscribe_slot(&next).await;
     complete(&peer, &held.request, &held).await;
-    tokio::time::timeout(Duration::from_millis(120), waiting)
+    tokio::time::timeout(Duration::from_millis(120), waiting.notified())
         .await
         .unwrap();
 }
@@ -782,7 +780,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
         b.plan_service_capacity(&initial)
     );
     assert_ne!(one.unwrap(), two.unwrap());
-    assert_eq!(get().await.target_by_version["1"], 3);
+    assert_eq!(get().await.target, 3);
     for i in 0..3 {
         let m = allocate(&a, &alias, "1").await.unwrap();
         mark_ready(&a, &m, &format!("runtime{i}")).await;
@@ -798,11 +796,11 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     a.plan_service_capacity(&get().await).await.unwrap();
     clock.store(100_099, Ordering::SeqCst);
     a.plan_service_capacity(&get().await).await.unwrap();
-    assert_eq!(get().await.target_by_version["1"], 3);
+    assert_eq!(get().await.target, 3);
     clock.store(100_100, Ordering::SeqCst);
     assert!(a.plan_service_capacity(&get().await).await.unwrap());
     let drained = get().await;
-    assert_eq!(drained.target_by_version["1"], 0);
+    assert_eq!(drained.target, 0);
     assert_eq!(drained.committed_slots(), 3);
     assert_eq!(drained.draining_by_version["1"], 3);
 }
@@ -893,8 +891,8 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
     assert!(a.plan_service_capacity(&get().await).await.unwrap());
     let state = get().await;
     assert_eq!(state.committed_slots(), 2);
-    assert_eq!(state.control.pending_creates["1"].len(), 1);
-    assert_eq!(state.target_by_version["1"], 2);
+    assert_eq!(state.control.pending_creates.len(), 1);
+    assert_eq!(state.target, 2);
 }
 
 #[tokio::test]
@@ -912,17 +910,13 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
     state.plan_service_capacity(&get().await).await.unwrap();
     let p = get().await;
     assert_eq!(p.committed_slots(), 130);
-    assert_eq!(p.control.capacity["1"].pending, 129);
+    assert_eq!(p.control.capacity.pending, 129);
 }
 
 #[tokio::test]
 async fn waiting_is_scoped_and_only_the_next_request_retries() {
     let (state, clock) = timed_pool(10000).await;
-    let holder = |n: usize| request("tenant", "prod", "active", &n.to_string(), None);
-    let held = reserve(&state, &holder(0), 30000).await;
-    for n in 1..8 {
-        reserve(&state, &holder(n), 30000).await;
-    }
+    let held = fill_member(&state, 30000).await;
     let first = request("tenant", "prod", "new", "first", None);
     let second = request("tenant", "prod", "new", "second", None);
     for r in [&first, &second] {
@@ -931,15 +925,13 @@ async fn waiting_is_scoped_and_only_the_next_request_retries() {
             Admission::Full { until: 12000 }
         ));
     }
-    let a = state.wait_for_slot(&first);
-    let b = state.wait_for_slot(&second);
-    tokio::pin!(a, b);
-    tokio::select! {_=&mut a=>panic!(),_=&mut b=>panic!(),_=tokio::task::yield_now()=>{}}
+    let a = state.subscribe_slot(&first).await;
+    let b = state.subscribe_slot(&second).await;
     complete(&state, &held.request, &held).await;
-    tokio::time::timeout(Duration::from_millis(500), a)
+    tokio::time::timeout(Duration::from_millis(500), a.notified())
         .await
         .unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(5), &mut b)
+    assert!(tokio::time::timeout(Duration::from_millis(5), b.notified())
         .await
         .is_err());
     clock.store(10100, Ordering::SeqCst);
@@ -976,7 +968,7 @@ async fn full_pool_cutover(state: &AgentState, planner: &AgentState, plan_first:
     assert_eq!(draining.phase, ServiceMemberPhase::Draining);
     planner.plan_service_capacity(&get().await).await.unwrap();
     let planned = get().await;
-    assert_eq!(planned.target_by_version, [("2".into(), 1)].into());
+    assert_eq!((planned.version.as_str(), planned.target), ("2", 1));
     assert_eq!(planned.committed_slots(), 1);
     let (_, deleting) = state
         .begin_service_member_delete(&draining)
