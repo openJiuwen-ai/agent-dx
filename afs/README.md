@@ -89,6 +89,12 @@ python3 build/ci/run.py afs
 
 SHM 的 memfd、sealing 与原子 CLOEXEC FD 传递实现及对应运行测试只在 Linux 编译。macOS 上返回 `ShmError::Unsupported`，仅检查该不支持契约；这不代表 AFS/FUSE 在 macOS 可运行。
 
+OwnerFs 通过普通 gRPC 读远端 Home 时，未在 OPEN 收到全文的只读普通文件会自动识别顺序读。
+首读按需，连续读的目标窗口从 32 KiB 逐步扩大到 1 MiB，读过当前窗口的一半后才异步预读下一窗。
+跳读、读写句柄和 `O_DIRECT` 按需读取。
+窗口仅供本次打开使用，空闲 1 秒后自动回收。跨节点写入关闭后，读端重新打开文件获取新内容。
+在 Access 的 `node.toml` 设置 `ownerfs_grpc_readahead = false` 可关闭顺序预读，保留小文件 OPEN 预取。
+
 HIXL 为 OwnerFs 提供可选的远端缓冲读。不可变数据可单独启用预读窗口和小文件目录批量。
 `cargo build --locked -p afs --bins --features hixl` 在普通 Linux 构建环境中编译支持加载 HIXL 的进程。
 构建原生模块时，按传输模式选择 HIXL/ACL SDK：FabricMem 需要 CANN ≥ 9.0.0；RoCE 直传（`roce:device`）需要 CANN ≥ 9.1.0。在对应的 SDK 环境运行

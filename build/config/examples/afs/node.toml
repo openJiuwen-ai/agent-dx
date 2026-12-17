@@ -115,6 +115,10 @@ experimental_ownerfs_workspace_bind = false
 # Preserve O_DIRECT for read-only peer opens on Home (default: false).
 # ownerfs_peer_forward_o_direct = true
 
+# Access prefetches sequential OwnerFs gRPC reads by default. Set false to
+# disable these windows while keeping small-file OPEN prefetch.
+# ownerfs_grpc_readahead = false
+
 # OwnerFs storage root (workspace directories plus the private catalog and
 # trash). Defaults to <data_dir>/ownerfs. To adopt existing data in place,
 # point it at the parent of those directories, e.g.:

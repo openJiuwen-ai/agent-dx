@@ -35,6 +35,7 @@ struct OwnerFilesFactory {
     runtime: tokio::runtime::Handle,
     metrics: rpc::OwnerRpcMetrics,
     data_mode: rpc::peer::DataMode,
+    grpc_readahead: bool,
     rdma_device: Option<String>,
     timeout: std::time::Duration,
     rdma_admission: Arc<tokio::sync::Semaphore>,
@@ -100,6 +101,7 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
             Some(self.metrics.clone()),
         )
         .with_data_transport(self.data_mode, self.rdma_device.clone(), self.timeout)
+        .with_grpc_readahead(self.grpc_readahead)
         .with_rdma_admission(self.rdma_admission.clone())
         .with_long_wait_channel(long_wait_channel);
         let client = match self
@@ -182,6 +184,7 @@ pub(super) async fn assemble(
             runtime: tokio::runtime::Handle::current(),
             metrics: owner_rpc_metrics.clone(),
             data_mode: owner_data_mode,
+            grpc_readahead: cfg.ownerfs_grpc_readahead,
             rdma_device: cfg.rdma_device.clone(),
             timeout,
             rdma_admission: Arc::new(tokio::sync::Semaphore::new(

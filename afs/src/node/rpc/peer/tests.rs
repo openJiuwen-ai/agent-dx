@@ -2372,7 +2372,7 @@ async fn owner_prefetch_cache_hits_do_not_count_as_client_rpc_or_payload() {
         file.handle.clone(),
         super::PrefetchedOwnerRead {
             identity: file.identity.0.clone(),
-            bytes: b"cached".to_vec(),
+            bytes: prost::bytes::Bytes::from_static(b"cached"),
         },
     );
 

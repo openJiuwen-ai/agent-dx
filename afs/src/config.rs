@@ -416,6 +416,9 @@ pub struct Cli {
     /// Preserve read-only peer opens' O_DIRECT on Home (default: false).
     #[arg(long)]
     pub ownerfs_peer_forward_o_direct: Option<bool>,
+    /// Prefetch sequential OwnerFs reads over gRPC on Access (default: true).
+    #[arg(long)]
+    pub ownerfs_grpc_readahead: Option<bool>,
     /// Diagnostics only: the peer that the Node REST `diagnose` route probes.
     #[arg(long, hide = true)]
     pub peer_endpoint: Option<String>,
@@ -720,6 +723,7 @@ struct FileConfig {
     ownerfs_mkdir_load_balance: Option<bool>,
     ownerfs_adopt_on_startup: Option<bool>,
     ownerfs_peer_forward_o_direct: Option<bool>,
+    ownerfs_grpc_readahead: Option<bool>,
     peer_endpoint: Option<String>,
     advertise_endpoint: Option<String>,
     tls_encryption_enabled: Option<bool>,
@@ -886,6 +890,7 @@ pub struct Config {
     pub ownerfs_mkdir_load_balance: bool,
     pub ownerfs_adopt_on_startup: bool,
     pub ownerfs_peer_forward_o_direct: bool,
+    pub ownerfs_grpc_readahead: bool,
     pub peer_endpoint: Option<String>,
     pub advertise_endpoint: Option<String>,
     pub auth_mode: AuthMode,
@@ -1163,6 +1168,10 @@ impl Config {
                 .ownerfs_peer_forward_o_direct
                 .or(file.ownerfs_peer_forward_o_direct)
                 .unwrap_or(false),
+            ownerfs_grpc_readahead: cli
+                .ownerfs_grpc_readahead
+                .or(file.ownerfs_grpc_readahead)
+                .unwrap_or(true),
             peer_endpoint: cli.peer_endpoint.or(file.peer_endpoint),
             advertise_endpoint: cli.advertise_endpoint.or(file.advertise_endpoint),
             auth_mode,
@@ -1726,6 +1735,37 @@ mod ownerfs_quota_default_tests {
         .unwrap();
         assert!(cfg.ownerfs_quota_enforced);
     }
+}
+
+#[cfg(all(test, feature = "ownerfs"))]
+#[test]
+fn ownerfs_grpc_readahead_defaults_on_and_cli_overrides_file() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let resolve = |args: &[&str]| {
+        let cli = Cli::parse_from(
+            [
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--config",
+                file.path().to_str().unwrap(),
+            ]
+            .into_iter()
+            .chain(args.iter().copied()),
+        );
+        Config::resolve(Role::Node, cli)
+            .unwrap()
+            .ownerfs_grpc_readahead
+    };
+    std::fs::write(file.path(), "auth_mode='plain'\n").unwrap();
+    assert!(resolve(&[]));
+    std::fs::write(
+        file.path(),
+        "auth_mode='plain'\nownerfs_grpc_readahead=false\n",
+    )
+    .unwrap();
+    assert!(!resolve(&[]));
+    assert!(resolve(&["--ownerfs-grpc-readahead", "true"]));
 }
 
 #[cfg(all(test, feature = "ownerfs"))]
