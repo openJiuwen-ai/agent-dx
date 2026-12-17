@@ -154,7 +154,7 @@ impl Activator {
                 );
             }
             let version = member.binding.template_ref.name();
-            let target = pool.target_by_version.get(version).copied().unwrap_or(0);
+            let target = pool.target_for(version);
             let active = pool.active_members(version);
             let replace_failed = member.needs_replacement();
             if replace_failed || active != target {
@@ -169,12 +169,9 @@ impl Activator {
                 live.push(member);
             }
         }
-        let mut budget = BATCH_SIZE;
-        for (version, target) in &pool.target_by_version {
-            let allocated = pool.active_members(version);
-            if budget == 0 || *target <= allocated {
-                continue;
-            }
+        let version = &pool.version;
+        let allocated = pool.active_members(version);
+        if allocated < pool.target {
             let published = self
                 .state
                 .published_template(&pool.config.tenant, &pool.config.template, version)
@@ -189,10 +186,7 @@ impl Activator {
                     member_deadline(),
                 )
                 .await?;
-            for _ in allocated..*target {
-                if budget == 0 {
-                    break;
-                }
+            for _ in (allocated..pool.target).take(BATCH_SIZE) {
                 let Some(member) = self
                     .state
                     .reserve_service_member(
@@ -206,7 +200,6 @@ impl Activator {
                     break;
                 };
                 live.push(member);
-                budget -= 1;
             }
         }
         for member in &live {
