@@ -22,6 +22,7 @@ mod service_pool;
 mod service_scale;
 mod session;
 pub use session::LEASE_MS;
+mod settings;
 mod waiting;
 pub use service_pool::{is_pool_binding, is_pool_environment, ServiceMember, ServiceMemberPhase};
 #[cfg(feature = "test-memory")]
@@ -93,6 +94,8 @@ impl Key {
                 | "service-binding"
                 | "service-member-environment"
                 | "service-waiters"
+                | "pool-settings"
+                | "pool-settings-audit"
                 | "service-session"
                 | "service-active-session"
                 | "service-receipt"

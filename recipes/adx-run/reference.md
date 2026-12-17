@@ -118,6 +118,10 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 
 Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。HTTP CLI 支持方法、Header、文件/stdin 请求体、逐块响应和 stdout AgentBinding 通知；SSH CLI 使用系统 OpenSSH。
 
+### 全局弹性设置
+
+`GET /api/agent/v2/ops/service-pool/settings` 查询全局设置。只有 Ingress 配置的 `ADX_RUN_POOL_ADMIN_TENANT` 能通过 PATCH 更新，缺省禁写。请求包含 `expected_revision` 和 `changes`。可更新 `scale_in_window_seconds`、`scale_out_cooldown_seconds`、`scale_in_cooldown_seconds`、`drain_alert_seconds`，默认分别为 60、0、0、60 秒。队列上限仍由启动参数控制。
+
 ### 共享池管理
 
 共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池状态、成员分页和会话查询与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询该租户的池与会话。
