@@ -44,6 +44,15 @@ impl PoolIntent {
     pub(crate) fn reset_targets(&mut self) -> Result<()> {
         self.control.capacity.clear();
         self.control.pending_creates.clear();
+        if self
+            .control
+            .manual_target
+            .is_some_and(|n| n > self.policy.max_replicas || n < self.policy.reserved_replicas)
+        {
+            return Err(Error::Invalid(
+                "manual target must be between reserved_replicas and max_replicas".into(),
+            ));
+        }
         let v = ServicePoolPolicy::active_version(&self.config.versions).map_err(Error::Invalid)?;
         if self.config.rules.iter().any(|rule| rule.version != v) {
             return Err(Error::Invalid(
@@ -52,7 +61,9 @@ impl PoolIntent {
         }
         self.target_by_version = [(
             v.to_owned(),
-            self.policy.reserved_replicas.max(self.active_members(v)),
+            self.control
+                .manual_target
+                .unwrap_or_else(|| self.policy.reserved_replicas.max(self.active_members(v))),
         )]
         .into();
         Ok(())
