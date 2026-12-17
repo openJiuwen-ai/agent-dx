@@ -153,7 +153,7 @@ pub async fn reconcile_node(
         )
         .await?;
         let basis = if periodic {
-            Some(manager.live_basis(report_interval).await)
+            Some(manager.live_basis(timeout).await)
         } else {
             None
         };
