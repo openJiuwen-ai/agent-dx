@@ -218,7 +218,7 @@ SDK 发布名为 `adx-environment`，Python 导入名为 `adx_environment`，CLI
 - [远程集群管理](docs/deployment/adxadmin.md)与 [API Key 管理](docs/testing/api-key-management.md)
 - [调度](docs/testing/scheduling-performance.md)、[节点生命周期](docs/testing/node-lifecycle.md)与[路由发布](docs/testing/route-publication.md)
 - [Checkpoint 与快照存储](docs/testing/snapshot-storage.md)
-- [Metrics](docs/testing/environment-resource-metrics.md)、[日志](docs/testing/log-collection.md)与[分布式 Trace](docs/testing/distributed-traces.md)
+- [Metrics](docs/testing/environment-resource-metrics.md)、[按租户和业务 Label 汇总沙箱](docs/testing/observability-capacity.md)、[日志](docs/testing/log-collection.md)与[分布式 Trace](docs/testing/distributed-traces.md)
 - [Rust 编程规范](docs/development/rust-coding-guidelines.md)
 - [发布流水线与软件包布局](docs/development/release-pipelines-and-packaging.md)
 - [品牌与架构资源](assets/README.md)

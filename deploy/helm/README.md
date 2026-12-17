@@ -68,6 +68,17 @@ next startup. This resolved configuration also
 serves independent `kubectl exec` calls from rollout, using its default config
 path without inheriting the startup script's private environment.
 
+## Coordinator inventory labels
+
+The private `/metrics/environments` endpoint includes `tenant_id` on every
+`adx_environment_info` sample. Enable `coordinator.metrics.export_environment_labels`
+only if monitoring readers may see labels across tenants. The default is `false`.
+While export is disabled, Helm omits the optional `metrics` block from the
+Coordinator service configuration, even if a byte budget is set. Older Coordinator
+versions reject this block. Upgrade all Coordinator replicas before enabling export.
+Set `coordinator.metrics.environment_labels_max_bytes` to change the 512-byte
+per-Environment budget. See [label constraints and PromQL](../../docs/testing/observability-capacity.md).
+
 ## Coordinator management listener
 
 Coordinator exposes an optional plain-HTTP management listener for the external

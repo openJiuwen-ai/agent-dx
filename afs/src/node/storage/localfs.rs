@@ -350,6 +350,31 @@ pub struct LocalFile {
 }
 
 impl LocalFile {
+    /// Copy once without changing either open file description's cursor.
+    #[cfg(feature = "ownerfs")]
+    #[allow(unsafe_code)]
+    pub(crate) fn copy_file_range_to(
+        &self,
+        mut offset: i64,
+        destination: &Self,
+        mut destination_offset: i64,
+        length: usize,
+    ) -> io::Result<usize> {
+        // SAFETY: both borrowed descriptors stay open and each offset points
+        // to a separate writable off64_t for the duration of this call.
+        let copied = unsafe {
+            libc::copy_file_range(
+                self.file.as_raw_fd(),
+                &mut offset,
+                destination.file.as_raw_fd(),
+                &mut destination_offset,
+                length,
+                0,
+            )
+        };
+        usize::try_from(copied).map_err(|_| io::Error::last_os_error())
+    }
+
     /// A second descriptor for the same open file. Positional reads through it
     /// need no lock of the owning handle and stay valid after that handle is
     /// closed, so a caller can copy while others close or flush.

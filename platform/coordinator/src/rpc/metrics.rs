@@ -1,4 +1,10 @@
+mod inventory;
+#[cfg(test)]
+mod inventory_tests;
+
 use super::*;
+use crate::metrics::EnvironmentMetricsConfig;
+use inventory::Inventory;
 
 /// Incremental Node observations plus shared scheduler publication handles.
 /// Scrapes never acquire State or ask a background task to copy it.
@@ -113,40 +119,38 @@ pub(super) fn verify_recovery(
     Ok(())
 }
 
+impl StoredEnvironment {
+    /// Use the same state precedence in the inventory and the aggregate counts.
+    pub(super) fn metric_state(&self) -> String {
+        if self.invalidated {
+            "Invalidated".into()
+        } else if self.recovery.as_ref().is_some_and(|r| r.pending) {
+            "Recovering".into()
+        } else {
+            self.result
+                .as_ref()
+                .map_or_else(|| "Reserved".into(), |r| format!("{:?}", r.state))
+        }
+    }
+}
+
 impl CoordinatorRpc {
     /// Current per-Environment inventory for the optional short-retention store.
     pub async fn environment_metrics(&self) -> Result<String> {
+        self.environment_metrics_with(Default::default()).await
+    }
+
+    pub(crate) async fn environment_metrics_with(
+        &self,
+        config: EnvironmentMetricsConfig,
+    ) -> Result<String> {
         let lifecycle = Arc::clone(&self.0.lifecycle);
         let recovery = lifecycle.recovery_view()?;
         verify_recovery(&lifecycle, recovery.epoch, recovery.generation)?;
         tokio::task::spawn_blocking(move || {
-            let mut out = adx_observability::metrics::Text::default();
+            let mut out = Inventory::new(config);
             for stored in lifecycle.environments.values() {
-                let name = if stored.invalidated {
-                    "Invalidated".to_owned()
-                } else if stored
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|recovery| recovery.pending)
-                {
-                    "Recovering".to_owned()
-                } else {
-                    stored
-                        .result
-                        .as_ref()
-                        .map_or("Reserved".to_owned(), |record| {
-                            format!("{:?}", record.state)
-                        })
-                };
-                out.gauge(
-                    "adx_environment_info",
-                    &[
-                        ("environment_id", stored.spec.id.clone()),
-                        ("node_id", stored.assignment.node_id.clone()),
-                        ("state", name),
-                    ],
-                    1,
-                );
+                out.push(&stored);
             }
             verify_recovery(&lifecycle, recovery.epoch, recovery.generation)?;
             Ok(out.finish())
@@ -480,6 +484,10 @@ mod tests {
             "assignment":{"environment_id":id,"node_id":format!("node-{}",index%1000),"shard_id":0,"generation":1,"devices":[]},
             "creation_generation":1,"result":null
         })).unwrap();
+        value.spec.scheduling.labels.insert(
+            "jobid".into(),
+            format!("00000000-0000-0000-0000-{:012}", index % 1000),
+        );
         // All entries participate in the broad index; only one has reason oom.
         value.last_interruption = Some(serde_json::from_value(serde_json::json!({
             "event_id":format!("event-{index}"),"detected_at_unix_millis":1000,"assignment_generation":1,
@@ -591,6 +599,22 @@ mod tests {
             start.elapsed().as_micros()
         );
         assert_eq!(catalog.observation_summary().starting, 100000);
+        // Check cardinality and scrape cost with State still held.
+        for (export_environment_labels, expected) in [(false, 0), (true, 100_000)] {
+            let config = EnvironmentMetricsConfig {
+                export_environment_labels,
+                ..Default::default()
+            };
+            let start = std::time::Instant::now();
+            let text = rpc.environment_metrics_with(config).await.unwrap();
+            eprintln!(
+                "inventory_100k labels={export_environment_labels} elapsed_us={} bytes={}",
+                start.elapsed().as_micros(),
+                text.len()
+            );
+            assert_eq!(text.matches("adx_environment_info{").count(), 100_000);
+            assert_eq!(text.matches("label_jobid=").count(), expected);
+        }
         drop(state);
         // A prepared authoritative rebuild replaces summaries with the directory.
         catalog.replace(BTreeMap::from([(

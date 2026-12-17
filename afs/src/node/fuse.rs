@@ -1800,11 +1800,13 @@ impl Filesystem for AfsFuse {
                         )
                         .map_err(errno_in(FuseOp::CopyFileRange))
                 })();
+                let result =
+                    result.and_then(|copied| u32::try_from(copied).map_err(|_| libc::EOVERFLOW));
+                if let Some((metrics, filesystem)) = &metrics {
+                    metrics.record_copy(filesystem, result);
+                }
                 match result {
-                    Ok(copied) => match u32::try_from(copied) {
-                        Ok(copied) => reply.written(copied),
-                        Err(_) => reply.error(fuse_errno(libc::EOVERFLOW)),
-                    },
+                    Ok(copied) => reply.written(copied),
                     Err(error) => reply.error(fuse_errno(error)),
                 }
             });

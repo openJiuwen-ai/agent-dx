@@ -221,18 +221,22 @@ impl CoordinatorRpc {
                 ));
             }
             if let Some(stored) = stored {
+                let mut changed = false;
                 if was_rejected
                     && !stored
                         .resume
                         .as_ref()
                         .is_some_and(|intent| intent.local_rejected)
                 {
-                    state.scheduler.cancel_pending(&id);
+                    changed = state.scheduler.cancel_pending(&id);
                 }
                 if state.lifecycle.environments.get(&id).as_deref() != Some(stored) {
                     state.remember_environment(stored.clone());
+                    changed = true;
                 }
-                service.0.changed.notify_waiters();
+                if changed {
+                    service.0.changed.notify_waiters();
+                }
             }
             let current = ReconciliationEvidence::capture(&state, &id).map_err(status)?;
             Ok((admission, current))
@@ -427,6 +431,33 @@ impl CoordinatorRpc {
         })?
     }
 
+    async fn wait_for_volume_change(&self, id: &str, evidence: &ReconciliationEvidence) {
+        // Registration handles releases during the lookup. Keep a bounded
+        // fallback if the watcher cannot refresh occupancy after registration.
+        let recheck = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(recheck);
+        loop {
+            // Subscribe before checking state. Unrelated changes must not
+            // trigger another Redis admission and volume lookup.
+            let changed = self.0.changed.notified();
+            let state = self.0.state.lock().await;
+            if !evidence.valid(&state, id, None)
+                || state
+                    .scheduler
+                    .volume_placement
+                    .get(id)
+                    .is_none_or(|placement| placement.waiting_for.is_none())
+            {
+                return;
+            }
+            drop(state);
+            tokio::select! {
+                _ = &mut recheck => return,
+                _ = changed => {}
+            }
+        }
+    }
+
     async fn drive_resume(
         &self,
         id: &str,
@@ -442,9 +473,6 @@ impl CoordinatorRpc {
                 }
                 rounds += 1;
             }
-            let changed = self.0.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             let mut waiting_for_volume = false;
             let (admission, evidence) = self
                 .resume_mutation(
@@ -719,7 +747,7 @@ impl CoordinatorRpc {
                     return Err(Status::unavailable("resume remains pending"));
                 }
                 if waiting_for_volume {
-                    changed.await;
+                    self.wait_for_volume_change(id, &evidence).await;
                 } else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }

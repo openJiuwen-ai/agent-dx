@@ -96,7 +96,7 @@ fn verify_creation_attributes(source: &Path, options: Option<&CreateOptions>) ->
     Ok(())
 }
 
-fn mount_path(value: &str) -> String {
+pub(crate) fn mount_path(value: &str) -> String {
     value
         .replace("\\040", " ")
         .replace("\\011", "\t")
@@ -187,7 +187,7 @@ pub async fn prepare(spec: &EnvironmentSpec) -> Result<()> {
     .map_err(unavailable)?
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
+pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

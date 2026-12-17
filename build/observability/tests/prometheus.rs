@@ -11,6 +11,7 @@ pub struct Collector {
     child: Child,
     address: SocketAddr,
     source: SocketAddr,
+    path: &'static str,
     output: PathBuf,
     queries: BTreeMap<String, serde_json::Value>,
 }
@@ -22,6 +23,9 @@ impl Drop for Collector {
 }
 impl Collector {
     pub async fn start(name: &str, source: SocketAddr) -> Self {
+        Self::start_at(name, source, "/metrics").await
+    }
+    pub async fn start_at(name: &str, source: SocketAddr, path: &'static str) -> Self {
         let executable = std::env::var("ADX_TEST_PROMETHEUS")
             .expect("set ADX_TEST_PROMETHEUS to the native Prometheus executable");
         let output =
@@ -34,7 +38,7 @@ impl Collector {
         let config = output.join("prometheus.json");
         std::fs::write(&config, serde_json::to_vec_pretty(&serde_json::json!({
             "global":{"scrape_interval":"1s","scrape_timeout":"900ms"},
-            "scrape_configs":[{"job_name":name,"static_configs":[{"targets":[source.to_string()],"labels":{"cluster":"local-observability","adx_env":"local"}}]}]
+            "scrape_configs":[{"job_name":name,"metrics_path":path,"static_configs":[{"targets":[source.to_string()],"labels":{"cluster":"local-observability","adx_env":"local"}}]}]
         })).unwrap()).unwrap();
         let log = std::fs::File::create(output.join("prometheus.log")).unwrap();
         let child = Command::new(executable)
@@ -53,6 +57,7 @@ impl Collector {
             child,
             address,
             source,
+            path,
             output,
             queries: BTreeMap::new(),
         };
@@ -107,7 +112,7 @@ impl Collector {
     pub async fn capture(&mut self) {
         let output = tokio::process::Command::new("curl")
             .args(["--silent", "--show-error", "--fail", "--max-time", "3"])
-            .arg(format!("http://{}/metrics", self.source))
+            .arg(format!("http://{}{}", self.source, self.path))
             .output()
             .await
             .unwrap();

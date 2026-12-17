@@ -428,6 +428,8 @@ pub(super) fn fuse_failure_grade(op: FuseOp, errno: i32, error: &Error) -> Failu
         // J6: the kernel probes `security.capability` on every write and the
         // DFS backend answers EOPNOTSUPP. Only the log level changes here.
         libc::EOPNOTSUPP if op.is_xattr() => Debug,
+        // FUSE falls back to ordinary reads and writes for this range only.
+        libc::EXDEV | libc::EOPNOTSUPP if op == FuseOp::CopyFileRange => Debug,
         libc::ERANGE if matches!(op, FuseOp::Getxattr | FuseOp::Listxattr) => Debug,
         // J5: POSIX permission checks. Unauthenticated also maps to EACCES but
         // is an AFS credential fault, not a permission answer.

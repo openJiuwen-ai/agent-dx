@@ -16,7 +16,7 @@ use crate::node::rpc::data::{
 };
 use crate::node::rpc::hixl::test_support::{engine, native_error, negotiations, operations};
 use crate::node::rpc::peer::{
-    OwnerPeerClient, owner_files_client_from_channel_with_runtime_and_metrics,
+    OwnerPeerClient, OwnerReadCaches, owner_files_client_from_channel_with_runtime_and_metrics,
 };
 use crate::node::vfs::ownerfs::remote::RemoteFiles;
 use crate::node::vfs::ownerfs::root::{RootId, RootRight};
@@ -234,6 +234,17 @@ struct FileHandler {
 }
 
 impl OwnerFilesHandler for FileHandler {
+    fn copy_file_range(
+        &self,
+        _: &str,
+        _: afs_protocol::node_data::OwnerCopyFileRangeRequest,
+    ) -> afs_error::Result<afs_protocol::node_data::OwnerCopyFileRangeReply> {
+        Err(afs_error::Error::coded(
+            afs_error::CLIENT_DEADLINE_EXCEEDED,
+            "copy still running on Home",
+        ))
+    }
+
     fn open(&self, peer: &str, request: OwnerOpenRequest) -> afs_error::Result<OwnerOpenReply> {
         assert_eq!(peer, "node-b");
         // A path of the tree opens that file; any other path the single file.
@@ -331,6 +342,7 @@ struct ReadReleaseProbe {
 }
 
 struct Fixture {
+    channel: tonic::transport::Channel,
     reject_next_negotiation: Arc<AtomicBool>,
     reject_next_read_prepare: Arc<AtomicBool>,
     read_release_probe: Arc<StdMutex<Option<ReadReleaseProbe>>>,
@@ -354,6 +366,14 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn grpc_client(&self) -> OwnerPeerClient {
+        owner_files_client_from_channel_with_runtime_and_metrics(
+            self.channel.clone(),
+            tokio::runtime::Handle::current(),
+            None,
+        )
+    }
+
     async fn with_client<T: Send + 'static>(
         &self,
         work: impl FnOnce(Arc<OwnerPeerClient>) -> T + Send + 'static,
@@ -878,13 +898,14 @@ async fn fixture_with_runtime(
             .with_metrics(HixlMetrics::register(&registry).unwrap()),
     );
     let client = owner_files_client_from_channel_with_runtime_and_metrics(
-        channel,
+        channel.clone(),
         tokio::runtime::Handle::current(),
         None,
     )
     .with_data_transport(policy.mode, None, Duration::from_secs(5))
     .with_hixl(reader.clone(), "node-a".to_owned());
     Fixture {
+        channel,
         client: Arc::new(client),
         reject_next_negotiation,
         reject_next_read_prepare,
@@ -1839,16 +1860,29 @@ async fn dropping_the_fetch_waiter_keeps_exports_until_the_native_read_finishes(
 async fn a_window_is_an_open_snapshot_until_this_node_changes_the_file() {
     let fixture = fixture(policy(DataMode::Hixl), true).await;
     let source = fixture.source.clone();
-    let (cached, refreshed) = fixture
-        .with_open(libc::O_RDONLY, move |client, file| {
-            read(&client, &file, 0, 1000).unwrap();
-            source.data.lock().unwrap()[..SLOT].fill(0xee);
-            let cached = read(&client, &file, 1000, 1000).unwrap();
-            client.invalidate_owner_body(b"identity-a");
-            let refreshed = read(&client, &file, 2000, 1000).unwrap();
-            (cached, refreshed)
-        })
-        .await;
+    let reads = OwnerReadCaches::default();
+    let peer = || {
+        reads.attach(
+            &grant(),
+            fixture
+                .grpc_client()
+                .with_data_transport(DataMode::Hixl, None, Duration::from_secs(5))
+                .with_hixl(fixture.reader.clone(), "node-a".to_owned()),
+        )
+    };
+    let client = peer();
+    let writer = peer();
+    let (cached, refreshed) = tokio::task::spawn_blocking(move || {
+        let file = open(&client, libc::O_RDONLY);
+        read(&client, &file, 0, 1000).unwrap();
+        source.data.lock().unwrap()[..SLOT].fill(0xee);
+        let cached = read(&client, &file, 1000, 1000).unwrap();
+        writer.invalidate_owner_body(b"identity-a");
+        let refreshed = read(&client, &file, 2000, 1000).unwrap();
+        (cached, refreshed)
+    })
+    .await
+    .unwrap();
     assert_eq!(cached, content()[1000..2000]);
     assert_eq!(refreshed, vec![0xee; 1000]);
     assert_eq!(fixture.native_read_batches(), 2);
@@ -3975,6 +4009,63 @@ async fn assert_auto_grpc_open_prefetch_invalidation(truncate: bool) {
 }
 
 #[tokio::test]
+async fn unknown_copy_file_range_bypasses_prefetch_until_late_home_write() {
+    use crate::node::vfs::ownerfs::remote::CopyEndpoint;
+    let fixture = fixture_with(
+        policy(DataMode::Auto),
+        false,
+        MemorySource::new(b"old!".to_vec(), SLOT),
+    )
+    .await;
+    let reads = OwnerReadCaches::default();
+    let client = reads.attach(&grant(), fixture.grpc_client());
+    let stale = fixture.grpc_client();
+    let next = fixture.grpc_client();
+    fixture
+        .handler
+        .provide_open_prefetch
+        .store(true, Ordering::SeqCst);
+    let home = fixture.source.clone();
+    tokio::task::spawn_blocking(move || {
+        let grant = grant();
+        let source = open(&client, libc::O_RDONLY);
+        let destination = open(&client, libc::O_RDWR);
+        let error = client
+            .copy_file_range(
+                CopyEndpoint {
+                    access: &grant,
+                    file: &source,
+                    offset: 0,
+                },
+                CopyEndpoint {
+                    access: &grant,
+                    file: &destination,
+                    offset: 4,
+                },
+                4,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), afs_error::NODE_OWNER_WRITE_UNKNOWN);
+        drop(client);
+        // A delayed connection from an older grant must not retire the
+        // current session's uncertainty between close and reopen.
+        let mut older = grant.clone();
+        older.home_session_id = "retired".into();
+        drop(reads.attach(&older, stale));
+        let client = reads.attach(&grant, next);
+        let reader = open(&client, libc::O_RDONLY);
+        assert_eq!(read(&client, &reader, 0, 8).unwrap(), b"old!");
+        home.data.lock().unwrap().extend_from_slice(b"old!");
+        assert_eq!(
+            client.read_reply(&grant, &reader, 0, 8).unwrap().as_ref(),
+            b"old!old!"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn late_grpc_open_reply_cannot_restore_body_after_write() {
     assert_late_grpc_open_reply_is_discarded(false).await;
 }
@@ -3987,16 +4078,16 @@ async fn late_grpc_open_reply_cannot_restore_body_after_truncate() {
 async fn assert_late_grpc_open_reply_is_discarded(truncate: bool) {
     const OLD: &[u8] = b"old bytes";
     const NEW: &[u8] = b"new bytes";
-    let mut fixture = fixture_with(
+    let fixture = fixture_with(
         policy(DataMode::Auto),
         false,
         MemorySource::new(OLD.to_vec(), SLOT),
     )
     .await;
-    Arc::get_mut(&mut fixture.client).unwrap().read_session = None;
-    let writer = fixture
-        .with_client(|peer| open(&peer, libc::O_WRONLY))
-        .await;
+    let reads = OwnerReadCaches::default();
+    let peer = reads.attach(&grant(), fixture.grpc_client());
+    let reader_peer = Arc::new(reads.attach(&grant(), fixture.grpc_client()));
+
     fixture
         .handler
         .provide_open_prefetch
@@ -4007,28 +4098,30 @@ async fn assert_late_grpc_open_reply_is_discarded(truncate: bool) {
         entered,
         resume: wait,
     });
-    let client = fixture.client.clone();
+    let client = reader_peer.clone();
     let reader = tokio::task::spawn_blocking(move || open(&client, libc::O_RDONLY));
     tokio::time::timeout(Duration::from_secs(2), snapshotted)
         .await
         .unwrap()
         .unwrap();
-    fixture
-        .with_client(move |peer| {
-            if truncate {
-                let truncation = open(&peer, libc::O_WRONLY | libc::O_TRUNC);
-                assert_eq!(truncation.identity, writer.identity);
-            } else {
-                assert_eq!(peer.write(&grant(), &writer, 0, NEW).unwrap(), NEW.len());
-            }
-        })
-        .await;
+    tokio::task::spawn_blocking(move || {
+        let writer = open(&peer, libc::O_WRONLY);
+        if truncate {
+            let truncation = open(&peer, libc::O_WRONLY | libc::O_TRUNC);
+            assert_eq!(truncation.identity, writer.identity);
+        } else {
+            assert_eq!(peer.write(&grant(), &writer, 0, NEW).unwrap(), NEW.len());
+        }
+    })
+    .await
+    .unwrap();
     resume.send(()).unwrap();
     let reader = reader.await.unwrap();
     assert_eq!(fixture.grpc_reads(), 0);
-    let observed = fixture
-        .with_client(move |peer| read(&peer, &reader, 0, OLD.len()).unwrap())
-        .await;
+    let observed =
+        tokio::task::spawn_blocking(move || read(&reader_peer, &reader, 0, OLD.len()).unwrap())
+            .await
+            .unwrap();
     assert_eq!(observed, if truncate { &[][..] } else { NEW });
     assert_eq!(fixture.grpc_reads(), 1);
     assert_eq!(fixture.native_read_batches(), 0);

@@ -29,6 +29,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 /// workspace creation requests to Home.
 #[cfg(feature = "ownerfs")]
 struct OwnerFilesFactory {
+    reads: rpc::peer::OwnerReadCaches,
     meta: Arc<rpc::meta::GrpcRootMeta>,
     peers: Arc<rpc::peer::PeerConnectionPool>,
     runtime: tokio::runtime::Handle,
@@ -80,8 +81,9 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
 
     fn connect(
         &self,
-        home_node_id: &str,
+        grant: &vfs::ownerfs::root::RootGrant,
     ) -> afs_error::Result<Arc<dyn vfs::ownerfs::remote::RemoteFiles>> {
+        let home_node_id = grant.home_node_id.as_str();
         let (uri, node_epoch) = self.meta.lookup_node_location(home_node_id)?;
         let channels = bridge::block_on(
             &self.runtime,
@@ -108,7 +110,7 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
             Some(reader) => client.with_hixl(reader.clone(), home_node_id.to_owned()),
             None => client,
         };
-        Ok(Arc::new(client))
+        Ok(Arc::new(self.reads.attach(grant, client)))
     }
 }
 
@@ -174,6 +176,7 @@ pub(super) async fn assemble(
             })?;
         }
         let remote_factory = Arc::new(OwnerFilesFactory {
+            reads: Default::default(),
             meta: root_meta.clone(),
             peers: peer_connections.clone(),
             runtime: tokio::runtime::Handle::current(),

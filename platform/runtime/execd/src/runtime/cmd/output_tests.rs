@@ -125,29 +125,49 @@ fn output_uses_remaining_execution_budget_without_blocking_queries() {
     assert_eq!(field(&legacy, "stdout").as_str(), Some("out"));
 }
 
+// Signal process exit without imposing a deadline on shell startup. The
+// collector must finalize both streams before any query or late write.
+fn finish_capture(exit: Arc<ExitState>, stdout: Reader, stderr: Reader) -> CommandSnapshot {
+    *exit.code.lock().unwrap() = Some(0);
+    *exit.finished_at_ms.lock().unwrap() = Some(now_ms());
+    exit.output_deadline.set(Instant::now()).unwrap();
+    complete_component(&exit);
+    assert!(wait_result(&exit, Some(Duration::from_secs(10))).unwrap());
+    CommandSnapshot {
+        command_id: "output-deadline".into(),
+        pid: 1,
+        cmd: String::new(),
+        created_at_ms: 0,
+        started_at_ms: Some(0),
+        stdout,
+        stderr,
+        exit,
+    }
+}
+
 #[test]
 fn output_finalizes_without_queries_and_late_writes_do_not_mutate_result() {
-    let marker = tempfile::tempdir().unwrap();
-    let path = marker.path().join("writer-alive");
-    let command = CommandFixture::start(
-        &format!(
-            "printf before; (sleep 0.5; printf late; printf lateerr >&2; touch '{}'; sleep 30) &",
-            path.display()
-        ),
-        Some(0.2),
+    let exit = make_exit_state();
+    let activity = Arc::new(crate::runtime::activity::enter_command());
+    let (stdout, stderr, mut stdout_writer, mut stderr_writer) =
+        output::capture_pipes(&exit, &activity).unwrap();
+    stdout_writer.write_all(b"before").unwrap();
+    let record = finish_capture(exit, stdout, stderr);
+
+    // Closing either reader at the deadline would turn the late write into
+    // EPIPE (SIGPIPE for a child with the default signal disposition).
+    stdout_writer.write_all(b"late").unwrap();
+    stderr_writer.write_all(b"lateerr").unwrap();
+    let result = record_value(&record, true);
+    assert_eq!(field(&result, "status").as_str(), Some("SUCCEEDED"));
+    assert_eq!(
+        field(&result, "stdout_end_reason").as_str(),
+        Some("deadline")
     );
-    command.exited();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !path.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        path.exists(),
-        "late writes must not SIGPIPE the background child"
+    assert_eq!(
+        field(&result, "stderr_end_reason").as_str(),
+        Some("deadline")
     );
-    let started = Instant::now();
-    let result = cmd_get(&command.lookup());
-    assert!(started.elapsed() < Duration::from_millis(200));
     assert_eq!(field(&result, "stdout").as_str(), Some("before"));
     assert_eq!(field(&result, "stderr").as_str(), Some(""));
     assert_eq!(field(&result, "stdout_total_bytes").as_u64(), Some(6));
@@ -207,26 +227,8 @@ fn output_distinguishes_single_held_pipe_from_eof() {
     stdout_writer.write_all(b"out").unwrap();
     drop(stderr_writer);
 
-    // Publish process exit with a test-controlled deadline. The stdout writer
-    // stays open until the captured result is checked.
-    *exit.code.lock().unwrap() = Some(0);
-    *exit.finished_at_ms.lock().unwrap() = Some(now_ms());
-    exit.output_deadline.set(Instant::now()).unwrap();
-    complete_component(&exit);
-    assert!(wait_result(&exit, Some(Duration::from_secs(10))).unwrap());
-    let result = record_value(
-        &CommandSnapshot {
-            command_id: "single-held-pipe".into(),
-            pid: 1,
-            cmd: String::new(),
-            created_at_ms: 0,
-            started_at_ms: Some(0),
-            stdout,
-            stderr,
-            exit,
-        },
-        true,
-    );
+    let record = finish_capture(exit, stdout, stderr);
+    let result = record_value(&record, true);
     assert_eq!(field(&result, "status").as_str(), Some("SUCCEEDED"));
     assert_eq!(field(&result, "stdout").as_str(), Some("out"));
     assert_eq!(field(&result, "output_complete").as_bool(), Some(false));

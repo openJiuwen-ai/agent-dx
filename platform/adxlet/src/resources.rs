@@ -1,4 +1,7 @@
 //! Node capacity sources. Observations replace capacity, never allocated usage.
+mod multi_disk;
+pub use multi_disk::DiskSamples;
+
 use adx_core::{
     scheduling::{Device, DeviceKind},
     Error, Resources, Result,
@@ -457,7 +460,7 @@ impl Default for ResourcePressure {
 /// `observed_at_unix_seconds == 0` marks a node with no successful sample
 /// yet (unconfigured or never sampled). Failed samples preserve the last
 /// successful levels and timestamp while `consecutive_failures` grows.
-/// Pressure admission reopens; relief consumers can reject stale evidence.
+/// Legacy sampling failures reopen admission. List mode tracks admission separately.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePressureState {
     pub memory: ResourcePressure,
@@ -469,10 +472,11 @@ pub struct NodePressureState {
 }
 
 impl NodePressureState {
+    pub(crate) fn high_resources(&self) -> [bool; 2] {
+        [&self.memory, &self.disk].map(|r| r.enabled && r.level == PressureLevel::High)
+    }
     pub fn has_high_pressure(&self) -> bool {
-        [&self.memory, &self.disk]
-            .into_iter()
-            .any(|resource| resource.enabled && resource.level == PressureLevel::High)
+        self.high_resources().contains(&true)
     }
 }
 
@@ -517,7 +521,7 @@ pub fn report_from(state: &NodePressureState) -> Option<adx_protocol::control::N
 
 pub struct PressureGate {
     policy: PressurePolicy,
-    /// Admission bit, driven by valid samples and reopened on sampling failure.
+    /// Latched admission, independent of the last complete snapshot.
     accepting: bool,
     /// Structured per-resource observation.
     state: NodePressureState,
@@ -556,10 +560,27 @@ impl PressureGate {
     /// Advance admission and the structured snapshot from a successful sample.
     /// The first valid sample after a failure starts fresh resource hysteresis.
     pub fn update(&mut self, pressure: Pressure) -> PressureUpdate {
-        let reset_hysteresis = self.state.consecutive_failures != 0;
-        if (self.state.memory.enabled && pressure.memory_percent >= self.policy.memory_high_percent)
-            || (self.state.disk.enabled && pressure.disk_percent >= self.policy.disk_high_percent)
-        {
+        self.apply(
+            pressure,
+            self.state.consecutive_failures != 0,
+            crate::checkpoint::now().ok(),
+        )
+    }
+
+    fn high(&self, p: Pressure) -> [bool; 2] {
+        [
+            self.state.memory.enabled && p.memory_percent >= self.policy.memory_high_percent,
+            self.state.disk.enabled && p.disk_percent >= self.policy.disk_high_percent,
+        ]
+    }
+
+    fn apply(
+        &mut self,
+        pressure: Pressure,
+        reset_hysteresis: bool,
+        observed_at: Option<u64>,
+    ) -> PressureUpdate {
+        if self.high(pressure).contains(&true) {
             self.accepting = false;
         } else if (!self.state.memory.enabled
             || pressure.memory_percent <= self.policy.memory_low_percent)
@@ -570,7 +591,7 @@ impl PressureGate {
         // A clock failure keeps the previous stamp: a sample whose
         // observation time cannot be trusted does not count as fresh
         // evidence either way.
-        let stamp = crate::checkpoint::now().unwrap_or(self.state.observed_at_unix_seconds);
+        let stamp = observed_at.unwrap_or(self.state.observed_at_unix_seconds);
         if self.state.memory.enabled {
             self.state.memory = advance(
                 self.state.memory.clone(),
@@ -612,7 +633,7 @@ impl PressureGate {
 
 /// Per-resource hysteresis: crossing the high threshold raises the level,
 /// falling to or below the low threshold lowers it, and the band in between
-/// keeps the previous level. After a failure, a new high sample is required.
+/// keeps the previous level. Only legacy sampling resets on failure.
 fn advance(
     current: ResourcePressure,
     percent: u8,

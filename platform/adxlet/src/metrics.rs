@@ -434,6 +434,7 @@ impl Adxlet {
             accepting,
             devices_fresh,
         );
+        drop(admission);
         if self
             .pressure_configured
             .load(std::sync::atomic::Ordering::Acquire)
@@ -442,13 +443,28 @@ impl Adxlet {
             // configured; an unconfigured node omits the whole group, while a
             // configured node whose sampling keeps failing stays visible
             // through the never-observed stamp and the growing failure count.
-            let board = self
+            let snapshot = self
                 .services
                 .pressure
                 .read()
                 .expect("pressure board lock poisoned");
+            let board = snapshot.state.clone();
+            let disks = snapshot.disks.clone();
+            drop(snapshot);
+            for (index, disk) in disks.iter().enumerate() {
+                let labels = [("disk", index.to_string())];
+                text.gauge(
+                    "adx_node_disk_sample_success",
+                    &labels,
+                    u64::from(disk.success),
+                );
+                if let Some((percent, available)) = disk.last {
+                    text.gauge("adx_node_disk_usage_percent", &labels, u64::from(percent));
+                    text.gauge("adx_node_disk_available_bytes", &labels, available);
+                }
+            }
             for (resource, pressure) in [("memory", &board.memory), ("disk", &board.disk)] {
-                if !pressure.enabled {
+                if !pressure.enabled || (!disks.is_empty() && board.observed_at_unix_seconds == 0) {
                     continue;
                 }
                 text.gauge(
