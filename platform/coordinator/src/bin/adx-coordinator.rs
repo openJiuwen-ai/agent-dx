@@ -552,19 +552,9 @@ async fn run_primary(
     // the token sender stops them too, so no writer can outlive this
     // function's scope.
     let (stop_tx, stop_rx) = watch::channel(false);
-    let maintenance_tick = Duration::from_secs(
-        (config
-            .heartbeat_timeout_seconds
-            .min(config.discovery_ttl_seconds)
-            / 3)
-        .max(1),
-    );
-    let maintenance_ttl = Duration::from_secs(config.discovery_ttl_seconds);
+    let maintenance_tick = Duration::from_secs((config.heartbeat_timeout_seconds / 3).max(1));
     let maintenance_retention = Duration::from_secs(config.node_retention_seconds);
-    let maintenance_advertised = config.advertised_address.clone();
-    let maintenance_namespace = config.namespace.clone();
     let maintenance_rpc = rpc.clone();
-    let maintenance_session = session.clone();
     let mut maintenance_stop = stop_rx.clone();
     let mut maintenance = tokio::spawn(async move {
         let mut tick = tokio::time::interval(maintenance_tick);
@@ -578,22 +568,18 @@ async fn run_primary(
                 }
                 _ = tick.tick() => {}
             }
-            if let Err(error) = maintenance_rpc.expire_nodes().await {
+            let expiry = maintenance_rpc.expire_nodes().await;
+            if let Err(error) = &expiry {
                 adx_observability::warn!("node health publication unavailable: {error}");
             }
-            if let Err(error) = maintenance_rpc
+            let retirement = maintenance_rpc
                 .collect_retired_nodes(maintenance_retention)
-                .await
-            {
+                .await;
+            if let Err(error) = &retirement {
                 adx_observability::warn!(%error, "offline node retirement deferred");
             }
-            if let Some(address) = &maintenance_advertised {
-                if let Err(error) = maintenance_session
-                    .advertise(&maintenance_namespace, address, maintenance_ttl)
-                    .await
-                {
-                    adx_observability::warn!("Coordinator discovery renewal unavailable: {error}");
-                }
+            if let (Ok(expired), Ok(retired)) = (expiry, retirement) {
+                adx_observability::debug!(expired, retired, "node maintenance pass completed");
             }
         }
     });
@@ -843,7 +829,29 @@ async fn run_primary(
                 },
             ),
     );
+    // Poll discovery for exactly the serving lifetime. A stalled node probe
+    // or retirement must not consume the TTL. Leaving select (including on
+    // drain) drops the future, so no detached publisher can outlive the role.
+    let discovery = async {
+        let Some(address) = &config.advertised_address else {
+            return std::future::pending().await;
+        };
+        let mut tick = tokio::time::interval(ttl / 3);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await; // Already published before readiness.
+        loop {
+            tick.tick().await;
+            match session.advertise(&config.namespace, address, ttl).await {
+                Ok(()) => {}
+                Err(Error::Conflict) => return Error::Conflict,
+                Err(error) => {
+                    adx_observability::warn!("Coordinator discovery renewal unavailable: {error}");
+                }
+            }
+        }
+    };
     let outcome: Option<Box<dyn std::error::Error>> = tokio::select! {
+        error = discovery => Some(error.into()),
         _ = shutdown() => {
             drain_primary(
                 &rpc,
