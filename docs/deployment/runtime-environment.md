@@ -86,10 +86,12 @@ Linux 发布包只构建一份 `runtime/adx-runtime-rootfs.img`，其中不含 E
 
 #### 历史归档与恢复
 
-在需要跨版本恢复的 runsc bind 节点上，将 `execd_cache_bytes` 加入 adxlet 服务的 `config`（Helm 对应 `node.execd_cache_bytes`）。正整数表示本节点的历史版本缓存预算，单位为字节。下例为 512 MiB。省略或设为 0 时不归档、不下载，也不向调度器声明历史版本恢复能力。节点可以使用不同的预算。
+runsc 使用 bind 挂载 Execd 时，若快照后端为 `distributed_fs` 或配置了固定 `endpoint` 的 `s3`（含 OBS），adxlet 默认开启历史归档与下载。每个节点的历史版本缓存预算为 512 MiB，按需占用，与 Checkpoint 缓存分开计算。未配置快照存储、仅使用本地存储或 S3 未固定 endpoint 时，默认关闭。
+
+在 adxlet 服务的 `config` 中显式设置 `execd_cache_bytes`（Helm 对应 `node.execd_cache_bytes`）可覆盖默认值。正整数指定字节预算，设为 `0` 则关闭归档、下载和历史恢复能力声明。升级时若要维持原先关闭的行为，使用以下配置。
 
 ```yaml
-execd_cache_bytes: 536870912
+execd_cache_bytes: 0
 ```
 
 启用后，adxlet 需要写入 `runtime/execd`，sandboxd 从同一绝对路径读取。目录由 root 管理，组和其他用户无写权限。每个节点仅允许一个管理进程写入。同一快照后端和存储前缀内的节点共享制品。需要隔离时使用不同的存储前缀或根目录。

@@ -95,7 +95,7 @@ struct Config {
     #[serde(default)]
     checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,
     #[serde(default)]
-    execd_cache_bytes: u64,
+    execd_cache_bytes: Option<u64>,
     #[serde(default)]
     execd_command: Vec<String>,
     #[serde(default)]
@@ -112,6 +112,29 @@ fn reconciliation_full_interval() -> u64 {
 }
 fn reconciliation_batch_size() -> usize {
     128
+}
+
+impl Config {
+    fn execd_cache_bytes(&self) -> u64 {
+        if let Some(bytes) = self.execd_cache_bytes {
+            return bytes;
+        }
+        let runsc_bind = self.runtime_profile.as_ref().is_some_and(|profile| {
+            profile.rootfs.runtime_class == "runsc" && profile.bootstrap.r#type == "bind"
+        });
+        // Filesystem stores derive their scope from the mount when opened.
+        let shared = self.checkpoint_storage.as_ref().is_some_and(|storage| {
+            matches!(
+                storage,
+                adxlet::checkpoint::StorageConfig::DistributedFs { .. }
+            ) || storage.shared_scope().is_some()
+        });
+        if runsc_bind && shared {
+            512 * 1024 * 1024
+        } else {
+            0
+        }
+    }
 }
 
 fn default_max_concurrent_checkpoints() -> usize {
@@ -272,6 +295,7 @@ fn coordinator_channel(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config: Config = read_config()?;
+    let execd_cache_bytes = config.execd_cache_bytes();
     let mut preserve =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     if let Some(baseline) = &config.network_baseline {
@@ -412,7 +436,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_config = RuntimeConfig {
         runtime_profile: config.runtime_profile,
         checkpoint_runtime_binaries: config.checkpoint_runtime_binaries,
-        execd_cache_bytes: config.execd_cache_bytes,
+        execd_cache_bytes,
         command: config.execd_command,
         env,
         cwd: "/".into(),
@@ -979,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn execd_history_requires_a_node_budget() {
+    fn execd_history_defaults_to_shared_runsc_storage() {
         let mut node: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../build/config/examples/node.json"
@@ -988,11 +1012,34 @@ mod tests {
         let budget = |value| {
             serde_json::from_value::<Config>(value)
                 .unwrap()
-                .execd_cache_bytes
+                .execd_cache_bytes()
         };
         assert_eq!(budget(node.clone()), 0);
-        node["execd_cache_bytes"] = 536_870_912.into();
-        assert_eq!(budget(node), 536_870_912);
+        node["checkpoint_dir"] = serde_json::Value::Null;
+        assert_eq!(budget(node.clone()), 0);
+        node["checkpoint_storage"] = serde_json::json!({"kind":"local","root":"/tmp/local"});
+        assert_eq!(budget(node.clone()), 0);
+        node["checkpoint_storage"] = serde_json::json!({
+            "kind":"distributed_fs", "alias":"shared", "mount_root":"/mnt", "prefix":"snapshots"
+        });
+        assert_eq!(budget(node.clone()), 512 * 1024 * 1024);
+        node["checkpoint_storage"] = serde_json::json!({
+            "kind":"s3", "alias":"shared", "bucket":"test", "region":"us-east-1",
+            "root":"/tmp/cache", "prefix":"snapshots"
+        });
+        assert_eq!(budget(node.clone()), 0);
+        node["checkpoint_storage"]["endpoint"] = "https://storage.example".into();
+        assert_eq!(budget(node.clone()), 512 * 1024 * 1024);
+        let mut other = node.clone();
+        other["runtime_profile"]["rootfs"]["runtime_class"] = "runc".into();
+        assert_eq!(budget(other), 0);
+        let mut erofs = node.clone();
+        erofs["runtime_profile"]["bootstrap"]["type"] = "erofs".into();
+        assert_eq!(budget(erofs), 0);
+        node["execd_cache_bytes"] = 0.into();
+        assert_eq!(budget(node.clone()), 0);
+        node["execd_cache_bytes"] = 134_217_728.into();
+        assert_eq!(budget(node), 134_217_728);
     }
 
     #[test]

@@ -94,7 +94,8 @@ node:
     - lookupcache=pos
     mount_path: /mnt/sfs
     enabled: true
-  # execd_cache_bytes: 536870912  # Enable historical Execd for runsc bind (512 MiB per node).
+  # With runsc bind, distributed_fs and fixed-endpoint S3 default to 512 MiB per node.
+  # execd_cache_bytes: 0  # Disable Execd history or set a positive budget in bytes.
   checkpoint_storage:
     enabled: false
 

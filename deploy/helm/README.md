@@ -26,10 +26,13 @@ Keep the installed `/opt/adx/runtime/init`, `/opt/adx/runtime/execd/<sha256>` an
 Both the control and node images need the release manifest at `/opt/adx/manifest.json`.
 Set `runtime_payload_path` to the installed `/opt/adx/runtime/<rootfs-sha256>.erofs`.
 The chart selects bind mounts by default. `adxctl` reads the Execd digest from the manifest.
-To enable historical restore, set `node.execd_cache_bytes` to a positive byte
-budget (for example, `536870912` for 512 MiB). Omit it or set it to zero to
-disable archiving and downloading. Both daemons must see the node-private
-Execd directory at the same path and adxlet must be able to write there.
+For runsc bind mounts, adxlet defaults to a 512 MiB history cache per node
+with `distributed_fs` or `s3` checkpoint storage with an explicit endpoint.
+Other configurations default to disabled. Set `node.execd_cache_bytes` to
+override the budget in bytes or to `0` to disable archiving and downloading.
+When enabled, both daemons must see the node-private Execd directory at the
+same path and adxlet must be able to write there. An archive failure blocks
+the shared checkpoint.
 See [recovery and rollback](../../docs/deployment/runtime-environment.md).
 
 Start with the [minimal values](examples/minimal/values.yaml) and replace the image and EROFS placeholders before installation. This example uses local sandbox storage. For SFS, set `node.sfs.enabled: true` and provide `sfs.server` and `sfs.export_path` for your environment. Coordinator's default `sfs` domain assigns tenant storage under `<release-namespace>/workspaces`. In API Key mode, use the bootstrap admin credential (`admin-key`) through the API Server management Service to create tenant keys with [adxadmin](../../docs/deployment/adxadmin.md).
