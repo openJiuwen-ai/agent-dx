@@ -167,7 +167,7 @@ impl Controller {
                 .await?;
             return Err(error);
         }
-        let recovery_profile = match self.services.runtime.recovery_profile(&self.record.spec) {
+        let recovery_profile = match self.capture_profile(deadline).await {
             Ok(profile) => profile,
             Err(error) => {
                 services

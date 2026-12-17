@@ -6,7 +6,8 @@
   bootstrap mounts and managed-file paths are adapted by the control plane to
   the published sandboxd protocol.
 - Source path: `api/runtime/v1/sandbox-api.proto`
-- License: Apache-2.0; source and license copied verbatim.
+- License Apache-2.0. The client adds optional runsc digests to Start, runtime discovery and sandbox metadata/status. The upstream and local protocol hashes are recorded separately in the manifest.
+- Multi-version deployment requires the matching sandboxd extension. The Linux amd64 release pin includes this extension. The CI backend remains unchanged.
 
 The pinned protocol supplies `StartResponse.sandbox_ip` as field 4 and the
 Checkpoint RPC. Unknown Start outcomes converge through periodic inventory
@@ -40,13 +41,14 @@ The [gVisor download pins](../../build/release/download_runsc.py) depend on the
 target architecture.
 
 - Linux amd64 bundles [sandboxd #134](https://github.com/inclusionAI/sandboxd/pull/134)
-  with [gVisor demand-restore.1](https://gitcode.com/zhouyuhw/gvisor/commit/bbac60a9b6635ad14011482a84123ea840b863f5).
+  plus the [runsc history patch](https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-amd64.1/runsc-history.patch)
+  with [gVisor demand-restore.2](https://github.com/openJiuwen-ant/gvisor/commit/e1f0bf5d9171d6cf8867bbb73bbce35c492c3c3f).
   The [release pin](release-amd64.json) records the source and verified
   archive for this temporary runtime. The package carries it as
   `third_party/sandboxd/source.json`.
 - Linux arm64 retains the CI backend and AKernel `release-20261012.0-akernel.4`.
 
-The vendored client protocol and the OBS bundles used by CI remain pinned
+The base client protocol and the OBS bundles used by CI remain pinned
 to the revision at the top of this page. Installation instructions are in
 the [standalone deployment guide](../../docs/deployment/standalone.md#使用随包的-sandboxd).
 

@@ -248,7 +248,19 @@ fn inherit_template(
         }
         require_shared_storage(policy, &snapshot.artifact.storage);
     }
-    request.try_into()
+    let mut spec: EnvironmentSpec = request.try_into()?;
+    if !snapshot.recovery_profile.is_empty() {
+        let mut required =
+            crate::storage::checkpoint_requirements(&spec, &snapshot.recovery_profile)?;
+        if snapshot.artifact.storage != "local" && !snapshot.artifact.scope.is_empty() {
+            required.insert(
+                "ADX_CHECKPOINT_SCOPE".into(),
+                snapshot.artifact.scope.clone(),
+            );
+        }
+        super::recovery::require_profile(&mut spec, required);
+    }
+    Ok(spec)
 }
 
 fn inherit_service_protection(
@@ -823,6 +835,23 @@ mod tests {
             .rules
             .clear();
         assert!(inherit_template(request, &snapshot, None).is_err());
+    }
+
+    #[test]
+    fn clone_requires_captured_runsc_and_rootfs() {
+        let mut snapshot = source("s3");
+        snapshot.recovery_profile =
+            crate::rpc::recovery_test_profile::qualify(&mut snapshot.template);
+        let normalized = inherit_template(clone_request(&snapshot), &snapshot, None).unwrap();
+        let mut labels = snapshot.recovery_profile.clone();
+        labels.insert("ADX_CHECKPOINT_STORAGE".into(), "s3".into());
+        assert!(normalized.scheduling.matches_node(&labels));
+        let digest = labels.remove("ADX_RECOVERY_RUNTIME_runsc").unwrap();
+        assert!(!normalized.scheduling.matches_node(&labels));
+        labels.insert(format!("ADX_RUNSC_{digest}"), "1".into());
+        assert!(normalized.scheduling.matches_node(&labels));
+        labels.remove("ADX_RECOVERY_ROOTFS_SHA256");
+        assert!(!normalized.scheduling.matches_node(&labels));
     }
 
     #[test]

@@ -130,7 +130,7 @@ impl Controller {
         )?;
 
         // Validate names before any lifecycle mutation.
-        let snapshot = Snapshot::new_with_kind(
+        let mut snapshot = Snapshot::new_with_kind(
             request.kind,
             id.clone(),
             request.names.clone(),
@@ -148,6 +148,7 @@ impl Controller {
             .runtime
             .checkpoint_supported(&self.record.spec.runtime_class)
             .await?;
+        snapshot.recovery_profile = self.capture_profile(Some(deadline)).await?;
         // Capture directly for the reusable Snapshot. It never owns an anonymous restore point.
         let staged = self
             .capture_directory(
@@ -396,7 +397,7 @@ impl super::Controller {
             return Err(error);
         }
         self.record.snapshot_source = Some(adx_core::RestorePoint {
-            recovery_profile: Default::default(),
+            recovery_profile: snapshot.recovery_profile.clone(),
             id: snapshot.id.clone(),
             artifact: snapshot.artifact.clone(),
             expires_at_unix_seconds: None,

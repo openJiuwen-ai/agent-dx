@@ -29,6 +29,7 @@ impl TryFrom<Snapshot> for pb::ReusableSnapshot {
             kind: pb::SnapshotKind::from(s.kind) as i32,
             created_at_unix_ms: s.created_at_unix_ms,
             template: Some(s.template.into()),
+            recovery_profile: s.recovery_profile.into_iter().collect(),
             source_node_id: s.source_node_id,
             source_runtime_id: s.source_runtime_id,
             artifact: Some(pb::CheckpointArtifact {
@@ -130,6 +131,7 @@ impl TryFrom<pb::ReusableSnapshot> for Snapshot {
                 .template
                 .ok_or_else(|| Error::Invalid("snapshot template required".into()))?
                 .try_into()?,
+            recovery_profile: s.recovery_profile.into_iter().collect(),
             source_node_id: s.source_node_id,
             source_runtime_id: s.source_runtime_id,
             artifact: CheckpointArtifact {

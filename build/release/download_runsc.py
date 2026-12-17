@@ -9,17 +9,17 @@ import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
 
-from package_manifest import GVISOR_BINARIES
+from package_manifest import GVISOR_BINARIES, RUNSC_HISTORY
 
-# Linux amd64 pairs gVisor bbac60a9b663 with the sandboxd platform release.
+# Linux amd64 pairs openJiuwen-ant/gvisor#3 (e1f0bf5d9171) with the multi-version backend.
 ARM64_SHA256 = "4a8d5ec86c1e7ced8aee8960362aa53897c69dfc19e14518dce4aba78fc95e1b"
 ARTIFACTS = {
     "x86_64-unknown-linux-gnu": (
         "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
-        "release-20261216.0-demand-restore.1/gvisor-amd64.tar.bz2",
-        "44d2c9a05c0bfc11795a7f740b271231b50037f119c90d81eef5516f43611727",
-        "3300a7b755009e2ad72432616e8d7fa565ac49408a79c1c8d9a513e583cfc60d"
-        "6cfb874d01afaef8cd687cb78658a4de2fe94f76e45fbfbca78c8920ce5aa053",
+        "release-20261216.0-demand-restore.2/gvisor-amd64.tar.bz2",
+        "7c5d33c6b755c2a0645e8e8cd514e3a3940d3f660c57d339c9f4837cc347b167",
+        "1ac6d5c08c209d5690a2e7732afc082cd49a44ba3a331908bd710cf8d383fbfa"
+        "14a303e334dcaad229905506e0db16bcc907dff5e4050c3d2a421583f467df88",
         62,
     ),
     "aarch64-unknown-linux-gnu": (
@@ -33,8 +33,30 @@ ARTIFACTS = {
 }
 
 
+# Each previous build needs its own adjacent gVisor helpers.
+HISTORY_HASHES = {
+    "akernel.3": (
+        "685a28e6bc1d325c16e48df8e11d8f19bd04a7f103d2ec54aead5ba77e1ce88f",
+        "a57be064d37652422e52982d87ba01ccb2d263bb0c6f31b17fb8caa509f6afe5"
+        "e42154cce7ac553cb90161700cd95d613837e1ee9a1ef8bb3b268b32e89c6022",
+    ),
+    "akernel.4": (
+        "427e78daf83d784c52527312f196baf991b73f9eb4daf9e69e474eb82650dc26",
+        "8d90dfe8a7c91927030a52066473be1f895880463346ec8c63fe6ed4d22c77ba"
+        "01869e06ae65dad5aa776f9122a16b17096b11d77fe2b3ae3442560d5063cfc3",
+    ),
+}
+
+
 def download(target, output):
-    url, sha256, digest, machine = ARTIFACTS[target]
+    install_bundle(output, *ARTIFACTS[target])
+    for version in RUNSC_HISTORY.get(target, ()):
+        url = ("https://github.com/akernel-dev/gvisor/releases/download/"
+               f"release-20261012.0-{version}/gvisor-amd64.tar.bz2")
+        install_bundle(output.parent / "history" / version / "runsc", url, *HISTORY_HASHES[version], 62)
+
+
+def install_bundle(output, url, sha256, digest, machine):
     destinations = [output.parent / name for name in ("gvisor-bin", "containerd-shim-runsc-v1")] + [output]
     if any(path.exists() or path.is_symlink() for path in destinations):
         raise ValueError("gVisor output already exists")

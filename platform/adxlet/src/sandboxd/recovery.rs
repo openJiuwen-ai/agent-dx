@@ -11,6 +11,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) const RUNSC: &str = "ADX_RECOVERY_RUNTIME_runsc";
+
+pub(super) fn select<'a>(installed: &[String], requested: Option<&'a str>) -> Result<&'a str> {
+    requested
+        .filter(|digest| installed.iter().any(|v| v == digest))
+        .ok_or_else(|| Error::Invalid("checkpoint runsc version is missing or unavailable".into()))
+}
+
 pub(super) fn profiles(
     rootfs: Option<&RuntimeRootfsIdentity>,
     binaries: &BTreeMap<String, PathBuf>,
@@ -91,6 +99,15 @@ fn binary_digest(path: &Path, arch: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn restore_requires_exact_installed_version() {
+        let versions = vec!["new".into(), "old".into()];
+        assert_eq!(select(&versions, Some("old")).unwrap(), "old");
+        assert!(select(&versions, None).is_err());
+        assert!(select(&versions, Some("unknown")).is_err());
+        assert!(select(&versions, Some("/tmp/runsc")).is_err());
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -149,6 +166,7 @@ mod tests {
             config,
             rootfs_identity,
             recovery_profiles: published,
+            runsc_versions: Vec::new(),
             starts: Default::default(),
             backend_ids: Default::default(),
             overlaybd_connector: None,

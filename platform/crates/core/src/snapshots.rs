@@ -105,6 +105,9 @@ pub struct Snapshot {
     pub agent_admission_revision: u64,
     pub source_node_id: String,
     pub source_runtime_id: String,
+    /// Actual capture dependencies. Older snapshots predate this evidence.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recovery_profile: std::collections::BTreeMap<String, String>,
     pub artifact: CheckpointArtifact,
     pub revision: u64,
     pub state: SnapshotState,
@@ -159,6 +162,7 @@ impl Snapshot {
             source_node_id,
             source_runtime_id,
             artifact,
+            recovery_profile: Default::default(),
             revision: 1,
             state: SnapshotState::Ready,
             references: BTreeSet::new(),
@@ -380,6 +384,7 @@ impl Snapshot {
             && self.matches_template(&other.template)
             && self.source_node_id == other.source_node_id
             && self.source_runtime_id == other.source_runtime_id
+            && self.recovery_profile == other.recovery_profile
             && self.artifact == other.artifact
     }
 

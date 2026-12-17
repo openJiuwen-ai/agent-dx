@@ -9,8 +9,12 @@
     }
   ],
   "artifact": {
-    "url": "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-sb134-b8beedcc-amd64.1/backend-b8beedcc0eca-linux-amd64.tar.gz",
-    "sha256": "ada17d1f4905b800eeb210d85d04520b59d2c4ea01cc2174f4560162d2be4805",
-    "bytes": 32427871
+    "url": "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-amd64.1/backend-b8beedcc0eca-linux-amd64.tar.gz",
+    "sha256": "cc2c6330ab304834dc50fc50d46621881059c81f26145765f5ca058137795fd7",
+    "bytes": 32437113
+  },
+  "source_patch": {
+    "url": "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-amd64.1/runsc-history.patch",
+    "sha256": "e18ed7b4fa982fbd1fdd47932b9b78e44aaee50a52149dc337bfa190c6acd690"
   }
 }

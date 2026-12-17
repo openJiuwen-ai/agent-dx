@@ -37,6 +37,7 @@ message AgentTemplateReference { string name = 1; string version = 2; }
 message AgentBindingReference { string binding_id = 1; string environment_id = 2; }
 
 message ReusableSnapshot {
+  map<string,string> recovery_profile = 14;
   bool agent_retiring = 12;
   uint64 agent_admission_revision = 13;
   string id = 1;

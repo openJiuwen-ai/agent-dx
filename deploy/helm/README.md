@@ -145,6 +145,24 @@ Linux arm64 packages retain their previous runtime. Set
 
 ## Node checkpoint recovery
 
+On Linux amd64 the Node package includes akernel.3 and akernel.4. Use the
+[history values file](examples/runsc-history-amd64.yaml) with this package
+when upgrading from either version.
+
+1. Pause running sandboxes before replacing a single-version Node. Retain
+   legacy Nodes for checkpoints without a recorded runsc digest.
+2. Include the original EROFS file in the replacement Node at the original
+   path. Keep `runtime_payload_path` set to that path. Copying the file
+   alongside a new default EROFS alone does not select it for recovery.
+3. Add `-f deploy/helm/examples/runsc-history-amd64.yaml` to the Helm
+   upgrade. Both bundled versions must be present. Without these values,
+   sandboxd uses only the default runsc even if older binaries are installed.
+
+New sandboxes use `/opt/adx/backend/runsc`. Restores and clones use the
+recorded runsc. Historical versions always restore in full. Keep the
+required binaries and matching EROFS until no checkpoint or template
+depends on them.
+
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.
 
 ## Sandbox ACL and Node Pod egress

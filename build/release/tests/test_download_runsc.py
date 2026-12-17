@@ -57,7 +57,7 @@ class DownloadTests(unittest.TestCase):
             for target, url in (
                 ("x86_64-unknown-linux-gnu",
                  "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
-                 "release-20261216.0-demand-restore.1/gvisor-amd64.tar.bz2"),
+                 "release-20261216.0-demand-restore.2/gvisor-amd64.tar.bz2"),
                 ("aarch64-unknown-linux-gnu",
                  "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/"
                  "release-20261012.0-akernel.4/linux/arm64/"
@@ -67,6 +67,17 @@ class DownloadTests(unittest.TestCase):
                     with self.assertRaises(OSError):
                         runsc.download(target, Path(directory) / "runsc")
                     self.assertEqual(curl.call_args.args[0][-1], url)
+
+    def test_history_only_installed_for_linux_amd64(self):
+        output = Path("backend/runsc")
+        with patch.object(runsc, "install_bundle") as install:
+            runsc.download("x86_64-unknown-linux-gnu", output)
+            self.assertEqual([call.args[0] for call in install.call_args_list], [
+                output, Path("backend/history/akernel.3/runsc"), Path("backend/history/akernel.4/runsc"),
+            ])
+            install.reset_mock()
+            runsc.download("aarch64-unknown-linux-gnu", output)
+            install.assert_called_once_with(output, *runsc.ARTIFACTS["aarch64-unknown-linux-gnu"])
 
     def test_complete_release_is_installed_with_executable_helpers(self):
         with tempfile.TemporaryDirectory() as directory:

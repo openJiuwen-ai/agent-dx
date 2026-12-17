@@ -190,6 +190,13 @@
         },
         "demand_restore": {
           "type": "boolean"
+        },
+        "runsc_history": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "additionalProperties": {"$ref": "#/definitions/absolutePath"}
         }
       }
     },

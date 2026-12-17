@@ -108,7 +108,7 @@ class PackageTests(unittest.TestCase):
                 (backend / name).write_bytes(b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little"))
             runsc = root / "runsc"
             runsc.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little"))
-            for name in pkg.GVISOR_BINARIES:
+            for name in pkg.gvisor_binaries(target, "release"):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(runsc.read_bytes())
@@ -138,7 +138,7 @@ class PackageTests(unittest.TestCase):
             self.assertTrue(manifest["with_sandboxd"])
             self.assertEqual(json.loads((output / "third_party/sandboxd/source.json").read_text()), pin)
             self.assertIn("lib/sandboxd_preflight.py", manifest["files"])
-            for name in pkg.GVISOR_BINARIES:
+            for name in pkg.gvisor_binaries(target, "release"):
                 self.assertIn(f"runtime/sandboxd/{name}", manifest["files"])
             for name in ("sandboxd.service", "sandboxd.toml", "oss.json", "registry.json",
                          "oss_auths.json", "registry_auths.json"):
@@ -501,7 +501,7 @@ class PackageTests(unittest.TestCase):
             }))
             runsc = root / "runsc"
             runsc.write_bytes(elf)
-            for name in pkg.GVISOR_BINARIES:
+            for name in pkg.gvisor_binaries(target, "debug"):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(elf)

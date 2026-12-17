@@ -240,6 +240,39 @@ class CoreHelmChartTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "demand_restore"):
                 _render_core(extra_json=[f"node.demand_restore={value}"])
 
+    def test_node_renders_runsc_history_after_runsc_in_both_restore_modes(self):
+        history = {"a" * 64: "/opt/adx/backend/runsc-a", "b" * 64: "/usr/local/bin/runsc-b"}
+        for demand in (None, "true", "false"):
+            with self.subTest(demand=demand):
+                extra = [f"node.demand_restore={demand}"] if demand else []
+                files = _node_files(extra + [f"node.runsc_history.{key}={value}" for key, value in history.items()])
+                node = json.loads(files["deployment.yaml"])["services"][0]["config"]
+                self.assertEqual(node["runsc_history"], sorted(history))
+                self.assertEqual(node["checkpoint_runtime_binaries"]["runsc"], "/opt/adx/backend/runsc")
+                raw = files["config.toml"]
+                self.assertLess(
+                    raw.index("[plugin.runtime.runsc.history]"),
+                    raw.index("[plugin.runtime.basic_spec]"),
+                )
+                runsc = tomllib.loads(raw)["plugin"]["runtime"]["runsc"]
+                self.assertEqual(runsc["history"], history)
+
+    def test_node_runsc_history_is_absent_by_default(self):
+        runsc = tomllib.loads(_node_files()["config.toml"])["plugin"]["runtime"]["runsc"]
+        self.assertNotIn("history", runsc)
+
+    def test_node_rejects_invalid_runsc_history_entries(self):
+        for bad in (
+            {"A" * 64: "/opt/adx/backend/runsc"},
+            {"0" * 63: "/opt/adx/backend/runsc"},
+            {"0" * 64: "opt/adx/backend/runsc"},
+            {"0" * 64: "/opt/adx/../backend/runsc"},
+            {"0" * 64: "/opt/adx/backend/runsc/"},
+            {"0" * 64: 65536},
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "runsc_history"):
+                _render_core(extra_json=[f"node.runsc_history={json.dumps(bad)}"])
+
     def test_node_checks_the_configured_runsc_in_both_restore_modes(self):
         disabled = ["node.demand_restore=false"]
         custom = ["node.checkpoint_runtime_binaries.runsc=/custom/runsc"]

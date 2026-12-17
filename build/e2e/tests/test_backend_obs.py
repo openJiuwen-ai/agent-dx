@@ -87,7 +87,7 @@ class BackendObsTests(unittest.TestCase):
         self.assertEqual(release_pin["revision"], "b8beedcc0eca852a1f288f1857372aa8b23e91fe")
         self.assertEqual(
             release_pin["artifact"]["url"],
-            "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-sb134-b8beedcc-amd64.1/"
+            "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-amd64.1/"
             "backend-b8beedcc0eca-linux-amd64.tar.gz",
         )
         self.assertNotEqual(release_pin["revision"], self.revision)
