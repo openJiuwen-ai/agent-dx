@@ -62,6 +62,7 @@ pub(crate) struct Waiter {
     pub id: String,
     pub owner: String,
     pub pinned: Option<String>,
+    pub directed: bool,
     pub until: u64,
     pub live_until: u64,
 }
@@ -103,7 +104,7 @@ impl Queue {
     pub fn unpin(&mut self, session: &str, now: u64) -> bool {
         let mut changed = false;
         for w in &mut self.items {
-            if w.session == session && w.pinned.take().is_some() {
+            if w.session == session && !w.directed && w.pinned.take().is_some() {
                 changed = true;
             }
         }
@@ -145,7 +146,7 @@ impl Queue {
         for w in self
             .items
             .iter_mut()
-            .filter(|w| w.session == r.scope.session)
+            .filter(|w| w.session == r.scope.session && !w.directed)
         {
             w.pinned = Some(id.to_owned());
         }

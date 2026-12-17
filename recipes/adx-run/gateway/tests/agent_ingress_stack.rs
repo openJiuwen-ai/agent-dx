@@ -271,7 +271,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 let input = AdmissionRequest {
                     scope: SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S1".into() },
                     request_id: format!("existing-{index}"), owner:"fixture".into(),
-                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), metadata_digest: None,
+                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), member_id: None,transient:false,metadata_digest: None,
                 };
                 let adx_agent_core::session::Admission::Reserved(receipt) =
                     state.try_admit_service(&input, adx_agent_core::unix_time_millis()+1000).await.unwrap()

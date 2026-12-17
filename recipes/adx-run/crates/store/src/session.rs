@@ -205,32 +205,50 @@ impl AgentState {
                 session_check,
                 queue_check,
             ];
-            let pinned = existing.map(|s| s.mapping.member_id.as_str());
-            let directed = if let Some((record, session)) = &stored {
-                let k = member_key(
-                    &scope.tenant,
-                    &scope.template,
-                    &scope.alias,
-                    &session.mapping.member_id,
-                )?;
+            let pinned = existing
+                .map(|s| s.mapping.member_id.as_str())
+                .or(request.member_id.as_deref());
+            let directed = if let Some(id) = pinned {
+                let k = member_key(&scope.tenant, &scope.template, &scope.alias, id)?;
                 let Some((row, member)) = self.load::<ServiceMember>(&k).await? else {
-                    return Ok(Admission::WaitingForReplacement);
+                    return if request.member_id.is_some() {
+                        Err(Error::Invalid("member does not belong to this pool".into()))
+                    } else {
+                        Ok(Admission::WaitingForReplacement)
+                    };
                 };
-                if member.can_release(session) {
-                    self.release_idle_session(&session_key, record, session, now)
-                        .await?;
-                    continue;
+                if let Some((record, session)) = &stored {
+                    if member.can_release(session) {
+                        self.release_idle_session(&session_key, record, session, now)
+                            .await?;
+                        continue;
+                    }
+                    if !member.can_route(&session.mapping) {
+                        return Ok(Admission::WaitingForReplacement);
+                    }
+                    if request
+                        .member_id
+                        .as_deref()
+                        .is_some_and(|requested| requested != id)
+                    {
+                        return Err(Error::Conflict(
+                            "requested member differs from Session affinity".into(),
+                        ));
+                    }
                 }
-                if !member.can_route(&session.mapping) {
-                    return Ok(Admission::WaitingForReplacement);
+                if request.member_id.is_some() && !member.ready_for_admission() {
+                    return Err(Error::Unavailable("requested member unavailable".into()));
                 }
                 Some((k, row, member))
             } else {
                 None
             };
-            let version = match existing {
-                Some(s) => s.mapping.version.as_str(),
-                None => pool.config.select(&scope.session).map_err(Error::Invalid)?,
+            let version = match (&directed, existing) {
+                (Some((_, _, member)), _) if request.member_id.is_some() => {
+                    member.binding.template_ref.name()
+                }
+                (_, Some(session)) => session.mapping.version.as_str(),
+                _ => pool.config.select(&scope.session).map_err(Error::Invalid)?,
             }
             .to_owned();
             let template = self
@@ -285,6 +303,7 @@ impl AgentState {
                     id: request.request_id.clone(),
                     owner: request.owner.clone(),
                     pinned: pinned.map(str::to_owned),
+                    directed: request.member_id.is_some(),
                     until,
                     live_until: now.saturating_add(500),
                 });
@@ -990,7 +1009,8 @@ fn decrement(value: &mut u32) -> Result<()> {
 
 fn checked_receipt(request: &AdmissionRequest, record: &Record) -> Result<Receipt> {
     let receipt: Receipt = record.decode()?;
-    if receipt.request.service.protocol != request.service.protocol
+    if receipt.request.member_id != request.member_id
+        || receipt.request.service.protocol != request.service.protocol
         || receipt.request.service.port != request.service.port
         || receipt.request.effective_ttl_seconds() != request.effective_ttl_seconds()
         || receipt.request.metadata_digest != request.metadata_digest

@@ -147,14 +147,15 @@ impl AgentApi {
         let Target::Template { name, template_ref } = &access.target else {
             return Ok(false);
         };
-        if access
+        let directed = access
             .binding_id
-            .as_deref()
-            .is_some_and(adx_agent_store::is_pool_binding)
-        {
-            return Err(Error::Invalid("pool member IDs are internal".into()));
+            .as_ref()
+            .filter(|id| adx_agent_store::is_pool_binding(id));
+        let has_id = has_session(&access.backend_uri);
+        if directed.is_some() && matches!(template_ref, TemplateRef::Version(_)) {
+            return Err(Error::Invalid("shared member requires its alias".into()));
         }
-        if !has_session(&access.backend_uri) {
+        if !has_id && directed.is_none() {
             return Ok(false);
         }
         let context = Arc::new(RequestContext::new(self.request_timeout));
@@ -181,9 +182,14 @@ impl AgentApi {
             .shared_alias(&context, tenant, name, alias)
             .await?;
         if !shared {
+            if directed.is_some() {
+                return Err(Error::Invalid(
+                    "shared member requires its owning pool".into(),
+                ));
+            }
             return Ok(false);
         }
-        if access.binding_id.is_some() {
+        if access.binding_id.is_some() && directed.is_none() {
             return Err(Error::Invalid(
                 "shared session access does not accept a Binding ID".into(),
             ));
@@ -201,7 +207,11 @@ impl AgentApi {
                 "shared session access does not accept CONNECT".into(),
             ));
         }
-        let (session, uri) = session_uri(&access.backend_uri)?;
+        let (session, uri) = if has_id {
+            session_uri(&access.backend_uri)?
+        } else {
+            (uuid::Uuid::new_v4().to_string(), access.backend_uri.clone())
+        };
         request
             .headers_mut()
             .remove(adx_agent_core::target::BINDING_ID_HEADER);
@@ -228,7 +238,13 @@ impl AgentApi {
                 protocol: access.protocol,
                 port: access.port,
             },
-            ttl_seconds: ttl(request.headers())?,
+            ttl_seconds: if has_id {
+                ttl(request.headers())?
+            } else {
+                Some(0)
+            },
+            member_id: directed.cloned(),
+            transient: !has_id,
             metadata_digest: Some(AdmissionRequest::metadata_digest(
                 request.method().as_str(),
                 &uri.to_string(),
