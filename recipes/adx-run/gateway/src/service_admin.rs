@@ -86,6 +86,9 @@ impl AgentApi {
             let query = match action {
                 [] | [""] => PoolQueryKind::Status,
                 ["members"] => parse_page(query)?,
+                ["operations", id] => PoolQueryKind::Operation {
+                    operation_id: segment(id)?,
+                },
                 ["sessions", id] => PoolQueryKind::Session {
                     session_id: segment(id)?,
                 },
@@ -131,11 +134,29 @@ impl AgentApi {
                 },
             )
             .await?;
-        Ok(json_response(
+        let mut response = json_response(
             StatusCode::ACCEPTED,
             &serde_json::json!({"operation":operation}),
             None,
-        ))
+        );
+        let encode = |value: &str| {
+            url::form_urlencoded::byte_serialize(value.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        };
+        let location = format!(
+            "/api/agent/v2/templates/{}/aliases/{}/service-pool/operations/{}",
+            *template,
+            *alias,
+            encode(&operation.operation_id),
+        );
+        let location = location
+            .parse()
+            .map_err(|_| Error::Invalid("invalid operation location".into()))?;
+        response
+            .headers_mut()
+            .insert(http::header::LOCATION, location);
+        Ok(response)
     }
 }
 

@@ -203,7 +203,7 @@ async fn independent_pools_never_enter_the_ordinary_binding_index() {
 
 #[tokio::test]
 async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity() {
-    use adx_agent_core::service_pool::PoolCommand;
+    use adx_agent_core::service_pool::{PoolCommand, PoolQuery, PoolQueryKind};
     let a = AgentState::new(Arc::new(MemoryRepository::default()));
     let draft = shared_draft();
     a.publish("tenant", &draft).await.unwrap();
@@ -228,6 +228,16 @@ async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity
     a.plan_service_capacity(&scaled).await.unwrap();
     let manual = read_pool(&a, "prod").await;
     assert_eq!(manual.target_by_version, [("1".into(), 4)].into());
+    let query = PoolQuery {
+        scope,
+        query: PoolQueryKind::Operation {
+            operation_id: "manual".into(),
+        },
+    };
+    assert_eq!(
+        a.query_service_pool(&query).await.unwrap().unwrap()["operation"]["status"],
+        "accepted"
+    );
     let mut stale = cmd.clone();
     stale.operation_id = "stale".into();
     stale.target = None;
@@ -237,5 +247,9 @@ async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity
     assert!(a.command_service_pool(&stale).await.is_err());
     stale.target = None;
     a.command_service_pool(&stale).await.unwrap();
+    assert_eq!(
+        a.query_service_pool(&query).await.unwrap().unwrap()["operation"]["status"],
+        "superseded"
+    );
     assert_eq!(read_pool(&a, "prod").await.control.manual_target, None);
 }

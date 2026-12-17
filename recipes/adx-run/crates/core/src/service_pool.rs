@@ -77,6 +77,9 @@ pub enum PoolQueryKind {
         page_size: usize,
         page_token: Option<String>,
     },
+    Operation {
+        operation_id: String,
+    },
     Session {
         session_id: String,
     },

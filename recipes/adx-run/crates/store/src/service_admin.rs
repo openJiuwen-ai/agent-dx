@@ -102,6 +102,23 @@ impl AgentState {
                 page.truncate(*page_size);
                 json!({ "members": page.into_iter().map(|(_, member)| member).collect::<Vec<_>>(), "next_page_token": next })
             }
+            PoolQueryKind::Operation { operation_id } => {
+                let key = operation_key(&request.scope, operation_id)?;
+                let Some(record) = self.store.get(&key).await? else {
+                    return Ok(None);
+                };
+                if let Some(snapshot) = record.value.get("snapshot") {
+                    json!({"operation_id":operation_id,"status":"committed","snapshot":snapshot})
+                } else {
+                    let mut op = record.decode::<SavedCommand>()?.operation;
+                    if op.revision != pool.scale_revision {
+                        op.status = "superseded".into();
+                    } else if self.service_targets_ready(&pool).await? {
+                        op.status = "complete".into();
+                    }
+                    json!({"operation":op})
+                }
+            }
             PoolQueryKind::Session { session_id } => {
                 let scope = scoped_session(&request.scope, session_id)?;
                 let Some(session) = self.session(&scope).await? else {
@@ -124,6 +141,35 @@ impl AgentState {
             }
         };
         Ok(Some(value))
+    }
+
+    async fn service_targets_ready(&self, pool: &PoolIntent) -> Result<bool> {
+        let expected: u64 = pool
+            .target_by_version
+            .values()
+            .copied()
+            .map(u64::from)
+            .sum();
+        if pool.committed_slots() != expected {
+            return Ok(false);
+        }
+        let mut remaining = pool.target_by_version.clone();
+        for m in self.observed_members(pool).await? {
+            if m.phase == ServiceMemberPhase::Deleting {
+                continue;
+            }
+            if !m.ready_for_admission() {
+                return Ok(false);
+            }
+            let Some(n) = remaining
+                .get_mut(m.binding.template_ref.name())
+                .filter(|n| **n > 0)
+            else {
+                return Ok(false);
+            };
+            *n -= 1;
+        }
+        Ok(remaining.values().all(|n| *n == 0))
     }
 
     pub async fn command_service_pool(&self, input: &PoolCommand) -> Result<PoolOperation> {
