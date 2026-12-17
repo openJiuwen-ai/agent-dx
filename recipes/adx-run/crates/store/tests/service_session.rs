@@ -588,13 +588,13 @@ async fn expired_forwarding_releases_capacity_once_without_replay() {
 }
 
 #[tokio::test]
-async fn a_cutover_keeps_the_alias_budget_for_both_versions() {
+async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(Arc::new(
         AtomicU64::new(10000),
     ))));
-    state.publish("tenant", &shared_draft()).await.unwrap();
+    state.publish("tenant", &shared_draft(5000)).await.unwrap();
     ready_pool(&state, "tenant", "prod").await;
-    state.publish("tenant", &shared_draft()).await.unwrap();
+    state.publish("tenant", &shared_draft(3000)).await.unwrap();
     let bound = request("tenant", "prod", "old", "old-0", None);
     let deadline = adx_agent_core::unix_time_millis() + 30_000;
     let previous = reserve(&state, &bound, deadline).await;
@@ -618,7 +618,7 @@ async fn a_cutover_keeps_the_alias_budget_for_both_versions() {
         assert_eq!(new.mapping.version, "2");
         assert_ne!(new.mapping.environment_id, previous.mapping.environment_id);
     }
-    for (session, expected) in [("old", 2000), ("new", 2000)] {
+    for (session, expected) in [("old", 5000), ("new", 3000)] {
         let later = request("tenant", "prod", session, "overflow", Some(0));
         let Admission::Full { until } = state.try_admit_service(&later, deadline).await.unwrap()
         else {
@@ -905,7 +905,7 @@ async fn waiting_is_scoped_and_only_the_next_request_retries() {
 
 async fn full_pool_cutover(state: &AgentState, planner: &AgentState, plan_first: bool) {
     ready_pool(state, "tenant", "prod").await;
-    state.publish("tenant", &shared_draft()).await.unwrap();
+    state.publish("tenant", &shared_draft(3000)).await.unwrap();
     let get = || read_pool(planner, "prod");
     let mut pool = get().await;
     let old = state
