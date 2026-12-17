@@ -87,6 +87,8 @@ async fn scrape_metrics(address: std::net::SocketAddr) -> String {
 fn spawn_coordinator(config: &std::path::Path, output: &std::path::Path) -> tokio::process::Child {
     let log = std::fs::File::create(output).unwrap();
     tokio::process::Command::new(env!("CARGO_BIN_EXE_adx-coordinator"))
+        .env("RUST_LOG", "info,adx_coordinator=debug")
+        .env("ADX_DATA_PLANE_LOG_STDOUT", "true")
         .arg("--config")
         .arg(config)
         .stdout(log.try_clone().unwrap())
