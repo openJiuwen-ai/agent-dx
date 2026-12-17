@@ -70,12 +70,11 @@ impl Inner {
             let _admission = admission;
             let mut completion = maintenance::RetirementPublication::new(owner.session.clone());
             let snapshot_id = accepted.spec.snapshot_id.as_ref().ok_or(Error::Conflict)?;
-            Box::pin(owner.session.release_snapshot(
-                snapshot_id,
-                adx_core::snapshots::Reference::Restore {
-                    environment_id: accepted.spec.id.clone(),
-                },
-            ))
+            Box::pin(
+                owner
+                    .session
+                    .release_retired_restore(snapshot_id, &accepted.spec.id, None),
+            )
             .await?;
             // Only ready results enter the general queue. Admission and the
             // publication guard remain owned through local application even if

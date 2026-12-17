@@ -5,6 +5,7 @@ use crate::{storage::StoredSnapshot, VolumePlacement};
 use tokio::sync::MutexGuard;
 
 struct Inputs {
+    scheduler_only: bool,
     specs: BTreeMap<String, EnvironmentSpec>,
     nodes: BTreeMap<String, StoredNode>,
     live: BTreeMap<String, LiveNode>,
@@ -16,6 +17,7 @@ struct Inputs {
 impl Inputs {
     fn take(state: &mut State) -> Self {
         Self {
+            scheduler_only: state.scheduler_only,
             specs: std::mem::take(&mut state.specs),
             nodes: std::mem::take(&mut state.nodes),
             live: std::mem::take(&mut state.live),
@@ -171,7 +173,11 @@ impl Inner {
             if !state.needs_recovery && state.session.inspection_ready().await {
                 return Ok(state);
             }
-            state.set_recovery(true);
+            if state.scheduler_only {
+                state.recover_scheduler();
+            } else {
+                state.set_recovery(true);
+            }
             if state.recovery_generation_exhausted {
                 return Err(Error::Unavailable(
                     "Coordinator recovery generation exhausted".into(),
@@ -207,7 +213,15 @@ impl Inner {
     ) -> Result<()> {
         let loaded = async {
             session.claim_barrier().await?;
-            session.refresh_inspection_inventory().await?;
+            let reuse = inputs.scheduler_only && session.inventory_quiescent();
+            adx_observability::info!(
+                scheduler_only = inputs.scheduler_only,
+                reuse,
+                "Coordinator recovery scope"
+            );
+            if !reuse {
+                session.refresh_inspection_inventory().await?;
+            }
             let (saved, transport) = session.coordinator_recovery_snapshot().await?;
             let revision = saved.revision;
             let owners = if inputs.waiters.is_empty() {
@@ -249,7 +263,10 @@ impl Inner {
         let valid = state.session.epoch() == session.epoch()
             && state.recovery_generation == generation
             && Arc::ptr_eq(&state.lifecycle, &lifecycle)
-            && state.needs_recovery;
+            && state.needs_recovery
+            && (loaded.is_err()
+                || session.inspection_ready().await
+                    && (!inputs.scheduler_only || session.inventory_quiescent()));
         if !valid {
             inputs.restore(&mut state);
             state.recovery_backoff.defer();

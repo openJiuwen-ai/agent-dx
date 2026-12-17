@@ -3,6 +3,33 @@
 use super::*;
 use adx_core::snapshots::{Snapshot, SnapshotState};
 
+// The existing API validates the wire identity and state even for an
+// already absent target. This acknowledgement is never a catalog entry.
+// Keep tonic's native error type at this RPC authorization boundary.
+#[allow(clippy::result_large_err)]
+fn deletion_ack(
+    id: String,
+    caller: Option<&pb::CallerContext>,
+    receipt: Option<crate::storage::SnapshotTombstone>,
+) -> std::result::Result<Response<pb::ReusableSnapshot>, Status> {
+    let caller = caller.ok_or_else(|| Status::unauthenticated("caller required"))?;
+    let (owner, revision) = receipt.map_or_else(
+        || (caller.tenant_id.clone(), 0),
+        |t| (t.tenant_id, t.revision),
+    );
+    tenant(Some(caller), &owner)?;
+    Ok(Response::new(pb::ReusableSnapshot {
+        id,
+        revision,
+        state: pb::SnapshotState::Deleted as i32,
+        template: Some(pb::EnvironmentSpec {
+            tenant_id: owner,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+}
+
 impl CoordinatorRpc {
     async fn repair_restores(
         &self,
@@ -61,7 +88,9 @@ impl CoordinatorRpc {
             guards.push((create, publication));
             candidates.push((id.as_str(), None));
         }
-        session.release_restore_group(snapshot, &candidates).await
+        session
+            .release_restore_group(&snapshot.id, &candidates)
+            .await
     }
 
     /// Independent maintenance loop: never hold the scheduler lock while waiting
@@ -146,9 +175,7 @@ impl CoordinatorRpc {
                         .clone();
                     reclaimers.remove(&snapshot.artifact).await?;
                     session.forget_artifact(&snapshot.artifact).await?;
-                    session
-                        .finish_snapshot_deletion(&snapshot.id, snapshot.revision)
-                        .await?;
+                    session.finish_snapshot_deletion(&snapshot).await?;
                     return Ok(());
                 }
                 let channel = self
@@ -179,9 +206,7 @@ impl CoordinatorRpc {
                 if ack.snapshot_id != snapshot.id || ack.revision != snapshot.revision {
                     return Err(Error::Conflict);
                 }
-                session
-                    .finish_snapshot_deletion(&snapshot.id, snapshot.revision)
-                    .await?;
+                session.finish_snapshot_deletion(&snapshot).await?;
                 Ok(())
             })
             .await;
@@ -200,6 +225,9 @@ impl CoordinatorRpc {
             completed,
             "maintenance round completed"
         );
+        if let Err(failure) = Box::pin(session.clean_deleted_page()).await {
+            error.get_or_insert(failure);
+        }
         if let Some(error) = error {
             return Err(error);
         }
@@ -345,24 +373,23 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                 } else {
                     principal
                 };
+                let ready = |state: &State, id: &str| {
+                    state.live.get(id).is_some_and(|live| {
+                        live.session == r.node_session_id
+                            && live.inspected
+                            && !live.report.reconciling
+                            && live.last_seen.elapsed() < self.0.heartbeat_timeout
+                    })
+                };
                 let state = self.0.state.lock().await;
                 state.healthy().map_err(status)?;
                 match &principal {
                     Principal::ApiServer => (),
-                    Principal::Node(id) => {
-                        let live = state
-                            .live
-                            .get(id)
-                            .ok_or_else(|| Status::failed_precondition("node must register"))?;
-                        if live.session != r.node_session_id
-                            || !live.inspected
-                            || live.report.reconciling
-                            || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-                        {
-                            return Err(Status::failed_precondition(
-                                "source node session is not ready",
-                            ));
-                        }
+                    Principal::Node(id) if ready(&state, id) => (),
+                    Principal::Node(_) => {
+                        return Err(Status::failed_precondition(
+                            "source node session is not ready",
+                        ))
                     }
                     _ => {
                         return Err(Status::permission_denied(
@@ -372,27 +399,35 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                 }
                 let session = state.session.clone();
                 drop(state);
-                let snapshot = session.get_snapshot(&r.id).await.map_err(status)?;
+                let (snapshot, tombstone) = session.lookup_snapshot(&r.id).await.map_err(status)?;
                 let state = self.0.state.lock().await;
                 state.healthy().map_err(status)?;
-                match principal {
+                let Some((snapshot, _)) = snapshot else {
+                    if let (Principal::Node(id), Some(t)) = (&principal, tombstone) {
+                        if id == &t.source_node_id && ready(&state, id) {
+                            return Err(Status::failed_precondition("snapshot recently deleted"));
+                        }
+                    }
+                    return Err(Status::not_found("snapshot not found"));
+                };
+                match &principal {
                     Principal::ApiServer => {
                         tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?
                     }
                     Principal::Node(id)
-                        if state.live.get(&id).is_some_and(|live| {
-                            live.session == r.node_session_id
-                                && live.inspected
-                                && !live.report.reconciling
-                                && live.last_seen.elapsed() < self.0.heartbeat_timeout
-                        }) && (id == snapshot.source_node_id
-                            || state.lifecycle.environments.values().any(|e| {
-                                e.assignment.node_id == id
-                                    && e.spec.snapshot_id.as_deref() == Some(snapshot.id.as_str())
-                            })) => {}
+                        if ready(&state, id)
+                            && (*id == snapshot.source_node_id
+                                || state.lifecycle.environments.values().any(|e| {
+                                    e.assignment.node_id == *id
+                                        && e.spec.snapshot_id.as_deref()
+                                            == Some(snapshot.id.as_str())
+                                })) => {}
                     _ => return Err(Status::permission_denied("snapshot source node mismatch")),
                 }
                 if snapshot.state == SnapshotState::Deleted {
+                    if matches!(principal, Principal::Node(_)) {
+                        return Err(Status::failed_precondition("snapshot deleted"));
+                    }
                     return Err(Status::not_found("snapshot deleted"));
                 }
                 Ok(Response::new(snapshot.try_into().map_err(status)?))
@@ -447,19 +482,16 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                 // instead of revealing whether the Environment exists.
                 let source_environment =
                     (!r.environment_id.is_empty()).then_some(r.environment_id.as_str());
-                let snapshots = session
-                    .list_snapshots(&caller.tenant_id, source_environment)
-                    .await
-                    .map_err(status)?;
-                let mut page: Vec<_> = snapshots
-                    .into_iter()
-                    .filter(|s| {
-                        kind.is_none_or(|kind| s.kind == kind)
-                            && s.id > r.page_token
+                let mut page = session
+                    .snapshot_page(&r.page_token, size + 1, |s| {
+                        s.template.tenant_id == caller.tenant_id
+                            && s.state == SnapshotState::Ready
+                            && source_environment.is_none_or(|id| s.template.id == id)
+                            && kind.is_none_or(|kind| s.kind == kind)
                             && (r.name.is_empty() || s.names.contains(&r.name))
                     })
-                    .take(size + 1)
-                    .collect();
+                    .await
+                    .map_err(status)?;
                 let next_page_token = if page.len() > size {
                     page.pop();
                     page.last()
@@ -498,9 +530,8 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
         state.healthy().map_err(status)?;
         let session = state.session.clone();
         drop(state);
-        let snapshot = session.get_snapshot(&r.id).await.map_err(status)?;
-        tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?;
         use pb::update_snapshot_reference_request::Change;
+        let (snapshot, tombstone) = session.lookup_snapshot(&r.id).await.map_err(status)?;
         let owner = |r: pb::SnapshotReference| match r.owner {
             Some(pb::snapshot_reference::Owner::AgentTemplate(t)) => {
                 Ok(adx_core::snapshots::Reference::AgentTemplate {
@@ -516,6 +547,17 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
             }
             _ => Err(Error::Invalid("Agent owner required".into())),
         };
+        let Some((snapshot, _)) = snapshot else {
+            match r.change {
+                Some(Change::RetireAgentRecipe(true)) => {}
+                Some(Change::Release(reference)) => owner(reference)
+                    .and_then(|r| r.validate())
+                    .map_err(status)?,
+                _ => return Err(Status::not_found("snapshot not found")),
+            }
+            return deletion_ack(r.id, r.caller.as_ref(), tombstone);
+        };
+        tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?;
         let tenant_id = &snapshot.template.tenant_id;
         let revision = r.expected_revision;
         let updated = match r.change {
@@ -589,57 +631,60 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                 state.healthy().map_err(status)?;
                 let session = state.session.clone();
                 drop(state);
-                let snapshot = session.get_snapshot(&r.id).await.map_err(status)?;
-                tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?;
-                let mut users = std::collections::BTreeSet::new();
-                let mut templates = std::collections::BTreeSet::new();
-                for reference in &snapshot.references {
-                    match reference {
-                        adx_core::snapshots::Reference::Restore { environment_id }
-                        | adx_core::snapshots::Reference::AgentBinding { environment_id, .. } => {
-                            users.insert(environment_id.clone());
-                        }
-                        adx_core::snapshots::Reference::AgentTemplate { name, version } => {
-                            templates.insert(format!("{name}@{version}"));
-                        }
-                        adx_core::snapshots::Reference::Template {
-                            node_id,
-                            template_id,
-                        } => {
-                            templates.insert(format!("{node_id}/{template_id}"));
+                let mut attempted = false;
+                loop {
+                    let (snapshot, tombstone) =
+                        session.lookup_snapshot(&r.id).await.map_err(status)?;
+                    let Some((snapshot, raw)) = snapshot else {
+                        return deletion_ack(r.id, r.caller.as_ref(), tombstone);
+                    };
+                    tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?;
+                    if snapshot.state != SnapshotState::Ready {
+                        return Ok(Response::new(snapshot.try_into().map_err(status)?));
+                    }
+                    // After contention only acknowledge deletion. Never retry against a new Ready row.
+                    if attempted {
+                        return Err(status(Error::Conflict));
+                    }
+                    let mut users = std::collections::BTreeSet::new();
+                    let mut templates = std::collections::BTreeSet::new();
+                    for reference in &snapshot.references {
+                        match reference {
+                            adx_core::snapshots::Reference::Restore { environment_id }
+                            | adx_core::snapshots::Reference::AgentBinding {
+                                environment_id, ..
+                            } => {
+                                users.insert(environment_id.clone());
+                            }
+                            adx_core::snapshots::Reference::AgentTemplate { name, version } => {
+                                templates.insert(format!("{name}@{version}"));
+                            }
+                            adx_core::snapshots::Reference::Template {
+                                node_id,
+                                template_id,
+                            } => {
+                                templates.insert(format!("{node_id}/{template_id}"));
+                            }
                         }
                     }
-                }
-                let state = self.0.state.lock().await;
-                state.healthy().map_err(status)?;
-                for environment in state.lifecycle.environments.values() {
-                    if environment.result.as_ref().is_some_and(|record| {
-                        record.execution_artifacts.contains(&snapshot.artifact)
-                            || record
-                                .snapshot_source
-                                .as_ref()
-                                .is_some_and(|p| p.artifact == snapshot.artifact)
-                    }) {
-                        users.insert(environment.spec.id.clone());
+                    users.extend(
+                        session
+                            .snapshot_input_users(&snapshot.artifact)
+                            .await
+                            .map_err(status)?,
+                    );
+                    if !users.is_empty() || !templates.is_empty() {
+                        return Err(status(Error::SnapshotInUse {
+                            sandbox_ids: users.into_iter().collect(),
+                            template_ids: templates.into_iter().collect(),
+                        }));
+                    }
+                    match session.delete_observed_snapshot(snapshot, &raw).await {
+                        Ok(next) => return Ok(Response::new(next.try_into().map_err(status)?)),
+                        Err(Error::Conflict) => attempted = true,
+                        Err(error) => return Err(status(error)),
                     }
                 }
-                drop(state);
-                for hold in session.execution_holds().await.map_err(status)? {
-                    if hold.artifacts.contains(&snapshot.artifact) {
-                        users.insert(hold.assignment.environment_id);
-                    }
-                }
-                if !users.is_empty() || !templates.is_empty() {
-                    return Err(status(Error::SnapshotInUse {
-                        sandbox_ids: users.into_iter().collect(),
-                        template_ids: templates.into_iter().collect(),
-                    }));
-                }
-                let deleted = session
-                    .delete_snapshot(&r.id, &snapshot.template.tenant_id)
-                    .await
-                    .map_err(status)?;
-                Ok(Response::new(deleted.try_into().map_err(status)?))
             })
             .await
     }

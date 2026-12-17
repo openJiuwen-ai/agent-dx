@@ -1569,54 +1569,56 @@ mod tests {
     }
     #[tokio::test]
     #[ignore = "requires isolated real Redis"]
-    async fn collection_removes_only_finished_agent_families() {
+    async fn collection_removes_only_finished_agent_families(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use redis::AsyncCommands;
         let redis = cancellation_test_redis::Redis::new().await;
-        let store = crate::storage::RedisStore::connect(&redis.url, "test", Duration::from_secs(5))
-            .await
-            .unwrap();
-        let session = store.begin(1).await.unwrap();
+        let store = redis.store_with_timeout(Duration::from_secs(5)).await;
+        let session = store.begin(1).await?;
         let worker = rpc(session.clone()).await;
-        let expired = "00000000-0000-4000-8000-000000000001";
-        let name = format!("adx-agent-{expired}-{}", "a".repeat(64));
         let resources = source().resources;
-        assert!(matches!(
+        let register = async |session: &Session, id: &str, deadline| {
+            let name = format!("adx-agent-{id}-{}", "b".repeat(64));
             session
                 .register_snapshot_preparation_with_id(
                     "tenant",
                     &name,
                     resources,
-                    Some(expired),
-                    Some(1)
+                    Some(id),
+                    deadline,
                 )
-                .await,
+                .await
+        };
+        let expired = "00000000-0000-4000-8000-000000000001";
+        assert!(matches!(
+            register(&session, expired, Some(1)).await,
             Err(Error::NotFound)
         ));
         let id = "00000000-0000-4000-8000-000000000002";
-        let name = format!("adx-agent-{id}-{}", "b".repeat(64));
-        let (family, _) = session
-            .register_snapshot_preparation_with_id("tenant", &name, resources, Some(id), None)
-            .await
-            .unwrap();
+        let legacy_id = "00000000-0000-4000-8000-000000000003";
+        let (family, _) = register(&session, id, None).await?;
+        let (legacy, _) = register(&session, legacy_id, None).await?;
         let (native, _) = session
             .register_snapshot_preparation("tenant", "native", resources)
-            .await
-            .unwrap();
-        for template in [family, native.clone()] {
+            .await?;
+        let mut conn = redis::Client::open(redis.url.as_str())?
+            .get_multiplexed_async_connection()
+            .await?;
+        for template in [native.clone(), family, legacy] {
             let spec = source();
             let snapshot_id = if template.is_agent_managed() {
                 snapshot_id(
                     "tenant",
                     &format!("golden-{}", template.id),
                     &format!("snapshot-{}", template.id),
-                )
-                .unwrap()
+                )?
             } else {
                 format!("snapshot-{}", template.id)
             };
             let mut saved = capture(&spec, snapshot_id.clone());
             saved.names = vec![template.name.clone()];
             saved.artifact.location = template.id.clone();
-            session.publish_snapshot(saved).await.unwrap();
+            session.publish_snapshot(saved).await?;
             session
                 .update_snapshot_template(&template.id, |record| {
                     record.preparation.spec = Some(spec.clone());
@@ -1624,46 +1626,46 @@ mod tests {
                     record.preparation.state = PreparationState::Ready;
                     Ok(())
                 })
-                .await
-                .unwrap();
-            let deleted = session
-                .delete_snapshot(&snapshot_id, "tenant")
-                .await
-                .unwrap();
-            worker.reconcile_snapshot_preparations().await.unwrap();
-            assert!(session
-                .get_snapshot_template("tenant", &template.id)
-                .await
-                .is_ok());
+                .await?;
+            let mut deleted = session.delete_snapshot(&snapshot_id, "tenant").await?;
+            worker.reconcile_snapshot_preparations().await?;
             session
-                .finish_snapshot_deletion(&snapshot_id, deleted.revision)
-                .await
-                .unwrap();
+                .get_snapshot_template("tenant", &template.id)
+                .await?;
+            if template.id == legacy_id {
+                // Old Deleted records must retire their Agent family even across tombstone expiry.
+                deleted.deleted(deleted.revision)?;
+                let hash = "adx:{test}:control:v1:snapshots";
+                let raw = serde_json::to_string(&deleted)?;
+                let _: usize = conn.hset(hash, &snapshot_id, raw).await?;
+                session.refresh_inspection_inventory().await?;
+                assert_eq!(session.clean_deleted_page().await?, 1);
+                let key = format!("adx:{{test}}:control:v1:deleted-snapshot:{snapshot_id}");
+                assert!(conn.pexpire::<_, bool>(key, 0).await?);
+            } else {
+                session.finish_snapshot_deletion(&deleted).await?;
+            }
         }
+
+        let session = store.begin(1).await?;
+        let worker = rpc(session.clone()).await;
+        let templates = "adx:{test}:control:v1:snapshot-templates";
+        let names = "adx:{test}:control:v1:snapshot-template-names";
         tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            while conn.hlen::<_, usize>(templates).await.unwrap() != 1 {
+                tick.tick().await;
                 worker.reconcile_snapshot_preparations().await.unwrap();
-                if matches!(
-                    session.get_snapshot_template("tenant", id).await,
-                    Err(Error::NotFound)
-                ) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
-        assert!(session
-            .get_snapshot_template("tenant", &native.id)
-            .await
-            .is_ok());
+        .await?;
+        assert_eq!(conn.hlen::<_, usize>(names).await?, 1);
+        session.get_snapshot_template("tenant", &native.id).await?;
         assert!(matches!(
-            session
-                .register_snapshot_preparation_with_id("tenant", &name, resources, Some(id), None)
-                .await,
+            register(&session, id, None).await,
             Err(Error::NotFound)
         ));
+        Ok(())
     }
     #[tokio::test]
     #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]

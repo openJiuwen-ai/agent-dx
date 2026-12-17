@@ -31,6 +31,9 @@ cargo test --locked -j "${JOBS:-4}" "${args[@]}"
 
 # These tests need the pinned Redis binary in the CI image and opt in explicitly.
 if [[ $component == platform ]]; then
+  echo '--- :test_tube: Redis snapshot retirement and inventory recovery'
+  cargo test --locked --package=adx-coordinator --lib --test snapshots -j "${JOBS:-4}" \
+    -- --ignored --test-threads=1 snapshot_retirement collection_removes_only_finished_agent_families
   echo '--- :test_tube: Redis lease and standby ST'
   lease_args=(--ignored --test-threads=1)
   for test in \

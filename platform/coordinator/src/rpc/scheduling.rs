@@ -171,7 +171,7 @@ impl Reservation {
         if !self.valid(state, fenced) {
             // A durable reserve may already have succeeded. Do not release a
             // new owner's capacity or install an old session; rebuild authority.
-            state.set_recovery(true);
+            state.recover_scheduler();
             return Err(Error::Conflict);
         }
         match result {
@@ -457,7 +457,7 @@ impl CoordinatorRpc {
                             Error::Unavailable("scheduling fence state poisoned".into())
                         })?;
                         if !reservation.valid(&state, &fenced) {
-                            state.set_recovery(true);
+                            state.recover_scheduler();
                             return Err(Error::Conflict);
                         }
                     }

@@ -154,7 +154,7 @@ impl Session {
                     local now=redis.call('TIME')
                     if tonumber(now[1])*1000+math.floor(tonumber(now[2])/1000) >= tonumber(ARGV[12]) then return 3 end
                 end
-                if ARGV[13] ~= '' and redis.call('HEXISTS',KEYS[4],ARGV[13]) == 1 then return 3 end
+                if ARGV[13] ~= '' and (redis.call('HEXISTS',KEYS[4],ARGV[13]) == 1 or redis.call('EXISTS',KEYS[5]) == 1) then return 3 end
                 if redis.call('HLEN',KEYS[2]) >= tonumber(ARGV[8]) then return 2 end
             end
             if ARGV[9] ~= '' and (redis.call('HGET',KEYS[4],ARGV[9]) or '') ~= ARGV[10] then return 0 end
@@ -168,11 +168,12 @@ impl Session {
             return 1
         "#,
             ))
-            .arg(4)
+            .arg(5)
             .arg(&self.store.key)
             .arg(self.snapshot_templates_key())
             .arg(self.snapshot_template_names_key())
             .arg(self.snapshots_key())
+            .arg(self.snapshot_tombstone_key(capture.as_deref().unwrap_or("")))
             .arg(self.epoch.to_string())
             .arg(&next.id)
             .arg(old.unwrap_or(""))
@@ -510,36 +511,8 @@ impl Session {
         if !template.deleted && template.is_agent_managed() && !template.preparation.cleanup_pending
         {
             let retired = match template.preparation.state {
-                PreparationState::Ready => {
-                    let id = template
-                        .preparation
-                        .snapshot_id
-                        .as_deref()
-                        .ok_or(Error::Conflict)?;
-                    // A live or absent snapshot cannot retire its template.
-                    // Only deletion candidates need the authoritative reread.
-                    if !self
-                        .inspection
-                        .read(|inventory| {
-                            Ok(inventory.snapshots.get(id).is_some_and(|s| {
-                                s.state == adx_core::snapshots::SnapshotState::Deleted
-                            }))
-                        })
-                        .await?
-                    {
-                        return Ok(());
-                    }
-                    match self.get_snapshot(id).await {
-                        Ok(snapshot) => {
-                            snapshot.state == adx_core::snapshots::SnapshotState::Deleted
-                                && snapshot.preparation_template_id.as_deref()
-                                    == Some(template.id.as_str())
-                                && snapshot.template.tenant_id == template.tenant_id
-                        }
-                        Err(Error::NotFound) => false,
-                        Err(error) => return Err(error),
-                    }
-                }
+                // Ready Agent templates are marked in the snapshot retirement
+                // transaction, including conversion of old Deleted records.
                 PreparationState::Failed => template
                     .registration_deadline_unix_ms
                     .is_some_and(|deadline| now >= deadline),
