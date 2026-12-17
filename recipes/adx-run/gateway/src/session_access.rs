@@ -147,10 +147,10 @@ impl AgentApi {
         let Target::Template { name, template_ref } = &access.target else {
             return Ok(false);
         };
-        let directed = access.binding_id.as_ref().filter(|id| {
-            id.strip_prefix("pool-")
-                .is_some_and(|value| value.len() == 36 && uuid::Uuid::parse_str(value).is_ok())
-        });
+        let directed = access
+            .binding_id
+            .as_ref()
+            .filter(|id| adx_agent_store::is_pool_binding(id));
         let has_id = has_session(&access.backend_uri);
         if directed.is_some() && matches!(template_ref, TemplateRef::Version(_)) {
             return Err(Error::Invalid("shared member requires its alias".into()));
@@ -384,6 +384,9 @@ impl AgentApi {
         // Own settlement before the Redis write. A dropped frontend can lose
         // the Forwarding reply even though no upstream request was sent.
         let observer = self.observe_session(receipt.clone(), forwarded);
+        // Start the local deadline before the Store CAS, so reply latency never extends the lease.
+        let valid_until =
+            tokio::time::Instant::now() + Duration::from_millis(adx_agent_store::LEASE_MS);
         if let Err(error) = self
             .managed
             .update_receipt(&prepared.context, &receipt, ReceiptUpdateKind::Forwarding)
@@ -391,7 +394,11 @@ impl AgentApi {
         {
             return agent_response::session_error_response(error);
         }
-        let _ = forwarding.send(());
+        if tokio::time::Instant::now() >= valid_until || forwarding.send(valid_until).is_err() {
+            return agent_response::session_error_response(Error::NotReady(
+                "forwarding lease elapsed".into(),
+            ));
+        }
         let started = std::time::Instant::now();
         let response = ingress
             .proxy_pinned_http(request, connection, observer)
@@ -430,30 +437,32 @@ impl AgentApi {
     fn observe_session(
         self: &Arc<Self>,
         receipt: Arc<Receipt>,
-        forwarded: oneshot::Receiver<()>,
+        forwarded: oneshot::Receiver<tokio::time::Instant>,
     ) -> ForwardObserver {
         let (cancel, cancelled) = watch::channel(false);
         let (completed, mut completion) = oneshot::channel();
         let api = self.clone();
         let started = std::time::Instant::now();
         tokio::spawn(async move {
-            let end = if forwarded.await.is_err() {
-                Some(ForwardEnd::NotStarted)
-            } else {
-                let mut renew = tokio::time::interval(Duration::from_secs(5));
-                renew.tick().await;
+            let end = if let Ok(mut valid_until) = forwarded.await {
                 loop {
                     tokio::select! {
                         biased;
                         result = &mut completion => break result.ok(),
-                        _ = renew.tick() => {
+                        _ = tokio::time::sleep_until(valid_until) => break None,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {
                             let context = RequestContext::new(Duration::from_secs(3));
-                            if api.managed.update_receipt(&context, &receipt, ReceiptUpdateKind::Renew).await.is_err() {
+                            let next=tokio::time::Instant::now()+Duration::from_millis(adx_agent_store::LEASE_MS);
+                            let renew=api.managed.update_receipt(&context, &receipt, ReceiptUpdateKind::Renew);
+                            if !matches!(tokio::time::timeout_at(valid_until,renew).await, Ok(Ok(()))) {
                                 break completion.try_recv().ok();
                             }
+                            valid_until=next;
                         }
                     }
                 }
+            } else {
+                Some(ForwardEnd::NotStarted)
             };
             let kind = match end {
                 Some(

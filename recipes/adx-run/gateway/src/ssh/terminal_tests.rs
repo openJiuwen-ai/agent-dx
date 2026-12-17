@@ -675,11 +675,15 @@ async fn drain_case(mode: WsDrainMode) {
         node_address,
     });
     environment.install("tenant", "inline-instance").await;
+    // Static control addresses satisfy the existing startup gate without a live Activator.
+    let api = offline_api(false).await;
+    assert!(api.ready());
     let gateway = Arc::new(
         Arc::try_unwrap(gateway)
             .ok()
             .unwrap()
             .with_ws_drain_mode(mode)
+            .with_extension(Arc::new(AgentExtension::new(api.clone())))
             .with_client_acl(vec!["127.0.0.0/8".parse().unwrap()], false),
     );
     let directory = tempfile::tempdir().unwrap();
@@ -717,7 +721,7 @@ async fn drain_case(mode: WsDrainMode) {
             max_connections: 8,
         },
         gateway.clone(),
-        None,
+        Some(api),
     )
     .await
     .unwrap();

@@ -6,7 +6,6 @@ mod image_resolution;
 pub mod reconciliation;
 pub mod server;
 pub mod service_pool;
-mod sessions;
 pub mod snapshot_preparation;
 pub mod transport;
 use adx_agent_core::environment::{
@@ -175,7 +174,7 @@ impl Activator {
         deadline: u64,
         rebuild: &mut RebuildBackoff,
     ) -> std::result::Result<ReconcileStep, ReconcileFailure> {
-        if self.state.service_member_by_binding(scope).await?.is_some() {
+        if adx_agent_store::is_pool_binding(&scope.binding_id) {
             return Ok(ReconcileStep::Complete);
         }
         let Some(existing) = self.state.binding(scope).await? else {
@@ -653,7 +652,7 @@ impl Activator {
         scope: &Scope,
     ) -> Result<adx_agent_core::activator::BindingView> {
         scope.validate().map_err(Error::Invalid)?;
-        self.require_independent_binding(scope).await?;
+        require_independent_binding(scope)?;
         let binding = self.state.binding(scope).await?;
         let version = match &binding {
             Some(binding) => binding.current.version.clone(),
@@ -685,7 +684,7 @@ impl Activator {
         })
     }
     pub async fn binding(&self, scope: &Scope) -> Result<AgentBinding> {
-        self.require_independent_binding(scope).await?;
+        require_independent_binding(scope)?;
         self.state.binding(scope).await?.ok_or(Error::NotFound)
     }
     pub async fn list_bindings(
@@ -705,20 +704,7 @@ impl Activator {
                     .ok_or(Error::NotFound)?;
             }
         }
-        let mut page = self.state.list_bindings(query).await?;
-        let mut visible = Vec::with_capacity(page.bindings.len());
-        for binding in page.bindings {
-            if self
-                .state
-                .service_member_by_binding(&binding.scope)
-                .await?
-                .is_none()
-            {
-                visible.push(binding);
-            }
-        }
-        page.bindings = visible;
-        Ok(page)
+        Ok(self.state.list_bindings(query).await?)
     }
     fn validate_observation(
         binding: &AgentBinding,
@@ -844,7 +830,7 @@ impl Activator {
             }
             attempt
         };
-        self.require_independent_binding(scope).await?;
+        require_independent_binding(scope)?;
         let existing = if request.reuse_subject_binding {
             self.state.subject_binding(scope).await?
         } else {
@@ -1005,7 +991,7 @@ impl Activator {
     }
 
     pub async fn delete_binding(&self, scope: &Scope) -> Result<()> {
-        self.require_independent_binding(scope).await?;
+        require_independent_binding(scope)?;
         scope.validate().map_err(Error::Invalid)?;
         self.invalidate(scope).await;
         self.binding(scope).await?;
@@ -1090,3 +1076,10 @@ impl Activator {
 #[cfg(test)]
 mod cache_tests;
 pub mod registration;
+
+fn require_independent_binding(scope: &Scope) -> Result<()> {
+    if adx_agent_store::is_pool_binding(&scope.binding_id) {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}

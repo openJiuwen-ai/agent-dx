@@ -65,7 +65,7 @@ impl PoolIntent {
         Ok(())
     }
 
-    pub fn physical_members(&self) -> u64 {
+    pub fn committed_slots(&self) -> u64 {
         self.allocated_by_version
             .values()
             .copied()
@@ -185,10 +185,10 @@ impl AgentState {
             policy.validate(&config.versions).map_err(Error::Invalid)?;
             if saved_pool
                 .as_ref()
-                .is_some_and(|pool| pool.physical_members() > u64::from(policy.max_replicas))
+                .is_some_and(|pool| pool.committed_slots() > u64::from(policy.max_replicas))
             {
                 return Err(Error::Conflict(
-                    "max_replicas is below occupied physical capacity".into(),
+                    "max_replicas is below committed service capacity".into(),
                 ));
             }
             if operation_key.is_none() {

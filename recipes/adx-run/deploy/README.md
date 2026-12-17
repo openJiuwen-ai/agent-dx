@@ -46,7 +46,7 @@
 }
 ```
 
-共享池入口必须连接到与 Activator 相同的 Redis 数据库和 namespace。静态地址部署使用上面的 `session_store`，通过 Secret 注入密码。仅使用普通绑定时可省略。动态发现部署默认复用 `activator.discovery` 的 Redis 连接参数，Helm 默认采用此方式。可显式设置 `session_store` 使用独立凭据。启用 Redis 键空间通知 `K$g` 并允许入口订阅 `service-member` 的变更，可在其他副本释放名额时立即唤醒本地队首。订阅失效期间由 150 ms 周期检查兜底。仅有注册目录读取权限的账号无法执行准入事务，需允许产品 schema 检查、模板和池状态读取，以及会话、收据、队列、成员计数和关联索引的原子读写。上线前验证该身份的权限。
+共享池入口必须连接到与 Activator 相同的 Redis 数据库和 namespace。静态地址和动态发现部署均须显式配置 `session_store`，密码通过 Secret 注入。普通访问可以省略该项，`activator.discovery` 只用于服务发现。Helm 仅在指定 `run.shared_pool` 时生成 Session 存储配置。启用 Redis 键空间通知 `K$g` 并允许入口订阅 `service-member` 的变更，可在其他副本释放名额时立即唤醒本地队首。订阅失效期间由 150 ms 周期检查兜底。仅有注册目录读取权限的账号无法执行准入事务，需允许产品 schema 检查、模板和池状态读取，以及会话、收据、队列、成员计数和关联索引的原子读写。上线前验证该身份的权限。
 
 从经 Activator 准入的版本升级时，先更新全部 Run Ingress 并排空旧连接，再更新 Activator。旧入口依赖已删除的内部准入和收据接口。回退时反向操作。升级期间保留原 Redis 数据。
 
@@ -187,16 +187,8 @@ CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 - 可在 Activator 配置 `service_metrics.url` 指向私有 HTTPS Prometheus 查询端。必要时设置 `ca_file` 和 `token_env`。可信内网的 HTTP 查询端必须同时设置 `allow_plaintext: true`；Helm 对应值为 `run.shared_pool.prometheus_allow_plaintext`，默认关闭。Prometheus 抓取 adxlet 的 `/metrics/environments` 以获取 CPU 和内存样本。资源阈值用于新会话保护和持续过载告警。并发计算、自动扩容与连续空闲回收使用共享存储的状态。
 - 先用旧版本排空原有共享池，再用当前版本在独立、空的 Run 存储命名空间发布六字段策略。不要让新旧控制器共写一个池。GET 和 PATCH 运维设置沿用模板鉴权，变更影响同一 Run 命名空间的全部池。详见[自动扩缩容及运维配置](../reference.md#自动扩缩容及运维配置)。
 
-### Redis 连续性中断与回退
+### 组件重启与退役
 
-观测到 Redis 可能丢写时，先关闭受影响的业务入口。停止使用该 Redis 的 Run Ingress 和 Activator，冻结新准入与容量操作，并保留原有运行代次及请求身份。使用持久化存储并保留恢复前后的 Redis 持久化证据。共享同一 Redis 的部署应按使用范围安排停写窗口。
+本功能假设 Redis 可用且元数据连续。Run 组件重启后从 Redis 读取池、成员、会话、队列和收据。入口失联后，Activator 按 Redis 时间结算过期的转发租约。结果未知的收据保留为 `suspect`，按原请求 ID 查询和核对业务结果，禁止自动重放。
 
-恢复后，检查 Coordinator 的发现租约和节点注册，再在受限的私有入口启动兼容当前状态的组件。同一请求沿原 `X-Request-Id` 查询收据，按原 Environment ID 和 runtime ID 核对会话映射及运行状态。Redis 回档后的缺失记录须结合持久化证据、旧运行代次隔离和业务对账判断。保持业务入口关闭，直到写入连续性确认或遗留结果完成对账。
-
-使用当前版本的管理入口发起别名退役，按原操作 ID 查询进度。退役操作完成、物理占用归零且 Platform 确认原成员已清退后，可以回退到不理解共享池记录的版本。仍有 `suspect` 收据或未确认删除的成员时，保留当前组件处理后续核对。
-
-故障成员的原 Runtime 确认停止且在途请求结清后，旧会话映射自动删除。使用原 `sessionId` 和原请求 ID 核对收据，使用新请求 ID 重新调度。详见[共享池管理](../reference.md#共享池管理)。
-
-Activator 在成员接纳会话前，用受信服务凭据为租户、Environment ID 和 runtime ID 登记终止证明保留。节点完成物理清理后提交原 runtime 的证据，覆盖整个 Environment 删除以及同一 Environment 更换 runtime。已登记证据在 Coordinator 的持久存储中保留到成员回收。Activator 独立保存待释放证明的身份，因此旧版本在滚动期间先完成成员回收时，新版本仍能继续释放对应证明。Node 离线且该 runtime 的终止证明仍在等待时，Coordinator 保留失败实例的归属记录。Node 重新注册后可按原 runtime 清理并提交证明，Activator 随后释放成员占用。首次创建在 Ready 前失败时，Core 在回收初始归属记录时保留原 runtime 的清理凭据。只有 Node 提交物理清理成功后，Core 才确认删除。若 Activator 没有观察到 runtime ID，会按原创建请求 ID 查询。初始创建失败的凭据从发布失败起保留 600 秒。旧代次证据缺失时，原收据继续待确认。
-
-滚动升级时先升级 Coordinator 和 adxlet，再升级 API Server 与 Activator。保留 Coordinator 的 Redis 数据，并在启用流量前确认成员的 `runtime_deletion_retained` 为 `true`。缺少终止证明保留接口的 Core 无法确认保留，新成员不能进入就绪状态。升级前由旧组件处理且已超过 600 秒的删除，需要独立的旧代次隔离证据和业务对账。
+使用管理接口退役别名后，按操作 ID 检查进度。`complete` 表示已归还所有服务名额。另查 `cleanup_pending` 和 Core 中的 Environment 状态确认资源清理进度。不得以服务名额归零推断业务已完成或底层资源已释放。详见[共享池管理](../reference.md#共享池管理)。

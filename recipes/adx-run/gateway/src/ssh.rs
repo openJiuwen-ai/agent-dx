@@ -366,14 +366,11 @@ impl SessionTarget {
             }
         }
     }
-    async fn connect(
-        &self,
-        gateway: &Ingress,
-        selected: &(String, u16),
-        agent_api: Option<&AgentApi>,
-        ctx: &adx_agent_api::request::RequestContext,
-    ) -> Result<IngressStream> {
+    async fn connect(&self, gateway: &Ingress, selected: &(String, u16)) -> Result<IngressStream> {
         let (id, port) = selected;
+        if adx_agent_store::is_pool_environment(id) {
+            return Err(Error::Forbidden);
+        }
         let (tenant, trace, inline) = match self {
             Self::Inline { tenant, trace, .. } => (tenant.as_str(), trace, true),
             Self::Managed { scope, trace, .. } => (scope.tenant.as_str(), trace, false),
@@ -385,16 +382,6 @@ impl SessionTarget {
         // Legacy system tenant "0" can reach inline instances across tenants; managed access remains tenant-scoped.
         if !(inline && tenant == "0") && (route.tenant_id.is_empty() || route.tenant_id != tenant) {
             return Err(Error::Forbidden);
-        }
-        if let Some(api) = agent_api {
-            if api
-                .managed
-                .is_service_environment(ctx, &route.tenant_id, id)
-                .await
-                .map_err(|error| Error::Target(error.to_string()))?
-            {
-                return Err(Error::Forbidden);
-            }
         }
         gateway
             .open_authorized_stream(route)
@@ -636,9 +623,7 @@ async fn terminal(
             front.data(notice.as_bytes()).await?;
         }
         let selected = resolved?;
-        let stream = target
-            .connect(&gateway, &selected, agent_api.as_deref(), &ctx)
-            .await?;
+        let stream = target.connect(&gateway, &selected).await?;
         let mut backend = client::connect_stream(
             Arc::new(client::Config::default()),
             stream,

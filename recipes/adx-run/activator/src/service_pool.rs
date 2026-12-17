@@ -1,8 +1,8 @@
 //! Reconcile persisted alias pool members through the public Environment API.
 pub mod metrics;
 use super::*;
-use adx_agent_store::{PoolIntent, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase};
-use std::collections::{BTreeMap, HashSet};
+use adx_agent_store::{PoolIntent, ServiceMember, ServiceMemberPhase};
+use std::collections::BTreeMap;
 use tokio::{sync::mpsc, time::Instant};
 type PoolKey = [String; 3];
 
@@ -153,7 +153,7 @@ impl Activator {
         let mut members = self.state.observed_members(pool).await?;
         let drain_order = |member: &ServiceMember| {
             (
-                !member.failed_runtime_stopped(),
+                !member.needs_replacement(),
                 member.sessions,
                 member.running_requests,
             )
@@ -168,7 +168,7 @@ impl Activator {
             let version = member.binding.template_ref.name();
             let target = pool.target_by_version.get(version).copied().unwrap_or(0);
             let active = pool.active_members(version);
-            let replace_failed = member.failed_runtime_stopped();
+            let replace_failed = member.needs_replacement();
             if replace_failed || active != target {
                 if let Some(updated) = self
                     .state
@@ -229,71 +229,20 @@ impl Activator {
                 tracing::warn!(%error,"Service member observation incomplete");
             }
         }
-        self.release_retired_runtime_retentions(pool, &live).await
-    }
-
-    async fn release_retired_runtime_retentions(
-        &self,
-        pool: &PoolIntent,
-        live: &[ServiceMember],
-    ) -> Result<()> {
-        let live: HashSet<_> = live
-            .iter()
-            .map(|member| member.binding.binding_id.as_str())
-            .collect();
-        let mut cursor = None;
-        loop {
-            let page = self
-                .state
-                .service_runtime_retentions(&pool.config, cursor.as_deref(), BATCH_SIZE)
-                .await?;
-            let more = page.len() == BATCH_SIZE;
-            for (key, proof) in page {
-                cursor = Some(key);
-                if !live.contains(proof.binding_id.as_str())
-                    && self
-                        .state
-                        .service_runtime_retention_releasable(&proof)
-                        .await?
-                {
-                    self.environment
-                        .release_runtime_deletion(
-                            &proof.tenant,
-                            &proof.environment_id,
-                            &proof.runtime_id,
-                        )
-                        .await?;
-                    self.state.finish_service_runtime_retention(&proof).await?;
-                }
-            }
-            if !more {
-                return Ok(());
-            }
-        }
+        Ok(())
     }
 
     async fn delete_service_member(&self, member: &ServiceMember) -> Result<bool> {
         let Some((binding, member)) = self.state.begin_service_member_delete(member).await? else {
             return Ok(false);
         };
-        if let Some(attempt) = member.creation_attempt {
-            match self
-                .environment
-                .delete(&binding.scope.tenant, &member.environment_id)
-                .await
-            {
-                Ok(outcome) => {
-                    Self::validate_observation(&binding, &binding.current, &outcome)?;
-                    if outcome.phase != EnvironmentPhase::Deleted {
-                        return Err(Error::OutcomeUnknown(
-                            "physical member deletion not confirmed".into(),
-                        ));
-                    }
-                }
-                Err(EnvironmentError::NotFound)
-                    if self.confirm_retiring_member(&member, attempt).await? => {}
-                Err(error) => return Err(error.into()),
-            }
+        if member.creation_attempt.is_some() {
+            let generation = member.assignment_generation.ok_or_else(|| {
+                Error::OutcomeUnknown("retired member has no confirmed assignment".into())
+            })?;
+            self.environment
+                .stop(&binding.scope.tenant, &member.environment_id, generation)
+                .await?;
         }
         self.release_environment_associations(&binding, &binding.current)
             .await?;
@@ -309,7 +258,7 @@ impl Activator {
         {
             return Ok(());
         }
-        if member.phase == ServiceMemberPhase::Deleting {
+        if member.phase == ServiceMemberPhase::Deleting || member.fenced {
             return Ok(());
         }
         let Some(binding) = self.state.binding(&member.binding).await? else {
@@ -350,132 +299,32 @@ impl Activator {
                 return Err(error);
             }
         };
-        let missing = observed.is_none();
-        let (phase, runtime_id) = match observed {
-            Some(observed) => {
-                if let Err(error) =
-                    Self::validate_observation(&binding, &binding.current, &observed)
-                {
-                    self.state
-                        .observe_service_member(
-                            member,
-                            ServiceMemberPhase::Unknown,
-                            member.runtime_id.as_deref(),
-                        )
-                        .await?;
-                    return Err(error);
-                }
-                if member.runtime_id.is_some()
-                    && (matches!(
-                        observed.phase,
-                        EnvironmentPhase::Failed | EnvironmentPhase::Deleted
-                    ) || observed
-                        .runtime_id
-                        .as_ref()
-                        .is_some_and(|runtime| Some(runtime) != member.runtime_id.as_ref()))
-                {
-                    // Fence admission before the Platform lookup, even if it fails.
-                    self.state
-                        .mark_service_runtime_failed(member, RuntimeFailureEvidence::Unconfirmed)
-                        .await?;
-                    if let Some(evidence) = self.runtime_evidence(member, Some(&observed)).await? {
-                        self.state
-                            .mark_service_runtime_failed(member, evidence)
-                            .await?;
-                    }
-                    let Some(current) = self
-                        .state
-                        .service_member_by_binding(&member.binding)
-                        .await?
-                    else {
-                        return Ok(());
-                    };
-                    let (phase, runtime) = project_service_member(&observed, &current);
-                    return self
-                        .state
-                        .observe_service_member(&current, phase, runtime.as_deref())
-                        .await
-                        .map_err(Into::into);
-                }
-                project_service_member(&observed, member)
-            }
-            None => (ServiceMemberPhase::Unknown, member.runtime_id.clone()),
+        let Some(observed) = observed else {
+            return Ok(self.state.fence_service_member(member).await?);
         };
-        if phase == ServiceMemberPhase::Ready && !member.runtime_deletion_retained {
-            let runtime = runtime_id.as_deref().ok_or_else(|| {
-                Error::Conflict("routable service member lost its runtime ID".into())
-            })?;
-            // Persist this identity before the Platform can retain anything for
-            // it, so a concurrent retirement knows which retention to release.
-            if member.runtime_id.is_none() {
-                self.state
-                    .observe_service_member(member, ServiceMemberPhase::Unknown, Some(runtime))
-                    .await?;
-                return Ok(());
-            }
-            if !self
-                .state
-                .track_service_runtime_deletion(member, runtime)
-                .await?
-            {
-                return Ok(());
-            }
-            self.environment
-                .retain_runtime_deletion(&member.binding.tenant, &member.environment_id, runtime)
-                .await?;
+        Self::validate_observation(&binding, &binding.current, &observed)?;
+        let changed =
+            |saved: Option<u64>, new: Option<u64>| matches!((saved,new),(Some(a),Some(b)) if a!=b);
+        if matches!(
+            observed.phase,
+            EnvironmentPhase::Failed | EnvironmentPhase::Deleted
+        ) || changed(member.assignment_generation, observed.assignment_generation)
+            || changed(member.creation_generation, observed.creation_generation)
+            || matches!((&member.runtime_id,&observed.runtime_id),(Some(old),Some(new)) if old!=new)
+        {
+            return Ok(self.state.fence_service_member(member).await?);
         }
+        let (phase, runtime_id) = project_service_member(&observed, member);
         self.state
-            .observe_service_member(member, phase, runtime_id.as_deref())
-            .await?;
-        if missing && !member.old_runtime_stopped() && self.confirm_member_deletion(member).await? {
-            self.state
-                .mark_service_runtime_failed(member, RuntimeFailureEvidence::RuntimeStopped)
-                .await?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn runtime_evidence(
-        &self,
-        member: &ServiceMember,
-        observed: Option<&EnvironmentObservation>,
-    ) -> Result<Option<RuntimeFailureEvidence>> {
-        if observed.is_some_and(|o| {
-            o.phase == EnvironmentPhase::Deleted && o.runtime_id == member.runtime_id
-        }) {
-            Ok(Some(RuntimeFailureEvidence::EnvironmentDeleted))
-        } else if !member.old_runtime_stopped() && self.confirm_member_deletion(member).await? {
-            Ok(Some(RuntimeFailureEvidence::RuntimeStopped))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn confirm_retiring_member(&self, member: &ServiceMember, attempt: u64) -> Result<bool> {
-        if member.old_runtime_stopped() {
-            return Ok(true);
-        }
-        if member.runtime_id.is_some() {
-            return self.confirm_member_deletion(member).await;
-        }
-        Ok(self
-            .environment
-            .confirm_failed_creation_cleanup(
-                &member.binding.tenant,
-                &member.environment_id,
-                attempt,
+            .observe_assignment(
+                member,
+                phase,
+                runtime_id.as_deref(),
+                observed.assignment_generation,
+                observed.creation_generation,
             )
-            .await?)
-    }
-
-    pub(crate) async fn confirm_member_deletion(&self, member: &ServiceMember) -> Result<bool> {
-        let Some(runtime_id) = &member.runtime_id else {
-            return Ok(false);
-        };
-        Ok(self
-            .environment
-            .confirm_runtime_deletion(&member.binding.tenant, &member.environment_id, runtime_id)
-            .await?)
+            .await?;
+        Ok(())
     }
 
     async fn activate_service_member(

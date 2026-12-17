@@ -114,7 +114,7 @@ async fn alias_pool_configuration_with_independent_redis_clients() {
 }
 
 #[tokio::test]
-async fn independent_alias_member_intents_hold_physical_slots() {
+async fn independent_pools_never_enter_the_ordinary_binding_index() {
     let store = Arc::new(MemoryRepository::default());
     let a = AgentState::new(store.clone());
     let b = AgentState::new(store);
@@ -148,7 +148,35 @@ async fn independent_alias_member_intents_hold_physical_slots() {
         })
         .await
         .unwrap();
-    assert_eq!(page.bindings.len(), 3);
+    assert!(page.bindings.is_empty());
+    assert!(a.create_binding(member.binding.clone()).await.is_err());
+    assert!(!adx_agent_store::is_pool_binding("pool-customer"));
+    for id in ["ordinary-a", "ordinary-b"] {
+        let mut scope = member.binding.clone();
+        scope.binding_id = id.into();
+        a.create_binding(scope).await.unwrap();
+    }
+    for page_size in [1, 3] {
+        let mut q = adx_agent_core::activator::BindingList {
+            tenant: member.binding.tenant.clone(),
+            template: member.binding.template.clone(),
+            template_ref: member.binding.template_ref.clone(),
+            page_size,
+            page_token: None,
+        };
+        let mut ids = Vec::new();
+        loop {
+            let page = b.list_bindings(&q).await.unwrap();
+            assert!(!page.bindings.is_empty());
+            ids.extend(page.bindings.into_iter().map(|x| x.scope.binding_id));
+            q.page_token = page.next_page_token;
+            if q.page_token.is_none() {
+                break;
+            }
+        }
+        ids.sort();
+        assert_eq!(ids, ["ordinary-a", "ordinary-b"]);
+    }
     assert_ne!(member.environment_id, beta_member.environment_id);
     assert_eq!(
         a.binding(&member.binding)

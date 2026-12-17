@@ -22,63 +22,14 @@ pub struct HttpEnvironment {
     timeout: Duration,
     platform_egress: Option<PlatformEgress>,
 }
-impl HttpEnvironment {
-    async fn runtime_deletion_request(
-        &self,
-        method: Method,
-        tenant: &str,
-        id: &str,
-        selector: (&str, &str),
-    ) -> Result<bool, EnvironmentError> {
-        validate_identity(tenant)?;
-        validate_identity(id)?;
-        let (field, value) = selector;
-        validate_identity(value)?;
-        let invalid = || EnvironmentError::Invalid("invalid API Server URL".into());
-        let mut url = self.base.join(ENVIRONMENT_PATH).map_err(|_| invalid())?;
-        url.path_segments_mut()
-            .map_err(|_| invalid())?
-            .extend([id, "runtime-deletion"]);
-        url.query_pairs_mut().append_pair(field, value);
-        let unavailable =
-            || EnvironmentError::Unavailable("runtime deletion proof unavailable".into());
-        let read = method == Method::GET;
-        let request = self.client.request(method, url);
-        let request = if read {
-            self.apply_auth(request, tenant, unavailable)?.0
-        } else {
-            self.delegated_request(
-                request,
-                tenant,
-                self.service_token.as_deref().ok_or_else(unavailable)?,
-            )?
-        };
-        let mut response = request.send().await.map_err(|_| unavailable())?;
-        if !read {
-            return if response.status() == StatusCode::NO_CONTENT {
-                Ok(false)
-            } else {
-                Err(unavailable())
-            };
-        }
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        if !response.status().is_success() {
-            return Err(unavailable());
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-            if chunk.len() > limits::HTTP_JSON_BYTES.saturating_sub(body.len()) {
-                return Err(unavailable());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let value: Value = serde_json::from_slice(&body).map_err(|_| unavailable())?;
-        value["confirmed"].as_bool().ok_or_else(unavailable)
-    }
+enum Operation {
+    Get,
+    Create(u64),
+    Delete,
+    Stop(u64),
+}
 
-    /// An empty map omits credentials. Configured keys must be scoped to their tenant.
+impl HttpEnvironment {
     pub fn new(
         base: &str,
         api_keys: BTreeMap<String, String>,
@@ -337,18 +288,24 @@ impl HttpEnvironment {
 
     async fn request(
         &self,
-        method: Method,
+        op: Operation,
         tenant: &str,
         id: &str,
         payload: Option<Value>,
         deadline: Option<u64>,
-        creation_attempt: u64,
     ) -> Result<Option<Value>, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(id)?;
-        let read = method == Method::GET;
-        let create = method == Method::POST;
-        let delete = method == Method::DELETE;
+        let (method, creation_attempt) = match op {
+            Operation::Get => (Method::GET, 0),
+            Operation::Create(attempt) => (Method::POST, attempt),
+            Operation::Stop(_) => (Method::POST, 0),
+            Operation::Delete => (Method::DELETE, 0),
+        };
+        let read = matches!(op, Operation::Get);
+        let create = matches!(op, Operation::Create(_));
+        let delete = matches!(op, Operation::Delete);
+        let stop = matches!(op, Operation::Stop(_));
         let mut url = self
             .base
             .join(if read {
@@ -363,6 +320,11 @@ impl HttpEnvironment {
             url.path_segments_mut()
                 .map_err(|_| EnvironmentError::Invalid("invalid API Server URL".into()))?
                 .push(id);
+            if stop {
+                url.path_segments_mut()
+                    .map_err(|_| EnvironmentError::Invalid("invalid API Server URL".into()))?
+                    .push("stop");
+            }
         }
         let remaining = remaining_time(capped_deadline(deadline, self.timeout));
         if remaining.is_zero() {
@@ -379,7 +341,7 @@ impl HttpEnvironment {
         })?;
         let mut request = builder.timeout(remaining);
         if !read {
-            let action = if create { "create" } else { "delete" };
+            let action = if stop { "stop" } else { "delete" };
             request = request.header(
                 "x-request-id",
                 if create {
@@ -474,11 +436,20 @@ impl HttpEnvironment {
             return Err(uncertain());
         }
         let data = value.get("data").ok_or_else(uncertain)?;
-        if create {
+        if create || stop {
             let encoded = data.as_str().ok_or_else(uncertain)?;
             let decoded = STANDARD.decode(encoded).map_err(|_| uncertain())?;
             let result: Value = serde_json::from_slice(&decoded).map_err(|_| uncertain())?;
-            environment_request::created(tenant, id, &result)?;
+            if let Operation::Stop(generation) = op {
+                if result["environmentId"] != id
+                    || result["generation"] != generation
+                    || result["requestId"] != environment_request::operation_id("stop", tenant, id)?
+                    || result["state"] != "deleted"
+                    || result["resourcesHeld"] != false
+                {
+                    return Err(uncertain());
+                }
+            }
             Ok(Some(result))
         } else if data.is_null() {
             // API Server returns success only after deletion confirmation is published.
@@ -766,27 +737,24 @@ impl Environment for HttpEnvironment {
             self.timeout,
             self.platform_egress.as_ref(),
         )?;
-        self.request(
-            Method::POST,
-            &request.tenant,
-            &request.id,
-            Some(payload),
-            request.deadline_unix_ms,
-            request.creation_attempt,
-        )
-        .await?;
-        Ok(observation(
-            &request.tenant,
-            &request.id,
-            EnvironmentPhase::Running,
-        ))
+        let result = self
+            .request(
+                Operation::Create(request.creation_attempt),
+                &request.tenant,
+                &request.id,
+                Some(payload),
+                request.deadline_unix_ms,
+            )
+            .await?
+            .ok_or_else(|| EnvironmentError::OutcomeUnknown("missing create result".into()))?;
+        environment_request::created(&request.tenant, &request.id, &result)
     }
     async fn get(
         &self,
         tenant: &str,
         id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError> {
-        let Some(value) = self.request(Method::GET, tenant, id, None, None, 0).await? else {
+        let Some(value) = self.request(Operation::Get, tenant, id, None, None).await? else {
             return Ok(None);
         };
         let rows = value
@@ -797,43 +765,20 @@ impl Environment for HttpEnvironment {
             })?;
         environment_request::observed(tenant, id, &rows[0]).map(Some)
     }
-    async fn confirm_runtime_deletion(
-        &self,
-        tenant: &str,
-        id: &str,
-        runtime_id: &str,
-    ) -> Result<bool, EnvironmentError> {
-        self.runtime_deletion_request(Method::GET, tenant, id, ("runtime_id", runtime_id))
-            .await
-    }
-    async fn confirm_failed_creation_cleanup(
-        &self,
-        tenant: &str,
-        id: &str,
-        creation_attempt: u64,
-    ) -> Result<bool, EnvironmentError> {
-        let request = environment_request::creation_operation_id(tenant, id, creation_attempt)?;
-        self.runtime_deletion_request(Method::GET, tenant, id, ("creation_request_id", &request))
-            .await
-    }
-    async fn retain_runtime_deletion(
-        &self,
-        tenant: &str,
-        id: &str,
-        runtime_id: &str,
-    ) -> Result<(), EnvironmentError> {
-        self.runtime_deletion_request(Method::PUT, tenant, id, ("runtime_id", runtime_id))
-            .await?;
-        Ok(())
-    }
-    async fn release_runtime_deletion(
-        &self,
-        tenant: &str,
-        id: &str,
-        runtime_id: &str,
-    ) -> Result<(), EnvironmentError> {
-        self.runtime_deletion_request(Method::DELETE, tenant, id, ("runtime_id", runtime_id))
-            .await?;
+    async fn stop(&self, tenant: &str, id: &str, generation: u64) -> Result<(), EnvironmentError> {
+        if generation == 0 {
+            return Err(EnvironmentError::Invalid(
+                "invalid assignment generation".into(),
+            ));
+        }
+        self.request(
+            Operation::Stop(generation),
+            tenant,
+            id,
+            Some(json!({"generation":generation})),
+            None,
+        )
+        .await?;
         Ok(())
     }
     async fn delete(
@@ -842,12 +787,11 @@ impl Environment for HttpEnvironment {
         id: &str,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
         self.request(
-            Method::DELETE,
+            Operation::Delete,
             tenant,
             id,
             Some(json!({"timeoutSeconds":self.timeout.as_secs().max(1)})),
             None,
-            0,
         )
         .await?;
         Ok(observation(tenant, id, EnvironmentPhase::Deleted))

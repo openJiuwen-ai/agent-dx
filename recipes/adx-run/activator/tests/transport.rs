@@ -857,3 +857,40 @@ async fn delegated_service_token_preserves_unicode_and_percent_tenants_over_http
     }
     task.abort();
 }
+
+#[tokio::test]
+async fn stop_checks_assignment_and_receipt_identity() {
+    use axum::{http::HeaderMap, routing::post};
+    use base64::Engine;
+    let handler = post(
+        |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+            let request = headers["x-request-id"].to_str().unwrap();
+            assert!(request.starts_with("activator-stop-"));
+            let result = serde_json::json!({
+                "environmentId": "adx-id",
+                "generation": if body["generation"] == 8 { 7 } else { body["generation"].as_u64().unwrap() },
+                "requestId": if body["generation"] == 10 { "other" } else { request },
+                "state": "deleted",
+                "resourcesHeld": body["generation"] == 9
+            });
+            let data = base64::engine::general_purpose::STANDARD.encode(result.to_string());
+            Json(serde_json::json!({"code":200,"data":data}))
+        },
+    );
+    let (url, task) =
+        serve(Router::new().route("/api/environment/v1/environments/adx-id/stop", handler)).await;
+    let client = HttpEnvironment::new(
+        &url,
+        credentials(),
+        Duration::from_secs(1),
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    client.stop("tenant", "adx-id", 7).await.unwrap();
+    for generation in [0, 8, 9, 10] {
+        assert!(client.stop("tenant", "adx-id", generation).await.is_err());
+    }
+    task.abort();
+}

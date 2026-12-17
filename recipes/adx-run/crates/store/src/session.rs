@@ -2,8 +2,8 @@
 use crate::{
     service_pool::member_key,
     state::{check, put},
-    AgentState, Check, Error, Index, Key, PoolIntent, Put, Record, Result, RuntimeFailureEvidence,
-    ServiceMember, ServiceMemberPhase, Transaction,
+    AgentState, Check, Error, Index, Key, PoolIntent, Put, Record, Result, ServiceMember,
+    ServiceMemberPhase, Transaction,
 };
 use adx_agent_core::{
     limits,
@@ -13,7 +13,15 @@ use adx_agent_core::{
     },
 };
 
-const LEASE_MS: u64 = 15_000;
+pub const LEASE_MS: u64 = 15_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settlement {
+    Complete,
+    Unknown,
+    Expired,
+}
+
 const CANDIDATE_PAGE: usize = 32;
 const ADMISSION_PAGES: usize = 3;
 
@@ -437,7 +445,7 @@ impl AgentState {
                 )
                 .await?;
             if member.as_ref().is_some_and(|m| {
-                m.old_runtime_stopped()
+                m.fenced
                     && m.generation == previous.mapping.binding_generation
                     && m.runtime_id.as_deref() == Some(&previous.mapping.runtime_id)
             }) {
@@ -488,18 +496,14 @@ impl AgentState {
             .copied()
             .map(u64::from)
             .sum::<u64>();
-        let rotate = total > CANDIDATE_PAGE as u64;
-        // The cursor is just a local hint. Never hold its lock over Store I/O.
-        let start = if rotate {
-            self.candidate_cursors
-                .lock()
-                .await
-                .get(&key)
-                .cloned()
-                .flatten()
-        } else {
-            None
-        };
+        // A page can contain only retired members even when max_replicas is small.
+        let start = self
+            .candidate_cursors
+            .lock()
+            .await
+            .get(&key)
+            .cloned()
+            .flatten();
         let mut after = start.clone();
         let mut candidate: Option<(Key, Record, ServiceMember)> = None;
         let mut best = 0;
@@ -511,7 +515,7 @@ impl AgentState {
                 .page(&key.0, after.as_deref(), CANDIDATE_PAGE)
                 .await?;
             pages += 1;
-            remaining = remaining.saturating_sub(rows.len() as u64);
+
             let end = rows.len() < CANDIDATE_PAGE;
             after = if end {
                 None
@@ -525,6 +529,11 @@ impl AgentState {
             }
             for (_, record) in rows {
                 let member: ServiceMember = record.decode()?;
+                // Retired rows awaiting cleanup share this index but no longer own slots.
+                if member.phase == ServiceMemberPhase::Deleting {
+                    continue;
+                }
+                remaining = remaining.saturating_sub(1);
                 if member.binding.template_ref.name() != version {
                     continue;
                 }
@@ -545,9 +554,9 @@ impl AgentState {
             let unread = scan.unread.get_or_insert(total);
             let visited = total - remaining;
             *unread = unread.saturating_sub(visited);
-            scan.more = visited > 0 && *unread > 0;
+            scan.more = *unread > 0 && (visited > 0 || after.is_some());
         }
-        if rotate {
+        if start.is_some() || after.is_some() {
             let mut cursors = self.candidate_cursors.lock().await;
             // A slower reader must not roll back progress made by a newer page.
             if cursors.get(&key).and_then(Option::as_ref) == start.as_ref() {
@@ -617,41 +626,37 @@ impl AgentState {
         Ok(())
     }
 
-    /// Fence the failed runtime on the member. Affinities remain pinned until teardown is proven.
-    pub async fn mark_service_runtime_failed(
-        &self,
-        saved: &ServiceMember,
-        evidence: RuntimeFailureEvidence,
-    ) -> Result<()> {
+    /// Stop admission permanently for this member. Existing transfers keep their leases.
+    pub async fn fence_service_member(&self, saved: &ServiceMember) -> Result<()> {
         let key = saved.key()?;
-        let Some((record, mut member)) = self.load::<ServiceMember>(&key).await? else {
-            return Ok(());
-        };
-        if member.generation != saved.generation || member.runtime_id != saved.runtime_id {
-            return Ok(());
-        }
-        if member.phase == ServiceMemberPhase::Ready
-            || member.draining_ready
-            || (evidence == RuntimeFailureEvidence::RuntimeStopped && !member.old_runtime_stopped())
-            || (evidence == RuntimeFailureEvidence::EnvironmentDeleted
-                && !member.old_runtime_terminated)
-        {
-            if member.phase == ServiceMemberPhase::Ready {
-                member.phase = ServiceMemberPhase::Unknown;
+        for _ in 0..limits::CAS_ATTEMPTS {
+            let Some((row, mut m)) = self.load::<ServiceMember>(&key).await? else {
+                return Ok(());
+            };
+            if m.fenced
+                || m.phase == ServiceMemberPhase::Deleting
+                || m.generation != saved.generation
+                || m.runtime_id != saved.runtime_id
+            {
+                return Ok(());
             }
-            member.draining_ready = false;
-            member.idle_since_ms = None;
-            // Older Activators use this field to skip deleting the Environment.
-            member.old_runtime_terminated |= evidence == RuntimeFailureEvidence::EnvironmentDeleted;
-            member.runtime_teardown_confirmed |= evidence == RuntimeFailureEvidence::RuntimeStopped;
-            self.store
+            m.fenced = true;
+            m.draining_ready = false;
+            if m.phase != ServiceMemberPhase::Draining {
+                m.phase = ServiceMemberPhase::Failed;
+            }
+            if self
+                .store
                 .commit(&Transaction::new(
-                    vec![check(&key, &record)],
-                    vec![put(&key, &member)?],
+                    vec![check(&key, &row)],
+                    vec![put(&key, &m)?],
                 )?)
-                .await?;
+                .await?
+            {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(Error::Conflict("member isolation contention".into()))
     }
 
     /// Reconcile idle affinities and abandoned receipts against the Store clock.
@@ -677,7 +682,7 @@ impl AgentState {
         if session.in_flight != 0 || !member.matches_mapping(&session.mapping) {
             return Ok(());
         }
-        if member.old_runtime_stopped()
+        if member.fenced
             || session
                 .idle_deadline_unix_ms
                 .is_some_and(|cutoff| now >= cutoff)
@@ -712,36 +717,22 @@ impl AgentState {
         member: &ServiceMember,
     ) -> Result<()> {
         let key = receipt_key(&request.scope, &request.request_id)?;
-        let Some((record, mut receipt)) = self.load::<Receipt>(&key).await? else {
+        let Some((_, receipt)) = self.load::<Receipt>(&key).await? else {
             return Ok(());
         };
-        if member.old_runtime_stopped()
-            && receipt.mapping.binding_generation == member.generation
-            && Some(&receipt.mapping.runtime_id) == member.runtime_id.as_ref()
-        {
-            return self
-                .complete_request(&receipt.request, &receipt.admission_id, false)
-                .await;
-        }
-        let now = self.store.time_ms().await?;
-        if receipt.lease_until_unix_ms > now {
+        if !member.matches_mapping(&receipt.mapping) {
             return Ok(());
         }
-        match receipt.phase {
-            ReceiptPhase::Reserved => {
-                self.complete_request(&receipt.request, &receipt.admission_id, true)
-                    .await
-            }
-            ReceiptPhase::Forwarding => {
-                receipt.phase = ReceiptPhase::Suspect;
-                receipt.updated_unix_ms = now;
-                let tx = Transaction::new(vec![check(&key, &record)], vec![put(&key, &receipt)?])?
-                    .with_time_bounds(Some(receipt.lease_until_unix_ms), None);
-                self.store.commit(&tx).await?;
-                Ok(())
-            }
-            _ => Ok(()),
+        if receipt.phase == ReceiptPhase::Reserved && member.fenced {
+            return self
+                .complete_service_request(&receipt.request, &receipt.admission_id)
+                .await;
         }
+        if receipt.lease_until_unix_ms > self.store.time_ms().await? {
+            return Ok(());
+        }
+        self.complete_request(&receipt.request, &receipt.admission_id, Settlement::Expired)
+            .await
     }
 
     pub async fn transition_receipt(
@@ -751,10 +742,18 @@ impl AgentState {
         deadline: u64,
     ) -> Result<()> {
         let request = &admitted.request;
-        if matches!(kind, ReceiptUpdateKind::Complete) {
-            return self
-                .complete_service_request(request, &admitted.admission_id)
-                .await;
+        match kind {
+            ReceiptUpdateKind::Complete => {
+                return self
+                    .complete_service_request(request, &admitted.admission_id)
+                    .await
+            }
+            ReceiptUpdateKind::Suspect => {
+                return self
+                    .complete_request(request, &admitted.admission_id, Settlement::Unknown)
+                    .await
+            }
+            _ => {}
         }
         request.validate().map_err(Error::Invalid)?;
         let key = receipt_key(&request.scope, &request.request_id)?;
@@ -774,13 +773,18 @@ impl AgentState {
             let mut cutoff = deadline;
             let mut checks = vec![check(&key, &record)];
             match (kind, receipt.phase) {
-                (ReceiptUpdateKind::Forwarding, ReceiptPhase::Reserved) => {
+                (ReceiptUpdateKind::Forwarding, ReceiptPhase::Reserved)
+                | (ReceiptUpdateKind::Renew, ReceiptPhase::Forwarding) => {
                     let member_key = mapped_member_key(&request.scope, &receipt.mapping)?;
                     let (member_record, member) = self
                         .load::<ServiceMember>(&member_key)
                         .await?
                         .ok_or_else(|| Error::Conflict("receipt member missing".into()))?;
-                    if !member.can_route(&receipt.mapping) {
+                    if member.fenced
+                        || !member.matches_mapping(&receipt.mapping)
+                        || (receipt.phase == ReceiptPhase::Reserved
+                            && !member.can_route(&receipt.mapping))
+                    {
                         return Err(Error::Conflict(
                             "admitted runtime is no longer routable".into(),
                         ));
@@ -793,16 +797,6 @@ impl AgentState {
                 (ReceiptUpdateKind::Forwarding, ReceiptPhase::Forwarding)
                     if now < receipt.lease_until_unix_ms =>
                 {
-                    return Ok(())
-                }
-                (ReceiptUpdateKind::Renew, ReceiptPhase::Forwarding) => {
-                    cutoff = cutoff.min(receipt.lease_until_unix_ms);
-                    receipt.lease_until_unix_ms = now.saturating_add(LEASE_MS);
-                }
-                (ReceiptUpdateKind::Suspect, ReceiptPhase::Forwarding) => {
-                    receipt.phase = ReceiptPhase::Suspect
-                }
-                (ReceiptUpdateKind::Suspect, ReceiptPhase::Suspect | ReceiptPhase::Completed) => {
                     return Ok(())
                 }
                 _ => {
@@ -841,15 +835,17 @@ impl AgentState {
         request: &AdmissionRequest,
         admission_id: &str,
     ) -> Result<()> {
-        self.complete_request(request, admission_id, false).await
+        self.complete_request(request, admission_id, Settlement::Complete)
+            .await
     }
 
     async fn complete_request(
         &self,
         request: &AdmissionRequest,
         admission_id: &str,
-        expired_reservation: bool,
+        settlement: Settlement,
     ) -> Result<()> {
+        let expired = settlement == Settlement::Expired;
         let receipt_key = receipt_key(&request.scope, &request.request_id)?;
         let session_key = session_key(&request.scope)?;
         for _ in 0..limits::CAS_ATTEMPTS {
@@ -862,7 +858,7 @@ impl AgentState {
                     "receipt owner or admission ID changed".into(),
                 ));
             }
-            if expired_reservation && receipt.phase != ReceiptPhase::Reserved {
+            if expired && self.store.time_ms().await? < receipt.lease_until_unix_ms {
                 return Ok(());
             }
             if receipt.phase == ReceiptPhase::Completed {
@@ -874,6 +870,10 @@ impl AgentState {
             // A concurrent settlement can delete or replace the mapping after we read the receipt.
             let unsettled = unsettled_key(&receipt)?;
             let Some(unsettled_record) = self.store.get(&unsettled).await? else {
+                // A settled unknown result stays Suspect for duplicate detection.
+                if receipt.phase == ReceiptPhase::Suspect {
+                    return Ok(());
+                }
                 continue;
             };
             let (session_record, mut session) =
@@ -888,9 +888,14 @@ impl AgentState {
             decrement(&mut session.in_flight)?;
             session.last_activity_unix_ms = now;
             receipt.updated_unix_ms = now;
-            receipt.unsent =
-                receipt.phase == ReceiptPhase::Reserved && member.old_runtime_stopped();
-            receipt.phase = ReceiptPhase::Completed;
+            receipt.unsent = receipt.phase == ReceiptPhase::Reserved && member.fenced;
+            receipt.phase = if receipt.phase == ReceiptPhase::Suspect
+                || (settlement != Settlement::Complete && receipt.phase == ReceiptPhase::Forwarding)
+            {
+                ReceiptPhase::Suspect
+            } else {
+                ReceiptPhase::Completed
+            };
             let mut checks = vec![
                 check(&receipt_key, &receipt_record),
                 check(&session_key, &session_record),
@@ -906,7 +911,9 @@ impl AgentState {
                 )
                 .await?;
             queue.prune(now);
-            let mut writes = vec![put(&receipt_key, &receipt)?];
+            let update = put(&receipt_key, &receipt)?;
+            let expected = update.record.revision.clone();
+            let mut writes = vec![update];
             if session.in_flight == 0
                 && (session.phase == SessionPhase::Closing || member.can_release(&session))
             {
@@ -943,10 +950,7 @@ impl AgentState {
             checks.push(qcheck);
             writes.push(put(&member_key, &member)?);
             let tx = Transaction::with_deletes(checks, writes, deletes)?
-                .with_time_bounds(
-                    expired_reservation.then_some(receipt.lease_until_unix_ms),
-                    None,
-                )
+                .with_time_bounds(expired.then_some(receipt.lease_until_unix_ms), None)
                 .retain(&receipt_key, RECEIPT_RETENTION_MS)?;
             match self.store.commit(&tx).await {
                 Ok(true) => {
@@ -959,14 +963,7 @@ impl AgentState {
                 Ok(false) => {}
                 Err(error @ Error::OutcomeUnknown(_)) => {
                     return match self.store.get(&receipt_key).await {
-                        Ok(Some(record))
-                            if record.decode::<Receipt>().is_ok_and(|saved| {
-                                saved.admission_id == admission_id
-                                    && saved.phase == ReceiptPhase::Completed
-                            }) =>
-                        {
-                            Ok(())
-                        }
+                        Ok(Some(record)) if record.revision == expected => Ok(()),
                         _ => Err(error),
                     };
                 }
@@ -1001,7 +998,7 @@ impl ServiceMember {
     }
 
     fn can_release(&self, session: &Session) -> bool {
-        self.old_runtime_stopped()
+        self.fenced
             && self.running_requests == 0
             && session.in_flight == 0
             && self.matches_mapping(&session.mapping)

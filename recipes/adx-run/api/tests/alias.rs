@@ -34,6 +34,8 @@ impl Environment for Platform {
             tenant: r.tenant.clone(),
             phase: EnvironmentPhase::Running,
             ready: true,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: None,
             message: None,
         };

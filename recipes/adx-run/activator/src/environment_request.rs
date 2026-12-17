@@ -48,6 +48,8 @@ pub(crate) fn observation(
         tenant: tenant.into(),
         ready: phase == EnvironmentPhase::Running,
         phase,
+        assignment_generation: None,
+        creation_generation: None,
         runtime_id: None,
         message: None,
     }
@@ -274,7 +276,10 @@ pub(crate) fn created(
             "invalid API Server create response".into(),
         ));
     }
-    Ok(observation(tenant, id, EnvironmentPhase::Running))
+    let mut result = observation(tenant, id, EnvironmentPhase::Running);
+    result.assignment_generation = value["generation"].as_u64().filter(|g| *g > 0);
+    result.creation_generation = value["creationGeneration"].as_u64().filter(|g| *g > 0);
+    Ok(result)
 }
 pub(crate) fn observed(
     tenant: &str,
@@ -306,6 +311,8 @@ pub(crate) fn observed(
         }
     };
     let mut observed = observation(tenant, id, phase);
+    observed.assignment_generation = row["generation"].as_u64().filter(|g| *g > 0);
+    observed.creation_generation = row["creation_generation"].as_u64().filter(|g| *g > 0);
     observed.runtime_id = row["runtime_id"]
         .as_str()
         .filter(|runtime_id| !runtime_id.is_empty())

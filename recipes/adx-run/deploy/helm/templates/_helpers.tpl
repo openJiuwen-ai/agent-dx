@@ -106,7 +106,7 @@ data: {{ $data | toJson }}
 {{- end -}}
 {{- $_ := set $c "env" (concat $c.env $ingressEnv) -}}
 {{- end -}}
-{{- $shared := $v.run.shared_pool -}}
+{{- $shared := $v.run.shared_pool | default dict -}}
 {{- $env := $c.env -}}
 {{- if eq $role "activator" -}}
 {{- if $shared.prometheus_token -}}

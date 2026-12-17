@@ -123,26 +123,6 @@ impl ManagedService {
         .await
     }
 
-    pub async fn is_service_environment(
-        &self,
-        ctx: &RequestContext,
-        tenant: &str,
-        environment: &str,
-    ) -> Result<bool> {
-        self.control
-            .request(
-                ctx,
-                "sessions/member",
-                &session::MemberLookup {
-                    tenant: tenant.into(),
-                    environment: environment.into(),
-                },
-                false,
-                None,
-            )
-            .await
-    }
-
     pub async fn retire_golden(
         &self,
         ctx: &RequestContext,

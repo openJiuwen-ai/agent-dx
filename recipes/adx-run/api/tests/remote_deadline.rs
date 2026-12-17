@@ -145,6 +145,8 @@ async fn remote_activation_passes_the_original_deadline_to_environment_create() 
                 tenant: request.tenant.clone(),
                 phase: EnvironmentPhase::Running,
                 ready: true,
+                assignment_generation: None,
+                creation_generation: None,
                 runtime_id: None,
                 message: None,
             })

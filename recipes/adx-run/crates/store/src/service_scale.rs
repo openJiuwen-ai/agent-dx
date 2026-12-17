@@ -143,7 +143,7 @@ impl AgentState {
                     .free
                     .saturating_add(m.free_slots(concurrency, &bound, now));
             } else if m.phase == Phase::Starting
-                || (m.phase == Phase::Unknown && m.ready_ms.is_none() && !m.old_runtime_stopped())
+                || (m.phase == Phase::Unknown && m.ready_ms.is_none() && !m.fenced)
             {
                 cap.pending += 1;
             }
@@ -174,12 +174,12 @@ impl AgentState {
             settings.scale_in_cooldown_seconds,
         );
         let mut budget = u32::try_from(
-            u64::from(pool.policy.max_replicas).saturating_sub(pool.physical_members()),
+            u64::from(pool.policy.max_replicas).saturating_sub(pool.committed_slots()),
         )
         .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
         let mut cancelled_tasks = false;
         // Only positive-weight versions have targets. Retiring members still
-        // count against the physical budget until deletion is confirmed.
+        // count against the service budget until isolated and drained.
         let mut targets = BTreeMap::new();
         let mut traffic = Vec::new();
         let mut added = 0;

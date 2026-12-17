@@ -70,7 +70,14 @@ pub struct AgentState {
 }
 pub(crate) fn binding_key(scope: &Scope) -> Result<Key> {
     scope.validate().map_err(Error::Invalid)?;
-    binding_record_key("binding", scope)
+    binding_record_key(
+        if crate::is_pool_binding(&scope.binding_id) {
+            "service-binding"
+        } else {
+            "binding"
+        },
+        scope,
+    )
 }
 
 pub(crate) fn binding_record_key(kind: &str, scope: &Scope) -> Result<Key> {
@@ -492,6 +499,9 @@ impl AgentState {
         selected_version: Option<&str>,
         checked_snapshot: Option<&str>,
     ) -> Result<(AgentBinding, bool)> {
+        if crate::is_pool_binding(&scope.binding_id) {
+            return Err(Error::Invalid("reserved shared member ID".into()));
+        }
         for _ in 0..limits::CAS_ATTEMPTS {
             match self
                 .create_binding_with_decision(

@@ -147,7 +147,6 @@ pub fn router_with_readiness(
         .route("/internal/adx/v1/pools/query", post(query_service_pool))
         .route("/internal/adx/v1/pools/settings", post(pool_settings))
         .route("/internal/adx/v1/pools/command", post(command_service_pool))
-        .route("/internal/adx/v1/sessions/member", post(service_member))
         .route("/internal/adx/v1/bindings/get", post(binding))
         .route("/internal/adx/v1/bindings/list", post(bindings))
         .route("/internal/adx/v1/bindings/delete", post(delete))
@@ -248,13 +247,6 @@ async fn command_service_pool(
             .await
             .map_err(Error::from),
     )
-}
-
-async fn service_member(
-    Extension(activator): Extension<Arc<Activator>>,
-    Json(request): Json<adx_agent_core::session::MemberLookup>,
-) -> Response {
-    reply(activator.is_service_environment(&request).await)
 }
 
 async fn binding(

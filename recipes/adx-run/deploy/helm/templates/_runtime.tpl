@@ -5,13 +5,13 @@
 {{- if ne $v.core.internal_security "network" -}}
 {{- $_ := set $activator "environment_ca_file" "/secrets/ca.pem" -}}
 {{- end -}}
-{{- $shared := $v.run.shared_pool -}}
+{{- $shared := $v.run.shared_pool | default dict -}}
 {{- if $shared.prometheus_url -}}
 {{- $prometheusPlain := hasPrefix "http://" $shared.prometheus_url -}}
 {{- if and $prometheusPlain (not $shared.prometheus_allow_plaintext) -}}
 {{- fail "HTTP Prometheus requires run.shared_pool.prometheus_allow_plaintext=true" -}}
 {{- end -}}
-{{- $metrics := dict "url" $shared.prometheus_url "allow_plaintext" $shared.prometheus_allow_plaintext -}}
+{{- $metrics := dict "url" $shared.prometheus_url "allow_plaintext" ($shared.prometheus_allow_plaintext | default false) -}}
 {{- if $shared.prometheus_token -}}{{- $_ := set $metrics "token_env" "ADX_RUN_PROMETHEUS_TOKEN" -}}{{- end -}}
 {{- $_ := set $activator "service_metrics" $metrics -}}
 {{- end -}}
@@ -55,6 +55,9 @@
 {{- $unauth := dig "core" "unauthenticated_tenant" "" $v -}}
 {{- if ne $unauth "" }}{{ $_ := set $control "unauthenticated_tenant" $unauth }}{{ end -}}
 {{- $agent := dict "timeout_seconds" ($v.run.timeout_seconds | int) "activator" (dict "discovery" (dict "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "refresh_seconds" 2) "token_env" "ADX_ACTIVATOR_SERVICE_TOKEN" "allow_plaintext" true) -}}
+{{- if hasKey $v.run "shared_pool" -}}
+{{- $_ := set $agent "session_store" (omit $agent.activator.discovery "refresh_seconds") -}}
+{{- end -}}
 {{- $filesAccess := dict "port" 50090 "token_env" "ADX_EXECD_HTTP_TOKEN" -}}
 {{ dict "ingress-control.json" ($control | toPrettyJson) "agent.json" ($agent | toPrettyJson) "environment-files.json" ($filesAccess | toPrettyJson) | toJson }}
 {{- end -}}

@@ -145,10 +145,3 @@ pub enum ReceiptUpdateKind {
     Suspect,
     Complete,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MemberLookup {
-    pub tenant: String,
-    pub environment: String,
-}

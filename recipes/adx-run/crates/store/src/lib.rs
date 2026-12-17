@@ -21,11 +21,10 @@ mod service_admin;
 mod service_pool;
 mod service_scale;
 mod session;
+pub use session::LEASE_MS;
 mod settings;
 mod waiting;
-pub use service_pool::{
-    RuntimeDeletionRetention, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase,
-};
+pub use service_pool::{is_pool_binding, is_pool_environment, ServiceMember, ServiceMemberPhase};
 #[cfg(feature = "test-memory")]
 mod memory;
 mod prewarm;
@@ -70,12 +69,6 @@ impl Index {
             adx_agent_core::encode_key(&[tenant, template, alias])
         ))
     }
-    pub(crate) fn service_runtime_retentions(tenant: &str, template: &str, alias: &str) -> Self {
-        Self(format!(
-            "service-runtime-retentions:{}",
-            adx_agent_core::encode_key(&[tenant, template, alias])
-        ))
-    }
     fn bucket(tenant: &str, template: &str, alias: &str, bucket: usize) -> Self {
         Self(format!(
             "binding-bucket:{}:{bucket}",
@@ -98,9 +91,8 @@ impl Key {
                 | "service-pool"
                 | "service-pool-operation"
                 | "service-member"
-                | "service-member-binding"
+                | "service-binding"
                 | "service-member-environment"
-                | "service-runtime-retention"
                 | "service-waiters"
                 | "pool-settings"
                 | "pool-settings-audit"
@@ -134,9 +126,6 @@ impl Key {
         }
         if let ("service-member", [tenant, template, alias, _]) = (kind, parts) {
             indexes.push(Index::service_members(tenant, template, alias));
-        }
-        if let ("service-runtime-retention", [tenant, template, alias, _]) = (kind, parts) {
-            indexes.push(Index::service_runtime_retentions(tenant, template, alias));
         }
         Ok(Self(
             format!("{kind}:{}", adx_agent_core::encode_key(parts)),

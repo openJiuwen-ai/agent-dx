@@ -262,6 +262,8 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 tenant: "tenant".into(),
                 phase: EnvironmentPhase::Running,
                 ready: true,
+                assignment_generation: None,
+                creation_generation: None,
                 runtime_id: Some("runtime".into()),
                 message: None,
             });

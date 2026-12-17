@@ -20,12 +20,9 @@ use std::{
 #[derive(Default)]
 struct Platform {
     records: Mutex<BTreeMap<String, EnvironmentObservation>>,
-    deleted: Mutex<BTreeMap<String, EnvironmentObservation>>,
-    released: Mutex<Vec<String>>,
     attempts: Mutex<Vec<String>>,
     lose_reply: AtomicBool,
     omit_runtime_on_create: AtomicBool,
-    failed_creations: Mutex<BTreeMap<(String, u64), EnvironmentObservation>>,
     lose_delete_reply: AtomicBool,
     deletions: Mutex<Vec<String>>,
 }
@@ -33,19 +30,6 @@ struct Platform {
 impl Platform {
     fn fail(&self, id: &str) {
         self.records.lock().unwrap().get_mut(id).unwrap().phase = EnvironmentPhase::Failed;
-    }
-
-    fn take_deleted(&self, id: &str) -> EnvironmentObservation {
-        let mut record = self.records.lock().unwrap().remove(id).unwrap();
-        record.phase = EnvironmentPhase::Deleted;
-        record
-    }
-
-    fn confirm_deleted(&self, record: EnvironmentObservation) {
-        self.deleted
-            .lock()
-            .unwrap()
-            .insert(record.id.clone(), record);
     }
 }
 
@@ -66,6 +50,8 @@ impl Environment for Platform {
                 tenant: request.tenant.clone(),
                 phase: EnvironmentPhase::Running,
                 ready: false,
+                assignment_generation: Some(7),
+                creation_generation: Some(7),
                 runtime_id: Some(format!("runtime-{}", request.id)),
                 message: None,
             })
@@ -88,41 +74,9 @@ impl Environment for Platform {
         Ok(self.records.lock().unwrap().get(id).cloned())
     }
 
-    async fn confirm_runtime_deletion(
-        &self,
-        tenant: &str,
-        id: &str,
-        runtime_id: &str,
-    ) -> Result<bool, EnvironmentError> {
-        Ok(self.deleted.lock().unwrap().get(id).is_some_and(|record| {
-            record.tenant == tenant && record.runtime_id.as_deref() == Some(runtime_id)
-        }))
-    }
-
-    async fn confirm_failed_creation_cleanup(
-        &self,
-        tenant: &str,
-        id: &str,
-        attempt: u64,
-    ) -> Result<bool, EnvironmentError> {
-        Ok(self
-            .failed_creations
-            .lock()
-            .unwrap()
-            .get(&(id.into(), attempt))
-            .is_some_and(|record| {
-                record.tenant == tenant && record.phase == EnvironmentPhase::Deleted
-            }))
-    }
-
-    async fn release_runtime_deletion(
-        &self,
-        _: &str,
-        _: &str,
-        runtime_id: &str,
-    ) -> Result<(), EnvironmentError> {
-        self.released.lock().unwrap().push(runtime_id.to_owned());
-        Ok(())
+    async fn stop(&self, tenant: &str, id: &str, generation: u64) -> Result<(), EnvironmentError> {
+        assert_eq!(generation, 7);
+        self.delete(tenant, id).await.map(|_| ())
     }
 
     async fn delete(
@@ -144,6 +98,8 @@ impl Environment for Platform {
             tenant: tenant.into(),
             phase: EnvironmentPhase::Deleted,
             ready: false,
+            assignment_generation: Some(7),
+            creation_generation: Some(7),
             runtime_id: None,
             message: None,
         })
@@ -151,27 +107,16 @@ impl Environment for Platform {
 }
 
 #[tokio::test]
-async fn retire_settles_original_suspect_receipt_only_after_exact_runtime_deletion() {
-    retire_after_runtime_stops(false, false).await;
-}
-
-#[tokio::test]
-async fn retire_settles_original_suspect_receipt_after_in_place_runtime_replacement() {
-    retire_after_runtime_stops(true, false).await;
-}
-
-#[tokio::test]
-async fn an_older_activator_can_finish_retirement_without_leaking_the_runtime_proof() {
-    retire_after_runtime_stops(false, true).await;
-}
-
-async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
+async fn healthy_member_retires_after_lost_ingress_without_external_stop() {
     use adx_agent_core::{
         activator::AliasRequest,
         service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
         session::ReceiptUpdateKind,
     };
-    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(
+        adx_agent_core::unix_time_millis(),
+    ));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let draft = shared_draft(0);
@@ -181,17 +126,15 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     service.reconcile_service_pools().await.unwrap();
     let member = first_member(&state, &update).await;
     let id = &member.environment_id;
-    let runtime_id = ready_member(&platform, id);
+    ready_member(&platform, id);
     service.reconcile_service_pools().await.unwrap();
     let request = call("request", "one", Some(0));
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
     let receipt = reserve(&state, &request, deadline).await;
-    for kind in [ReceiptUpdateKind::Forwarding, ReceiptUpdateKind::Suspect] {
-        state
-            .transition_receipt(&receipt, kind, deadline)
-            .await
-            .unwrap();
-    }
+    state
+        .transition_receipt(&receipt, ReceiptUpdateKind::Forwarding, deadline)
+        .await
+        .unwrap();
     let scope = AliasRequest {
         tenant: "tenant".into(),
         template: "chat".into(),
@@ -222,62 +165,19 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
             .unwrap()
             .unwrap()
     };
-    let mut record = platform.take_deleted(id);
     service.reconcile_service_pools().await.unwrap();
-    assert!(
-        !current_member(&state, &member.binding)
-            .await
-            .old_runtime_terminated
-    );
-
-    record.runtime_id = Some("different-runtime".into());
-    if replaced {
-        platform.records.lock().unwrap().insert(
-            id.clone(),
-            EnvironmentObservation {
-                phase: EnvironmentPhase::Running,
-                ready: true,
-                ..record.clone()
-            },
-        );
+    assert_eq!(read_receipt().await["phase"], "forwarding");
+    assert_eq!(prod_pool(&state).await.committed_slots(), 1);
+    clock.fetch_add(16_000, Ordering::SeqCst);
+    let recovered = Activator::new(state.clone(), platform.clone());
+    for _ in 0..3 {
+        recovered.reconcile_service_pools().await.unwrap();
     }
-    platform.confirm_deleted(record.clone());
-    service.reconcile_service_pools().await.unwrap();
     assert_eq!(read_receipt().await["phase"], "suspect");
-    assert_eq!(
-        state
-            .session(&request.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .in_flight,
-        1
-    );
-
-    record.runtime_id = Some(runtime_id.clone());
-    platform.confirm_deleted(record);
-    service.reconcile_service_pools().await.unwrap();
-    let stopped = current_member(&state, &member.binding).await;
-    assert!(stopped.runtime_teardown_confirmed);
-    assert!(!stopped.old_runtime_terminated);
-    if legacy {
-        // The previous Activator could settle and remove the member without
-        // releasing the proof it read from Platform.
-        state.sweep_service_activity(&stopped).await.unwrap();
-        assert!(state
-            .begin_service_member_delete(&stopped)
-            .await
-            .unwrap()
-            .is_some());
-        state.finish_service_member_delete(&stopped).await.unwrap();
-    }
-    service.reconcile_service_pools().await.unwrap();
-    let settled = read_receipt().await;
-    assert_eq!(settled["phase"], "completed");
-    assert_eq!(settled["admission_id"], receipt.admission_id);
-    assert_eq!(settled["mapping_revision"], receipt.mapping.revision);
     assert!(state.session(&request.scope).await.unwrap().is_none());
-    let operation = state
+    assert_eq!(prod_pool(&state).await.committed_slots(), 0);
+    assert_eq!(*platform.deletions.lock().unwrap(), vec![id.clone()]);
+    let status = state
         .query_service_pool(&PoolQuery {
             scope,
             query: PoolQueryKind::Operation {
@@ -287,26 +187,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(operation["operation"]["status"], "complete");
-    assert_eq!(operation["operation"]["revision"], retire.revision);
-    if legacy {
-        assert!(platform.deletions.lock().unwrap().is_empty());
-    } else {
-        assert_eq!(
-            platform.deletions.lock().unwrap().as_slice(),
-            std::slice::from_ref(id)
-        );
-    }
-    service.reconcile_service_pools().await.unwrap();
-    assert_eq!(
-        platform.released.lock().unwrap().as_slice(),
-        std::slice::from_ref(&runtime_id)
-    );
-    assert!(state
-        .service_runtime_retentions(&update.config, None, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert_eq!(status["operation"]["status"], "complete");
 }
 
 async fn two_version_alias(state: &AgentState, service: &Activator) -> AliasUpdate {
@@ -474,6 +355,15 @@ async fn pool_reuses_stable_id_and_admits_ready_runtime_without_gateway() {
         );
     }
     let member = members[0];
+    assert!(matches!(
+        a.binding(&member.binding).await,
+        Err(adx_activator::Error::NotFound)
+    ));
+    assert!(matches!(
+        b.delete_binding(&member.binding).await,
+        Err(adx_activator::Error::NotFound)
+    ));
+    assert!(platform.deletions.lock().unwrap().is_empty());
     platform.fail(&member.environment_id);
     b.reconcile_service_pools().await.unwrap();
     assert_eq!(
@@ -588,7 +478,7 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
     let old = first_member(&state, &update).await;
     assert_eq!(old.phase, ServiceMemberPhase::Starting);
     assert_eq!(old.runtime_id.is_some(), observed_runtime);
-    assert!(!old.runtime_deletion_retained);
+
     assert_eq!(old.creation_attempt, Some(0));
     if !observed_runtime {
         // A retry can be scheduled without ever sending its Create request.
@@ -606,231 +496,186 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
         assert_eq!(deferred.creation_attempts[&old.environment_id].number, 1);
     }
 
-    let proof = platform.take_deleted(&old.environment_id);
-    assert!(platform
-        .get("tenant", &old.environment_id)
-        .await
-        .unwrap()
-        .is_none());
+    platform.records.lock().unwrap().remove(&old.environment_id);
     update.operation_id = Some("switch-after-failed-start".into());
     update.config.versions[0].version = "2".into();
     service.update_alias(&update).await.unwrap();
-    service.reconcile_service_pools().await.unwrap();
-
-    let assert_still_deleting = || async {
-        let members = state
-            .service_members(&update.config, None, 10)
-            .await
-            .unwrap();
-        assert_eq!(members.len(), 1);
-        assert_eq!(members[0].1.environment_id, old.environment_id);
-        assert_eq!(members[0].1.phase, ServiceMemberPhase::Deleting);
-    };
-    assert_still_deleting().await;
-
-    let mut other_runtime = proof.clone();
-    other_runtime.runtime_id = Some("wrong-runtime".into());
-    platform.confirm_deleted(other_runtime);
-    platform
-        .failed_creations
-        .lock()
-        .unwrap()
-        .insert((old.environment_id.clone(), 1), proof.clone());
-    service.reconcile_service_pools().await.unwrap();
-    assert_still_deleting().await;
-
-    platform.confirm_deleted(proof.clone());
-    platform
-        .failed_creations
-        .lock()
-        .unwrap()
-        .insert((old.environment_id.clone(), 0), proof);
-    service.reconcile_service_pools().await.unwrap();
-    assert!(state
-        .service_member_by_environment("tenant", &old.environment_id)
-        .await
-        .unwrap()
-        .is_none());
-    service.reconcile_service_pools().await.unwrap();
-    let new = first_member(&state, &update).await;
-    assert_eq!(new.binding.template_ref.name(), "2");
-    assert_ne!(new.environment_id, old.environment_id);
-    ready_member(&platform, &new.environment_id);
-    service.reconcile_service_pools().await.unwrap();
-    assert_eq!(
-        environment_phase(&state, &new).await,
-        ServiceMemberPhase::Ready
-    );
-}
-
-#[tokio::test]
-async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
-    use adx_agent_core::session::Admission;
-    let state = AgentState::new(Arc::new(MemoryRepository::default()));
-    let platform = Arc::new(Platform::default());
-    let service = Activator::new(state.clone(), platform.clone());
-    let draft = shared_draft(0);
-    state.publish("tenant", &draft).await.unwrap();
-    let mut update = alias("prod", 1);
-    update.service_pool.as_mut().unwrap().max_replicas = 1;
-    service.update_alias(&update).await.unwrap();
-    service.reconcile_service_pools().await.unwrap();
-
-    let members = || state.service_members(&update.config, None, 10);
-    let old = members().await.unwrap().remove(0).1;
-    ready_member(&platform, &old.environment_id);
-    for _ in 0..2 {
+    for _ in 0..3 {
         service.reconcile_service_pools().await.unwrap();
     }
-    assert_eq!(
-        members().await.unwrap()[0].1.phase,
-        ServiceMemberPhase::Ready
-    );
-    let request = call("original", "still-within-ttl", Some(600));
-    let deadline = adx_agent_core::unix_time_millis() + 20_000;
-    let receipt = reserve(&state, &request, deadline).await;
-    let mut idle_request = request.clone();
-    idle_request.scope.session = "idle-session".into();
-    let idle_receipt = reserve(&state, &idle_request, deadline).await;
-    state
-        .complete_service_request(&idle_request, &idle_receipt.admission_id)
+    assert_eq!(prod_pool(&state).await.committed_slots(), 1);
+    let members = state
+        .observed_members(&prod_pool(&state).await)
         .await
         .unwrap();
-
-    platform.fail(&old.environment_id);
-    for _ in 0..2 {
-        service.reconcile_service_pools().await.unwrap();
-    }
-    let failed = members().await.unwrap().remove(0).1;
-    assert_eq!(failed.phase, ServiceMemberPhase::Failed);
-    assert!(!failed.old_runtime_stopped());
-    assert_eq!(
-        state
-            .session(&request.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .mapping,
-        receipt.mapping
+    assert!(members
+        .iter()
+        .any(|m| m.binding.template_ref.name() == "2" && m.environment_id != old.environment_id));
+    assert!(
+        members
+            .iter()
+            .any(|m| m.environment_id == old.environment_id
+                && m.phase == ServiceMemberPhase::Deleting)
     );
-    assert!(state.session(&idle_request.scope).await.unwrap().is_some());
-    assert!(platform.deletions.lock().unwrap().is_empty());
-
-    platform.confirm_deleted(platform.take_deleted(&old.environment_id));
-    for _ in 0..4 {
-        service.reconcile_service_pools().await.unwrap();
-    }
-    let current = members().await.unwrap();
-    assert_eq!(current.len(), 1);
-    assert_ne!(current[0].1.environment_id, old.environment_id);
-    assert!(state
-        .service_member_by_environment("tenant", &old.environment_id)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(state.binding(&old.binding).await.unwrap().is_none());
-    assert!(state.session(&request.scope).await.unwrap().is_none());
-    assert!(state.session(&idle_request.scope).await.unwrap().is_none());
-    let pool = prod_pool(&state).await;
-    assert_eq!(pool.target_by_version, pool.allocated_by_version);
-    assert_eq!(pool.physical_members(), 1);
-    assert_eq!(pool.draining_by_version.values().sum::<u32>(), 0);
-    assert_eq!(*platform.deletions.lock().unwrap(), [old.environment_id]);
-
-    idle_request.request_id = "fresh".into();
-    assert!(matches!(
-        state
-            .try_admit_service(&idle_request, deadline)
-            .await
-            .unwrap(),
-        Admission::Full { .. }
-    ));
-    assert!(state.cancel_wait(&idle_request).await.unwrap());
-    let replacement = &current[0].1;
-    ready_member(&platform, &replacement.environment_id);
-    for _ in 0..2 {
-        service.reconcile_service_pools().await.unwrap();
-    }
-    assert!(matches!(
-        state.try_admit_service(&request, deadline).await.unwrap(),
-        Admission::Duplicate(_)
-    ));
-    let new = reserve(&state, &idle_request, deadline).await;
-    assert_eq!(new.mapping.environment_id, replacement.environment_id);
-    assert_ne!(new.mapping.revision, idle_receipt.mapping.revision);
 }
 
 #[tokio::test]
-async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_deletion() {
-    use adx_agent_core::session::Admission;
+async fn lost_stop_reply_does_not_block_cutover_or_allow_stale_ready() {
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let mut update = two_version_alias(&state, &service).await;
     service.reconcile_service_pools().await.unwrap();
     let old = first_member(&state, &update).await;
-    let old_runtime = ready_member(&platform, &old.environment_id);
+    ready_member(&platform, &old.environment_id);
     service.reconcile_service_pools().await.unwrap();
-
-    let deadline = adx_agent_core::unix_time_millis() + 20_000;
-    let one = call("first", "old", Some(120));
-    let first = reserve(&state, &one, deadline).await;
-    update.operation_id = Some("switch".into());
+    let old = current_member(&state, &old.binding).await;
+    update.operation_id = Some("cutover".into());
     update.config.versions[0].version = "2".into();
     service.update_alias(&update).await.unwrap();
-    state
-        .plan_service_capacity(&prod_pool(&state).await)
-        .await
-        .unwrap();
-    service.reconcile_service_pools().await.unwrap();
-    assert_eq!(
-        environment_phase(&state, &old).await,
-        ServiceMemberPhase::Draining
-    );
-    assert!(matches!(
-        state
-            .try_admit_service(&call("first", "new", None), deadline)
-            .await
-            .unwrap(),
-        Admission::Full { .. }
-    ));
-    let switched = prod_pool(&state).await;
-    assert_eq!(switched.config.select("new").unwrap(), "2");
-    assert_eq!(state.waiting_counts(&switched).await.unwrap(), (1, 0));
-    let last = call("end", "old", Some(0));
-    let end = reserve(&state, &last, deadline).await;
-    assert_eq!(end.mapping.runtime_id, old_runtime);
-    state
-        .complete_service_request(&one, &first.admission_id)
-        .await
-        .unwrap();
-    state
-        .complete_service_request(&last, &end.admission_id)
-        .await
-        .unwrap();
     platform.lose_delete_reply.store(true, Ordering::SeqCst);
     service.reconcile_service_pools().await.unwrap();
-    let pool = prod_pool(&state).await;
-    assert_eq!(pool.physical_members(), 1);
+    assert_eq!(prod_pool(&state).await.committed_slots(), 0);
+    state
+        .observe_service_member(&old, ServiceMemberPhase::Ready, old.runtime_id.as_deref())
+        .await
+        .unwrap();
     assert_eq!(
         environment_phase(&state, &old).await,
         ServiceMemberPhase::Deleting
     );
-    // The node comes back and removes the sandbox. The pool's next delete
-    // sees NotFound, while the exact teardown proof is still pending.
-    let deleted = platform.take_deleted(&old.environment_id);
     service.reconcile_service_pools().await.unwrap();
-    assert_eq!(prod_pool(&state).await.physical_members(), 1);
-
-    platform.confirm_deleted(deleted);
-    service.reconcile_service_pools().await.unwrap();
-    assert_eq!(prod_pool(&state).await.physical_members(), 0);
-    service.reconcile_service_pools().await.unwrap();
-    let new = first_member(&state, &update).await;
-    assert_eq!(new.binding.template_ref.name(), "2");
-    assert_ne!(new.environment_id, old.environment_id);
+    assert_eq!(prod_pool(&state).await.committed_slots(), 1);
     assert_eq!(
-        *platform.deletions.lock().unwrap(),
-        vec![old.environment_id; 3]
+        first_member(&state, &update)
+            .await
+            .binding
+            .template_ref
+            .name(),
+        "2"
+    );
+}
+
+#[tokio::test]
+async fn failed_member_waits_for_forwarding_then_replaces_at_fixed_target() {
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let platform = Arc::new(Platform::default());
+    let service = Activator::new(state.clone(), platform.clone());
+    let update = two_version_alias(&state, &service).await;
+    service.reconcile_service_pools().await.unwrap();
+    let old = first_member(&state, &update).await;
+    ready_member(&platform, &old.environment_id);
+    service.reconcile_service_pools().await.unwrap();
+    let request = call("original", "session", Some(600));
+    let deadline = adx_agent_core::unix_time_millis() + 30000;
+    let receipt = reserve(&state, &request, deadline).await;
+    state
+        .transition_receipt(
+            &receipt,
+            adx_agent_core::session::ReceiptUpdateKind::Forwarding,
+            deadline,
+        )
+        .await
+        .unwrap();
+    platform.fail(&old.environment_id);
+    for _ in 0..3 {
+        service.reconcile_service_pools().await.unwrap();
+    }
+    assert_eq!(prod_pool(&state).await.committed_slots(), 1);
+    assert!(platform.deletions.lock().unwrap().is_empty());
+    state
+        .complete_service_request(&request, &receipt.admission_id)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        service.reconcile_service_pools().await.unwrap();
+    }
+    assert!(state.session(&request.scope).await.unwrap().is_none());
+    let replacement = first_member(&state, &update).await;
+    assert_ne!(replacement.environment_id, old.environment_id);
+    ready_member(&platform, &replacement.environment_id);
+    service.reconcile_service_pools().await.unwrap();
+    let new = reserve(&state, &call("next", "session", None), deadline).await;
+    assert_ne!(new.mapping.runtime_id, receipt.mapping.runtime_id);
+}
+
+#[tokio::test]
+async fn missing_environment_recovers_service_without_claiming_cleanup() {
+    use adx_agent_core::{
+        activator::AliasRequest,
+        service_pool::{PoolQuery, PoolQueryKind},
+        session::{Admission, ReceiptPhase, ReceiptUpdateKind},
+    };
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(
+        adx_agent_core::unix_time_millis(),
+    ));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+    let platform = Arc::new(Platform::default());
+    let service = Activator::new(state.clone(), platform.clone());
+    let update = two_version_alias(&state, &service).await;
+    service.reconcile_service_pools().await.unwrap();
+    let old = first_member(&state, &update).await;
+    ready_member(&platform, &old.environment_id);
+    service.reconcile_service_pools().await.unwrap();
+    let input = call("lost", "one", Some(600));
+    let deadline = clock.load(Ordering::SeqCst) + 60_000;
+    let r = reserve(&state, &input, deadline).await;
+    state
+        .transition_receipt(&r, ReceiptUpdateKind::Forwarding, deadline)
+        .await
+        .unwrap();
+    platform.records.lock().unwrap().remove(&old.environment_id);
+    service.reconcile_service_pools().await.unwrap();
+    assert!(current_member(&state, &old.binding).await.fenced);
+    clock.fetch_add(16_000, Ordering::SeqCst);
+    let other = Activator::new(state.clone(), platform.clone());
+    for _ in 0..4 {
+        let (a, b) = tokio::join!(
+            service.reconcile_service_pools(),
+            other.reconcile_service_pools()
+        );
+        a.unwrap();
+        b.unwrap();
+        assert!(prod_pool(&state).await.committed_slots() <= 1);
+    }
+    let members = state
+        .observed_members(&prod_pool(&state).await)
+        .await
+        .unwrap();
+    assert_eq!(members.len(), 2);
+    let new = members
+        .iter()
+        .find(|m| m.environment_id != old.environment_id)
+        .unwrap();
+    ready_member(&platform, &new.environment_id);
+    other.reconcile_service_pools().await.unwrap();
+    let status = state
+        .query_service_pool(&PoolQuery {
+            scope: AliasRequest {
+                tenant: "tenant".into(),
+                template: "chat".into(),
+                alias: "prod".into(),
+            },
+            query: PoolQueryKind::Status,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status["serving_members"], 1);
+    assert_eq!(status["cleanup_pending"], 1);
+    assert_eq!(status["in_flight"], 0);
+    assert!(
+        matches!(state.try_admit_service(&input,deadline).await.unwrap(),
+        Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect && !saved.unsent)
+    );
+    let next = reserve(&state, &call("next", "one", None), deadline).await;
+    assert_eq!(next.mapping.environment_id, new.environment_id);
+    state
+        .complete_service_request(&input, &r.admission_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        current_member(&state, &new.binding).await.running_requests,
+        1
     );
 }

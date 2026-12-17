@@ -162,6 +162,10 @@ pub struct EnvironmentObservation {
     pub phase: EnvironmentPhase,
     pub ready: bool,
     pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub assignment_generation: Option<u64>,
+    #[serde(default)]
+    pub creation_generation: Option<u64>,
     pub message: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,40 +319,16 @@ pub trait Environment: Send + Sync {
         tenant: &str,
         id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError>;
-    /// Confirms a deletion committed for this exact runtime. False means no proof is available.
-    async fn confirm_runtime_deletion(
+    /// Stop only the observed assignment. An unconfirmed outcome must not authorize a different stop.
+    async fn stop(
         &self,
         _tenant: &str,
         _id: &str,
-        _runtime_id: &str,
-    ) -> Result<bool, EnvironmentError> {
-        Ok(false)
-    }
-    /// Confirm physical cleanup of a failed startup whose runtime ID was never observed.
-    async fn confirm_failed_creation_cleanup(
-        &self,
-        _tenant: &str,
-        _id: &str,
-        _creation_attempt: u64,
-    ) -> Result<bool, EnvironmentError> {
-        Ok(false)
-    }
-    /// Retain confirmation of this running runtime until its consumer releases it.
-    async fn retain_runtime_deletion(
-        &self,
-        _tenant: &str,
-        _id: &str,
-        _runtime_id: &str,
+        _generation: u64,
     ) -> Result<(), EnvironmentError> {
-        Ok(())
-    }
-    async fn release_runtime_deletion(
-        &self,
-        _tenant: &str,
-        _id: &str,
-        _runtime_id: &str,
-    ) -> Result<(), EnvironmentError> {
-        Ok(())
+        Err(EnvironmentError::Unsupported(
+            "conditional stop unavailable".into(),
+        ))
     }
     /// Deleted is returned only with backend confirmation/fencing; absence alone may race a late create.
     /// Explicit NotFound permits binding cleanup; authentication and transport failures must

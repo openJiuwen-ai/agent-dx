@@ -68,6 +68,17 @@ def _by_kind_name(docs):
 
 
 class AdxRunHelmChartTests(unittest.TestCase):
+    def test_session_store_requires_explicit_pool_configuration(self):
+        for args in ([], ["run.shared_pool.prometheus_allow_plaintext=false"]):
+            docs = _render_run(args)
+            config = next(json.loads(doc["data"]["agent.json"]) for doc in docs
+                          if doc["kind"] == "ConfigMap" and "agent.json" in doc["data"])
+            self.assertEqual("session_store" in config, bool(args))
+            if args:
+                discovery = config["activator"]["discovery"]
+                self.assertEqual(config["session_store"],
+                                 {k: v for k, v in discovery.items() if k != "refresh_seconds"})
+
     def test_shared_pool_prometheus_requires_explicit_plaintext(self):
         docs = _render_run([
             "core.internal_security=network",

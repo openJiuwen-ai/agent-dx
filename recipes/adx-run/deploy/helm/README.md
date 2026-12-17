@@ -63,6 +63,8 @@ helm template adx-run recipes/adx-run/deploy/helm -f recipes/adx-run/deploy/helm
 
 ## 共享别名
 
+默认只配置 Activator 发现。显式设置 `run.shared_pool: {}` 即可为入口生成 `session_store`，复用 Run 的 Redis 地址、凭据和命名空间。需要资源采样时可使用以下配置。
+
 ```yaml
 run:
   shared_pool:

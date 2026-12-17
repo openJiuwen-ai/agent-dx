@@ -2219,15 +2219,13 @@ impl Controller {
     }
 
     fn record_stopped_runtime(&mut self) {
-        let needs_volume_release = self
+        if self
             .record
             .spec
             .execution
             .mounts
             .iter()
-            .any(|mount| matches!(mount.source, adx_core::execution::MountSource::Volume(_)));
-        // A worker's Deleted commit already supplies the current runtime ID.
-        if (self.record.state != EnvironmentState::Deleting || needs_volume_release)
+            .any(|mount| matches!(mount.source, adx_core::execution::MountSource::Volume(_)))
             && !self.stopped_runtime_ids.contains(&self.record.runtime.id)
         {
             self.stopped_runtime_ids

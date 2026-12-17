@@ -82,19 +82,11 @@ impl AgentExtension {
             request
                 .headers_mut()
                 .remove(adx_agent_core::session::SESSION_TTL_HEADER);
-            if let Some(api) = &self.api {
-                let context = adx_agent_api::request::RequestContext::new(api.request_timeout);
-                let managed = api
-                    .managed
-                    .is_service_environment(&context, &tenant, id)
-                    .await
-                    .map_err(agent_response::session_error_response)?;
-                if managed {
-                    return Err(response_text(
-                        StatusCode::FORBIDDEN,
-                        "shared member requires Session access",
-                    ));
-                }
+            if adx_agent_store::is_pool_environment(id) {
+                return Err(response_text(
+                    StatusCode::FORBIDDEN,
+                    "shared member requires Session access",
+                ));
             }
             let port = access.port.ok_or_else(|| {
                 response_text(

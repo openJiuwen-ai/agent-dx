@@ -83,6 +83,8 @@ impl Environment for Backend {
             tenant: r.tenant.clone(),
             phase: EnvironmentPhase::Running,
             ready: true,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: Some(format!("{}-runtime", r.id)),
             message: None,
         };
@@ -1883,10 +1885,43 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
     assert_eq!(selected.template_version(), "2");
 }
 
+async fn offline_api(discovery: bool) -> Arc<AgentApi> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut settings = serde_json::json!({"token_env":"PATH","allow_plaintext":true});
+    if discovery {
+        settings["discovery"] =
+            serde_json::json!({"redis_url":format!("redis://{addr}"),"namespace":"test"});
+    } else {
+        settings["urls"] = serde_json::json!([format!("http://{addr}")]);
+    }
+    let config = serde_json::from_value(serde_json::json!({"activator":settings})).unwrap();
+    Arc::new(AgentApi::new(config).await.unwrap())
+}
+
 #[tokio::test]
 async fn instance_access_authenticates_without_activator_and_keeps_fixed_target() {
     let (gateway, _) = fixture().await;
-    let ext = AgentExtension::instance_only();
+    // Discovery needs its own initial sync, but no Session connection at startup.
+    assert!(!offline_api(true).await.ready());
+    let ext = AgentExtension::new(offline_api(false).await);
+    for path in ["/agent/http/chat", "/agent/ws/chat"] {
+        let member = "adx-pool-12345678-1234-1234-1234-123456789abc";
+        let mut builder = Request::builder()
+            .uri(format!(
+                "{path}?target=urn:adx:instance:{member}&port=18092"
+            ))
+            .header("x-adx-auth", "Bearer tenant");
+        if path.starts_with("/agent/ws") {
+            builder = builder.header("upgrade", "websocket");
+        }
+        let mut request = builder.body(()).unwrap();
+        let response = prepare_agent_data(&ext, &gateway, &mut request, IngressSecurity::Tls)
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
     for path in ["/agent/http/chat", "/agent/ws/chat"] {
         let builder = Request::builder()
             .uri(format!("{path}?target=urn:adx:instance:api&port=18092&q=1"))

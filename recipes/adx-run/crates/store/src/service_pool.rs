@@ -1,4 +1,4 @@
-//! Durable shared member identities and physical capacity reservations.
+//! Durable shared member identities and serving capacity reservations.
 use crate::{
     state::{binding_key, check, put},
     AgentState, Check, Error, Index, Key, PoolIntent, Result, Transaction,
@@ -8,6 +8,16 @@ use adx_agent_core::{
     EnvironmentRef, Scope, TemplateRef,
 };
 use serde::{Deserialize, Serialize};
+
+/// Run reserves this exact generated ID shape for shared bindings.
+pub fn is_pool_binding(id: &str) -> bool {
+    id.strip_prefix("pool-")
+        .is_some_and(|value| value.len() == 36 && uuid::Uuid::parse_str(value).is_ok())
+}
+
+pub fn is_pool_environment(id: &str) -> bool {
+    id.strip_prefix("adx-").is_some_and(is_pool_binding)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceMember {
@@ -23,12 +33,11 @@ pub struct ServiceMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_attempt: Option<u64>,
     #[serde(default)]
-    pub old_runtime_terminated: bool,
-    /// The original runtime stopped, though its Environment can still exist.
+    pub fenced: bool,
     #[serde(default)]
-    pub runtime_teardown_confirmed: bool,
+    pub assignment_generation: Option<u64>,
     #[serde(default)]
-    pub runtime_deletion_retained: bool,
+    pub creation_generation: Option<u64>,
     #[serde(default)]
     pub drain_started_unix_ms: Option<u64>,
     pub phase: ServiceMemberPhase,
@@ -52,13 +61,6 @@ pub enum ServiceMemberPhase {
     Deleting,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeFailureEvidence {
-    Unconfirmed,
-    RuntimeStopped,
-    EnvironmentDeleted,
-}
-
 impl ServiceMember {
     pub fn matches_binding(&self, binding: &AgentBinding) -> bool {
         self.generation == binding.generation
@@ -66,9 +68,7 @@ impl ServiceMember {
     }
 
     pub(crate) fn ready_for_admission(&self) -> bool {
-        self.phase == ServiceMemberPhase::Ready
-            && self.runtime_deletion_retained
-            && self.runtime_id.is_some()
+        self.phase == ServiceMemberPhase::Ready && !self.fenced && self.runtime_id.is_some()
     }
 
     pub(crate) fn free_slots(
@@ -88,36 +88,12 @@ impl ServiceMember {
         )
     }
 
-    pub fn old_runtime_stopped(&self) -> bool {
-        self.runtime_teardown_confirmed || self.old_runtime_terminated
-    }
-
-    /// A missing Environment observation can leave a failed runtime projected as Unknown.
-    pub fn failed_runtime_stopped(&self) -> bool {
-        matches!(
-            self.phase,
-            ServiceMemberPhase::Failed | ServiceMemberPhase::Unknown
-        ) && self.old_runtime_stopped()
-    }
-}
-
-/// Keeps the cleanup identity after another Activator has removed a pool member.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeDeletionRetention {
-    pub tenant: String,
-    pub template: String,
-    pub alias: String,
-    pub binding_id: String,
-    pub environment_id: String,
-    pub runtime_id: String,
-}
-
-impl RuntimeDeletionRetention {
-    fn key(&self) -> Result<Key> {
-        Key::new(
-            "service-runtime-retention",
-            &[&self.tenant, &self.template, &self.alias, &self.binding_id],
-        )
+    pub fn needs_replacement(&self) -> bool {
+        self.fenced
+            && !matches!(
+                self.phase,
+                ServiceMemberPhase::Draining | ServiceMemberPhase::Deleting
+            )
     }
 }
 
@@ -129,11 +105,6 @@ fn environment_owner_key(tenant: &str, environment: &str) -> Result<Key> {
     Key::new("service-member-environment", &[tenant, environment])
 }
 
-fn binding_owner_key(scope: &Scope) -> Result<Key> {
-    scope.validate().map_err(Error::Invalid)?;
-    crate::state::binding_record_key("service-member-binding", scope)
-}
-
 #[derive(Serialize, Deserialize)]
 struct MemberOwner {
     scope: Scope,
@@ -141,49 +112,6 @@ struct MemberOwner {
 }
 
 impl AgentState {
-    /// Write the cleanup identity before requesting retention from Platform.
-    pub async fn track_service_runtime_deletion(
-        &self,
-        saved: &ServiceMember,
-        runtime_id: &str,
-    ) -> Result<bool> {
-        let member_key = saved.key()?;
-        let Some((member_record, member)) = self.load::<ServiceMember>(&member_key).await? else {
-            return Ok(false);
-        };
-        if member.generation != saved.generation
-            || member.phase == ServiceMemberPhase::Deleting
-            || member.runtime_id.as_deref() != Some(runtime_id)
-            || member.old_runtime_stopped()
-        {
-            return Ok(false);
-        }
-        let proof = RuntimeDeletionRetention {
-            tenant: member.binding.tenant,
-            template: member.binding.template,
-            alias: member.alias,
-            binding_id: member.binding.binding_id,
-            environment_id: member.environment_id,
-            runtime_id: runtime_id.to_owned(),
-        };
-        let key = proof.key()?;
-        if let Some(record) = self.store.get(&key).await? {
-            return Ok(record.decode::<RuntimeDeletionRetention>()? == proof);
-        }
-        self.store
-            .commit(&Transaction::new(
-                vec![
-                    check(&member_key, &member_record),
-                    Check {
-                        key: key.clone(),
-                        expected: None,
-                    },
-                ],
-                vec![put(&key, &proof)?],
-            )?)
-            .await
-    }
-
     async fn page<T: serde::de::DeserializeOwned>(
         &self,
         index: Index,
@@ -196,54 +124,6 @@ impl AgentState {
             .into_iter()
             .map(|(cursor, record)| Ok((cursor, record.decode()?)))
             .collect()
-    }
-
-    pub async fn service_runtime_retentions(
-        &self,
-        alias: &AliasConfig,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(String, RuntimeDeletionRetention)>> {
-        self.page(
-            Index::service_runtime_retentions(&alias.tenant, &alias.template, &alias.alias),
-            after,
-            limit,
-        )
-        .await
-    }
-
-    pub async fn service_runtime_retention_releasable(
-        &self,
-        proof: &RuntimeDeletionRetention,
-    ) -> Result<bool> {
-        let key = member_key(
-            &proof.tenant,
-            &proof.template,
-            &proof.alias,
-            &proof.binding_id,
-        )?;
-        Ok(self.store.get(&key).await?.is_none())
-    }
-
-    pub async fn finish_service_runtime_retention(
-        &self,
-        proof: &RuntimeDeletionRetention,
-    ) -> Result<()> {
-        let key = proof.key()?;
-        let Some(record) = self.store.get(&key).await? else {
-            return Ok(());
-        };
-        if record.decode::<RuntimeDeletionRetention>()? != *proof {
-            return Err(Error::Conflict("runtime retention identity changed".into()));
-        }
-        self.store
-            .commit(&Transaction::with_deletes(
-                vec![check(&key, &record)],
-                vec![],
-                vec![key],
-            )?)
-            .await?;
-        Ok(())
     }
 
     pub async fn service_pools(
@@ -290,8 +170,10 @@ impl AgentState {
     }
 
     pub async fn service_member_by_binding(&self, scope: &Scope) -> Result<Option<ServiceMember>> {
-        self.service_member_from_owner(&binding_owner_key(scope)?)
-            .await
+        Ok(self
+            .service_member_by_environment(&scope.tenant, &format!("adx-{}", scope.binding_id))
+            .await?
+            .filter(|member| &member.binding == scope))
     }
 
     pub async fn service_member_by_environment(
@@ -330,6 +212,18 @@ impl AgentState {
         phase: ServiceMemberPhase,
         runtime_id: Option<&str>,
     ) -> Result<()> {
+        self.observe_assignment(saved, phase, runtime_id, None, None)
+            .await
+    }
+
+    pub async fn observe_assignment(
+        &self,
+        saved: &ServiceMember,
+        phase: ServiceMemberPhase,
+        runtime_id: Option<&str>,
+        generation: Option<u64>,
+        creation: Option<u64>,
+    ) -> Result<()> {
         let ready = matches!(
             phase,
             ServiceMemberPhase::Ready | ServiceMemberPhase::Draining
@@ -348,11 +242,13 @@ impl AgentState {
             if member.generation != saved.generation
                 || member.phase != saved.phase
                 || member.runtime_id != saved.runtime_id
-                || (member.old_runtime_stopped() && ready)
+                || member.fenced
+                || member.phase == ServiceMemberPhase::Deleting
                 || (member.phase == phase
                     && member.runtime_id.as_deref() == runtime_id
                     && member.draining_ready == draining_ready
-                    && (!ready || member.runtime_deletion_retained))
+                    && generation.is_none_or(|g| member.assignment_generation == Some(g))
+                    && creation.is_none_or(|g| member.creation_generation == Some(g)))
             {
                 return Ok(());
             }
@@ -382,7 +278,8 @@ impl AgentState {
             member.phase = phase;
             member.draining_ready = draining_ready;
             member.runtime_id = runtime_id.map(str::to_owned);
-            member.runtime_deletion_retained |= ready;
+            member.assignment_generation = member.assignment_generation.or(generation);
+            member.creation_generation = member.creation_generation.or(creation);
             writes.push(put(&key, &member)?);
             if self
                 .store
@@ -487,7 +384,7 @@ impl AgentState {
                 .checked_sub(*count)
                 .ok_or_else(|| Error::Corrupt("service drain count exceeds allocation".into()))?;
             if drain {
-                if serving <= target && !member.failed_runtime_stopped() {
+                if serving <= target && !member.fenced {
                     return Ok(Some(member));
                 }
                 member.draining_ready = member.ready_for_admission();
@@ -552,9 +449,26 @@ impl AgentState {
             member.phase = ServiceMemberPhase::Deleting;
             member.draining_ready = false;
             binding.phase = BindingPhase::Deleting;
+            // All forwarding has drained. Cleanup retries must not reserve a serving slot.
+            let pool_key = member.pool_key()?;
+            let (pool_record, mut pool) = self
+                .load::<PoolIntent>(&pool_key)
+                .await?
+                .ok_or_else(|| Error::Corrupt("service pool missing".into()))?;
+            let version = member.binding.template_ref.name();
+            release_slot(&mut pool.allocated_by_version, version)?;
+            release_slot(&mut pool.draining_by_version, version)?;
             let tx = Transaction::new(
-                vec![check(&key, &record), check(&binding_key, &binding_record)],
-                vec![put(&key, &member)?, put(&binding_key, &binding)?],
+                vec![
+                    check(&key, &record),
+                    check(&binding_key, &binding_record),
+                    check(&pool_key, &pool_record),
+                ],
+                vec![
+                    put(&key, &member)?,
+                    put(&binding_key, &binding)?,
+                    put(&pool_key, &pool)?,
+                ],
             )?;
             if self.store.commit(&tx).await? {
                 return Ok(Some((binding, member)));
@@ -563,13 +477,11 @@ impl AgentState {
         Err(Error::Conflict("service member deletion contention".into()))
     }
 
-    /// Release a physical reservation after deletion has been confirmed.
+    /// Drop cleanup metadata. The serving slot was already returned at isolation.
     pub async fn finish_service_member_delete(&self, saved: &ServiceMember) -> Result<()> {
         let key = saved.key()?;
-        let pool_key = saved.pool_key()?;
         let keys = [
             binding_key(&saved.binding)?,
-            binding_owner_key(&saved.binding)?,
             environment_owner_key(&saved.binding.tenant, &saved.environment_id)?,
         ];
         for _ in 0..limits::CAS_ATTEMPTS {
@@ -582,14 +494,7 @@ impl AgentState {
                     "service member deletion identity changed".into(),
                 ));
             }
-            let (pool_record, mut pool) = self
-                .load::<PoolIntent>(&pool_key)
-                .await?
-                .ok_or_else(|| Error::Corrupt("service pool missing".into()))?;
-            let version = member.binding.template_ref.name();
-            release_slot(&mut pool.allocated_by_version, version)?;
-            release_slot(&mut pool.draining_by_version, version)?;
-            let mut checks = vec![check(&key, &record), check(&pool_key, &pool_record)];
+            let mut checks = vec![check(&key, &record)];
             for key in &keys {
                 let record = self.store.get(key).await?.ok_or_else(|| {
                     Error::Conflict("service member deletion associations changed".into())
@@ -598,18 +503,15 @@ impl AgentState {
             }
             let mut deletes = keys.to_vec();
             deletes.push(key.clone());
-            let tx = Transaction::with_deletes(checks, vec![put(&pool_key, &pool)?], deletes)?
-                .index_binding(&member.binding, None, false)?;
+            let tx = Transaction::with_deletes(checks, vec![], deletes)?;
             if self.store.commit(&tx).await? {
                 return Ok(());
             }
         }
-        Err(Error::Conflict(
-            "service physical capacity contention".into(),
-        ))
+        Err(Error::Conflict("service cleanup contention".into()))
     }
 
-    /// Reserve one physical slot and save its fixed execution identities before creating it.
+    /// Reserve one service slot and save its fixed execution identities before creating it.
     /// Concurrent controllers contend on the pool record, including for different versions.
     pub async fn reserve_service_member(
         &self,
@@ -661,9 +563,9 @@ impl AgentState {
             runtime_id: None,
             draining_ready: false,
             creation_attempt: None,
-            old_runtime_terminated: false,
-            runtime_teardown_confirmed: false,
-            runtime_deletion_retained: false,
+            fenced: false,
+            assignment_generation: None,
+            creation_generation: None,
             drain_started_unix_ms: None,
             phase: ServiceMemberPhase::Starting,
             running_requests: 0,
@@ -692,7 +594,6 @@ impl AgentState {
         let records = [
             put(&key, &member)?,
             put(&binding_key(&scope)?, &binding)?,
-            put(&binding_owner_key(&scope)?, &owner)?,
             put(
                 &environment_owner_key(&alias.tenant, &environment_id)?,
                 &owner,
@@ -738,7 +639,7 @@ impl AgentState {
                 }
                 checks.push(qcheck);
             }
-            if pool.physical_members() >= u64::from(pool.policy.max_replicas)
+            if pool.committed_slots() >= u64::from(pool.policy.max_replicas)
                 || pool.active_members(version)
                     >= pool.target_by_version.get(version).copied().unwrap_or(0)
             {
@@ -751,7 +652,7 @@ impl AgentState {
             }));
             let mut writes = vec![put(&pool_key, &pool)?];
             writes.extend(records.iter().cloned());
-            let tx = Transaction::new(checks, writes)?.index_binding(&scope, None, true)?;
+            let tx = Transaction::new(checks, writes)?;
             match self.store.commit(&tx).await {
                 Ok(true) => return Ok(Some(member)),
                 Ok(false) => {

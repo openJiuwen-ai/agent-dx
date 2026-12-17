@@ -54,6 +54,8 @@ impl AgentState {
         let value = match &request.query {
             PoolQueryKind::Status => {
                 let mut states = BTreeMap::<String, BTreeMap<ServiceMemberPhase, u32>>::new();
+                let mut serving = 0u64;
+                let mut cleanup = 0u64;
                 let mut sessions = 0_u64;
                 let mut in_flight = 0_u64;
                 for member in self.observed_members(&pool).await? {
@@ -63,6 +65,8 @@ impl AgentState {
                         .or_default()
                         .entry(member.phase)
                         .or_default() += 1;
+                    serving += u64::from(member.ready_for_admission() || member.draining_ready);
+                    cleanup += u64::from(member.phase == ServiceMemberPhase::Deleting);
                     sessions += u64::from(member.sessions);
                     in_flight += u64::from(member.running_requests);
                 }
@@ -79,7 +83,7 @@ impl AgentState {
                         (version, target.saturating_sub(ready))
                     })
                     .collect();
-                json!({ "pool": pool, "physical_members": pool.physical_members(), "states": states,
+                json!({ "pool": pool, "committed_slots": pool.committed_slots(), "serving_members": serving, "cleanup_pending":cleanup, "states": states,
                     "ready_shortfall": missing, "sessions": sessions, "in_flight": in_flight, "waiting_sessions":unbound,"pinned_waiters":pinned })
             }
             PoolQueryKind::Members {
@@ -108,7 +112,7 @@ impl AgentState {
                     if operation.status == "accepted" {
                         let status = match &saved.input.action {
                             _ if operation.revision != pool.scale_revision => "superseded",
-                            PoolAction::Retire if pool.physical_members() == 0 => "complete",
+                            PoolAction::Retire if pool.committed_slots() == 0 => "complete",
                             PoolAction::Scale { .. }
                                 if self.service_targets_ready(&pool).await? =>
                             {
@@ -154,11 +158,14 @@ impl AgentState {
             .copied()
             .map(u64::from)
             .sum();
-        if pool.physical_members() != expected {
+        if pool.committed_slots() != expected {
             return Ok(false);
         }
         let mut remaining = pool.target_by_version.clone();
         for m in self.observed_members(pool).await? {
+            if m.phase == ServiceMemberPhase::Deleting {
+                continue;
+            }
             if !m.ready_for_admission() {
                 return Ok(false);
             }

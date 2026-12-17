@@ -8,8 +8,7 @@ use adx_agent_core::{
     Protocol, TemplateDraft,
 };
 use adx_agent_store::{
-    AgentState, MemoryRepository, PoolIntent, Repository, RuntimeFailureEvidence, ServiceMember,
-    ServiceMemberPhase,
+    AgentState, MemoryRepository, PoolIntent, Repository, ServiceMember, ServiceMemberPhase,
 };
 use serde_json::json;
 use std::sync::{
@@ -529,7 +528,39 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
 }
 
 #[tokio::test]
-async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
+async fn renewed_forwarding_survives_old_cutoff_and_unknown_end_releases_once() {
+    use adx_agent_core::session::{ReceiptPhase, ReceiptUpdateKind as Update};
+    let (a, time) = timed_pool(1000).await;
+    let req = request("tenant", "prod", "active", "one", Some(0));
+    let receipt = reserve(&a, &req, 200_000).await;
+    let member = member_for(&a, &receipt).await;
+    a.transition_receipt(&receipt, Update::Forwarding, 200_000)
+        .await
+        .unwrap();
+    time.store(10_000, Ordering::SeqCst);
+    a.transition_receipt(&receipt, Update::Renew, 200_000)
+        .await
+        .unwrap();
+    time.store(20_000, Ordering::SeqCst);
+    a.sweep_service_activity(&member).await.unwrap();
+    assert_eq!(member_for(&a, &receipt).await.running_requests, 1);
+    a.fence_service_member(&member).await.unwrap();
+    assert!(a
+        .transition_receipt(&receipt, Update::Renew, 200_000)
+        .await
+        .is_err());
+    for kind in [Update::Suspect, Update::Suspect, Update::Complete] {
+        a.transition_receipt(&receipt, kind, 200_000).await.unwrap();
+    }
+    assert_eq!(member_for(&a, &receipt).await.running_requests, 0);
+    assert!(a.session(&req.scope).await.unwrap().is_none());
+    assert!(
+        matches!(a.try_admit_service(&req,200_000).await.unwrap(), Admission::Duplicate(saved) if saved.phase==ReceiptPhase::Suspect)
+    );
+}
+
+#[tokio::test]
+async fn expired_forwarding_releases_capacity_once_without_replay() {
     use adx_agent_core::session::ReceiptUpdateKind;
     let (a, time) = timed_pool(1000).await;
     let one = request("tenant", "prod", "reserve", "one", Some(0));
@@ -543,14 +574,21 @@ async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
     time.store(20_000, Ordering::SeqCst);
     a.sweep_service_activity(&member).await.unwrap();
     assert!(a.session(&one.scope).await.unwrap().is_none());
-    assert_eq!(saved_session(&a, &two).await.in_flight, 1);
+    assert!(a.session(&two.scope).await.unwrap().is_none());
+    assert_eq!(member_for(&a, &second).await.running_requests, 0);
+    a.sweep_service_activity(&member).await.unwrap();
+    complete(&a, &two, &second).await;
+    assert!(matches!(
+        a.try_admit_service(&two, 200_000).await.unwrap(),
+        Admission::Duplicate(saved) if !saved.unsent && saved.phase == adx_agent_core::session::ReceiptPhase::Suspect
+    ));
     for receipt in [&first, &second] {
         assert!(a
             .transition_receipt(receipt, ReceiptUpdateKind::Forwarding, 200_000)
             .await
             .is_err());
     }
-    assert_eq!(member_for(&a, &second).await.running_requests, 1);
+    assert_eq!(member_for(&a, &second).await.running_requests, 0);
 }
 
 #[tokio::test]
@@ -647,7 +685,7 @@ async fn waiting_sessions_are_live_deduplicated_scoped_and_never_count_pinned_tr
     assert_eq!(state.waiting_counts(&pool).await.unwrap(), (0, 0));
 }
 #[tokio::test]
-async fn failover_requires_confirmed_stop_and_settlement() {
+async fn failover_requires_isolation_and_settlement() {
     let (a, _) = timed_pool(1000).await;
     let deadline = 10_000;
     let one = request("tenant", "prod", "s", "one", Some(120));
@@ -665,7 +703,7 @@ async fn failover_requires_confirmed_stop_and_settlement() {
     mark_ready(&a, &other, "runtime2").await;
     let next = request("tenant", "prod", "s", "next", Some(120));
 
-    a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::Unconfirmed)
+    a.observe_service_member(&old, ServiceMemberPhase::Unknown, old.runtime_id.as_deref())
         .await
         .unwrap();
     assert!(matches!(
@@ -686,9 +724,7 @@ async fn failover_requires_confirmed_stop_and_settlement() {
     mark_ready(&a, &member_for(&a, &first).await, "runtime").await;
     let second = reserve(&a, &next, deadline).await;
     assert_eq!(second.mapping, first.mapping);
-    a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::RuntimeStopped)
-        .await
-        .unwrap();
+    a.fence_service_member(&old).await.unwrap();
     let fresh = request("tenant", "prod", "s", "fresh", None);
     assert!(matches!(
         a.try_admit_service(&fresh, deadline).await.unwrap(),
@@ -770,7 +806,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     assert!(a.plan_service_capacity(&get().await).await.unwrap());
     let drained = get().await;
     assert_eq!(drained.target_by_version["1"], 0);
-    assert_eq!(drained.physical_members(), 3);
+    assert_eq!(drained.committed_slots(), 3);
     assert_eq!(drained.draining_by_version["1"], 3);
 }
 
@@ -787,9 +823,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
         a.try_admit_service(&r, deadline).await.unwrap(),
         Admission::Duplicate(_)
     ));
-    a.mark_service_runtime_failed(&m, RuntimeFailureEvidence::RuntimeStopped)
-        .await
-        .unwrap();
+    a.fence_service_member(&m).await.unwrap();
     let m = a
         .service_member_by_binding(&m.binding)
         .await
@@ -846,14 +880,14 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
         if time == 10000 {
             clock.store(10100, Ordering::SeqCst);
             assert!(a.plan_service_capacity(&get().await).await.unwrap());
-            assert_eq!(get().await.physical_members(), 2);
+            assert_eq!(get().await.committed_slots(), 2);
         }
     }
     clock.store(10299, Ordering::SeqCst);
     assert!(!a.plan_service_capacity(&get().await).await.unwrap());
     clock.store(10300, Ordering::SeqCst);
     assert!(a.plan_service_capacity(&get().await).await.unwrap());
-    assert_eq!(get().await.physical_members(), 4);
+    assert_eq!(get().await.committed_slots(), 4);
     assert!(!a.plan_service_capacity(&get().await).await.unwrap());
     for n in 4..9 {
         assert!(a.cancel_wait(&input(n)).await.unwrap());
@@ -861,7 +895,7 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
     clock.store(10400, Ordering::SeqCst);
     assert!(a.plan_service_capacity(&get().await).await.unwrap());
     let state = get().await;
-    assert_eq!(state.physical_members(), 2);
+    assert_eq!(state.committed_slots(), 2);
     assert_eq!(state.control.pending_creates["1"].len(), 1);
     assert_eq!(state.target_by_version["1"], 2);
 }
@@ -880,7 +914,7 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
     }
     state.plan_service_capacity(&get().await).await.unwrap();
     let p = get().await;
-    assert_eq!(p.physical_members(), 130);
+    assert_eq!(p.committed_slots(), 130);
     assert_eq!(p.control.capacity["1"].pending, 129);
 }
 
@@ -913,7 +947,7 @@ async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts
     state.plan_service_capacity(&get().await).await.unwrap();
     let pool = get().await;
     assert_eq!(pool.control.capacity["1"].queued, 1);
-    assert_eq!(pool.physical_members(), 5);
+    assert_eq!(pool.committed_slots(), 5);
 }
 
 #[tokio::test]
@@ -1059,18 +1093,19 @@ async fn full_pool_cutover(state: &AgentState, planner: &AgentState, plan_first:
     planner.plan_service_capacity(&get().await).await.unwrap();
     let planned = get().await;
     assert_eq!(planned.target_by_version, [("2".into(), 1)].into());
-    assert_eq!(planned.physical_members(), 1);
+    assert_eq!(planned.committed_slots(), 1);
     let (_, deleting) = state
         .begin_service_member_delete(&draining)
         .await
         .unwrap()
         .unwrap();
-    assert!(allocate(planner, &alias, "2").await.is_none());
+    assert_eq!(get().await.committed_slots(), 0);
+    let new = allocate(planner, &alias, "2").await.unwrap();
     state.finish_service_member_delete(&deleting).await.unwrap();
     assert!(allocate(planner, &alias, "1").await.is_none());
-    let new = allocate(planner, &alias, "2").await.unwrap();
+    assert!(allocate(planner, &alias, "2").await.is_none());
     mark_ready(state, &new, "new-runtime").await;
-    assert_eq!(get().await.physical_members(), 1);
+    assert_eq!(get().await.committed_slots(), 1);
 }
 
 #[tokio::test]
@@ -1107,10 +1142,7 @@ async fn stopped_with_waiter(
             .unwrap(),
         Admission::Full { .. }
     ));
-    controller
-        .mark_service_runtime_failed(&old, RuntimeFailureEvidence::RuntimeStopped)
-        .await
-        .unwrap();
+    controller.fence_service_member(&old).await.unwrap();
     let stopped = controller
         .set_service_member_draining(&old, true)
         .await
@@ -1220,7 +1252,7 @@ async fn slow_start_history_allows_one_cold_start_without_extending_the_wait() {
             }
         }
     }
-    assert_eq!(get().await.physical_members(), 0);
+    assert_eq!(get().await.committed_slots(), 0);
     assert_eq!(
         get().await.control.startup_ms["1"],
         [0, 3000, 3000, 3000, 3000]
@@ -1237,7 +1269,7 @@ async fn slow_start_history_allows_one_cold_start_without_extending_the_wait() {
     clock.fetch_add(100, Ordering::SeqCst);
     for _ in 0..2 {
         state.plan_service_capacity(&get().await).await.unwrap();
-        assert_eq!(get().await.physical_members(), 1);
+        assert_eq!(get().await.committed_slots(), 1);
     }
     let first = allocate(&state, &alias, "1").await.unwrap();
     assert!(state
@@ -1245,7 +1277,7 @@ async fn slow_start_history_allows_one_cold_start_without_extending_the_wait() {
         .await
         .unwrap());
     state.plan_service_capacity(&get().await).await.unwrap();
-    assert_eq!(get().await.physical_members(), 1);
+    assert_eq!(get().await.committed_slots(), 1);
     clock.store(until, Ordering::SeqCst);
     assert!(matches!(
         state.try_admit_service(&input("first"), until).await.unwrap(),
