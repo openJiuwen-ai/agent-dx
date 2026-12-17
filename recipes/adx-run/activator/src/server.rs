@@ -221,7 +221,7 @@ async fn pool_settings(
 
 async fn query_service_pool(
     Extension(activator): Extension<Arc<Activator>>,
-    Json(query): Json<adx_agent_core::service_pool::PoolQuery>,
+    Json(query): Json<AliasRequest>,
 ) -> Response {
     reply(
         activator
