@@ -26,7 +26,6 @@ enum Operation {
     Get,
     Create(u64),
     Delete,
-    Stop(u64),
 }
 
 impl HttpEnvironment {
@@ -299,13 +298,11 @@ impl HttpEnvironment {
         let (method, creation_attempt) = match op {
             Operation::Get => (Method::GET, 0),
             Operation::Create(attempt) => (Method::POST, attempt),
-            Operation::Stop(_) => (Method::POST, 0),
             Operation::Delete => (Method::DELETE, 0),
         };
         let read = matches!(op, Operation::Get);
         let create = matches!(op, Operation::Create(_));
         let delete = matches!(op, Operation::Delete);
-        let stop = matches!(op, Operation::Stop(_));
         let mut url = self
             .base
             .join(if read {
@@ -320,11 +317,6 @@ impl HttpEnvironment {
             url.path_segments_mut()
                 .map_err(|_| EnvironmentError::Invalid("invalid API Server URL".into()))?
                 .push(id);
-            if stop {
-                url.path_segments_mut()
-                    .map_err(|_| EnvironmentError::Invalid("invalid API Server URL".into()))?
-                    .push("stop");
-            }
         }
         let remaining = remaining_time(capped_deadline(deadline, self.timeout));
         if remaining.is_zero() {
@@ -341,13 +333,12 @@ impl HttpEnvironment {
         })?;
         let mut request = builder.timeout(remaining);
         if !read {
-            let action = if stop { "stop" } else { "delete" };
             request = request.header(
                 "x-request-id",
                 if create {
                     environment_request::creation_operation_id(tenant, id, creation_attempt)?
                 } else {
-                    environment_request::operation_id(action, tenant, id)?
+                    environment_request::operation_id("delete", tenant, id)?
                 },
             );
         }
@@ -392,10 +383,10 @@ impl HttpEnvironment {
                 if let Ok(value) = serde_json::from_slice::<Value>(&body) {
                     let request_id =
                         environment_request::creation_operation_id(tenant, id, creation_attempt)?;
-                    if environment_request::terminal_creation(&value, id, &request_id) {
-                        return Err(EnvironmentError::Conflict(
-                            adx_error::CREATE_TERMINAL_MESSAGE.into(),
-                        ));
+                    if let Some(error) =
+                        environment_request::creation_conflict(&value, id, &request_id)
+                    {
+                        return Err(error);
                     }
                 }
             }
@@ -436,20 +427,10 @@ impl HttpEnvironment {
             return Err(uncertain());
         }
         let data = value.get("data").ok_or_else(uncertain)?;
-        if create || stop {
+        if create {
             let encoded = data.as_str().ok_or_else(uncertain)?;
             let decoded = STANDARD.decode(encoded).map_err(|_| uncertain())?;
             let result: Value = serde_json::from_slice(&decoded).map_err(|_| uncertain())?;
-            if let Operation::Stop(generation) = op {
-                if result["environmentId"] != id
-                    || result["generation"] != generation
-                    || result["requestId"] != environment_request::operation_id("stop", tenant, id)?
-                    || result["state"] != "deleted"
-                    || result["resourcesHeld"] != false
-                {
-                    return Err(uncertain());
-                }
-            }
             Ok(Some(result))
         } else if data.is_null() {
             // API Server returns success only after deletion confirmation is published.
@@ -764,22 +745,6 @@ impl Environment for HttpEnvironment {
                 EnvironmentError::Unavailable("invalid API Server instance response".into())
             })?;
         environment_request::observed(tenant, id, &rows[0]).map(Some)
-    }
-    async fn stop(&self, tenant: &str, id: &str, generation: u64) -> Result<(), EnvironmentError> {
-        if generation == 0 {
-            return Err(EnvironmentError::Invalid(
-                "invalid assignment generation".into(),
-            ));
-        }
-        self.request(
-            Operation::Stop(generation),
-            tenant,
-            id,
-            Some(json!({"generation":generation})),
-            None,
-        )
-        .await?;
-        Ok(())
     }
     async fn delete(
         &self,
