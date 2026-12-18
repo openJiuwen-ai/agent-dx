@@ -2141,12 +2141,12 @@ async fn two_ingresses_admit_distinct_sessions_under_load() {
         .map(|i| {
             let (gateway, extension) = ingresses[i % 2].clone();
             tokio::spawn(async move {
-                let mut request = Request::get(format!(
-                    "/agent/http/echo?target=urn:adx:template:chat:stable&sessionId=s-{i}"
-                ))
-                .header("x-adx-auth", "Bearer tenant")
-                .body(())
-                .unwrap();
+                let mut request =
+                    Request::get("/agent/http/echo?target=urn:adx:template:chat:stable")
+                        .header("x-adx-session", format!("s-{i}"))
+                        .header("x-adx-auth", "Bearer tenant")
+                        .body(())
+                        .unwrap();
                 let start = Instant::now();
                 prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
                     .await
@@ -2200,10 +2200,11 @@ async fn shared_alias_uses_session_only_when_requested() {
         .unwrap()
         .remove(0)
         .1;
-    let client = remote_control(adx_activator::Activator::new(state.clone(), backend)).await;
+    let client =
+        Arc::new(remote_control(adx_activator::Activator::new(state.clone(), backend)).await);
     let extension = AgentExtension::new(Arc::new(AgentApi {
         managed: Arc::new(
-            adx_agent_api::managed::ManagedService::new(Arc::new(client))
+            adx_agent_api::managed::ManagedService::new(client.clone())
                 .with_sessions(state.clone()),
         ),
         request_timeout: std::time::Duration::from_secs(3),
@@ -2211,8 +2212,9 @@ async fn shared_alias_uses_session_only_when_requested() {
 
     for (protocol, ttl, session) in [("http", None, "S1"), ("ws", Some("120"), "S2")] {
         let mut builder = Request::get(format!(
-            "/agent/{protocol}/echo?target=urn:adx:template:chat:stable&sessionId={session}"
+            "/agent/{protocol}/echo?target=urn:adx:template:chat:stable&sessionId=a%2fb&v=1&sessionId=b+"
         ))
+        .header("x-adx-session", session)
         .header("x-adx-auth", "Bearer tenant");
         if protocol == "ws" {
             builder = builder
@@ -2230,6 +2232,11 @@ async fn shared_alias_uses_session_only_when_requested() {
             .extensions()
             .get::<crate::session_access::PreparedSession>()
             .is_some());
+        assert_eq!(
+            request.uri().query(),
+            Some("sessionId=a%2fb&v=1&sessionId=b+")
+        );
+        assert!(!request.headers().contains_key("x-adx-session"));
         let saved = state
             .session(&SessionScope {
                 tenant: "tenant".into(),
@@ -2247,21 +2254,26 @@ async fn shared_alias_uses_session_only_when_requested() {
         );
     }
 
-    let mut ordinary =
-        Request::get("/agent/http/echo?target=urn:adx:template:chat:legacy&sessionId=business")
-            .header("x-adx-auth", "Bearer tenant")
-            .header("x-adx-session-ttl-seconds", "invalid")
-            .body(())
+    let ordinary_only = AgentExtension::new(Arc::new(AgentApi {
+        managed: Arc::new(adx_agent_api::managed::ManagedService::new(client)),
+        request_timeout: std::time::Duration::from_secs(3),
+    }));
+    for ext in [&extension, &ordinary_only] {
+        let mut ordinary =
+            Request::get("/agent/http/echo?target=urn:adx:template:chat:legacy&sessionId=business")
+                .header("x-adx-auth", "Bearer tenant")
+                .header("x-adx-session-ttl-seconds", "invalid")
+                .body(())
+                .unwrap();
+        prepare_agent_data(ext, &gateway, &mut ordinary, IngressSecurity::Tls)
+            .await
             .unwrap();
-    prepare_agent_data(&extension, &gateway, &mut ordinary, IngressSecurity::Tls)
-        .await
-        .unwrap();
-    assert_eq!(ordinary.uri().query(), Some("sessionId=business"));
-    assert!(ordinary
-        .extensions()
-        .get::<crate::agent_access::BindingNotice>()
-        .is_some());
-
+        assert_eq!(ordinary.uri().query(), Some("sessionId=business"));
+        assert!(ordinary
+            .extensions()
+            .get::<crate::agent_access::BindingNotice>()
+            .is_some());
+    }
     for (reference, id) in [
         ("stable", None),
         ("stable", Some("pool-business")),

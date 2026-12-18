@@ -205,44 +205,43 @@ impl AgentState {
                 session_check,
                 queue_check,
             ];
-            let pinned = existing
-                .map(|s| s.mapping.member_id.as_str())
-                .or(request.member_id.as_deref());
-            let directed = if let Some(id) = pinned {
-                let k = member_key(&scope.tenant, &scope.template, &scope.alias, id)?;
-                let Some((row, member)) = self.load::<ServiceMember>(&k).await? else {
-                    return if request.member_id.is_some() {
-                        Err(Error::Invalid("member does not belong to this pool".into()))
-                    } else {
-                        Ok(Admission::WaitingForReplacement)
-                    };
-                };
-                if let Some((record, session)) = &stored {
-                    if member.can_release(session) {
+            let requested = request.member_id.as_deref();
+            let pinned = existing.map(|s| s.mapping.member_id.as_str()).or(requested);
+            let directed = if let Some((record, session)) = &stored {
+                let k = mapped_member_key(scope, &session.mapping)?;
+                match self.load::<ServiceMember>(&k).await? {
+                    Some((_, member)) if member.can_release(session) => {
                         self.release_idle_session(&session_key, record, session, now)
                             .await?;
                         continue;
                     }
-                    if !member.can_route(&session.mapping) {
-                        return Ok(Admission::WaitingForReplacement);
+                    Some((row, member)) if member.can_route(&session.mapping) => {
+                        Some((k, row, member))
                     }
-                    if request
-                        .member_id
-                        .as_deref()
-                        .is_some_and(|requested| requested != id)
-                    {
-                        return Err(Error::Conflict(
-                            "requested member differs from Session affinity".into(),
-                        ));
-                    }
+                    _ => None,
                 }
-                if request.member_id.is_some() && !member.ready_for_admission() {
-                    return Err(Error::Unavailable("requested member unavailable".into()));
-                }
+            } else if let Some(id) = requested {
+                let k = member_key(&scope.tenant, &scope.template, &scope.alias, id)?;
+                let Some((row, member)) = self.load::<ServiceMember>(&k).await? else {
+                    return Err(Error::Invalid("member does not belong to this pool".into()));
+                };
                 Some((k, row, member))
             } else {
                 None
             };
+            if let Some(id) = requested {
+                if pinned != Some(id) {
+                    return Err(Error::Conflict(
+                        "requested member differs from Session affinity".into(),
+                    ));
+                }
+                if !directed
+                    .as_ref()
+                    .is_some_and(|(_, _, m)| m.ready_for_admission())
+                {
+                    return Err(Error::Unavailable("requested member unavailable".into()));
+                }
+            }
             let version = match (&directed, existing) {
                 (Some((_, _, member)), _) if request.member_id.is_some() => {
                     member.binding.template_ref.name()
@@ -271,7 +270,8 @@ impl AgentState {
                 });
                 (!blocked && m.running_requests < pool.policy.target_concurrency)
                     .then_some((k, row, m))
-            } else if earlier.iter().any(|w| w.pinned.is_none()) {
+            } else if pinned.is_some() || earlier.iter().any(|w| w.pinned.is_none()) {
+                // An unavailable member keeps its waiters pinned until the mapping is released.
                 None
             } else {
                 self.new_session_candidate(scope, &version, &pool, earlier, scan)
