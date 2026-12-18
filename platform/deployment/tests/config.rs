@@ -1230,6 +1230,67 @@ fn common_oci_environment_is_rendered_to_node_and_api() {
 }
 
 #[test]
+fn network_services_reject_enabled_https_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let mut deployment = test_deployment(root.path());
+    let api = &mut deployment.services[0];
+    api.role = Role::ApiServer;
+    api.config = json!({
+        "internal_security": "network", "loopback_http": true,
+        "workspace_affinity": {"endpoints": ["https://127.0.0.1:18889"]}
+    });
+    let error = deployment.validate().unwrap_err().to_string();
+    assert!(error.contains("network mode does not support HTTPS workspace_affinity"));
+    let config = &mut deployment.services[0].config;
+    config["ca"] = json!("/client/ca");
+    config["certificate"] = json!("/client/cert");
+    config["private_key"] = json!("/client/key");
+    let output = root.path().join("rendered");
+    assert_eq!(deployment.render(&output).err().unwrap().to_string(), error);
+    assert!(!output.exists());
+    deployment.services[0].config["workspace_affinity"]["enabled"] = json!(false);
+    deployment.validate().unwrap();
+    deployment.services[0].config["workspace_affinity"] =
+        json!({"endpoints": ["http://127.0.0.1:18889"]});
+    deployment.validate().unwrap();
+    deployment.services[0].config["internal_security"] = json!("mtls");
+    deployment.validate().unwrap();
+    deployment.services[0].config["workspace_affinity"]["endpoints"] =
+        json!(["https://127.0.0.1:18889"]);
+    deployment.validate().unwrap();
+}
+
+#[test]
+fn network_profile_rejects_https_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    let mut input = json!({
+        "schema_version": 1, "profile": "standalone", "internal_security": "network",
+        "service_overrides": {"apiserver": {"config": {
+            "workspace_affinity": {"endpoints": ["https://127.0.0.1:18889"]},
+            "ca": "/client/ca", "certificate": "/client/cert", "private_key": "/client/key"
+        }}}
+    });
+    let load = |value: &serde_json::Value| {
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        Deployment::load(&path)
+    };
+    let error = load(&input).err().unwrap().to_string();
+    assert!(error.contains("network mode does not support HTTPS workspace_affinity"));
+    input["service_overrides"]["apiserver"]["config"]["workspace_affinity"]["enabled"] =
+        json!(false);
+    let deployment = load(&input).unwrap();
+    let api = deployment
+        .services
+        .iter()
+        .find(|s| s.role == Role::ApiServer)
+        .unwrap();
+    for key in ["ca", "certificate", "private_key", "server_name"] {
+        assert!(api.config.get(key).is_none());
+    }
+}
+
+#[test]
 fn network_profile_removes_internal_certificates_but_keeps_public_https() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("deployment.yaml");

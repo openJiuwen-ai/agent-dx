@@ -38,7 +38,10 @@
   `pgrep`、util-linux 和执行私有挂载的权限。需启用两端 workspace API 与原生 outlet，B 需能挂载 A 的 NFS 导出。
   A 需要 `exportfs`。AgentOS `uninstall` 保留数据、TLS 与二进制。验收确认进程停止、两端原服务单元文件移除，
   以及 A 端配置的 Home NFS 导出撤销。
-  可用 `api` 覆盖节点内默认的 `http://127.0.0.1:18889`。
+  节点内默认使用 `http://127.0.0.1:18889`，可用顶层 `api` 统一覆盖，或用 `old.api`、`new.api` 分别指定。
+  从 HTTP 升级到 mTLS 时，在 `new` 中设置 `"api": "https://127.0.0.1:18889"` 和
+  `"api_tls": {"cafile": "/path/ca.crt", "certfile": "/path/node.crt", "keyfile": "/path/node.key"}`。
+  证书路径为各节点内的绝对路径，服务端证书须包含访问地址对应的 SAN。旧版也启用 mTLS 时，在 `old` 中同样配置。
 
   用例核对运行中的 ELF 和制品摘要，由 A 请求创建工作区。若 Meta 将刚创建的空工作区放到 B，用例按该工作区的
   epoch 删除。删除前从 B 记录其出口及原生目录，删除后两端确认 API 记录和出口消失，并确认 B 的原生目录消失。

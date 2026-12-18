@@ -5,7 +5,7 @@
 //! The owner is injected as a soft preference: an owner without free capacity
 //! or an offline owner does not block placement on another node, which can
 //! still reach the Workspace through autofs and NFS.
-use crate::config::{WorkspaceAffinity, WorkspaceAffinityErrorPolicy};
+use crate::config::{Config, WorkspaceAffinity, WorkspaceAffinityErrorPolicy};
 use adx_protocol::control as pb;
 use serde::Deserialize;
 use std::{
@@ -254,38 +254,54 @@ struct Record {
 /// Queries the per-node Workspace HTTP API that owns the ownership record.
 pub struct WorkspaceAffinityResolver {
     config: WorkspaceAffinity,
-    http: Option<reqwest::Client>,
-    init_error: Option<String>,
+    http: Result<reqwest::Client, String>,
 }
 
 impl WorkspaceAffinityResolver {
     /// Build a resolver even when the HTTP client cannot be created. The
     /// failure is reported per request so `fail_closed` keeps its guarantee and
     /// `fail_open` records a fallback instead of silently disabling affinity.
-    pub fn new(mut config: WorkspaceAffinity) -> Self {
+    pub fn from_config(api: &Config) -> Option<Self> {
+        let mut config = api
+            .workspace_affinity
+            .as_ref()
+            .filter(|a| a.enabled)?
+            .clone();
         if config.endpoints.is_empty() {
-            config.endpoints.push("http://127.0.0.1:18889".into());
+            let scheme = match api.internal_security {
+                adx_transport::rpc::SecurityMode::Mtls => "https",
+                adx_transport::rpc::SecurityMode::Network => "http",
+            };
+            config.endpoints.push(format!("{scheme}://127.0.0.1:18889"));
         }
-        let mut init_error = None;
-        let http = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_seconds))
-            .build()
-        {
-            Ok(http) => Some(http),
-            Err(error) => {
-                init_error.get_or_insert_with(|| format!("invalid Workspace HTTP client: {error}"));
-                None
-            }
-        };
-        Self {
-            config,
-            http,
-            init_error,
+        let http = Self::client(&config, api)
+            .map_err(|error| format!("invalid Workspace HTTP client: {error}"));
+        Some(Self { config, http })
+    }
+
+    fn client(
+        config: &WorkspaceAffinity,
+        api: &Config,
+    ) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(config.timeout_seconds));
+        if url::Url::parse(&config.endpoints[0])?.scheme() == "https" {
+            let ca = reqwest::Certificate::from_pem_bundle(&std::fs::read(&api.ca)?)?;
+            let mut pem = std::fs::read(&api.certificate)?;
+            pem.push(b'\n');
+            pem.extend(std::fs::read(&api.private_key)?);
+            builder = builder
+                .https_only(true)
+                .tls_certs_only(ca)
+                .identity(reqwest::Identity::from_pem(&pem)?);
         }
+        Ok(builder.build()?)
     }
 
     pub fn init_error(&self) -> Option<&str> {
-        self.init_error.as_deref()
+        self.http.as_ref().err().map(String::as_str)
     }
 
     pub fn root(&self) -> &Path {
@@ -303,14 +319,12 @@ impl WorkspaceAffinityResolver {
 
     /// Resolve the owning node, failing over only for transport and server errors.
     pub async fn node_id(&self, owner: &str) -> Result<String, Status> {
-        if let Some(error) = &self.init_error {
-            return Err(Status::unavailable(format!(
-                "Workspace affinity is unavailable: {error}"
-            )));
-        }
+        let http = self.http.as_ref().map_err(|error| {
+            Status::unavailable(format!("Workspace affinity is unavailable: {error}"))
+        })?;
         let mut retry = Status::unavailable("Workspace directory unavailable");
         for endpoint in &self.config.endpoints {
-            match self.lookup(endpoint, owner).await {
+            match Self::lookup(http, endpoint, owner).await {
                 Ok(node_id) => return Ok(node_id),
                 Err((error, true)) => retry = error,
                 Err((error, false)) => return Err(error),
@@ -319,11 +333,11 @@ impl WorkspaceAffinityResolver {
         Err(retry)
     }
 
-    async fn lookup(&self, endpoint: &str, owner: &str) -> Result<String, (Status, bool)> {
-        let http = self.http.as_ref().ok_or((
-            Status::unavailable("Workspace directory client is unavailable"),
-            false,
-        ))?;
+    async fn lookup(
+        http: &reqwest::Client,
+        endpoint: &str,
+        owner: &str,
+    ) -> Result<String, (Status, bool)> {
         let mut url = url::Url::parse(endpoint)
             .map_err(|_| (Status::internal("invalid Workspace endpoint"), false))?;
         {
@@ -380,5 +394,29 @@ impl WorkspaceAffinityResolver {
                 Status::internal("Workspace directory returned no node"),
                 false,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn workspace_default_endpoint_uses_internal_security() {
+        adx_transport::install_crypto_provider();
+        for (mode, scheme) in [("mtls", "https"), ("network", "http")] {
+            let api: Config = serde_json::from_value(json!({
+                "listen": "127.0.0.1:8888", "internal_security": mode,
+                "rpc_timeout_seconds": 30, "cache_entries": 1024, "auth_cache_ttl_seconds": 10,
+                "workspace_affinity": {"root": "/home/agentos/users"}
+            }))
+            .unwrap();
+            let resolver = WorkspaceAffinityResolver::from_config(&api).unwrap();
+            assert_eq!(
+                resolver.config.endpoints,
+                [format!("{scheme}://127.0.0.1:18889")]
+            );
+        }
     }
 }

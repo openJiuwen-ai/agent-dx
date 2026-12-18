@@ -217,6 +217,13 @@ fn workspace_affinity_is_optional_and_validated() {
             );
         }
     }
+    value["workspace_affinity"]["endpoints"] = json!(["https://localhost", "http://localhost"]);
+    let mixed: Config = serde_json::from_value(value.clone()).unwrap();
+    assert!(mixed.validate().is_err());
+    value["workspace_affinity"]["enabled"] = json!(false);
+    let disabled: Config = serde_json::from_value(value.clone()).unwrap();
+    disabled.validate().unwrap();
+
     value["workspace_affinity"] = json!({"enabled": false});
     assert!(serde_json::from_value::<Config>(value).is_err());
 }
@@ -273,4 +280,58 @@ fn workspace_affinity_error_policy_defaults_and_parses() {
         serde_json::from_value::<Config>(invalid).is_err(),
         "unknown on_error values must be rejected"
     );
+}
+
+#[tokio::test]
+async fn workspace_affinity_uses_the_internal_identity_for_https() {
+    for mode in ["network", "mtls"] {
+        check_https_workspace_affinity(mode).await;
+    }
+}
+
+async fn check_https_workspace_affinity(mode: &str) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/transport/tests/fixtures");
+    let acceptor = adx_transport::tls::http_server_acceptor(
+        dir.join("server.crt"),
+        dir.join("server.key"),
+        Some(dir.join("ca.crt")),
+        vec![b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(socket).await.unwrap();
+        let mut request = String::new();
+        let mut reader = BufReader::new(&mut stream);
+        reader.read_line(&mut request).await.unwrap();
+        assert_eq!(request, "GET /v1/workspaces/alice HTTP/1.1\r\n");
+        let body = r#"{"state":"ready","node_id":"node-1"}"#;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let mut value = base();
+    value["ingress_mode"] = json!("standalone");
+    value["internal_security"] = json!(mode);
+    value["ca"] = json!(dir.join("ca.crt"));
+    value["certificate"] = json!(dir.join("server.crt"));
+    value["private_key"] = json!(dir.join("server.key"));
+    value["workspace_affinity"] = affinity();
+    value["workspace_affinity"]["endpoints"] = json!([format!("https://{address}")]);
+    let clients = Clients::new(serde_json::from_value(value).unwrap()).unwrap();
+    let resolver = clients.workspace.as_ref().unwrap();
+    assert_eq!(resolver.node_id("alice").await.unwrap(), "node-1");
+    server.await.unwrap();
 }
