@@ -118,7 +118,6 @@ pub enum Admission {
     Reserved(Receipt),
     Duplicate(Receipt),
     Full { until: u64 },
-    WaitingForReplacement,
     QueueFull,
     DeadlineElapsed { until: u64 },
 }
