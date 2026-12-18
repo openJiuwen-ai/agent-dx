@@ -10,6 +10,21 @@ mod transport;
 pub use claims::{ClaimOutcome, LocalClaim};
 mod artifacts;
 
+#[cfg(test)]
+pub(crate) use catalog::RecoveryPause as SnapshotReadPause;
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SNAPSHOT_READ_PAUSE: std::cell::Cell<Option<Arc<SnapshotReadPause>>>;
+}
+
+#[cfg(test)]
+pub(crate) async fn pause_snapshot_read() {
+    if let Ok(Some(pause)) = SNAPSHOT_READ_PAUSE.try_with(std::cell::Cell::take) {
+        pause.read.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
 pub(crate) use artifacts::artifact_key;
 pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
 mod business_summary;
@@ -2814,6 +2829,11 @@ impl Session {
                 {
                     let id = result.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?;
                     let source = self.get_snapshot(id).await?;
+                    // A historical Deleted row is already physically gone, even
+                    // before background conversion to a tombstone.
+                    if source.state == adx_core::snapshots::SnapshotState::Deleted {
+                        return Err(Error::NotFound);
+                    }
                     if source.template.tenant_id != result.spec.tenant_id
                         || source.origin()? != *origin
                         || cp.artifact == source.artifact

@@ -126,11 +126,23 @@ impl Session {
             .await
     }
 
+    pub(super) async fn guard_snapshot_input(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> Result<ArtifactDeletionGuard> {
+        // Queue duplicate DELETEs on this artifact only. Writers of new
+        // Environment inputs and holds use the read side through publication.
+        let lock = self.store.artifact_lock(artifact_key(artifact))?;
+        Ok(ArtifactDeletionGuard {
+            _lock: lock.write_owned().await,
+        })
+    }
+
     pub(crate) async fn snapshot_input_users(
         &self,
         artifact: &CheckpointArtifact,
-    ) -> Result<Vec<String>> {
-        let mut users = Vec::new();
+    ) -> Result<BTreeSet<String>> {
+        let mut users = BTreeSet::new();
         // One reference belongs to the Ready snapshot itself.
         if self
             .inspection
@@ -154,6 +166,8 @@ impl Session {
                 );
             }
         }
+        #[cfg(test)]
+        super::pause_snapshot_read().await;
         if self.environment_reference_count(artifact)?.1 != 0 {
             let mut after = String::new();
             loop {
@@ -179,7 +193,7 @@ impl Session {
     pub async fn execution_holds(&self) -> Result<Vec<ExecutionHold>> {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
-        let holds = if self.inspection.initialized() {
+        let holds = if self.inspection_ready().await {
             self.inspection
                 .read(|v| Ok(v.holds.values().cloned().collect::<Vec<_>>()))
                 .await?

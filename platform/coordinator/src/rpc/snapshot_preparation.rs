@@ -1627,6 +1627,17 @@ mod tests {
                     Ok(())
                 })
                 .await?;
+            if template.is_agent_managed() {
+                // Retrying the same fixed identity must not start a new preparation.
+                let (again, build) = register(&session, &template.id, None).await?;
+                assert_eq!(build.state, PreparationState::Ready);
+                assert_eq!(build.snapshot_id.as_deref(), Some(snapshot_id.as_str()));
+                assert_eq!(again.id, template.id);
+                assert!(session
+                    .register_snapshot_preparation("tenant", &template.name, resources)
+                    .await
+                    .is_err());
+            }
             let mut deleted = session.delete_snapshot(&snapshot_id, "tenant").await?;
             worker.reconcile_snapshot_preparations().await?;
             session

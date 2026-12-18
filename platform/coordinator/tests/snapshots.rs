@@ -500,7 +500,8 @@ async fn check_tombstone_expiry(natural: bool) -> TestResult {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&raw)?,
         serde_json::json!({
-            "tenant_id": "tenant", "source_node_id": s.source_node_id, "revision": deleting.revision + 1
+            "tenant_id": "tenant", "source_node_id": s.source_node_id,
+            "revision": deleting.revision + 1, "kind": s.kind
         })
     );
     let ttl: i64 = conn.pttl(&key).await?;

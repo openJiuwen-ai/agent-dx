@@ -1,7 +1,8 @@
 //! Catalog RPCs. Nodes publish completed artifacts; Frontend carries validated
 //! tenant identity. A delete only closes new references until physical GC settles.
 use super::*;
-use adx_core::snapshots::{Snapshot, SnapshotState};
+use adx_core::snapshots::{Reference, Snapshot, SnapshotState};
+use pb::update_snapshot_reference_request::Change;
 
 // The existing API validates the wire identity and state even for an
 // already absent target. This acknowledgement is never a catalog entry.
@@ -13,14 +14,21 @@ fn deletion_ack(
     receipt: Option<crate::storage::SnapshotTombstone>,
 ) -> std::result::Result<Response<pb::ReusableSnapshot>, Status> {
     let caller = caller.ok_or_else(|| Status::unauthenticated("caller required"))?;
-    let (owner, revision) = receipt.map_or_else(
-        || (caller.tenant_id.clone(), 0),
-        |t| (t.tenant_id, t.revision),
+    let (owner, revision, kind) = receipt.map_or_else(
+        || (caller.tenant_id.clone(), 0, 0),
+        |t| {
+            (
+                t.tenant_id,
+                t.revision,
+                pb::SnapshotKind::from(t.kind) as i32,
+            )
+        },
     );
     tenant(Some(caller), &owner)?;
     Ok(Response::new(pb::ReusableSnapshot {
         id,
         revision,
+        kind,
         state: pb::SnapshotState::Deleted as i32,
         template: Some(pb::EnvironmentSpec {
             tenant_id: owner,
@@ -28,6 +36,66 @@ fn deletion_ack(
         }),
         ..Default::default()
     }))
+}
+
+enum ReferenceChange {
+    Acquire(Reference),
+    AcquireBinding(Reference, u64),
+    Cancel(Reference, u64),
+    Release(Reference),
+    Retire,
+}
+
+impl ReferenceChange {
+    fn parse(change: Option<Change>, revision: Option<u64>) -> Result<Self> {
+        let owner = |r: pb::SnapshotReference| match r.owner {
+            Some(pb::snapshot_reference::Owner::AgentTemplate(t)) => Ok(Reference::AgentTemplate {
+                name: t.name,
+                version: t.version,
+            }),
+            Some(pb::snapshot_reference::Owner::AgentBinding(b)) => Ok(Reference::AgentBinding {
+                binding_id: b.binding_id,
+                environment_id: b.environment_id,
+            }),
+            _ => Err(Error::Invalid("Agent owner required".into())),
+        };
+        // Validate cleanup requests even when the row is already gone.
+        Ok(match change {
+            Some(Change::Acquire(reference)) => {
+                let reference = owner(reference)?;
+                if matches!(reference, Reference::AgentBinding { .. }) {
+                    Self::AcquireBinding(
+                        reference,
+                        revision.ok_or_else(|| {
+                            Error::Invalid("Binding acquisition requires snapshot revision".into())
+                        })?,
+                    )
+                } else {
+                    Self::Acquire(reference)
+                }
+            }
+            Some(Change::CancelPending(reference)) => {
+                let binding = owner(reference)?;
+                binding.validate()?;
+                if !matches!(binding, Reference::AgentBinding { .. }) {
+                    return Err(Error::Invalid("pending Binding owner required".into()));
+                }
+                Self::Cancel(
+                    binding,
+                    revision.ok_or_else(|| {
+                        Error::Invalid("pending cancellation requires revision".into())
+                    })?,
+                )
+            }
+            Some(Change::Release(reference)) => {
+                let reference = owner(reference)?;
+                reference.validate()?;
+                Self::Release(reference)
+            }
+            Some(Change::RetireAgentRecipe(true)) => Self::Retire,
+            _ => return Err(Error::Invalid("reference change required".into())),
+        })
+    }
 }
 
 impl CoordinatorRpc {
@@ -473,10 +541,13 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     .map_err(|_| Status::invalid_argument("invalid snapshot kind"))?
                     .map(Into::into);
                 let size = if r.page_size == 0 { 100 } else { r.page_size } as usize;
-                let state = self.0.state.lock().await;
-                state.healthy().map_err(status)?;
-                let session = state.session.clone();
-                drop(state);
+                let session = self
+                    .0
+                    .recovered_state()
+                    .await
+                    .map_err(status)?
+                    .session
+                    .clone();
                 // An omitted or empty filter lists the whole tenant catalog.
                 // Unknown IDs and IDs from another tenant yield an empty page
                 // instead of revealing whether the Environment exists.
@@ -530,82 +601,59 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
         state.healthy().map_err(status)?;
         let session = state.session.clone();
         drop(state);
-        use pb::update_snapshot_reference_request::Change;
         let (snapshot, tombstone) = session.lookup_snapshot(&r.id).await.map_err(status)?;
-        let owner = |r: pb::SnapshotReference| match r.owner {
-            Some(pb::snapshot_reference::Owner::AgentTemplate(t)) => {
-                Ok(adx_core::snapshots::Reference::AgentTemplate {
-                    name: t.name,
-                    version: t.version,
-                })
-            }
-            Some(pb::snapshot_reference::Owner::AgentBinding(b)) => {
-                Ok(adx_core::snapshots::Reference::AgentBinding {
-                    binding_id: b.binding_id,
-                    environment_id: b.environment_id,
-                })
-            }
-            _ => Err(Error::Invalid("Agent owner required".into())),
-        };
-        let Some((snapshot, _)) = snapshot else {
-            match r.change {
-                Some(Change::RetireAgentRecipe(true)) => {}
-                Some(Change::Release(reference)) => owner(reference)
-                    .and_then(|r| r.validate())
-                    .map_err(status)?,
-                _ => return Err(Status::not_found("snapshot not found")),
-            }
-            return deletion_ack(r.id, r.caller.as_ref(), tombstone);
-        };
-        tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?;
-        let tenant_id = &snapshot.template.tenant_id;
-        let revision = r.expected_revision;
-        let updated = match r.change {
-            Some(Change::Acquire(r)) => {
-                let owner = owner(r).map_err(status)?;
-                if matches!(owner, adx_core::snapshots::Reference::AgentBinding { .. }) {
-                    session
-                        .acquire_agent_binding(
-                            &snapshot.id,
-                            tenant_id,
-                            owner,
-                            revision.ok_or_else(|| {
-                                Status::invalid_argument(
-                                    "Binding acquisition requires snapshot revision",
-                                )
-                            })?,
-                        )
-                        .await
-                } else {
-                    session
-                        .acquire_snapshot(&snapshot.id, tenant_id, owner)
-                        .await
-                }
-            }
-            Some(Change::CancelPending(r)) => {
-                session
-                    .cancel_pending_binding(
-                        &snapshot.id,
-                        owner(r).map_err(status)?,
-                        revision.ok_or_else(|| {
-                            Status::invalid_argument("pending cancellation requires revision")
-                        })?,
-                    )
-                    .await
-            }
-            Some(Change::Release(r)) => {
-                session
-                    .release_snapshot(&snapshot.id, owner(r).map_err(status)?)
-                    .await
-            }
-            Some(Change::RetireAgentRecipe(true)) => {
-                session
-                    .begin_agent_retirement(&snapshot.id, tenant_id)
-                    .await
-            }
-            _ => return Err(Status::invalid_argument("reference change required")),
+        #[cfg(test)]
+        crate::storage::pause_snapshot_read().await;
+        if let Some((snapshot, _)) = &snapshot {
+            tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?;
         }
-        .map_err(status)?;
+        let change = ReferenceChange::parse(r.change, r.expected_revision).map_err(status)?;
+        let cleanup = matches!(
+            change,
+            ReferenceChange::Retire | ReferenceChange::Release(_) | ReferenceChange::Cancel(..)
+        );
+        let Some((snapshot, _)) = snapshot else {
+            if cleanup {
+                return deletion_ack(r.id, r.caller.as_ref(), tombstone);
+            }
+            return Err(Status::not_found("snapshot not found"));
+        };
+        let tenant_id = &snapshot.template.tenant_id;
+        let updated = session
+            .mutate_snapshot(&r.id, |current| {
+                // Every CAS retry must still target the authorized capture. An
+                // expired ID can be reused, but a retiring capture cannot reopen.
+                if !current.same_content(&snapshot)
+                    || current.revision < snapshot.revision
+                    || (snapshot.state != SnapshotState::Ready
+                        && current.state == SnapshotState::Ready)
+                {
+                    return Err(Error::Conflict);
+                }
+                match &change {
+                    ReferenceChange::Acquire(owner) => current.acquire(tenant_id, owner.clone()),
+                    ReferenceChange::AcquireBinding(owner, revision) => {
+                        current.acquire_agent_binding(tenant_id, owner.clone(), *revision)
+                    }
+                    ReferenceChange::Cancel(owner, revision) => {
+                        current.cancel_pending(owner, *revision)
+                    }
+                    ReferenceChange::Release(owner) => current.release(owner),
+                    ReferenceChange::Retire => current.begin_agent_retirement(tenant_id),
+                }
+            })
+            .await;
+        let updated = match updated {
+            Err(Error::NotFound) if cleanup => {
+                let (replacement, receipt) =
+                    session.lookup_snapshot(&r.id).await.map_err(status)?;
+                if replacement.is_some() {
+                    return Err(status(Error::Conflict));
+                }
+                return deletion_ack(r.id, r.caller.as_ref(), receipt);
+            }
+            other => other.map_err(status)?,
+        };
         Ok(Response::new(updated.try_into().map_err(status)?))
     }
 
@@ -627,10 +675,13 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     return Err(Status::permission_denied("Frontend identity required"));
                 }
                 let r = request.into_inner();
-                let state = self.0.state.lock().await;
-                state.healthy().map_err(status)?;
-                let session = state.session.clone();
-                drop(state);
+                let session = self
+                    .0
+                    .recovered_state()
+                    .await
+                    .map_err(status)?
+                    .session
+                    .clone();
                 let mut attempted = false;
                 loop {
                     let (snapshot, tombstone) =

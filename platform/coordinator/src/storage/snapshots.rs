@@ -423,7 +423,7 @@ impl Session {
         Ok(page)
     }
 
-    async fn mutate_snapshot(
+    pub(crate) async fn mutate_snapshot(
         &self,
         id: &str,
         change: impl Fn(&mut Snapshot) -> Result<()>,
@@ -546,6 +546,16 @@ impl Session {
         mut snapshot: Snapshot,
         raw: &str,
     ) -> Result<Snapshot> {
+        // The optimistic owner scan can straddle an Environment -> hold
+        // transfer. Recheck empty results under exclusion through the Redis CAS.
+        let _guard = self.guard_snapshot_input(&snapshot.artifact).await?;
+        let users = self.snapshot_input_users(&snapshot.artifact).await?;
+        if !users.is_empty() {
+            return Err(Error::SnapshotInUse {
+                sandbox_ids: users.into_iter().collect(),
+                template_ids: Vec::new(),
+            });
+        }
         let tenant = snapshot.template.tenant_id.clone();
         snapshot.delete(&tenant)?;
         let id = snapshot.id.clone();

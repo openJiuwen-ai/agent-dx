@@ -59,6 +59,15 @@ The external sandboxd protocol is pinned upstream source under
 `third_party/sandboxd`; it is an execution-backend dependency, not an internal
 legacy interface owned by ADX.
 
+## Snapshot deletion acknowledgements
+
+Use `adx_protocol::SnapshotDeletionAck::try_from(&reply)` for `DeleteSnapshot`.
+`Deleting` confirms that the catalog has closed admission. When cleanup completes,
+`DeleteSnapshot` and reference cleanup retries can return a compact `Deleted`
+reply with the ID and tenant but no artifact. The ten-minute receipt preserves
+the revision and kind. After expiry both decode as `None`. Check the returned ID
+and tenant against the request. Use `Snapshot::try_from` for complete captures.
+
 ## Node-local gRPC
 
 `RelayService.UpdateBinding` orders requests by ownership generation and

@@ -6,6 +6,7 @@ pub(crate) struct SnapshotTombstone {
     pub(crate) tenant_id: String,
     pub(crate) source_node_id: String,
     pub(crate) revision: u64,
+    pub(crate) kind: adx_core::snapshots::SnapshotKind,
 }
 
 impl From<&Snapshot> for SnapshotTombstone {
@@ -14,6 +15,7 @@ impl From<&Snapshot> for SnapshotTombstone {
             tenant_id: s.template.tenant_id.clone(),
             source_node_id: s.source_node_id.clone(),
             revision: s.revision,
+            kind: s.kind,
         }
     }
 }

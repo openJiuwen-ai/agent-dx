@@ -12,6 +12,7 @@ mod pages;
 mod restore;
 mod resume;
 mod retirement;
+mod snapshot_retirement;
 
 fn spec(id: &str) -> EnvironmentSpec {
     serde_json::from_value(serde_json::json!({
