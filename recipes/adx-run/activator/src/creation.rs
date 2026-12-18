@@ -130,18 +130,6 @@ impl Activator {
                 {
                     return Ok(CreationStep::PreviousEnvironmentActive);
                 }
-                if let Some(member) = member {
-                    if !self
-                        .state
-                        .mark_service_creation_started(member, &attempt)
-                        .await
-                        .map_err(|error| EnvironmentError::Unavailable(error.to_string()))?
-                    {
-                        return Err(EnvironmentError::Conflict(
-                            "service member stopped accepting creates".into(),
-                        ));
-                    }
-                }
                 for volume in volumes {
                     let reference = self
                         .environment
@@ -193,6 +181,18 @@ impl Activator {
                                 })?
                                 .clone(),
                         );
+                    }
+                }
+                if let Some(member) = member {
+                    if !self
+                        .state
+                        .mark_service_creation_started(member, &attempt)
+                        .await
+                        .map_err(|error| EnvironmentError::Unavailable(error.to_string()))?
+                    {
+                        return Err(EnvironmentError::Conflict(
+                            "service member stopped accepting creates".into(),
+                        ));
                     }
                 }
                 // The Environment API validates cached success before replaying it.

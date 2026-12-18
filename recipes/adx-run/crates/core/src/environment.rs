@@ -318,17 +318,6 @@ pub trait Environment: Send + Sync {
         tenant: &str,
         id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError>;
-    /// Stop only the observed assignment. An unconfirmed outcome must not authorize a different stop.
-    async fn stop(
-        &self,
-        _tenant: &str,
-        _id: &str,
-        _generation: u64,
-    ) -> Result<(), EnvironmentError> {
-        Err(EnvironmentError::Unsupported(
-            "conditional stop unavailable".into(),
-        ))
-    }
     /// Deleted is returned only with backend confirmation/fencing; absence alone may race a late create.
     /// Explicit NotFound permits binding cleanup; authentication and transport failures must
     /// use other errors so they cannot be mistaken for an absent environment.

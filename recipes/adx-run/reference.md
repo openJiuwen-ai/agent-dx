@@ -30,18 +30,29 @@ Run Ingress 直接在共享 Redis 中检查会话归属、请求身份、排队�
 
 Activator 负责创建、回收和故障查证。它暂时不可用时，已就绪且路由有效的成员仍可接收共享请求，前提是鉴权、Redis 和数据面可用。新增容量和故障改投需等待控制面恢复，等待期限照常生效。
 
-HTTP 或 WebSocket 请求访问已开启共享池的别名并携带一个 `sessionId` 时，走共享池准入。同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并将会话置为 `closing`。每次成功准入更新有效 TTL。正数 TTL 从最后一项活动确认结束后开始计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
+HTTP、SSE 和 WebSocket 握手通过请求头 `X-ADX-Session` 指定共享池会话，目标须为开启共享池的别名。该头只能出现一次，值为非空的可见 ASCII 字符串，最多 512 字节，不含逗号，按原值使用，不做 URL 解码。入口消费该头及 TTL 头，不转发给 Harness。
+
+URL 查询参数 `sessionId` 由业务使用，保留原始编码、顺序和重复值。它可以与请求头取不同的值。缺少 `X-ADX-Session` 时沿用普通 Binding 路径，即使带有 `sessionId` 也不会触发共享池查询。
+
+同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并将会话置为 `closing`。每次成功准入更新有效 TTL。正数 TTL 从最后一项活动确认结束后开始计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
 
 当 TTL 为 0 的请求成功准入时，系统撤销同一会话的排队请求，关闭期间拒绝后续准入。最后一个在途请求结算时，系统在同一事务中删除会话映射和活跃索引，释放成员的会话名额。原 Binding 留在池中。
 
-正数 TTL 到期后，Run Ingress 在重新准入时或 Activator 在后台清理时执行解绑。两种方式解绑后，查询原会话返回 404。使用相同 `sessionId` 和新请求 ID 可立即按当前别名重新调度，可能选中原成员或其他成员。已结算的请求收据独立保留 24 小时，期间重复提交原请求不会再次执行业务请求。
+正数 TTL 到期后，Run Ingress 在重新准入时或 Activator 在后台清理时执行解绑。两种方式解绑后，查询原会话返回 404。使用相同的 `X-ADX-Session` 和新请求 ID 可立即按当前别名重新调度，可能选中原成员或其他成员。已结算的请求收据独立保留 24 小时，期间重复提交原请求不会再次执行业务请求。
 
 ```http
-POST /agent/http/chat?target=urn:adx:template:chat:prod&sessionId=S1
+POST /agent/http/chat?target=urn:adx:template:chat:prod&sessionId=business%2F1&sessionId=extra
+X-ADX-Session: S1
 X-Request-Id: chat-001
 X-ADX-Session-TTL-Seconds: 120
 
-GET /agent/ws/chat?target=urn:adx:template:chat:prod&sessionId=S2
+GET /agent/http/events?target=urn:adx:template:chat:prod
+Accept: text/event-stream
+X-ADX-Session: S1
+X-Request-Id: events-001
+
+GET /agent/ws/chat?target=urn:adx:template:chat:prod
+X-ADX-Session: S2
 X-Request-Id: chat-002
 X-ADX-Session-TTL-Seconds: 0
 Upgrade: websocket
@@ -51,10 +62,10 @@ WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求
 
 | 目标与请求字段 | 调度方式 |
 | --- | --- |
-| 共享别名和 `sessionId` | 首次按版本选健康成员，绑定有效期间只用原成员。满载在原处等待 |
-| 共享别名、`sessionId` 和 `X-ADX-Binding-ID` | 返回 400。会话首次准入时由系统分配成员 |
+| 共享别名和 `X-ADX-Session` | 首次按版本选健康成员，绑定有效期间只用原成员。满载在原处等待 |
+| 共享别名、`X-ADX-Session` 和 `X-ADX-Binding-ID` | 返回 400。会话首次准入时由系统分配成员 |
 | 指定内部共享池成员 ID | 拒绝，包含未携带会话的请求 |
-| 无会话且未指定池成员，或未启用共享池的别名 | 沿用普通 AgentBinding。未启用共享池时业务查询参数 `sessionId` 透传 |
+| 无 `X-ADX-Session` 且未指定池成员 | 沿用普通 AgentBinding，业务查询参数 `sessionId` 透传 |
 
 共享成员使用 `pool-<UUID>` 形式的内部 Binding ID。禁止经普通 Binding、实例直达或 SSH 绕过共享池准入。
 
@@ -94,7 +105,7 @@ Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{
 
 ### 自动扩缩容及运维配置
 
-同一会话的多个未绑定请求合并为一个需求。排除已绑定等待、取消和过期请求。Activator 按池汇集 100 ms 内的需求，从等待会话数扣除空闲转发名额和在建容量，按单实例并发上限向上取整。创建与排空通过同一个池预算串行提交，每秒对账。
+同一会话的多个未绑定请求合并为一个需求。排除已绑定等待、取消和过期请求。Activator 按池汇集 100 ms 内的需求，从等待会话数扣除空闲转发名额和在建容量，按单实例并发上限向上取整。创建与排空通过同一个池预算串行提交。启用注册发现后，Activator 按租户、模板和别名复用已有分片分工。成员变化后由新的分片负责人通过周期复查接管。分工用于减少重复工作，写入仍由 Redis 条件事务和平台幂等保证。
 
 每池一个 Redis FIFO 队列。新会话与已绑定会话竞争同一成员时按入队顺序准入。已绑定到其他成员的等待请求不阻塞当前成员。首次绑定后，同会话其余请求保留原排队位置。跨入口通知丢失时定期复查。
 
@@ -128,11 +139,11 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 
 切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。权重归零或已移除版本的目标数为零。池满时仍保留新版本的预留目标，旧成员隔离并排空后释放服务名额。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。
 
-Activator 观察到 Environment 已消失、进入失败或删除终态、已记录的分配代次、创建代次或运行 ID 发生变化时，永久隔离原成员。短暂查询错误不会触发替换。转发结清后可解除旧映射，无需等待会话 TTL 到期。Run 按当前目标补建，并按已记录的分配代次调用 Core 的 `POST /stop` 清理原成员。若无法确认原分配代次或停止结果，保留待清理记录。Core 自行决定资源回收，服务名额归零不代表物理资源已释放。
+Activator 观察到 Environment 已消失、进入失败或删除终态、已记录的分配代次、创建代次或运行 ID 发生变化时，永久隔离原成员。短暂查询错误不会触发替换。转发结清后可解除旧映射，无需等待会话 TTL 到期。Run 按当前目标补建。原成员排空后复用普通 Binding 的幂等 DELETE，确认已删除或明确返回 NotFound 后释放卷、快照关联并清理元数据。未发起创建的成员可直接清理关联。创建结果未知时保留原身份继续查证，查询缺失和传输错误都不能代替 DELETE 确认。Core 自行决定资源回收，服务名额归零不代表物理资源已释放。
 
 入口每 5 秒尝试续租，租期为 15 秒。续租失败时入口取消转发。入口失联后由 Activator 按 Redis 时间结算过期收据，重复扫描或迟到的完成通知不会再次扣减并发。已转发但结果未知的收据保留为 `suspect`，释放转发名额并禁止自动重放。Harness 内部任务可能继续执行。
 
-解绑后查询会话返回 404。使用相同 `sessionId` 和新请求 ID 发起请求时，系统按当前别名选择健康成员。排队请求沿用原等待截止时间。新实例没有旧实例的内存上下文，已结算的请求收据仍独立保留 24 小时。
+解绑后查询会话返回 404。使用相同的 `X-ADX-Session` 和新请求 ID 发起请求时，系统按当前别名选择健康成员。排队请求沿用原等待截止时间。新实例没有旧实例的内存上下文，已结算的请求收据仍独立保留 24 小时。
 
 ## SSH 交互终端
 

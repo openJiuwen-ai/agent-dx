@@ -49,26 +49,6 @@ impl ManagedService {
             .ok_or_else(|| Error::Unavailable("Session Redis is not configured".into()))
     }
 
-    pub async fn shared_alias(
-        &self,
-        ctx: &RequestContext,
-        tenant: &str,
-        template: &str,
-        alias: &str,
-    ) -> Result<bool> {
-        if let Some(state) = &self.sessions {
-            return ctx
-                .run(async { Ok(state.service_pool(tenant, template, alias).await?.is_some()) })
-                .await;
-        }
-        // Static control endpoints without a Session store still serve ordinary aliases.
-        match self.alias_config(ctx, tenant, template, alias).await {
-            Ok(snapshot) => Ok(snapshot.service_pool.is_some()),
-            Err(Error::NotFound | Error::Unsupported(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
     pub async fn admit_service(
         &self,
         ctx: &RequestContext,

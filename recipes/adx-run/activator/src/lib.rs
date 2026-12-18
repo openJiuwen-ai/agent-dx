@@ -70,6 +70,8 @@ pub struct Activator {
     bindings: Mutex<LinkedHashMap<BindingCacheKey, Binding>>,
     cache: CacheSettings,
     subscription_ready: std::sync::atomic::AtomicBool,
+    // Static deployments have no registry and reconcile locally.
+    pool_shards: std::sync::RwLock<Option<std::collections::BTreeSet<usize>>>,
 }
 
 /// Whether the Environment referenced by `current_env_id` is dormant right now:
@@ -113,6 +115,7 @@ impl Activator {
             bindings: Mutex::new(LinkedHashMap::new()),
             cache: CacheSettings::default(),
             subscription_ready: std::sync::atomic::AtomicBool::new(true),
+            pool_shards: Default::default(),
         }
     }
     /// Returns Invalid for a zero idle timeout. Capacity zero disables the cache.
