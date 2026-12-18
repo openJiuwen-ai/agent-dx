@@ -165,6 +165,10 @@ impl Catalog {
         Ok(())
     }
 
+    pub(super) fn protects_snapshot(&self, id: &str) -> bool {
+        self.volumes.values().any(|v| v.snapshot_ids.contains(id))
+    }
+
     pub(super) fn release_snapshot(
         &mut self,
         snapshot: &adx_core::snapshots::Snapshot,

@@ -8,6 +8,7 @@ pub mod inspection;
 pub use admission::{scheduling_deadline, scheduling_failure};
 mod runtime_profile;
 mod snapshots;
+pub use snapshots::SnapshotDeletionAck;
 mod volumes;
 pub mod control {
     tonic::include_proto!("adx.control.v1");

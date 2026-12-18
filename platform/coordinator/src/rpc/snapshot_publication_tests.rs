@@ -312,7 +312,7 @@ async fn concurrent_snapshot_ids_cannot_claim_the_same_artifact() {
 #[ignore = "requires isolated real Redis"]
 async fn snapshot_publication_and_listing_do_not_reload_the_historical_catalog() {
     let (redis, rpc, session, snapshot, _) = fixture().await;
-    // History remains durable, but must not be transferred and decoded again
+    // Tombstones must not be transferred and decoded again
     // for each independent capture, list, or collector pass.
     for index in 0..64 {
         let mut historical = snapshot.clone();
@@ -323,14 +323,11 @@ async fn snapshot_publication_and_listing_do_not_reload_the_historical_catalog()
             .env
             .insert("history".into(), "x".repeat(4096));
         session.publish_snapshot(historical.clone()).await.unwrap();
-        session
+        let deleting = session
             .delete_snapshot(&historical.id, "tenant")
             .await
             .unwrap();
-        session
-            .finish_snapshot_deletion(&historical.id, 2)
-            .await
-            .unwrap();
+        session.finish_snapshot_deletion(&deleting).await.unwrap();
     }
     let mut control = redis::Client::open(redis.url.as_str())
         .unwrap()
@@ -367,13 +364,11 @@ async fn snapshot_publication_and_listing_do_not_reload_the_historical_catalog()
         .query_async(&mut control)
         .await
         .unwrap();
-    // HVALS of the tiny execution-hold catalog is unrelated to snapshot
-    // history. One collector pass may read that catalog once.
     let hvals = stats.get::<String>("cmdstat_hvals").unwrap_or_default();
     let hgetall = stats.get::<String>("cmdstat_hgetall").unwrap_or_default();
     eprintln!("snapshot hot-path command stats: HVALS={hvals}, HGETALL={hgetall}");
     assert!(
-        hvals.is_empty() || hvals.starts_with("calls=1,"),
+        hvals.is_empty(),
         "capture/list/GC reloaded snapshot history: {hvals}"
     );
     assert!(
@@ -392,7 +387,7 @@ async fn snapshot_artifact_ownership_tracks_committed_deletion() {
     }))
     .await
     .unwrap();
-    session.delete_snapshot(&first.id, "tenant").await.unwrap();
+    let deleting = session.delete_snapshot(&first.id, "tenant").await.unwrap();
     let mut second = first.clone();
     second.id = "new-owner".into();
     let publish = || {
@@ -406,10 +401,7 @@ async fn snapshot_artifact_ownership_tracks_committed_deletion() {
         tonic::Code::FailedPrecondition,
         "Deleting still owns the artifact"
     );
-    session
-        .finish_snapshot_deletion(&first.id, 2)
-        .await
-        .unwrap();
+    session.finish_snapshot_deletion(&deleting).await.unwrap();
     assert_eq!(
         rpc.publish_snapshot(publish())
             .await
@@ -425,7 +417,7 @@ async fn snapshot_artifact_ownership_tracks_committed_deletion() {
 #[ignore = "requires isolated real Redis"]
 async fn last_agent_owner_release_collects_retired_golden_bytes() {
     use adx_checkpoint_storage::reclaim::{ObjectReclaimer, Reclaimers};
-    use adx_core::snapshots::{Reference, SnapshotKind, SnapshotState};
+    use adx_core::snapshots::{Reference, SnapshotKind};
     use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
 
     let (_redis, rpc, session, mut golden, _report) = fixture().await;
@@ -471,9 +463,31 @@ async fn last_agent_owner_release_collects_retired_golden_bytes() {
         backend.head(&bytes).await,
         Err(object_store::Error::NotFound { .. })
     ));
-    assert_eq!(
-        session.get_snapshot(&saved.id).await.unwrap().state,
-        SnapshotState::Deleted
-    );
+    assert!(matches!(
+        session.get_snapshot(&saved.id).await,
+        Err(adx_core::Error::NotFound)
+    ));
     assert_eq!(rpc.collect_snapshots().await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn snapshot_retirement_independent_scheduler_recovery_reuses_trusted_inventory() {
+    let (_redis, rpc, session, snapshot, _) = fixture().await;
+    session.publish_snapshot(snapshot.clone()).await.unwrap();
+    let original = session.inspection_revision_for_test();
+    rpc.0.state.lock().await.recover_scheduler();
+    drop(rpc.0.recovered_state().await.unwrap());
+    assert_eq!(session.inspection_revision_for_test(), original);
+    {
+        let mut state = rpc.0.state.lock().await;
+        state.set_recovery(true);
+        state.recover_scheduler();
+    }
+    drop(rpc.0.recovered_state().await.unwrap());
+    assert!(session.inspection_revision_for_test() > original);
+    assert_eq!(
+        session.inspection_inventory().await.unwrap().0,
+        vec![snapshot]
+    );
 }

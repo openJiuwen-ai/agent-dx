@@ -1067,22 +1067,15 @@ async fn snapshots_fix_volume_uid_and_protect_definition_after_last_binding_rele
             .await
             .unwrap();
         assert!(session.get_volume("tenant", "workspace").await.is_ok());
-        session
-            .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-            .await
-            .unwrap();
-        session
-            .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-            .await
-            .unwrap();
+        session.finish_snapshot_deletion(&deleting).await.unwrap();
+        session.finish_snapshot_deletion(&deleting).await.unwrap();
         assert!(session
             .inspection_inventory()
             .await
             .unwrap()
             .0
             .iter()
-            .any(|cached| cached.id == snapshot.id
-                && cached.state == adx_core::snapshots::SnapshotState::Deleted));
+            .all(|cached| cached.id != snapshot.id));
         if index == 0 {
             assert!(session.get_volume("tenant", "workspace").await.is_ok());
         }
@@ -1125,10 +1118,7 @@ async fn explicit_environment_reference_retains_volume_after_snapshot_deletion()
         .delete_snapshot(&snapshot.id, "tenant")
         .await
         .unwrap();
-    session
-        .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-        .await
-        .unwrap();
+    session.finish_snapshot_deletion(&deleting).await.unwrap();
     assert_eq!(
         session
             .get_volume("tenant", "workspace")
@@ -1174,10 +1164,7 @@ async fn deleting_snapshot_keeps_standalone_volume_definition() {
         .delete_snapshot(&snapshot.id, "tenant")
         .await
         .unwrap();
-    session
-        .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-        .await
-        .unwrap();
+    session.finish_snapshot_deletion(&deleting).await.unwrap();
     assert_eq!(
         session
             .get_volume("tenant", "workspace")
@@ -1223,10 +1210,7 @@ async fn snapshot_publication_and_binding_release_do_not_leave_unprotected_uids(
                     .delete_snapshot(&snapshot.id, "tenant")
                     .await
                     .unwrap();
-                session
-                    .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-                    .await
-                    .unwrap();
+                session.finish_snapshot_deletion(&deleting).await.unwrap();
             }
             Err(adx_core::Error::Conflict | adx_core::Error::NotFound) => {
                 assert!(matches!(
@@ -1287,10 +1271,7 @@ async fn completed_environment_deletion_removes_deferred_volume_and_is_replayabl
         .delete_snapshot(&snapshot.id, "tenant")
         .await
         .unwrap();
-    session
-        .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-        .await
-        .unwrap();
+    session.finish_snapshot_deletion(&deleting).await.unwrap();
     record.state = adx_core::EnvironmentState::Deleted;
     record.resources_held = false;
     record.revision = 2;
@@ -2025,9 +2006,7 @@ async fn concurrent_snapshot_catalog_updates_preserve_every_volume_hold() {
         let gate = gate.clone();
         operations.spawn(async move {
             gate.wait().await;
-            session
-                .finish_snapshot_deletion(&snapshot.id, snapshot.revision)
-                .await
+            session.finish_snapshot_deletion(&snapshot).await
         });
     }
     while let Some(result) = operations.join_next().await {
@@ -2203,9 +2182,7 @@ async fn concurrent_snapshots_on_independent_volumes() {
             let volume = session.get_volume("tenant", &vid).await?;
             assert_eq!(volume.snapshot_ids, [snapshot.id.clone()].into());
             let deleting = session.delete_snapshot(&snapshot.id, "tenant").await?;
-            session
-                .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-                .await?;
+            session.finish_snapshot_deletion(&deleting).await?;
             assert!(session
                 .get_volume("tenant", &vid)
                 .await?

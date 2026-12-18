@@ -1013,6 +1013,16 @@ impl Session {
         .map_err(|_| Error::Unavailable("Coordinator recovery snapshot deadline exceeded".into()))?
     }
 
+    pub(super) fn environment_page(
+        &self,
+        after: &str,
+    ) -> Result<(String, Vec<Arc<StoredEnvironment>>)> {
+        Ok(inspection::object_page(
+            &self.ready_publication()?.environments,
+            after,
+        ))
+    }
+
     pub(super) fn environment_reference_count(
         &self,
         artifact: &adx_core::CheckpointArtifact,
@@ -1650,7 +1660,7 @@ mod tests {
         ));
         Session {
             store,
-            lease_holder: None,
+            lease: None,
             epoch: 1,
             create_receipts: Arc::new(super::create_receipts::ReceiptHints::new(0, true)),
             inspection,

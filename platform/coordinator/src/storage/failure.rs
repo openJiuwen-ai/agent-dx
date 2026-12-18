@@ -353,11 +353,13 @@ impl Session {
                 let mut inputs = result.execution_artifacts.clone();
                 if result.resources_held {
                     if let Some(snapshot_id) = &environment.spec.snapshot_id {
+                        // A detached clone keeps the ID even after a new capture
+                        // reuses it. Only a live Restore pin implies a borrowed input.
+                        let pin = adx_core::snapshots::Reference::Restore {
+                            environment_id: environment_id.clone(),
+                        };
                         match self.get_snapshot(snapshot_id).await {
-                            Ok(snapshot)
-                                if snapshot.state
-                                    != adx_core::snapshots::SnapshotState::Deleted =>
-                            {
+                            Ok(snapshot) if snapshot.references.contains(&pin) => {
                                 if !inputs.contains(&snapshot.artifact) {
                                     inputs.push(snapshot.artifact);
                                 }

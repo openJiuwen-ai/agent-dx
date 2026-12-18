@@ -461,8 +461,32 @@ struct PutActivity {
     retained_payloads: Mutex<Vec<object_store::PutPayload>>,
     hold: std::sync::atomic::AtomicBool,
     hold_first: std::sync::atomic::AtomicBool,
-    /// Runtime threads that polled a PUT.
+    parallel: Option<ParallelPuts>,
+}
+
+#[derive(Debug)]
+struct ParallelPuts {
     threads: Mutex<std::collections::HashSet<thread::ThreadId>>,
+    ready: Condvar,
+    window: tokio::sync::Barrier,
+}
+
+impl ParallelPuts {
+    fn wait_for_workers(&self) {
+        // Keep the first worker busy until another worker polls a PUT.
+        // An async wait alone lets one worker poll the entire batch.
+        let mut threads = self.threads.lock().unwrap();
+        threads.insert(thread::current().id());
+        if threads.len() == 1 {
+            let (threads, _) = self
+                .ready
+                .wait_timeout_while(threads, Duration::from_secs(1), |ids| ids.len() < 2)
+                .unwrap();
+            assert!(threads.len() > 1, "only one worker polled PUTs");
+        } else {
+            self.ready.notify_one();
+        }
+    }
 }
 
 struct ActivePut<'a>(&'a PutActivity);
@@ -511,11 +535,6 @@ impl ObjectStore for ObservedStore {
         use std::sync::atomic::Ordering::SeqCst;
         let tag = payload.iter().next().unwrap()[0];
         self.activity
-            .threads
-            .lock()
-            .unwrap()
-            .insert(thread::current().id());
-        self.activity
             .payload_addresses
             .lock()
             .unwrap()
@@ -531,10 +550,13 @@ impl ObjectStore for ObservedStore {
         let _owned = ActivePut(&self.activity);
         self.activity.maximum.fetch_max(active, SeqCst);
         self.activity.started.fetch_add(1, SeqCst);
-        // The first four uploads must overlap; a serial implementation
-        // times out instead of silently satisfying a wall-clock threshold.
-        while self.activity.started.load(SeqCst) < 4 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        if let Some(parallel) = &self.activity.parallel {
+            parallel.wait_for_workers();
+            parallel.window.wait().await;
+        } else {
+            while self.activity.started.load(SeqCst) < TEST_UPLOADS {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
         while self.activity.hold.load(SeqCst) || (tag == 0 && self.activity.hold_first.load(SeqCst))
         {
@@ -3322,20 +3344,20 @@ fn options_reject_unbounded_upload_concurrency_and_worker_threads() {
 
 #[test]
 fn upload_concurrency_bounds_parallel_puts_on_several_worker_threads() {
-    // Blocking 20 ms inside each PUT stands in for payload hashing: with one
-    // worker thread nine PUTs would take 180 ms; eight permits on four
-    // threads overlap them.
     use std::sync::atomic::Ordering::SeqCst;
-    let backend = ObservedStore::new(None, Duration::from_millis(20));
     let mut config = options();
     config.upload_concurrency = 8;
     config.worker_threads = 4;
+    let mut backend = ObservedStore::new(None, Duration::ZERO);
+    Arc::get_mut(&mut backend).unwrap().activity.parallel = Some(ParallelPuts {
+        threads: Mutex::default(),
+        ready: Condvar::new(),
+        window: tokio::sync::Barrier::new(config.upload_concurrency),
+    });
     let store = S3ChunkStore::with_backend(config, backend.clone()).unwrap();
     assert_eq!(store.put_batch(upload_batch(24, 1024)).unwrap().len(), 24);
     assert_eq!(backend.activity.maximum.load(SeqCst), 8);
     assert_eq!(backend.activity.active.load(SeqCst), 0);
-    let threads = backend.activity.threads.lock().unwrap().len();
-    assert!(threads > 1, "PUT tasks ran on {threads} worker thread(s)");
 }
 
 #[test]

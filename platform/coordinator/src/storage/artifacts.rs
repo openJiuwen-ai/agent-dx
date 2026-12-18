@@ -2,7 +2,7 @@
 use super::*;
 use adx_core::CheckpointArtifact;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionHold {
     pub assignment: Assignment,
     pub artifacts: Vec<CheckpointArtifact>,
@@ -126,13 +126,82 @@ impl Session {
             .await
     }
 
+    pub(super) async fn guard_snapshot_input(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> Result<ArtifactDeletionGuard> {
+        // Queue duplicate DELETEs on this artifact only. Writers of new
+        // Environment inputs and holds use the read side through publication.
+        let lock = self.store.artifact_lock(artifact_key(artifact))?;
+        Ok(ArtifactDeletionGuard {
+            _lock: lock.write_owned().await,
+        })
+    }
+
+    pub(crate) async fn snapshot_input_users(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> Result<BTreeSet<String>> {
+        let mut users = BTreeSet::new();
+        // One reference belongs to the Ready snapshot itself.
+        if self
+            .inspection
+            .read(|v| Ok(v.references.count(artifact) > 1))
+            .await?
+        {
+            let mut after = String::new();
+            loop {
+                let (last, page) = self
+                    .inspection
+                    .read(|v| Ok(inspection::object_page(&v.holds, &after)))
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                after = last;
+                users.extend(
+                    page.iter()
+                        .filter(|h| h.artifacts.iter().any(|a| same_artifact(a, artifact)))
+                        .map(|h| h.assignment.environment_id.clone()),
+                );
+            }
+        }
+        #[cfg(test)]
+        super::pause_snapshot_read().await;
+        if self.environment_reference_count(artifact)?.1 != 0 {
+            let mut after = String::new();
+            loop {
+                let (last, page) = self.environment_page(&after)?;
+                if page.is_empty() {
+                    break;
+                }
+                after = last;
+                users.extend(page.iter().filter_map(|e| {
+                    let record = e.result.as_ref()?;
+                    record
+                        .execution_artifacts
+                        .iter()
+                        .chain(record.snapshot_source.iter().map(|p| &p.artifact))
+                        .any(|a| same_artifact(a, artifact))
+                        .then(|| e.spec.id.clone())
+                }));
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(users)
+    }
     pub async fn execution_holds(&self) -> Result<Vec<ExecutionHold>> {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
-        let mut cmd = redis::cmd("HVALS");
-        cmd.arg(format!("{}:input-holds", self.store.key));
-        let values: Vec<String> = self.store.query(cmd).await?;
-        values.into_iter().map(|v| decode(&v)).collect()
+        let holds = if self.inspection_ready().await {
+            self.inspection
+                .read(|v| Ok(v.holds.values().cloned().collect::<Vec<_>>()))
+                .await?
+        } else {
+            let inventory = self.scan_inventory(Default::default(), false).await?;
+            inventory.holds.into_values().collect()
+        };
+        Ok(holds.into_iter().map(Arc::unwrap_or_clone).collect())
     }
     /// The node has reconciled and stopped every execution outside its current assignments.
     pub async fn release_execution_holds(&self, node: &str, session: &str) -> Result<()> {
@@ -300,10 +369,14 @@ impl Session {
         if referenced {
             return Err(Error::Conflict);
         }
-        let mut cmd = redis::cmd("HGET");
-        cmd.arg(&self.store.key).arg("epoch");
-        if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
-            return Err(Error::Conflict);
+        if deleting_snapshot.is_some() && self.lease.is_some() {
+            self.verify_snapshot_authority().await?;
+        } else {
+            let mut cmd = redis::cmd("HGET");
+            cmd.arg(&self.store.key).arg("epoch");
+            if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
+                return Err(Error::Conflict);
+            }
         }
         if !self.publication_ready() {
             return Err(Error::Unavailable(
