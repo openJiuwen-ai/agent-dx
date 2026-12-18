@@ -74,11 +74,6 @@ impl Environment for Platform {
         Ok(self.records.lock().unwrap().get(id).cloned())
     }
 
-    async fn stop(&self, tenant: &str, id: &str, generation: u64) -> Result<(), EnvironmentError> {
-        assert_eq!(generation, 7);
-        self.delete(tenant, id).await.map(|_| ())
-    }
-
     async fn delete(
         &self,
         tenant: &str,
@@ -424,16 +419,13 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
     assert!(members
         .iter()
         .any(|m| m.binding.template_ref.name() == "2" && m.environment_id != old.environment_id));
-    assert!(
-        members
-            .iter()
-            .any(|m| m.environment_id == old.environment_id
-                && m.phase == ServiceMemberPhase::Deleting)
-    );
+    assert!(members
+        .iter()
+        .all(|m| m.environment_id != old.environment_id));
 }
 
 #[tokio::test]
-async fn lost_stop_reply_does_not_block_cutover_or_allow_stale_ready() {
+async fn lost_delete_reply_does_not_block_cutover_or_allow_stale_ready() {
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
@@ -513,7 +505,7 @@ async fn failed_member_waits_for_forwarding_then_replaces_at_fixed_target() {
 }
 
 #[tokio::test]
-async fn missing_environment_recovers_service_without_claiming_cleanup() {
+async fn missing_environment_recovers_service_after_idempotent_delete() {
     use adx_agent_core::{
         activator::AliasRequest,
         session::{Admission, ReceiptPhase, ReceiptUpdateKind},
@@ -554,7 +546,7 @@ async fn missing_environment_recovers_service_without_claiming_cleanup() {
         .observed_members(&prod_pool(&state).await)
         .await
         .unwrap();
-    assert_eq!(members.len(), 2);
+    assert_eq!(members.len(), 1);
     let new = members
         .iter()
         .find(|m| m.environment_id != old.environment_id)
@@ -571,7 +563,7 @@ async fn missing_environment_recovers_service_without_claiming_cleanup() {
         .unwrap()
         .unwrap();
     assert_eq!(status["serving_members"], 1);
-    assert_eq!(status["cleanup_pending"], 1);
+    assert_eq!(status["cleanup_pending"], 0);
     assert_eq!(status["pool"]["target_by_version"]["1"], 1);
     assert_eq!(status["in_flight"], 0);
     assert!(
