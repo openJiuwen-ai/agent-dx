@@ -130,18 +130,6 @@ impl Activator {
                 {
                     return Ok(CreationStep::PreviousEnvironmentActive);
                 }
-                if let Some(member) = member {
-                    if !self
-                        .state
-                        .mark_service_creation_started(member, &attempt)
-                        .await
-                        .map_err(|error| EnvironmentError::Unavailable(error.to_string()))?
-                    {
-                        return Err(EnvironmentError::Conflict(
-                            "service member stopped accepting creates".into(),
-                        ));
-                    }
-                }
                 for volume in volumes {
                     let reference = self
                         .environment
@@ -195,6 +183,18 @@ impl Activator {
                         );
                     }
                 }
+                if let Some(member) = member {
+                    if !self
+                        .state
+                        .mark_service_creation_started(member, &attempt)
+                        .await
+                        .map_err(|error| EnvironmentError::Unavailable(error.to_string()))?
+                    {
+                        return Err(EnvironmentError::Conflict(
+                            "service member stopped accepting creates".into(),
+                        ));
+                    }
+                }
                 // The Environment API validates cached success before replaying it.
                 self.environment
                     .create(&CreateEnvironment {
@@ -225,6 +225,12 @@ impl Activator {
                         .defer_creation(&saved, environment, &attempt, false)
                         .await
                         .map(|observed| (observed, pre_phase))
+                }
+                Err(EnvironmentError::CreationFailed) => {
+                    if let Some(member) = member {
+                        self.state.fence_service_member(member).await?;
+                    }
+                    return Err(EnvironmentError::CreationFailed.into());
                 }
                 Err(EnvironmentError::SchedulingCancelled(failure)) => {
                     tracing::debug!(

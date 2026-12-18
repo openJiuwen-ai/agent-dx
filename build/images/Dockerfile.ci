@@ -100,8 +100,17 @@ RUN --mount=type=bind,source=build/images/source-cache,target=/tmp/adx-source-ca
     && echo "${REDIS_SHA256}  /tmp/redis.tar.gz" | sha256sum --check \
     && mkdir /tmp/redis \
     && tar -xzf /tmp/redis.tar.gz -C /tmp/redis --strip-components=1 \
-    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes REDIS_CFLAGS= REDIS_LDFLAGS= redis-server redis-cli \
-    && install -m 0755 /tmp/redis/src/redis-server /tmp/redis/src/redis-cli /usr/local/bin/ \
+    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes OPTIMIZATION=-O2 \
+       CFLAGS="-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-all -ftrapv -frecord-gcc-switches" \
+       LDFLAGS="-ftrapv" \
+       LIBSSL_LIBS=-l:libssl.a LIBCRYPTO_LIBS="-l:libcrypto.a -ldl -pthread" redis-server \
+    && install -s -m 0755 /tmp/redis/src/redis-server /usr/local/bin/ \
+    && make -C /tmp/redis distclean \
+    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes OPTIMIZATION=-O2 \
+       CFLAGS="-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-all -ftrapv -frecord-gcc-switches" \
+       LDFLAGS="-ftrapv" \
+       LIBSSL_LIBS=-l:libssl.a LIBCRYPTO_LIBS="-l:libcrypto.a -ldl -pthread" redis-cli \
+    && install -s -m 0755 /tmp/redis/src/redis-cli /usr/local/bin/ \
     && rm -rf /tmp/redis /tmp/redis.tar.gz
 
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
