@@ -1,14 +1,18 @@
+import base64
 import hashlib
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 import json
 import os
+import ssl
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
+from wsgiref.simple_server import make_server
 
 from e2e.afs.scripts.ownerfs import reinstall, reinstall_probe
 from e2e.afs.scripts.ownerfs.reinstall import Reinstall
@@ -35,6 +39,94 @@ def probe_result(role):
 
 
 class TestReinstalledWorkspace(unittest.TestCase):
+    def test_reinstall_switches_api_after_up_including_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            path = config_file(base)
+            config = json.loads(path.read_text())
+            tls = {"cafile": "/ca", "certfile": "/cert", "keyfile": "/key"}
+            config["new"].update(api="https://localhost:18889", api_tls=tls)
+            path.write_text(json.dumps(config))
+            controller = Reinstall(path, base / "evidence")
+            seen = {}
+
+            def command(name, argv, *, worker=False):
+                if worker:
+                    args = json.loads(base64.urlsafe_b64decode(argv[-1]))
+                    seen[name] = (args["api"], args.get("api_tls"))
+                    return probe_result(args["role"])
+                return None
+
+            with patch.object(controller, "command", side_effect=command):
+                controller.run()
+            self.assertEqual(seen["old-A-create"], ("http://127.0.0.1:18889", None))
+            for name in ("new-B-identity", "adopted-A-read", "restored-B-read", "cleanup-A-remove", "cleanup-B-absent"):
+                self.assertEqual(seen[name], ("https://localhost:18889", tls), name)
+
+    def test_reinstall_rejects_incomplete_tls_before_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = config_file(Path(directory))
+            config = json.loads(path.read_text())
+            config["new"].update(api="https://localhost:18889", api_tls={"cafile": "/ca"})
+            path.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "new.*api_tls"):
+                reinstall.read_config(path)
+
+    @staticmethod
+    def probe_mtls_health(handler):
+        fixtures = Path(__file__).resolve().parents[3] / "crates/transport/tests/fixtures"
+        tls = {"cafile": str(fixtures / "ca.crt"), "certfile": str(fixtures / "server.crt"),
+               "keyfile": str(fixtures / "server.key")}
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(tls["certfile"], tls["keyfile"])
+        context.load_verify_locations(tls["cafile"])
+        context.verify_mode = ssl.CERT_REQUIRED
+
+        with make_server("127.0.0.1", 0, handler) as server:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server.timeout = 5
+            thread = threading.Thread(target=server.handle_request)
+            thread.start()
+            try:
+                url = f"https://127.0.0.1:{server.server_port}/healthz"
+                return reinstall_probe.api(url, tls=tls)
+            finally:
+                thread.join()
+
+    def test_probe_presents_client_certificate(self):
+        def health(_environ, start_response):
+            start_response("200 OK", [("Content-Type", "application/json")])
+            return [b'{"status":"ok"}']
+
+        self.assertEqual(self.probe_mtls_health(health), (200, {"status": "ok"}))
+
+    def test_probe_rejects_mtls_redirect_before_contacting_http_target(self):
+        requests = []
+
+        def plaintext(environ, start_response):
+            requests.append(environ["PATH_INFO"])
+            start_response("200 OK", [("Content-Type", "application/json")])
+            return [b'{"status":"ok"}']
+
+        with make_server("127.0.0.1", 0, plaintext) as target:
+            location = f"http://127.0.0.1:{target.server_port}/healthz"
+
+            def redirect(_environ, start_response):
+                start_response("302 Found", [("Location", location)])
+                return [b""]
+
+            thread = threading.Thread(target=target.serve_forever, args=(0.05,))
+            thread.start()
+            try:
+                with self.assertRaises(HTTPError) as error:
+                    self.probe_mtls_health(redirect)
+                self.assertEqual(error.exception.code, 302)
+                error.exception.close()
+            finally:
+                target.shutdown()
+                thread.join()
+        self.assertEqual(requests, [])
+
     def test_cleanup_verifies_both_files_before_removing_either(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -158,7 +250,7 @@ class TestReinstalledWorkspace(unittest.TestCase):
             url = f"http://example.invalid/v1/workspaces/{owner}"
             receipt = {"owner": owner}
 
-            def api_call(request_url, method="GET", data=None):
+            def api_call(request_url, method="GET", data=None, *, tls=None):
                 if method == "POST":
                     self.assertEqual(data, {"owner": owner})
                     return 201, created
@@ -302,7 +394,7 @@ class TestReinstalledWorkspace(unittest.TestCase):
                     record = {"owner": discarded, "node_id": "node-b", "epoch": 7,
                               "access_path": str(outlets[role])}
 
-                    def api_call(url, method="GET", data=None):
+                    def api_call(url, method="GET", data=None, *, tls=None):
                         nonlocal active
                         if method == "POST":
                             return 201, dict(record, created=True)

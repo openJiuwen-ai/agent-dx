@@ -227,8 +227,17 @@ impl Config {
             if affinity.timeout_seconds == 0 {
                 return Err("Workspace affinity requires a positive timeout".into());
             }
+            let mut https = None;
             for endpoint in &affinity.endpoints {
                 let url = url::Url::parse(endpoint)?;
+                let secure = url.scheme() == "https";
+                if affinity.enabled
+                    && https
+                        .replace(secure)
+                        .is_some_and(|previous| previous != secure)
+                {
+                    return Err("Workspace endpoints must use the same scheme".into());
+                }
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host().is_none()
                     || !url.username().is_empty()
