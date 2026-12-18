@@ -22,6 +22,8 @@ mod hixl;
 pub mod owner_hixl;
 #[cfg(feature = "ownerfs")]
 mod owner_hixl_adapter;
+#[cfg(feature = "ownerfs")]
+mod owner_unary;
 #[cfg(feature = "dfs")]
 mod read_admission;
 
@@ -508,7 +510,7 @@ impl OwnerPeerClient {
     }
 
     fn cloned_client(&self) -> PeerResult<OwnerFilesClient<Channel>> {
-        Ok(self.channels.client(0))
+        Ok(OwnerFilesClient::new(self.channels.primary.clone()))
     }
 
     /// Background submission acknowledges the job, not the Home close.
@@ -649,7 +651,7 @@ impl OwnerPeerClient {
             session_id,
             mut close,
         } = window;
-        let mut client = self.cloned_client()?;
+        let mut client = self.channels.unary_client(0);
         let mut request = request_with_current_context(OwnerReadRequest {
             access: Some(root_access(grant)),
             handle: Some(file_handle(file)),
@@ -858,7 +860,7 @@ fn owner_dispatched_write_error(error: afs_error::Error) -> afs_error::Error {
 #[cfg(feature = "ownerfs")]
 macro_rules! owner_rpc {
     ($owner:expr, $method:ident, $request:expr) => {{
-        let mut client = $owner.cloned_client().map_err(|error| error.0)?;
+        let mut client = $owner.channels.unary_client(0);
         let started = Instant::now();
         let result = $owner
             .runtime
@@ -959,7 +961,7 @@ impl OwnerPeerClient {
     ) -> PeerResult<prost::bytes::Bytes> {
         let read = |index| async move {
             self.channels
-                .client(index)
+                .unary_client(index)
                 .read(request_with_current_context(OwnerReadRequest {
                     access: Some(root_access(grant)),
                     handle: Some(file_handle(file)),
@@ -1221,7 +1223,10 @@ impl RemoteFiles for OwnerPeerClient {
         owner: crate::node::vfs::types::FileLockOwner,
         kind: crate::node::vfs::types::ReleaseKind,
     ) -> afs_error::Result<()> {
-        let mut client = self.lock_control.clone();
+        // FUSE flush also releases POSIX locks on a read-only close.
+        let channel = owner_unary::unary(self.channels.primary.clone());
+        let mut client =
+            afs_protocol::node_control::owner_control_client::OwnerControlClient::new(channel);
         let body = afs_protocol::node_control::OwnerReleaseLocksRequest {
             handle: Some(owner_lock_wire_handle(grant, file)),
             ingress_session_id: owner.ingress_session_id,
@@ -2102,7 +2107,7 @@ impl OwnerRelease {
         }
     }
 
-    async fn send(&self, client: &mut OwnerFilesClient<Channel>) -> Result<(), tonic::Status> {
+    async fn send(&self, client: &mut owner_unary::Client) -> Result<(), tonic::Status> {
         match self {
             Self::File(request) => client
                 .release(request_with_current_context(request.clone()))
@@ -2152,7 +2157,7 @@ async fn release_with_retry(
         loop {
             attempts += 1;
             let started = Instant::now();
-            let result = request.send(&mut channels.client(index)).await;
+            let result = request.send(&mut channels.unary_client(index)).await;
             if let Some(metrics) = &metrics {
                 metrics.observe("client", request.method(), started.elapsed());
             }

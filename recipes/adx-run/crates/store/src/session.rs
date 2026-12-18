@@ -227,24 +227,18 @@ impl AgentState {
             ];
             let pinned = existing.map(|s| s.mapping.member_id.as_str());
             let directed = if let Some((record, session)) = &stored {
-                let k = member_key(
-                    &scope.tenant,
-                    &scope.template,
-                    &scope.alias,
-                    &session.mapping.member_id,
-                )?;
-                let Some((row, member)) = self.load::<ServiceMember>(&k).await? else {
-                    return Ok(Admission::WaitingForReplacement);
-                };
-                if member.can_release(session) {
-                    self.release_idle_session(&session_key, record, session, now)
-                        .await?;
-                    continue;
+                let k = mapped_member_key(scope, &session.mapping)?;
+                match self.load::<ServiceMember>(&k).await? {
+                    Some((_, member)) if member.can_release(session) => {
+                        self.release_idle_session(&session_key, record, session, now)
+                            .await?;
+                        continue;
+                    }
+                    Some((row, member)) if member.can_route(&session.mapping) => {
+                        Some((k, row, member))
+                    }
+                    _ => None,
                 }
-                if !member.can_route(&session.mapping) {
-                    return Ok(Admission::WaitingForReplacement);
-                }
-                Some((k, row, member))
             } else {
                 None
             };
@@ -273,7 +267,8 @@ impl AgentState {
                 });
                 (!blocked && m.running_requests < pool.policy.target_concurrency)
                     .then_some((k, row, m))
-            } else if earlier.iter().any(|w| w.pinned.is_none()) {
+            } else if pinned.is_some() || earlier.iter().any(|w| w.pinned.is_none()) {
+                // An unavailable member keeps its waiters pinned until the mapping is released.
                 None
             } else {
                 self.new_session_candidate(scope, &version, &pool, earlier, scan)

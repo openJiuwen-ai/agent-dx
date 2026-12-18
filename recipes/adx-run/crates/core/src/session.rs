@@ -2,6 +2,7 @@
 use crate::{activator::ServiceSelector, Protocol, ValidationResult};
 use serde::{Deserialize, Serialize};
 
+pub const SESSION_HEADER: &str = "x-adx-session";
 pub const SESSION_TTL_HEADER: &str = "x-adx-session-ttl-seconds";
 pub const DEFAULT_SESSION_TTL_SECONDS: u32 = 30;
 
@@ -27,7 +28,7 @@ impl SessionScope {
         crate::identifier(&self.tenant, "tenant")?;
         crate::identifier(&self.template, "template")?;
         crate::alias_name(&self.alias)?;
-        crate::identifier(&self.session, "sessionId")
+        crate::identifier(&self.session, "X-ADX-Session")
     }
 }
 
@@ -121,7 +122,6 @@ pub enum Admission {
     Reserved(Receipt),
     Duplicate(Receipt),
     Full { until: u64 },
-    WaitingForReplacement,
     QueueFull,
     DeadlineElapsed { until: u64 },
 }

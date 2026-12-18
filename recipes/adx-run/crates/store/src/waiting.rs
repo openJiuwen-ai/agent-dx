@@ -213,7 +213,6 @@ impl AgentState {
             state: self,
             request: None,
         };
-        let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 20);
         loop {
             match self
                 .try_admit_service_with_progress(request, deadline, Some(progress), &mut scan)
@@ -251,15 +250,6 @@ impl AgentState {
                         ));
                     }
                     return Err(AdmissionError::AdmissionWaitTimeout);
-                }
-                Admission::WaitingForReplacement => {
-                    let remaining = deadline.saturating_sub(self.service_time_ms().await?);
-                    if remaining == 0 {
-                        return Err(AdmissionError::Unavailable(
-                            "replacement deadline elapsed".into(),
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis((100 + jitter).min(remaining))).await;
                 }
                 Admission::Full { until } => {
                     scan.queued = true;

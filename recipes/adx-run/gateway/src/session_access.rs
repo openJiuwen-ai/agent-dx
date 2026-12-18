@@ -1,6 +1,6 @@
 use adx_agent_api::Error;
-use adx_agent_core::session::SESSION_TTL_HEADER;
-use http::{HeaderMap, Uri};
+use adx_agent_core::session::{SESSION_HEADER, SESSION_TTL_HEADER};
+use http::HeaderMap;
 
 pub(crate) fn ttl(headers: &HeaderMap) -> Result<Option<u32>, Error> {
     let mut values = headers.get_all(SESSION_TTL_HEADER).iter();
@@ -24,55 +24,19 @@ fn invalid_ttl() -> Error {
     Error::Invalid("X-ADX-Session-TTL-Seconds requires one unsigned 32-bit decimal value".into())
 }
 
-fn session_field(field: &str) -> bool {
-    let name = field.split_once('=').map_or(field, |(name, _)| name);
-    url::form_urlencoded::parse(name.as_bytes())
-        .next()
-        .is_some_and(|(name, _)| name == "sessionId")
-}
-
-pub(crate) fn has_session(uri: &Uri) -> bool {
-    uri.query()
-        .is_some_and(|query| query.split('&').any(session_field))
-}
-
-pub(crate) fn session_uri(uri: &Uri) -> Result<(String, Uri), Error> {
-    let mut id = None;
-    let mut fields = Vec::new();
-    for field in uri.query().unwrap_or_default().split('&') {
-        if !session_field(field) {
-            fields.push(field.to_owned());
-            continue;
-        }
-        if id.is_some() {
-            return Err(Error::Invalid("sessionId must occur exactly once".into()));
-        }
-        let raw = field.split_once('=').map_or("", |(_, value)| value);
-        let bytes = raw.as_bytes();
-        for (index, byte) in bytes.iter().enumerate() {
-            if *byte == b'%'
-                && !bytes
-                    .get(index + 1..index + 3)
-                    .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-            {
-                return Err(Error::Invalid("invalid percent escape in sessionId".into()));
-            }
-        }
-        let spaces = raw.replace('+', " ");
-        let decoded = percent_encoding::percent_decode_str(&spaces)
-            .decode_utf8()
-            .map_err(|_| Error::Invalid("sessionId must be valid UTF-8".into()))?;
-        adx_agent_core::identifier(&decoded, "sessionId").map_err(Error::Invalid)?;
-        let encoded: String = url::form_urlencoded::byte_serialize(decoded.as_bytes()).collect();
-        fields.push(format!("sessionId={encoded}"));
-        id = Some(decoded.into_owned());
+fn session_id(headers: &HeaderMap) -> Result<Option<&str>, Error> {
+    let mut values = headers.get_all(SESSION_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let id = value
+        .to_str()
+        .map_err(|_| Error::Invalid("invalid X-ADX-Session".into()))?;
+    if values.next().is_some() || id.contains(',') {
+        return Err(Error::Invalid("expected one X-ADX-Session".into()));
     }
-    let id =
-        id.ok_or_else(|| Error::Invalid("service alias requires exactly one sessionId".into()))?;
-    let uri = format!("{}?{}", uri.path(), fields.join("&"))
-        .parse()
-        .map_err(|_| Error::Invalid("invalid service backend URI".into()))?;
-    Ok((id, uri))
+    adx_agent_core::identifier(id, "X-ADX-Session").map_err(Error::Invalid)?;
+    Ok(Some(id))
 }
 
 #[cfg(test)]
@@ -80,21 +44,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_session_decodes_once_and_preserves_other_query_fields() {
-        let uri = "/chat?%73essionId=S%2B%252F+1&raw=%2f&raw=&k"
-            .parse()
-            .unwrap();
-        let (id, uri) = session_uri(&uri).unwrap();
-        assert_eq!(id, "S+%2F 1");
-        assert_eq!(uri, "/chat?sessionId=S%2B%252F+1&raw=%2f&raw=&k");
-        for bad in [
-            "/?sessionId=%FF",
-            "/?sessionId=%A",
-            "/?sessionId=%0A",
-            "/?sessionId=+",
-            "/?sessionId=x&%73essionId=y",
-        ] {
-            assert!(session_uri(&bad.parse().unwrap()).is_err());
+    fn shared_session_requires_one_header_without_url_decoding() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(session_id(&headers).unwrap(), None);
+        headers.insert(SESSION_HEADER, "S+%2F".parse().unwrap());
+        assert_eq!(session_id(&headers).unwrap(), Some("S+%2F"));
+        headers.append(SESSION_HEADER, "other".parse().unwrap());
+        assert!(session_id(&headers).is_err());
+        for invalid in ["", " ", "a,b"] {
+            headers.insert(SESSION_HEADER, invalid.parse().unwrap());
+            assert!(session_id(&headers).is_err());
         }
     }
 
@@ -154,35 +113,16 @@ impl AgentApi {
         {
             return Err(Error::Invalid("pool member IDs are internal".into()));
         }
-        if !has_session(&access.backend_uri) {
+        let Some(session) = session_id(request.headers())? else {
             return Ok(false);
-        }
-        let context = Arc::new(RequestContext::new(self.request_timeout));
-        let alias = match template_ref {
-            TemplateRef::Version(version) => {
-                if request.headers().contains_key(SESSION_TTL_HEADER)
-                    || (access.binding_id.is_none()
-                        && self
-                            .managed
-                            .template(&context, tenant, name, version)
-                            .await?
-                            .shared_service)
-                {
-                    return Err(Error::Invalid(
-                        "shared sessions require a service alias target".into(),
-                    ));
-                }
-                return Ok(false);
-            }
-            TemplateRef::Alias(alias) => alias,
         };
-        let shared = self
-            .managed
-            .shared_alias(&context, tenant, name, alias)
-            .await?;
-        if !shared {
-            return Ok(false);
-        }
+        let TemplateRef::Alias(alias) = template_ref else {
+            return Err(Error::Invalid(
+                "shared sessions require a service alias target".into(),
+            ));
+        };
+        let session = session.to_owned();
+        let context = Arc::new(RequestContext::new(self.request_timeout));
         if access.binding_id.is_some() {
             return Err(Error::Invalid(
                 "shared session access does not accept a Binding ID".into(),
@@ -201,7 +141,8 @@ impl AgentApi {
                 "shared session access does not accept CONNECT".into(),
             ));
         }
-        let (session, uri) = session_uri(&access.backend_uri)?;
+        let uri = &access.backend_uri;
+        request.headers_mut().remove(SESSION_HEADER);
         request
             .headers_mut()
             .remove(adx_agent_core::target::BINDING_ID_HEADER);
@@ -254,7 +195,7 @@ impl AgentApi {
                 "admission response identity mismatch".into(),
             ));
         }
-        *request.uri_mut() = uri;
+        *request.uri_mut() = uri.clone();
         request
             .extensions_mut()
             .insert(PreparedSession { receipt, context });
