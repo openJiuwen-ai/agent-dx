@@ -46,6 +46,8 @@
 }
 ```
 
+共享池客户端和上游代理需在 HTTP、SSE 请求与 WebSocket 握手中传递 `X-ADX-Session`。只传 URL 查询参数 `sessionId` 会进入普通 Binding 路径。多副本 Activator 应启用注册发现，静态未注册模式由各副本独立对账。
+
 共享池入口必须连接到与 Activator 相同的 Redis 数据库和 namespace。静态地址和动态发现部署均须显式配置 `session_store`，密码通过 Secret 注入。普通访问可以省略该项，`activator.discovery` 只用于服务发现。Helm 仅在指定 `run.shared_pool` 时生成 Session 存储配置。启用 Redis 键空间通知 `K$g` 并允许入口订阅 `service-member` 的变更，可在其他副本释放名额时立即唤醒本地队首。订阅失效期间由 150 ms 周期检查兜底。仅有注册目录读取权限的账号无法执行准入事务，需允许产品 schema 检查、模板和池状态读取，以及会话、收据、队列、成员计数和关联索引的原子读写。上线前验证该身份的权限。
 
 共享池各版本的目标和创建预留使用多版本 Redis 记录格式。请为新环境提供独立的 Redis namespace，并在全部 Run Ingress 和 Activator 使用同一版本。已有共享池记录未提供格式迁移，升级前必须排空旧池。
