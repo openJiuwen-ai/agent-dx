@@ -25,7 +25,7 @@ async fn correlation_ids_seed_deterministic_traces_and_traceparent_wins() {
 
     let empty_parent = Trace::http_with_correlation(
         "POST",
-        "/api/agent",
+        "/api/environment/v1/environments",
         Some("  "),
         None,
         Some("e2e-invoke-0007"),
@@ -36,7 +36,7 @@ async fn correlation_ids_seed_deterministic_traces_and_traceparent_wins() {
     assert_eq!(empty_parent, derived);
 
     let from_correlation =
-        Trace::http_with_correlation("POST", "/api/agent", None, None, Some("e2e-invoke-0007"))
+        Trace::http_with_correlation("POST", "/api/environment/v1/environments", None, None, Some("e2e-invoke-0007"))
             .run(async { trace::trace_id() })
             .await
             .expect("derived trace id");
@@ -45,7 +45,7 @@ async fn correlation_ids_seed_deterministic_traces_and_traceparent_wins() {
     let parent = "00-11111111111111111111111111111111-2222222222222222-01";
     let (trace_id, traceparent) = Trace::http_with_correlation(
         "POST",
-        "/api/agent",
+        "/api/environment/v1/environments",
         Some(parent),
         None,
         Some("e2e-invoke-0007"),
@@ -64,7 +64,7 @@ async fn correlation_ids_seed_deterministic_traces_and_traceparent_wins() {
     // still seed the trace instead of starting an unrelated random root.
     let (invalid_trace_id, invalid_span_id) = Trace::http_with_correlation(
         "POST",
-        "/api/agent",
+        "/api/environment/v1/environments",
         Some("00-not-a-w3c-traceparent-01"),
         None,
         Some("e2e-invoke-0007"),
