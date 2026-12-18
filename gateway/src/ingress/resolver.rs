@@ -296,20 +296,25 @@ impl IngressRouteResolver {
         Ok(route)
     }
 
-    async fn subscribed_route(&self, instance_id: &str) -> Result<RouteInfo, ResolveError> {
+    async fn wait_for_route(
+        &self,
+        instance_id: &str,
+        accept: impl Fn(&RouteInfo) -> bool,
+    ) -> Result<RouteInfo, ResolveError> {
         // Subscribe before re-reading so a delta between the original miss and
         // subscription cannot be lost. A lagged receiver re-reads current state.
         let mut changes = self.store.subscribe();
-        let arrival = async {
+        loop {
+            if !self.store.ready() {
+                return Err(ResolveError::NotReady);
+            }
+            if let Some(route) = self.store.get(instance_id).filter(&accept) {
+                return Ok(route);
+            }
             loop {
-                if !self.store.ready() {
-                    return Err(ResolveError::NotReady);
-                }
-                if let Some(route) = self.store.get(instance_id) {
-                    return Ok(route);
-                }
                 match changes.recv().await {
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Ok(change) if change.instance_id != instance_id => continue,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         return Err(ResolveError::Unavailable(
                             "route subscription closed".into(),
@@ -317,7 +322,31 @@ impl IngressRouteResolver {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) async fn resolve_pinned(
+        &self,
+        instance_id: &str,
+        runtime: &str,
+        port: u16,
+        request_id: String,
+    ) -> Result<RouteHandle, ResolveError> {
+        let matches = |route: &RouteInfo| {
+            route.environment_id == runtime
+                && is_connectable(&route.environment_status)
+                && !route.relay_address.is_empty()
+                && route.environment_ip.parse::<std::net::IpAddr>().is_ok()
         };
+        let route = match self.store.get(instance_id).filter(matches) {
+            Some(route) if self.store.ready() => route,
+            _ => self.wait_for_route(instance_id, matches).await?,
+        };
+        Self::handle(route, port, AccessKind::PortForwarding, request_id)
+    }
+
+    async fn subscribed_route(&self, instance_id: &str) -> Result<RouteInfo, ResolveError> {
+        let arrival = self.wait_for_route(instance_id, |_| true);
         match tokio::time::timeout(ROUTE_ARRIVAL_WAIT, arrival).await {
             Ok(result) => result,
             Err(_) => Err(ResolveError::Unavailable(
@@ -359,6 +388,15 @@ impl IngressRouteResolver {
                 None => return Err(ResolveError::NotFound),
             },
         };
+        Self::handle(route, target_port, access_kind, request_id)
+    }
+
+    fn handle(
+        route: RouteInfo,
+        target_port: u16,
+        access_kind: AccessKind,
+        request_id: String,
+    ) -> Result<RouteHandle, ResolveError> {
         if !is_connectable(&route.environment_status) {
             return Err(ResolveError::EnvironmentStatus {
                 code: route.environment_status.code,
@@ -419,6 +457,55 @@ mod tests {
             private_service_ports: Vec::new(),
             e2b: None,
         }
+    }
+
+    struct NoLookup;
+
+    #[async_trait]
+    impl DemandResolver for NoLookup {
+        async fn describe(
+            &self,
+            _: &str,
+            _: u16,
+            _: AccessKind,
+            _: String,
+        ) -> Result<RouteHandle, ResolveError> {
+            panic!("pinned routing must not call GetEnvironment")
+        }
+
+        async fn ensure_running(&self, _: &RouteHandle) -> Result<String, ResolveError> {
+            panic!("pinned routing must not wake the Environment")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinned_route_waits_past_normal_grace_for_the_exact_running_runtime() {
+        let store = Arc::new(RouteStore::new());
+        store.set_ready(true);
+        let resolver = IngressRouteResolver::new(store.clone())
+            .stream_only()
+            .with_demand_resolver(Arc::new(NoLookup));
+        let resolve = resolver.resolve_pinned("i", "s", 8080, "request".into());
+        tokio::pin!(resolve);
+        let mut old = route(3);
+        old.environment_id = "old".into();
+        for update in [None, Some(old), Some(route(5))] {
+            if let Some(info) = update {
+                store.put(info);
+            }
+            assert!(tokio::time::timeout(ROUTE_ARRIVAL_WAIT * 2, &mut resolve)
+                .await
+                .is_err());
+        }
+        store.put(route(3));
+        let handle = tokio::time::timeout(Duration::from_secs(1), resolve)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(handle.target.workload_id, "s");
+        assert_eq!(handle.target.request_id, "request");
+        assert!(!handle.needs_resume);
+        assert!(resolver.route_is_current(&handle));
     }
 
     #[tokio::test]
