@@ -163,6 +163,88 @@ async fn request_with_options(
         .unwrap()
 }
 
+#[test]
+fn e2b_data_plane_selectors_classify_as_port_forwarding() {
+    let ingress = configured_named_ingress(Some(true), false, "sandbox-a", true, None);
+    let host_request = http::Request::builder()
+        .uri("/files")
+        .header("host", "8080-sandbox-a.sandbox.test")
+        .body(())
+        .unwrap();
+    assert_eq!(
+        ingress.access_fields(&host_request),
+        ("port-forwarding", "sandbox-a".into(), 8080)
+    );
+    let header_request = http::Request::builder()
+        .uri("/files")
+        .header("e2b-sandbox-id", "sandbox-a")
+        .header("e2b-sandbox-port", "49983")
+        .body(())
+        .unwrap();
+    assert_eq!(
+        ingress.access_fields(&header_request),
+        ("port-forwarding", "sandbox-a".into(), 49_983)
+    );
+    // E2B selectors dispatch to the data plane even on management-looking paths.
+    let selected_create = http::Request::builder()
+        .method("POST")
+        .uri("/sandboxes")
+        .header("e2b-sandbox-id", "sandbox-a")
+        .header("e2b-sandbox-port", "49983")
+        .body(())
+        .unwrap();
+    assert_eq!(
+        ingress.access_fields(&selected_create),
+        ("port-forwarding", "sandbox-a".into(), 49_983)
+    );
+    let management = http::Request::builder()
+        .method("POST")
+        .uri("/sandboxes")
+        .body(())
+        .unwrap();
+    assert_eq!(
+        ingress.access_fields(&management),
+        ("control-plane", String::new(), 0)
+    );
+    let invalid = http::Request::builder()
+        .uri("/files")
+        .header("e2b-sandbox-id", "sandbox-a")
+        .body(())
+        .unwrap();
+    assert_eq!(
+        ingress.access_fields(&invalid),
+        ("invalid-e2b", String::new(), 0)
+    );
+
+    let overlapping = configured_named_ingress(
+        Some(true),
+        false,
+        "sandbox-a",
+        true,
+        Some(published_route(Some(true), false, "123-app")),
+    );
+    let native = http::Request::builder()
+        .uri("/hello")
+        .header("host", "123-app-8080.sandbox.test")
+        .body(())
+        .unwrap();
+    assert_eq!(
+        overlapping.access_fields(&native),
+        ("port-forwarding", "123-app".into(), 8080)
+    );
+    let explicit_e2b = http::Request::builder()
+        .uri("/hello")
+        .header("host", "123-app-8080.sandbox.test")
+        .header("e2b-sandbox-id", "app-8080")
+        .header("e2b-sandbox-port", "123")
+        .body(())
+        .unwrap();
+    assert_eq!(
+        overlapping.access_fields(&explicit_e2b),
+        ("port-forwarding", "app-8080".into(), 123)
+    );
+}
+
 #[tokio::test]
 async fn configured_http_listener_keeps_authentication_and_denies_unlisted_routes() {
     let ingress = configured_named_ingress(None, true, "sandbox-a", false, None);

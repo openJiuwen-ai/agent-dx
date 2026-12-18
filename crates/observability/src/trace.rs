@@ -58,11 +58,44 @@ pub fn correlation_id<'a>(
         .find(|value| !value.trim().is_empty())
 }
 
+/// OTel Rust 0.31 rejects version 00 traceparents whose flags carry bits
+/// beyond the W3C sampled bit (for example OTel Python's 0x03). Validate the
+/// W3C version 00 shape (four fields, 32/16/2 lowercase hex lengths) before
+/// normalizing flags to bit 0. Malformed version 00 headers are dropped so the
+/// lenient propagator cannot accept them; future versions are left unchanged.
+fn normalize_traceparent(value: &str) -> Option<String> {
+    let mut fields = value.split('-');
+    let version = fields.next()?;
+    if version != "00" {
+        return Some(value.to_owned());
+    }
+    let (Some(trace_id), Some(span_id), Some(flags), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return None;
+    };
+    if !lowercase_hex(trace_id, 32) || !lowercase_hex(span_id, 16) || !lowercase_hex(flags, 2) {
+        return None;
+    }
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    Some(format!("00-{trace_id}-{span_id}-{:02x}", flags & 0x01))
+}
+
+fn lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn extract_context(parent: Option<&str>, state: Option<&str>) -> Context {
     let mut headers = HashMap::new();
     // Only W3C trace fields; never copy baggage, credentials, URLs or request bodies.
-    if let Some(value) = parent.filter(|value| value.len() <= 512) {
-        headers.insert("traceparent".into(), value.into());
+    if let Some(value) = parent
+        .filter(|value| value.len() <= 512)
+        .and_then(normalize_traceparent)
+    {
+        headers.insert("traceparent".into(), value);
     }
     if let Some(value) = state.filter(|value| value.len() <= 512) {
         headers.insert("tracestate".into(), value.into());
@@ -125,6 +158,13 @@ impl Trace {
             context: parent.with_span(span),
         }
     }
+    /// A non-recording context for requests outside the traced flows. Attribute
+    /// writes and scopes remain safe no-ops, and nothing is exported.
+    pub fn disabled() -> Self {
+        Self {
+            context: Context::new(),
+        }
+    }
     pub fn remote(name: &'static str, parent: Option<&str>, state: Option<&str>) -> Self {
         Self::start(name, extract_context(parent, state), SpanKind::Server)
     }
@@ -184,6 +224,21 @@ impl Trace {
                 .and_then(|v| v.to_str().ok()),
         )
     }
+    /// Continue a remote RPC parent only when the request carries a valid W3C
+    /// traceparent. Missing, malformed or oversized headers yield `None` so
+    /// callers can skip the span instead of starting an orphan root trace.
+    pub fn rpc_if_valid<T>(name: &'static str, request: &tonic::Request<T>) -> Option<Self> {
+        let parent = request
+            .metadata()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok());
+        let state = request
+            .metadata()
+            .get("tracestate")
+            .and_then(|v| v.to_str().ok());
+        let context = valid_extracted_context(parent, state)?;
+        Some(Self::start(name, context, SpanKind::Server))
+    }
     pub fn child(name: &'static str) -> Self {
         Self::start(name, Context::current(), SpanKind::Internal)
     }
@@ -205,6 +260,11 @@ impl Trace {
     }
     pub fn boolean_attribute(&self, key: &'static str, value: bool) {
         self.context.span().set_attribute(KeyValue::new(key, value));
+    }
+    /// Classify a span as part of the Environment lifecycle flow.
+    pub fn mark_lifecycle(&self, operation: &str) {
+        self.attribute("telemetry.kind", "lifecycle".to_owned());
+        self.attribute("telemetry.operation", operation.to_owned());
     }
     pub fn add_event(&self, name: &'static str, attributes: Vec<(&'static str, String)>) {
         let attributes = attributes
@@ -391,12 +451,17 @@ pub fn inject<T>(value: T) -> tonic::Request<T> {
     inject_metadata(request.metadata_mut());
     request
 }
+/// Inject the current span context, replacing any caller-supplied W3C fields.
+/// Without a valid active span, stale `traceparent`/`tracestate` metadata is
+/// removed so disabled requests do not leak an unrelated parent downstream.
 pub fn inject_metadata(metadata: &mut tonic::metadata::MetadataMap) {
     let mut headers = HashMap::new();
     TraceContextPropagator::new().inject_context(&Context::current(), &mut headers);
     for key in ["traceparent", "tracestate"] {
         if let Some(value) = headers.get(key).and_then(|v| v.parse().ok()) {
             metadata.insert(key, value);
+        } else {
+            metadata.remove(key);
         }
     }
 }
@@ -407,12 +472,17 @@ pub fn propagation_headers() -> Vec<(String, String)> {
     TraceContextPropagator::new().inject_context(&Context::current(), &mut values);
     values.into_iter().collect()
 }
+/// Inject the current span context into upstream headers, replacing any
+/// caller-supplied W3C fields. Without a valid active span, stale
+/// `traceparent`/`tracestate` headers are removed.
 pub fn inject_headers(headers: &mut http::HeaderMap) {
     let mut values = HashMap::new();
     TraceContextPropagator::new().inject_context(&Context::current(), &mut values);
     for key in ["traceparent", "tracestate"] {
         if let Some(value) = values.get(key).and_then(|v| v.parse().ok()) {
             headers.insert(key, value);
+        } else {
+            headers.remove(key);
         }
     }
 }
@@ -592,6 +662,11 @@ pub fn metrics() -> String {
 /// Unknown paths and user-selected ports/files are never copied into span names.
 pub fn http_route(path: &str) -> &'static str {
     let path = path.split('?').next().unwrap_or(path);
+    match path.trim_end_matches('/') {
+        "/sandboxes" => return "/sandboxes",
+        "/v2/sandboxes" => return "/v2/sandboxes",
+        _ => {}
+    }
     match path {
         "/healthz" => return "/healthz",
         "/metrics" => return "/metrics",
@@ -678,7 +753,149 @@ pub fn http_route(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::resource_attributes;
+    use super::{
+        inject_headers, inject_metadata, normalize_traceparent, resource_attributes, Trace,
+    };
+
+    #[test]
+    fn disabled_trace_keeps_operations_safe_and_exports_nothing() {
+        let trace = Trace::disabled();
+        assert!(!trace.is_recording());
+        assert_eq!(trace.trace_id(), None);
+        assert_eq!(trace.span_id(), None);
+        trace.attribute("result", "ignored".into());
+        trace.error_with("ignored");
+        trace.record_error("ignored", "ignored");
+        trace.end();
+    }
+
+    #[test]
+    fn traceparent_flags_are_normalized_to_the_sampled_bit() {
+        let trace = "11111111111111111111111111111111";
+        let span = "2222222222222222";
+        for flags in ["00", "01"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(normalize_traceparent(&value), Some(value));
+        }
+        for flags in ["03", "05", "07", "09", "ff"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(format!("00-{trace}-{span}-01"))
+            );
+        }
+        for flags in ["02", "06", "fe"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(format!("00-{trace}-{span}-00"))
+            );
+        }
+        for malformed in [
+            format!("00-{trace}-{span}"),
+            format!("00-{trace}-{span}-1"),
+            format!("00-{trace}-{span}-001"),
+            format!("00-{trace}-{span}-0z"),
+            format!("00-{trace}-{span}-01-extra"),
+            "00-1-2-03".to_owned(),
+            format!("00-{}-{span}-01", "0".repeat(31)),
+            format!("00-{}-{span}-01", "1".repeat(33)),
+            format!("00-{trace}-{}-01", "2".repeat(15)),
+            format!("00-{trace}-{}-01", "2".repeat(17)),
+            format!("00-{}-{span}-01", "A".repeat(32)),
+            format!("00-{trace}-{}-01", "B".repeat(16)),
+            format!("00-{trace}-{span}-0A"),
+        ] {
+            assert_eq!(
+                normalize_traceparent(&malformed),
+                None,
+                "{malformed} must be rejected"
+            );
+        }
+        assert_eq!(
+            normalize_traceparent("not-a-traceparent"),
+            Some("not-a-traceparent".to_owned())
+        );
+        for version in ["0", "01", "02", "ff"] {
+            let value = format!("{version}-{trace}-{span}-03");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(value),
+                "only version 00 flags are normalized"
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_span_requires_a_valid_remote_traceparent() {
+        let trace = "11111111111111111111111111111111";
+        let span = "2222222222222222";
+        let mut request = tonic::Request::new(());
+        assert!(Trace::rpc_if_valid("test.rpc", &request).is_none());
+        for valid in [
+            format!("00-{trace}-{span}-00"),
+            format!("00-{trace}-{span}-01"),
+            format!("00-{trace}-{span}-02"),
+            format!("00-{trace}-{span}-03"),
+            format!("01-{trace}-{span}-03"),
+        ] {
+            request.metadata_mut().insert(
+                "traceparent",
+                valid.parse().expect("valid traceparent metadata"),
+            );
+            assert!(
+                Trace::rpc_if_valid("test.rpc", &request).is_some(),
+                "{valid} must provide a remote parent"
+            );
+        }
+        for invalid in [
+            "".to_owned(),
+            "not-a-traceparent".to_owned(),
+            "00-1-2-03".to_owned(),
+            format!("00-{trace}-{span}-1"),
+            format!("00-{trace}-{span}"),
+            format!("00-{trace}-{span}-01-extra"),
+            format!("00-{trace}-{}-01", "2".repeat(15)),
+            format!("00-{}-{span}-01", "A".repeat(32)),
+            format!("00-{trace}-{}-01", "B".repeat(16)),
+            format!("00-{trace}-{span}-0A"),
+            format!("00-00000000000000000000000000000000-{span}-01"),
+            format!("00-{trace}-0000000000000000-01"),
+            format!("ff-{trace}-{span}-01"),
+            format!("00-{trace}-{span}-01{}", "0".repeat(600)),
+        ] {
+            request.metadata_mut().insert(
+                "traceparent",
+                invalid.parse().expect("traceparent metadata parses"),
+            );
+            assert!(
+                Trace::rpc_if_valid("test.rpc", &request).is_none(),
+                "{invalid} must not create a root span"
+            );
+        }
+    }
+
+    #[test]
+    fn injection_removes_stale_trace_headers_without_an_active_span() {
+        let stale = "00-11111111111111111111111111111111-2222222222222222-01";
+        let mut headers = http::HeaderMap::new();
+        headers.insert("traceparent", stale.parse().unwrap());
+        headers.insert("tracestate", "vendor=value".parse().unwrap());
+        inject_headers(&mut headers);
+        assert!(headers.get("traceparent").is_none());
+        assert!(headers.get("tracestate").is_none());
+
+        let mut request = tonic::Request::new(());
+        request
+            .metadata_mut()
+            .insert("traceparent", stale.parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("tracestate", "vendor=value".parse().unwrap());
+        inject_metadata(request.metadata_mut());
+        assert!(request.metadata().get("traceparent").is_none());
+        assert!(request.metadata().get("tracestate").is_none());
+    }
 
     #[test]
     fn resource_attributes_carry_service_instance_node_and_environment() {

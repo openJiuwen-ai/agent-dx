@@ -102,6 +102,8 @@ pub(crate) struct Attempt<'a> {
     started: Instant,
     outcome: usize,
     classification: (&'static str, &'static str),
+    attempt: Option<String>,
+    confirmed_state: Option<&'static str>,
     successful_create: Option<std::time::Duration>,
 }
 impl Attempt<'_> {
@@ -113,6 +115,23 @@ impl Attempt<'_> {
     }
     pub fn outcome(&self) -> &'static str {
         ["success", "failure", "unknown", "cancelled"][self.outcome]
+    }
+    pub fn classification(&self) -> (&'static str, &'static str) {
+        self.classification
+    }
+    pub fn record_attempt(&mut self, value: String) {
+        if self.attempt.is_none() {
+            self.attempt = Some(value);
+        }
+    }
+    pub fn attempt_label(&self) -> &str {
+        self.attempt.as_deref().unwrap_or("1")
+    }
+    pub fn record_confirmed_state(&mut self, state: &'static str) {
+        self.confirmed_state = Some(state);
+    }
+    pub fn confirmed_state(&self) -> Option<&'static str> {
+        self.confirmed_state
     }
     pub fn finish<T>(&mut self, result: &Result<T, Status>) {
         self.outcome = match result {
@@ -218,6 +237,8 @@ impl CreationMetrics {
             started: Instant::now(),
             outcome: 3,
             classification: ("unknown", "unknown"),
+            attempt: None,
+            confirmed_state: None,
             successful_create: None,
         }
     }

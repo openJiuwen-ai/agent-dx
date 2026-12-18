@@ -45,7 +45,7 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 
 | 指标 | 类型/单位 | 标签和边界 | 上报位置 |
 | --- | --- | --- | --- |
-| `adx_environment_create_requests_total` | counter/调用 | `source="http"`；HTTP 在鉴权前 | API Server |
+| `adx_environment_create_requests_total` | counter/调用 | `source="http"`；HTTP 在鉴权前，含原生与 E2B 创建 | API Server |
 | `adx_environment_create_responses_total` | counter/调用 | 原有 outcome=success、failure、unknown、cancelled；含重试与重放 | API Server create 完成/取消 |
 | `adx_environment_create_in_flight` | gauge/调用 | 原有；只表示活跃调用 | API Server |
 | `adx_environment_create_duration_seconds` | histogram/秒 | 原有混合结果调用耗时 | API Server |

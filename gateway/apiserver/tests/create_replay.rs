@@ -583,6 +583,68 @@ async fn cached_create_tracks_current_state_and_receipt_target_without_extra_cal
 }
 
 #[tokio::test]
+async fn cached_replay_reports_confirmed_environment_state_in_create_span() {
+    let _serial = TRACE_TEST_LOCK.lock().await;
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let fixture = Fixture::new().await;
+    fixture.create("reused", "original").await.unwrap();
+    let mut owner = fixture.state.owners.lock().unwrap()["reused"].clone();
+    let calls = fixture.state.create_calls.load(Ordering::SeqCst);
+    for (state, expected_state, expected_code) in [
+        (pb::EnvironmentState::Paused, "paused", tonic::Code::Aborted),
+        (
+            pb::EnvironmentState::Failed,
+            "failed",
+            tonic::Code::FailedPrecondition,
+        ),
+        (
+            pb::EnvironmentState::Deleted,
+            "deleted",
+            tonic::Code::FailedPrecondition,
+        ),
+    ] {
+        exporter.reset();
+        let record = owner.record.as_mut().unwrap();
+        record.state = state as i32;
+        record.restart_pending = false;
+        record.resources_held = true;
+        record.revision += 1;
+        fixture.clients.put_owner(owner.clone()).await.unwrap();
+        let error = fixture.create("reused", "original").await.unwrap_err();
+        assert_eq!(error.code(), expected_code);
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        let create = spans
+            .iter()
+            .find(|span| span.name == "environment.create")
+            .expect("create total span missing");
+        let attribute = |key: &str| {
+            create
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == key)
+                .map(|attribute| attribute.value.to_string())
+        };
+        assert_eq!(
+            attribute("environment.create.outcome").as_deref(),
+            Some("failure")
+        );
+        assert_eq!(
+            attribute("environment.state").as_deref(),
+            Some(expected_state),
+            "{expected_state}: confirmed record state must be reported"
+        );
+        assert_eq!(attribute("result").as_deref(), Some("fail"));
+    }
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), calls);
+    provider.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_names_and_api_restart_do_not_transfer_creation_ownership() {
     for local_first in [false, true] {
         let fixture = Fixture::with_mode(600, local_first).await;
@@ -697,6 +759,32 @@ async fn private_metrics_include_rejected_http_arrivals_without_reporting_succes
             .unwrap();
         assert!(!response.status().is_success());
     }
+    let valid_key = "k".repeat(32);
+    for (path, api_key, body, status) in [
+        ("/sandboxes", "invalid", "{}", 401),
+        (
+            "/v2/sandboxes",
+            valid_key.as_str(),
+            r#"{"timeout":"invalid"}"#,
+            400,
+        ),
+        (
+            "/sandboxes",
+            valid_key.as_str(),
+            r#"{"templateID":"missing"}"#,
+            404,
+        ),
+    ] {
+        let response = client
+            .post(format!("http://{address}{path}"))
+            .header("X-API-Key", api_key)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "POST {path}");
+    }
     let text = client
         .get(format!("http://{monitoring}/metrics"))
         .send()
@@ -705,11 +793,19 @@ async fn private_metrics_include_rejected_http_arrivals_without_reporting_succes
         .text()
         .await
         .unwrap();
-    assert!(text.contains("adx_environment_create_requests_total{source=\"http\"} 3\n"));
-    assert!(
-        text.contains("adx_environment_create_rejections_total{reason=\"unauthenticated\"} 3\n"),
-        "{text}"
-    );
+    assert!(text.contains("adx_environment_create_requests_total{source=\"http\"} 6\n"));
+    for (reason, count) in [
+        ("unauthenticated", 4),
+        ("invalid_argument", 1),
+        ("unknown", 1),
+    ] {
+        assert!(
+            text.contains(&format!(
+                "adx_environment_create_rejections_total{{reason=\"{reason}\"}} {count}\n"
+            )),
+            "{text}"
+        );
+    }
     assert!(text.contains("adx_environment_create_responses_total{outcome=\"success\"} 0\n"));
     assert!(text.contains("adx_environment_create_in_flight 0\n"));
     assert_eq!(
@@ -2869,6 +2965,33 @@ async fn create_total_span_matches_metric_boundary_for_json_and_sse() {
             .attributes
             .iter()
             .any(|a| a.key.as_str() == "newly_created" && a.value.to_string() == "true"));
+        for (key, expected) in [
+            ("telemetry.kind", "lifecycle"),
+            ("telemetry.operation", "create"),
+            ("environment.state", "running"),
+            ("environment.create.stage", "state_publish"),
+        ] {
+            assert!(
+                create
+                    .attributes
+                    .iter()
+                    .any(|a| a.key.as_str() == key && a.value.to_string() == expected),
+                "{mode}: missing {key}={expected}"
+            );
+        }
+        for key in ["attempt", "environment.create.duration_ms"] {
+            let value = create
+                .attributes
+                .iter()
+                .find(|a| a.key.as_str() == key)
+                .unwrap_or_else(|| panic!("{mode}: missing {key}"))
+                .value
+                .to_string();
+            assert!(
+                value.parse::<u64>().is_ok(),
+                "{mode}: {key} must be numeric, got {value}"
+            );
+        }
         let elapsed = create
             .end_time
             .duration_since(create.start_time)
@@ -3003,6 +3126,27 @@ async fn create_total_span_records_errors_for_json_and_sse() {
             create.events.iter().any(|event| event.name == "exception"),
             "{mode}: create total span is missing the exception event"
         );
+        for (key, expected) in [
+            ("telemetry.kind", "lifecycle"),
+            ("telemetry.operation", "create"),
+            ("environment.create.outcome", "failure"),
+            ("environment.state", "unknown"),
+            ("environment.create.stage", "unknown"),
+            ("environment.create.reason", "unknown"),
+        ] {
+            assert!(
+                create
+                    .attributes
+                    .iter()
+                    .any(|a| a.key.as_str() == key && a.value.to_string() == expected),
+                "{mode}: missing {key}={expected}"
+            );
+        }
+        assert!(create
+            .attributes
+            .iter()
+            .any(|a| a.key.as_str() == "environment.create.duration_ms"
+                && a.value.to_string().parse::<u64>().is_ok()));
     }
 }
 
@@ -3043,15 +3187,118 @@ async fn cancelled_create_ends_total_span_without_losing_its_parent() {
         })
         .unwrap();
     assert_eq!(create.parent_span_id, parent.span_context.span_id());
+    assert!(matches!(create.status, opentelemetry::trace::Status::Unset));
+    assert!(create.events.is_empty());
+    assert_eq!(
+        create
+            .attributes
+            .iter()
+            .filter(|a| a.key.as_str() == "environment.create.outcome")
+            .count(),
+        1,
+        "cancellation must write the outcome guard exactly once"
+    );
     assert!(create
         .attributes
         .iter()
         .any(|a| a.key.as_str() == "environment.create.outcome"
             && a.value.to_string() == "cancelled"));
+    for (key, expected) in [
+        ("telemetry.kind", "lifecycle"),
+        ("telemetry.operation", "create"),
+    ] {
+        assert!(
+            create
+                .attributes
+                .iter()
+                .any(|a| a.key.as_str() == key && a.value.to_string() == expected),
+            "cancelled create missing {key}={expected}"
+        );
+    }
+    assert!(create
+        .attributes
+        .iter()
+        .any(|a| a.key.as_str() == "environment.id" && !a.value.to_string().is_empty()));
+    for key in [
+        "result",
+        "environment.state",
+        "environment.create.stage",
+        "environment.create.duration_ms",
+        "environment.create.reason",
+        "attempt",
+        "error.code",
+        "error.message",
+    ] {
+        assert!(
+            !create.attributes.iter().any(|a| a.key.as_str() == key),
+            "cancelled create must not write {key}"
+        );
+    }
     let metrics = fixture.service.metrics();
     assert!(metrics.contains("adx_environment_create_in_flight 0\n"));
     assert!(metrics.contains("adx_environment_create_responses_total{outcome=\"cancelled\"} 1\n"));
     fixture.state.release.notify_one();
+}
+
+#[tokio::test]
+async fn e2b_sandbox_create_keeps_caller_trace_and_returns_trace_id() {
+    let _serial = TRACE_TEST_LOCK.lock().await;
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let trace_id = "33333333333333333333333333333333";
+    let parent_span_id = "4444444444444444";
+    let traceparent = format!("00-{trace_id}-{parent_span_id}-03");
+    for path in ["/sandboxes", "/v2/sandboxes"] {
+        exporter.reset();
+        let fixture = Fixture::new().await;
+        let response = http::request(
+            fixture.api.clone(),
+            "POST",
+            path,
+            &[
+                ("X-API-Key", "k".repeat(32)),
+                ("Content-Type", "application/json".into()),
+                ("traceparent", traceparent.clone()),
+            ],
+            r#"{"templateID":"base"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), 201, "{path}: {:?}", response.body());
+        assert_eq!(
+            response
+                .headers()
+                .get("x-trace-id")
+                .and_then(|value| value.to_str().ok()),
+            Some(trace_id),
+            "{path}: X-Trace-Id response header"
+        );
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        let route = adx_observability::trace::http_route(path);
+        let http_span = spans
+            .iter()
+            .find(|span| {
+                span.name == format!("POST {route}")
+                    && span.span_context.trace_id().to_string() == trace_id
+            })
+            .unwrap_or_else(|| panic!("{path}: HTTP span missing: {spans:?}"));
+        assert_eq!(
+            http_span.parent_span_id.to_string(),
+            parent_span_id,
+            "{path}: caller parent must be preserved"
+        );
+        assert!(
+            spans.iter().any(|span| {
+                span.name == "environment.create"
+                    && span.span_context.trace_id().to_string() == trace_id
+                    && span.parent_span_id == http_span.span_context.span_id()
+            }),
+            "{path}: environment.create must stay under the HTTP span"
+        );
+    }
 }
 
 #[tokio::test]

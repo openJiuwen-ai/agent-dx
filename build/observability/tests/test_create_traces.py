@@ -58,6 +58,10 @@ class CreateTraceTests(unittest.TestCase):
     def url(address, path, query=''):
         return urllib.parse.urlunsplit(('http', address, path, query, ''))
 
+    @staticmethod
+    def normalize_trace_id(value):
+        return value.strip().lower().rjust(32, '0')
+
     def test_explore_shows_total_create_and_rejections(self):
         queries = []
         for name in ('adx-schedule.json', 'adx-environment-logs.json'):
@@ -73,25 +77,29 @@ class CreateTraceTests(unittest.TestCase):
         now = time.time_ns() - 1_000_000_000
         expected = set()
         resources = []
-        for name, route, wanted, environment, status in [
+        for index, (name, route, wanted, environment, status) in enumerate([
             ('environment.create', None, True, 'trace-timing-regression', 200),
             ('POST /api/environment/v1/environments', '/api/environment/v1/environments',
              False, 'trace-timing-regression', 200),
             ('POST /api/environment/create', '/api/environment/create', False, 'trace-timing-regression', 200),
+            ('POST /sandboxes', '/sandboxes', False, 'trace-timing-regression', 201),
+            ('POST /v2/sandboxes', '/v2/sandboxes', False, 'trace-timing-regression', 201),
             ('GET /api/environment/v1/environments/{id}', '/api/environment/v1/environments/{id}',
              True, 'trace-timing-regression', 200),
             ('POST /api/environment/v1/environments', '/api/environment/v1/environments',
              True, 'trace-timing-regression', 401),
             ('POST /api/environment/create', '/api/environment/create', True, 'trace-timing-regression', 400),
+            ('POST /sandboxes', '/sandboxes', True, 'trace-timing-regression', 401),
+            ('POST /v2/sandboxes', '/v2/sandboxes', True, 'trace-timing-regression', 500),
             ('POST /api/environment/v1/environments', '/api/environment/v1/environments',
              True, 'trace-timing-regression', 500),
             ('GET /healthz', '/healthz', False, 'trace-timing-regression', 200),
             ('GET /unmatched', '/unmatched', False, 'trace-timing-regression', 200),
             ('environment.create', None, False, 'different-cluster', 200),
-        ]:
-            trace_id = uuid.uuid4().hex
+        ]):
+            trace_id = '0000000000000000000000000000000a' if index == 0 else uuid.uuid4().hex
             if wanted:
-                expected.add(trace_id)
+                expected.add(self.normalize_trace_id(trace_id))
             attributes = [] if route is None else [
                 {'key': 'http.route', 'value': {'stringValue': route}},
                 {'key': 'http.response.status_code', 'value': {'stringValue': str(status)}},
@@ -115,14 +123,18 @@ class CreateTraceTests(unittest.TestCase):
         args = urllib.parse.urlencode({'q': queries[0], 'limit': 50, 'spss': 3})
         deadline = time.monotonic() + 20
         result = {}
+        observed = set()
         while time.monotonic() < deadline:
             with urllib.request.urlopen(self.url(self.http, '/api/search', args), timeout=10) as response:
                 result = json.load(response)
-            traces = {item['traceID'] for item in result.get('traces', [])}
-            if traces == expected:
+            observed = {
+                self.normalize_trace_id(item['traceID'])
+                for item in result.get('traces', [])
+            }
+            if observed == expected:
                 break
             time.sleep(0.2)
-        self.assertEqual({item['traceID'] for item in result.get('traces', [])}, expected, result)
+        self.assertEqual(observed, expected, result)
 
 
 if __name__ == '__main__':

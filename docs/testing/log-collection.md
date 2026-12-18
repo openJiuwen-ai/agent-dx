@@ -8,7 +8,7 @@
 
 Rust 日志格式化统一关闭 ANSI 颜色和样式，终端、stdout 和组件文件日志采用相同规则，无需设置 `NO_COLOR`。Rust 输出包括时间、级别、target 和 fields；Rust API Server 输出时间、级别、event 和 HTTP 路由模板、方法、状态、耗时。Collector 将日志解析为结构化 body，并附加 `service.name`（Supervisor 服务 ID）、`adx.node.id` 和文件路径。Redis 等纯文本仍可采集，保留原文。
 
-adxlet 的 `environment_operation_completed` 事件记录 environment_id、generation、revision 和操作返回时的状态。API 请求日志只记录路由模板，不记录 URL 查询参数、Authorization、正文和用户文件。开启Trace后，API请求日志包含Trace ID与Span ID，adxlet操作完成日志记录traceparent；接线与采样配置见[跨组件Trace](distributed-traces.md)。
+adxlet 的 `environment_operation_completed` 事件记录 environment_id、generation、revision 和操作返回时的状态。API 请求日志只记录路由模板，不记录 URL 查询参数、Authorization、正文和用户文件。开启 Trace 后，处于 Span 作用域的 API 请求日志包含 Trace ID 与 Span ID，创建链路操作完成日志记录 traceparent；API Server 仅精确的 `GET /api/instances?instance_id=` 轮询 HTTP 入口请求走 `Trace::disabled()`，请求日志不依赖 Trace ID，其余请求日志按 Span 作用域关联 Trace ID/Span ID，内部业务 Span 仍按自身上下文导出；接线与采样配置见[跨组件Trace](distributed-traces.md)。
 
 ## 进程部署
 

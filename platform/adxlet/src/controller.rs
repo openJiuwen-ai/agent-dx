@@ -139,6 +139,7 @@ struct Envelope {
 }
 impl Envelope {
     fn new(command: Command, reply: Reply) -> Self {
+        let create = matches!(&command, Command::Create(_) | Command::Clone(_, _));
         let trace = (!matches!(
             command,
             Command::Tick(_)
@@ -146,7 +147,13 @@ impl Envelope {
                 | Command::CheckAuthority(_, _)
                 | Command::ReapOrphan(_, _)
         ))
-        .then(|| adx_observability::trace::Trace::child("environment.queue"));
+        .then(|| {
+            let trace = adx_observability::trace::Trace::child("environment.queue");
+            if create {
+                trace.mark_lifecycle("create");
+            }
+            trace
+        });
         Self {
             command,
             reply,
@@ -559,6 +566,7 @@ fn spawn_controller(
         observed_demand: 0,
         auto_pause_guard: None,
         create_deadline: None,
+        lifecycle_create: false,
         stopped_runtime_ids,
     };
     controller.publish_view();
@@ -753,8 +761,10 @@ fn spawn_controller(
                 trace.attribute("environment.id", controller.record.spec.id.clone());
             }
             let reconciliation = matches!(&command, Command::CheckAuthority(_, _));
+            let create_command = matches!(&command, Command::Create(_) | Command::Clone(_, _));
             let environment_id = controller.record.spec.id.clone();
             let retry_count = controller.record.restart_attempts.to_string();
+            controller.lifecycle_create = create_command;
             // Keep the large command future out of the actor's tracing wrappers.
             // Commands still execute serially within this task.
             let dispatch = Box::pin(controller.dispatch(command, reply));
@@ -762,6 +772,9 @@ fn spawn_controller(
                 let work = trace.scope(|| {
                     adx_observability::trace::with_current_context(async {
                         let execute = adx_observability::trace::Trace::child("environment.execute");
+                        if create_command {
+                            execute.mark_lifecycle("create");
+                        }
                         execute.attribute("environment.id", environment_id.clone());
                         execute.attribute("restart.count", retry_count.clone());
                         execute.run(dispatch).await;
@@ -780,6 +793,7 @@ fn spawn_controller(
                 // own lifecycle spans only when that work actually occurs.
                 dispatch.await;
             }
+            controller.lifecycle_create = false;
             if controller.record.state == EnvironmentState::Failed {
                 controller.retry_lifecycle();
             }
@@ -1201,6 +1215,7 @@ struct Controller {
     snapshot_publication: Option<snapshots::SnapshotPublication>,
     create_deadline: Option<tokio::time::Instant>,
     auto_pause_guard: Option<AutoPauseGuard>,
+    lifecycle_create: bool,
     demand: Arc<std::sync::atomic::AtomicU64>,
     observed_demand: u64,
     recovery_files: Option<ExecutionInput>,
@@ -1640,9 +1655,13 @@ impl Controller {
         } else {
             Vec::new()
         };
+        let commit_trace = adx_observability::trace::Trace::child("environment.state.commit");
+        if self.lifecycle_create {
+            commit_trace.mark_lifecycle("create");
+        }
         let durability = timeout(
             self.services.operation_timeout,
-            adx_observability::trace::Trace::child("environment.state.commit").run_result(async {
+            commit_trace.run_result(async {
                 adx_observability::trace::attribute("environment.id", self.record.spec.id.clone());
                 if self.record.state == EnvironmentState::Deleted {
                     self.services
@@ -1824,8 +1843,12 @@ impl Controller {
                 .await?;
             self.create_stage(adx_core::observation::CreateStage::RuntimeStart);
             let runtime_start_started = Instant::now();
+            let runtime_start = adx_observability::trace::Trace::child("environment.runtime.start");
+            if self.lifecycle_create {
+                runtime_start.mark_lifecycle("create");
+            }
             self.record.runtime.ip = Some(
-                adx_observability::trace::Trace::child("environment.runtime.start")
+                runtime_start
                     .run_result(async {
                         adx_observability::trace::attribute(
                             "environment.id",
@@ -1911,6 +1934,9 @@ impl Controller {
             stage = "Execd readiness";
             let runtime_ready_started = Instant::now();
             let ready = adx_observability::trace::Trace::child("environment.runtime.ready");
+            if self.lifecycle_create {
+                ready.mark_lifecycle("create");
+            }
             ready.attribute("environment.id", self.record.spec.id.clone());
             let ready_result = ready
                 .scope_result(self.services.readiness.wait_ready(&self.record))
@@ -1930,7 +1956,11 @@ impl Controller {
             stage = "route activation";
             self.create_stage(adx_core::observation::CreateStage::RouteActivation);
             let route_started = Instant::now();
-            adx_observability::trace::Trace::child("environment.route.activate")
+            let route = adx_observability::trace::Trace::child("environment.route.activate");
+            if self.lifecycle_create {
+                route.mark_lifecycle("create");
+            }
+            route
                 .run_result(async {
                     adx_observability::trace::attribute(
                         "environment.id",

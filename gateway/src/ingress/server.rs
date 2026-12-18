@@ -1361,8 +1361,8 @@ impl Ingress {
         request.headers_mut().remove(TIMEOUT_HEADER);
         request.extensions_mut().insert(processing.clone());
         let request_id = ensure_request_id(&mut request);
-        let instance_id = self.access_fields(&request).1;
-        let route = match self.access_fields(&request).0 {
+        let (access_kind, instance_id, _) = self.access_fields(&request);
+        let route = match access_kind {
             "port-forwarding" => "/{environment}/{port}/*",
             "tunnel" => "/tunnel/*",
             "direct" => self
@@ -1382,19 +1382,23 @@ impl Ingress {
                 .get("x-request-id")
                 .and_then(|v| v.to_str().ok()),
         );
-        let trace = adx_observability::trace::Trace::http_with_correlation(
-            request.method().as_str(),
-            route,
-            request
-                .headers()
-                .get("traceparent")
-                .and_then(|v| v.to_str().ok()),
-            request
-                .headers()
-                .get("tracestate")
-                .and_then(|v| v.to_str().ok()),
-            correlation,
-        );
+        let trace = if is_instance_poll(access_kind, request.method(), request.uri()) {
+            adx_observability::trace::Trace::disabled()
+        } else {
+            adx_observability::trace::Trace::http_with_correlation(
+                request.method().as_str(),
+                route,
+                request
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok()),
+                request
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                correlation,
+            )
+        };
         trace.attribute(adx_observability::semconv::COMPONENT, "ingress".to_owned());
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
@@ -1670,6 +1674,11 @@ impl Ingress {
                     .unwrap_or_default(),
                 target.map(|value| value.1).unwrap_or_default(),
             );
+        }
+        match self.e2b_target(request) {
+            Ok(Some(target)) => return ("port-forwarding", target.sandbox_id, target.port),
+            Err(()) => return ("invalid-e2b", String::new(), 0),
+            Ok(None) => {}
         }
         if let Some(parsed) = self.port_host_route(request) {
             return (
@@ -3785,6 +3794,22 @@ fn strip_token_query(query: &str) -> String {
         .finish()
 }
 
+/// Instance polling requests forwarded through the control plane stay silent;
+/// all other Ingress requests retain their HTTP entry span.
+fn is_instance_poll(access_kind: &str, method: &http::Method, uri: &http::Uri) -> bool {
+    if access_kind != "control-plane"
+        || *method != http::Method::GET
+        || uri.path().trim_end_matches('/') != "/api/instances"
+    {
+        return false;
+    }
+    uri.query().is_some_and(|query| {
+        query
+            .split('&')
+            .any(|parameter| parameter.split('=').next() == Some("instance_id"))
+    })
+}
+
 /// Connection and route failures are server-side failures; record an OTel
 /// exception on the entry span. Client errors (404, auth, forbidden) stay
 /// Unset per OTel conventions.
@@ -5300,3 +5325,66 @@ mod watch_close_contract_tests {
 #[cfg(test)]
 #[path = "server/e2b_http_tests.rs"]
 mod e2b_http_tests;
+
+#[cfg(test)]
+mod trace_route_tests {
+    use super::is_instance_poll;
+    use http::{Method, Uri};
+
+    fn poll(method: Method, uri: &str) -> bool {
+        is_instance_poll("control-plane", &method, &uri.parse::<Uri>().unwrap())
+    }
+
+    #[test]
+    fn only_instance_poll_requests_suppress_ingress_http_spans() {
+        for uri in [
+            "/api/instances?instance_id=env-1",
+            "/api/instances/?instance_id=env-1",
+            "/api/instances?foo=bar&instance_id=env-1",
+            "/api/instances?instance_id=env-1&foo=bar",
+            "/api/instances?instance_id=",
+        ] {
+            assert!(poll(Method::GET, uri), "{uri} must suppress the span");
+        }
+        for uri in [
+            "/api/instances",
+            "/api/instances/",
+            "/api/instances?foo=bar",
+            "/api/instances?instance_id_extra=env-1",
+            "/api/instances/env-1?instance_id=env-1",
+            "/api/instances-extra?instance_id=env-1",
+            "/api/environment/v1/environments?instance_id=env-1",
+            "/api/instances?foo=instance_id",
+        ] {
+            assert!(!poll(Method::GET, uri), "{uri} must keep the span");
+        }
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::HEAD,
+            Method::OPTIONS,
+        ] {
+            let uri = "/api/instances?instance_id=env-1";
+            assert!(
+                !poll(method.clone(), uri),
+                "{method} {uri} must keep the span"
+            );
+        }
+        let uri = "/api/instances?instance_id=env-1".parse::<Uri>().unwrap();
+        for access_kind in [
+            "direct",
+            "port-forwarding",
+            "tunnel",
+            "reverse-proxy",
+            "ssh",
+            "unmatched",
+        ] {
+            assert!(
+                !is_instance_poll(access_kind, &Method::GET, &uri),
+                "{access_kind} must keep the span"
+            );
+        }
+    }
+}

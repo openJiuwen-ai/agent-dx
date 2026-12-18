@@ -378,6 +378,7 @@ impl EnvironmentService {
         self.validate_host_mounts(&spec)
             .inspect_err(|error| self.creation_metrics.rejection(error))?;
         let trace = adx_observability::trace::Trace::child("environment.create");
+        trace.mark_lifecycle("create");
         trace.attribute("environment.id", spec.id.clone());
         // Single writer for the terminal outcome: `finish` records the actual
         // value, while the guard records "cancelled" if this future is dropped
@@ -416,8 +417,28 @@ impl EnvironmentService {
                 // Sets Error status and records the bounded `exception` event;
                 // the terminal attributes above stay unchanged.
                 trace.record_error("create", error.message().to_owned());
-                trace.scope(|| write_retry_status_attributes(error));
+                trace.scope(|| write_retry_status_attributes(error, &mut attempt));
             }
+        }
+        let (stage, reason) = match &result {
+            Ok(_) => ("state_publish", None),
+            Err(_) => {
+                let (stage, reason) = attempt.classification();
+                (stage, Some(reason))
+            }
+        };
+        trace.attribute("environment.create.stage", stage.to_owned());
+        trace.attribute(
+            "environment.create.duration_ms",
+            attempt.elapsed().as_millis().to_string(),
+        );
+        trace.attribute("attempt", attempt.attempt_label().to_owned());
+        trace.attribute(
+            "environment.state",
+            attempt.confirmed_state().unwrap_or("unknown").to_owned(),
+        );
+        if let Some(reason) = reason {
+            trace.attribute("environment.create.reason", reason.to_owned());
         }
         // Emit the completion log under the `environment.create` span. This
         // keeps the terminal log attributed to the create span even when the
@@ -512,6 +533,7 @@ impl EnvironmentService {
             let record = owner
                 .record
                 .ok_or_else(|| Status::data_loss("environment directory returned no record"))?;
+            attempt.record_confirmed_state(environment_state_name(record.state));
             let mut response = existing_running_response(&input, &record)?;
             if let Ok(previous) = result {
                 response["newlyCreated"] = Value::Bool(
@@ -635,6 +657,7 @@ impl EnvironmentService {
                     )
                 {
                     write_create_target(&record, "replay");
+                    attempt.record_confirmed_state(environment_state_name(record.state));
                     return existing_running_response(input, &record);
                 }
                 let assignment = record
@@ -674,6 +697,7 @@ impl EnvironmentService {
         if result.durability != pb::Durability::Published as i32 {
             return Err(Status::unavailable("create is not durably confirmed"));
         }
+        attempt.record_confirmed_state(environment_state_name(record.state));
         let allow_seed = source == "central"
             && !retry_pending
             && record
@@ -682,7 +706,7 @@ impl EnvironmentService {
                 .is_some_and(|value| value.id == spec.id);
         let source = if retry_pending { "replay" } else { source };
         write_create_target(&record, source);
-        write_retry_result_attributes(&result);
+        write_retry_result_attributes(&result, attempt);
         *expected_assignment = record.assignment.clone();
         let mut response = existing_running_response(input, &record)?;
         // This bit comes from the node's creation result, never requestId echo
@@ -741,6 +765,21 @@ impl EnvironmentService {
             attempt.successful_create(attempt.elapsed());
         }
         Ok(response)
+    }
+}
+
+fn environment_state_name(state: i32) -> &'static str {
+    match pb::EnvironmentState::try_from(state) {
+        Ok(pb::EnvironmentState::Pending) => "pending",
+        Ok(pb::EnvironmentState::Starting) => "starting",
+        Ok(pb::EnvironmentState::Running) => "running",
+        Ok(pb::EnvironmentState::Deleting) => "deleting",
+        Ok(pb::EnvironmentState::Deleted) => "deleted",
+        Ok(pb::EnvironmentState::Failed) => "failed",
+        Ok(pb::EnvironmentState::Pausing) => "pausing",
+        Ok(pb::EnvironmentState::Paused) => "paused",
+        Ok(pb::EnvironmentState::Resuming) => "resuming",
+        _ => "unknown",
     }
 }
 
@@ -844,7 +883,8 @@ fn write_create_target(record: &pb::EnvironmentRecord, source: &str) {
     adx_observability::trace::attribute("source", source.to_owned());
 }
 
-fn write_retry_result_attributes(result: &pb::EnvironmentResult) {
+fn write_retry_result_attributes(result: &pb::EnvironmentResult, attempt: &mut Attempt<'_>) {
+    attempt.record_attempt(result.create_attempts.max(1).to_string());
     adx_observability::trace::attribute("schedule.attempts", result.create_attempts.to_string());
     adx_observability::trace::attribute("retry.count", result.retry_count.to_string());
     if !result.retry_first_error_code.is_empty() {
@@ -861,7 +901,7 @@ fn write_retry_result_attributes(result: &pb::EnvironmentResult) {
     }
 }
 
-fn write_retry_status_attributes(status: &Status) {
+fn write_retry_status_attributes(status: &Status, attempt: &mut Attempt<'_>) {
     let value = |key: &str| {
         status
             .metadata()
@@ -870,6 +910,10 @@ fn write_retry_status_attributes(status: &Status) {
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
     };
+    let attempt_value = value("adx-create-attempt")
+        .or_else(|| value("adx-create-attempts"))
+        .unwrap_or_else(|| "1".to_owned());
+    attempt.record_attempt(attempt_value);
     if let Some(value) = value("adx-create-attempts") {
         adx_observability::trace::attribute("schedule.attempts", value);
     }

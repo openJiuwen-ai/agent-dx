@@ -132,13 +132,16 @@ pub fn route(path: &str) -> bool {
         || path.starts_with("/templates/")
         || path.starts_with("/v2/templates/")
 }
-pub async fn handle(
+pub(crate) async fn handle(
     api: Arc<Api>,
     request: Request<Incoming>,
     caller: pb::CallerContext,
+    mut rejection: crate::metrics::Rejection<'_>,
 ) -> Response<Body> {
     if api.clients.config.e2b.is_none() {
-        return error(Status::unimplemented("E2B API is disabled"));
+        let status = Status::unimplemented("E2B API is disabled");
+        rejection.status(&status);
+        return error(status);
     }
     let raw_path = request.uri().path().to_owned();
     let path = raw_path.trim_end_matches('/').to_owned();
@@ -149,9 +152,11 @@ pub async fn handle(
         match (request.method().as_str(), path.as_str()) {
             // Creating a sandbox builds a large lifecycle/RPC future. Keep that
             // polling chain off the default HTTP worker frame.
-            ("POST", "/sandboxes" | "/v2/sandboxes") => Box::pin(create(&api, request, &caller))
-                .await
-                .map(|v| (201, v)),
+            ("POST", "/sandboxes" | "/v2/sandboxes") => {
+                Box::pin(create(&api, request, &caller, &mut rejection))
+                    .await
+                    .map(|v| (201, v))
+            }
             ("GET", _) if raw_path.starts_with(TEMPLATE_ALIAS_PREFIX) => {
                 Box::pin(template_alias_lookup(&api, &raw_path, &caller))
                     .await
@@ -203,8 +208,14 @@ pub async fn handle(
         }
     };
     let mut response = match result {
-        Ok((status, value)) => raw(status, value),
-        Err(status) => error(status),
+        Ok((status, value)) => {
+            rejection.accepted();
+            raw(status, value)
+        }
+        Err(status) => {
+            rejection.status(&status);
+            error(status)
+        }
     };
     if super::keys::route(&path) {
         response.headers_mut().insert(
@@ -274,12 +285,14 @@ async fn create(
     api: &Api,
     request: Request<Incoming>,
     caller: &pb::CallerContext,
+    rejection: &mut crate::metrics::Rejection<'_>,
 ) -> Result<Value, Status> {
     let input: CreateRequest = decode(request).await?;
     input.validate().map_err(validation)?;
     let spec = Box::pin(super::templates::create_spec(api, &input, caller)).await?;
     let id = spec.id.clone();
     let request_id = operation_id("create");
+    rejection.accepted();
     Box::pin(
         api.environment_service
             .create(spec, json!({"e2b":true}), &request_id, caller),

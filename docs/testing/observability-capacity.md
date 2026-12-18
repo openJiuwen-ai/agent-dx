@@ -10,7 +10,7 @@ API Server 的私有 `metrics_listen` 暴露 `GET /metrics`，示例地址是
 
 | 指标 | 口径 |
 | --- | --- |
-| `adx_environment_create_requests_total{source="http"}` | 创建入口请求数。HTTP 在身份认证和参数校验之前计数，覆盖同步、SSE、兼容创建接口及其重试。转发层不重复计数。 |
+| `adx_environment_create_requests_total{source="http"}` | 创建入口请求数。HTTP 在身份认证和参数校验之前计数，覆盖原生同步、SSE、E2B 创建及兼容创建接口及其重试。转发层不重复计数。 |
 | `adx_environment_create_responses_total{outcome="success|failure|unknown|cancelled"}` | 已进入创建应用服务的调用结果，包含重放响应。结构化调度取消和确认的业务失败为 failure；无法确认执行结果的传输错误为 unknown；调用 future 被丢弃为 cancelled。unknown/cancelled 不代表创建失败。参数校验前的拒绝另有 rejections 计数，不计入调用结果。 |
 | `adx_environment_create_in_flight` | 正在等待创建结果的应用服务调用，包含等待重放结果的调用。SSE 响应头返回不会提前减去后台创建。 |
 | `adx_environment_create_duration_seconds` | 应用服务调用开始至最终结果或取消的耗时 Histogram，覆盖排队、就绪及提交确认，包含重放调用；与 `environment.create` Span 同口径，JSON 与 SSE 共用。排除进入服务前的认证、参数转换及 SDK 传输/重试；固定 12 个有限桶。 |
@@ -151,7 +151,8 @@ Environment 明细页使用采样年龄过滤当前 CPU/内存，Paused 列表�
 ## 巡检 Trace
 
 正常权限核对只比较 Coordinator 缓存与节点记录；一致的 Running、Paused 和已释放终态记录不创建 `environment.queue` / `environment.execute`。记录差异、恢复和清理保留 `environment.authority_reconcile`，失败结果标记错误。
-生命周期由主动控制流、后端退出通知和实例截止时间推进。退出保留 `environment.unexpected_exit`，自动暂停保留 `environment.auto_pause`，状态提交和运行时启动继续记录原有 Span。CPU、内存采集独立运行，不查询生命周期或触发状态变更。
+生命周期由主动控制流、后端退出通知和实例截止时间推进。退出保留 `environment.unexpected_exit`，自动暂停保留 `environment.auto_pause`，恢复点过期保留 `environment.checkpoint_expired`，状态提交和运行时启动继续记录原有 Span。CPU、内存采集独立运行，不查询生命周期或触发状态变更。
+API Server 对所有 HTTP 请求创建 HTTP 入口 Span，仅精确的 `GET /api/instances?instance_id=` 轮询请求走 `Trace::disabled()`，不创建 HTTP 入口 Span；业务 Span 仍按各自调用链产生与导出。
 Execd 的无入站 Trace 上下文健康检查、指标抓取和 HTTP 状态轮询同样不创建 Span；
 带上下文的诊断请求、业务请求和控制写操作保留 HTTP Trace。
 

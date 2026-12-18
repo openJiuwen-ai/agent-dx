@@ -124,6 +124,7 @@ impl RuntimeDriver for RuntimeRouter {
         deadline: Instant,
     ) -> Result<IpAddr> {
         let trace = adx_observability::trace::Trace::child("sandbox.create");
+        trace.mark_lifecycle("create");
         trace.attribute("environment.id", spec.id.clone());
         trace.attribute("runtime.id", id.to_owned());
         trace.attribute("sandbox.backend", spec.runtime_class.clone());

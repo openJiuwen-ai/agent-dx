@@ -129,29 +129,24 @@ impl Api {
                 _ => {}
             }
         }
-        if request.method() == hyper::Method::POST
-            && percent_encoding::percent_decode_str(request.uri().path())
-                .decode_utf8()
-                .is_ok_and(|path| {
-                    matches!(
-                        path.trim_end_matches('/'),
-                        "/api/environment/v1/environments" | "/api/environment/create"
-                    )
-                })
-        {
+        if is_creation_request(request.method(), request.uri().path()) {
             self.environment_service.creation_metrics.http_request();
         }
         let correlation = trace::correlation_id(
             header(&request, "x-trace-id"),
             header(&request, "x-request-id"),
         );
-        let trace = trace::Trace::http_with_correlation(
-            request.method().as_str(),
-            trace::http_route(request.uri().path()),
-            header(&request, "traceparent"),
-            header(&request, "tracestate"),
-            correlation,
-        );
+        let trace = if is_instance_poll(request.method(), request.uri()) {
+            trace::Trace::disabled()
+        } else {
+            trace::Trace::http_with_correlation(
+                request.method().as_str(),
+                trace::http_route(request.uri().path()),
+                header(&request, "traceparent"),
+                header(&request, "tracestate"),
+                correlation,
+            )
+        };
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
         } else {
@@ -209,15 +204,7 @@ impl Api {
         Ok(response)
     }
     async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
-        let create_route = request.method() == hyper::Method::POST
-            && percent_encoding::percent_decode_str(request.uri().path())
-                .decode_utf8()
-                .is_ok_and(|path| {
-                    matches!(
-                        path.trim_end_matches('/'),
-                        "/api/environment/v1/environments" | "/api/environment/create"
-                    )
-                });
+        let create_route = is_creation_request(request.method(), request.uri().path());
         let mut rejection = self
             .environment_service
             .creation_metrics
@@ -291,6 +278,7 @@ impl Api {
                 Ok(caller) => caller,
                 Err(error) => {
                     if e2b_route {
+                        rejection.status(&error);
                         return crate::e2b::http::authentication_error(error);
                     }
                     rejection.status(&error);
@@ -307,7 +295,13 @@ impl Api {
         if e2b_route {
             // Keep the opt-in adapter's RPC futures off the native request
             // frame; both protocols share this listener on default stacks.
-            return Box::pin(crate::e2b::http::handle(self.clone(), request, caller)).await;
+            return Box::pin(crate::e2b::http::handle(
+                self.clone(),
+                request,
+                caller,
+                rejection,
+            ))
+            .await;
         }
         Box::pin(self.handle_native(request, caller, request_id, rejection)).await
     }
@@ -1669,6 +1663,33 @@ fn agent_route(method: &str, path: &str) -> bool {
                 | ("GET", "files/download" | "files/list")
         )
 }
+fn is_creation_request(method: &hyper::Method, path: &str) -> bool {
+    *method == hyper::Method::POST
+        && percent_encoding::percent_decode_str(path)
+            .decode_utf8()
+            .is_ok_and(|path| {
+                matches!(
+                    path.trim_end_matches('/'),
+                    "/api/environment/v1/environments"
+                        | "/api/environment/create"
+                        | "/sandboxes"
+                        | "/v2/sandboxes"
+                )
+            })
+}
+
+/// Instance polling requests stay silent; all other API Server requests retain
+/// their HTTP entry span.
+fn is_instance_poll(method: &hyper::Method, uri: &hyper::Uri) -> bool {
+    *method == hyper::Method::GET
+        && uri.path().trim_end_matches('/') == "/api/instances"
+        && uri.query().is_some_and(|query| {
+            query
+                .split('&')
+                .any(|parameter| parameter.split('=').next() == Some("instance_id"))
+        })
+}
+
 fn route_name(path: &str) -> &'static str {
     if path.starts_with("/global-scheduler/") {
         "/global-scheduler/*"
@@ -2676,5 +2697,94 @@ mod error_contract_tests {
             .code(),
             Code::Unauthenticated
         );
+    }
+}
+
+#[cfg(test)]
+mod trace_route_tests {
+    use super::{is_creation_request, is_instance_poll};
+    use hyper::{Method, Uri};
+
+    fn poll(method: Method, uri: &str) -> bool {
+        is_instance_poll(&method, &uri.parse::<Uri>().unwrap())
+    }
+
+    #[test]
+    fn only_creation_posts_count_as_creation_requests() {
+        assert!(is_creation_request(
+            &Method::POST,
+            "/api/environment/v1/environments"
+        ));
+        assert!(is_creation_request(
+            &Method::POST,
+            "/api/environment/create"
+        ));
+        assert!(is_creation_request(
+            &Method::POST,
+            "/api/environment/v1/environments/"
+        ));
+        for path in ["/sandboxes", "/v2/sandboxes", "/v2/sandboxes/"] {
+            assert!(
+                is_creation_request(&Method::POST, path),
+                "POST {path} must count as a creation request"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "/api/instances"),
+            (Method::GET, "/api/environment/v1/environments"),
+            (Method::DELETE, "/api/environment/v1/environments/adx-a"),
+            (Method::POST, "/api/environment/v1/environments/adx-a/pause"),
+            (Method::POST, "/api/admin/v1/keys"),
+            (Method::GET, "/sandboxes"),
+            (Method::DELETE, "/sandboxes/adx-a"),
+            (Method::GET, "/v2/sandboxes"),
+            (Method::POST, "/snapshots"),
+            (Method::GET, "/healthz"),
+            (Method::GET, "/metrics"),
+        ] {
+            assert!(
+                !is_creation_request(&method, path),
+                "{method} {path} must not count as a creation request"
+            );
+        }
+    }
+
+    #[test]
+    fn only_instance_poll_requests_suppress_http_spans() {
+        for uri in [
+            "/api/instances?instance_id=env-1",
+            "/api/instances/?instance_id=env-1",
+            "/api/instances?foo=bar&instance_id=env-1",
+            "/api/instances?instance_id=env-1&foo=bar",
+            "/api/instances?instance_id=",
+        ] {
+            assert!(poll(Method::GET, uri), "{uri} must suppress the span");
+        }
+        for uri in [
+            "/api/instances",
+            "/api/instances/",
+            "/api/instances?foo=bar",
+            "/api/instances?instance_id_extra=env-1",
+            "/api/instances/env-1?instance_id=env-1",
+            "/api/instances-extra?instance_id=env-1",
+            "/api/environment/v1/environments?instance_id=env-1",
+            "/api/instances?foo=instance_id",
+        ] {
+            assert!(!poll(Method::GET, uri), "{uri} must keep the span");
+        }
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::HEAD,
+            Method::OPTIONS,
+        ] {
+            let uri = "/api/instances?instance_id=env-1";
+            assert!(
+                !poll(method.clone(), uri),
+                "{method} {uri} must keep the span"
+            );
+        }
     }
 }

@@ -29,6 +29,9 @@ async fn http_interface_names_keep_method_route_parent_and_hide_user_input() {
         ("/api/instances?instance_id=private-id", "/api/instances"),
         ("/invoke?path=private-file", "/invoke"),
         ("/download?path=private-file", "/download"),
+        ("/sandboxes", "/sandboxes"),
+        ("/v2/sandboxes?limit=10", "/v2/sandboxes"),
+        ("/v2/sandboxes/", "/v2/sandboxes"),
         ("/global-scheduler/resources", "/global-scheduler/resources"),
         ("/api/admin/v1/keys/private-key", "/api/admin/v1/keys/{id}"),
         ("/unknown/private-id", "/unmatched"),
@@ -40,7 +43,7 @@ async fn http_interface_names_keep_method_route_parent_and_hide_user_input() {
     }
     provider.force_flush().unwrap();
     let spans = exporter.get_finished_spans().unwrap();
-    assert_eq!(spans.len(), 10);
+    assert_eq!(spans.len(), 13);
     for span in spans {
         assert!(span.name.starts_with("POST /"));
         assert!(!span.name.contains("private") && !span.name.contains("secret"));
