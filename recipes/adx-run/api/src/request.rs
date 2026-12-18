@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 pub struct RequestContext {
     deadline: Instant,
-    progress: RequestProgress,
+    pub(crate) progress: RequestProgress,
     publication_id: Option<String>,
 }
 impl RequestContext {

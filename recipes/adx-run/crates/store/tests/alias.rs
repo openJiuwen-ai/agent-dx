@@ -364,14 +364,16 @@ async fn omitted_rules_cannot_silently_clear_a_target() {
         "2"
     );
     config.rules.clear();
-    assert!(state
-        .update_alias(&config, Some(&next), true)
-        .await
-        .is_err());
-    state
-        .update_alias(&config, Some(&next), false)
-        .await
-        .unwrap();
+    let mut update = activator::AliasUpdate {
+        config,
+        expected_revision: Some(next.as_str().into()),
+        rules_omitted: true,
+        service_pool: None,
+        operation_id: None,
+    };
+    assert!(state.update_alias(&update).await.is_err());
+    update.rules_omitted = false;
+    state.update_alias(&update).await.unwrap();
     assert_eq!(state.selected_version(&scope).await.unwrap(), "1");
 }
 

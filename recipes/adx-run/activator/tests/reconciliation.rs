@@ -38,6 +38,8 @@ impl Environment for Platform {
                 tenant: request.tenant.clone(),
                 phase: EnvironmentPhase::Running,
                 ready: true,
+                assignment_generation: None,
+                creation_generation: None,
                 runtime_id: Some(request.id.clone()),
                 message: None,
             })
@@ -339,6 +341,8 @@ async fn failed_candidate_cleanup_retries_without_delaying_other_bindings() {
             tenant: failed.tenant.clone(),
             phase: EnvironmentPhase::Failed,
             ready: false,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: None,
             message: None,
         },

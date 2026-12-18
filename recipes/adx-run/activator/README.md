@@ -35,7 +35,7 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 | `bindings/activate` | scope、expected_generation?、bypasscache?、parameters? | 热命中续期返回 AgentBinding 绑定；未命中或显式 bypass 时读取 Redis 并查询/创建 Environment |
 | `bindings/delete` | scope | 平台确认删除或明确返回 NotFound 后条件清理元数据 |
 
-仅可信服务可传入租户 scope；公网租户认证在 Gateway 完成。端点不持有用户流量，不限制 HTTP/WS/SSH 并发。`x-adx-deadline-ms` 传递入口绝对期限，创建 Environment 时以剩余期限限制 API Server HTTP 等待。API Server 当前不接受此绝对期限：`createTimeoutSeconds` 使用固定配置，使相同创建操作的重试请求体保持一致；后端可能继续运行到自己的期限。参与调用的主机需要同步时钟。写入响应超时不表示拒绝，调用方复用原身份查询或重试。
+仅可信服务可传入租户 scope；公网租户认证在 Gateway 完成。端点不持有用户流量。普通 Binding 不限制 HTTP/WS/SSH 并发，共享池通过准入事务限制成员并发。`x-adx-deadline-ms` 传递入口绝对期限，创建 Environment 时以剩余期限限制 API Server HTTP 等待。API Server 当前不接受此绝对期限：`createTimeoutSeconds` 使用固定配置，使相同创建操作的重试请求体保持一致；后端可能继续运行到自己的期限。参与调用的主机需要同步时钟。写入响应超时不表示拒绝，调用方复用原身份查询或重试。
 
 列表默认每页 50 条，最多 100 条，返回 `bindings` 和 `next_page_token`。分页 token 绑定租户、模板及 template_ref，非法参数或跨范围 token 返回 Invalid；模板不存在返回 NotFound。列表包含 Deleting 元数据，不表示平台运行状态，并发更新期间不提供快照。删除完成后的独立回源请求可重建同名 AgentBinding；回源发现 Deleting 返回 Conflict。其他副本的热缓存允许短暂陈旧，删除中的并发请求可能成功或失败。
 
@@ -239,3 +239,11 @@ HTTP 模式复用线上既有 CREATE 错误协议：409 的 `message` 必须精�
 API Server 在重放 CREATE 成功缓存前校验现有本地 Env 目录，Activator 直接使用已确认的 CREATE 成功响应，不再增加成功后的 GET。该 Activator 行为需要配套 API Server 的成功缓存校验修复；终态 409 后确认原 Env 不存在的 GET 仍保留。
 
 Alias目标变化会先退役原候选；清理完成时同时移除该候选的创建尝试元数据，不改Binding generation。此机制不会改变业务请求对current的解析、主动暂停旧Env或保留休眠状态的既有灰度行为。
+
+### 共享别名成员就绪
+
+Activator 启动后自动对账共享池。控制器在别名配置提交后逐批持久化并创建固定版本成员。Platform 报告 `Running`、`ready=true` 和运行 ID 后，成员进入 `ready`。Run 记录观察到的分配代次和创建代次，已隔离的成员不能被迟到的就绪响应重新启用。Activator 无需访问 Run Ingress。
+
+实际接收请求的 Run Ingress 在准入后等待本地订阅出现与该 Environment 和运行 ID 匹配的可连接路由。路由传播延迟不改变全池的成员状态。
+
+共享池按 `(tenant, template, alias)` 管理。启用注册时，Activator 订阅 Redis 中的等待队列变更，按池汇集 100 ms 内的变化，定向计算容量和调度成员，每秒全量对账以补偿跨副本或丢失的通知。成员对账负责检查排空超时，扩容依据未绑定的等待会话和可用转发名额。每个 Run Ingress 副本对有本地等待者的池合并续租，名额释放时唤醒对应成员或版本的队首。其他入口副本订阅 Redis 的成员变更，并以 150 ms 周期检查补偿丢失的通知。多个副本通过条件事务复核池修订、等待组与成员状态。弹性创建先登记唯一 ID 并预留服务名额，随后转换成同一 ID 的成员。并发准入与排空竞争同一条成员记录。详情见[共享池管理](../reference.md#共享池管理)及[运维设置](../reference.md#自动扩缩容及运维配置)。

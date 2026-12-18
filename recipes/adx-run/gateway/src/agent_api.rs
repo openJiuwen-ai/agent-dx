@@ -27,11 +27,31 @@ fn default_timeout_seconds() -> u64 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SessionStoreConfig {
+    pub redis_url: String,
+    pub redis_password_env: Option<String>,
+    pub namespace: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    pub session_store: Option<SessionStoreConfig>,
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
     pub activator: Option<ActivatorClientConfig>,
 }
+impl AgentConfig {
+    pub fn activator_token(&self) -> Result<String, Error> {
+        let settings = self
+            .activator
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
+        std::env::var(&settings.token_env)
+            .map_err(|_| Error::Invalid("Activator token environment variable missing".into()))
+    }
+}
+
 pub struct AgentApi {
     pub managed: Arc<ManagedService>,
     pub request_timeout: Duration,
@@ -39,7 +59,7 @@ pub struct AgentApi {
 impl AgentApi {
     /// Configure the independent Activator client. Invalid credentials, TLS or deadlines
     /// fail startup; service availability is reported by individual requests.
-    pub fn new(config: AgentConfig) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn new(config: AgentConfig) -> Result<Self, Box<dyn std::error::Error>> {
         let request_timeout = Duration::from_secs(config.timeout_seconds);
         if request_timeout.is_zero()
             || tokio::time::Instant::now()
@@ -50,12 +70,12 @@ impl AgentApi {
                 Error::Invalid("Agent timeout must be positive and representable".into()).into(),
             );
         }
+        let token = config.activator_token()?;
         let settings = config
             .activator
             .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
-        let token = std::env::var(&settings.token_env)
-            .map_err(|_| Error::Invalid("Activator token environment variable missing".into()))?;
         let ca = settings.ca_path.map(std::fs::read).transpose()?;
+        let sessions = config.session_store;
         let control = Arc::new(match settings.discovery {
             Some(discovery) => {
                 if !settings.urls.is_empty() {
@@ -80,8 +100,23 @@ impl AgentApi {
                 settings.allow_plaintext,
             )?,
         });
+        let mut managed = ManagedService::new(control);
+        if let Some(config) = sessions {
+            let url = adx_agent_core::redis_url::resolve(
+                &config.redis_url,
+                config.redis_password_env.as_deref(),
+            )
+            .map_err(Error::Invalid)?;
+            let store = adx_agent_store::RedisRepository::connect(
+                &url,
+                &config.namespace,
+                Duration::from_secs(3),
+            )
+            .await?;
+            managed = managed.with_sessions(adx_agent_store::AgentState::ingress(Arc::new(store))?);
+        }
         Ok(Self {
-            managed: Arc::new(ManagedService::new(control)),
+            managed: Arc::new(managed),
             request_timeout,
         })
     }
@@ -126,6 +161,8 @@ struct AliasInput {
     seed: String,
     versions: Vec<adx_agent_core::alias::VersionWeight>,
     expected_revision: Option<String>,
+    service_pool: Option<adx_agent_core::service_pool::ServicePoolPolicy>,
+    operation_id: Option<String>,
 }
 fn present_rules<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -156,7 +193,7 @@ fn rollout(policy: &adx_agent_core::alias::CompiledAlias, id: &str) -> serde_jso
     serde_json::json!({"binding_id":id,"target_version":target,"matched_rule":rule})
 }
 
-fn segment(value: &str) -> Result<String, Error> {
+pub(crate) fn segment(value: &str) -> Result<String, Error> {
     let value = percent_encoding::percent_decode_str(value)
         .decode_utf8()
         .map_err(|_| Error::Invalid("invalid UTF-8 path identifier".into()))?
@@ -271,7 +308,9 @@ impl AgentApi {
             let adx_agent_core::TemplateRef::Alias(alias) = &template_ref else {
                 return Err(Error::NotFound);
             };
-            let input: AliasInput = decode_body(body).await?;
+            let bytes = read_body(body).await?;
+            let input: AliasInput = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::Invalid(format!("invalid alias or service_pool: {e}")))?;
             let request = adx_agent_core::activator::AliasUpdate {
                 rules_omitted: input.rules.is_none(),
                 config: adx_agent_core::alias::AliasConfig {
@@ -283,6 +322,8 @@ impl AgentApi {
                     versions: input.versions,
                 },
                 expected_revision: input.expected_revision,
+                service_pool: input.service_pool,
+                operation_id: input.operation_id,
             };
             return alias_response(managed.update_alias(ctx, &request).await?);
         }
@@ -424,7 +465,7 @@ impl AgentApi {
     }
 }
 
-async fn decode_body<T: serde::de::DeserializeOwned>(
+pub(crate) async fn decode_body<T: serde::de::DeserializeOwned>(
     body: hyper::body::Incoming,
 ) -> Result<T, Error> {
     let bytes = read_body(body).await?;
