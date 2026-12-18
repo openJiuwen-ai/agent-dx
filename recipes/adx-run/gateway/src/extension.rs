@@ -79,6 +79,15 @@ impl AgentExtension {
             request.headers_mut().remove(name);
         }
         if let Target::Instance(id) = &access.target {
+            if request
+                .headers()
+                .contains_key(adx_agent_core::session::SESSION_HEADER)
+            {
+                return Err(response_text(
+                    StatusCode::BAD_REQUEST,
+                    "shared sessions require a service alias target",
+                ));
+            }
             request
                 .headers_mut()
                 .remove(adx_agent_core::session::SESSION_TTL_HEADER);
