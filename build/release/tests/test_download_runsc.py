@@ -59,16 +59,15 @@ class DownloadTests(unittest.TestCase):
                  "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
                  "release-20261216.0-demand-restore.2/gvisor-amd64.tar.bz2"),
                 ("aarch64-unknown-linux-gnu",
-                 "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/"
-                 "release-20261012.0-akernel.4/linux/arm64/"
-                 "4a8d5ec86c1e7ced8aee8960362aa53897c69dfc19e14518dce4aba78fc95e1b/gvisor-arm64.tar.bz2"),
+                 "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
+                 "release-20261216.0-demand-restore.2/gvisor-arm64.tar.bz2"),
             ):
                 with self.subTest(target=target), patch.object(runsc.subprocess, "run", side_effect=OSError) as curl:
                     with self.assertRaises(OSError):
                         runsc.download(target, Path(directory) / "runsc")
                     self.assertEqual(curl.call_args.args[0][-1], url)
 
-    def test_history_only_installed_for_linux_amd64(self):
+    def test_history_is_installed_per_target(self):
         output = Path("backend/runsc")
         with patch.object(runsc, "install_bundle") as install:
             runsc.download("x86_64-unknown-linux-gnu", output)
@@ -77,7 +76,19 @@ class DownloadTests(unittest.TestCase):
             ])
             install.reset_mock()
             runsc.download("aarch64-unknown-linux-gnu", output)
-            install.assert_called_once_with(output, *runsc.ARTIFACTS["aarch64-unknown-linux-gnu"])
+            self.assertEqual([call.args[0] for call in install.call_args_list], [
+                output, Path("backend/history/akernel.4/runsc"),
+            ])
+
+    def test_history_bundles_match_target_architecture(self):
+        for target, versions in runsc.RUNSC_HISTORY.items():
+            machine = 62 if target == "x86_64-unknown-linux-gnu" else 183
+            marker = "gvisor-amd64" if target == "x86_64-unknown-linux-gnu" else "gvisor-arm64"
+            for version in versions:
+                with self.subTest(target=target, version=version):
+                    url, _, _, entry_machine = runsc.HISTORY[target][version]
+                    self.assertEqual(entry_machine, machine)
+                    self.assertIn(marker, url)
 
     def test_complete_release_is_installed_with_executable_helpers(self):
         with tempfile.TemporaryDirectory() as directory:

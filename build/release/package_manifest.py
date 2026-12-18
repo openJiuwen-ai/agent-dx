@@ -28,7 +28,10 @@ GVISOR_BINARIES = (
     "gvisor-bin/runsc-fd-parking",
     "gvisor-bin/runsc-metric-server",
 )
-RUNSC_HISTORY = {"x86_64-unknown-linux-gnu": ("akernel.3", "akernel.4")}
+RUNSC_HISTORY = {
+    "x86_64-unknown-linux-gnu": ("akernel.3", "akernel.4"),
+    "aarch64-unknown-linux-gnu": ("akernel.4",),
+}
 
 
 def gvisor_binaries(target, profile):

@@ -80,12 +80,12 @@ class PackageTests(unittest.TestCase):
                 )
 
     def test_bundled_sandboxd_amd64_release(self):
-        self._check_bundled_sandboxd("x86_64-unknown-linux-gnu", 62, "release-amd64.json")
+        self._check_bundled_sandboxd("x86_64-unknown-linux-gnu", 62)
 
     def test_bundled_sandboxd_arm64_release(self):
-        self._check_bundled_sandboxd("aarch64-unknown-linux-gnu", 183, "source.json")
+        self._check_bundled_sandboxd("aarch64-unknown-linux-gnu", 183)
 
-    def _check_bundled_sandboxd(self, target, machine, pin_name):
+    def _check_bundled_sandboxd(self, target, machine):
         other_target = "aarch64-unknown-linux-gnu" if machine == 62 else "x86_64-unknown-linux-gnu"
         other_machine = 183 if machine == 62 else 62
         with tempfile.TemporaryDirectory() as temporary:
@@ -121,7 +121,8 @@ class PackageTests(unittest.TestCase):
                 "rootfs_sha256": pkg.sha(binaries / "adx-runtime-rootfs.img"),
             }
             (binaries / "adx-runtime-rootfs.json").write_text(json.dumps(rootfs_provenance))
-            pin = json.loads((pkg.ROOT / "third_party/sandboxd" / pin_name).read_text())
+            pin = json.loads((pkg.ROOT / "third_party/sandboxd/release.json").read_text())
+            self.assertIn(target, pin["artifacts"])
             metadata = {
                 "target": target,
                 "sandboxd_revision": pin["revision"],

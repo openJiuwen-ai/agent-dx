@@ -3,7 +3,6 @@ from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import signal
@@ -87,9 +86,6 @@ def prepare_sandboxd_config():
 
 
 def verify_runsc():
-    # The arm64 package still ships the previous runsc for full restore.
-    if platform.machine() == 'aarch64' and not N.get('demand_restore'):
-        return
     runsc = N.get('checkpoint_runtime_binaries', {}).get('runsc', str(B / 'runsc'))
     try:
         subprocess.run(

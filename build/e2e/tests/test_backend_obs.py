@@ -16,6 +16,7 @@ import download_backend as backend
 sys.path.pop(0)
 
 TARGET = "x86_64-unknown-linux-gnu"
+ARM = "aarch64-unknown-linux-gnu"
 
 
 class BackendObsTests(unittest.TestCase):
@@ -30,22 +31,7 @@ class BackendObsTests(unittest.TestCase):
         self.pin = self.root / "artifacts.json"
         pinned = json.loads((backend.ROOT / "third_party/sandboxd/source.json").read_text())
         self.revision = pinned["revision"]
-        for name in backend.BACKEND_BINARIES:
-            self.payload.joinpath(name).write_bytes(
-                b"\x7fELF\x02\x01"
-                + bytes(12)
-                + (62).to_bytes(2, "little")
-                + name.encode()
-            )
-        self.manifest = {
-            "sandboxd_revision": self.revision,
-            "target": TARGET,
-            "files": {
-                name: backend.sha(self.payload / name)
-                for name in backend.BACKEND_BINARIES
-            },
-        }
-        self.pack()
+        self.prepare()
         self.fetch = patch.object(
             backend,
             "fetch_archive",
@@ -53,6 +39,24 @@ class BackendObsTests(unittest.TestCase):
         )
         self.download = self.fetch.start()
         self.addCleanup(self.fetch.stop)
+
+    def prepare(self, target=TARGET, machine=62, revision=None):
+        for name in backend.BACKEND_BINARIES:
+            self.payload.joinpath(name).write_bytes(
+                b"\x7fELF\x02\x01"
+                + bytes(12)
+                + machine.to_bytes(2, "little")
+                + name.encode()
+            )
+        self.manifest = {
+            "sandboxd_revision": self.revision if revision is None else revision,
+            "target": target,
+            "files": {
+                name: backend.sha(self.payload / name)
+                for name in backend.BACKEND_BINARIES
+            },
+        }
+        self.pack()
 
     def pack(self, extra=None, omit=None):
         (self.payload / "manifest.json").write_text(json.dumps(self.manifest))
@@ -82,44 +86,84 @@ class BackendObsTests(unittest.TestCase):
     def install(self):
         backend.install(self.output, TARGET, self.pin)
 
-    def test_platform_release_uses_its_amd64_pin_only(self):
-        release_pin = json.loads(backend.AMD64_RELEASE.read_text())
+    def test_platform_release_uses_pinned_artifacts_for_both_architectures(self):
+        release_pin = json.loads(backend.RELEASE.read_text())
         self.assertEqual(release_pin["revision"], "b8beedcc0eca852a1f288f1857372aa8b23e91fe")
-        self.assertEqual(
-            release_pin["artifact"]["url"],
-            "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-amd64.1/"
-            "backend-b8beedcc0eca-linux-amd64.tar.gz",
-        )
+        self.assertEqual(set(release_pin["artifacts"]), {TARGET, ARM})
         self.assertNotEqual(release_pin["revision"], self.revision)
-        self.manifest["sandboxd_revision"] = release_pin["revision"]
-        self.pack()
-        release_pin["artifact"].update(bytes=self.archive.stat().st_size, sha256=backend.sha(self.archive))
         path = self.root / "release.json"
-        path.write_text(json.dumps(release_pin))
-        with patch.object(backend, "AMD64_RELEASE", path):
-            backend.install(self.output, TARGET, platform_release=True)
-            self.assertEqual(self.download.call_args.args[0], release_pin["artifact"]["url"])
-            self.assertTrue((self.output / "sandboxd").is_file())
-            with self.assertRaisesRegex(ValueError, "revision or architecture mismatch"):
-                backend.install(self.root / "other", TARGET, self.pin)
+        for target, machine in [(TARGET, 62), (ARM, 183)]:
+            with self.subTest(target=target):
+                self.prepare(target, machine, release_pin["revision"])
+                artifact = release_pin["artifacts"][target]
+                artifact.update(bytes=self.archive.stat().st_size, sha256=backend.sha(self.archive))
+                path.write_text(json.dumps(release_pin))
+                output = self.root / f"installed-{machine}"
+                with patch.object(backend, "RELEASE", path):
+                    backend.install(output, target, platform_release=True)
+                self.assertEqual(self.download.call_args.args[0], artifact["url"])
+                self.assertTrue((output / "sandboxd").is_file())
+        with self.assertRaisesRegex(ValueError, "revision or architecture mismatch"):
+            backend.install(self.root / "other", TARGET, self.pin)
 
-    def test_platform_release_preserves_arm64_pin(self):
-        with patch.object(backend, "fetch_archive", side_effect=OSError("stop before transfer")) as fetch:
-            with self.assertRaisesRegex(OSError, "stop before transfer"):
-                backend.install(self.output, "aarch64-unknown-linux-gnu", platform_release=True)
-        pins = json.loads(backend.PIN.read_text())["artifacts"]
-        self.assertEqual(fetch.call_args.args[0], pins["aarch64-unknown-linux-gnu"]["url"])
+    def test_platform_release_rejects_wrong_architecture_name(self):
+        release_pin = json.loads(backend.RELEASE.read_text())
+        for target, other in [(TARGET, ARM), (ARM, TARGET)]:
+            with self.subTest(target=target):
+                data = {
+                    **release_pin,
+                    "artifacts": {**release_pin["artifacts"], target: release_pin["artifacts"][other]},
+                }
+                path = self.root / f"release-{target}.json"
+                path.write_text(json.dumps(data))
+                with patch.object(backend, "RELEASE", path), patch.object(backend, "fetch_archive") as fetch:
+                    with self.assertRaisesRegex(ValueError, "artifact pin"):
+                        backend.install(self.output, target, platform_release=True)
+                    fetch.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_platform_release_rejects_unknown_target(self):
+        with patch.object(backend, "fetch_archive") as fetch:
+            with self.assertRaisesRegex(ValueError, "target"):
+                backend.install(self.output, "riscv64-unknown-linux-gnu", platform_release=True)
+            fetch.assert_not_called()
+
+    def test_obs_path_still_uses_ci_pin_for_both_architectures(self):
+        for target, machine in [(TARGET, 62), (ARM, 183)]:
+            with self.subTest(target=target):
+                self.prepare(target, machine)
+                pins = {
+                    TARGET: {
+                        "url": "https://example.obs.cn-southwest-2.myhuaweicloud.com/backend-amd64.tar.gz",
+                        "bytes": self.archive.stat().st_size,
+                        "sha256": backend.sha(self.archive),
+                    },
+                    ARM: {
+                        "url": "https://example.obs.cn-southwest-2.myhuaweicloud.com/backend-arm64.tar.gz",
+                        "bytes": self.archive.stat().st_size,
+                        "sha256": backend.sha(self.archive),
+                    },
+                }
+                self.pin.write_text(json.dumps({
+                    "schema_version": 1,
+                    "sandboxd_revision": self.revision,
+                    "artifacts": pins,
+                }))
+                output = self.root / f"obs-{machine}"
+                backend.install(output, target, self.pin)
+                self.assertEqual(self.download.call_args.args[0], pins[target]["url"])
+                self.assertTrue((output / "sandboxd").is_file())
 
     def test_release_pin_cannot_redirect_the_obs_downloader(self):
         data = json.loads(self.pin.read_text())
-        release = json.loads(backend.AMD64_RELEASE.read_text())
-        data["artifacts"][TARGET]["url"] = release["artifact"]["url"]
+        release = json.loads(backend.RELEASE.read_text())
+        data["artifacts"][TARGET]["url"] = release["artifacts"][TARGET]["url"]
         self.pin.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "artifact pin"):
             self.install()
-        release["artifact"]["url"] = "https://example.invalid/backend.tar.gz"
+        release["artifacts"][TARGET]["url"] = "https://example.invalid/backend.tar.gz"
         self.pin.write_text(json.dumps(release))
-        with patch.object(backend, "AMD64_RELEASE", self.pin), self.assertRaisesRegex(ValueError, "artifact pin"):
+        with patch.object(backend, "RELEASE", self.pin), self.assertRaisesRegex(ValueError, "artifact pin"):
             backend.install(self.output, TARGET, platform_release=True)
         self.assertFalse(self.output.exists())
 

@@ -276,35 +276,34 @@ class CoreHelmChartTests(unittest.TestCase):
     def test_node_checks_the_configured_runsc_in_both_restore_modes(self):
         disabled = ["node.demand_restore=false"]
         custom = ["node.checkpoint_runtime_binaries.runsc=/custom/runsc"]
-        for machine, extra, expected in (
-            ("x86_64", [], "/opt/adx/backend/runsc"),
-            ("x86_64", disabled, "/opt/adx/backend/runsc"),
-            ("x86_64", custom, "/custom/runsc"),
-            ("x86_64", disabled + custom, "/custom/runsc"),
-            ("aarch64", [], "/opt/adx/backend/runsc"),
-            ("aarch64", disabled, None),
-        ):
-            with self.subTest(machine=machine, extra=extra), patch("platform.machine", return_value=machine):
-                files = _node_files(extra)
-                namespace = {"__name__": "node_start"}
-                with patch.object(Path, "read_text", return_value=files["config.json"]):
-                    exec(compile(files["start.py"], "node-start.py", "exec"), namespace)
-                with patch.object(subprocess, "run") as run:
-                    namespace["verify_runsc"]()
-                    if expected is None:
-                        run.assert_not_called()
-                        continue
-                    runtime = tomllib.loads(files["config.toml"])["plugin"]["runtime"]
-                    self.assertEqual(expected, runtime["runtime_binary"]["runsc"])
-                    run.assert_called_once_with(
-                        [expected, "--restore-page-prefetch=none", "--restore-map-unit=65536", "help"],
-                        check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    )
-                    for failure in (subprocess.CalledProcessError(2, expected), subprocess.TimeoutExpired(expected, 10),
-                                    FileNotFoundError(expected)):
-                        run.side_effect = failure
-                        with self.assertRaisesRegex(RuntimeError, f"{expected}.*compatible Node image"):
-                            namespace["verify_runsc"]()
+        for machine in ("x86_64", "aarch64"):
+            for extra, expected in (
+                ([], "/opt/adx/backend/runsc"),
+                (disabled, "/opt/adx/backend/runsc"),
+                (custom, "/custom/runsc"),
+                (disabled + custom, "/custom/runsc"),
+            ):
+                with self.subTest(machine=machine, extra=extra), patch("platform.machine", return_value=machine):
+                    files = _node_files(extra)
+                    namespace = {"__name__": "node_start"}
+                    with patch.object(Path, "read_text", return_value=files["config.json"]):
+                        exec(compile(files["start.py"], "node-start.py", "exec"), namespace)
+                    with patch.object(subprocess, "run") as run:
+                        namespace["verify_runsc"]()
+                        runtime = tomllib.loads(files["config.toml"])["plugin"]["runtime"]
+                        self.assertEqual(expected, runtime["runtime_binary"]["runsc"])
+                        run.assert_called_once_with(
+                            [expected, "--restore-page-prefetch=none", "--restore-map-unit=65536", "help"],
+                            check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        )
+                        for failure in (
+                            subprocess.CalledProcessError(2, expected),
+                            subprocess.TimeoutExpired(expected, 10),
+                            FileNotFoundError(expected),
+                        ):
+                            run.side_effect = failure
+                            with self.assertRaisesRegex(RuntimeError, f"{expected}.*compatible Node image"):
+                                namespace["verify_runsc"]()
 
     def test_node_workload_is_independent_of_control_image_updates(self):
         original = _by_kind_name(_render_core())

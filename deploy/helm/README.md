@@ -117,8 +117,8 @@ lifetime of the restored sandbox. Set `node.demand_restore: false` for full
 restore with the same runtime. This omits both demand restore settings
 from the sandboxd configuration.
 
-On Linux amd64, both modes require a compatible runsc. Before starting
-sandboxd, the Node checks that the selected runsc accepts both flags.
+On Linux amd64 and arm64, both modes require a compatible runsc. Before
+starting sandboxd, the Node checks that the selected runsc accepts both flags.
 If the check fails, update the Node image or correct the
 `node.checkpoint_runtime_binaries.runsc` override. The check confirms flag
 support only.
@@ -130,33 +130,40 @@ new runsc can read the files. Keep the original runtime and matching EROFS
 available for those checkpoints. Disabling demand restore does not bypass
 these checks or make newer checkpoints readable by an older runtime.
 
-### Preparing the Linux amd64 Node runtime
+### Preparing the Linux Node runtime
 
 Run `ADX_WITH_SANDBOXD=1 make platform-release` with the usual release inputs.
 The [release build](../../build/release/build.sh) downloads and verifies the
-paired sandboxd and gVisor test bundles. Copy the complete
-`runtime/sandboxd/` directory from the package to `/opt/adx/backend/` in
-the Node image. Keep the matching Execd EROFS and any older payloads still
+paired sandboxd and gVisor demand-restore.2 bundles for Linux amd64 and arm64.
+The [sandboxd release pin](../../third_party/sandboxd/release.json) records
+the source and verified backend archives for both architectures. Copy the
+complete `runtime/sandboxd/` directory from the package to `/opt/adx/backend/`
+in the Node image. Keep the matching Execd EROFS and any older payloads still
 in use. Point `images.node` at that image and `runtime_payload_path` at
 `/opt/adx/runtime/<sha256>.erofs`. Standalone Nodes also need `adx-relay`.
 
-Linux arm64 packages retain their previous runtime. Set
-`node.demand_restore: false` when using those images.
+Both Linux amd64 and arm64 packages include the new sandboxd and runsc, and
+demand restore is enabled by default on both architectures.
 
 ## Node checkpoint recovery
 
-On Linux amd64 the Node package includes akernel.3 and akernel.4. Use the
-[history values file](examples/runsc-history-amd64.yaml) with this package
-when upgrading from either version.
+On Linux amd64 the Node package includes akernel.3 and akernel.4; on Linux
+arm64 it includes akernel.4. Use the matching
+[amd64](examples/runsc-history-amd64.yaml) or
+[arm64](examples/runsc-history-arm64.yaml) history values file with the
+package when upgrading from those versions.
 
 1. Pause running sandboxes before replacing a single-version Node. Retain
    legacy Nodes for checkpoints without a recorded runsc digest.
 2. Include the original EROFS file in the replacement Node at the original
    path. Keep `runtime_payload_path` set to that path. Copying the file
    alongside a new default EROFS alone does not select it for recovery.
-3. Add `-f deploy/helm/examples/runsc-history-amd64.yaml` to the Helm
-   upgrade. Both bundled versions must be present. Without these values,
-   sandboxd uses only the default runsc even if older binaries are installed.
+3. Add `-f deploy/helm/examples/runsc-history-amd64.yaml` or
+   `-f deploy/helm/examples/runsc-history-arm64.yaml` to the Helm upgrade. All
+   historical versions listed in the selected file must be present (amd64
+   retains akernel.3 and akernel.4; arm64 retains akernel.4). Without these
+   values, sandboxd uses only the default runsc even if older binaries are
+   installed.
 
 New sandboxes use `/opt/adx/backend/runsc`. Restores and clones use the
 recorded runsc. Historical versions always restore in full. Keep the

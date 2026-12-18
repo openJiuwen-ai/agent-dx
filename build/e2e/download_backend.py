@@ -15,8 +15,11 @@ from urllib.parse import urlsplit
 from verify_backend import BACKEND_BINARIES, ROOT, sha, verify_files
 
 PIN = ROOT / "third_party/sandboxd/artifacts.json"
-AMD64_RELEASE = ROOT / "third_party/sandboxd/release-amd64.json"
-MACHINES = {"x86_64-unknown-linux-gnu": 62, "aarch64-unknown-linux-gnu": 183}
+RELEASE = ROOT / "third_party/sandboxd/release.json"
+TARGETS = {
+    "x86_64-unknown-linux-gnu": {"machine": 62, "arch": "amd64"},
+    "aarch64-unknown-linux-gnu": {"machine": 183, "arch": "arm64"},
+}
 
 
 def artifact_for(target, pin):
@@ -28,7 +31,7 @@ def artifact_for(target, pin):
     ):
         raise ValueError("backend pin revision or schema mismatch")
     artifact = data.get("artifacts", {}).get(target)
-    if target not in MACHINES or not isinstance(artifact, dict):
+    if target not in TARGETS or not isinstance(artifact, dict):
         raise ValueError("no pinned OBS backend for target: " + target)
     url = artifact.get("url", "")
     parsed = urlsplit(url)
@@ -45,6 +48,28 @@ def artifact_for(target, pin):
     return checked_artifact(artifact, valid_url), source["revision"]
 
 
+def release_artifact_for(target):
+    if target not in TARGETS:
+        raise ValueError("no pinned release backend for target: " + target)
+    data = json.loads(RELEASE.read_text())
+    revision = data.get("revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("invalid sandboxd release revision")
+    artifact = data.get("artifacts", {}).get(target)
+    if not isinstance(artifact, dict):
+        raise ValueError("no pinned release backend for target: " + target)
+    url = artifact.get("url", "")
+    valid_url = (
+        isinstance(url, str)
+        and re.fullmatch(
+            r"https://gitcode\.com/zhouyuhw/agent-dx/releases/download/[A-Za-z0-9._-]+/"
+            rf"backend-{revision[:12]}-linux-{TARGETS[target]['arch']}\.tar\.gz",
+            url,
+        )
+    )
+    return checked_artifact(artifact, valid_url), revision
+
+
 def checked_artifact(artifact, valid_url):
     size = artifact.get("bytes")
     digest = artifact.get("sha256", "")
@@ -52,6 +77,7 @@ def checked_artifact(artifact, valid_url):
         not valid_url
         or type(size) is not int
         or size <= 0
+        or not isinstance(digest, str)
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
     ):
         raise ValueError("invalid backend artifact pin")
@@ -127,7 +153,7 @@ def verify_elf(directory, target):
         if (
             len(header) != 20
             or header[:6] != b"\x7fELF\x02\x01"
-            or int.from_bytes(header[18:20], "little") != MACHINES[target]
+            or int.from_bytes(header[18:20], "little") != TARGETS[target]["machine"]
         ):
             raise ValueError("backend ELF architecture mismatch: " + name)
 
@@ -136,19 +162,8 @@ def install(output, target, pin=PIN, *, platform_release=False):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("backend output already exists")
-    if platform_release and target == "x86_64-unknown-linux-gnu":
-        # Keep the temporary GitCode release separate from the OBS-only CI pins.
-        source = json.loads(AMD64_RELEASE.read_text())
-        artifact = source["artifact"]
-        revision = source["revision"]
-        if not re.fullmatch(r"[0-9a-f]{40}", revision):
-            raise ValueError("invalid sandboxd release revision")
-        valid_url = re.fullmatch(
-            r"https://gitcode\.com/zhouyuhw/agent-dx/releases/download/[A-Za-z0-9._-]+/"
-            rf"backend-{revision[:12]}-linux-amd64\.tar\.gz",
-            artifact["url"],
-        )
-        checked_artifact(artifact, valid_url)
+    if platform_release:
+        artifact, revision = release_artifact_for(target)
     else:
         artifact, revision = artifact_for(target, pin)
     output.parent.mkdir(parents=True, exist_ok=True)

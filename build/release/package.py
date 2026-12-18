@@ -104,8 +104,8 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
     for component in ("redis", "sandboxd"):
         for name in ("source.json", "LICENSE"):
             inputs[f"third_party/{component}/{name}"] = ROOT / "third_party" / component / name
-    if backend_dir is not None and identity.profile == "release" and identity.target == "x86_64-unknown-linux-gnu":
-        inputs["third_party/sandboxd/source.json"] = ROOT / "third_party/sandboxd/release-amd64.json"
+    if backend_dir is not None and identity.profile == "release":
+        inputs["third_party/sandboxd/source.json"] = ROOT / "third_party/sandboxd/release.json"
     for source in inputs.values():
         if source.is_symlink() or not source.is_file():
             raise ValueError("a required artifact is missing or is a symlink")

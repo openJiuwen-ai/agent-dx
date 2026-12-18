@@ -7,7 +7,7 @@
   the published sandboxd protocol.
 - Source path: `api/runtime/v1/sandbox-api.proto`
 - License Apache-2.0. The client adds optional runsc digests to Start, runtime discovery and sandbox metadata/status. The upstream and local protocol hashes are recorded separately in the manifest.
-- Multi-version deployment requires the matching sandboxd extension. The Linux amd64 release pin includes this extension. The CI backend remains unchanged.
+- Multi-version deployment requires the matching sandboxd extension. The Linux amd64 and arm64 release pin includes this extension. The CI backend remains unchanged.
 
 The pinned protocol supplies `StartResponse.sandbox_ip` as field 4 and the
 Checkpoint RPC. Unknown Start outcomes converge through periodic inventory
@@ -40,13 +40,17 @@ verification failure stops package assembly.
 The [gVisor download pins](../../build/release/download_runsc.py) depend on the
 target architecture.
 
-- Linux amd64 bundles [sandboxd #134](https://github.com/inclusionAI/sandboxd/pull/134)
+- Linux amd64 and arm64 bundle [sandboxd #134](https://github.com/inclusionAI/sandboxd/pull/134)
   plus the [runsc history patch](https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-amd64.1/runsc-history.patch)
   with [gVisor demand-restore.2](https://github.com/openJiuwen-ant/gvisor/commit/e1f0bf5d9171d6cf8867bbb73bbce35c492c3c3f).
-  The [release pin](release-amd64.json) records the source and verified
-  archive for this temporary runtime. The package carries it as
+  The [release pin](release.json) records the source and verified
+  archives for both architectures. The package carries it as
   `third_party/sandboxd/source.json`.
-- Linux arm64 retains the CI backend and AKernel `release-20261012.0-akernel.4`.
+- Historical runtimes remain available for restoring existing checkpoints:
+  Linux amd64 includes AKernel `akernel.3` and `akernel.4`, and Linux arm64
+  includes AKernel `akernel.4`. Retain the required binaries and matching
+  EROFS files during upgrades and use the matching architecture history values
+  file.
 
 The base client protocol and the OBS bundles used by CI remain pinned
 to the revision at the top of this page. Installation instructions are in
