@@ -2115,6 +2115,171 @@ fn deterministic_bytes(len: usize) -> Vec<u8> {
 }
 
 #[cfg(feature = "ownerfs")]
+async fn owner_wire_client() -> (OwnerPeerClient, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let channels = owner_pool(1)
+        .with_owner_files_connections(2)
+        .owner_files_channels("node-a", 1, &endpoint)
+        .await
+        .unwrap();
+    let client = OwnerPeerClient::from_channels(
+        channels,
+        OwnerRuntime::Existing(tokio::runtime::Handle::current()),
+        None,
+    );
+    (client, listener)
+}
+
+// Inspect HTTP/2 before a server can merge DATA frames. Closing the socket
+// without replying also lets us inspect requests retried after a disconnect.
+#[cfg(feature = "ownerfs")]
+async fn capture_owner_data(listener: &TcpListener) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).await.unwrap();
+        // Empty server SETTINGS.
+        socket
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        loop {
+            let mut header = [0; 9];
+            socket.read_exact(&mut header).await.unwrap();
+            let [a, b, c, kind, flags, ..] = header;
+            let len = u32::from_be_bytes([0, a, b, c]) as usize;
+            let mut payload = vec![0; len];
+            socket.read_exact(&mut payload).await.unwrap();
+            if kind == 0 {
+                assert_eq!(flags & 1, 1, "missing END_STREAM at {len} bytes");
+                assert!(len >= 5);
+                return payload;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_request_ends_on_its_data_frame() {
+    use prost::Message;
+
+    for size in [255, 256, 257] {
+        let grant = test_grant();
+        let mut message = OwnerLookupRequest {
+            access: Some(root_access(&grant)),
+            path: vec![b'x'; 128],
+            ..Default::default()
+        };
+        // Keep the two-byte path length and account for the gRPC prefix.
+        let path_len = 128 + size - 5 - message.encoded_len();
+        message.path.resize(path_len, b'x');
+        let path = OsStr::from_bytes(&message.path).to_owned();
+        let (client, listener) = owner_wire_client().await;
+        let lookup = tokio::task::spawn_blocking(move || client.lookup(&grant, &path, None));
+        let payload = capture_owner_data(&listener).await;
+        assert!(lookup.await.unwrap().is_err());
+        assert_eq!(payload.len(), size);
+        assert_eq!(&payload[5..], message.encode_to_vec());
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_pooled_read_ends_on_data() {
+    let (client, listener) = owner_wire_client().await;
+    // Advance past the primary to exercise a pooled read connection.
+    assert_eq!(client.channels.next_read(), 0);
+    let read = tokio::task::spawn_blocking(move || {
+        client.read_reply(&test_grant(), &test_remote_file(vec![1]), 0, 4096)
+    });
+    capture_owner_data(&listener).await;
+    drop(listener);
+    assert!(read.await.unwrap().is_err());
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_release_retry_ends_on_data() {
+    let (client, listener) = owner_wire_client().await;
+    client.channels.read_succeeded(1);
+    client
+        .release(&test_grant(), test_remote_file(vec![1]))
+        .unwrap();
+    let first = capture_owner_data(&listener).await;
+    assert_eq!(capture_owner_data(&listener).await, first);
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_release_locks_ends_on_data() {
+    use crate::node::vfs::types::{FileLockOwner, ReleaseKind};
+
+    let (client, listener) = owner_wire_client().await;
+    let release = tokio::task::spawn_blocking(move || {
+        client.release_locks(
+            &test_grant(),
+            &test_remote_file(vec![1]),
+            FileLockOwner {
+                ingress_session_id: "session".into(),
+                kernel_owner: 1,
+            },
+            ReleaseKind::PosixOwner,
+        )
+    });
+    capture_owner_data(&listener).await;
+    assert!(release.await.unwrap().is_err());
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_request_preserves_pending_frames_and_errors() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use http_body::Body as _;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{body::Body, codegen::http::Request};
+    use tower::ServiceExt;
+
+    let (tx, rx) = tokio::sync::mpsc::channel(3);
+    let inner = axum::body::Body::from_stream(ReceiverStream::new(rx));
+    let service = tower::service_fn(|request: Request<Body>| async move {
+        Ok::<_, tonic::Status>(request.into_body())
+    });
+    let mut body = owner_unary::unary(service)
+        .oneshot(Request::new(Body::new(inner)))
+        .await
+        .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut next = |body: &mut Body| Pin::new(body).poll_frame(&mut cx);
+    assert!(next(&mut body).is_pending());
+    tx.try_send(Ok("one")).unwrap();
+    let mut check_data = |expected: &str| {
+        let Poll::Ready(Some(Ok(frame))) = next(&mut body) else {
+            panic!("expected data without waiting for EOF");
+        };
+        assert_eq!(frame.into_data().unwrap(), expected);
+        assert!(!body.is_end_stream());
+    };
+    check_data("one");
+    tx.try_send(Ok("two")).unwrap();
+    tx.try_send(Ok("three")).unwrap();
+    tx.try_send(Err(tonic::Status::aborted("encode"))).unwrap();
+    check_data("two");
+    check_data("three");
+    assert!(matches!(next(&mut body), Poll::Ready(Some(Err(_)))));
+    assert!(body.is_end_stream());
+}
+
+#[cfg(feature = "ownerfs")]
 #[tokio::test]
 async fn owner_grpc_write_rejects_bad_inline_checksum_before_handler() {
     let registry = afs_metrics::Registry::new();

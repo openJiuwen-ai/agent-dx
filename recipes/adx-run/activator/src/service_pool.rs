@@ -1,114 +1,190 @@
 //! Reconcile persisted alias pool members through the public Environment API.
 use super::*;
 use adx_agent_store::{PoolIntent, ServiceMember, ServiceMemberPhase};
-use std::collections::BTreeMap;
-use tokio::{sync::mpsc, time::Instant};
+use std::collections::{BTreeSet, HashMap};
+use tokio::task::JoinSet;
 type PoolKey = [String; 3];
 
 const BATCH_SIZE: usize = 32;
+const POOL_WORKERS: usize = 8;
+
+/// One index pass, shared with its queued and running visits. A slow pool
+/// contributes to the measured duration without holding up the next page.
+struct PoolScan {
+    started: Instant,
+    cutoff: Option<u64>,
+}
+
+impl Drop for PoolScan {
+    fn drop(&mut self) {
+        if self.cutoff.is_some() {
+            tracing::info!(
+                elapsed_us = self.started.elapsed().as_micros(),
+                "Service pool scan completed"
+            );
+        }
+    }
+}
 
 impl Activator {
+    pub(crate) fn assign_pool_shards(&self, owned: &BTreeSet<usize>) {
+        *self.pool_shards.write().unwrap_or_else(|e| e.into_inner()) = Some(owned.clone());
+    }
+
+    fn owns_pool(&self, [tenant, template, alias]: &PoolKey) -> bool {
+        let owned = self.pool_shards.read().unwrap_or_else(|e| e.into_inner());
+        owned.as_ref().is_none_or(|shards| {
+            let shard =
+                adx_agent_core::alias::version_shard(tenant, template, "service-pool", alias);
+            shards.contains(&shard)
+        })
+    }
+
     pub fn start_service_pools(self: &Arc<Self>) {
         let service = Arc::downgrade(self);
         let mut events = self.state.pool_changes();
-        let (wake, mut reconcile) = mpsc::channel::<PoolKey>(1024);
         tokio::spawn(async move {
-            let mut next_alert = Instant::now();
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut next_scan = Instant::now();
+            let mut next_alert = next_scan;
+            let mut cursor = None;
+            let mut scan = None;
+            let mut jobs = JoinSet::new();
+            let mut active = HashMap::new();
+            // A periodic visit also sweeps receipts and observes members. Never
+            // downgrade it to a planning-only visit when a queue event arrives.
+            let mut pending = LinkedHashMap::<PoolKey, (Instant, Option<Arc<PoolScan>>)>::new();
             loop {
-                let key =
-                    tokio::select! { _=ticker.tick()=>None, Some(key)=reconcile.recv()=>Some(key) };
-                let Some(service) = service.upgrade() else {
-                    break;
-                };
-                let mut cutoff = None;
-                if key.is_none() && Instant::now() >= next_alert {
-                    next_alert = Instant::now() + Duration::from_secs(10);
-                    if let (Ok(settings), Ok(now)) = tokio::join!(
-                        service.state.effective_pool_settings(),
-                        service.state.service_time_ms()
-                    ) {
-                        cutoff = now.checked_sub(u64::from(settings.drain_alert_seconds) * 1000);
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    Some(result) = jobs.join_next_with_id(), if !jobs.is_empty() => {
+                        let id = match result {
+                            Ok((id, ())) => id,
+                            Err(error) => {
+                                tracing::warn!(%error, "Service pool worker failed");
+                                error.id()
+                            }
+                        };
+                        active.remove(&id);
                     }
-                }
-                if let Err(error) = service.reconcile_pools(key, cutoff).await {
-                    tracing::warn!(%error,"Service pool reconciliation incomplete");
-                }
-            }
-        });
-        let service = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut fallback = tokio::time::interval(Duration::from_secs(1));
-            fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut pending = BTreeMap::<PoolKey, Instant>::new();
-            loop {
-                let next = pending
-                    .iter()
-                    .min_by_key(|(_, t)| **t)
-                    .map(|(k, t)| (k.clone(), *t));
-                let scope = tokio::select! {
-                    _=fallback.tick()=>None,
-                    _=tokio::time::sleep_until(next.as_ref().map_or_else(Instant::now,|(_,t)|*t)),if next.is_some()=>{
-                        let Some((key,_))=next else{continue;};
-                        pending.remove(&key);
-                        Some(key)
-                    }
-                    event=events.recv()=>{
-                        match event{
-                            Ok(key)=>{pending.entry(key).or_insert_with(|| Instant::now()+Duration::from_millis(100));}
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{}
-                            Err(_)=>break,
+                    event = events.recv() => {
+                        match event {
+                            Ok(key) => {
+                                let Some(service) = service.upgrade() else { break };
+                                if pending.len() < BATCH_SIZE && service.owns_pool(&key) {
+                                    // Store batches demand for 100ms from the first enqueue.
+                                    pending.entry(key).or_insert_with(|| (Instant::now() + Duration::from_millis(100), None));
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(_) => break,
                         }
                         continue;
                     }
-                };
+                }
                 let Some(service) = service.upgrade() else {
                     break;
                 };
-                if let Err(error) = service.plan_capacity(scope, &wake).await {
-                    tracing::warn!(%error,"Service capacity planning failed");
+                let now = Instant::now();
+                if now >= next_scan && pending.len() <= BATCH_SIZE {
+                    if cursor.is_none() {
+                        let mut cutoff = None;
+                        if now >= next_alert {
+                            next_alert = now + Duration::from_secs(10);
+                            if let (Ok(settings), Ok(now)) = tokio::join!(
+                                service.state.effective_pool_settings(),
+                                service.state.service_time_ms()
+                            ) {
+                                cutoff =
+                                    now.checked_sub(u64::from(settings.drain_alert_seconds) * 1000);
+                            }
+                        }
+                        scan = Some(Arc::new(PoolScan {
+                            started: now,
+                            cutoff,
+                        }));
+                    }
+                    next_scan = now + Duration::from_secs(1);
+                    match service
+                        .state
+                        .service_pools(cursor.as_deref(), BATCH_SIZE)
+                        .await
+                    {
+                        Ok(page) => {
+                            cursor = None;
+                            if page.len() == BATCH_SIZE {
+                                cursor = page.last().map(|(k, _)| k.clone());
+                                next_scan = now + Duration::from_millis(100);
+                            }
+                            for (_, pool) in page {
+                                let c = pool.config;
+                                let key = [c.tenant, c.template, c.alias];
+                                if service.owns_pool(&key) {
+                                    let (_, pass) = pending.entry(key).or_insert((now, None));
+                                    if pass.is_none() {
+                                        *pass = scan.clone();
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "Service pool scan incomplete"),
+                    }
+                }
+                if cursor.is_none() {
+                    scan = None;
+                }
+                while jobs.len() < POOL_WORKERS {
+                    let Some(key) = pending
+                        .iter()
+                        .find(|(key, (due, _))| *due <= now && !active.values().any(|v| v == *key))
+                        .map(|(key, _)| key.clone())
+                    else {
+                        break;
+                    };
+                    let Some((_, pass)) = pending.remove(&key) else {
+                        continue;
+                    };
+                    if !service.owns_pool(&key) {
+                        continue;
+                    }
+                    let worker = service.clone();
+                    let pool_key = key.clone();
+                    let job = jobs.spawn(async move {
+                        if let Err(error) = worker.run_pool(&pool_key, pass.as_deref()).await {
+                            tracing::warn!(%error, "Service pool reconciliation incomplete");
+                        }
+                    });
+                    active.insert(job.id(), key);
                 }
             }
         });
     }
-    async fn plan_capacity(
+
+    async fn run_pool(
         &self,
-        scope: Option<PoolKey>,
-        wake: &mpsc::Sender<PoolKey>,
+        [tenant, template, alias]: &PoolKey,
+        pass: Option<&PoolScan>,
     ) -> Result<()> {
-        let event = scope.is_some();
-        self.visit_pools(scope, |pool| async move {
-            if self.state.plan_service_capacity(&pool).await? {
-                let c = pool.config;
-                tracing::info!(tenant=%c.tenant,alias=%c.alias,event,"Service capacity updated");
-                // Lifecycle reconciliation has its own periodic scan if its channel is full.
-                let _ = wake.try_send([c.tenant, c.template, c.alias]);
-            }
-            Ok(())
-        })
-        .await
-    }
-    pub async fn reconcile_service_pools(&self) -> Result<()> {
-        self.reconcile_pools(None, None).await
-    }
-    async fn reconcile_pools(&self, scope: Option<PoolKey>, cutoff: Option<u64>) -> Result<()> {
-        self.visit_pools(scope, |pool| async move {
-            self.reconcile_service_pool(&pool, cutoff).await
-        })
-        .await
-    }
-    async fn visit_pools<F: std::future::Future<Output = Result<()>>>(
-        &self,
-        scope: Option<PoolKey>,
-        visit: impl Fn(PoolIntent) -> F,
-    ) -> Result<()> {
-        if let Some([tenant, template, alias]) = scope {
-            if let Some(pool) = self.state.service_pool(&tenant, &template, &alias).await? {
-                visit(pool).await?;
-            }
+        let Some(mut pool) = self.state.service_pool(tenant, template, alias).await? else {
             return Ok(());
+        };
+        match self.state.plan_service_capacity(&pool).await {
+            Ok(true) => {
+                let Some(updated) = self.state.service_pool(tenant, template, alias).await? else {
+                    return Ok(());
+                };
+                pool = updated;
+            }
+            Ok(false) if pass.is_none() => return Ok(()),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "Service capacity planning failed"),
         }
+        self.reconcile_service_pool(&pool, pass.and_then(|p| p.cutoff))
+            .await
+    }
+
+    pub async fn reconcile_service_pools(&self) -> Result<()> {
         let mut cursor = None;
         loop {
             let page = self
@@ -118,8 +194,8 @@ impl Activator {
             let more = page.len() == BATCH_SIZE;
             for (key, pool) in page {
                 cursor = Some(key);
-                if let Err(error) = visit(pool).await {
-                    tracing::warn!(%error,"Service pool scan incomplete");
+                if let Err(error) = self.reconcile_service_pool(&pool, None).await {
+                    tracing::warn!(%error, "Service pool scan incomplete");
                 }
             }
             if !more {
@@ -220,16 +296,15 @@ impl Activator {
         let Some((binding, member)) = self.state.begin_service_member_delete(member).await? else {
             return Ok(false);
         };
-        if member.creation_attempt.is_some() {
-            let generation = member.assignment_generation.ok_or_else(|| {
-                Error::OutcomeUnknown("retired member has no confirmed assignment".into())
-            })?;
-            self.environment
-                .stop(&binding.scope.tenant, &member.environment_id, generation)
+        if member.creation_attempt.is_some()
+            || member.assignment_generation.is_some()
+            || member.runtime_id.is_some()
+        {
+            self.cleanup_environment(&binding, &binding.current).await?;
+        } else {
+            self.release_environment_associations(&binding, &binding.current)
                 .await?;
         }
-        self.release_environment_associations(&binding, &binding.current)
-            .await?;
         self.state.finish_service_member_delete(&member).await?;
         Ok(true)
     }
