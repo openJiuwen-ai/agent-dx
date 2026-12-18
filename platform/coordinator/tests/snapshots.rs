@@ -463,7 +463,7 @@ async fn unrelated_catalog_owners_can_share_an_observed_revision() {
         .is_err());
 }
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const SNAPSHOTS: &str = "adx:{test}:control:v1:snapshots";
 
 async fn connection(rig: &common::Redis) -> redis::RedisResult<MultiplexedConnection> {
@@ -609,7 +609,6 @@ async fn snapshot_retirement_drains_mixed_history_across_handover_without_full_r
     let new = db.begin(1).await?;
     let second = coordinator(new.clone()).await?;
     assert!(first.collect_snapshots().await.is_err());
-    // Inspect keys as unrelated control hashes may use HGETALL.
     redis::cmd("CONFIG")
         .arg("SET")
         .arg(("slowlog-max-len", 16000, "slowlog-log-slower-than", 0))
@@ -624,6 +623,37 @@ async fn snapshot_retirement_drains_mixed_history_across_handover_without_full_r
         while conn.hlen::<_, usize>(SNAPSHOTS).await? > 2 {
             assert_eq!(second.collect_snapshots().await?, 0);
         }
+        let [snapshots, holds] = inventory_scans(&mut conn).await?;
+        // One inventory rebuild and one historical cleanup pass.
+        assert_eq!(
+            snapshots.iter().filter(|&&c| c == 0).count(),
+            2,
+            "snapshot scan starts"
+        );
+        assert_eq!(holds, [0], "input-holds scan");
+
+        // HLEN reaches two when the last Deleted row is removed. Redis may
+        // still have a nonzero cursor. Only allow that pass to finish, one
+        // page per tick, and require a subsequent tick with no inventory scan.
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            redis::cmd("SLOWLOG")
+                .arg("RESET")
+                .exec_async(&mut conn)
+                .await?;
+            // Exercise the independent business:pending scan in this window.
+            new.compact_pending_retirement(0).await?;
+            assert_eq!(second.collect_snapshots().await?, 0);
+            let [snapshots, holds] = inventory_scans(&mut conn).await?;
+            assert!(holds.is_empty(), "rescanned input-holds");
+            if snapshots.is_empty() {
+                break;
+            }
+            assert_eq!(snapshots.len(), 1, "multiple snapshot pages in one tick");
+            let cursor = snapshots[0];
+            assert_ne!(cursor, 0, "restarted snapshot scan");
+            assert!(seen.insert(cursor), "repeated snapshot cursor {cursor}");
+        }
         TestResult::Ok(())
     })
     .await??;
@@ -634,16 +664,24 @@ async fn snapshot_retirement_drains_mixed_history_across_handover_without_full_r
         .pttl("adx:{test}:control:v1:deleted-snapshot:capture-0")
         .await?;
     assert!((1..=600_000).contains(&ttl));
+    Ok(())
+}
 
+// SLOWLOG includes background work from both Coordinators. Only the inventory
+// hashes belong to this contract. Return the input cursors for each table.
+async fn inventory_scans(conn: &mut MultiplexedConnection) -> TestResult<[Vec<u64>; 2]> {
     type Entry = (i64, i64, i64, Vec<Vec<u8>>, String, String);
     let commands: Vec<Entry> = redis::cmd("SLOWLOG")
         .arg("GET")
         .arg(-1)
-        .query_async(&mut conn)
+        .query_async(conn)
         .await?;
     assert!(commands.len() < 16000, "trace truncated");
-    for table in [SNAPSHOTS, "adx:{test}:control:v1:input-holds"] {
-        let mut scanned = false;
+    let mut scans = [Vec::new(), Vec::new()];
+    for (table, cursors) in [SNAPSHOTS, "adx:{test}:control:v1:input-holds"]
+        .into_iter()
+        .zip(&mut scans)
+    {
         for (_, _, _, args, _, _) in &commands {
             if args.get(1).is_some_and(|key| key == table.as_bytes()) {
                 assert!(
@@ -651,22 +689,13 @@ async fn snapshot_retirement_drains_mixed_history_across_handover_without_full_r
                         && !args[0].eq_ignore_ascii_case(b"HVALS"),
                     "full read of {table}"
                 );
-                scanned |= args[0].eq_ignore_ascii_case(b"HSCAN");
+                if args[0].eq_ignore_ascii_case(b"HSCAN") {
+                    cursors.push(std::str::from_utf8(&args[2])?.parse()?);
+                }
             }
         }
-        assert!(scanned, "missing scan of {table}");
     }
-    redis::cmd("CONFIG")
-        .arg("RESETSTAT")
-        .exec_async(&mut conn)
-        .await?;
-    second.collect_snapshots().await?;
-    let stats: redis::InfoDict = redis::cmd("INFO")
-        .arg("commandstats")
-        .query_async(&mut conn)
-        .await?;
-    assert!(stats.get::<String>("cmdstat_hscan").is_none());
-    Ok(())
+    Ok(scans)
 }
 
 #[tokio::test]
