@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -74,6 +74,7 @@ struct Platform {
     calls: Mutex<Vec<PreparationCall>>,
     replies: Mutex<VecDeque<Result<SeedResult, EnvironmentError>>>,
     creations: Mutex<Vec<CreateEnvironment>>,
+    observations: Mutex<BTreeMap<(String, String), EnvironmentObservation>>,
     references: Mutex<Vec<SnapshotChange>>,
     allow_delete: AtomicBool,
     acquire_gate: Mutex<
@@ -182,6 +183,16 @@ impl Environment for Platform {
         }
         Ok(())
     }
+    async fn retain_volume(
+        &self,
+        _: &str,
+        _: &str,
+        spec: &adx_agent_core::volumes::VolumeSpec,
+        uid: &str,
+    ) -> std::result::Result<(), EnvironmentError> {
+        assert_eq!(uid, format!("uid-{}", spec.id));
+        Ok(())
+    }
     async fn ensure_volume(
         &self,
         _: &str,
@@ -219,14 +230,19 @@ impl Environment for Platform {
                 "creation blocked by fixture".into(),
             ));
         }
-        Ok(EnvironmentObservation {
+        let observation = EnvironmentObservation {
             id: request.id.clone(),
             tenant: request.tenant.clone(),
             phase: EnvironmentPhase::Running,
             ready: true,
             runtime_id: None,
             message: None,
-        })
+        };
+        self.observations.lock().await.insert(
+            (request.tenant.clone(), request.id.clone()),
+            observation.clone(),
+        );
+        Ok(observation)
     }
     async fn pause(
         &self,
@@ -234,27 +250,45 @@ impl Environment for Platform {
         id: &str,
         _: u64,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
-        Ok(EnvironmentObservation {
+        let observation = EnvironmentObservation {
             id: id.into(),
             tenant: tenant.into(),
             phase: EnvironmentPhase::Paused,
             ready: false,
             runtime_id: None,
             message: None,
-        })
+        };
+        self.observations
+            .lock()
+            .await
+            .insert((tenant.into(), id.into()), observation.clone());
+        Ok(observation)
     }
     async fn get(
         &self,
-        _: &str,
-        _: &str,
+        tenant: &str,
+        id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError> {
-        Ok(None)
+        Ok(self
+            .observations
+            .lock()
+            .await
+            .get(&(tenant.into(), id.into()))
+            .cloned())
     }
-    async fn delete(&self, _: &str, _: &str) -> Result<EnvironmentObservation, EnvironmentError> {
+    async fn delete(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
         assert!(
             self.allow_delete.load(Ordering::Relaxed),
             "publication must not delete a user Environment"
         );
+        self.observations
+            .lock()
+            .await
+            .remove(&(tenant.into(), id.into()));
         Err(EnvironmentError::NotFound)
     }
 }
@@ -1264,6 +1298,10 @@ async fn alias_upgrade_uses_the_selected_versions_golden_and_keeps_the_workspace
     let revision = state.put_alias(&alias, None).await.unwrap();
     let scope = scope("upgraded", TemplateRef::Alias("production".into()));
     let before = activate(&activator, &scope, "w-upgrade").await;
+    platform
+        .pause("tenant", &before.current.environment_id, 60)
+        .await
+        .unwrap();
     alias.versions[0].version = "2".into();
     state.put_alias(&alias, Some(&revision)).await.unwrap();
     platform.block_creation.store(true, Ordering::Relaxed);

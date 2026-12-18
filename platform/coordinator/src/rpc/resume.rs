@@ -312,6 +312,7 @@ impl CoordinatorRpc {
         let candidates = self
             .maintenance_candidates(maintenance::Cursor::Dormant, epoch, generation, |stored| {
                 Session::retirable(stored)
+                    && stored.resume.is_none()
                     && stored
                         .result
                         .as_ref()

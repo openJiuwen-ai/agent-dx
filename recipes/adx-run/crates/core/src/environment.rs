@@ -215,6 +215,19 @@ pub enum SnapshotChange {
 }
 #[async_trait]
 pub trait Environment: Send + Sync {
+    /// Retain an existing volume without recreating a missing identity.
+    async fn retain_volume(
+        &self,
+        _tenant: &str,
+        _owner: &str,
+        _spec: &crate::volumes::VolumeSpec,
+        _uid: &str,
+    ) -> Result<(), EnvironmentError> {
+        Err(EnvironmentError::Unsupported(
+            "fixed Volume retention unavailable".into(),
+        ))
+    }
+
     async fn snapshot_revision(&self, _tenant: &str, _id: &str) -> Result<u64, EnvironmentError> {
         Err(EnvironmentError::Unsupported(
             "snapshot revision unavailable".into(),

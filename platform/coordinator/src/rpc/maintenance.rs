@@ -199,9 +199,11 @@ impl CoordinatorRpc {
                         result,
                         stored: None,
                     }),
-                Retirement::Expired => session.retire_dormant_with_state(stored, None).await,
+                Retirement::Expired => session.retire_dormant_with_state(stored, None, true).await,
                 Retirement::Requested(termination) => {
-                    session.retire_dormant_with_state(stored, termination).await
+                    session
+                        .retire_dormant_with_state(stored, termination, false)
+                        .await
                 }
             };
         let crate::storage::CommittedEnvironment {

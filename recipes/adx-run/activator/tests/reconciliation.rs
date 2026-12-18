@@ -282,7 +282,9 @@ async fn candidate_pause_preserves_running_candidate_and_retires_failed_one() {
         .await
         .unwrap());
     let binding = state.binding(&scope).await.unwrap().unwrap();
-    assert!(binding.secondary.is_none());
+    let successor = binding.secondary.unwrap();
+    assert_eq!(successor.intent, SecondaryIntent::Preparing);
+    assert_ne!(successor.environment.environment_id, failed);
     assert_eq!(binding.current.version, "1");
     assert_eq!(
         platform.0.lock().unwrap()[&failed].phase,
@@ -373,11 +375,6 @@ async fn failed_candidate_cleanup_retries_without_delaying_other_bindings() {
     .await
     .unwrap();
     *platform.3.lock().unwrap() = None;
-    converged(&state, &failed, "1").await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let binding = state.binding(&failed).await.unwrap().unwrap();
-    assert_eq!(binding.current, old);
-    assert!(binding.secondary.is_none());
     converged(&state, &failed, "2").await;
     worker.shutdown(Duration::from_secs(5)).await.unwrap();
 }

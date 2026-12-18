@@ -331,7 +331,7 @@ async fn apiserver_contract_preserves_identity_tenant_credentials_and_idempotenc
     );
     assert!(matches!(
         client.get("unconfigured", "adx-id").await,
-        Err(EnvironmentError::NotFound)
+        Err(EnvironmentError::Unavailable(_))
     ));
     task.abort();
 }
@@ -460,7 +460,7 @@ async fn forbidden_queries_do_not_become_absence_or_leak_server_details() {
     .unwrap();
     assert_eq!(
         client.get("tenant", "adx-id").await.unwrap_err(),
-        EnvironmentError::NotFound
+        EnvironmentError::Unavailable("API Server permission denied".into())
     );
     assert!(matches!(
         client.delete("tenant", "adx-id").await,

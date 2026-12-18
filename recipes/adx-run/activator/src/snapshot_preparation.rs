@@ -332,6 +332,16 @@ mod tests {
             Ok(1)
         }
 
+        async fn retain_volume(
+            &self,
+            _: &str,
+            _: &str,
+            _spec: &adx_agent_core::volumes::VolumeSpec,
+            uid: &str,
+        ) -> std::result::Result<(), EnvironmentError> {
+            assert_eq!(uid, "fixture-volume");
+            Ok(())
+        }
         async fn ensure_volume(
             &self,
             _: &str,

@@ -20,6 +20,7 @@ struct Platform {
     creates: Mutex<Vec<CreateEnvironment>>,
     errors: Mutex<VecDeque<EnvironmentError>>,
     after_create: Mutex<Option<EnvironmentObservation>>,
+    get_budget: Mutex<Option<(String, usize)>>,
 }
 fn observed(id: &str, phase: EnvironmentPhase) -> EnvironmentObservation {
     EnvironmentObservation {
@@ -33,6 +34,16 @@ fn observed(id: &str, phase: EnvironmentPhase) -> EnvironmentObservation {
 }
 #[async_trait::async_trait]
 impl Environment for Platform {
+    async fn retain_volume(
+        &self,
+        _: &str,
+        _: &str,
+        _spec: &adx_agent_core::volumes::VolumeSpec,
+        uid: &str,
+    ) -> std::result::Result<(), EnvironmentError> {
+        assert_eq!(uid, "uid");
+        Ok(())
+    }
     async fn ensure_volume(
         &self,
         _: &str,
@@ -73,6 +84,16 @@ impl Environment for Platform {
         _: &str,
         id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError> {
+        if let Some((target, remaining)) = self.get_budget.lock().unwrap().as_mut() {
+            if target == id {
+                if *remaining == 0 {
+                    return Err(EnvironmentError::Invalid(
+                        "candidate queried again without yielding".into(),
+                    ));
+                }
+                *remaining -= 1;
+            }
+        }
         Ok(self.records.lock().unwrap().get(id).cloned())
     }
     async fn delete(&self, _: &str, id: &str) -> Result<EnvironmentObservation, EnvironmentError> {
@@ -302,16 +323,52 @@ async fn existing_starting_recovering_or_failed_execution_is_never_recreated() {
             f.candidate.environment_id.clone(),
             observed(&f.candidate.environment_id, phase),
         );
-        let _ = f.reconcile().await;
+        let result = f.reconcile().await;
+        assert!(matches!(result, Ok(false)), "{phase:?}: {result:?}");
         assert!(f.platform.creates.lock().unwrap().is_empty(), "{phase:?}");
-        assert!(f
-            .state
-            .binding(&f.scope)
-            .await
-            .unwrap()
-            .unwrap()
+        let saved = f.state.binding(&f.scope).await.unwrap().unwrap();
+        assert_eq!(saved.generation, f.binding.generation);
+        assert_eq!(saved.current, f.binding.current);
+        if phase == EnvironmentPhase::Failed {
+            let successor = saved.secondary.as_ref().unwrap();
+            assert_eq!(successor.intent, SecondaryIntent::Preparing);
+            assert_ne!(
+                successor.environment.environment_id,
+                f.candidate.environment_id
+            );
+            assert!(!f
+                .platform
+                .records
+                .lock()
+                .unwrap()
+                .contains_key(&f.candidate.environment_id));
+        } else {
+            assert_eq!(saved.secondary, f.binding.secondary);
+            assert_eq!(
+                f.platform.records.lock().unwrap()[&f.candidate.environment_id].phase,
+                phase
+            );
+        }
+        let attempt = saved
             .creation_attempts
-            .is_empty());
+            .get(&f.candidate.environment_id)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            (
+                attempt.number,
+                attempt.retry_after_unix_ms,
+                attempt.backoff_seconds
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            attempt.acknowledged,
+            matches!(
+                phase,
+                EnvironmentPhase::Resuming | EnvironmentPhase::Pausing
+            )
+        );
     }
 }
 #[tokio::test]
@@ -460,50 +517,79 @@ async fn candidate_creation_waits_for_previous_pause_for_every_volume_mode() {
 }
 
 #[tokio::test]
-async fn terminal_create_advances_only_after_confirmed_absence() {
-    for reappears in [false, true] {
+async fn unconfirmed_candidate_failures_keep_the_original_identity() {
+    for error in [
+        EnvironmentError::Conflict("specification conflict".into()),
+        EnvironmentError::OutcomeUnknown("reply lost".into()),
+    ] {
         let f = Fixture::new(Some("exclusive")).await;
+        let lost_reply = matches!(&error, EnvironmentError::OutcomeUnknown(_));
         f.platform.records.lock().unwrap().insert(
             f.binding.current.environment_id.clone(),
             observed(&f.binding.current.environment_id, EnvironmentPhase::Paused),
         );
-        f.platform
-            .errors
-            .lock()
-            .unwrap()
-            .push_back(EnvironmentError::Conflict(
-                adx_error::CREATE_TERMINAL_MESSAGE.into(),
-            ));
-        if reappears {
-            *f.platform.after_create.lock().unwrap() = Some(observed(
-                &f.candidate.environment_id,
-                EnvironmentPhase::Running,
-            ));
-        }
+        f.platform.errors.lock().unwrap().push_back(error);
         let result = f.reconcile().await;
+        if lost_reply {
+            assert!(matches!(result, Ok(false)), "{result:?}");
+            assert_eq!(
+                f.platform.records.lock().unwrap()[&f.candidate.environment_id].phase,
+                EnvironmentPhase::Creating
+            );
+        } else {
+            assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        }
         let saved = f.state.binding(&f.scope).await.unwrap().unwrap();
-        assert_eq!(saved.generation, f.binding.generation);
         assert_eq!(saved.current, f.binding.current);
         assert_eq!(saved.secondary, f.binding.secondary);
-        if reappears {
-            assert!(matches!(result, Err(Error::Conflict(_))));
-            assert!(saved.creation_attempts.is_empty());
-            continue;
-        }
-        assert!(matches!(result, Err(Error::CreationDeferred { .. })));
-        let attempt = &saved.creation_attempts[&f.candidate.environment_id];
-        assert_eq!((attempt.number, attempt.backoff_seconds), (1, 5));
-        f.due().await;
-        f.reconcile().await.unwrap();
-        let restored = f.state.binding(&f.scope).await.unwrap().unwrap();
-        assert_eq!(restored.volumes, saved.volumes);
-        let calls = f.platform.creates.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].id, calls[1].id);
-        assert_eq!(calls[0].execution, calls[1].execution);
-        assert_eq!(
-            (calls[0].creation_attempt, calls[1].creation_attempt),
-            (0, 1)
-        );
+        assert!(!saved
+            .creation_attempts
+            .get(&f.candidate.environment_id)
+            .is_some_and(|attempt| attempt.acknowledged));
+        assert_eq!(f.platform.creates.lock().unwrap()[0].creation_attempt, 0);
     }
+}
+
+#[tokio::test]
+async fn activation_yields_when_an_existing_upgrade_candidate_is_still_creating() {
+    let f = Fixture::new(None).await;
+    f.state
+        .acknowledge_creation(&f.binding, &f.binding.current)
+        .await
+        .unwrap();
+    f.platform
+        .records
+        .lock()
+        .unwrap()
+        .remove(&f.binding.current.environment_id);
+    f.platform.records.lock().unwrap().insert(
+        f.candidate.environment_id.clone(),
+        observed(&f.candidate.environment_id, EnvironmentPhase::Creating),
+    );
+    *f.platform.get_budget.lock().unwrap() = Some((f.candidate.environment_id.clone(), 1));
+    let saved = f.state.binding(&f.scope).await.unwrap().unwrap();
+    let result = f
+        .activator()
+        .activate_with_cache(
+            &f.scope,
+            Some(&saved.generation),
+            unix_time_millis() + 60_000,
+            true,
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::NotReady(message)) if message == "replacement Environment is not ready; retry same Binding"),
+        "{result:?}"
+    );
+    assert_eq!(f.state.binding(&f.scope).await.unwrap().unwrap(), saved);
+    assert!(f.platform.creates.lock().unwrap().is_empty());
+    assert_eq!(
+        f.platform
+            .get_budget
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, remaining)| *remaining),
+        Some(0)
+    );
 }

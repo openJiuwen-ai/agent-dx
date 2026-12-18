@@ -206,6 +206,7 @@ fn admit(state: &mut State, ticket: &Ticket) -> Result<bool> {
 
 fn fresh_reservation(ticket: &Ticket, assignment: adx_core::Assignment) -> StoredEnvironment {
     StoredEnvironment {
+        expiring_checkpoint: None,
         creation_generation: assignment.generation,
         creation: Some(ticket.creation.clone()),
         last_interruption: None,

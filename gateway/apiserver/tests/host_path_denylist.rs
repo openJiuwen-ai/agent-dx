@@ -402,6 +402,7 @@ coordinator_stub![
     get_environment(GetEnvironmentRequest) -> GetEnvironmentResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
     retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    claim_pause_expiry(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
 ];
 

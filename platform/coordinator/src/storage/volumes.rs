@@ -1212,11 +1212,26 @@ impl Session {
         domains: &BTreeMap<String, StorageDomain>,
         owner: &str,
     ) -> Result<Volume> {
+        self.ensure_volume_for_owner_checked(spec, domains, owner, None)
+            .await
+    }
+
+    /// A fixed UID permits only retaining that existing identity, including on retry.
+    pub async fn ensure_volume_for_owner_checked(
+        &self,
+        spec: VolumeSpec,
+        domains: &BTreeMap<String, StorageDomain>,
+        owner: &str,
+        expected_uid: Option<&str>,
+    ) -> Result<Volume> {
         validate_owner(owner, true)?;
         let key = volume_key(&spec.tenant_id, &spec.id)?;
         for _ in 0..ATTEMPTS {
             let catalog = self.volume_entry(&key).await?;
             if let Some(existing) = catalog.volumes.get(&key) {
+                if expected_uid.is_some_and(|uid| uid != existing.volume.uid) {
+                    return Err(Error::Conflict);
+                }
                 if owner.is_empty() || existing.owner_ids.contains(owner) {
                     return Ok(existing.volume.clone());
                 }
@@ -1230,6 +1245,9 @@ impl Session {
                     return Ok(existing.volume.clone());
                 }
                 continue;
+            }
+            if expected_uid.is_some() {
+                return Err(Error::NotFound);
             }
             let catalog = self.volume_catalog().await?;
             if catalog.volumes.contains_key(&key) {

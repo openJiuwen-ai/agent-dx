@@ -53,6 +53,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
     };
     let original = api
         .ensure_volume(pb::EnsureVolumeRequest {
+            expected_uid: String::new(),
             owner_id: String::new(),
             spec: Some(spec.clone()),
             caller: caller(),
@@ -63,6 +64,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
     spec.access_mode = pb::VolumeAccessMode::Exclusive as i32;
     let reused = api
         .ensure_volume(pb::EnsureVolumeRequest {
+            expected_uid: String::new(),
             owner_id: String::new(),
             spec: Some(spec.clone()),
             caller: caller(),
@@ -129,6 +131,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
     // certificate may ensure a volume with a tenant caller context.
     let node_volume = node
         .ensure_volume(pb::EnsureVolumeRequest {
+            expected_uid: String::new(),
             owner_id: String::new(),
             spec: Some(spec),
             caller: caller(),

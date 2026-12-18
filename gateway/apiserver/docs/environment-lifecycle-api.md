@@ -610,3 +610,9 @@ supporting these options is required before templates use them; this behavior ha
 Instance summaries include runtime_id, sandbox_ip, node_id, generation and node_ip from the current assignment and runtime. These fields describe observed placement; they do not include execution environment variables or credentials.
 
 Administrator queries by ID include selected configuration fields; list responses and ordinary tenant queries omit them.
+
+## 暂停保留期限
+
+暂停恢复点 TTL 到期后，平台通过现有删除和制品清理流程回收 Environment。已获 Coordinator 接受的 Resume 持有恢复点，直到该操作收敛；它与到期删除互斥。普通 Pause/Resume 不改变 Environment ID。删除回执沿用 600 秒重放窗口，不提供无限期的迟到 Create 防护。
+
+卷 retain 可携带 `expected_uid`：只接受 UID 匹配的已有卷，不存在返回 404，UID 不符返回 409，不创建替代空卷。
