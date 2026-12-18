@@ -96,7 +96,8 @@ fn service_paths_keep_the_package() {
 /// Generation 13 adds the OwnerFs workspace disk-quota RPCs
 /// (`WorkspaceQuota` accounting lookup and `WorkspaceQuotaUpdate` limit
 /// adjustment), so mixed-version nodes must not interact.
+/// Generation 14 adds OwnerFiles.CopyFileRange for same-Home copies.
 #[test]
 fn cluster_protocol_generation_includes_the_split_layout() {
-    assert_eq!(CLUSTER_PROTOCOL_VERSION, 13);
+    assert_eq!(CLUSTER_PROTOCOL_VERSION, 14);
 }

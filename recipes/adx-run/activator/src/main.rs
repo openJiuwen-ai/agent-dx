@@ -97,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.is_empty() {
         return index_command(&settings.activator, &args).await;
     }
+    let _logging_guard = adx_observability::logging::init("activator", false)?;
     if !(1..=300).contains(&settings.shutdown_timeout_seconds) {
         return Err("shutdown_timeout_seconds must be in 1..=300".into());
     }
@@ -272,6 +273,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 *slot = registered;
+                activator.start_service_pools();
                 drop(slot);
                 let _ = activator_slot.set(activator);
                 tracing::info!("Activator initialized and registered for selection");

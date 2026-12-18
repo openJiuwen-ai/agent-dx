@@ -120,6 +120,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "adx-credential-provider"
+version = "0.1.0"
+dependencies = [
+ "adx-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "adx-deployment"
 version = "0.1.0"
 dependencies = [
@@ -305,6 +315,7 @@ dependencies = [
  "protoc-bin-vendored",
  "reqwest 0.13.5",
  "rusqlite",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2",
@@ -339,6 +350,7 @@ dependencies = [
  "etcd-client 0.21.1",
  "fuser",
  "futures-util",
+ "http-body",
  "hyper-util",
  "im",
  "io-uring",

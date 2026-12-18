@@ -83,6 +83,8 @@ impl Environment for Backend {
             tenant: r.tenant.clone(),
             phase: EnvironmentPhase::Running,
             ready: true,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: Some(format!("{}-runtime", r.id)),
             message: None,
         };
@@ -269,7 +271,7 @@ async fn agent_configuration_builds_client_and_validates_deadline() {
     });
     let config: AgentConfig = serde_json::from_value(settings.clone()).unwrap();
     assert_eq!(config.timeout_seconds, 60);
-    let api = AgentApi::new(config).unwrap();
+    let api = AgentApi::new(config).await.unwrap();
     assert!(matches!(
         api.managed
             .template(&control_context(), "tenant", "demo", "1")
@@ -280,7 +282,7 @@ async fn agent_configuration_builds_client_and_validates_deadline() {
         let mut value = settings.clone();
         value["timeout_seconds"] = serde_json::json!(timeout);
         let config = serde_json::from_value(value).unwrap();
-        let error = AgentApi::new(config).err().unwrap();
+        let error = AgentApi::new(config).await.err().unwrap();
         assert!(matches!(
             error.downcast_ref::<adx_agent_api::Error>(),
             Some(adx_agent_api::Error::Invalid(_))
@@ -954,19 +956,27 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (seen_tx, mut seen) = mpsc::unbounded_channel();
+    let release_http = Arc::new(tokio::sync::Notify::new());
+    let backend_release = release_http.clone();
     let backend_task = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let seen_tx = seen_tx.clone();
+            let release_http = backend_release.clone();
             tokio::spawn(async move {
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |mut req: Request<Incoming>| {
                             let seen_tx = seen_tx.clone();
+                            let release_http = release_http.clone();
                             async move {
                                 let uri = req.uri().to_string();
                                 let headers = req.headers().clone();
+                                if uri == "/hold" {
+                                    seen_tx.send((uri.clone(), headers.clone())).unwrap();
+                                    release_http.notified().await;
+                                }
                                 let response = if req.headers().contains_key("upgrade") {
                                     let upgrade = hyper::upgrade::on(&mut req);
                                     tokio::spawn(async move {
@@ -1122,7 +1132,7 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             Some("tenant"),
         ),
         (
-            instance_gateway,
+            instance_gateway.clone(),
             "target=urn:adx:instance:api",
             false,
             Some("tenant"),
@@ -1263,6 +1273,46 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             server.abort();
         }
     }
+    let (mut ws_sender, _, _) = connection(instance_gateway.clone(), IngressSecurity::Tls).await;
+    let mut response = ws_sender
+        .send_request(
+            Request::get(format!(
+                "/agent/ws/socket?target=urn:adx:instance:api&port={port}"
+            ))
+            .header("x-adx-auth", "Bearer tenant")
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(&mut response).await.unwrap();
+    assert_eq!(seen.recv().await.unwrap().0, "/socket");
+
+    let (mut http_sender, _, _) = connection(instance_gateway.clone(), IngressSecurity::Tls).await;
+    let hold = tokio::spawn(async move {
+        http_sender
+            .send_request(
+                Request::post(format!(
+                    "/agent/http/hold?target=urn:adx:instance:api&port={port}"
+                ))
+                .header("x-adx-auth", "Bearer tenant")
+                .body(Full::new(Bytes::from_static(b"business-body")))
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+    });
+    assert_eq!(seen.recv().await.unwrap().0, "/hold");
+    release_http.notify_one();
+    assert_eq!(hold.await.unwrap(), "business-result");
+    drop(upgraded);
     backend_task.abort();
     node_task.abort();
 }
@@ -1800,6 +1850,8 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
             }],
         },
         expected_revision: None,
+        service_pool: None,
+        operation_id: None,
     };
     let created = activator.update_alias(&alias("1")).await.unwrap();
     let scope = Scope {
@@ -1833,10 +1885,43 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
     assert_eq!(selected.template_version(), "2");
 }
 
+async fn offline_api(discovery: bool) -> Arc<AgentApi> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut settings = serde_json::json!({"token_env":"PATH","allow_plaintext":true});
+    if discovery {
+        settings["discovery"] =
+            serde_json::json!({"redis_url":format!("redis://{addr}"),"namespace":"test"});
+    } else {
+        settings["urls"] = serde_json::json!([format!("http://{addr}")]);
+    }
+    let config = serde_json::from_value(serde_json::json!({"activator":settings})).unwrap();
+    Arc::new(AgentApi::new(config).await.unwrap())
+}
+
 #[tokio::test]
 async fn instance_access_authenticates_without_activator_and_keeps_fixed_target() {
     let (gateway, _) = fixture().await;
-    let ext = AgentExtension::instance_only();
+    // Discovery needs its own initial sync, but no Session connection at startup.
+    assert!(!offline_api(true).await.ready());
+    let ext = AgentExtension::new(offline_api(false).await);
+    for path in ["/agent/http/chat", "/agent/ws/chat"] {
+        let member = "adx-pool-12345678-1234-1234-1234-123456789abc";
+        let mut builder = Request::builder()
+            .uri(format!(
+                "{path}?target=urn:adx:instance:{member}&port=18092"
+            ))
+            .header("x-adx-auth", "Bearer tenant");
+        if path.starts_with("/agent/ws") {
+            builder = builder.header("upgrade", "websocket");
+        }
+        let mut request = builder.body(()).unwrap();
+        let response = prepare_agent_data(&ext, &gateway, &mut request, IngressSecurity::Tls)
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
     for path in ["/agent/http/chat", "/agent/ws/chat"] {
         let builder = Request::builder()
             .uri(format!("{path}?target=urn:adx:instance:api&port=18092&q=1"))
@@ -1965,6 +2050,258 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
     }
 }
 
+async fn shared_pool(
+    state: &AgentState,
+    members: u32,
+    concurrency: u32,
+) -> adx_agent_core::activator::AliasSnapshot {
+    use adx_agent_core::{activator::AliasUpdate, TemplateDraft};
+
+    let draft: TemplateDraft = serde_json::from_value(serde_json::json!({
+        "name":"chat", "image":"app:1", "isolation_runtime":"runc", "shared_service":true,
+        "resources":{"cpu_millis":100,"memory_mib":128},
+        "service":[{"protocol":"http","port":8080},{"protocol":"ws","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    let update: AliasUpdate = serde_json::from_value(serde_json::json!({
+        "rules_omitted": true,
+        "config":{"tenant":"tenant","template":"chat","alias":"stable","seed":"seed",
+                  "versions":[{"version":"1","weight":1}]},
+        "operation_id":"enable",
+        "service_pool":{
+            "reserved_replicas":members,"max_replicas":members,
+            "target_concurrency":concurrency
+        }
+    }))
+    .unwrap();
+    let alias = state.update_alias(&update).await.unwrap();
+    for _ in 0..members {
+        let member = state
+            .reserve_service_member(&alias.config, &alias.revision, "1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let runtime = format!("{}-runtime", member.environment_id);
+        state
+            .observe_service_member(
+                &member,
+                adx_agent_store::ServiceMemberPhase::Ready,
+                Some(&runtime),
+            )
+            .await
+            .unwrap();
+    }
+    alias
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
+async fn two_ingresses_admit_distinct_sessions_under_load() {
+    use adx_agent_core::session::SessionScope;
+    use adx_agent_store::RedisRepository;
+    use futures_util::{stream, StreamExt};
+    use std::time::{Duration, Instant};
+
+    let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
+    let namespace = format!("ingress-test-{}", uuid::Uuid::new_v4());
+    let connect = async || {
+        Arc::new(
+            RedisRepository::connect(&url, &namespace, Duration::from_secs(3))
+                .await
+                .unwrap(),
+        )
+    };
+    let state = AgentState::new(connect().await);
+    shared_pool(&state, 1000, 1).await;
+    let backend = Arc::new(Backend::default());
+    let control = Arc::new(
+        remote_control(adx_activator::Activator::new(
+            state.clone(),
+            backend.clone(),
+        ))
+        .await,
+    );
+    let mut ingresses = Vec::new();
+    for _ in 0..2 {
+        let (gateway, _, _) = fixture_with_backend(backend.clone()).await;
+        let extension = AgentExtension::new(Arc::new(AgentApi {
+            managed: Arc::new(
+                adx_agent_api::managed::ManagedService::new(control.clone())
+                    .with_sessions(AgentState::ingress(connect().await).unwrap()),
+            ),
+            request_timeout: Duration::from_secs(60),
+        }));
+        ingresses.push((gateway, Arc::new(extension)));
+    }
+    // Keep all receipts outstanding. Each member has exactly one slot.
+    const REQUESTS: usize = 128;
+    let mut elapsed = stream::iter(0..REQUESTS)
+        .map(|i| {
+            let (gateway, extension) = ingresses[i % 2].clone();
+            tokio::spawn(async move {
+                let mut request =
+                    Request::get("/agent/http/echo?target=urn:adx:template:chat:stable")
+                        .header("x-adx-session", format!("s-{i}"))
+                        .header("x-adx-auth", "Bearer tenant")
+                        .body(())
+                        .unwrap();
+                let start = Instant::now();
+                prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
+                    .await
+                    .unwrap();
+                assert!(request
+                    .extensions()
+                    .get::<crate::session_access::PreparedSession>()
+                    .is_some());
+                start.elapsed().as_micros()
+            })
+        })
+        .buffer_unordered(8)
+        .map(|r| r.unwrap())
+        .collect::<Vec<_>>()
+        .await;
+    elapsed.sort_unstable();
+    let percentile = |p: usize| elapsed[(REQUESTS * p).div_ceil(100) - 1];
+    println!(
+        "prepare_agent_data ingress=2 members=1000 requests={REQUESTS} concurrency=8 p95_us={} p99_us={}",
+        percentile(95),
+        percentile(99)
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    for i in 0..REQUESTS {
+        let scope = SessionScope {
+            tenant: "tenant".into(),
+            template: "chat".into(),
+            alias: "stable".into(),
+            session: format!("s-{i}"),
+        };
+        let session = state.session(&scope).await.unwrap().unwrap();
+        assert_eq!(session.in_flight, 1);
+        assert!(ids.insert(session.mapping.member_id));
+    }
+}
+
+#[tokio::test]
+async fn shared_alias_uses_session_only_when_requested() {
+    use adx_agent_core::session::SessionScope;
+
+    let backend = Arc::new(Backend::default());
+    let (gateway, _, _) = fixture_with_backend(backend.clone()).await;
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let alias = shared_pool(&state, 1, 3).await;
+    let mut legacy = alias.config.clone();
+    legacy.alias = "legacy".into();
+    state.put_alias(&legacy, None).await.unwrap();
+    let member = state
+        .service_members(&alias.config, None, 1)
+        .await
+        .unwrap()
+        .remove(0)
+        .1;
+    let client =
+        Arc::new(remote_control(adx_activator::Activator::new(state.clone(), backend)).await);
+    let extension = AgentExtension::new(Arc::new(AgentApi {
+        managed: Arc::new(
+            adx_agent_api::managed::ManagedService::new(client.clone())
+                .with_sessions(state.clone()),
+        ),
+        request_timeout: std::time::Duration::from_secs(3),
+    }));
+
+    for (protocol, ttl, session) in [("http", None, "S1"), ("ws", Some("120"), "S2")] {
+        let mut builder = Request::get(format!(
+            "/agent/{protocol}/echo?target=urn:adx:template:chat:stable&sessionId=a%2fb&v=1&sessionId=b+"
+        ))
+        .header("x-adx-session", session)
+        .header("x-adx-auth", "Bearer tenant");
+        if protocol == "ws" {
+            builder = builder
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket");
+        }
+        if let Some(ttl) = ttl {
+            builder = builder.header("x-adx-session-ttl-seconds", ttl);
+        }
+        let mut request = builder.body(()).unwrap();
+        prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
+            .await
+            .unwrap();
+        assert!(request
+            .extensions()
+            .get::<crate::session_access::PreparedSession>()
+            .is_some());
+        assert_eq!(
+            request.uri().query(),
+            Some("sessionId=a%2fb&v=1&sessionId=b+")
+        );
+        assert!(!request.headers().contains_key("x-adx-session"));
+        let saved = state
+            .session(&SessionScope {
+                tenant: "tenant".into(),
+                template: "chat".into(),
+                alias: "stable".into(),
+                session: session.into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.mapping.environment_id, member.environment_id);
+        assert_eq!(
+            saved.effective_ttl_seconds,
+            if ttl.is_some() { 120 } else { 30 }
+        );
+    }
+
+    let ordinary_only = AgentExtension::new(Arc::new(AgentApi {
+        managed: Arc::new(adx_agent_api::managed::ManagedService::new(client)),
+        request_timeout: std::time::Duration::from_secs(3),
+    }));
+    for ext in [&extension, &ordinary_only] {
+        let mut ordinary =
+            Request::get("/agent/http/echo?target=urn:adx:template:chat:legacy&sessionId=business")
+                .header("x-adx-auth", "Bearer tenant")
+                .header("x-adx-session-ttl-seconds", "invalid")
+                .body(())
+                .unwrap();
+        prepare_agent_data(ext, &gateway, &mut ordinary, IngressSecurity::Tls)
+            .await
+            .unwrap();
+        assert_eq!(ordinary.uri().query(), Some("sessionId=business"));
+        assert!(ordinary
+            .extensions()
+            .get::<crate::agent_access::BindingNotice>()
+            .is_some());
+    }
+    for (reference, id) in [
+        ("stable", None),
+        ("stable", Some("pool-business")),
+        ("1", Some(member.binding.binding_id.as_str())),
+        ("stable", Some(member.binding.binding_id.as_str())),
+    ] {
+        let mut builder = Request::get(format!(
+            "/agent/http/echo?target=urn:adx:template:chat:{reference}"
+        ))
+        .header("x-adx-auth", "Bearer tenant");
+        if let Some(id) = id {
+            builder = builder.header("x-adx-binding-id", id);
+        }
+        let mut request = builder.body(()).unwrap();
+        let result =
+            prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls).await;
+        if id == Some(member.binding.binding_id.as_str()) {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            assert!(request
+                .extensions()
+                .get::<crate::session_access::PreparedSession>()
+                .is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn alias_writes_use_ingress_authentication_and_revision() {
     use adx_agent_api::managed::ManagedService;
@@ -2007,53 +2344,37 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     response.collect().await.unwrap();
+    let mut put = async |token: &str, body, expected| {
+        let response = client
+            .send_request(request("PUT", path, token, "trace", body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        response
+    };
     let body = serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":1}]});
     let mut invalid = body.clone();
     invalid["rules"] = serde_json::json!([{"pattern":"^(alice|alice)$","version":"1"}]);
-    let response = client
-        .send_request(request("PUT", path, "tenant", "trace", invalid))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = put("tenant", invalid, StatusCode::BAD_REQUEST).await;
     response.collect().await.unwrap();
-    let response = client
-        .send_request(request("PUT", path, "invalid", "trace", body.clone()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = put("invalid", body.clone(), StatusCode::UNAUTHORIZED).await;
     response.collect().await.unwrap();
     assert!(state
         .alias("tenant", "agent", "production")
         .await
         .unwrap()
         .is_none());
-    let response = client
-        .send_request(request("PUT", path, "tenant", "trace", body.clone()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = put("tenant", body.clone(), StatusCode::OK).await;
     let created = json(response).await;
     assert_eq!(created["alias"]["config"]["tenant"], "tenant");
-    let response = client
-        .send_request(request("PUT", path, "tenant", "trace", body.clone()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = put("tenant", body.clone(), StatusCode::CONFLICT).await;
     json(response).await;
     let mut update = body.clone();
     update["expected_revision"] = created["alias"]["revision"].clone();
     update["versions"][0]["weight"] = serde_json::json!(3);
-    let response = client
-        .send_request(request("PUT", path, "tenant", "trace", update))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = put("tenant", update, StatusCode::OK).await;
     json(response).await;
-    let response = client
-        .send_request(request("PUT", path, "other", "trace", body))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = put("other", body, StatusCode::BAD_REQUEST).await;
     json(response).await;
     assert!(state
         .alias("other", "agent", "production")

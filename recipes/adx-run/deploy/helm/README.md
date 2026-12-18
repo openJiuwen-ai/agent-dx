@@ -61,6 +61,10 @@ helm template adx-run recipes/adx-run/deploy/helm -f recipes/adx-run/deploy/helm
 
 最小配置使用同一命名空间内 Core 的默认 Service 名称和运行时 Secret。安装前替换镜像占位值。如果 Core 使用其他连接配置，通过 `core` 和 `secrets` 覆盖默认值。[最小 values 示例](examples/minimal/values.yaml)
 
+## 共享别名
+
+默认只配置 Activator 发现。显式设置 `run.shared_pool: {}` 即可为入口生成 `session_store`，复用 Run 的 Redis 地址、凭据和命名空间。Activator 按共享池的等待会话和可用转发名额扩容，连续空闲后回收。等待队列上限见[运维配置](../../reference.md#自动扩缩容及运维配置)。
+
 ## 存量 Binding 索引升级
 
 空库按正常方式部署。已有 Binding 的集群首次切换到 250 个查询分片和 1,000 个灰度桶时，先结束所有 Alias 灰度，确认每个 Alias 已收敛到单一版本。备份 Agent Store，冻结配置，停流并排空请求，暂停可能拉起旧进程的控制器，将全部旧 Activator 缩到 0。保留 Redis、已有 Environment 和旧索引。普通启动不会补建或校验索引。

@@ -103,7 +103,7 @@ enum LeaseUse<'a> {
 /// Process-wide reader state: lane sessions by Home, engine bindings and window budget.
 pub struct OwnerHixlReader {
     // Most nodes never see an indeterminate write; keep their read hot path lock-free here.
-    uncertain_files: std::sync::OnceLock<StdMutex<UncertainFiles>>,
+    pub(super) uncertain_files: Arc<UncertainWrites>,
     native: Arc<dyn TransferRuntime>,
     node_id: String,
     policy: OwnerHixlPolicy,
@@ -125,22 +125,50 @@ pub struct OwnerHixlReader {
 const MAX_UNCERTAIN_FILES: usize = 4096;
 
 #[derive(Default)]
+pub(super) struct UncertainWrites(std::sync::OnceLock<StdMutex<UncertainFiles>>);
+
+impl UncertainWrites {
+    pub(super) fn contains(&self, home: &str, session: &str, identity: &[u8]) -> bool {
+        self.0.get().is_some_and(|files| {
+            files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(home, session, identity)
+        })
+    }
+
+    pub(super) fn mark(&self, file: &super::RemoteFile) {
+        self.0
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark(
+                &file.owner_node_id,
+                &file.owner_session_id,
+                &file.identity.0,
+            );
+    }
+}
+
+#[derive(Default)]
 struct UncertainFiles {
-    by_home: HashMap<String, HashSet<Vec<u8>>>,
+    by_home: HashMap<String, HashMap<String, HashSet<Vec<u8>>>>,
     count: usize,
     all: bool,
 }
 
 impl UncertainFiles {
-    fn mark(&mut self, home: &str, identity: &[u8]) {
-        if self.all {
-            return;
-        }
-        if self
-            .by_home
-            .get(home)
-            .is_some_and(|ids| ids.contains(identity))
-        {
+    fn contains(&self, home: &str, session: &str, identity: &[u8]) -> bool {
+        self.all
+            || self
+                .by_home
+                .get(home)
+                .and_then(|sessions| sessions.get(session))
+                .is_some_and(|ids| ids.contains(identity))
+    }
+
+    fn mark(&mut self, home: &str, session: &str, identity: &[u8]) {
+        if self.contains(home, session, identity) {
             return;
         }
         if self.count == MAX_UNCERTAIN_FILES || identity.is_empty() {
@@ -149,6 +177,8 @@ impl UncertainFiles {
         } else {
             self.by_home
                 .entry(home.to_owned())
+                .or_default()
+                .entry(session.to_owned())
                 .or_default()
                 .insert(identity.to_vec());
             self.count += 1;

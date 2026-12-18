@@ -275,4 +275,4 @@ The SDK distribution is `adx-environment`, its Python import is `adx_environment
 
 Agent DX is released under the [Apache License 2.0](LICENSE).
 
-Creation throughput, Running/Paused views and tiered resource collection: [observability capacity](docs/testing/observability-capacity.md).
+See [observability capacity](docs/testing/observability-capacity.md) for creation throughput, Running/Paused views, optional inventory labels for per-tenant Job counts, and tiered resource collection.

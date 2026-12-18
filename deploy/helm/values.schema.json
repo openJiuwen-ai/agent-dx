@@ -95,6 +95,19 @@
       "properties": {
         "autoscaling_listen": {
           "type": "string"
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "export_environment_labels": {
+              "type": "boolean"
+            },
+            "environment_labels_max_bytes": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     },

@@ -493,9 +493,125 @@ async fn maintenance_combined_recovery_retains_restore_and_gc_progress() {
     println!("maintenance_combined_recovery references={counts:?} physical={completed}");
     assert_eq!(counts, [65, 65, 65, 65, 64, 64, 64, 64, 64, 64]);
     assert_eq!(completed, 1);
-    assert_eq!(
-        snapshot(&session, "z-free").await.state,
-        adx_core::snapshots::SnapshotState::Deleted
-    );
+    assert!(matches!(
+        session.get_snapshot("z-free").await,
+        Err(adx_core::Error::NotFound)
+    ));
     assert!(snapshot(&session, "active-000").await.collectable());
+}
+
+async fn detached_clone(session: &Session) -> EnvironmentRecord {
+    publish_snapshot(session, "source").await;
+    let owner = reserve_restore(session, "source", "clone").await;
+    pause_restored(session, owner, "local").await;
+    session.get("clone").await.unwrap().effective_record()
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis"]
+async fn snapshot_retirement_detached_clone_can_retire_after_source_removal() -> Result<()> {
+    let (_redis, session) = fixture().await;
+    let mut record = deleted(detached_clone(&session).await);
+    let (rpc, backend) = gc_service(&session).await;
+    register_live(&rpc).await;
+    rpc.collect_snapshots().await?;
+    assert!(snapshot(&session, "source").await.references.is_empty());
+    session.delete_snapshot("source", "tenant").await?;
+    assert_eq!(rpc.collect_snapshots().await?, 1);
+    assert_eq!(backend.count(), 1);
+    assert_eq!(session.get_snapshot("source").await, Err(Error::NotFound));
+    record.checkpoint = None;
+    rpc.commit(record, "boot".into()).await?;
+    assert!(matches!(session.get("clone").await, Err(Error::NotFound)));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis"]
+async fn snapshot_retirement_reuses_only_the_committed_foreign_checkpoint() -> Result<()> {
+    let (redis, session) = fixture().await;
+    publish_snapshot(&session, "origin").await;
+    let stored = reserve_restore(&session, "origin", "copied").await;
+    let mut r = running(&session, stored).await;
+    let source = snapshot(&session, "origin").await;
+    let mut cp = adx_core::RestorePoint {
+        origin: Some(source.origin()?),
+        id: "copy".into(),
+        recovery_profile: Default::default(),
+        artifact: source.artifact,
+        expires_at_unix_seconds: None,
+        source_runtime_id: source.source_runtime_id,
+    };
+    r.revision += 1;
+    r.checkpoint = Some(cp.clone());
+    assert_eq!(session.commit(r.clone()).await, Err(Error::Conflict));
+    cp.artifact = artifact("copy");
+    r.checkpoint = Some(cp.clone());
+    session.commit(r.clone()).await?;
+    let (rpc, backend) = gc_service(&session).await;
+    rpc.collect_snapshots().await?;
+    session.delete_snapshot("origin", "tenant").await?;
+    assert_eq!(rpc.collect_snapshots().await?, 1);
+    assert_eq!(backend.count(), 1);
+    assert_eq!(session.get_snapshot("origin").await, Err(Error::NotFound));
+
+    // Handover trusts only the exact copy in the committed Environment.
+    let session = redis.store().await.begin(1).await?;
+    let _recovered = gc_service(&session).await;
+    r.revision += 1;
+    session.commit(r.clone()).await?;
+    r.revision += 1;
+    let mut changed_origin = cp.clone();
+    changed_origin.source_runtime_id = "seed-1-r2".into();
+    changed_origin.origin.as_mut().unwrap().runtime_id = changed_origin.source_runtime_id.clone();
+    for changed in [
+        adx_core::RestorePoint {
+            artifact: artifact("other"),
+            ..cp.clone()
+        },
+        adx_core::RestorePoint {
+            id: "other".into(),
+            ..cp.clone()
+        },
+        changed_origin,
+    ] {
+        r.checkpoint = Some(changed);
+        assert_eq!(session.commit(r.clone()).await, Err(Error::NotFound));
+    }
+    cp.origin = None;
+    cp.source_runtime_id = r.runtime.id.clone();
+    cp.artifact = artifact("independent");
+    cp.id = "independent".into();
+    r.checkpoint = Some(cp);
+    session.commit(r).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis"]
+async fn snapshot_retirement_races_first_foreign_checkpoint_submission() -> Result<()> {
+    let (_redis, session) = fixture().await;
+    let mut r = detached_clone(&session).await;
+    let (rpc, backend) = gc_service(&session).await;
+    rpc.collect_snapshots().await?;
+    let source = session.delete_snapshot("source", "tenant").await?;
+    let cp = r.checkpoint.as_mut().unwrap();
+    cp.origin = Some(source.origin()?);
+    cp.source_runtime_id = source.source_runtime_id;
+    cp.artifact = artifact("copy");
+    r.revision += 1;
+
+    // Only a copy accepted before GC can be reused afterwards.
+    let (gc, commit) = tokio::join!(rpc.collect_snapshots(), session.commit(r.clone()));
+    assert_eq!(gc?, 1);
+    assert_eq!(backend.count(), 1);
+    r.revision += 1;
+    match commit {
+        Ok(_) => {
+            session.commit(r).await?;
+        }
+        Err(Error::NotFound) => assert_eq!(session.commit(r).await, Err(Error::NotFound)),
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }

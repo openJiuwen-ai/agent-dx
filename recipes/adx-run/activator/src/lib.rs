@@ -5,6 +5,7 @@ pub mod environment_request;
 mod image_resolution;
 pub mod reconciliation;
 pub mod server;
+pub mod service_pool;
 pub mod snapshot_preparation;
 pub mod transport;
 use adx_agent_core::environment::{
@@ -69,6 +70,8 @@ pub struct Activator {
     bindings: Mutex<LinkedHashMap<BindingCacheKey, Binding>>,
     cache: CacheSettings,
     subscription_ready: std::sync::atomic::AtomicBool,
+    // Static deployments have no registry and reconcile locally.
+    pool_shards: std::sync::RwLock<Option<std::collections::BTreeSet<usize>>>,
 }
 
 /// Whether the Environment referenced by `current_env_id` is dormant right now:
@@ -112,6 +115,7 @@ impl Activator {
             bindings: Mutex::new(LinkedHashMap::new()),
             cache: CacheSettings::default(),
             subscription_ready: std::sync::atomic::AtomicBool::new(true),
+            pool_shards: Default::default(),
         }
     }
     /// Returns Invalid for a zero idle timeout. Capacity zero disables the cache.
@@ -173,6 +177,9 @@ impl Activator {
         deadline: u64,
         rebuild: &mut RebuildBackoff,
     ) -> std::result::Result<ReconcileStep, ReconcileFailure> {
+        if adx_agent_store::is_pool_binding(&scope.binding_id) {
+            return Ok(ReconcileStep::Complete);
+        }
         let Some(existing) = self.state.binding(scope).await? else {
             return Ok(ReconcileStep::Complete);
         };
@@ -263,6 +270,7 @@ impl Activator {
                 execution,
                 &volumes,
                 deadline,
+                None,
             )
             .await
             .map(|(observed, _pre_phase)| observed);
@@ -608,28 +616,27 @@ impl Activator {
             .alias(&request.tenant, &request.template, &request.alias)
             .await?
             .ok_or(Error::NotFound)?;
+        let pool = self
+            .state
+            .service_pool(&request.tenant, &request.template, &request.alias)
+            .await?;
+        if pool
+            .as_ref()
+            .is_some_and(|pool| pool.alias_revision != revision.as_str())
+        {
+            return Err(Error::Conflict("alias changed during read".into()));
+        }
         Ok(adx_agent_core::activator::AliasSnapshot {
             config,
             revision: revision.as_str().into(),
+            service_pool: pool.map(|pool| pool.policy),
         })
     }
     pub async fn update_alias(
         &self,
         request: &adx_agent_core::activator::AliasUpdate,
     ) -> Result<adx_agent_core::activator::AliasSnapshot> {
-        let expected = request
-            .expected_revision
-            .as_deref()
-            .map(adx_agent_store::Revision::parse)
-            .transpose()?;
-        let revision = self
-            .state
-            .update_alias(&request.config, expected.as_ref(), request.rules_omitted)
-            .await?;
-        Ok(adx_agent_core::activator::AliasSnapshot {
-            config: request.config.clone(),
-            revision: revision.as_str().into(),
-        })
+        self.state.update_alias(request).await.map_err(Into::into)
     }
     pub async fn template(
         &self,
@@ -648,6 +655,7 @@ impl Activator {
         scope: &Scope,
     ) -> Result<adx_agent_core::activator::BindingView> {
         scope.validate().map_err(Error::Invalid)?;
+        require_independent_binding(scope)?;
         let binding = self.state.binding(scope).await?;
         let version = match &binding {
             Some(binding) => binding.current.version.clone(),
@@ -679,6 +687,7 @@ impl Activator {
         })
     }
     pub async fn binding(&self, scope: &Scope) -> Result<AgentBinding> {
+        require_independent_binding(scope)?;
         self.state.binding(scope).await?.ok_or(Error::NotFound)
     }
     pub async fn list_bindings(
@@ -824,6 +833,7 @@ impl Activator {
             }
             attempt
         };
+        require_independent_binding(scope)?;
         let existing = if request.reuse_subject_binding {
             self.state.subject_binding(scope).await?
         } else {
@@ -908,6 +918,7 @@ impl Activator {
                 execution,
                 &volumes,
                 deadline_unix_ms,
+                None,
             )
             .await;
         // Compensate a late activation using its saved identity. Never delete
@@ -983,6 +994,7 @@ impl Activator {
     }
 
     pub async fn delete_binding(&self, scope: &Scope) -> Result<()> {
+        require_independent_binding(scope)?;
         scope.validate().map_err(Error::Invalid)?;
         self.invalidate(scope).await;
         self.binding(scope).await?;
@@ -1019,6 +1031,15 @@ impl Activator {
             Err(EnvironmentError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
+        self.release_environment_associations(binding, environment)
+            .await
+    }
+
+    async fn release_environment_associations(
+        &self,
+        binding: &AgentBinding,
+        environment: &EnvironmentRef,
+    ) -> Result<()> {
         self.environment
             .release_volumes(&binding.scope.tenant, &environment.environment_id)
             .await?;
@@ -1058,3 +1079,10 @@ impl Activator {
 #[cfg(test)]
 mod cache_tests;
 pub mod registration;
+
+fn require_independent_binding(scope: &Scope) -> Result<()> {
+    if adx_agent_store::is_pool_binding(&scope.binding_id) {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}

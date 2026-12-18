@@ -10,6 +10,21 @@ mod transport;
 pub use claims::{ClaimOutcome, LocalClaim};
 mod artifacts;
 
+#[cfg(test)]
+pub(crate) use catalog::RecoveryPause as SnapshotReadPause;
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SNAPSHOT_READ_PAUSE: std::cell::Cell<Option<Arc<SnapshotReadPause>>>;
+}
+
+#[cfg(test)]
+pub(crate) async fn pause_snapshot_read() {
+    if let Ok(Some(pause)) = SNAPSHOT_READ_PAUSE.try_with(std::cell::Cell::take) {
+        pause.read.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
 pub(crate) use artifacts::artifact_key;
 pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
 mod business_summary;
@@ -43,6 +58,7 @@ pub(crate) use resume::ResumeAdmission;
 mod process_maintenance;
 mod snapshot_preparation;
 mod snapshots;
+pub(crate) use snapshots::SnapshotTombstone;
 mod upgrade;
 pub(crate) use process_maintenance::{MaintenanceAbortReason, MaintenanceEnd};
 pub use process_maintenance::{ProcessMaintenance, ProcessMaintenanceReceipt};
@@ -79,16 +95,20 @@ const UPGRADE_VERSION: &str = "node-upgrade-version";
 // Both epoch changes and discovery writes must check Redis TIME and the
 // holder in the write itself. A delayed command can outlive any earlier renew.
 // Standalone storage users without election use the empty holder.
-const CHECK_LEASE: &str = r#"
-if ARGV[4] ~= '' then
-  local record = redis.call('GET', KEYS[3])
-  if not record then return 2 end
+const LEASE_LUA: &str = r#"
+local function valid_lease(key, holder, epoch)
+  if holder == '' then return true end
+  local record = redis.call('GET', key)
+  if not record then return false end
   local lease = cjson.decode(record)
   local t = redis.call('TIME')
   local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-  if lease.holder ~= ARGV[4] or tonumber(lease.epoch) ~= tonumber(ARGV[5])
-      or tonumber(lease.renewed_at) + tonumber(lease.lease_ms) <= now then return 2 end
+  return lease.holder == holder and tonumber(lease.epoch) == tonumber(epoch)
+      and tonumber(lease.renewed_at) + tonumber(lease.lease_ms) > now
 end
+"#;
+const CHECK_LEASE: &str = r#"
+if not valid_lease(KEYS[3], ARGV[4], ARGV[5]) then return 2 end
 "#;
 const BEGIN_EPOCH: &str = r#"
 local old = redis.call('HGET', KEYS[1], 'header')
@@ -1000,17 +1020,19 @@ impl RedisStore {
     ) -> Result<bool> {
         let (lease_key, holder) = lease.unwrap_or((&self.key, ""));
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(membership::script(&format!("{CHECK_LEASE}{BEGIN_EPOCH}")))
-            .arg(3)
-            .arg(&self.key)
-            .arg(format!("{}:business", self.key))
-            .arg(lease_key)
-            .arg(expected)
-            .arg(encode(header)?)
-            .arg(header.epoch.to_string())
-            .arg(holder)
-            .arg(0)
-            .arg(retired);
+        cmd.arg(membership::script(&format!(
+            "{LEASE_LUA}{CHECK_LEASE}{BEGIN_EPOCH}"
+        )))
+        .arg(3)
+        .arg(&self.key)
+        .arg(format!("{}:business", self.key))
+        .arg(lease_key)
+        .arg(expected)
+        .arg(encode(header)?)
+        .arg(header.epoch.to_string())
+        .arg(holder)
+        .arg(0)
+        .arg(retired);
         let write = self.publication_write(header.epoch, Vec::new()).await;
         let applied: u8 = self.query(cmd).await?;
         write.finish(applied == 1, Vec::new());
@@ -1372,7 +1394,7 @@ impl RedisStore {
                     .clear();
                 let session = Session {
                     store: self.clone(),
-                    lease_holder: lease.map(|(_, holder)| Arc::from(holder)),
+                    lease: lease.map(|(key, holder)| Arc::new((key.to_owned(), holder.to_owned()))),
                     epoch: h.epoch,
                     create_receipts: Arc::new(create_receipts::ReceiptHints::new(
                         self.connection.transport_generation.load(Ordering::Acquire),
@@ -1552,7 +1574,7 @@ fn snapshot_until(
 #[derive(Clone)]
 pub struct Session {
     store: RedisStore,
-    lease_holder: Option<Arc<str>>,
+    lease: Option<Arc<(String, String)>>,
     epoch: u64,
     create_receipts: Arc<create_receipts::ReceiptHints>,
     inspection: Arc<inspection::InspectionCache>,
@@ -1562,6 +1584,12 @@ pub struct Session {
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
 }
 impl Session {
+    fn lease_args(&self) -> (&str, &str) {
+        self.lease
+            .as_deref()
+            .map_or((&self.store.key, ""), |(key, holder)| (key, holder))
+    }
+
     pub(crate) fn committed_changes(&self) -> broadcast::Receiver<ControlChange> {
         self.store.connection.committed_changes.subscribe()
     }
@@ -1594,7 +1622,7 @@ impl Session {
             self.header(&header_value)?;
             let expected_header = header_value.as_deref().ok_or(Error::Conflict)?;
             let mut cmd = redis::cmd("EVAL");
-            cmd.arg(format!("{CHECK_LEASE}{ADVERTISE}"))
+            cmd.arg(format!("{LEASE_LUA}{CHECK_LEASE}{ADVERTISE}"))
                 .arg(3)
                 .arg(&self.store.key)
                 .arg(&key)
@@ -1602,7 +1630,7 @@ impl Session {
                 .arg(expected_header)
                 .arg(encode(&record)?)
                 .arg(ttl.as_millis() as u64)
-                .arg(self.lease_holder.as_deref().unwrap_or_default())
+                .arg(self.lease_args().1)
                 .arg(self.epoch);
             let accepted: u64 = self.store.query(cmd).await?;
             if accepted == 2 {
@@ -2686,23 +2714,6 @@ impl Session {
             }
             .validate()?;
         }
-        if let Some(checkpoint) = &result.checkpoint {
-            if let Some(origin) = checkpoint
-                .origin
-                .as_ref()
-                .filter(|origin| origin.environment_id != result.spec.id)
-            {
-                let snapshot = self
-                    .get_snapshot(result.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?)
-                    .await?;
-                if snapshot.template.tenant_id != result.spec.tenant_id
-                    || snapshot.origin()? != *origin
-                    || checkpoint.artifact == snapshot.artifact
-                {
-                    return Err(Error::Conflict);
-                }
-            }
-        }
         if !stopped.is_empty()
             && (session.is_empty()
                 || stopped.len() > 1024
@@ -2800,6 +2811,37 @@ impl Session {
                     },
                     false,
                 ));
+            }
+            // next_result fenced the tenant, snapshot ID and assignment. Only the
+            // exact copy in the compared Environment can outlive its source.
+            let previous = stored_environment
+                .result
+                .as_ref()
+                .and_then(|r| r.checkpoint.as_ref());
+            if let Some(cp) = result
+                .checkpoint
+                .as_ref()
+                .filter(|cp| Some(*cp) != previous)
+            {
+                if let Some(origin) = cp
+                    .origin
+                    .as_ref()
+                    .filter(|o| o.environment_id != result.spec.id)
+                {
+                    let id = result.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?;
+                    let source = self.get_snapshot(id).await?;
+                    // A historical Deleted row is already physically gone, even
+                    // before background conversion to a tombstone.
+                    if source.state == adx_core::snapshots::SnapshotState::Deleted {
+                        return Err(Error::NotFound);
+                    }
+                    if source.template.tenant_id != result.spec.tenant_id
+                        || source.origin()? != *origin
+                        || cp.artifact == source.artifact
+                    {
+                        return Err(Error::Conflict);
+                    }
+                }
             }
             let catalog = if volumes::has_volumes(&result.spec) {
                 let mut catalog = self

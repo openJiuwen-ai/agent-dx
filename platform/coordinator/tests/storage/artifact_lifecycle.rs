@@ -726,10 +726,10 @@ async fn coordinator_collects_shared_snapshot_with_source_node_offline() {
     let coordinator = rpc(s.clone(), reclaimers(reclaimer)).await;
     assert_eq!(coordinator.collect_snapshots().await.unwrap(), 1);
     assert!(remote.get(&key).await.is_err());
-    assert_eq!(
-        s.get_snapshot("saved").await.unwrap().state,
-        adx_core::snapshots::SnapshotState::Deleted
-    );
+    assert!(matches!(
+        s.get_snapshot("saved").await,
+        Err(adx_core::Error::NotFound)
+    ));
 }
 
 #[tokio::test]

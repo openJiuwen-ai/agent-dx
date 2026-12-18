@@ -112,12 +112,27 @@ pub struct AliasUpdate {
     pub rules_omitted: bool,
     pub config: crate::alias::AliasConfig,
     pub expected_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_pool: Option<crate::service_pool::ServicePoolPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+}
+impl AliasUpdate {
+    /// Stable fingerprint of the update and its compare revision.
+    pub fn parameters_digest(&self) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        serde_json::to_vec(self)
+            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+            .map_err(|error| error.to_string())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AliasSnapshot {
     pub config: crate::alias::AliasConfig,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_pool: Option<crate::service_pool::ServicePoolPolicy>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {

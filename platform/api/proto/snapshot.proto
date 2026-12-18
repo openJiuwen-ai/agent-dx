@@ -8,6 +8,11 @@ service SnapshotService {
   rpc PublishSnapshot(PublishSnapshotRequest) returns (ReusableSnapshot);
   rpc GetSnapshot(GetSnapshotRequest) returns (ReusableSnapshot);
   rpc ListSnapshots(ListSnapshotsRequest) returns (ListSnapshotsResponse);
+  // Completed cleanup and DeleteSnapshot retries may return a compact DELETED
+  // acknowledgement. Only id, template.tenant_id and state are guaranteed.
+  // A positive revision also identifies the deleted kind. When revision is
+  // zero, ignore the proto3 default kind. Decode with SnapshotDeletionAck
+  // in Rust. An acknowledgement is not a reusable capture.
   rpc UpdateSnapshotReference(UpdateSnapshotReferenceRequest) returns (ReusableSnapshot);
   rpc DeleteSnapshot(DeleteSnapshotRequest) returns (ReusableSnapshot);
 }

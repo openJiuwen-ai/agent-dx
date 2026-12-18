@@ -186,3 +186,35 @@ fn healthcheck_rejects_zero_failure_threshold() {
     let template: TemplateVersion = serde_json::from_value(wire).unwrap();
     assert!(template.validate().is_err());
 }
+
+#[test]
+fn shared_service_publication_requires_isolated_ready_service() {
+    let mut wire = template();
+    wire.as_object_mut().unwrap().remove("version");
+    wire["shared_service"] = json!(true);
+    wire["readiness_probe"] = json!({"http_get":{"port":8080,"path":"/ready"}});
+    let draft: TemplateDraft = serde_json::from_value(wire.clone()).unwrap();
+    draft.validate().unwrap();
+    let published = draft.with_version("7".into());
+    let value = serde_json::to_value(&published).unwrap();
+    assert_eq!(value["shared_service"], true);
+    let legacy =
+        serde_json::to_value(serde_json::from_value::<TemplateVersion>(template()).unwrap())
+            .unwrap();
+    assert!(legacy.get("shared_service").is_none());
+    for (field, invalid) in [
+        ("readiness_probe", json!(null)),
+        ("service", json!([])),
+        ("lifecycle", json!({"idle_timeout_seconds":60})),
+        ("env", json!({"WORKSPACE":"${workspace}"})),
+        ("session_idle_timeout_seconds", json!(30)),
+    ] {
+        let mut invalid_wire = wire.clone();
+        invalid_wire[field] = invalid;
+        assert!(
+            serde_json::from_value::<TemplateDraft>(invalid_wire)
+                .map_or(true, |draft| draft.validate().is_err()),
+            "{field} must be rejected"
+        );
+    }
+}

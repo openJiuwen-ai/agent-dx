@@ -1,0 +1,310 @@
+syntax = "proto3";
+
+package adx.control.v1;
+
+import "environment_types.proto";
+
+// Access-control artifact publication and environment-scoped access
+// management (Egress requirement, calls 0/1/2, control-plane module M7).
+// The API Server authenticates callers and shape-validates inputs; the
+// Coordinator is the only authority for artifact storage, adjudication and
+// publish prechecks. Node-facing distribution (watch, confirmation) is
+// served here too and owned by module M8.
+service AccessControlService {
+  // Publish one immutable version of a credential binding. Metadata only:
+  // secret values never cross this RPC. Same-id same-content replays return
+  // the existing latest version without re-running prechecks.
+  rpc PublishCredentialBinding(PublishCredentialBindingRequest) returns (PublishCredentialBindingResponse);
+  // Publish one immutable version of an access policy. All checks are
+  // in-ADx: artifact references must exist and HTTP rule matches must stay
+  // within the referenced binding's target boundary.
+  rpc PublishPolicy(PublishPolicyRequest) returns (PublishPolicyResponse);
+  // Attach one policy version to a managed environment. Idempotent on
+  // request id and content; the tenant must own the environment and the
+  // artifact; expected_revision must match the current access revision.
+  rpc GrantAccess(GrantAccessRequest) returns (AccessUpdateResponse);
+  // Remove one attached policy version. Same adjudication, anchoring,
+  // idempotency and revision contract as GrantAccess.
+  rpc RevokeAccess(RevokeAccessRequest) returns (AccessUpdateResponse);
+  // Stream this node's resolved access configuration. The node session
+  // leases the stream; frames carry the session lease deadline and one
+  // entry per environment assigned to the node. A revision leaving the
+  // stream counts as applying: server-streaming RPCs carry no node
+  // acknowledgement, so RecordAccessApplied is the only confirmation.
+  rpc WatchAccessConfig(WatchAccessConfigRequest) returns (stream AccessConfigFrame);
+  // Execution-side confirmation of one access revision. Stale or foreign
+  // reports are ignored silently; only the current revision's runtime
+  // identity may advance a receipt to applied or failed.
+  rpc RecordAccessApplied(RecordAccessAppliedRequest) returns (RecordAccessAppliedResponse);
+  // Read one managed environment's access view: the expected configuration
+  // (revision, policy references) and the last applied observation.
+  rpc GetEnvironmentAccess(GetEnvironmentAccessRequest) returns (EnvironmentAccessView);
+  // Read one change receipt, optionally waiting up to `wait_seconds` for a
+  // terminal state. Non-terminal receipts answer with `timed_out` set.
+  rpc GetAccessUpdate(GetAccessUpdateRequest) returns (AccessUpdateObservation);
+}
+
+// Reference to a secret stored by an external credential service.
+// `secret_id` is opaque to ADX; its structure is defined by the provider.
+message CredentialRef {
+  string provider = 1;
+  string secret_id = 2;
+  // Fixed version identifier or "current" to follow the credential service.
+  string version = 3;
+}
+
+// Destination boundary the credential may be used on at egress time.
+message EgressTarget {
+  string scheme = 1;
+  string host = 2;
+  uint32 port = 3;
+}
+
+// Injection location for a credential binding. Never carries a secret value.
+message CredentialInject {
+  string header = 1;
+  string scheme = 2;
+}
+
+message CredentialBindingDefinition {
+  string id = 1;
+  CredentialRef credential_ref = 2;
+  EgressTarget target = 3;
+  CredentialInject inject = 4;
+}
+
+message PublishCredentialBindingRequest {
+  CallerContext caller = 1;
+  CredentialBindingDefinition definition = 2;
+}
+
+message PublishCredentialBindingResponse {
+  string id = 1;
+  uint64 version = 2;
+  // True when the identical latest version already existed.
+  bool idempotent = 3;
+}
+
+// Versioned reference to a credential-binding artifact of the same tenant.
+// Policies pin exact versions: a rule never floats on a mutable binding.
+message CredentialBindingRef {
+  string id = 1;
+  uint64 version = 2;
+}
+
+// HTTP rule dimension. `method` and `path_exact` only narrow the match;
+// scheme, host and port form the boundary checked against the referenced
+// binding's target at publish time.
+message HttpMatch {
+  string scheme = 1;
+  string host = 2;
+  uint32 port = 3;
+  optional string method = 4;
+  optional string path_exact = 5;
+}
+
+// One rule: an HTTP match, optionally binding a credential and runtime
+// traffic monitors (module M13).
+message PolicyRule {
+  string id = 1;
+  HttpMatch match = 2;
+  optional CredentialBindingRef credential_binding_ref = 4;
+  repeated MonitorBinding monitors = 5;
+}
+
+// One monitor binding: the monitor name plus its configuration object
+// carried as serialized JSON (bounded by the core validation at 64 KiB).
+message MonitorBinding {
+  string name = 1;
+  string config_json = 2;
+}
+
+message PolicyDefinition {
+  string id = 1;
+  repeated PolicyRule rules = 2;
+}
+
+message PublishPolicyRequest {
+  CallerContext caller = 1;
+  PolicyDefinition definition = 2;
+}
+
+message PublishPolicyResponse {
+  string id = 1;
+  uint64 version = 2;
+  // True when the identical latest version already existed.
+  bool idempotent = 3;
+}
+
+// ===== Environment-scoped access management (call 2) =====
+
+// Exact artifact reference. Grant always pins a version; revoke treats a
+// zero version as "any attached version of this id".
+message PolicyVersionRef {
+  string id = 1;
+  uint64 version = 2;
+}
+
+message GrantAccessRequest {
+  string environment_id = 1;
+  CallerContext caller = 2;
+  // Anchors the call to the environment lifetime the caller had in mind.
+  string creation_request_id = 3;
+  // Caller-chosen idempotency key; doubles as the operation id.
+  string request_id = 4;
+  // Current access revision the change is based on.
+  uint64 expected_revision = 5;
+  PolicyVersionRef policy_ref = 6;
+  // Grant lifetime in seconds; absent means permanent until revoked.
+  optional uint64 ttl_seconds = 7;
+}
+
+message RevokeAccessRequest {
+  string environment_id = 1;
+  CallerContext caller = 2;
+  string creation_request_id = 3;
+  string request_id = 4;
+  uint64 expected_revision = 5;
+  PolicyVersionRef policy_ref = 6;
+  // Human-readable context for the receipt; never a secret.
+  optional string reason = 7;
+}
+
+// Receipt lifecycle of one access change.
+enum AccessUpdateState {
+  ACCESS_UPDATE_STATE_UNSPECIFIED = 0;
+  ACCESS_UPDATE_STATE_PERSISTED = 1;
+  ACCESS_UPDATE_STATE_APPLYING = 2;
+  ACCESS_UPDATE_STATE_APPLIED = 3;
+  ACCESS_UPDATE_STATE_FAILED = 4;
+  ACCESS_UPDATE_STATE_SUPERSEDED = 5;
+}
+
+message AccessUpdateResponse {
+  string operation_id = 1;
+  uint64 desired_revision = 2;
+  AccessUpdateState state = 3;
+  // True when the request replayed an already-accepted identical change.
+  bool idempotent = 4;
+}
+
+// ===== Access read model (call 3) =====
+
+message GetEnvironmentAccessRequest {
+  string environment_id = 1;
+  CallerContext caller = 2;
+}
+
+// One attached policy version on the expected side of the view.
+message AccessPolicyRef {
+  string id = 1;
+  uint64 version = 2;
+  optional uint64 expires_at_unix_ms = 3;
+}
+
+// Read model of one environment's access state. The expected configuration
+// is what grant/revoke wrote; the observation is what the runtime reports
+// back through the node-facing confirmation face (watch module). Unmanaged
+// environments never answer.
+message EnvironmentAccessView {
+  string environment_id = 1;
+  // Creation anchor of the environment lifetime this view describes.
+  string creation_request_id = 2;
+  // Expected configuration.
+  uint64 revision = 3;
+  repeated AccessPolicyRef policy_refs = 4;
+  // Observation; 0 before the first runtime report.
+  uint64 applied_revision = 5;
+  // Persisted before any report, applying while the observation trails the
+  // expected revision, applied once they match.
+  AccessUpdateState state = 6;
+  // Identity of the runtime that produced the observation; absent before
+  // the first report.
+  optional RuntimeIdentity runtime_identity = 7;
+}
+
+message GetAccessUpdateRequest {
+  string environment_id = 1;
+  CallerContext caller = 2;
+  // Receipt to read; equals the caller's original request id.
+  string operation_id = 3;
+  // Bounded server-side wait in seconds: 0 reads once, values above 120
+  // are rejected at the trust boundary.
+  uint32 wait_seconds = 4;
+}
+
+// Receipt status at answer time. Terminal states answer immediately;
+// `timed_out` marks a bounded wait that expired without one.
+message AccessUpdateObservation {
+  string operation_id = 1;
+  uint64 desired_revision = 2;
+  AccessUpdateState state = 3;
+  // Sanitized failure reason; only set in the failed state.
+  optional string reason = 4;
+  // Environment-level observation at answer time; 0 before any report.
+  uint64 applied_revision = 5;
+  optional RuntimeIdentity runtime_identity = 6;
+  bool timed_out = 7;
+}
+
+// ===== Node distribution and confirmation (call 2, module M8) =====
+
+message WatchAccessConfigRequest {
+  // Node session the stream leases; the node identity itself comes from the
+  // authenticated principal.
+  string node_session_id = 1;
+  // Unused in call 2; reserved for future resume semantics.
+  uint64 cursor = 2;
+}
+
+// One attached policy resolved to its published definition.
+message ResolvedAccessPolicy {
+  string id = 1;
+  uint64 version = 2;
+  optional uint64 expires_at_unix_ms = 3;
+  PolicyDefinition definition = 4;
+}
+
+// One credential binding referenced by the attached policies, resolved for
+// the node's local enforcement and credential injection. The owning tenant
+// scopes the node's shared credential cache and revocation funnel.
+message ResolvedCredentialBinding {
+  string id = 1;
+  uint64 version = 2;
+  CredentialBindingDefinition definition = 3;
+  string tenant_id = 4;
+}
+
+// Full resolved access configuration for one environment on one node. The
+// control plane materializes it from stored records; the node installs it
+// as one unit. `removed` is the tombstone marking an environment no longer
+// access-managed on that node.
+message AccessConfigEnvironment {
+  string environment_id = 1;
+  uint64 access_revision = 2;
+  bool removed = 3;
+  repeated ResolvedAccessPolicy policies = 4;
+  repeated ResolvedCredentialBinding bindings = 5;
+}
+
+message AccessConfigFrame {
+  // Monotonic per-stream frame sequence.
+  uint64 cursor = 1;
+  // The stream lease: frames stay valid until this deadline.
+  uint64 session_valid_until_unix_ms = 2;
+  repeated AccessConfigEnvironment environments = 3;
+}
+
+message RecordAccessAppliedRequest {
+  string environment_id = 1;
+  string node_session_id = 2;
+  // Identity of the runtime that confirmed the revision.
+  string runtime_id = 3;
+  uint64 ownership_generation = 4;
+  // The revision the runtime has installed.
+  uint64 desired_revision = 5;
+  bool applied = 6;
+  optional string reason = 7;
+}
+
+message RecordAccessAppliedResponse {}

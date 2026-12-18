@@ -4,6 +4,10 @@ deployment_component: all
 # Direct loopback HTTP listener for the external autoscaler and node rollout.
 coordinator:
   autoscaling_listen: 127.0.0.1:19092
+  # Opt in only when monitoring readers may see Environment labels.
+  metrics:
+    export_environment_labels: false
+    environment_labels_max_bytes: 512
 
 kubernetes_scheduling:
   node_names: []

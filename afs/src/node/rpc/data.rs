@@ -386,20 +386,20 @@ use std::{
 
 #[cfg(feature = "ownerfs")]
 use afs_protocol::node_data::{
-    OwnerCreateReply, OwnerCreateRequest, OwnerDirEntry, OwnerDirectoryHandle, OwnerFlushReply,
-    OwnerFlushRequest, OwnerFsyncDirReply, OwnerFsyncDirRequest, OwnerFsyncReply,
-    OwnerFsyncRequest, OwnerGetAttrReply, OwnerGetAttrRequest, OwnerGetXattrReply,
-    OwnerGetXattrRequest, OwnerLinkReply, OwnerLinkRequest, OwnerListXattrReply,
-    OwnerListXattrRequest, OwnerLookupReply, OwnerLookupRequest, OwnerMkdirReply,
-    OwnerMkdirRequest, OwnerMknodReply, OwnerMknodRequest, OwnerOpenReply, OwnerOpenRequest,
-    OwnerOpendirReply, OwnerOpendirRequest, OwnerReadReply, OwnerReadRequest, OwnerReaddirReply,
-    OwnerReaddirRequest, OwnerReadlinkReply, OwnerReadlinkRequest, OwnerReleaseDirReply,
-    OwnerReleaseDirRequest, OwnerReleaseReply, OwnerReleaseRequest, OwnerRemoveXattrReply,
-    OwnerRemoveXattrRequest, OwnerRenameReply, OwnerRenameRequest, OwnerRmdirReply,
-    OwnerRmdirRequest, OwnerRmdirRootReply, OwnerRmdirRootRequest, OwnerSetAttrReply,
-    OwnerSetAttrRequest, OwnerSetXattrReply, OwnerSetXattrRequest, OwnerStatFsReply,
-    OwnerStatFsRequest, OwnerSymlinkReply, OwnerSymlinkRequest, OwnerUnlinkReply,
-    OwnerUnlinkRequest, OwnerWriteReply, OwnerWriteRequest,
+    OwnerCopyFileRangeReply, OwnerCopyFileRangeRequest, OwnerCreateReply, OwnerCreateRequest,
+    OwnerDirEntry, OwnerDirectoryHandle, OwnerFlushReply, OwnerFlushRequest, OwnerFsyncDirReply,
+    OwnerFsyncDirRequest, OwnerFsyncReply, OwnerFsyncRequest, OwnerGetAttrReply,
+    OwnerGetAttrRequest, OwnerGetXattrReply, OwnerGetXattrRequest, OwnerLinkReply,
+    OwnerLinkRequest, OwnerListXattrReply, OwnerListXattrRequest, OwnerLookupReply,
+    OwnerLookupRequest, OwnerMkdirReply, OwnerMkdirRequest, OwnerMknodReply, OwnerMknodRequest,
+    OwnerOpenReply, OwnerOpenRequest, OwnerOpendirReply, OwnerOpendirRequest, OwnerReadReply,
+    OwnerReadRequest, OwnerReaddirReply, OwnerReaddirRequest, OwnerReadlinkReply,
+    OwnerReadlinkRequest, OwnerReleaseDirReply, OwnerReleaseDirRequest, OwnerReleaseReply,
+    OwnerReleaseRequest, OwnerRemoveXattrReply, OwnerRemoveXattrRequest, OwnerRenameReply,
+    OwnerRenameRequest, OwnerRmdirReply, OwnerRmdirRequest, OwnerRmdirRootReply,
+    OwnerRmdirRootRequest, OwnerSetAttrReply, OwnerSetAttrRequest, OwnerSetXattrReply,
+    OwnerSetXattrRequest, OwnerStatFsReply, OwnerStatFsRequest, OwnerSymlinkReply,
+    OwnerSymlinkRequest, OwnerUnlinkReply, OwnerUnlinkRequest, OwnerWriteReply, OwnerWriteRequest,
     owner_files_server::{OwnerFiles, OwnerFilesServer},
 };
 
@@ -408,6 +408,7 @@ use crate::node::vfs::{
     ownerfs::{
         OwnerFsPeerExecutor,
         files::{FileIdentity, RemoteDirectory, RemoteFile},
+        remote::CopyEndpoint,
         root::{PresentedRootAccess, RootId},
     },
     types::{
@@ -576,6 +577,13 @@ pub trait OwnerFilesHandler: Send + Sync + 'static {
     ) -> afs_error::Result<OwnerWriteReply> {
         let _ = (authenticated_peer_node_id, request);
         Err(owner_handler_unimplemented("OwnerFiles.Write"))
+    }
+    fn copy_file_range(
+        &self,
+        _: &str,
+        _: OwnerCopyFileRangeRequest,
+    ) -> afs_error::Result<OwnerCopyFileRangeReply> {
+        Err(owner_handler_unimplemented("OwnerFiles.CopyFileRange"))
     }
     fn authorize_data_write(
         &self,
@@ -1161,6 +1169,43 @@ impl OwnerFilesHandler for OwnerFsPeerHandler {
         )?;
         Ok(OwnerWriteReply {
             written: written as u32,
+        })
+    }
+
+    fn copy_file_range(
+        &self,
+        peer: &str,
+        request: OwnerCopyFileRangeRequest,
+    ) -> afs_error::Result<OwnerCopyFileRangeReply> {
+        let src = presented_access(request.source_access)?;
+        let dst = presented_access(request.destination_access)?;
+        let input = required_handle(request.source_handle, "missing copy source handle")?;
+        let output = required_handle(
+            request.destination_handle,
+            "missing copy destination handle",
+        )?;
+        let copied = self.executor.copy_file_range(
+            peer,
+            CopyEndpoint {
+                access: &src,
+                file: &remote_file_for_handle(&src, input.opaque),
+                offset: request.source_offset,
+            },
+            CopyEndpoint {
+                access: &dst,
+                file: &remote_file_for_handle(&dst, output.opaque),
+                offset: request.destination_offset,
+            },
+            request.length,
+        )?;
+        let copied = u32::try_from(copied).map_err(|_| {
+            afs_error::Error::coded(
+                afs_error::NODE_OWNER_WRITE_UNKNOWN,
+                "copy result exceeds wire count",
+            )
+        })?;
+        Ok(OwnerCopyFileRangeReply {
+            copied: Some(copied),
         })
     }
 
@@ -2071,7 +2116,7 @@ fn owner_write_worker_status(error: tokio::task::JoinError) -> Status {
     } else {
         afs_error::NODE_OWNER_WRITE_UNKNOWN
     };
-    coded_status(code, format!("OwnerFiles.Write worker failed: {error}"))
+    coded_status(code, format!("OwnerFiles mutation worker failed: {error}"))
 }
 
 #[cfg(feature = "ownerfs")]
@@ -2584,6 +2629,26 @@ impl OwnerFiles for OwnerFilesService {
         }
         if let Some(metrics) = &self.metrics {
             metrics.record_payload("server", "write", "grpc", reply.written as u64);
+            metrics.observe("server", operation, started.elapsed());
+        }
+        Ok(Response::new(reply))
+    }
+
+    async fn copy_file_range(
+        &self,
+        request: Request<OwnerCopyFileRangeRequest>,
+    ) -> Result<Response<OwnerCopyFileRangeReply>, Status> {
+        let operation = "OwnerFiles.CopyFileRange";
+        let handler = self.require_handler(operation)?;
+        let peer = self.owner_peer(operation, &request)?;
+        let request = request.into_inner();
+        let started = std::time::Instant::now();
+        let reply =
+            crate::node::bridge::spawn_blocking(move || handler.copy_file_range(&peer, request))
+                .await
+                .map_err(owner_write_worker_status)?
+                .map_err(error_to_status)?;
+        if let Some(metrics) = &self.metrics {
             metrics.observe("server", operation, started.elapsed());
         }
         Ok(Response::new(reply))

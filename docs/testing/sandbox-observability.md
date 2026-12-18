@@ -65,6 +65,9 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 | `adx_node_pressure_pause_skipped_total` | counter/次评估 | 新增 reason=budget_exhausted、in_flight_exhausted、window_too_young；启动即导出零基线 | adxlet 压力暂停评估被拒或豁免 |
 | `adx_node_pressure_level` | gauge/等级 | 新增 resource=memory、disk；0=Normal、1=High；仅对已启用压力采样的资源导出 | adxlet 当前板值 |
 | `adx_node_pressure_percent` | gauge/百分比 | 新增 resource=memory、disk；0-100 | adxlet 当前板值 |
+| `adx_node_disk_usage_percent` | gauge/百分比 | disk=配置下标，0–100，最近有效值 | 列表模式逐盘采样 |
+| `adx_node_disk_available_bytes` | gauge/字节 | disk=配置下标，最近有效的可用空间 | 列表模式逐盘采样 |
+| `adx_node_disk_sample_success` | gauge/布尔 | disk=配置下标，本轮读取和挂载检查均成功为 1，否则为 0 | 列表模式逐盘采样 |
 | `adx_node_pressure_last_transition_unix_seconds` | gauge/Unix 秒 | 新增 resource=memory、disk；从未观测时为 0 | adxlet 当前板值 |
 | `adx_node_pressure_observed_at_unix_seconds` | gauge/Unix 秒 | 新增；从未成功采样时为 0，该组 gauge 仅在至少启用一种压力采样资源的节点存在 | adxlet 当前板值 |
 | `adx_node_pressure_consecutive_failures` | gauge/轮数 | 新增；连续采样失败轮数，成功采样归零；等级冻结仍可见 | adxlet 当前板值 |
@@ -84,6 +87,12 @@ Grafana 的 Wait Age Validity 面板同时显示未知年龄计数与时钟偏�
 禁用资源的 `level`、`percent`、`last_transition_unix_seconds` 序列省略；
 同时禁用两种资源时，pressure gauge 整组省略。启用资源的采样失败仍通过共享的
 观测时间和连续失败计数保持可见。
+
+`disk_paths` 模式中，`adx_node_pressure_percent{resource="disk"}` 是最近完整轮次的最高使用率。
+首个完整样本前省略资源等级、使用率和转换时间，观测时间为 0。采样不完整时，结合连续失败次数、
+`adx_node_accepting_allocations` 和心跳阻断原因判断准入，不能只看上次聚合值。
+单盘失败保留该盘最近有效用量，从未成功的盘只导出 `sample_success`。
+示例中 `disk="0"` 对应运行盘，`disk="1"` 对应 filestore。路径仅记录在日志中，配置发布时保持顺序。
 
 所有直方图共享边界：0.01、0.05、0.1、0.5、1、2、5、10、30、60、300、3600、+Inf 秒。
 API errors/rejections and adxlet lifecycle-operation producers export bounded

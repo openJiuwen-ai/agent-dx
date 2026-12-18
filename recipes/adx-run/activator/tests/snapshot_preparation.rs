@@ -224,6 +224,8 @@ impl Environment for Platform {
             tenant: request.tenant.clone(),
             phase: EnvironmentPhase::Running,
             ready: true,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: None,
             message: None,
         })
@@ -239,6 +241,8 @@ impl Environment for Platform {
             tenant: tenant.into(),
             phase: EnvironmentPhase::Paused,
             ready: false,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: None,
             message: None,
         })

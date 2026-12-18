@@ -105,16 +105,14 @@ fn local_references_protect_deletion_without_entering_the_global_wire_view() {
     assert_eq!(index.count(&local), 0);
 }
 
-#[test]
-fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
+fn snapshot_and_hold() -> (super::Snapshot, super::artifacts::ExecutionHold) {
     use super::*;
     let spec = serde_json::from_value(serde_json::json!({
         "id":"source", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
         "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
     }))
     .unwrap();
-    let mut inventory = InspectionInventory::default();
-    let mut snapshot = Snapshot::new(
+    let snapshot = Snapshot::new(
         "snapshot".into(),
         vec![],
         spec,
@@ -123,14 +121,6 @@ fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
         artifact(1),
     )
     .unwrap();
-    drop(inventory.put_snapshot(snapshot.clone()));
-    drop(inventory.put_snapshot(snapshot.clone()));
-    assert_eq!(inventory.references.count(&artifact(1)), 1);
-    snapshot.state = adx_core::snapshots::SnapshotState::Deleted;
-    snapshot.revision += 1;
-    drop(inventory.put_snapshot(snapshot.clone()));
-    drop(inventory.put_snapshot(snapshot));
-    assert_eq!(inventory.references.count(&artifact(1)), 0);
     let hold = artifacts::ExecutionHold {
         assignment: Assignment {
             node_id: "node".into(),
@@ -141,6 +131,24 @@ fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
         },
         artifacts: vec![artifact(1), artifact(1)],
     };
+    (snapshot, hold)
+}
+
+#[test]
+fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
+    let (mut snapshot, hold) = snapshot_and_hold();
+    let mut inventory = super::InspectionInventory::default();
+    drop(inventory.put_snapshot(snapshot.clone()));
+    drop(inventory.put_snapshot(snapshot.clone()));
+    assert_eq!(inventory.references.count(&artifact(1)), 1);
+    snapshot.state = adx_core::snapshots::SnapshotState::Deleted;
+    snapshot.revision += 1;
+    drop(inventory.put_snapshot(snapshot.clone()));
+    drop(inventory.put_snapshot(snapshot));
+    assert!(inventory.snapshots.is_empty());
+    assert!(inventory.snapshot_owners.is_empty());
+    assert!(inventory.by_source.is_empty());
+    assert_eq!(inventory.references.count(&artifact(1)), 0);
     drop(inventory.put_hold("hold".into(), hold.clone()));
     drop(inventory.put_hold("hold".into(), hold));
     assert_eq!(inventory.references.count(&artifact(1)), 2);
@@ -414,4 +422,36 @@ async fn maintenance_reference_checks_do_not_rebuild_100k_snapshots_and_holds() 
             .await,
         Err(Error::Unavailable(_))
     ));
+}
+
+#[test]
+fn snapshot_retirement_scan_deduplicates_owners_and_rejects_corruption() {
+    use super::*;
+    let (mut snapshot, hold) = snapshot_and_hold();
+    let mut view = InspectionInventory::default();
+    let row = |s: &Snapshot| (s.id.clone(), encode(s).unwrap());
+    view.merge_page(true, vec![row(&snapshot)]).unwrap();
+    view.merge_page(true, vec![]).unwrap();
+    view.merge_page(true, vec![row(&snapshot)]).unwrap();
+    let held = (
+        artifacts::hold_key(&hold.assignment),
+        encode(&hold).unwrap(),
+    );
+    view.merge_page(false, vec![held.clone(), held]).unwrap();
+    assert_eq!(
+        view.references.count(&artifact(1)),
+        1 + hold.artifacts.len()
+    );
+    let wrong = ("wrong".into(), encode(&hold).unwrap());
+    assert!(view.merge_page(false, vec![wrong]).is_err());
+
+    snapshot.delete("tenant").unwrap();
+    assert!(view.merge_page(true, vec![row(&snapshot)]).is_err());
+    snapshot.deleted(snapshot.revision).unwrap();
+    snapshot.id = "old".into();
+    view.merge_page(true, vec![row(&snapshot)]).unwrap();
+    assert_eq!(view.snapshots.len(), 1);
+    assert!(view.historical.is_some());
+    let wrong = ("other".into(), encode(&snapshot).unwrap());
+    assert!(view.merge_page(true, vec![wrong]).is_err());
 }

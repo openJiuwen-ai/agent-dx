@@ -344,6 +344,7 @@ struct State {
     failed_environments: BTreeSet<String>,
     nodes: BTreeMap<String, StoredNode>,
     needs_recovery: bool,
+    scheduler_only: bool,
     recovery_generation: u64,
     recovery_generation_exhausted: bool,
     recovery_backoff: claims::RecoveryBackoff,
@@ -457,7 +458,14 @@ fn attach_retry_metadata(
 }
 
 impl State {
+    fn recover_scheduler(&mut self) {
+        let independent = !self.needs_recovery || self.scheduler_only;
+        self.set_recovery(true);
+        self.scheduler_only = independent;
+    }
+
     fn set_recovery(&mut self, required: bool) {
+        self.scheduler_only = false;
         if required {
             match self.recovery_generation.checked_add(1) {
                 Some(generation) => self.recovery_generation = generation,
@@ -960,22 +968,30 @@ impl CoordinatorRpc {
         session.recover_artifact_releases().await?;
         // The pending queues are intentionally memory-only. Release their old
         // source pins after a new Coordinator epoch has fenced all previous writers.
-        for snapshot in session.retained_snapshots().await? {
-            // No new creates are admitted yet. Compare all absent owners in
-            // one Snapshot CAS instead of rewriting the record for each pin.
-            let orphans: Vec<_> = snapshot
-                .references
-                .iter()
-                .filter_map(|reference| match reference {
-                    adx_core::snapshots::Reference::Restore { environment_id }
-                        if !saved.environments.contains_key(environment_id) =>
-                    {
-                        Some((environment_id.as_str(), None))
-                    }
-                    _ => None,
-                })
-                .collect();
-            session.release_restore_group(&snapshot, &orphans).await?;
+        let mut after = String::new();
+        loop {
+            let page = session.snapshot_handles(&after).await?;
+            let Some(last) = page.last() else { break };
+            after.clone_from(&last.id);
+            for snapshot in page.iter().filter(|s| !s.references.is_empty()) {
+                // No new creates are admitted yet. Compare all absent owners in
+                // one Snapshot CAS instead of rewriting the record for each pin.
+                let orphans: Vec<_> = snapshot
+                    .references
+                    .iter()
+                    .filter_map(|reference| match reference {
+                        adx_core::snapshots::Reference::Restore { environment_id }
+                            if !saved.environments.contains_key(environment_id) =>
+                        {
+                            Some((environment_id.as_str(), None))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                session
+                    .release_restore_group(&snapshot.id, &orphans)
+                    .await?;
+            }
         }
         // Handover preserves valid routes: stored node sessions keep their
         // identity, sequence, and routability, so `Snapshot::routes()` stays
@@ -1110,6 +1126,7 @@ impl CoordinatorRpc {
                 nodes: saved.nodes,
                 metrics: published_metrics,
                 needs_recovery: false,
+                scheduler_only: false,
                 recovery_generation: 0,
                 recovery_generation_exhausted: false,
                 recovery_backoff: Default::default(),

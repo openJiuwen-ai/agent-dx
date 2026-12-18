@@ -1,0 +1,13 @@
+# Merge under services[role=adxlet].config after upgrading adxlet.
+# Remove pressure.disk_path and keep any existing pause and memory thresholds.
+pressure:
+  memory_enabled: false
+  disk_enabled: true
+  # Replace both paths with separate filesystem mount points visible to adxlet.
+  disk_paths:
+    - /opt/adx/data
+    - /opt/adx/data/filestore
+  require_distinct_mounts: true
+  thresholds:
+    disk_high_percent: 90
+    disk_low_percent: 80

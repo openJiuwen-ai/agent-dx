@@ -78,3 +78,28 @@ fn snapshot_wire_preserves_golden_kind_and_capture_time_and_rejects_unknown_kind
     assert_eq!(legacy.kind, SnapshotKind::Regular);
     assert_eq!(legacy.created_at_unix_ms, 0);
 }
+
+#[test]
+fn deletion_ack_distinguishes_regular_from_expired_metadata() {
+    use adx_core::snapshots::SnapshotKind;
+    use adx_protocol::{control as pb, SnapshotDeletionAck};
+    let mut ack = pb::ReusableSnapshot {
+        id: "gone".into(),
+        template: Some(pb::EnvironmentSpec {
+            tenant_id: "tenant".into(),
+            ..Default::default()
+        }),
+        state: pb::SnapshotState::Deleted as i32,
+        revision: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        SnapshotDeletionAck::try_from(&ack).unwrap().kind,
+        Some(SnapshotKind::Regular)
+    );
+    ack.revision = 0;
+    assert_eq!(SnapshotDeletionAck::try_from(&ack).unwrap().kind, None);
+    assert!(Snapshot::try_from(ack.clone()).is_err());
+    ack.state = pb::SnapshotState::Ready as i32;
+    assert!(SnapshotDeletionAck::try_from(&ack).is_err());
+}

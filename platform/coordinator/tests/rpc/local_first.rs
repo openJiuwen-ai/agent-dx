@@ -3481,6 +3481,10 @@ async fn local_first_replay_uses_native_published_spec_with_labels() {
     assert_eq!(stored.spec.scheduling.labels["note"], "line one\nline two");
     assert!(!stored.spec.env.contains_key("note"));
     assert!(stored.spec.scheduling.labels.contains_key("note"));
+    let inventory = rig.rpc.environment_metrics().await.unwrap();
+    assert!(inventory.contains(r#",tenant_id="tenant"} 1"#));
+    assert!(!inventory.contains("label_note"));
+    assert!(!inventory.contains("adx_environment_labels_dropped"));
     request
         .create
         .as_mut()

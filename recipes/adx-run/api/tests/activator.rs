@@ -26,6 +26,8 @@ impl Environment for Backend {
             tenant: r.tenant.clone(),
             phase: EnvironmentPhase::Running,
             ready: true,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: None,
             message: None,
         })
@@ -47,6 +49,8 @@ impl Environment for Backend {
             tenant: tenant.into(),
             phase: EnvironmentPhase::Deleted,
             ready: false,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: None,
             message: None,
         })

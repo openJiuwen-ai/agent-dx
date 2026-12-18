@@ -40,6 +40,7 @@ use adx_core::{
 use adx_protocol::control::NodeAdmissionBlocker;
 use async_trait::async_trait;
 pub use controller::EnvironmentHandle;
+use resources::{DiskSamples, PressureGate, PressureResources};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -603,6 +604,18 @@ impl Admission {
 /// Default per-adxlet limit for concurrent lifecycle checkpoints.
 pub const DEFAULT_MAX_CONCURRENT_CHECKPOINTS: usize = 100;
 
+#[derive(Clone, Default)]
+struct DiskGauge {
+    success: bool,
+    last: Option<(u8, u64)>,
+}
+
+#[derive(Default)]
+struct PressureBoard {
+    state: resources::NodePressureState,
+    disks: Vec<DiskGauge>,
+}
+
 pub(crate) struct Services {
     stopping: Arc<std::sync::atomic::AtomicBool>,
     timer_handoff: Mutex<Option<controller::run_timer::TimerHandoff>>,
@@ -612,7 +625,7 @@ pub(crate) struct Services {
     routes: Arc<dyn Routes>,
     sink: Arc<dyn StateSink>,
     admission: Arc<Mutex<Admission>>,
-    pressure: Arc<RwLock<resources::NodePressureState>>,
+    pressure: Arc<RwLock<PressureBoard>>,
     pressure_signal: watch::Sender<()>,
     pressure_pause_options: PressurePauseOptions,
     pressure_pause_ledger: Arc<Mutex<PressurePauseLedger>>,
@@ -750,7 +763,7 @@ impl Adxlet {
                     sandboxd_healthy: true,
                     runtime_classes: None,
                 })),
-                pressure: Arc::new(RwLock::new(resources::NodePressureState::default())),
+                pressure: Arc::new(RwLock::new(PressureBoard::default())),
                 pressure_signal: watch::channel(()).0,
                 pressure_pause_options: PressurePauseOptions::default(),
                 pressure_pause_ledger: Arc::new(Mutex::new(PressurePauseLedger::default())),
@@ -783,17 +796,33 @@ impl Adxlet {
     /// (never-observed stamp plus a growing failure count) instead of
     /// vanishing together with the series.
     pub fn mark_pressure_configured(&self, resources: resources::PressureResources) {
+        self.configure_pressure(resources, &[]);
+    }
+
+    pub fn configure_pressure(&self, resources: PressureResources, paths: &[std::path::PathBuf]) {
+        for (disk, path) in paths.iter().enumerate() {
+            adx_observability::info!(disk, path = %path.display(), "pressure disk configured");
+        }
         let mut board = self
             .services
             .pressure
             .write()
             .expect("pressure board lock poisoned");
-        board.memory.enabled = resources.memory_enabled;
-        board.disk.enabled = resources.disk_enabled;
+        board.state.memory.enabled = resources.memory_enabled;
+        board.state.disk.enabled = resources.disk_enabled;
+        board.disks.resize(paths.len(), DiskGauge::default());
         self.pressure_configured.store(
             resources.any_enabled(),
             std::sync::atomic::Ordering::Release,
         );
+        drop(board);
+        if !paths.is_empty() {
+            self.services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned")
+                .pressure_blockers[0] = Some(NodeAdmissionBlocker::PressureRecovery);
+        }
     }
 
     /// Injects static admission configuration for pressure-triggered pauses.
@@ -992,12 +1021,23 @@ impl Adxlet {
     /// written unconditionally so it always shows the present, and the
     /// payload-free signal rings only when either resource level is high.
     pub fn set_pressure_state(&self, update: &resources::PressureUpdate) {
-        use resources::PressureLevel;
-        use NodeAdmissionBlocker as Blocker;
+        self.publish_pressure(update, update.state.high_resources(), None);
+    }
 
-        let memory_high =
-            update.state.memory.enabled && update.state.memory.level == PressureLevel::High;
-        let disk_high = update.state.disk.enabled && update.state.disk.level == PressureLevel::High;
+    pub fn set_disk_pressure(&self, gate: &mut PressureGate, samples: DiskSamples) {
+        let (update, high) = gate.record_disks(&samples);
+        self.publish_pressure(&update, high, Some(&samples));
+    }
+
+    // Partial observations can close admission without changing the last
+    // complete snapshot used for reporting and pressure-triggered pause.
+    fn publish_pressure(
+        &self,
+        update: &resources::PressureUpdate,
+        [memory_high, disk_high]: [bool; 2],
+        samples: Option<&DiskSamples>,
+    ) {
+        use NodeAdmissionBlocker as Blocker;
         let blockers = if update.accepting {
             // Failed observations can retain an old HIGH level while reopening the gate.
             [None; 2]
@@ -1015,11 +1055,23 @@ impl Adxlet {
             .lock()
             .expect("shared state lock poisoned")
             .pressure_blockers = blockers;
-        *self
+        let mut board = self
             .services
             .pressure
             .write()
-            .expect("pressure board lock poisoned") = update.state.clone();
+            .expect("pressure board lock poisoned");
+        board.state = update.state.clone();
+        if let Some(samples) = samples {
+            for (i, gauge) in board.disks.iter_mut().enumerate() {
+                let usage = samples.disks.get(i).and_then(|r| r.as_ref().ok()).copied();
+                gauge.success = usage.is_some();
+                gauge.last = usage.or(gauge.last);
+            }
+            if update.state.consecutive_failures != 0 {
+                return;
+            }
+        }
+        drop(board);
         if update.state.has_high_pressure() {
             let _ = self.services.pressure_signal.send(());
         }
@@ -1031,6 +1083,7 @@ impl Adxlet {
             .pressure
             .read()
             .expect("pressure board lock poisoned")
+            .state
             .clone()
     }
 

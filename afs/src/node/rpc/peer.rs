@@ -22,6 +22,8 @@ mod hixl;
 pub mod owner_hixl;
 #[cfg(feature = "ownerfs")]
 mod owner_hixl_adapter;
+#[cfg(feature = "ownerfs")]
+mod owner_unary;
 #[cfg(feature = "dfs")]
 mod read_admission;
 
@@ -75,9 +77,9 @@ use afs_protocol::node_control::{OwnerCloseDataRequest, OwnerNegotiateDataReques
 use afs_protocol::node_data::DfsNegotiateRdmaReply;
 #[cfg(feature = "ownerfs")]
 use afs_protocol::node_data::{
-    DataPlane, FileIdentity as PbFileIdentity, OwnerCreateRequest, OwnerDirectoryHandle,
-    OwnerFileAttr, OwnerFileKind, OwnerFlushRequest, OwnerFsyncDirRequest, OwnerFsyncRequest,
-    OwnerGetAttrRequest, OwnerGetXattrRequest, OwnerHandle, OwnerLinkRequest,
+    DataPlane, FileIdentity as PbFileIdentity, OwnerCopyFileRangeRequest, OwnerCreateRequest,
+    OwnerDirectoryHandle, OwnerFileAttr, OwnerFileKind, OwnerFlushRequest, OwnerFsyncDirRequest,
+    OwnerFsyncRequest, OwnerGetAttrRequest, OwnerGetXattrRequest, OwnerHandle, OwnerLinkRequest,
     OwnerListXattrRequest, OwnerLookupRequest, OwnerMkdirRequest, OwnerMknodRequest,
     OwnerOpenRequest, OwnerOpendirRequest, OwnerReadRequest, OwnerReaddirRequest,
     OwnerReadlinkRequest, OwnerReleaseDirRequest, OwnerReleaseRequest, OwnerRemoveXattrRequest,
@@ -111,7 +113,7 @@ use crate::node::vfs::{
     ownerfs::{
         files::{FileIdentity, OwnerEntry, RemoteDirectory, RemoteFile},
         remote::{
-            RemoteCreatedFile, RemoteDirectoryEntry, RemoteFiles,
+            CopyEndpoint, RemoteCreatedFile, RemoteDirectoryEntry, RemoteFiles,
             write_status_requires_execution_evidence, write_was_not_executed,
         },
         root::RootGrant,
@@ -264,6 +266,50 @@ struct PrefetchedOwnerReads {
     entries: HashMap<Vec<u8>, PrefetchedOwnerRead>,
 }
 
+/// Shared by all connections created by one Access for a Home process.
+/// A grant refresh can replace the channel while earlier opens are still live.
+#[cfg(feature = "ownerfs")]
+#[derive(Default)]
+pub(crate) struct OwnerReadCaches {
+    homes: StdMutex<HashMap<(String, String), HomeReads>>,
+    // A late Home write can outlive every connection and open handle.
+    uncertain: Arc<owner_hixl::UncertainWrites>,
+}
+
+#[cfg(feature = "ownerfs")]
+#[derive(Default)]
+struct HomeReads {
+    prefetch: std::sync::Weak<StdMutex<PrefetchedOwnerReads>>,
+    hixl: std::sync::Weak<owner_hixl::OwnerReadSession>,
+}
+
+#[cfg(feature = "ownerfs")]
+impl OwnerReadCaches {
+    pub(crate) fn attach(&self, grant: &RootGrant, mut client: OwnerPeerClient) -> OwnerPeerClient {
+        let key = (grant.home_node_id.clone(), grant.home_session_id.clone());
+        let mut homes = self
+            .homes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        homes.retain(|_, reads| reads.prefetch.strong_count() != 0);
+        let reads = homes.entry(key).or_default();
+        fn share<T>(slot: &mut std::sync::Weak<T>, current: &mut Arc<T>) {
+            if let Some(shared) = slot.upgrade() {
+                *current = shared;
+            } else {
+                *slot = Arc::downgrade(current);
+            }
+        }
+        share(&mut reads.prefetch, &mut client.prefetched_reads);
+        if let Some(hixl) = &mut client.read_session {
+            share(&mut reads.hixl, hixl);
+        } else {
+            client.uncertain = self.uncertain.clone();
+        }
+        client
+    }
+}
+
 /// OwnerFs 的 node-to-node 文件客户端。
 ///
 /// 它实现 `RemoteFiles`，供非 Home 节点把根内文件操作转发到 Home。read/write
@@ -278,7 +324,8 @@ pub struct OwnerPeerClient {
     runtime: OwnerRuntime,
     // Per-open read snapshot and file identity returned by OwnerFiles.Open. It is
     // removed at release and never reused for another open of the same path.
-    prefetched_reads: StdMutex<PrefetchedOwnerReads>,
+    prefetched_reads: Arc<StdMutex<PrefetchedOwnerReads>>,
+    uncertain: Arc<owner_hixl::UncertainWrites>,
     pending_releases: Arc<AtomicUsize>,
     rdma_admission: Arc<tokio::sync::Semaphore>,
     metrics: Option<super::OwnerRpcMetrics>,
@@ -286,7 +333,7 @@ pub struct OwnerPeerClient {
     rdma_device: Option<String>,
     timeout: Duration,
     /// Window and batch state for an Owner Home.
-    read_session: Option<owner_hixl::OwnerReadSession>,
+    read_session: Option<Arc<owner_hixl::OwnerReadSession>>,
 }
 
 /// Runtime used by synchronous OwnerFs/FUSE callbacks to drive async tonic RPCs.
@@ -370,7 +417,8 @@ impl OwnerPeerClient {
             long_lock_control: None,
             channels,
             runtime,
-            prefetched_reads: StdMutex::default(),
+            prefetched_reads: Arc::default(),
+            uncertain: Arc::default(),
             pending_releases: Arc::new(AtomicUsize::new(0)),
             rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
             metrics,
@@ -449,9 +497,7 @@ impl OwnerPeerClient {
         match result {
             Ok(written) if *written > 0 => self.invalidate_owner_body(identity),
             Err(error) if error.code() == afs_error::NODE_OWNER_WRITE_UNKNOWN => {
-                if let Some(session) = self.hixl_read_session() {
-                    session.mark_uncertain_write(identity);
-                }
+                self.uncertain.mark(file);
                 self.invalidate_owner_body(identity);
             }
             _ => {}
@@ -464,7 +510,7 @@ impl OwnerPeerClient {
     }
 
     fn cloned_client(&self) -> PeerResult<OwnerFilesClient<Channel>> {
-        Ok(self.channels.client(0))
+        Ok(OwnerFilesClient::new(self.channels.primary.clone()))
     }
 
     /// Background submission acknowledges the job, not the Home close.
@@ -605,7 +651,7 @@ impl OwnerPeerClient {
             session_id,
             mut close,
         } = window;
-        let mut client = self.cloned_client()?;
+        let mut client = self.channels.unary_client(0);
         let mut request = request_with_current_context(OwnerReadRequest {
             access: Some(root_access(grant)),
             handle: Some(file_handle(file)),
@@ -814,7 +860,7 @@ fn owner_dispatched_write_error(error: afs_error::Error) -> afs_error::Error {
 #[cfg(feature = "ownerfs")]
 macro_rules! owner_rpc {
     ($owner:expr, $method:ident, $request:expr) => {{
-        let mut client = $owner.cloned_client().map_err(|error| error.0)?;
+        let mut client = $owner.channels.unary_client(0);
         let started = Instant::now();
         let result = $owner
             .runtime
@@ -915,7 +961,7 @@ impl OwnerPeerClient {
     ) -> PeerResult<prost::bytes::Bytes> {
         let read = |index| async move {
             self.channels
-                .client(index)
+                .unary_client(index)
                 .read(request_with_current_context(OwnerReadRequest {
                     access: Some(root_access(grant)),
                     handle: Some(file_handle(file)),
@@ -981,10 +1027,11 @@ impl OwnerPeerClient {
         length: usize,
         read: impl FnOnce(&[u8]) -> T,
     ) -> afs_error::Result<Option<T>> {
-        let cache_allowed = self
-            .hixl_read_session()
-            .is_none_or(|session| session.cache_allowed(&file.identity.0));
-        if !cache_allowed {
+        if self.uncertain.contains(
+            &file.owner_node_id,
+            &file.owner_session_id,
+            &file.identity.0,
+        ) {
             return Ok(None);
         }
         let reads = self
@@ -1176,7 +1223,10 @@ impl RemoteFiles for OwnerPeerClient {
         owner: crate::node::vfs::types::FileLockOwner,
         kind: crate::node::vfs::types::ReleaseKind,
     ) -> afs_error::Result<()> {
-        let mut client = self.lock_control.clone();
+        // FUSE flush also releases POSIX locks on a read-only close.
+        let channel = owner_unary::unary(self.channels.primary.clone());
+        let mut client =
+            afs_protocol::node_control::owner_control_client::OwnerControlClient::new(channel);
         let body = afs_protocol::node_control::OwnerReleaseLocksRequest {
             handle: Some(owner_lock_wire_handle(grant, file)),
             ingress_session_id: owner.ingress_session_id,
@@ -1623,7 +1673,13 @@ impl RemoteFiles for OwnerPeerClient {
                 .map_err(|_| protocol_error("OwnerFiles prefetch cache lock poisoned"))?;
             // A completed mutation may have invalidated the file while OPEN
             // was in flight. The identity is only known after the reply.
-            if reads.generation == generation {
+            if reads.generation == generation
+                && !self.uncertain.contains(
+                    &grant.home_node_id,
+                    &grant.home_session_id,
+                    &identity.opaque,
+                )
+            {
                 reads.entries.insert(
                     handle.opaque.clone(),
                     PrefetchedOwnerRead {
@@ -1775,6 +1831,52 @@ impl RemoteFiles for OwnerPeerClient {
         let read = RemoteFiles::read(self, grant, file, offset, &mut out)?;
         out.truncate(read);
         Ok(out.into())
+    }
+
+    fn copy_file_range(
+        &self,
+        source: CopyEndpoint<'_, RootGrant>,
+        destination: CopyEndpoint<'_, RootGrant>,
+        length: u32,
+    ) -> afs_error::Result<usize> {
+        let mut client = self.cloned_client().map_err(|error| error.0)?;
+        let request = OwnerCopyFileRangeRequest {
+            source_access: Some(root_access(source.access)),
+            source_handle: Some(file_handle(source.file)),
+            source_offset: source.offset,
+            destination_access: Some(root_access(destination.access)),
+            destination_handle: Some(file_handle(destination.file)),
+            destination_offset: destination.offset,
+            length,
+        };
+        let started = Instant::now();
+        let result = self.runtime.block_on(async move {
+            let copied = client
+                .copy_file_range(request_with_current_context(request))
+                .await
+                .map_err(|status| {
+                    // Never pass ENOSYS through to FUSE for an individual Home.
+                    if status.code() == tonic::Code::Unimplemented {
+                        PeerError::coded(afs_error::IO_NOT_SUPPORTED, "Home copy unavailable")
+                    } else {
+                        owner_dispatched_write_status(status)
+                    }
+                })?
+                .into_inner()
+                .copied;
+            match copied {
+                Some(count) if count <= length => Ok(count as usize),
+                _ => Err(PeerError::coded(
+                    afs_error::NODE_OWNER_WRITE_UNKNOWN,
+                    "OwnerCopyFileRangeReply count is missing or exceeds request length",
+                )),
+            }
+        });
+        if let Some(metrics) = &self.metrics {
+            metrics.observe("client", "copy_file_range", started.elapsed());
+        }
+        self.body_write_finished(destination.file, &result);
+        result.map_err(|error| error.0)
     }
 
     fn write_with_options(
@@ -2005,7 +2107,7 @@ impl OwnerRelease {
         }
     }
 
-    async fn send(&self, client: &mut OwnerFilesClient<Channel>) -> Result<(), tonic::Status> {
+    async fn send(&self, client: &mut owner_unary::Client) -> Result<(), tonic::Status> {
         match self {
             Self::File(request) => client
                 .release(request_with_current_context(request.clone()))
@@ -2055,7 +2157,7 @@ async fn release_with_retry(
         loop {
             attempts += 1;
             let started = Instant::now();
-            let result = request.send(&mut channels.client(index)).await;
+            let result = request.send(&mut channels.unary_client(index)).await;
             if let Some(metrics) = &metrics {
                 metrics.observe("client", request.method(), started.elapsed());
             }

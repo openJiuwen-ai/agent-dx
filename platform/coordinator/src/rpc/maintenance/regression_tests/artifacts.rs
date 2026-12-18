@@ -57,7 +57,7 @@ async fn maintenance_priority_release_behind_99999_live_registry_entries() {
             redis.call('ZADD',KEYS[1]..':maintenance-ids',redis.call('INCR',KEYS[1]..':maintenance-ids:next'),key)
             table.insert(items,item)
           end
-          redis.call('HSET',KEYS[2],ARGV[1],'{"assignment":'..ARGV[2]..',"artifacts":'..cjson.encode(items)..'}')
+          redis.call('HSET',KEYS[2],'holder-'..ARGV[1]..':held-'..ARGV[1]..':1','{"assignment":'..ARGV[2]..',"artifacts":'..cjson.encode(items)..'}')
           return 1
         "#).arg(2).arg(format!("{base}:artifacts")).arg(format!("{base}:input-holds")).arg(batch)
         .arg(serde_json::to_string(&adx_core::Assignment{environment_id:format!("held-{batch}"),node_id:format!("holder-{batch}"),generation:1,shard_id:0,devices:vec![]}).unwrap());

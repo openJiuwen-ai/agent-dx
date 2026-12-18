@@ -217,12 +217,7 @@ impl CoordinatorRpc {
         };
         if let Some(snapshot) = &stored.spec.snapshot_id {
             session
-                .release_snapshot(
-                    snapshot,
-                    adx_core::snapshots::Reference::Restore {
-                        environment_id: id.clone(),
-                    },
-                )
+                .release_retired_restore(snapshot, id, retained.as_ref())
                 .await?;
         }
         let mut state = self.0.state.lock().await;

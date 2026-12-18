@@ -30,6 +30,26 @@ pub struct StoredVolume {
 }
 
 impl StoredVolume {
+    /// Check only publications that raced the lookup. If the cursor fell
+    /// behind, the old occupancy cannot be trusted.
+    pub(crate) fn changed_during_lookup(
+        &self,
+        changes: &mut broadcast::Receiver<ControlChange>,
+    ) -> Result<bool> {
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        let key = volume_key(&self.volume.spec.tenant_id, &self.volume.spec.id)?;
+        let field = format!("volume:{key}");
+        for _ in 0..changes.len() {
+            match changes.try_recv() {
+                Ok(change) if !change.fields.contains(&field) => (),
+                Ok(_) | Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     fn retained(self) -> Option<Self> {
         if self.delete_when_unused
             && self.owner_ids.is_empty()
@@ -143,6 +163,10 @@ impl Catalog {
             self.update(key, record);
         }
         Ok(())
+    }
+
+    pub(super) fn protects_snapshot(&self, id: &str) -> bool {
+        self.volumes.values().any(|v| v.snapshot_ids.contains(id))
     }
 
     pub(super) fn release_snapshot(

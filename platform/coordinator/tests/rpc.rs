@@ -47,11 +47,18 @@ use tonic::{
 
 // A single attempt also serves process-startup polling, before the listener exists.
 async fn try_scrape_metrics(address: std::net::SocketAddr) -> Option<String> {
+    try_scrape_path(address, "/metrics").await
+}
+
+async fn try_scrape_path(address: std::net::SocketAddr, path: &str) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut socket = tokio::net::TcpStream::connect(address).await.ok()?;
         socket
-            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .await
             .ok()?;
         let mut response = Vec::new();
@@ -80,6 +87,8 @@ async fn scrape_metrics(address: std::net::SocketAddr) -> String {
 fn spawn_coordinator(config: &std::path::Path, output: &std::path::Path) -> tokio::process::Child {
     let log = std::fs::File::create(output).unwrap();
     tokio::process::Command::new(env!("CARGO_BIN_EXE_adx-coordinator"))
+        .env("RUST_LOG", "info,adx_coordinator=debug")
+        .env("ADX_DATA_PLANE_LOG_STDOUT", "true")
         .arg("--config")
         .arg(config)
         .stdout(log.try_clone().unwrap())
@@ -495,7 +504,12 @@ async fn lifecycle_rpc_scenario() {
     )
     .unwrap();
     servers.0.push(tokio::spawn(async move {
-        adx_coordinator::metrics::serve(metrics_listener, metrics_rpc, metrics_lease)
+        use adx_coordinator::metrics::{serve_configured, EnvironmentMetricsConfig};
+        let config = EnvironmentMetricsConfig {
+            export_environment_labels: true,
+            ..Default::default()
+        };
+        serve_configured(metrics_listener, metrics_rpc, metrics_lease, None, config)
             .await
             .unwrap();
     }));
@@ -601,9 +615,15 @@ async fn lifecycle_rpc_scenario() {
         channel(ma, "apiserver").await,
     );
     let mut duplicate = frontend.clone();
+    let mut request = create("first");
+    let first_spec = request.spec.as_mut().unwrap();
+    first_spec
+        .scheduling
+        .get_or_insert_with(Default::default)
+        .labels = [("jobid".into(), "job-001".into())].into();
     let (a, b) = tokio::join!(
-        frontend.create_environment(create("first")),
-        duplicate.create_environment(create("first"))
+        frontend.create_environment(request.clone()),
+        duplicate.create_environment(request)
     );
     let first = a.unwrap().into_inner();
     let second = b.unwrap().into_inner();
@@ -616,7 +636,12 @@ async fn lifecycle_rpc_scenario() {
     assert_eq!(first.durability, pb::Durability::Published as i32);
     assert_eq!(backend.started.load(Ordering::SeqCst), 1);
     let first_record = first.record.unwrap();
+    let detail = try_scrape_path(metrics_address, "/metrics/environments")
+        .await
+        .unwrap();
+    assert!(detail.contains(r#"label_jobid="job-001""#), "{detail}");
     let metrics = scrape_metrics(metrics_address).await;
+    assert!(!metrics.contains("label_jobid"));
     assert!(metrics.contains("adx_environment_created_total 1\n"));
     // Re-publishing the same durable Running result must not create a second event.
     node_coordinator
@@ -1290,6 +1315,7 @@ async fn coordinator_process_loads_configuration_and_restores_bootstrap_credenti
     let key_file = directory.path().join("bootstrap.key");
     std::fs::write(&key_file, &key).unwrap();
     let config = serde_json::json!({
+        "metrics":{"export_environment_labels":true},
         "listen":address.to_string(),"metrics_listen":metrics_address.to_string(),"advertised_address":format!("https://{address}"),"discovery_ttl_seconds":3,"redis_url":redis.url,"namespace":"process","scheduler_shards":1,"placement":"pack","rpc_timeout_seconds":2,"lease_seconds":1,
         "tls":{"ca":tls.join("ca.pem"),"certificate":tls.join("coordinator.pem"),"private_key":tls.join("coordinator.key"),"server_name":"localhost","peers":{"apiserver":tls.join("apiserver.der"),"node:node":tls.join("node.der")}},
         "bootstrap_credentials":[{"key_file":key_file,"tenant_id":"admin","administrator":true,"expires_at_unix_seconds":0}]
@@ -1325,9 +1351,13 @@ async fn coordinator_process_loads_configuration_and_restores_bootstrap_credenti
         })
         .await
         .unwrap();
-        assert!(!scrape_metrics(metrics_address)
+        let aggregate = scrape_metrics(metrics_address).await;
+        assert!(!aggregate.contains("adx_coordinator_deleted_records"));
+        assert!(!aggregate.contains("adx_environment_labels_dropped"));
+        let detail = try_scrape_path(metrics_address, "/metrics/environments")
             .await
-            .contains("adx_coordinator_deleted_records"));
+            .unwrap();
+        assert!(detail.contains("adx_environment_labels_dropped{reason=\"size_limit\"} 0\n"));
         let discovery =
             adx_discovery::RedisDiscovery::new(&redis.url, "process", Duration::from_secs(1))
                 .unwrap();
@@ -2431,11 +2461,13 @@ async fn published_routes_drive_real_gateway_streams_and_reconnect_to_new_coordi
 
 #[tokio::test]
 #[ignore = "requires isolated Redis and generated mTLS certificates"]
-async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
+async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     use adx_core::{
         snapshots::{Reference, Snapshot, SnapshotState},
         CheckpointArtifact,
     };
+    use redis::AsyncCommands;
     let mut redis = common::Redis::new().await;
     let session = redis.store().await.begin(1).await.unwrap();
     let snapshot = Snapshot::new(
@@ -2788,8 +2820,72 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
         session.get_snapshot(&snapshot.id).await.unwrap().state,
         SnapshotState::Ready
     );
+    // Both concurrent deletes succeed. Later retries must leave the TTL unchanged.
+    let id = other_source.id;
+    let delete = || pb::DeleteSnapshotRequest {
+        id: id.clone(),
+        caller: caller(),
+    };
+    let mut retry = client.clone();
+    let (first, second) = tokio::join!(
+        client.delete_snapshot(delete()),
+        retry.delete_snapshot(delete())
+    );
+    for reply in [first, second] {
+        assert_eq!(
+            reply?.into_inner().state,
+            pb::SnapshotState::Deleting as i32
+        );
+    }
+    let retiring = session.get_snapshot(&id).await?;
+    session.finish_snapshot_deletion(&retiring).await?;
+    let mut conn = redis::Client::open(redis.url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let key = format!("adx:{{test}}:control:v1:deleted-snapshot:{id}");
+    assert!(conn.pexpire::<_, bool>(&key, 300_000).await?);
+    let mut foreign = delete();
+    foreign.caller.as_mut().unwrap().tenant_id = "foreign".into();
+    assert_eq!(
+        client.delete_snapshot(foreign).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    let probe = pb::GetSnapshotRequest {
+        id: id.clone(),
+        caller: None,
+        node_session_id: "boot-1".into(),
+    };
+    assert_eq!(
+        node.get_snapshot(probe).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    for protected in [true, false] {
+        if !protected {
+            assert_eq!(conn.del::<_, usize>(&key).await?, 1);
+        }
+        let ack = client.delete_snapshot(delete()).await?.into_inner();
+        assert_eq!(ack.id, id);
+        assert_eq!(ack.state, pb::SnapshotState::Deleted as i32);
+        assert_eq!(ack.template.unwrap().tenant_id, "tenant");
+        use pb::update_snapshot_reference_request::Change;
+        let retire = pb::UpdateSnapshotReferenceRequest {
+            id: id.clone(),
+            caller: caller(),
+            change: Some(Change::RetireAgentRecipe(true)),
+            ..Default::default()
+        };
+        let retired = client.update_snapshot_reference(retire).await?.into_inner();
+        assert_eq!(retired.state, pb::SnapshotState::Deleted as i32);
+        let ttl: i64 = conn.pttl(&key).await?;
+        if protected {
+            assert!((1..=300_000).contains(&ttl));
+        } else {
+            assert_eq!(ttl, -2);
+        }
+    }
     drop(servers);
     redis.crash();
+    Ok(())
 }
 
 #[tokio::test]
@@ -3353,10 +3449,10 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         completed, 1,
         "lost-ack metadata must converge after cursor wrap"
     );
-    assert_eq!(
-        session.get_snapshot(&snapshot.id).await.unwrap().state,
-        SnapshotState::Deleted
-    );
+    assert!(matches!(
+        session.get_snapshot(&snapshot.id).await,
+        Err(adx_core::Error::NotFound)
+    ));
     assert_eq!(coordinator.collect_snapshots().await.unwrap(), 0);
 
     let mut api = pb::coordinator_service_client::CoordinatorServiceClient::new(

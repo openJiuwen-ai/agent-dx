@@ -314,3 +314,31 @@ async fn maintenance_combined_overlapping_heartbeats_release_each_page_once() {
     assert!(session.inspection_ready().await);
     assert!(session.execution_holds().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires isolated Redis"]
+async fn snapshot_retirement_retries_blocked_history_without_redeleting_artifacts() -> Result<()> {
+    use redis::AsyncCommands;
+    let (redis, session) = fixture().await;
+    let mut conn = connection(&redis).await;
+    // seed_holds protects artifact e-0, even though the old snapshot is already Deleted.
+    seed_holds(&mut conn, "node", 1).await;
+    publish_snapshot(&session, "e-0").await;
+    let mut old = session.delete_snapshot("e-0", "tenant").await?;
+    old.deleted(old.revision)?;
+    let raw = serde_json::to_string(&old).unwrap();
+    conn.hset::<_, _, _, ()>("adx:{test}:control:v1:snapshots", &old.id, raw)
+        .await
+        .unwrap();
+
+    let (worker, backend) = gc_service(&session).await;
+    worker.collect_snapshots().await?;
+    assert_eq!(session.get_snapshot(&old.id).await?, old);
+    assert!(session.inspection_inventory().await?.0.is_empty());
+    session.release_execution_holds("node", "boot").await?;
+    worker.collect_snapshots().await?;
+    assert_eq!(session.get_snapshot(&old.id).await, Err(Error::NotFound));
+    worker.collect_snapshots().await?;
+    assert_eq!(backend.count(), 0);
+    Ok(())
+}
