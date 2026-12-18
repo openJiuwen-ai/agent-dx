@@ -256,14 +256,24 @@ pub(crate) fn scheduling_cancellation(value: &Value) -> Option<EnvironmentError>
     Some(EnvironmentError::SchedulingCancelled(Box::new(failure)))
 }
 
-pub(crate) fn terminal_creation(value: &Value, id: &str, request_id: &str) -> bool {
+pub(crate) fn creation_conflict(
+    value: &Value,
+    id: &str,
+    request_id: &str,
+) -> Option<EnvironmentError> {
     let error = &value["error"];
-    value["message"] == adx_error::CREATE_TERMINAL_MESSAGE
+    if error["retry"] != "never" || error["environmentId"] != id || error["requestId"] != request_id
+    {
+        return None;
+    }
+    if error["code"] == "UNAVAILABLE" && error["outcome"] == "terminal" {
+        // A failed readiness probe can be the only observation of the assignment.
+        return Some(EnvironmentError::CreationFailed);
+    }
+    (value["message"] == adx_error::CREATE_TERMINAL_MESSAGE
         && error["code"] == "CONFLICT"
-        && error["retry"] == "never"
-        && error["outcome"] == "not_started"
-        && error["environmentId"] == id
-        && error["requestId"] == request_id
+        && error["outcome"] == "not_started")
+        .then(|| EnvironmentError::Conflict(adx_error::CREATE_TERMINAL_MESSAGE.into()))
 }
 
 pub(crate) fn created(
