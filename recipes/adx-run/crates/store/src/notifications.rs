@@ -11,6 +11,7 @@ pub enum MetadataChange {
         alias: String,
     },
     Binding(Scope),
+    Pool([String; 3]),
 }
 
 pub struct RedisChanges {
@@ -55,6 +56,12 @@ impl RedisChanges {
         let parts: Vec<String> = serde_json::from_slice(&bytes)
             .map_err(|_| Error::Corrupt("invalid change key tuple".into()))?;
         match (kind, parts.as_slice()) {
+            ("service-waiters", [tenant, template, alias])
+            | ("service-member", [tenant, template, alias, _]) => Ok(MetadataChange::Pool([
+                tenant.clone(),
+                template.clone(),
+                alias.clone(),
+            ])),
             ("alias", [tenant, template, alias]) => Ok(MetadataChange::Alias {
                 tenant: tenant.clone(),
                 template: template.clone(),
@@ -99,21 +106,24 @@ impl RedisRepository {
                 "Redis requires notify-keyspace-events K$g for alias reconciliation".into(),
             ));
         }
+        self.subscribe_keys(&["alias", "binding", "service-waiters"])
+            .await
+    }
+
+    pub(crate) async fn subscribe_keys(&self, kinds: &[&str]) -> Result<RedisChanges> {
         let prefix = format!(
             "__keyspace@{}__:{}",
             self.client.get_connection_info().redis_settings().db(),
             self.prefix
         );
         tokio::time::timeout(self.timeout, async {
-            let mut subscription =
-                self.client.get_async_pubsub().await.map_err(|_| {
-                    Error::Unavailable("Redis subscription connection failed".into())
-                })?;
+            let mut subscription = self.pubsub().await?;
+            let patterns: Vec<_> = kinds
+                .iter()
+                .map(|kind| format!("{prefix}{kind}:*"))
+                .collect();
             subscription
-                .psubscribe(vec![
-                    format!("{prefix}alias:*"),
-                    format!("{prefix}binding:*"),
-                ])
+                .psubscribe(patterns)
                 .await
                 .map_err(|_| Error::Unavailable("Redis subscription setup failed".into()))?;
             Ok(RedisChanges {

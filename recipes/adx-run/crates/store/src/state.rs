@@ -12,6 +12,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 const TEMPLATE_CACHE_ENTRIES: usize = 1024;
 const EXECUTION_IMAGE_FIELD: &str = "execution_image";
+type CandidateCursors = BoundedCache<(Index, String), Option<String>>;
 type TemplateCell = Arc<OnceCell<PublishedTemplate>>;
 
 /// A validated template draft ready for version allocation.
@@ -61,13 +62,20 @@ struct PageCursor {
 
 #[derive(Clone)]
 pub struct AgentState {
+    pub(crate) pool_wake: tokio::sync::broadcast::Sender<[String; 3]>,
+    pub(crate) waiters: Arc<Mutex<crate::waiting::LocalWaiters>>,
     pub(crate) store: Arc<dyn Repository>,
     templates: Arc<Mutex<BoundedCache<Key, TemplateCell>>>,
+    pub(crate) candidate_cursors: Arc<Mutex<CandidateCursors>>,
 }
 pub(crate) fn binding_key(scope: &Scope) -> Result<Key> {
     scope.validate().map_err(Error::Invalid)?;
+    binding_record_key("binding", scope)
+}
+
+pub(crate) fn binding_record_key(kind: &str, scope: &Scope) -> Result<Key> {
     Key::new(
-        "binding",
+        kind,
         &[
             &scope.tenant,
             &scope.template,
@@ -100,9 +108,49 @@ impl AgentState {
     pub fn new(store: Arc<dyn Repository>) -> Self {
         Self {
             store,
+            pool_wake: tokio::sync::broadcast::channel(1024).0,
+            waiters: Default::default(),
+            candidate_cursors: Arc::new(Mutex::new(BoundedCache::new(1024))),
             templates: Arc::new(Mutex::new(BoundedCache::new(TEMPLATE_CACHE_ENTRIES))),
         }
     }
+    pub(crate) async fn load<T: DeserializeOwned>(&self, key: &Key) -> Result<Option<(Record, T)>> {
+        self.store
+            .get(key)
+            .await?
+            .map(|row| {
+                let value = row.decode()?;
+                Ok((row, value))
+            })
+            .transpose()
+    }
+
+    pub(crate) async fn snapshot<T: DeserializeOwned + Default>(
+        &self,
+        key: Key,
+    ) -> Result<(Check, T)> {
+        Ok(match self.load(&key).await? {
+            Some((row, value)) => (check(&key, &row), value),
+            None => (
+                Check {
+                    key,
+                    expected: None,
+                },
+                T::default(),
+            ),
+        })
+    }
+
+    pub(crate) fn scan(&self, index: Index) -> IndexScan<'_> {
+        IndexScan {
+            store: self.store.as_ref(),
+            index,
+            cursor: None,
+            rows: Default::default(),
+            done: false,
+        }
+    }
+
     /// Atomically publish a snapshot and advance its tenant/template sequence.
     /// An ambiguous commit is returned without replay; existing storage requires an
     /// explicitly initialized sequence, never an automatic legacy-data migration.
@@ -649,5 +697,31 @@ impl AgentState {
         } else {
             Err(Error::Conflict("binding changed during deletion".into()))
         }
+    }
+}
+
+pub(crate) struct IndexScan<'a> {
+    store: &'a dyn Repository,
+    index: Index,
+    cursor: Option<String>,
+    rows: std::vec::IntoIter<(String, Record)>,
+    done: bool,
+}
+
+impl IndexScan<'_> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Record>> {
+        const PAGE: usize = 32;
+        if self.rows.len() == 0 && !self.done {
+            let rows = self
+                .store
+                .page(&self.index, self.cursor.as_deref(), PAGE)
+                .await?;
+            self.done = rows.len() < PAGE;
+            self.rows = rows.into_iter();
+        }
+        Ok(self.rows.next().map(|(position, row)| {
+            self.cursor = Some(position);
+            row
+        }))
     }
 }
