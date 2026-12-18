@@ -5,7 +5,6 @@ use crate::{Error, Result};
 use adx_agent_core::discovery::{ranked_endpoints, ActivatorEndpoint};
 use adx_agent_core::prewarm::GoldenRetirement;
 use adx_agent_core::{activator::*, transport, AgentBinding, Scope, TemplateVersion};
-use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     sync::{
@@ -14,90 +13,6 @@ use std::{
     },
     time::Duration,
 };
-
-/// Product operations exposed by the Activator service client.
-#[async_trait]
-pub trait Control: Send + Sync {
-    async fn retire_golden(
-        &self,
-        _ctx: &RequestContext,
-        _request: &GoldenRetirement,
-    ) -> Result<()> {
-        Err(Error::Unsupported("snapshot retirement unavailable".into()))
-    }
-    async fn resolve(
-        &self,
-        ctx: &RequestContext,
-        request: &ResolveRequest,
-    ) -> Result<ResolvedTarget>;
-    async fn binding_view(&self, ctx: &RequestContext, scope: &Scope) -> Result<BindingView>;
-    async fn update_alias(
-        &self,
-        ctx: &RequestContext,
-        request: &AliasUpdate,
-    ) -> Result<AliasSnapshot>;
-    async fn alias_config(
-        &self,
-        _ctx: &RequestContext,
-        _request: &AliasRequest,
-    ) -> Result<AliasSnapshot> {
-        Err(Error::Unsupported("alias configuration unavailable".into()))
-    }
-    async fn publish(
-        &self,
-        ctx: &RequestContext,
-        tenant: &str,
-        template: &adx_agent_core::TemplateDraft,
-    ) -> Result<TemplateVersion>;
-    async fn template(
-        &self,
-        ctx: &RequestContext,
-        tenant: &str,
-        name: &str,
-        version: &str,
-    ) -> Result<TemplateVersion>;
-    async fn binding(&self, ctx: &RequestContext, scope: &Scope) -> Result<AgentBinding>;
-    async fn list_bindings(&self, ctx: &RequestContext, query: &BindingList)
-        -> Result<BindingPage>;
-    async fn delete_binding(&self, ctx: &RequestContext, scope: &Scope) -> Result<()>;
-    async fn activate(
-        &self,
-        ctx: &RequestContext,
-        scope: &Scope,
-        expected_generation: Option<&str>,
-    ) -> Result<Target>;
-    /// Refresh a cached binding when requested; immutable template caching is unchanged.
-    async fn activate_with_cache(
-        &self,
-        ctx: &RequestContext,
-        scope: &Scope,
-        expected_generation: Option<&str>,
-        bypass_cache: bool,
-    ) -> Result<Target>;
-    /// Initialize only a missing Binding. Existing bindings ignore the raw input.
-    async fn activate_with_parameters(
-        &self,
-        ctx: &RequestContext,
-        scope: &Scope,
-        expected_generation: Option<&str>,
-        bypass_cache: bool,
-        parameters: Option<&[u8]>,
-    ) -> Result<Target> {
-        if parameters.is_some() {
-            return Err(Error::Unsupported("binding parameters unavailable".into()));
-        }
-        self.activate_with_cache(ctx, scope, expected_generation, bypass_cache)
-            .await
-    }
-    /// Admission-readiness signal: true once this control's own startup work
-    /// (e.g. the first membership discovery read) has completed. This is an
-    /// initialization latch only — later transient failures never flip it
-    /// back, so a shared-dependency outage cannot pull every Gateway
-    /// replica out of load balancing at once; callers retry instead.
-    fn ready(&self) -> bool {
-        true
-    }
-}
 
 pub struct ActivatorClient {
     endpoints: Arc<RwLock<Vec<ActivatorEndpoint>>>,
@@ -208,7 +123,7 @@ impl ActivatorClient {
             next: AtomicUsize::new(0),
         })
     }
-    async fn request<T: Serialize + Sync, R: DeserializeOwned>(
+    pub(crate) async fn request<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         ctx: &RequestContext,
         path: &str,
@@ -303,13 +218,16 @@ impl ActivatorClient {
     }
 }
 
-#[async_trait]
-impl Control for ActivatorClient {
-    async fn retire_golden(&self, ctx: &RequestContext, request: &GoldenRetirement) -> Result<()> {
+impl ActivatorClient {
+    pub async fn retire_golden(
+        &self,
+        ctx: &RequestContext,
+        request: &GoldenRetirement,
+    ) -> Result<()> {
         self.request(ctx, "prewarm/retire", request, true, None)
             .await
     }
-    async fn resolve(
+    pub async fn resolve(
         &self,
         ctx: &RequestContext,
         request: &ResolveRequest,
@@ -323,7 +241,7 @@ impl Control for ActivatorClient {
         )
         .await
     }
-    async fn binding_view(&self, ctx: &RequestContext, scope: &Scope) -> Result<BindingView> {
+    pub async fn binding_view(&self, ctx: &RequestContext, scope: &Scope) -> Result<BindingView> {
         self.request(
             ctx,
             "bindings/view",
@@ -335,87 +253,22 @@ impl Control for ActivatorClient {
         )
         .await
     }
-    async fn update_alias(
+    pub async fn update_alias(
         &self,
         ctx: &RequestContext,
         request: &AliasUpdate,
     ) -> Result<AliasSnapshot> {
         self.request(ctx, "aliases/put", request, true, None).await
     }
-    async fn alias_config(
+    pub async fn alias_config(
         &self,
         ctx: &RequestContext,
         request: &AliasRequest,
     ) -> Result<AliasSnapshot> {
         self.request(ctx, "aliases/get", request, false, None).await
     }
-    async fn publish(
-        &self,
-        ctx: &RequestContext,
-        tenant: &str,
-        template: &adx_agent_core::TemplateDraft,
-    ) -> Result<TemplateVersion> {
-        ActivatorClient::publish(self, ctx, tenant, template).await
-    }
-    async fn template(
-        &self,
-        ctx: &RequestContext,
-        tenant: &str,
-        name: &str,
-        version: &str,
-    ) -> Result<TemplateVersion> {
-        ActivatorClient::template(self, ctx, tenant, name, version).await
-    }
-    async fn binding(&self, ctx: &RequestContext, scope: &Scope) -> Result<AgentBinding> {
-        ActivatorClient::binding(self, ctx, scope).await
-    }
-    async fn list_bindings(
-        &self,
-        ctx: &RequestContext,
-        query: &BindingList,
-    ) -> Result<BindingPage> {
-        ActivatorClient::list_bindings(self, ctx, query).await
-    }
-    async fn delete_binding(&self, ctx: &RequestContext, scope: &Scope) -> Result<()> {
-        ActivatorClient::delete_binding(self, ctx, scope).await
-    }
-    async fn activate(
-        &self,
-        ctx: &RequestContext,
-        scope: &Scope,
-        expected_generation: Option<&str>,
-    ) -> Result<Target> {
-        ActivatorClient::activate(self, ctx, scope, expected_generation).await
-    }
-    async fn activate_with_cache(
-        &self,
-        ctx: &RequestContext,
-        scope: &Scope,
-        expected_generation: Option<&str>,
-        bypass_cache: bool,
-    ) -> Result<Target> {
-        ActivatorClient::activate_with_cache(self, ctx, scope, expected_generation, bypass_cache)
-            .await
-    }
-    async fn activate_with_parameters(
-        &self,
-        ctx: &RequestContext,
-        scope: &Scope,
-        expected_generation: Option<&str>,
-        bypass_cache: bool,
-        parameters: Option<&[u8]>,
-    ) -> Result<Target> {
-        ActivatorClient::activate_with_parameters(
-            self,
-            ctx,
-            scope,
-            expected_generation,
-            bypass_cache,
-            parameters,
-        )
-        .await
-    }
-    fn ready(&self) -> bool {
+    /// Whether the first membership snapshot has been read.
+    pub fn ready(&self) -> bool {
         self.discovery_synced.load(Ordering::Acquire)
     }
 }

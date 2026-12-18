@@ -368,6 +368,9 @@ impl SessionTarget {
     }
     async fn connect(&self, gateway: &Ingress, selected: &(String, u16)) -> Result<IngressStream> {
         let (id, port) = selected;
+        if adx_agent_store::is_pool_environment(id) {
+            return Err(Error::Forbidden);
+        }
         let (tenant, trace, inline) = match self {
             Self::Inline { tenant, trace, .. } => (tenant.as_str(), trace, true),
             Self::Managed { scope, trace, .. } => (scope.tenant.as_str(), trace, false),

@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("ADX_AGENT_CONFIG").map_err(|_| "ADX_AGENT_CONFIG is required")?;
     let agent_config: AgentConfig = serde_json::from_slice(&std::fs::read(agent_path)?)
         .map_err(|_| "invalid Agent configuration")?;
-    let agent_api = Arc::new(AgentApi::new(agent_config).map_err(local_error)?);
+    let agent_api = Arc::new(AgentApi::new(agent_config).await.map_err(local_error)?);
     let extension = Arc::new(AgentExtension::new(agent_api.clone()));
     let mut service =
         IngressService::bind_with_extension(IngressConfig::from_env()?, control, extension)

@@ -101,6 +101,7 @@ impl Reconciliation {
                 return Err(Error::from(error));
             }
         };
+        activator.assign_pool_shards(&BTreeSet::new());
         activator.subscription_ready.store(false, Ordering::Release);
         let task = tokio::spawn(async move {
             let mut changes = Some(changes);
@@ -164,8 +165,13 @@ async fn receive(
 ) -> Result<()> {
     loop {
         let event = subscription.recv().await?;
-        if let MetadataChange::Binding(scope) = &event {
-            activator.invalidate(scope).await;
+        match &event {
+            MetadataChange::Pool(key) => {
+                activator.state.wake_capacity_planner(key.clone());
+                continue;
+            }
+            MetadataChange::Binding(scope) => activator.invalidate(scope).await,
+            MetadataChange::Alias { .. } => {}
         }
         // A lagged reader must drop its cached baseline and recover all owned shards.
         tx.try_send(event)
@@ -329,6 +335,7 @@ async fn run(
     if members.iter().any(|member| member.id == id) {
         plan.assign(id, &members);
     }
+    activator.assign_pool_shards(&plan.owned);
     activator.subscription_ready.store(true, Ordering::Release);
     let mut running = BTreeSet::new();
     let mut jobs: JoinSet<(Scope, Option<Instant>, RebuildBackoff)> = JoinSet::new();
@@ -357,6 +364,7 @@ async fn run(
                     if snapshot != members {
                         members=snapshot;
                         plan.assign(id,&members);
+                        activator.assign_pool_shards(&plan.owned);
                         pending.retain(|scope|plan.owns(scope));
                         tracing::info!(shards=plan.owned.len(),scans=plan.scans.len(),"Binding shard assignment refreshed");
                     }

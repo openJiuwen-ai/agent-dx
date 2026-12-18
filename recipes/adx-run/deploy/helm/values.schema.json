@@ -64,6 +64,10 @@
           "minimum": 0,
           "maximum": 15
         },
+        "shared_pool": {
+          "type": "object",
+          "additionalProperties": false
+        },
         "timeout_seconds": {
           "type": "integer",
           "minimum": 1

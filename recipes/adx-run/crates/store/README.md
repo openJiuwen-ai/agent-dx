@@ -2,6 +2,18 @@
 
 `AgentState` 保存不可变 Template、AliasConfig 和 AgentBinding 元数据；`Repository` 提供原子条件持久化。生产使用 Redis，`test-memory` 仅供显式启用的测试，不作为故障降级存储。
 
+每个排队请求在入口只注册一次本地通知，重试和分页期间共用该通知。每个活跃池由一个本地任务批量续租；准入以 Redis 中的 FIFO 顺序为准。
+
+Run Ingress 使用独立的 AgentState 连接执行共享请求的准入和结算。会话、排队记录、成员并发和收据采用与 Activator 相同的条件事务。Redis 的 `service-waiters` 键空间通知用于唤醒容量计算，Activator 按池合并事件，定期分页复查。每页最多 32 个池，单副本最多并行处理 8 个池，同一池在本副本内串行处理。Run Ingress 订阅 `service-member` 的变更唤醒本地队首，并定期复查队列。
+
+每个 Run Ingress 最多缓存 1024 个池和版本组合的候选分页游标。游标仅用于选择下一页起点，读取成员和提交事务时不持有游标锁。准入冲突后重新读取权威状态，由同一 Redis CAS 校验池、队列、会话、收据和成员版本。
+
+TTL 为 0 的请求成功准入后，Session 进入 `closing` 并撤销同一 Session 的排队请求。最后一个在途请求结算时，Store 原子删除映射与活跃索引并更新成员计数。相同 Session ID 可随新请求 ID 立即重新准入，已结算收据独立保留 24 小时。
+
+共享成员的 Binding 使用 `service-binding`，不进入普通 Binding 的分页、灰度桶或重建扫描。Run 保留 `pool-<UUID>` 和对应的 `adx-pool-<UUID>`，禁止通过普通 Binding 或实例直连绕过共享准入。
+
+故障成员隔离且转发结清后，Store 删除旧会话映射与活跃索引，更新成员计数并解除等待请求的旧成员约束。成员排空进入 `deleting` 时，同一事务归还服务名额。对已发起创建的成员，Activator 复用普通 Binding 的幂等删除流程。明确删除成功或 DELETE 返回 NotFound 后，释放卷和快照关联，再按原成员身份清理记录。删除结果未知时保留记录重试。详见[共享池说明](../../reference.md)。
+
 AgentState 为不可变模板提供最多 1024 条 FIFO 本地缓存，键包括 tenant/name/version；克隆 AgentState 共享该缓存，同键在途加载合并。不存在和错误结果不缓存，模板发布仍执行原权威条件写。AgentBinding 查询始终访问 Repository，不使用模板缓存作为存储故障降级；Activator 自身可缓存已验证的成功激活绑定，见 [Activator](../../activator/README.md#激活缓存)。
 
 AgentBinding scope 包含 tenant、template、template_ref、binding_id。template_ref 是 version 或 alias 的显式引用。首次条件写提交 generation 和 current（真实 version、environment_id），并发创建返回胜出的同一记录。产品 Active/Deleting 不代表 Environment 运行状态。删除在平台确认 Deleted 或明确返回 NotFound 后按 revision 条件清理Binding 及其 parameters，旧 generation 的清理不能影响同名新环境；超时、鉴权失败和未知结果不触发最终清理。
@@ -31,6 +43,16 @@ ADX_AGENT_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
 ```
 
 真实测试仅使用一次性数据库；连接恢复用例会关闭该数据库的普通连接。测试使用独立 namespace，但会留下记录。
+
+### 共享池准入负载测试
+
+在仓库根目录设置 `ADX_AGENT_TEST_REDIS_URL` 指向一次性 Redis，启用 `notify-keyspace-events` 的 `K$g` 事件后执行以下命令。
+
+```sh
+cargo test --manifest-path recipes/adx-run/Cargo.toml --locked -p adx-agent-gateway --lib two_ingresses_admit_distinct_sessions_under_load -- --ignored --nocapture --test-threads=1
+```
+
+测试使用 1000 个 Ready 成员，单成员并发上限为 1。进程内两个 Ingress 交替提交 128 个不同的新 Session，最多同时执行 8 个请求。测试保留全部准入占用，检查 128 个 Session 分别绑定到不同成员。P95 和 P99 从 `prepare_agent_data` 开始计时，到请求取得 `PreparedSession` 为止，包含请求解析、认证和准入，不包含网络传输或业务执行。
 
 ## Activator 注册目录
 

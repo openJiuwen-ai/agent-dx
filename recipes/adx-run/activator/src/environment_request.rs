@@ -48,6 +48,8 @@ pub(crate) fn observation(
         tenant: tenant.into(),
         ready: phase == EnvironmentPhase::Running,
         phase,
+        assignment_generation: None,
+        creation_generation: None,
         runtime_id: None,
         message: None,
     }
@@ -254,14 +256,24 @@ pub(crate) fn scheduling_cancellation(value: &Value) -> Option<EnvironmentError>
     Some(EnvironmentError::SchedulingCancelled(Box::new(failure)))
 }
 
-pub(crate) fn terminal_creation(value: &Value, id: &str, request_id: &str) -> bool {
+pub(crate) fn creation_conflict(
+    value: &Value,
+    id: &str,
+    request_id: &str,
+) -> Option<EnvironmentError> {
     let error = &value["error"];
-    value["message"] == adx_error::CREATE_TERMINAL_MESSAGE
+    if error["retry"] != "never" || error["environmentId"] != id || error["requestId"] != request_id
+    {
+        return None;
+    }
+    if error["code"] == "UNAVAILABLE" && error["outcome"] == "terminal" {
+        // A failed readiness probe can be the only observation of the assignment.
+        return Some(EnvironmentError::CreationFailed);
+    }
+    (value["message"] == adx_error::CREATE_TERMINAL_MESSAGE
         && error["code"] == "CONFLICT"
-        && error["retry"] == "never"
-        && error["outcome"] == "not_started"
-        && error["environmentId"] == id
-        && error["requestId"] == request_id
+        && error["outcome"] == "not_started")
+        .then(|| EnvironmentError::Conflict(adx_error::CREATE_TERMINAL_MESSAGE.into()))
 }
 
 pub(crate) fn created(
@@ -274,7 +286,10 @@ pub(crate) fn created(
             "invalid API Server create response".into(),
         ));
     }
-    Ok(observation(tenant, id, EnvironmentPhase::Running))
+    let mut result = observation(tenant, id, EnvironmentPhase::Running);
+    result.assignment_generation = value["generation"].as_u64().filter(|g| *g > 0);
+    result.creation_generation = value["creationGeneration"].as_u64().filter(|g| *g > 0);
+    Ok(result)
 }
 pub(crate) fn observed(
     tenant: &str,
@@ -305,7 +320,14 @@ pub(crate) fn observed(
             ));
         }
     };
-    Ok(observation(tenant, id, phase))
+    let mut observed = observation(tenant, id, phase);
+    observed.assignment_generation = row["generation"].as_u64().filter(|g| *g > 0);
+    observed.creation_generation = row["creation_generation"].as_u64().filter(|g| *g > 0);
+    observed.runtime_id = row["runtime_id"]
+        .as_str()
+        .filter(|runtime_id| !runtime_id.is_empty())
+        .map(str::to_owned);
+    Ok(observed)
 }
 
 /// Deterministic pause operation identity for a stable tenant/id. The `pause-` prefix
