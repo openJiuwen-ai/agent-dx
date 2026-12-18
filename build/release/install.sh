@@ -112,6 +112,10 @@ fi
 # Apply destination SELinux labels instead of copying labels from extraction.
 cp -aZ "$source_dir"/. "$stage"/
 verify_package "$stage" --install-prefix "$prefix"
+if [[ -d "$stage/bin/runtime" ]]; then
+  chown -R 0:0 "$stage/bin/runtime"
+  chmod -R 0555 "$stage/bin/runtime"
+fi
 
 backup=
 if [[ -e $release ]]; then

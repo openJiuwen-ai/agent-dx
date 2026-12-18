@@ -105,6 +105,7 @@ case "$ADX_BUILD_ARCH" in
   arm64) machine='AArch64' ;;
 esac
 for binary in "$ADX_RELEASE_OUTPUT"/bin/* "$ADX_RELEASE_OUTPUT"/runtime/{adx-execd,adx-init}; do
+  [[ "$binary" == "$ADX_RELEASE_OUTPUT/bin/runtime" ]] && continue
   readelf -h "$binary" | grep -F "$machine"
 done
 for binary in "$ADX_RELEASE_OUTPUT"/runtime/{adx-execd,adx-init}; do

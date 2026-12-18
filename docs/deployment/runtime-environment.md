@@ -18,7 +18,14 @@
 
 对于本地 RootFS，`adxctl` 的完整 YAML 和 profile 配置都可省略整个 `runtime_profile.bootstrap`。上例省略了该字段。若 `package_dir` 的最后一段为 `current`，安装前缀取其父目录，否则取 `package_dir` 本身。加载时不解析软链接。例如 `/srv/adx/current` 和 `/srv/adx` 都默认使用 `/srv/adx/runtime/execd`。profile 的默认根镜像随包目录变化，显式指定的 `rootfs.path` 保持不变。
 
-显式配置优先。自定义目录可指定 `bootstrap: {type: bind, root: /data/runtime/execd, target: /__adx, entrypoint: [/__adx_init/adx-init]}`。无效的显式配置会报错。直接启动服务时仍需提供完整的运行环境配置。
+升级到 `split-v1` 发布包后，`adxctl` 在加载配置时识别两种旧的本地 runsc 默认写法，保留原始 YAML 和环境文件。
+
+- 完整配置或 profile 中，`bootstrap` 和 `rootfs` 指向包内同一份 `runtime/adx-runtime-rootfs.img`，EROFS 挂载到 `/__adx`，入口为 `/__adx/usr/local/bin/adx-execd`。此时改用独立的 init 和 Execd 挂载，忽略指向同一镜像和入口的旧 `jiuwenbox.bootstrap`，包括旧根镜像的摘要。
+- profile 只覆盖 `bootstrap.root`，且它和 `rootfs.path` 指向同一个 `.img` 文件。保留该根镜像路径，改用包内启动程序。多阶段镜像若单独提供 RootFS，需从 `install.sh` 的安装结果复制完整的 `bin/` 和 `manifest.json`。缺少 RootFS 元数据时，这种写法使用 `bin/runtime/` 下的只读挂载目录。
+
+重新启动服务后，新建环境使用新入口。此转换不迁移既有实例或旧布局的快照。
+
+其他显式配置优先。自定义目录可指定 `bootstrap: {type: bind, root: /data/runtime/execd, target: /__adx, entrypoint: [/__adx_init/adx-init]}`。无效的显式配置会报错。直接启动服务时仍需提供完整的运行环境配置。
 
 OCI 配置使用同一个 digest 引用作为默认 rootfs 和自定义镜像的 bootstrap：
 

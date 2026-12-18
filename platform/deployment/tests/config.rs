@@ -1197,6 +1197,99 @@ fn shipped_role_deployment_examples_are_valid() {
 }
 
 #[test]
+fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
+    use adx_core::runtime_profile::{EXECD_ENTRY, INIT_ENTRY};
+    let root = tempfile::tempdir().unwrap();
+    let package = root.path().join("current");
+    let image = package.join("runtime/adx-runtime-rootfs.img");
+    let path = root.path().join("deployment.yaml");
+    let mut config = json!({
+        "schema_version":1, "profile":"node", "package_dir":package,
+        "runtime_profile":{
+            "rootfs":{"type":"local","runtime_class":"runsc","path":image},
+            "bootstrap":{"type":"erofs","root":image,"target":"/__adx","entrypoint":[EXECD_ENTRY]}
+        },
+        "service_overrides":{"adxlet":{"config":{"node_id":"test","jiuwenbox":{
+            "bootstrap":{"image":image,"target":"/__adx","command":[EXECD_ENTRY],"sha256":"a".repeat(64)},
+            "classes":{}
+        }}}}
+    });
+    let load = |config: &serde_json::Value| {
+        std::fs::write(&path, config.to_string()).unwrap();
+        Deployment::load(&path).unwrap()
+    };
+    assert_eq!(
+        load(&config).runtime_profile.unwrap().bootstrap.r#type,
+        "erofs"
+    );
+    std::fs::create_dir_all(package.join("runtime")).unwrap();
+    std::fs::write(
+        package.join("runtime/adx-runtime-rootfs.json"),
+        r#"{"layout":"split-v1"}"#,
+    )
+    .unwrap();
+    let deployment = load(&config);
+    let runtime = deployment.runtime_profile.as_ref().unwrap();
+    assert_eq!(runtime.bootstrap.entrypoint, [INIT_ENTRY]);
+    assert_eq!(
+        runtime.bootstrap.root,
+        root.path().join("runtime/execd").to_str().unwrap()
+    );
+    let node = deployment
+        .services
+        .iter()
+        .find(|s| s.role == Role::Adxlet)
+        .unwrap();
+    assert_eq!(node.config["jiuwenbox"], json!({"classes":{}}));
+
+    config["runtime_profile"]["bootstrap"]["root"] = json!("/custom/bootstrap.img");
+    assert_eq!(
+        load(&config).runtime_profile.unwrap().bootstrap.r#type,
+        "erofs"
+    );
+    config["runtime_profile"]["rootfs"]["path"] = json!("/custom/bootstrap.img");
+    assert_eq!(
+        load(&config).runtime_profile.unwrap().bootstrap.r#type,
+        "erofs"
+    );
+}
+
+#[test]
+fn legacy_root_only_profile_keeps_custom_runtime_image() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("runtime")).unwrap();
+    std::fs::write(
+        root.path().join("runtime/adx-runtime-rootfs.json"),
+        r#"{"layout":"split-v1"}"#,
+    )
+    .unwrap();
+    let path = root.path().join("standalone.yaml");
+    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nruntime_profile:\n  rootfs: {{path: /custom/runtime.img}}\n  bootstrap: {{root: /custom/runtime.img}}\n", root.path().display());
+    std::fs::write(&path, &config).unwrap();
+    let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+    assert_eq!(runtime.rootfs.path, "/custom/runtime.img");
+    assert_eq!(
+        runtime.bootstrap.root,
+        root.path().join("runtime/execd").to_str().unwrap()
+    );
+    // A multi-stage image copies bin/ and manifest.json but supplies its own RootFS.
+    std::fs::remove_file(root.path().join("runtime/adx-runtime-rootfs.json")).unwrap();
+    std::fs::create_dir_all(root.path().join("bin/runtime/init")).unwrap();
+    std::fs::write(root.path().join("bin/runtime/init/adx-init"), "fixture").unwrap();
+    let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+    assert_eq!(
+        runtime.bootstrap.root,
+        root.path().join("bin/runtime/execd").to_str().unwrap()
+    );
+    std::fs::write(
+        &path,
+        config.replace("bootstrap: {root:", "bootstrap: {type: bind, root:"),
+    )
+    .unwrap();
+    assert!(Deployment::load(&path).is_err());
+}
+
+#[test]
 fn bootstrap_defaults_follow_package_layout_and_preserve_overrides() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("deployment.yaml");

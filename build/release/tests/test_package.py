@@ -206,6 +206,12 @@ class PackageTests(unittest.TestCase):
             manifest = pkg.verify(output)
             self.assertTrue(manifest["with_sandboxd"])
             self.assertIn("runtime/adx-init", manifest["files"])
+            digest = manifest["files"]["runtime/adx-execd"]
+            for name, relative in (("adx-init", "init/adx-init"),
+                                   ("adx-execd", f"execd/{digest}/usr/local/bin/adx-execd")):
+                path = "bin/runtime/" + relative
+                self.assertEqual(manifest["files"][path], manifest["files"]["runtime/" + name])
+                self.assertTrue((output / path).samefile(output / "runtime" / name))
             self.assertIn("runtime/adx-bootstrap.img", manifest["files"])
             self.assertNotIn("runtime/adx-split-rootfs.img", manifest["files"])
             self.assertIn("lib/sandboxd_preflight.py", manifest["files"])

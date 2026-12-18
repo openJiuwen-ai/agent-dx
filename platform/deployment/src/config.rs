@@ -495,6 +495,12 @@ impl Deployment {
         let mut value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
         map_string_values(&mut value, expand_environment_string)?;
+        // Preserve the distinction between an inherited profile default and an explicit bind.
+        let root_only = value.get("profile").is_some()
+            && value
+                .pointer("/runtime_profile/bootstrap")
+                .and_then(Value::as_object)
+                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("root"));
         let mut deployment = if value.get("profile").is_some() {
             let profile: ProfileDeployment = serde_json::from_value(value)
                 .map_err(|error| format!("invalid profile configuration: {error}"))?;
@@ -562,8 +568,77 @@ impl Deployment {
                 }
             }
         }
+        deployment.upgrade_packaged_bootstrap(root_only)?;
         deployment.validate()?;
         Ok(deployment)
+    }
+
+    // Old deployments mounted the same EROFS twice. Only a split package can
+    // supply the replacement launcher. Leave independent boot images alone.
+    fn upgrade_packaged_bootstrap(&mut self, root_only: bool) -> Result<()> {
+        use adx_core::runtime_profile::{DEFAULT_IMAGE_PROCESS_CONFIG, EXECD_ENTRY, INIT_ENTRY};
+        let Some(runtime) = &mut self.runtime_profile else {
+            return Ok(());
+        };
+        let boot = &mut runtime.bootstrap;
+        let image = &runtime.rootfs.path;
+        let packaged = boot.r#type == "erofs"
+            && Path::new(image) == self.package_dir.join("runtime/adx-runtime-rootfs.img")
+            && boot.entrypoint == [EXECD_ENTRY];
+        if runtime.rootfs.r#type != "local"
+            || runtime.rootfs.runtime_class != "runsc"
+            || boot.root != *image
+            || boot.target != "/__adx"
+            || boot.image_process_config != DEFAULT_IMAGE_PROCESS_CONFIG
+            || !(packaged || (root_only && image.ends_with(".img")))
+        {
+            return Ok(());
+        }
+        let metadata = self.package_dir.join("runtime/adx-runtime-rootfs.json");
+        let root = match fs::read(metadata) {
+            Ok(bytes) if serde_json::from_slice::<Value>(&bytes)?["layout"] == "split-v1" => {
+                execd_root(&self.package_dir)
+            }
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Some node images copy only bin/ and the manifest from the installation.
+                let bundled = self.package_dir.join("bin/runtime");
+                if !root_only || !bundled.join("init/adx-init").is_file() {
+                    return Ok(());
+                }
+                bundled.join("execd")
+            }
+            Err(error) => return Err(error.into()),
+        };
+        boot.r#type = "bind".into();
+        boot.root = root.display().to_string();
+        boot.entrypoint = vec![INIT_ENTRY.into()];
+
+        // Jiuwenbox now inherits the same bootstrap. The old checksum belongs
+        // to the previous RootFS, so it cannot identify the new Execd.
+        for node in self.services.iter_mut().filter(|s| s.role == Role::Adxlet) {
+            let Some(config) = node
+                .config
+                .get_mut("jiuwenbox")
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            let Some(old) = config.get("bootstrap") else {
+                continue;
+            };
+            if old["image"] == *image
+                && old["target"] == "/__adx"
+                && old["command"] == serde_json::json!([EXECD_ENTRY])
+                && old["sha256"]
+                    .as_str()
+                    .is_some_and(adx_core::checkpoint::is_sha256)
+                && old.as_object().is_some_and(|fields| fields.len() == 4)
+            {
+                config.remove("bootstrap");
+            }
+        }
+        Ok(())
     }
 
     /// Serialize resolved configuration with literal dollar signs preserved on reload.

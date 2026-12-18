@@ -126,7 +126,7 @@ finally:
     environment.kill()
 ```
 
-The packaged Linux rootfs contains no Execd. For local roots, `adxctl` derives the Execd directory from `package_dir` unless you specify `runtime_profile.bootstrap`. Ordinary runsc nodes mount Execd and a separate namespace init read-only for both default and custom roots. The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
+The packaged Linux rootfs contains no Execd. For local roots, `adxctl` derives the Execd directory from `package_dir` unless you specify `runtime_profile.bootstrap`. On upgrade, `adxctl` recognizes the [old shared RootFS bootstrap](docs/deployment/runtime-environment.md) and selects the packaged bind mounts in memory. Ordinary runsc nodes mount Execd and a separate namespace init read-only for both default and custom roots. The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
 
 For runsc bind mounts, shared checkpoint storage (distributed filesystems or S3 with a fixed endpoint) enables Execd history by default. Set `execd_cache_bytes: 0` on adxlet to disable it.
 
