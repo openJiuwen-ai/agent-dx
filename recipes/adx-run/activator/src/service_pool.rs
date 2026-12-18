@@ -217,13 +217,20 @@ impl Activator {
         let Some((binding, member)) = self.state.begin_service_member_delete(member).await? else {
             return Ok(false);
         };
-        if member.creation_attempt.is_some() {
+        if member.creation_attempt.is_some() && !member.stop_confirmed {
             let generation = member.assignment_generation.ok_or_else(|| {
                 Error::OutcomeUnknown("retired member has no confirmed assignment".into())
             })?;
             self.environment
                 .stop(&binding.scope.tenant, &member.environment_id, generation)
                 .await?;
+            if !self
+                .state
+                .confirm_service_member_stopped(&member, generation)
+                .await?
+            {
+                return Ok(true);
+            }
         }
         self.release_environment_associations(&binding, &binding.current)
             .await?;

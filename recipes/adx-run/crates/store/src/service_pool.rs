@@ -36,6 +36,9 @@ pub struct ServiceMember {
     pub fenced: bool,
     #[serde(default)]
     pub assignment_generation: Option<u64>,
+    /// The exact assignment was confirmed stopped before releasing its associations.
+    #[serde(default)]
+    pub stop_confirmed: bool,
     #[serde(default)]
     pub creation_generation: Option<u64>,
     #[serde(default)]
@@ -458,6 +461,39 @@ impl AgentState {
         Err(Error::Conflict("service member deletion contention".into()))
     }
 
+    /// Persist a verified stop before releasing volumes or snapshots.
+    /// Only the first writer continues cleanup in this reconciliation pass.
+    pub async fn confirm_service_member_stopped(
+        &self,
+        saved: &ServiceMember,
+        generation: u64,
+    ) -> Result<bool> {
+        let key = saved.key()?;
+        for _ in 0..limits::CAS_ATTEMPTS {
+            let Some((record, mut member)) = self.load::<ServiceMember>(&key).await? else {
+                return Ok(false);
+            };
+            if member.phase != ServiceMemberPhase::Deleting
+                || member.generation != saved.generation
+                || member.environment_id != saved.environment_id
+                || member.assignment_generation != Some(generation)
+            {
+                return Err(Error::Conflict("service stop assignment changed".into()));
+            }
+            if member.stop_confirmed {
+                return Ok(false);
+            }
+            member.stop_confirmed = true;
+            let tx = Transaction::new(vec![check(&key, &record)], vec![put(&key, &member)?])?;
+            if self.store.commit(&tx).await? {
+                return Ok(true);
+            }
+        }
+        Err(Error::Conflict(
+            "service stop confirmation contention".into(),
+        ))
+    }
+
     /// Drop cleanup metadata. The serving slot was already returned at isolation.
     pub async fn finish_service_member_delete(&self, saved: &ServiceMember) -> Result<()> {
         let key = saved.key()?;
@@ -473,6 +509,11 @@ impl AgentState {
             {
                 return Err(Error::Conflict(
                     "service member deletion identity changed".into(),
+                ));
+            }
+            if member.creation_attempt.is_some() && !member.stop_confirmed {
+                return Err(Error::OutcomeUnknown(
+                    "service member stop unconfirmed".into(),
                 ));
             }
             let mut checks = vec![check(&key, &record)];
@@ -544,6 +585,7 @@ impl AgentState {
             creation_attempt: None,
             fenced: false,
             assignment_generation: None,
+            stop_confirmed: false,
             creation_generation: None,
             drain_started_unix_ms: None,
             phase: ServiceMemberPhase::Starting,
