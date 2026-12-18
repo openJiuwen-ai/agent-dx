@@ -702,7 +702,7 @@ async fn failover_requires_isolation_and_settlement() {
         .unwrap();
     assert!(matches!(
         a.try_admit_service(&next, deadline).await.unwrap(),
-        Admission::WaitingForReplacement
+        Admission::Full { until: 3000 }
     ));
     complete(&a, &one, &first).await;
     a.sweep_service_activity(&member_for(&a, &first).await)
@@ -711,7 +711,7 @@ async fn failover_requires_isolation_and_settlement() {
     assert_eq!(saved_session(&a, &one).await.mapping, first.mapping);
     assert!(matches!(
         a.try_admit_service(&next, deadline).await.unwrap(),
-        Admission::WaitingForReplacement
+        Admission::Full { until: 3000 }
     ));
 
     // The same runtime becoming healthy again preserves affinity.
@@ -722,17 +722,17 @@ async fn failover_requires_isolation_and_settlement() {
     let fresh = request("tenant", "prod", "s", "fresh", None);
     assert!(matches!(
         a.try_admit_service(&fresh, deadline).await.unwrap(),
-        Admission::WaitingForReplacement
+        Admission::Full { until: 3000 }
     ));
     complete(&a, &next, &second).await;
     assert!(a.session(&one.scope).await.unwrap().is_none());
+    let rebound = reserve(&a, &fresh, deadline).await;
+    assert_eq!(rebound.mapping.runtime_id, "runtime2");
     // A request arriving before the next sweep also releases an idle mapping.
     assert_eq!(
         reserve(&a, &idle, deadline).await.mapping.runtime_id,
         "runtime2"
     );
-    let rebound = reserve(&a, &fresh, deadline).await;
-    assert_eq!(rebound.mapping.runtime_id, "runtime2");
     assert!(
         matches!(a.try_admit_service(&one, deadline).await.unwrap(), Admission::Duplicate(r) if r.mapping == first.mapping)
     );

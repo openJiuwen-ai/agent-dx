@@ -369,6 +369,26 @@ impl AgentState {
                 .checked_sub(*count)
                 .ok_or_else(|| Error::Corrupt("service drain count exceeds allocation".into()))?;
             if drain {
+                // Do not race DELETE against a CREATE whose outcome is still unknown.
+                // A confirmed cancellation advances the Binding's attempt number.
+                if !member.fenced
+                    && member.runtime_id.is_none()
+                    && member.assignment_generation.is_none()
+                    && member.creation_generation.is_none()
+                {
+                    if let Some(sent) = member.creation_attempt {
+                        let binding = self.binding(&member.binding).await?.ok_or_else(|| {
+                            Error::Corrupt("service member Binding missing".into())
+                        })?;
+                        if binding
+                            .creation_attempts
+                            .get(&member.environment_id)
+                            .is_none_or(|a| a.number <= sent)
+                        {
+                            return Ok(Some(member));
+                        }
+                    }
+                }
                 if serving <= target && !member.fenced {
                     return Ok(Some(member));
                 }

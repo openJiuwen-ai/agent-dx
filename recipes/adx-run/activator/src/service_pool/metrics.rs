@@ -201,7 +201,7 @@ impl Activator {
         let samples = source.samples(now).await?;
         let history = &*previous;
         let current = &samples;
-        self.visit_pools(None, |pool| async move {
+        self.visit_pools(|pool| async move {
             self.sample_service_alias(&pool, now, current, history)
                 .await
         })

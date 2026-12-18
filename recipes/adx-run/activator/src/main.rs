@@ -99,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.is_empty() {
         return index_command(&settings.activator, &args).await;
     }
+    let _logging_guard = adx_observability::logging::init("activator", false)?;
     if !(1..=300).contains(&settings.shutdown_timeout_seconds) {
         return Err("shutdown_timeout_seconds must be in 1..=300".into());
     }
@@ -216,7 +217,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // immediately after construction; the latch keeps that
                 // immediate start.
                 activator.start_snapshot_preparations();
-                activator.start_service_pools(service_metrics.take());
                 // The Activator itself is now functional, but the member
                 // record stays not-ready until the slot below is set: the
                 // lease heartbeat turns it ready within one poll once this
@@ -279,6 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 *slot = registered;
+                activator.start_service_pools(service_metrics.take());
                 drop(slot);
                 let _ = activator_slot.set(activator);
                 tracing::info!("Activator initialized and registered for selection");
