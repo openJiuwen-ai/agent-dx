@@ -178,6 +178,8 @@ pub enum EnvironmentError {
     Unavailable(String),
     OutcomeUnknown(String),
     SnapshotAdmissionStale,
+    /// The platform returned a non-retryable terminal failure for this exact CREATE.
+    CreationFailed,
     /// Coordinator confirmed cancellation before assignment, not an ambiguous RPC timeout.
     SchedulingCancelled(Box<adx_core::scheduling::SchedulingFailure>),
 }

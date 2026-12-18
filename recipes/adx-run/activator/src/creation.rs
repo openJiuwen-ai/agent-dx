@@ -226,6 +226,12 @@ impl Activator {
                         .await
                         .map(|observed| (observed, pre_phase))
                 }
+                Err(EnvironmentError::CreationFailed) => {
+                    if let Some(member) = member {
+                        self.state.fence_service_member(member).await?;
+                    }
+                    return Err(EnvironmentError::CreationFailed.into());
+                }
                 Err(EnvironmentError::SchedulingCancelled(failure)) => {
                     tracing::debug!(
                         environment_id = %environment.environment_id,
