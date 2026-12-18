@@ -29,8 +29,9 @@ def config_file(base):
     return path
 
 
-def probe_result(role):
-    return {"node_id": "node-" + role.lower(), "file": {"name": "test-file"}, "storage": {}, "directory": {},
+def probe_result(role, owner=None):
+    return {"node_id": "node-" + role.lower(), "file": {"name": "test-file", "sha256": owner},
+            "storage": {}, "directory": {"device": 1, "inode": owner},
             "workspace": {"access_path": "/outlet"}, "services": {}}
 
 
@@ -102,32 +103,66 @@ class TestReinstalledWorkspace(unittest.TestCase):
             controller = Reinstall(config_file(base), base / "evidence")
 
             def probe(phase, role, action, **values):
-                return probe_result(role)
+                return probe_result(role, values.get("owner"))
 
             with patch.object(controller, "probe", side_effect=probe) as probes, patch.object(controller, "command"):
                 controller.run()
             relevant = {"create", "read", "negative", "publish", "remove"}
             checked = [call for call in probes.call_args_list if call.args[2] in relevant]
-            self.assertEqual(len(checked), 9)
+            self.assertEqual(len(checked), 18)
+            sibling = controller.report["sibling"]
+            calls = [(c.args, c.kwargs.get("owner")) for c in probes.call_args_list]
+            deleted = calls.index((("cleanup", "B", "absent"), controller.report["owner"]))
+            self.assertEqual(calls[deleted + 1:], [((phase, role, action), sibling) for phase, role, action in (
+                ("sibling-survived", "A", "read"), ("sibling-survived", "B", "read"),
+                ("sibling-survived", "B", "publish"), ("sibling-survived-write", "A", "read"),
+                ("sibling-cleanup", "A", "remove"), ("sibling-cleanup", "A", "absent"),
+                ("sibling-cleanup", "B", "absent"),
+            )])
             self.assertTrue(all(call.kwargs.get("expected_home") == "node-a" for call in checked))
             for call in probes.call_args_list[:2]:
                 self.assertEqual(call.kwargs["candidate"], controller.config["new"])
             self.assertEqual(controller.report["status"], "PASS")
 
+    def test_target_deletion_damaging_sibling_fails_before_sibling_cleanup(self):
+        def exercise(failed_step):
+            with tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                controller = Reinstall(config_file(base), base / "evidence")
+                seen = []
+
+                def probe(phase, role, action, **values):
+                    seen.append((phase, role, action))
+                    if seen[-1] == failed_step:
+                        self.assertEqual(values["owner"], controller.report["sibling"])
+                        raise ValueError("sibling content inaccessible")
+                    return probe_result(role, values.get("owner"))
+
+                with patch.object(controller, "probe", side_effect=probe), patch.object(controller, "command"):
+                    with self.assertRaisesRegex(ValueError, "sibling content inaccessible"):
+                        controller.run()
+                self.assertIn(("cleanup", "B", "absent"), seen)
+                self.assertNotIn(("sibling-cleanup", "A", "remove"), seen)
+                self.assertEqual(controller.report["status"], "FAILED")
+
+        for step in (("sibling-survived", "B", "read"), ("sibling-survived-write", "A", "read")):
+            with self.subTest(step=step):
+                exercise(step)
+
     def test_controller_retries_only_fresh_peer_placement_with_a_new_owner(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             controller = Reinstall(config_file(base), base / "evidence")
-            first_owner = controller.owner
+            first_owner = controller.report["owner"]
             seen = []
 
             def probe(phase, role, action, **values):
-                seen.append((phase, role, action, controller.owner))
+                seen.append((phase, role, action, values.get("owner", controller.report["owner"])))
                 if (phase, action) == ("old", "create"):
-                    return {"peer_placement": {"owner": controller.owner, "node_id": "node-b", "epoch": 7}}
+                    return {"peer_placement": {"owner": controller.report["owner"], "node_id": "node-b", "epoch": 7}}
                 if action == "peer-location":
                     return {"access_path": "/b/outlet", "native_path": "/b/native"}
-                return probe_result(role)
+                return probe_result(role, values.get("owner"))
 
             with patch.object(controller, "probe", side_effect=probe), patch.object(controller, "command"):
                 controller.run()
@@ -137,10 +172,11 @@ class TestReinstalledWorkspace(unittest.TestCase):
                 ("old", "A", "discard", first_owner),
                 ("old", "B", "absent", first_owner),
             ])
-            self.assertNotEqual(controller.owner, first_owner)
-            self.assertEqual(seen[6], ("placement-2", "A", "create", controller.owner))
-            self.assertEqual({call[3] for call in seen[6:]}, {controller.owner})
-            self.assertEqual(controller.report["owner"], controller.owner)
+            self.assertNotEqual(controller.report["owner"], first_owner)
+            self.assertEqual(seen[6], ("placement-2", "A", "create", controller.report["owner"]))
+            self.assertEqual({call[3] for call in seen[6:] if not call[0].startswith("sibling")},
+                             {controller.report["owner"]})
+            self.assertNotEqual(controller.report["owner"], controller.report["sibling"])
 
     def test_fresh_peer_placement_is_discarded_only_when_safe(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -211,7 +247,7 @@ class TestReinstalledWorkspace(unittest.TestCase):
                 seen.append((phase, role, action))
                 if phase == "new" and action == "identity":
                     raise ValueError("wrong candidate")
-                return probe_result(role)
+                return probe_result(role, values.get("owner"))
 
             with patch.object(run, "probe", side_effect=probe), patch.object(run, "command") as ops:
                 with self.assertRaisesRegex(ValueError, "wrong candidate"):
@@ -265,6 +301,20 @@ class TestReinstalledWorkspace(unittest.TestCase):
                 find_mount.return_value = json.dumps({"filesystems": [mount]})
                 self.assertEqual(reinstall_probe.outlet_identity(root, dict(args, role="B")), mount)
 
+    def test_old_error_shape_is_limited_to_preinstall_discard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            owner = "afstest-" + "1" * 20
+            args = {"role": "B", "owner": owner, "access_path": str(Path(directory) / owner)}
+            url = "http://example.invalid"
+            for legacy, code, body in ((False, 404, {"code": "not_found"}),
+                                       (True, 404, {"code": "unknown"}),
+                                       (True, 404, {"error": "other", "code": "not_found"}),
+                                       (True, 503, {"code": "not_found"})):
+                err = HTTPError(url, code, "", {}, BytesIO(json.dumps(body).encode()))
+                with self.subTest(body=body, code=code, legacy=legacy), \
+                        patch.object(reinstall_probe, "api", side_effect=err), self.assertRaises(HTTPError):
+                    reinstall_probe.confirm_absent(url, dict(args, old_placement=legacy))
+
     def test_cleanup_rejects_a_dangling_outlet_after_meta_404(self):
         with tempfile.TemporaryDirectory() as directory:
             owner = "afstest-" + "1" * 20
@@ -282,7 +332,7 @@ class TestReinstalledWorkspace(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 base = Path(directory)
                 controller = Reinstall(config_file(base), base / "evidence")
-                discarded = controller.owner
+                discarded = controller.report["owner"]
                 native = base / "native" / discarded
                 native.mkdir(parents=True)
                 if residual == "A native path":
@@ -295,9 +345,9 @@ class TestReinstalledWorkspace(unittest.TestCase):
                 active = True
 
                 def probe(phase, role, action, **values):
-                    seen.append((phase, role, action, controller.owner))
-                    if controller.owner != discarded:
-                        return probe_result(role)
+                    seen.append((phase, role, action, values.get("owner", controller.report["owner"])))
+                    if controller.report["owner"] != discarded:
+                        return probe_result(role, values.get("owner"))
                     api_root = f"http://{role.lower()}.invalid"
                     record = {"owner": discarded, "node_id": "node-b", "epoch": 7,
                               "access_path": str(outlets[role])}
@@ -317,7 +367,7 @@ class TestReinstalledWorkspace(unittest.TestCase):
                             return 200, {"owner": discarded}
                         if active:
                             return 200, record
-                        raise HTTPError(url, 404, "missing", {}, BytesIO(b'{"error":"not_found"}'))
+                        raise HTTPError(url, 404, "missing", {}, BytesIO(b'{"code":"not_found"}'))
 
                     args = dict(values, role=role, api=api_root, owner=discarded,
                                 storage={"home_root": str(base / "a-native")})
@@ -328,12 +378,12 @@ class TestReinstalledWorkspace(unittest.TestCase):
                 with patch.object(controller, "probe", side_effect=probe):
                     if residual is None:
                         controller.seed("node-a", "node-b")
-                        self.assertNotEqual(controller.owner, discarded)
+                        self.assertNotEqual(controller.report["owner"], discarded)
                         self.assertEqual(seen[-1][:3], ("placement-2", "A", "create"))
                     else:
                         with self.assertRaisesRegex(ValueError, "paths still present"):
                             controller.seed("node-a", "node-b")
-                        self.assertEqual(controller.owner, discarded)
+                        self.assertEqual(controller.report["owner"], discarded)
 
         for residual in (None, "A outlet", "A native path", "B outlet", "B native path"):
             with self.subTest(residual=residual):
@@ -345,8 +395,8 @@ class TestReinstalledWorkspace(unittest.TestCase):
             controller = Reinstall(config_file(base), base / "evidence")
             timeout = subprocess.TimeoutExpired("down", 900)
 
-            def probe(_phase, role, _action, **_values):
-                return probe_result(role)
+            def probe(_phase, role, _action, **values):
+                return probe_result(role, values.get("owner"))
 
             with patch.object(controller, "probe", side_effect=probe), \
                     patch.object(reinstall.subprocess, "run", side_effect=timeout) as cmd:
@@ -407,7 +457,8 @@ class TestReinstalledWorkspace(unittest.TestCase):
             baseline = {"services": {"afs-node": {"elf": {"class": 2, "byte_order": "little", "machine": 62}}}}
 
             def probe(_phase, role, action, **values):
-                return run_probe(action, dict(values, role=role, api="http://example.invalid", owner=controller.owner))
+                return run_probe(action, dict(values, role=role, api="http://example.invalid",
+                                              owner=controller.report["owner"]))
 
             with patch.object(controller, "probe", side_effect=probe), patch.object(controller, "command") as command, \
                     patch.object(reinstall_probe, "package_identity", return_value=baseline):

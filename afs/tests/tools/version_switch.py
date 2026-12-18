@@ -584,6 +584,16 @@ def selected_cases(requested, *, same_commit=False):
     )
 
 
+def check_required_phases(case_id, phases):
+    if case_id == DFS_IN_PLACE_CASE:
+        missing = [name for name in ("baseline", "upgrade", "rollback") if name not in phases]
+        if missing:
+            raise ValueError(f"{case_id} missing required phases: {', '.join(missing)}")
+        for name in ("baseline", "upgrade", "rollback"):
+            if phases[name]["status"] != "passed":
+                raise ValueError(f"{case_id} phase {name} did not pass")
+
+
 def exercise(config, old_inputs, new_inputs, output, *, selection=DEFAULT_CASES):
     """Run selected scenarios with independent results and cleanup."""
     output.mkdir()
@@ -617,6 +627,7 @@ def exercise(config, old_inputs, new_inputs, output, *, selection=DEFAULT_CASES)
             else:
                 exercise_switch(cluster, old_inputs, new_inputs, old, new, result["phases"])
             if all(phase["status"] == "passed" for phase in result["phases"].values()):
+                check_required_phases(case.id, result["phases"])
                 result["status"] = "passed"
         except (InterruptedError, TimeoutError):
             raise

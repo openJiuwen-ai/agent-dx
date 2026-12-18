@@ -225,7 +225,12 @@ def confirm_absent(url, args):
     try:
         api(url)
     except HTTPError as error:
-        if error.code != 404 or json.load(error).get("error") != "not_found":
+        if error.code != 404:
+            raise
+        body = json.load(error)
+        # Older workspace APIs name the application error "code" during pre-reinstall placement.
+        code = body.get("error", body.get("code") if args.get("old_placement") else None)
+        if code != "not_found":
             raise
     else:
         raise ValueError("workspace still registered after cleanup")
@@ -367,7 +372,7 @@ def run(action, args):
         if any(root.iterdir()):
             raise ValueError("fresh workspace on B contains unexpected entries")
         deletion = delete_workspace(url, record["epoch"], legacy_owner=owner)
-        absence = confirm_absent(url, dict(args, access_path=str(root)))
+        absence = confirm_absent(url, dict(args, access_path=str(root), old_placement=True))
         return {"discarded_placement": record, "deletion": deletion, "absence": absence}
     directory = outlet_identity(root, args)
     if action == "remove":

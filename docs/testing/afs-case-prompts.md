@@ -162,7 +162,7 @@
 | [`dfs.fault.gc_lost_participant`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 隔离一个 GC 参与者，检查 GC 回执和保留安全，任何仍引用对象被删都失败。 |
 | [`dfs.fault.s3_reclaim`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 在隔离 MinIO 写入再删除／覆盖，核对可回收对象真的删除，有引用的正文仍能读。 |
 | [`dfs.fault.bad_replica_reported`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 破坏测试副本，让接收端 CRC 读触发坏副本上报，核对 Meta 的状态记录。 |
-| [`dfs.fault.repair_wiped_node`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 只擦独占测试节点副本状态，触发修复，按内容检查恢复后的原副本目标。 |
+| [`dfs.fault.repair_wiped_node`](../../afs/tests/faults/phase-repair-wipe.sh) | 本地定向 | 从 A 写入并 fsync，记录文件和块的 SHA-256。停 B、清空其状态目录并重启。对每个原块核对 Meta 返回的块 ID、A/B 两端可用的 Ready 持久副本及 B 盘的实际摘要。停 A 后首次从 B 的新挂载读回全部原文件。缺块、状态查不到或正文不符均应失败。 |
 | [`dfs.fault.repair_third_node`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 让旧副本不可用，核对新增第三节点获得完整目标副本。 |
 | [`dfs.fault.bad_replica_never_delivered`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 破坏一个测试副本，从客户端读并验不能收到坏正文，保留错误或正确替代结果。 |
 | [`dfs.fault.posix_rename_append`](https://gitcode.com/openJiuwen/agent-dx/blob/3904266542ab39bf5ca47658296a81932f6f52bd/afs/tests/suites/dfs/test_faults.py#L111) | 本地定向 | 在真实挂载执行 rename 和 append 的 R20 组合，核对最终正文和 POSIX 错误。 |
@@ -214,6 +214,7 @@
 | 用例 ID | 编写测试的短 Prompt | 入口与证据 |
 | --- | --- | --- |
 | `{ownerfs,dfs}.version.upgrade_rollback` | 旧版生成并 `fsync` 独特正文，记录 SHA256、长度、属主和 mode，停写并正常停止 M/A/B 后冻结恢复点。启动新版读旧数据、写新区，再回退到旧快照。验证旧正文原样可读、快照后的写入消失、旧版还能再写。错用当前数据目录必须在恢复判定报红。 | [版本切换](../../afs/tests/tools/version_switch.py)，`afs-component-upgrade-rollback` 定向。[DFS 对照 #142](https://buildkite.com/agent-dx/agent-dx-full-test/builds/142) · [OwnerFs 对照 #143](https://buildkite.com/agent-dx/agent-dx-full-test/builds/143) · [错用当前目录 #121](https://buildkite.com/agent-dx/agent-dx-full-test/builds/121)／[#122](https://buildkite.com/agent-dx/agent-dx-full-test/builds/122) |
+| `dfs.version.in_place_rollback` | 固定新旧制品（如协议 11→12→11），每次停完 M/A/B，沿用原目录升级和回退。回退后从对端读回旧版和新版分别 fsync 的正文，再由旧版写入并跨节点读回。用例 ID 必须与所选专项一致，baseline、upgrade、rollback 三阶段都须通过。保留顶层 passed、只删 rollback，runner 和 Buildkite 包装层都应判失败。 | `ADX_E2E_TARGET_CASE=afs-component-upgrade-rollback`，`AFS_E2E_UPGRADE_CASE=dfs.version.in_place_rollback`。[版本切换](../../afs/tests/tools/version_switch.py) · [包装层](../../build/e2e/kubernetes/afs_upgrade.py) · [历史实跑 #236](https://buildkite.com/agent-dx/agent-dx-full-test/builds/236)；漏阶段反例在本地回放。 |
 | `ownerfs.version.catalog_compatibility` | 选两份可核验制品，旧版创建工作区并跨节点写入和同步。保留原目录升级，验证 Home、epoch、权限和正文。只退二进制时保留配置、状态目录和升级后写入，快照回退时验证恢复点。注入历史目录的删除残留和身份冲突，验残留收尾、有冲突的工作区被隔离且数据原样保留、可用工作区继续服务。 | [catalog 专项](../../afs/tests/tools/README.md#ownerfs-catalog-版本切换) |
 | `ownerfs.version.old_root_command` | 用能产生历史残留的基线删除 workspace，留下一条未确认命令。换新版，用同名 workspace 连续建删三轮并核对 epoch 单调增加。重启新版 Meta 后检查旧命令残留。 | [版本切换](../../afs/tests/tools/version_switch.py) 定向设置 `AFS_E2E_UPGRADE_CASE=ownerfs.version.old_root_command`，[实跑 #110](https://buildkite.com/agent-dx/agent-dx-full-test/builds/110) 仍读到一条旧命令 |
 | `dfs.version.rolling_e2e_preserve` | A 持续作为同一会话写入。M 已切新版、B 离线时，覆盖原 inode 并 `fsync`。新版 B 恢复副本后停 A，B 从新挂载冷读校验。完成滚动，再原地回退且保留已确认写入。 | 隔离测试分支 `test/afs-live-upgrade-e2e-20261122`，[#157](https://buildkite.com/agent-dx/agent-dx-full-test/builds/157) 通过 |
@@ -274,6 +275,7 @@ python3 -B build/e2e/run.py --profile standalone --case afs-sdk \
 
 | 用例或能力 | 编写测试的短 Prompt | 运行范围 |
 | --- | --- | --- |
+| OwnerFs 双节点重装（`ownerfs/reinstall.py`） | 在 Home A 创建两个独立工作区，各写同名、不同正文的文件。执行 down → uninstall → install → up，分别核对各工作区的 Home、A 上的原目录和 B 上的出口，再验对应文件的正文、属主和权限。删除第一个，确认两端出口与 A 的原生路径消失，再从两端读第二个的旧文件，从 B 写新文件、A 读回。串目录、误删或正文不符均应失败。 | 固定新旧制品的两节点 AgentOS 部署，按[重装配置说明](../../build/e2e/afs/README.md)运行 [reinstall.py](../../build/e2e/afs/scripts/ownerfs/reinstall.py)。 |
 | `afs-sdk-restart` | 两种 AFS 模式分别确认后台命令已启动，暂停 Adxlet 期间做同步写读。重启后确认新 PID／会话、相同 backend、下一笔新进展及原数据。 | [Docker 定向](../../build/e2e/afs_specials.py)，固定 Base236 有实跑 |
 | `afs-sdk-pressure` | 固定 4 并发 × 8 写 × 64 KiB，验证对端全量内容、EEXIST 和准确计数。DFS 核对远端读证据，回收所有 Environment。 | 同上，固定 Base236 有实跑 |
 | `afs-component-specials` | 按登记复跑重启、同步进度、副本恢复、失败 close 退役，核对被选中阶段实际执行且正常清理。 | [专项编排](../../build/e2e/afs_specials.py)。组成用例沿用组件 ID |

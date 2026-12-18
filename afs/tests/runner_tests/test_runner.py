@@ -87,6 +87,30 @@ class UpgradeSelectionTests(unittest.TestCase):
 
         self.assertEqual(selected_cases('dfs.version.in_place_rollback'), (('dfs', 'in_place_rollback'),))
 
+    def test_missing_rollback_fails_even_if_all_recorded_phases_pass(self):
+        from unittest.mock import Mock, patch
+
+        from tools import version_switch
+
+        cluster = Mock(roles=(), meta_store_toml='meta_store = "local-file"\n')
+        cluster.cleanup.return_value = {"status": "PASS", "errors": []}
+
+        def omit_rollback(_cluster, _old_dir, _new_dir, _old, _new, phases):
+            phases.update(baseline={"status": "passed"}, upgrade={"status": "passed"})
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(version_switch, "artifact_pair", return_value=({}, {})), \
+                patch.object(version_switch, "validate"), \
+                patch.object(version_switch, "Cluster", return_value=cluster), \
+                patch.object(version_switch, "dfs_in_place_rollback", side_effect=omit_rollback):
+            root = Path(directory)
+            selection = version_switch.selected_cases(version_switch.DFS_IN_PLACE_CASE)
+            cases, cleanup = version_switch.exercise({}, root, root, root / "out", selection=selection)
+        self.assertEqual(cleanup, [])
+        self.assertEqual(cases[0]["status"], "failed")
+        self.assertIn("missing required phases: rollback", cases[0]["error"])
+        cluster.cleanup.assert_called_once()
+
     def test_dfs_in_place_rollback_rejects_meta_exit_before_offline_switch(self):
         from unittest.mock import Mock, call, patch
 

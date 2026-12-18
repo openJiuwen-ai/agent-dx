@@ -23,6 +23,25 @@ def load(name, path):
 
 
 class SpecialContracts(unittest.TestCase):
+    def test_buildkite_upgrade_gate_rejects_incomplete_or_wrong_dfs_receipts(self):
+        gate = load('afs_upgrade_gate', HERE / 'kubernetes/afs_upgrade.py')
+        test_root = HERE.parents[1] / 'afs/tests'
+        with patch.object(sys, 'path', [str(test_root), *sys.path]):
+            runner = load('afs_version_switch_gate', test_root / 'tools/version_switch.py')
+        selection = runner.selected_cases(runner.DFS_IN_PLACE_CASE)
+        phases = {name: {'status': 'passed'} for name in ('baseline', 'upgrade', 'rollback')}
+        good = {'id': runner.DFS_IN_PLACE_CASE, 'status': 'passed', 'phases': phases}
+        gate.validate_upgrade_results(runner, selection, [good], [])
+        for missing in phases:
+            partial_phases = {k: v for k, v in phases.items() if k != missing}
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
+                gate.validate_upgrade_results(runner, selection, [dict(good, phases=partial_phases)], [])
+        for entries, errors in (([dict(good, phases={})], []), ([dict(good, id='dfs.version.upgrade_rollback')], []),
+                                ([dict(good, phases=dict(phases, rollback={'status': 'failed'}))], []),
+                                ([good, good], []), ([], []), ([good], ['mount remains'])):
+            with self.subTest(entries=entries, errors=errors), self.assertRaises(ValueError):
+                gate.validate_upgrade_results(runner, selection, entries, errors)
+
     def test_native_specials_are_explicit_and_do_not_change_full_or_smoke(self):
         driver = load('special_driver', HERE / 'docker_run.py')
         self.assertEqual(driver.selected_checks('standalone', 'afs-component-specials'),
