@@ -305,7 +305,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let rejected = sender.send_request(bypass).await.unwrap();
             assert_eq!(rejected.status(), hyper::StatusCode::FORBIDDEN);
             let _ = http_body_util::BodyExt::collect(rejected.into_body()).await.unwrap();
-            let direct = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:1&sessionId=S2")
+            let direct = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:1").header("X-ADX-Session", "S2")
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
                 .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
             let response = sender.send_request(direct).await.unwrap();
@@ -315,7 +315,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             // Pool traffic, including queue timeout and settlement, survives a control outage.
             offline.send(true).unwrap();
             for protocol in ["http", "ws"] {
-                let mut request = hyper::Request::get(format!("/agent/{protocol}/chat?target=urn:adx:template:chat:prod&sessionId=S1"))
+                let mut request = hyper::Request::get(format!("/agent/{protocol}/chat?target=urn:adx:template:chat:prod")).header("X-ADX-Session", "S1")
                     .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
                     .header("X-Request-Id", format!("waiting-{protocol}")).header("X-ADX-Session-TTL-Seconds", "0");
                 if protocol == "ws" {
@@ -340,7 +340,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 state.complete_service_request(&request, &receipt.admission_id).await.unwrap();
             }
             // No local route: the admitted request must expire without being sent or moving S1.
-            let missing = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:prod&sessionId=S1")
+            let missing = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:prod").header("X-ADX-Session", "S1")
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
                 .header("X-Request-Id", "route-timeout")
                 .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
@@ -399,7 +399,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 let app_request = |id: &str, business_id: &str, value: Option<&'static str>| {
                     let method = if value.is_some() { "POST" } else { "GET" };
                     hyper::Request::builder().method(method)
-                        .uri(format!("/agent/http/state?target=urn:adx:template:chat:prod&sessionId={id}"))
+                        .uri(format!("/agent/http/state?target=urn:adx:template:chat:prod&sessionId={id}")).header("X-ADX-Session", id)
                         .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
                         .header("Authorization", format!("Bearer fixture-{business_id}"))
                         .header("Content-Type", "text/plain")
@@ -433,7 +433,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 let ws_io = connector.connect("localhost".try_into().unwrap(), ws_tcp).await.unwrap();
                 let (mut ws_sender, ws_connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ws_io)).await.unwrap();
                 let ws_client = tokio::spawn(ws_connection.with_upgrades());
-                let ws_request = hyper::Request::get("/agent/ws/echo?target=urn:adx:template:chat:prod&sessionId=S3")
+                let ws_request = hyper::Request::get("/agent/ws/echo?target=urn:adx:template:chat:prod&sessionId=S3").header("X-ADX-Session", "S3")
                     .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user").header("Authorization", "Bearer fixture-S3")
                     .header("Connection", "Upgrade").header("Upgrade", "websocket").header("Sec-WebSocket-Version", "13")
                     .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("X-ADX-Session-TTL-Seconds", "0")

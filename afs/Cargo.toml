@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = ["ownerfs", "dfs", "node-jemalloc", "meta-redis", "meta-etcd"]
-ownerfs = []
+ownerfs = ["dep:http-body"]
 dfs = []
 overlaybd-connector = ["dfs", "dep:io-uring", "dep:libublk"]
 rdma = ["afs-transport/rdma"]
@@ -49,6 +49,7 @@ tokio-stream = { version = "0.1.17", features = ["net"] }
 tonic = { version = "0.14.6", features = ["tls-ring"] }
 prost = "0.14"
 axum = "0.8"
+http-body = { version = "1", optional = true }
 sha2 = "0.10"
 thiserror = "2.0.16"
 libc = "0.2"

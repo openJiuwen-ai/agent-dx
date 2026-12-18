@@ -16,6 +16,7 @@ dependencies = [
  "adx-agent-store",
  "adx-core",
  "adx-error",
+ "adx-observability",
  "async-trait",
  "axum",
  "base64 0.22.1",
