@@ -1,4 +1,7 @@
 //! Generated transport contracts and validated conversions, without services.
+/// Validated conversions between the access-control wire types of
+/// [`control`] and the core schema, and the node-side frame conversion.
+pub mod access_control;
 mod admission;
 mod checkpoint_cleanup;
 pub mod directory;
