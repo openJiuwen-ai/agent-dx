@@ -24,7 +24,7 @@ Agent DX（**Agent Distributed eXecutor**）是 openJiuwen Agent Runtime 的分�
 | 为单个 Agent 服务增加隔离命令、文件、终端和端口操作 | 单机部署 | 一台 Linux 主机、独立托管的 sandboxd、ADX 发布包和 Environment 网络 |
 | 让多个 Agent 服务共享跨机器执行资源 | 按角色多机部署 | 持久化 Redis、一个 Coordinator 部署、一个或多个 Worker 部署和可访问的 Gateway |
 | 以可重复验收方式运行生产形态集群 | Kubernetes | Linux Worker、持久化 Redis、组件证书、Worker 上的 sandboxd 和 ADX Kubernetes E2E 配置 |
-| 暂停、恢复、克隆或接管长时间任务 | 单机或分布式 | 支持 Checkpoint 的运行时，以及本地或 S3 兼容 Checkpoint 存储 |
+| 暂停、恢复、克隆或接管长时间任务 | 单机或分布式 | 支持 Checkpoint 的运行时，以及本地、S3 兼容或 AFS Checkpoint 存储 |
 | 调度加速卡工作负载 | 分布式 | Worker 上报 GPU/NPU 清单，Environment 规格申请匹配设备 |
 
 ## 🧩 Agent DX 在技术栈中的位置
@@ -35,7 +35,7 @@ Agent DX（**Agent Distributed eXecutor**）是 openJiuwen Agent Runtime 的分�
 | Agent DX | 认证、放置、Environment 状态、路由、恢复和可观测 | 在多个节点和执行后端之上提供统一分布式执行契约 |
 | sandboxd | 运行时创建、隔离、网络和 Checkpoint 原语 | 作为每个 Worker 上的外部服务，由 adxlet 的运行时驱动调用 |
 | Runtime 内的 Execd | 命令、文件、终端、端口、活动统计和恢复协作 | Ingress 与 Relay 完成归属和 generation 校验后转发数据请求 |
-| Redis 与对象存储 | 权威集群元数据和可选共享 Checkpoint 制品 | Redis 保存控制状态与服务发现；对象存储支持跨节点访问 Checkpoint |
+| Redis 与共享存储 | 权威集群元数据和可选共享 Checkpoint 制品 | Redis 保存控制状态与服务发现；S3 或 AFS 支持跨节点访问 Checkpoint |
 
 ## 🔄 工作流程
 
@@ -166,7 +166,7 @@ local-only checkpoint 成功表示所属节点的制品可读且恢复点元数�
 - 中心调度与本地优先创建，支持 CPU、内存、磁盘、GPU/NPU 设备、标签、亲和约束和偏好评分。
 - API Key 管理员／租户身份和可配置内部 mTLS。
 - 版本化路由发布与同步本机绑定检查。
-- 节点对账、重启策略、空闲删除、Checkpoint 恢复、本地／S3 兼容存储和引用感知制品清理。
+- 节点对账、重启策略、空闲删除、Checkpoint 恢复、本地／S3／AFS 存储适配器和引用感知制品清理。
 - Prometheus Metrics、OpenTelemetry Trace、结构化日志、滚动、gzip 压缩和外部 Collector 对接。
 - 托管或外置 Redis 的进程部署，以及 Kubernetes 端到端部署配置。
 
