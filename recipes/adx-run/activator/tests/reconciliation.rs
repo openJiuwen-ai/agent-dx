@@ -40,6 +40,7 @@ impl Environment for Platform {
                 ready: true,
                 runtime_id: Some(request.id.clone()),
                 message: None,
+                failure: None,
             })
             .clone())
     }
@@ -341,6 +342,7 @@ async fn failed_candidate_cleanup_retries_without_delaying_other_bindings() {
             ready: false,
             runtime_id: None,
             message: None,
+            failure: None,
         },
     );
     *platform.3.lock().unwrap() = Some(candidate.environment_id.clone());

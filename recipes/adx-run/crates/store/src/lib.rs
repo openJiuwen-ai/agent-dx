@@ -16,6 +16,7 @@ pub use notifications::{MetadataChange, RedisChanges};
 mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
+mod listing;
 #[cfg(feature = "test-memory")]
 mod memory;
 mod prewarm;
@@ -56,6 +57,31 @@ impl Index {
             "binding-bucket:{}:{bucket}",
             adx_agent_core::encode_key(&[tenant, template, alias])
         ))
+    }
+    /// Version-sequence records of one tenant; each record value is the template's latest version.
+    pub fn templates(tenant: &str) -> Result<Self> {
+        adx_agent_core::identifier(tenant, "index scope").map_err(Error::Invalid)?;
+        Ok(Self(format!(
+            "templates:{}",
+            adx_agent_core::encode_key(&[tenant])
+        )))
+    }
+    /// Published version records of one tenant and template.
+    pub fn template_versions(tenant: &str, template: &str) -> Result<Self> {
+        Self::scoped("template-versions", tenant, template)
+    }
+    /// Alias records of one tenant and template.
+    pub fn aliases(tenant: &str, template: &str) -> Result<Self> {
+        Self::scoped("aliases", tenant, template)
+    }
+    fn scoped(name: &str, tenant: &str, template: &str) -> Result<Self> {
+        for value in [tenant, template] {
+            adx_agent_core::identifier(value, "index scope").map_err(Error::Invalid)?;
+        }
+        Ok(Self(format!(
+            "{name}:{}",
+            adx_agent_core::encode_key(&[tenant, template])
+        )))
     }
     pub(crate) fn snapshot_preparations() -> Self {
         Self("pending-snapshot-preparations".into())
@@ -190,13 +216,22 @@ impl Transaction {
                 ));
             }
         }
-        let indexes = puts
+        let mut indexes = Vec::new();
+        for (key, add) in puts
             .iter()
-            .map(|p| (&p.key, true))
+            .map(|put| (&put.key, true))
             .chain(deletes.iter().map(|key| (key, false)))
-            .filter(|(key, _)| key.as_str().starts_with("snapshot-preparation:"))
-            .map(|(key, add)| indexes::Mutation::ordered(Index::snapshot_preparations(), key, add))
-            .collect();
+        {
+            if key.as_str().starts_with("snapshot-preparation:") {
+                indexes.push(indexes::Mutation::ordered(
+                    Index::snapshot_preparations(),
+                    key,
+                    add,
+                ));
+            } else {
+                indexes.extend(indexes::Mutation::listing(key, add)?);
+            }
+        }
         Ok(Self {
             indexes,
             checks,
@@ -285,6 +320,22 @@ pub trait Repository: Send + Sync {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, Record)>>;
+    /// Exclusive lexicographic cursor returning only the keys of at most `limit` index
+    /// members. No record is read. Repositories that can scan an index without its
+    /// records override this; the default reads and discards them.
+    async fn index_page(
+        &self,
+        index: &Index,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .page(index, after, limit)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
+    }
 }
 
 impl From<Error> for adx_agent_core::error::Error {

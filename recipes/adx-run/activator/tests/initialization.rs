@@ -30,6 +30,7 @@ impl Environment for Capture {
             ready: true,
             runtime_id: None,
             message: None,
+            failure: None,
         })
     }
     async fn get(
@@ -202,6 +203,7 @@ async fn digitalmate_uses_cold_start_when_golden_is_disabled() {
             bypass_cache: false,
             parameters: Some(format!("workspace=w-{}", "a".repeat(64)).into_bytes()),
             reuse_subject_binding: true,
+            wait_ready: false,
         },
         service: ServiceSelector {
             protocol: Protocol::Ws,

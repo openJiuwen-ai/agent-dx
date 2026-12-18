@@ -14,6 +14,8 @@ AgentBinding scope 包含 tenant、template、template_ref、binding_id。templa
 
 连接仅执行 PING，不读写 schema 标记，不自动补建索引。存量库切换前必须停写，从 Binding 正文离线重建，见[升级步骤](../../deploy/helm/README.md#存量-binding-索引升级)。
 
+模板、版本和别名列表使用同样的索引机制，各有按 tenant 或 tenant/template 分组的有序集合索引：模板列表的索引成员是 `template-sequence` 记录的键，记录值是该模板的最新版本号；版本列表的索引成员是 `template` 记录的键，版本号取自键；别名列表的索引成员是 `alias` 记录的键。发布模板和写入别名时，索引与记录在同一事务中提交。索引不回填：升级前已发布的模板和已写入的别名没有索引项，在下一次发布或写入后才出现在列表中。`Repository::index_page` 只返回索引中的键而不读取记录，版本列表使用它避免加载模板内容。列表按记录键的字典序排列，版本号因此按字符串排序。别名列表的一页最多包含 `page_size` 条，并且这些别名序列化后的总大小不超过 1 MiB 减 16 KiB，为 Activator 响应的结构和分页 token 留出余量。别名配置较大时，一页返回的条数会少于 `page_size`，`next_page_token` 跟随实际返回的最后一条。每页的第一条总会返回，校验规则限制单个别名最多 100 条规则、每条规则的匹配串最多 4096 字节。
+
 `OutcomeUnknown` 可能已经提交。调用方读取原身份，不能换一个 Environment ID 绕过未知结果。Redis 断线后允许重新连接，不能自动重放结果未知的写入。
 
 ## Redis 配置

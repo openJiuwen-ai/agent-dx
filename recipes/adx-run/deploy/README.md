@@ -18,6 +18,8 @@
 
 访问 `/agent/http` 和 `/agent/ws` 时，在 `Authorization` 中携带业务服务所需的凭据。入口处理平台密钥和路由参数后，将 `Authorization` 和其余查询参数原样传给业务服务。访问模板时使用稳定的绑定 ID。[HTTP 与 WebSocket 接口](../reference.md#统一-httpws-访问)
 
+`/agent/files` 和 `/agent/exec` 按 Binding 读写 Environment 内的文件和执行命令。这两个入口要求部署配置 Execd 访问，即设置 `ADX_ENVIRONMENT_FILES_CONFIG`；调用方的 `Authorization` 不会被转发。[文件与命令访问](../reference.md#文件与命令访问)
+
 ## `adx-run-ingress` 环境变量
 
 `adx-run-ingress` 通过 `IngressConfig::from_env()` 加载共享数据面入口的环境变量，并读取以下配置文件：
@@ -27,12 +29,16 @@
 | `ADX_INGRESS_CONTROL_CONFIG` | `coordinator_routes::ControlConfig` 的 JSON 文件路径，用于同步 Coordinator 路由以及从 API Server 查询元数据和校验凭据。 |
 | `ADX_AGENT_CONFIG` | `AgentConfig` 的 JSON 文件路径，指定一个或多个独立的 `adx-activator` 地址，或使用 Redis 发现。 |
 | `ADX_SSH_CONFIG` | 可选的 `SshConfig` JSON 文件路径，用于启用 Agent 环境的 SSH 终端转发。 |
+| `ADX_ENVIRONMENT_FILES_CONFIG` | 可选。内容为 `{"port", "token_env"}` 的 JSON 文件路径，`token_env` 指向保存 Execd 令牌的环境变量。共享数据面为发往该端口的请求注入令牌。 |
+
+`ADX_ENVIRONMENT_FILES_CONFIG` 中的 `port` 必须等于 `ADX_AGENT_CONFIG` 中的 `execd_http_port`（默认 50090），两者也必须与 Environment 内 Execd 的监听端口一致。不一致时 `adx-run-ingress` 启动失败并报告两个端口。`ADX_ENVIRONMENT_FILES_CONFIG` 中 `token_env` 指向的令牌必须与节点上 Execd 使用的令牌相同，否则 `/agent/files` 和 `/agent/exec` 的请求会收到 Execd 的 401。Helm 部署从 Core 的 `runtime-credentials` Secret 读取 `execd-token`，并为两项配置使用端口 50090。
 
 ### `ADX_AGENT_CONFIG` 示例
 
 ```json
 {
   "timeout_seconds": 120,
+  "execd_http_port": 50090,
   "activator": {
     "urls": ["http://activator-1:18091"],
     "token_env": "ADX_ACTIVATOR_SERVICE_TOKEN",
@@ -40,6 +46,8 @@
   }
 }
 ```
+
+`execd_http_port` 可以省略，默认 50090。没有设置 `ADX_ENVIRONMENT_FILES_CONFIG` 时，能力声明不包含 `agent-files` 和 `agent-exec`，`/agent/files` 和 `/agent/exec` 的请求返回 501。
 
 `adx-activator` 在私有网络上监听 HTTP（`0.0.0.0:18091`）。如果入口和 Activator 之间需要 TLS，可在 Activator 前配置 TLS 反向代理，并设置 `ca_path` 和 `allow_plaintext: false`。
 

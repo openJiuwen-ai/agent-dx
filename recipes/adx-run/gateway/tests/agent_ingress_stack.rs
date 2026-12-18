@@ -114,6 +114,8 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let api = Arc::new(AgentApi {
                 managed: Arc::new(ManagedService::new(control)),
                 request_timeout: timeout,
+                execd_http_port: adx_agent_gateway::agent_api::DEFAULT_EXECD_HTTP_PORT,
+                execd_access: false,
             });
             adx_transport::install_crypto_provider();
             let certificate =
