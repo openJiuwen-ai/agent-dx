@@ -220,7 +220,9 @@ impl OwnerControl for OwnerControlService {
             Status::permission_denied("workspace defaults require authenticated peer")
         })?;
         authenticate_peer(authenticator.as_ref(), &request)?;
-        let (uid, gid) = owner.workspace_defaults();
+        let (uid, gid) = owner
+            .workspace_defaults()
+            .map_err(|err| Status::unavailable(err.to_string()))?;
         Ok(Response::new(
             afs_protocol::node_control::WorkspaceDefaultsReply { uid, gid },
         ))
