@@ -747,11 +747,14 @@ mod tests {
         assert_eq!(released["released_session_id"], "new");
         assert_eq!(released["accepting_allocations"], true);
 
-        // Drain all RoutePublisher frames emitted during the entire takeover and assert env-live was NEVER deleted.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        while let Ok(Some(Ok(frame))) =
-            tokio::time::timeout(Duration::from_millis(30), route_stream.next()).await
-        {
+        let target_revision = session.revision().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, route_stream.next())
+                .await
+                .expect("timed out waiting for the maintenance release revision")
+                .expect("route stream closed before the maintenance release revision")
+                .expect("route stream failed during maintenance takeover");
             assert!(
                 !frame.deleted.iter().any(|id| id == "env-live"),
                 "RoutePublisher must never withdraw env-live during maintenance takeover: {frame:?}"
@@ -764,6 +767,9 @@ mod tests {
                         .any(|route| route.environment_id == "env-live"),
                     "reset frame must retain env-live"
                 );
+            }
+            if frame.revision >= target_revision {
+                break;
             }
         }
         publisher.close_subscriptions();
