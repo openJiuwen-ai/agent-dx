@@ -336,6 +336,7 @@ dependencies = [
  "bao-tree",
  "blake3",
  "clap",
+ "crc-fast",
  "crc32c",
  "etcd-client 0.21.1",
  "fuser",

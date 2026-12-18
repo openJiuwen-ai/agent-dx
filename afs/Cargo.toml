@@ -38,6 +38,7 @@ clap = { version = "4.5.51", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0"
 im = "=15.1.0"
+crc-fast = { version = "=1.10.0", default-features = false, features = ["std"] }
 crc32c = "=0.6.8"
 uuid = { version = "1", features = ["v4"] }
 arc-swap = "=1.9.2"
