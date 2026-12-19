@@ -8,6 +8,7 @@ use adx_core::{
 };
 fn saved() -> StoredSnapshot {
     let request = EnvironmentSpec {
+        access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

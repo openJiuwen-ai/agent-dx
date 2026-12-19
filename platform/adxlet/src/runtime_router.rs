@@ -230,6 +230,15 @@ impl RuntimeDriver for RuntimeRouter {
         }
         Ok(inventory)
     }
+    async fn selective_egress_ready(&self) -> bool {
+        match self.class("runsc") {
+            Ok(driver) => driver.selective_egress_ready().await,
+            Err(_) => false,
+        }
+    }
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        self.owner(id).await?.apply_network(id, spec).await
+    }
     async fn set_network_policy(
         &self,
         id: &str,

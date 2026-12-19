@@ -11,6 +11,7 @@ pub struct Snapshot {
     pub capacity: Observation,
     pub storage_mounts: BTreeMap<String, StorageMount>,
     pub runtime_classes: Vec<String>,
+    pub selective_egress: bool,
 }
 impl Snapshot {
     pub fn new(capacity: Observation) -> Self {
@@ -18,9 +19,19 @@ impl Snapshot {
             capacity,
             storage_mounts: BTreeMap::new(),
             runtime_classes: vec![],
+            selective_egress: false,
         }
     }
     pub fn apply(&self, report: &mut pb::RegisterNodeRequest) {
+        use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
+        if self.selective_egress {
+            report.labels.insert(
+                NODE_INLINE_ACCESS_LABEL.into(),
+                NODE_INLINE_ACCESS_V1.into(),
+            );
+        } else {
+            report.labels.remove(NODE_INLINE_ACCESS_LABEL);
+        }
         report.capacity = Some(self.capacity.capacity.into());
         report.devices = self
             .capacity

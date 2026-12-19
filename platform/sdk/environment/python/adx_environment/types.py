@@ -4,6 +4,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import MappingProxyType
 from enum import Enum
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 
@@ -992,3 +993,221 @@ class CommandInfo:
     @property
     def command_id(self) -> str:
         return self.id
+
+
+_ACCESS_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"})
+_ACCESS_FORBIDDEN_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "keep-alive",
+        "te",
+        "trailer",
+        "proxy-connection",
+        "expect",
+    }
+)
+_ACCESS_HEADER_TOKEN_CHARS = frozenset("!#$%&'*+-.^_`|~")
+_MAX_ACCESS_RULES = 100
+_MAX_ACCESS_HOST_BYTES = 253
+_MAX_ACCESS_PATH_BYTES = 1024
+_MAX_ACCESS_HEADER_NAME_BYTES = 128
+_MAX_ACCESS_HEADER_VALUE_BYTES = 8192
+
+
+def _validate_access_header(name: object, value: object) -> None:
+    if (
+        not isinstance(name, str)
+        or not name
+        or len(name) > _MAX_ACCESS_HEADER_NAME_BYTES
+        or not name.isascii()
+        or not all(c.isalnum() or c in _ACCESS_HEADER_TOKEN_CHARS for c in name)
+    ):
+        raise ValueError("request header name must be a valid HTTP header token")
+    if name.lower() in _ACCESS_FORBIDDEN_HEADERS:
+        raise ValueError(f"request header {name} is a control header and cannot be overridden")
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > _MAX_ACCESS_HEADER_VALUE_BYTES
+        or not value.isascii()
+        or not value.strip(" \t")
+        or any(not (c == "\t" or 0x20 <= ord(c) <= 0x7E) for c in value)
+    ):
+        raise ValueError(
+            f"request header {name} value must be a non-empty printable ASCII string within 8192 bytes"
+        )
+
+
+def _valid_access_host(host: object) -> bool:
+    if (
+        not isinstance(host, str)
+        or not host
+        or len(host) > _MAX_ACCESS_HOST_BYTES
+        or not host.isascii()
+        or host.endswith(".")
+    ):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
+    all_numeric = True
+    for label in host.split("."):
+        if (
+            not label
+            or len(label) > 63
+            or not (label[0].isascii() and label[0].isalnum())
+            or not (label[-1].isascii() and label[-1].isalnum())
+            or not all(c.isascii() and (c.isalnum() or c == "-") for c in label)
+        ):
+            return False
+        if not label.isdigit():
+            all_numeric = False
+    return not ("." in host and all_numeric)
+
+
+def _access_same_headers(left: Mapping[str, str], right: Mapping[str, str]) -> bool:
+    if len(left) != len(right):
+        return False
+    for name, value in left.items():
+        if not any(
+            name.lower() == other.lower() and value == other_value
+            for other, other_value in right.items()
+        ):
+            return False
+    return True
+
+
+def _access_option_overlaps(left: Optional[str], right: Optional[str]) -> bool:
+    return left is None or right is None or left == right
+
+
+@dataclass(frozen=True)
+class Rule:
+    """One inline egress rule matching an HTTP/1.1 request.
+
+    ``set_request_headers`` values are secrets: they are omitted from the
+    object ``repr`` and never included in validation errors.
+    """
+
+    host: str
+    port: int = 80
+    method: Optional[str] = None
+    path_exact: Optional[str] = None
+    set_request_headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        if not _valid_access_host(self.host):
+            raise ValueError("rule host must be an exact domain within 253 ASCII hostname bytes")
+        if isinstance(self.port, bool) or not isinstance(self.port, int) or not 1 <= self.port <= 65535:
+            raise ValueError("rule port must be an integer from 1 through 65535")
+        if self.method is not None and (
+            not isinstance(self.method, str) or self.method not in _ACCESS_METHODS
+        ):
+            raise ValueError("method must be an uppercase HTTP verb")
+        if self.path_exact is not None:
+            if (
+                not isinstance(self.path_exact, str)
+                or not self.path_exact.startswith("/")
+                or len(self.path_exact) > _MAX_ACCESS_PATH_BYTES
+                or not self.path_exact.isascii()
+                or "?" in self.path_exact
+                or any(not (0x21 <= ord(c) <= 0x7E) for c in self.path_exact)
+            ):
+                raise ValueError(
+                    "path_exact must start with /, exclude query strings, and stay within 1024 printable bytes"
+                )
+        headers = self.set_request_headers
+        if not isinstance(headers, Mapping):
+            raise TypeError("set_request_headers must map header names to strings")
+        copied: Dict[str, str] = {}
+        seen: set[str] = set()
+        for name, value in headers.items():
+            _validate_access_header(name, value)
+            lowered = name.lower()
+            if lowered in seen:
+                raise ValueError(f"duplicate request header name {name} (names are case-insensitive)")
+            seen.add(lowered)
+            copied[name] = value
+        object.__setattr__(self, "set_request_headers", MappingProxyType(copied))
+
+    @classmethod
+    def http(
+        cls,
+        host: str,
+        *,
+        port: int = 80,
+        method: Optional[str] = None,
+        path_exact: Optional[str] = None,
+        set_request_headers: Optional[Mapping[str, str]] = None,
+    ) -> "Rule":
+        """Build a rule matching an HTTP/1.1 request to ``host``."""
+        return cls(
+            host=host,
+            port=port,
+            method=method,
+            path_exact=path_exact,
+            set_request_headers={} if set_request_headers is None else set_request_headers,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        match: Dict[str, Any] = {"scheme": "http", "host": self.host, "port": self.port}
+        if self.method is not None:
+            match["method"] = self.method
+        if self.path_exact is not None:
+            match["pathExact"] = self.path_exact
+        result: Dict[str, Any] = {"match": match}
+        if self.set_request_headers:
+            result["setRequestHeaders"] = dict(self.set_request_headers)
+        return result
+
+    def _overlaps(self, other: "Rule") -> bool:
+        return (
+            self.host.lower() == other.host.lower()
+            and self.port == other.port
+            and _access_option_overlaps(self.method, other.method)
+            and _access_option_overlaps(self.path_exact, other.path_exact)
+        )
+
+    def _same_headers(self, other: "Rule") -> bool:
+        return _access_same_headers(self.set_request_headers, other.set_request_headers)
+
+
+@dataclass(frozen=True)
+class Access:
+    """Inline egress access configuration for one Environment.
+
+    Configure exact HTTP targets with Access(rules=[...]). Other targets
+    retain their network policy. Set only non-secret request headers.
+    """
+
+    rules: Sequence[Rule] = field(default_factory=tuple, repr=False)
+
+    def __post_init__(self) -> None:
+        raw = self.rules
+        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+            raise TypeError("rules must be a sequence of Rule objects")
+        rules = tuple(raw)
+        if not all(isinstance(rule, Rule) for rule in rules):
+            raise TypeError("rules must contain only Rule objects")
+        if not rules or len(rules) > _MAX_ACCESS_RULES:
+            raise ValueError("inlinePolicy must carry 1..=100 rules")
+        for index, left in enumerate(rules):
+            for right in rules[index + 1 :]:
+                if left._overlaps(right) and not left._same_headers(right):
+                    raise ValueError(
+                        "rules that can match the same request must set the same request headers"
+                    )
+        object.__setattr__(self, "rules", rules)
+
+    def __repr__(self) -> str:
+        return f"Access(rules={list(self.rules)!r})"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"inlinePolicy": {"rules": [rule.to_dict() for rule in self.rules]}}

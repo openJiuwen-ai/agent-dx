@@ -5,5 +5,6 @@
 pub mod client;
 pub mod common;
 pub mod config;
+pub mod egress_host;
 pub mod ingress;
 pub mod node;

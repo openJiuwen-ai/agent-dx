@@ -135,6 +135,11 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
             Ok(pb::NodeDirectory { epoch: 1, valid_for_millis: 5000, nodes: vec![node] })
         }).chain(futures_util::stream::pending()))))
     }
+    async fn get_capabilities(&self, _: Request<pb::GetCapabilitiesRequest>) -> Result<Response<pb::GetCapabilitiesResponse>, Status> {
+        Ok(Response::new(pb::GetCapabilitiesResponse {
+            capabilities: vec![adx_core::access_control::INLINE_ACCESS_CAPABILITY_V1.into()],
+        }))
+    }
     async fn get_environment(&self, request: Request<pb::GetEnvironmentRequest>) -> Result<Response<pb::GetEnvironmentResponse>, Status> {
         self.0.lookups.fetch_add(1, Ordering::SeqCst);
         let owner = self.0.owners.lock().unwrap().get(&request.get_ref().environment_id).cloned()

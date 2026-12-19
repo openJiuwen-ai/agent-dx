@@ -8,6 +8,7 @@ fn snapshot() -> Snapshot {
         run_policy: None,
         compatibility: None,
         runtime_profile: None,
+        access: None,
         snapshot_id: None,
         id: "source".into(),
         tenant_id: "tenant".into(),

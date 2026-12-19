@@ -620,3 +620,28 @@ class CoreHelmChartTests(unittest.TestCase):
                 f"auth.unauthenticated_tenant={bad}",
             ])
             self.assertNotEqual(res.returncode, 0, bad)
+
+    def _node_deployment(self, docs):
+        core = _by_kind_name(docs)
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(
+            volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+        )
+        deployment = json.loads(core[("ConfigMap", bootstrap)]["data"]["deployment.yaml"])
+        return core, pod, deployment
+
+    def test_node_egress_reaches_adxlet_with_defaults(self):
+        core, pod, deployment = self._node_deployment(
+            _render_core(extra_json=['node.egress={"internal_endpoints":["10.0.0.5:9000"]}'])
+        )
+        self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))
+        egress_config = deployment["services"][0]["config"]["egress"]
+        self.assertEqual(egress_config["endpoint"], "0.0.0.0:19004")
+        self.assertNotIn("sandbox_cidr", egress_config)
+        self.assertIn("10.0.0.5:9000", egress_config["internal_endpoints"])
+        self.assertIn("${ADX_NODE_HOST}:17002", egress_config["internal_endpoints"])
+
+    def test_default_render_has_no_egress_and_no_ca_secret(self):
+        core, pod, deployment = self._node_deployment(_render_core())
+        self.assertNotIn("egress", deployment["services"][0]["config"])
+        self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))

@@ -495,13 +495,14 @@ impl Session {
                         .filter_map(|(id, raw)| {
                             let idle = raw
                                 .as_deref()
-                                .and_then(|v| serde_json::from_slice(v).ok())
-                                .is_some_and(
-                                    |t: adx_core::snapshot_preparation::SnapshotTemplate| {
-                                        t.id.as_bytes() == id
-                                            && snapshot_preparation::idle_template(&t)
-                                    },
-                                );
+                                .and_then(|v| std::str::from_utf8(v).ok())
+                                .and_then(|v| {
+                                    decode::<adx_core::snapshot_preparation::SnapshotTemplate>(v)
+                                        .ok()
+                                })
+                                .is_some_and(|t| {
+                                    t.id.as_bytes() == id && snapshot_preparation::idle_template(&t)
+                                });
                             (!idle).then(|| id.clone())
                         })
                         .collect::<Vec<_>>();

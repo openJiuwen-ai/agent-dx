@@ -667,7 +667,6 @@ impl CreateLocks {
     }
 }
 
-#[cfg(test)]
 #[test]
 fn create_lock_cleanup_preserves_live_identity() {
     let mut locks = CreateLocks::default();
@@ -1670,6 +1669,15 @@ impl CoordinatorRpc {
         _expected_assignment: Option<adx_core::Assignment>,
         request_id: String,
     ) -> std::result::Result<pb::EnvironmentResult, Status> {
+        if raw
+            .access
+            .as_ref()
+            .is_some_and(|a| a.inline_policy.is_none())
+        {
+            return Err(Status::invalid_argument(
+                "access requires a nonempty inlinePolicy",
+            ));
+        }
         // Lock identities before selecting an execution. No scheduler lock is
         // held while another operation, storage, or a remote node is awaited.
         let request_key = serde_json::to_string(&("request", &raw.tenant_id, &request_id))
@@ -1878,6 +1886,20 @@ impl CoordinatorRpc {
         // Resolve replay before normalizing a snapshot request: the source
         // snapshot can already be gone when the same request is retried.
         let spec = cloning::normalize(&session, raw).await.map_err(status)?;
+        spec.validate().map_err(status)?;
+        if missing && spec.access.is_some() {
+            let state = self.0.state.lock().await;
+            if !state.nodes.values().any(|node| {
+                node.node
+                    .labels
+                    .get(adx_core::scheduling::NODE_INLINE_ACCESS_LABEL)
+                    .is_some_and(|value| value == adx_core::scheduling::NODE_INLINE_ACCESS_V1)
+            }) {
+                return Err(Status::failed_precondition(
+                    "no registered node supports inline access configuration",
+                ));
+            }
+        }
         *prepared_spec = Some(spec.clone());
         let (inspection, mut schedule_deadline, prepared_dispatch) =
             if missing && spec.snapshot_id.is_none() && !crate::storage::has_volumes(&spec) {
@@ -2408,6 +2430,22 @@ impl CoordinatorRpc {
 }
 #[tonic::async_trait]
 impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
+    async fn get_capabilities(
+        &self,
+        request: Request<pb::GetCapabilitiesRequest>,
+    ) -> std::result::Result<Response<pb::GetCapabilitiesResponse>, Status> {
+        self.admission()?;
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
+            return Err(Status::permission_denied("API Server required"));
+        }
+        let capabilities = vec![adx_core::access_control::INLINE_ACCESS_CAPABILITY_V1.into()];
+        Ok(Response::new(pb::GetCapabilitiesResponse { capabilities }))
+    }
     async fn retire_dormant(
         &self,
         request: Request<pb::RetireDormantRequest>,

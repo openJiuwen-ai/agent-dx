@@ -41,6 +41,7 @@ adx-process = { path = "../crates/process" }
 adx-transport = { path = "../crates/transport" }
 adx-protocol = { path = "../platform/crates/protocol" }
 adx-discovery = { path = "../platform/crates/discovery" }
+adx-egress = { path = "egress" }
 sha2 = "0.10"
 ring = "0.17"
 hex = "0.4"

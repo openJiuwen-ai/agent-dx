@@ -1019,6 +1019,89 @@ fn termination_message_is_a_bounded_public_text() {
 }
 
 #[test]
+fn create_carries_inline_access_configuration_for_administrators() {
+    let spec = create_spec(
+        json!({
+            "image":"image",
+            "access":{"inlinePolicy":{"rules":[{
+                "match":{
+                    "scheme":"http","host":"reports.example.test","port":80,
+                    "method":"POST","pathExact":"/v1/reports"
+                },
+                "setRequestHeaders":{
+                    "X-Report-Source":"build-agent",
+                    "X-API-Key":"token-123"
+                }
+            }]}}
+        }),
+        &admin(),
+    )
+    .unwrap();
+    let access = spec.access.expect("access configuration");
+    let policy = access.inline_policy.expect("inline policy");
+    assert_eq!(policy.rules.len(), 1);
+    let rule = &policy.rules[0];
+    let matched = rule.r#match.as_ref().expect("match");
+    assert_eq!(matched.scheme, "http");
+    assert_eq!(matched.host, "reports.example.test");
+    assert_eq!(matched.port, Some(80));
+    assert_eq!(matched.method.as_deref(), Some("POST"));
+    assert_eq!(matched.path_exact.as_deref(), Some("/v1/reports"));
+    assert_eq!(
+        rule.set_request_headers
+            .get("X-Report-Source")
+            .map(String::as_str),
+        Some("build-agent")
+    );
+    assert_eq!(
+        rule.set_request_headers
+            .get("X-API-Key")
+            .map(String::as_str),
+        Some("token-123")
+    );
+
+    let empty = create_spec(json!({"image":"image","access":{}}), &admin()).unwrap_err();
+    assert_eq!(empty.code(), tonic::Code::InvalidArgument);
+
+    let unmanaged = create_spec(json!({"image":"image"}), &caller()).unwrap();
+    assert!(unmanaged.access.is_none());
+
+    let denied = create_spec(
+        json!({"image":"image","access":{"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]}}}),
+        &caller(),
+    )
+    .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    let denied_empty = create_spec(json!({"image":"image","access":{}}), &caller()).unwrap_err();
+    assert_eq!(denied_empty.code(), tonic::Code::PermissionDenied);
+
+    for access in [
+        json!({"rules":[{"host":"api.example.com","port":80,"method":"GET"}]}),
+        json!({"inlinePolicy":{"rules":[]}}),
+        json!({"inlinePolicy":null}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","port":0}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","method":"get"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","pathExact":"v1/items"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","pathExact":"/v1?q=1"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","scheme":"https"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"Host":"evil.test"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":""}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"bad\nvalue"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"one","x-api-key":"two"}}]}}),
+        json!({"inlinePolicy":{"rules":[
+            {"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"one"}},
+            {"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"two"}}
+        ]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]},"revision":1}),
+    ] {
+        let error =
+            create_spec(json!({"image":"image","access":access.clone()}), &admin()).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{access}");
+        assert!(!error.message().contains("bad\nvalue"));
+    }
+}
+
+#[test]
 fn termination_evidence_is_retained_verbatim() {
     let body = json!({
         "reason": "WorkspaceQuotaExceeded",

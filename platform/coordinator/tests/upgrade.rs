@@ -550,6 +550,7 @@ async fn migrate_forwards_persisted_disconnect_policy_to_source_pause_rpc() {
 
 fn running_record() -> EnvironmentRecord {
     let spec = EnvironmentSpec {
+        access: None,
         id: "environment".into(),
         tenant_id: "tenant".into(),
         image: String::new(),

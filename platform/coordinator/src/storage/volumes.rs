@@ -459,7 +459,9 @@ fn validate_owner(owner: &str, allow_empty: bool) -> Result<()> {
 }
 
 fn request_digest(spec: &EnvironmentSpec) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(encode(spec)?.as_bytes())))
+    let raw = serde_json::to_string(spec)
+        .map_err(|_| Error::Invalid("control record serialization failed".into()))?;
+    Ok(format!("{:x}", Sha256::digest(raw.as_bytes())))
 }
 
 impl Session {
@@ -1689,4 +1691,48 @@ async fn maintenance_volume_publication_only_queues_overlapping_volumes() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adx_core::access_control::{
+        EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy,
+    };
+
+    fn spec(secret: &str) -> EnvironmentSpec {
+        let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id": "env",
+            "tenant_id": "tenant",
+            "image": "image",
+            "runtime_class": "runc",
+            "priority": 0,
+            "resources": {"cpu_millis": 1, "memory_bytes": 1, "disk_bytes": 0}
+        }))
+        .unwrap();
+        spec.access = Some(EnvironmentAccessConfig {
+            inline_policy: Some(InlinePolicy {
+                rules: vec![EgressRule {
+                    r#match: EgressMatch {
+                        scheme: "http".into(),
+                        host: "api.example.test".into(),
+                        port: 80,
+                        method: None,
+                        path_exact: None,
+                    },
+                    set_request_headers: [("X-API-Key".into(), secret.into())]
+                        .into_iter()
+                        .collect(),
+                }],
+            }),
+        });
+        spec
+    }
+
+    #[test]
+    fn request_digest_is_stable_and_detects_changed_access_headers() {
+        let first = request_digest(&spec("secret-value")).unwrap();
+        assert_eq!(first, request_digest(&spec("secret-value")).unwrap());
+        assert_ne!(first, request_digest(&spec("other-secret")).unwrap());
+    }
 }

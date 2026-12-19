@@ -177,7 +177,7 @@ impl Controller {
                     .abort_unstarted(&self.record, &request.operation_id)
                     .await;
                 if aborted.is_err() {
-                    self.cleanup().await?;
+                    self.cleanup(EgressTeardown::Terminal).await?;
                     self.transition(Event::Fail)?;
                 }
                 self.record
@@ -222,7 +222,7 @@ impl Controller {
                 "Reusable snapshot step failed"
             );
             // Outcome may be unknown: stop the writer before touching its files.
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             self.transition(Event::Fail)?;
             self.sync().await?;
             services.store.discard_staged(&staged).await?;

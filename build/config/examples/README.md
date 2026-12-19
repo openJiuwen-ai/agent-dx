@@ -150,6 +150,23 @@ Adxlet's `env`, with the matching `proxy_socket` at `/opt/adx/run/node/route.soc
 Relay closes data admission during initial startup and resynchronization,
 opening it after the full Adxlet binding sync. See [route publication and local synchronization](../../../docs/testing/route-publication.md).
 
+The Adxlet service configuration may carry an `egress` section, which
+decides whether the node has an Egress data plane. With the embedded Relay
+the section holds the data plane settings themselves (`endpoint`,
+`internal_endpoints`, ...). With `proxy_mode: standalone` it
+holds only the node process's control socket (`control_socket`, omitted to
+default to `egress-control.sock` next to `proxy_socket`); the `relay`
+service takes the data plane settings from its `ADX_EGRESS_*` environment.
+A node without the section cannot start or resume access-managed
+Environments. See
+[Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管).
+
+Only runsc nodes with sandboxd selective delivery and a live transparent
+listener advertise Access. Use sandboxd DNS for HTTP destinations. Node peer
+aliases still apply to ACLs only. Do not store secrets in request headers. See
+[Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管)
+and the [inline access API](../../../gateway/apiserver/docs/environment-lifecycle-api.md#inline-access).
+
 See [process deployment](../../../docs/testing/process-deployment.md) for foreground supervisor commands, managed Redis AOF configuration and explicit stop cleanup. The deployment example requires environment-provided certificates, sandboxd and a configured resource source; it is not a self-contained E2E environment.
 
 For a co-located Ingress, Environment API can set `loopback_http: true` with a literal

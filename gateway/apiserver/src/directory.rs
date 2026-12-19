@@ -48,15 +48,20 @@ impl Directory {
             Some(Instant::now() + Duration::from_millis(frame.valid_for_millis.min(5000)));
         Ok(())
     }
-    pub fn select(&mut self) -> Option<pb::NodeEndpoint> {
+    fn inline_access_capable(node: &NodeEntry) -> bool {
+        node.labels
+            .get(adx_core::scheduling::NODE_INLINE_ACCESS_LABEL)
+            .is_some_and(|value| value == adx_core::scheduling::NODE_INLINE_ACCESS_V1)
+    }
+    fn select_filtered(&mut self, require_inline_access: bool) -> Option<pb::NodeEndpoint> {
         if self.valid_until.is_none_or(|t| Instant::now() >= t) {
             return None;
         }
-        let available = self
-            .nodes
-            .iter()
-            .filter(|node| node.endpoint.accepting_allocations)
-            .count();
+        let eligible = |node: &NodeEntry| {
+            node.endpoint.accepting_allocations
+                && (!require_inline_access || Self::inline_access_capable(node))
+        };
+        let available = self.nodes.iter().filter(|node| eligible(node)).count();
         if available == 0 {
             return None;
         }
@@ -64,21 +69,27 @@ impl Directory {
         let node = self
             .nodes
             .iter()
-            .filter(|node| node.endpoint.accepting_allocations)
+            .filter(|node| eligible(node))
             .nth(self.next)
             .map(|node| node.endpoint.clone());
         self.next += 1;
         node
     }
+    pub fn select(&mut self) -> Option<pb::NodeEndpoint> {
+        self.select_filtered(false)
+    }
     /// Keep hard node placement on its only eligible entry node. The node
     /// still performs authoritative local admission and Coordinator claim;
     /// this only avoids a guaranteed miss and central forwarding hop.
+    /// Access-managed creates only enter nodes that reported the inline
+    /// access capability; otherwise the central Coordinator decides.
     pub fn select_for(&mut self, spec: &pb::EnvironmentSpec) -> Option<pb::NodeEndpoint> {
+        let require_inline_access = spec.access.is_some();
         let Some(scheduling) = spec.scheduling.clone() else {
-            return self.select();
+            return self.select_filtered(require_inline_access);
         };
         let Ok(policy): Result<SchedulingPolicy, _> = scheduling.try_into() else {
-            return self.select();
+            return self.select_filtered(require_inline_access);
         };
         let has_hard_node = !policy.required_node.is_empty()
             || policy
@@ -86,7 +97,7 @@ impl Directory {
                 .iter()
                 .any(|group| group.required && group.target == PlacementTarget::Node);
         if !has_hard_node {
-            return self.select();
+            return self.select_filtered(require_inline_access);
         }
         if self.valid_until.is_none_or(|t| Instant::now() >= t) {
             return None;
@@ -95,6 +106,7 @@ impl Directory {
             .nodes
             .iter()
             .filter(|node| node.endpoint.accepting_allocations)
+            .filter(|node| !require_inline_access || Self::inline_access_capable(node))
             .filter(|node| {
                 policy.matches_node(&node.labels)
                     && policy
@@ -115,7 +127,7 @@ impl Directory {
             })
             .collect::<Vec<_>>();
         if matches.is_empty() {
-            return self.select();
+            return self.select_filtered(require_inline_access);
         }
         self.next %= matches.len();
         let node = matches[self.next].endpoint.clone();

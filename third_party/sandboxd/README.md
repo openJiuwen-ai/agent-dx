@@ -1,18 +1,21 @@
 # sandboxd protocol
 
 - Repository: https://github.com/openJiuwen-ant/sandboxd
-- Pinned `adx-develop` head: `69e38e113025fd88722c758c70da8d9c6ab5015e`
+- Pinned backend bundle: `69e38e113025fd88722c758c70da8d9c6ab5015e`
 - ADX builds this revision without downstream source patches. Rootfs defaults,
   bootstrap mounts and managed-file paths are adapted by the control plane to
   the published sandboxd protocol.
 - Source path: `api/runtime/v1/sandbox-api.proto`
 - License: Apache-2.0; source and license copied verbatim.
 
-The pinned protocol supplies `StartResponse.sandbox_ip` as field 4 and the
-Checkpoint RPC. Unknown Start outcomes converge through periodic inventory
-and physical-ID Delete, including instances that appear after an empty scan. Adxlet generates its sandboxd client from this file.
-Build and E2E inputs must use this same revision, rather than an independently
-maintained control-plane copy of the backend API.
+Adxlet generates its client from the additive protocol pinned in
+`source.json.client_protocol` (2ced639c3d49).
+The top-level revision and files still verify the existing backend bundle.
+That bundle supports ordinary ACLs, not selective delivery. For Access,
+build sandboxd from the client revision, enable network ACLs, and set
+`selective_egress_port` to the Relay listener port. Only runsc reporting
+`selective_egress_v1` can accept Access. Drop the separate client pin when
+the corresponding backend bundles are published.
 
 ## CI binary bundle
 

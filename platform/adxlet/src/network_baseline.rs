@@ -188,7 +188,7 @@ fn valid_peer(peer: &NetworkPeer) -> bool {
         })
 }
 
-fn domain_subset(requested: &str, ceiling: &str) -> bool {
+pub(crate) fn domain_subset(requested: &str, ceiling: &str) -> bool {
     let requested = requested.trim_end_matches('.').to_ascii_lowercase();
     let ceiling = ceiling.trim_end_matches('.').to_ascii_lowercase();
     requested == ceiling

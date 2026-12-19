@@ -120,6 +120,14 @@ time-based eviction. Disk pressure can still evict unreferenced entries.
 
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.
 
+## Egress access control
+
+The opt-in `node.egress` section configures Relay's Linux TPROXY listener
+(default `0.0.0.0:19004`). Configure the same `selective_egress_port` in
+sandboxd and use its DNS proxy for sandbox lookups. See
+[the deployment requirements](../../docs/testing/relay-process-modes.md#egress-数据面的托管).
+Headers are plain configuration. Do not put secrets in these rules.
+
 ## Sandbox ACL and Node Pod egress
 
 `sandbox_network.enabled` controls the sandboxd ACL. The optional `sandbox_network.pod_egress_policy_enabled` controls whether the Core Chart renders `adx-node-control-egress` and `adx-node-public-egress`. If omitted, it follows `sandbox_network.enabled`.
