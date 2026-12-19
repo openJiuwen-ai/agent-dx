@@ -240,14 +240,14 @@ impl Fixture {
     }
 
     async fn with_node_address(address: &str) -> Self {
-        Self::configured(address, None).await
+        Self::configured(address, None, "root").await
     }
 
     async fn with_timeout(timeout_ms: u64) -> Self {
-        Self::configured("http://127.0.0.1:9", Some(timeout_ms)).await
+        Self::configured("http://127.0.0.1:9", Some(timeout_ms), "root").await
     }
 
-    async fn configured(address: &str, timeout_ms: Option<u64>) -> Self {
+    async fn configured(address: &str, timeout_ms: Option<u64>, default_user: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let tls_path = directory.path().join("tls");
         std::fs::create_dir(&tls_path).unwrap();
@@ -423,7 +423,7 @@ impl Fixture {
             fail_lookup: fail_lookup.clone(),
         });
         let data = directory.path().join("ownerfs");
-        config.ownerfs_workspace_default_user = "root".into();
+        config.ownerfs_workspace_default_user = default_user.into();
         let defaults = crate::config::WorkspaceDefaults::from_config(&config);
         let (owner, roots) = bridge::spawn_blocking(move || {
             let disk = Arc::new(LocalFs::open(data).unwrap());
@@ -669,6 +669,33 @@ async fn workspace_http_log_contract() {
     assert_eq!(warning.len(), 1, "{logs}");
     assert!(warning[0].len() <= 600, "{warning:?}");
     assert!(!warning[0].contains("hidden-tail"), "{warning:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_http_rejects_missing_default_user_before_creation_and_on_retry() {
+    let missing = format!("afs-missing-{}", uuid::Uuid::new_v4());
+    let fixture = Fixture::configured("http://127.0.0.1:9", None, &missing).await;
+    // An explicit uid/gid can still prepare an existing workspace.
+    fixture.prepare_workspace("existing").await;
+    for owner in ["new", "existing"] {
+        let (status, error) = fixture
+            .request("POST", "/v1/workspaces", json!({"owner": owner}))
+            .await;
+        // An unready outlet can also return 503 after creating the directory.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert_eq!(error["error"], "owner_node_unavailable");
+        assert!(
+            error["message"].as_str().unwrap().contains(&missing),
+            "{error}"
+        );
+    }
+    let data = fixture.directory.path().join("ownerfs");
+    assert!(!data.join("new").try_exists().unwrap());
+    assert!(data.join("existing").is_dir());
+    let (status, _) = fixture
+        .request("GET", "/v1/workspaces/new", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
