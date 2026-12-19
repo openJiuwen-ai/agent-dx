@@ -1310,27 +1310,26 @@ impl Controller {
             };
         }
         let expected = &cp.recovery_profile;
-        let mut archived = None;
+        // Check identity before fetching a shared archive. All other restores
+        // use the driver's normal measurement and retry semantics.
+        let archived = bind.filter(|b| b.history_compatible(expected));
         let mut tree = None;
-        if let Some(bind) = bind {
+        if let (Some(history), Some(bind)) = (self.services.runtime.execd_history(), archived) {
             if !bind.matches_execd(expected) {
                 return Err(Error::Invalid("Execd capture identity mismatch".into()));
             }
-            // A publication record authorizes a download, not a different executable.
-            if bind.history_compatible(expected) {
-                archived = expected.get(RECOVERY_EXECD_HISTORY);
-                if let Some(history) = self.services.runtime.execd_history() {
-                    tree = Some(
-                        history
-                            .prepare_restore(&self.services, bind, &cp.artifact)
-                            .await?,
-                    );
-                }
-            }
+            tree = Some(
+                history
+                    .prepare_restore(&self.services, bind, &cp.artifact)
+                    .await?,
+            );
         }
         let mut measured = self.recovery_profile(tree).await?;
-        if let Some(root) = archived {
-            measured.insert(RECOVERY_EXECD_HISTORY.into(), root.clone());
+        if archived.is_some() {
+            measured.insert(
+                RECOVERY_EXECD_HISTORY.into(),
+                expected[RECOVERY_EXECD_HISTORY].clone(),
+            );
         }
         if &measured != expected {
             return Err(incompatible());
