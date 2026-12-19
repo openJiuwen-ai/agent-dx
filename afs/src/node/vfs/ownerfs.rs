@@ -5,6 +5,7 @@
 //! Chunk，也不逐写访问 Meta。远端/P2P 后续复用相同文件身份与句柄语义。
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     ffi::{CString, OsStr, OsString},
     fs, io,
@@ -1524,10 +1525,21 @@ impl Backend for OwnerFs {
 
     fn write_with_options(
         &self,
-        _: &RequestContext,
+        ctx: &RequestContext,
         handle: FileHandle,
         offset: u64,
         data: &[u8],
+        options: WriteOptions,
+    ) -> Result<usize> {
+        self.write_payload(ctx, handle, offset, Cow::Borrowed(data), options)
+    }
+
+    fn write_payload(
+        &self,
+        _: &RequestContext,
+        handle: FileHandle,
+        offset: u64,
+        data: Cow<'_, [u8]>,
         options: WriteOptions,
     ) -> Result<usize> {
         self.require_local()?
@@ -4049,7 +4061,7 @@ impl LocalOwnerFs {
         check_remote_file_scope(access, file)?;
         let handle = decode_file_handle(file)?;
         self.check_peer_file_handle(handle, peer_node_id, access, &file.identity)?;
-        self.write_with_options(handle, offset, data, options)
+        self.write_with_options(handle, offset, Cow::Borrowed(data), options)
     }
 
     fn peer_authorize_data_write(
@@ -5036,7 +5048,7 @@ impl LocalOwnerFs {
         &self,
         handle: FileHandle,
         offset: u64,
-        data: &[u8],
+        data: Cow<'_, [u8]>,
         options: WriteOptions,
     ) -> Result<usize> {
         let file = self.open_file_handle(handle)?;
@@ -5056,7 +5068,7 @@ impl LocalOwnerFs {
                     ));
                 }
                 let written = file
-                    .write_at(offset, data)
+                    .write_at(offset, &data)
                     .map_err(|error| file.write_syscall_failure(error, !data.is_empty()))?;
                 if written > 0 {
                     if options.kill_suidgid {
@@ -5079,7 +5091,7 @@ impl LocalOwnerFs {
                 file.check_no_fatal_sync_error()?;
                 let write_result =
                     file.files
-                        .write_with_options(&file.grant, &file.handle, offset, data, options);
+                        .write_payload(&file.grant, &file.handle, offset, data, options);
                 if let Err(error) = &write_result {
                     file.remember_fatal_sync_error(error);
                 }
@@ -9453,6 +9465,7 @@ mod tests {
         fail_fsync_once: AtomicBool,
         fail_lock_session_release: AtomicBool,
         last_write_killpriv: AtomicBool,
+        owned_write_address: AtomicUsize,
         write_delay: Duration,
     }
 
@@ -9474,6 +9487,7 @@ mod tests {
                 fail_fsync_once: AtomicBool::new(false),
                 fail_lock_session_release: AtomicBool::new(false),
                 last_write_killpriv: AtomicBool::new(false),
+                owned_write_address: AtomicUsize::new(0),
                 write_delay,
             }
         }
@@ -9746,6 +9760,21 @@ mod tests {
             data: &[u8],
         ) -> Result<usize> {
             self.write_with_options(grant, file, offset, data, WriteOptions::default())
+        }
+
+        fn write_payload(
+            &self,
+            grant: &RootGrant,
+            file: &files::RemoteFile,
+            offset: u64,
+            data: Cow<'_, [u8]>,
+            options: WriteOptions,
+        ) -> Result<usize> {
+            if let Cow::Owned(body) = &data {
+                self.owned_write_address
+                    .store(body.as_ptr() as usize, Ordering::SeqCst);
+            }
+            self.write_with_options(grant, file, offset, &data, options)
         }
 
         fn write_with_options(
@@ -13295,6 +13324,29 @@ mod tests {
 
         let error = fs.write(&ctx, handle, 0, b"again").unwrap_err();
         assert_eq!(error.code(), afs_error::NODE_OWNER_STALE_HANDLE);
+    }
+
+    #[test]
+    fn remote_owned_write_keeps_the_worker_allocation() {
+        let (_temp, fs, ctx) = fixture();
+        let root_id = root::root_id_from_name(OsStr::new("job-42")).unwrap();
+        let remote = Arc::new(SlowRemoteFiles::new(root_id, Duration::ZERO));
+        let handle = insert_slow_remote_handle(&fs, remote.clone(), 1);
+        let body = vec![17; 1024 * 1024];
+        let address = body.as_ptr() as usize;
+        let written = fs
+            .write_payload(
+                &ctx,
+                handle,
+                0,
+                Cow::Owned(body),
+                WriteOptions { kill_suidgid: true },
+            )
+            .unwrap();
+        assert_eq!(written, 1024 * 1024);
+        assert_eq!(remote.owned_write_address.load(Ordering::SeqCst), address);
+        assert!(remote.last_write_killpriv.load(Ordering::SeqCst));
+        fs.release(&ctx, handle).unwrap();
     }
 
     #[test]
