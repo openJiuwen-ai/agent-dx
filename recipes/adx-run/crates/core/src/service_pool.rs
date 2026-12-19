@@ -67,3 +67,26 @@ pub struct ScaleControl {
     pub pending_creates: Vec<String>,
     pub demand_sequence: u64,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PoolQueryKind {
+    Status,
+    Members {
+        page_size: usize,
+        page_token: Option<String>,
+    },
+    Session {
+        session_id: String,
+    },
+    Receipt {
+        session_id: String,
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolQuery {
+    pub scope: crate::activator::AliasRequest,
+    pub query: PoolQueryKind,
+}

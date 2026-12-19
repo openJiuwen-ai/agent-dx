@@ -280,11 +280,16 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             }
             let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
             let details = format!("{pool_path}/members");
+            let session = format!("{pool_path}/sessions/S1");
+            let receipt = format!("{session}/requests/existing-0");
             for (path, token, expected) in [
                 (pool_path, None, hyper::StatusCode::UNAUTHORIZED),
                 (pool_path, Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
                 (pool_path, Some("Bearer test-user"), hyper::StatusCode::OK),
-                (details.as_str(), Some("Bearer test-user"), hyper::StatusCode::NOT_FOUND),
+                (details.as_str(), Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
+                (details.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
+                (session.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
+                (receipt.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
             ] {
                 let mut request = hyper::Request::get(path).header("Host", "localhost");
                 if let Some(value) = token {
