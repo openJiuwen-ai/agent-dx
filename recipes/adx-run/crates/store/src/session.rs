@@ -234,9 +234,10 @@ impl AgentState {
                         "requested member differs from Session affinity".into(),
                     ));
                 }
-                if !directed
-                    .as_ref()
-                    .is_some_and(|(_, _, m)| m.ready_for_admission())
+                if existing.is_none()
+                    && !directed
+                        .as_ref()
+                        .is_some_and(|(_, _, m)| m.ready_for_admission())
                 {
                     return Err(Error::Unavailable("requested member unavailable".into()));
                 }

@@ -1027,6 +1027,56 @@ async fn stopped_member_is_released_on_waiter_cancellation_or_timeout() {
 }
 
 #[tokio::test]
+async fn directed_request_reuses_existing_session_on_draining_member() {
+    let (state, _) = timed_pool(10_000).await;
+    let first = request("tenant", "prod", "S1", "first", Some(120));
+    let receipt = reserve(&state, &first, 100_000).await;
+    let member = member_for(&state, &receipt).await;
+    state
+        .observe_service_member(&member, ServiceMemberPhase::Draining, Some("runtime"))
+        .await
+        .unwrap();
+    let draining = member_for(&state, &receipt).await;
+    assert_eq!(draining.phase, ServiceMemberPhase::Draining);
+    assert!(draining.draining_ready);
+    let mut directed = request("tenant", "prod", "S1", "directed", Some(120));
+    directed.member_id = Some(draining.binding.binding_id.clone());
+    let directed_receipt = reserve(&state, &directed, 100_000).await;
+    assert_eq!(
+        directed_receipt.mapping.member_id,
+        draining.binding.binding_id
+    );
+    complete(&state, &first, &receipt).await;
+    complete(&state, &directed, &directed_receipt).await;
+}
+
+#[tokio::test]
+async fn directed_request_for_existing_session_waits_when_member_unavailable() {
+    let (state, _) = timed_pool(10_000).await;
+    let first = request("tenant", "prod", "S1", "first", Some(120));
+    let receipt = reserve(&state, &first, 100_000).await;
+    let member = member_for(&state, &receipt).await;
+    state
+        .observe_service_member(&member, ServiceMemberPhase::Draining, Some("runtime"))
+        .await
+        .unwrap();
+    let draining = member_for(&state, &receipt).await;
+    state
+        .observe_service_member(&draining, ServiceMemberPhase::Unknown, Some("runtime"))
+        .await
+        .unwrap();
+    let unavailable = member_for(&state, &receipt).await;
+    assert_eq!(unavailable.phase, ServiceMemberPhase::Draining);
+    assert!(!unavailable.draining_ready);
+    let mut directed = request("tenant", "prod", "S1", "directed", Some(120));
+    directed.member_id = Some(unavailable.binding.binding_id.clone());
+    assert!(matches!(
+        state.try_admit_service(&directed, 100_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+}
+
+#[tokio::test]
 #[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
 async fn full_pool_cutover_and_stopped_waiter_across_redis_clients() {
     for plan_first in [true, false] {

@@ -62,6 +62,7 @@ pub(crate) struct Waiter {
     pub id: String,
     pub owner: String,
     pub pinned: Option<String>,
+    #[serde(default)]
     pub directed: bool,
     pub until: u64,
     pub live_until: u64,
