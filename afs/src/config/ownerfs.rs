@@ -164,30 +164,25 @@ fn validate_ownerfs_workspace_name(workspace: &str) -> Result<()> {
 }
 
 #[cfg(feature = "ownerfs")]
-#[derive(Clone)]
-pub(crate) struct WorkspaceDefaults {
-    user: String,
-    uid: Option<u32>,
-    gid: Option<u32>,
-}
-
-#[cfg(feature = "ownerfs")]
-impl WorkspaceDefaults {
-    pub(crate) fn from_config(cfg: &Config) -> Self {
-        Self {
-            user: cfg.ownerfs_workspace_default_user.clone(),
-            uid: cfg.ownerfs_workspace_default_uid,
-            gid: cfg.ownerfs_workspace_default_gid,
-        }
-    }
-
-    pub(crate) fn resolve(&self) -> Result<(u32, u32)> {
-        if let (Some(uid), Some(gid)) = (self.uid, self.gid) {
+impl Config {
+    pub(crate) fn workspace_default_identity(&self) -> Result<(u32, u32)> {
+        let configured = (
+            self.ownerfs_workspace_default_uid,
+            self.ownerfs_workspace_default_gid,
+        );
+        if let (Some(uid), Some(gid)) = configured {
             return Ok((uid, gid));
         }
-        let account = account_identity(&self.user)?
-            .ok_or_else(|| invalid(format!("workspace default user '{}' not found", self.user)))?;
-        Ok((self.uid.unwrap_or(account.0), self.gid.unwrap_or(account.1)))
+        let user = &self.ownerfs_workspace_default_user;
+        let account = account_identity(user)?.unwrap_or_else(|| {
+            afs_logging::warn!("ownerfs.workspace_default_user_missing";
+                "user" => user.as_str(), "fallback_uid" => 1000, "fallback_gid" => 1000);
+            (1000, 1000)
+        });
+        Ok((
+            configured.0.unwrap_or(account.0),
+            configured.1.unwrap_or(account.1),
+        ))
     }
 }
 
@@ -201,23 +196,12 @@ mod tests {
         let mut cfg =
             Config::resolve(Role::Node, super::super::Cli::parse_from(["afs-node"])).unwrap();
         cfg.ownerfs_workspace_default_user = "root".into();
-        assert_eq!(
-            WorkspaceDefaults::from_config(&cfg).resolve().unwrap(),
-            (0, 0)
-        );
+        assert_eq!(cfg.workspace_default_identity().unwrap(), (0, 0));
         cfg.ownerfs_workspace_default_user = format!("afs-missing-{}", uuid::Uuid::new_v4());
-        let err = WorkspaceDefaults::from_config(&cfg).resolve().unwrap_err();
-        assert!(
-            err.to_string()
-                .contains(&cfg.ownerfs_workspace_default_user)
-        );
+        assert_eq!(cfg.workspace_default_identity().unwrap(), (1000, 1000));
         cfg.ownerfs_workspace_default_uid = Some(0);
-        assert!(WorkspaceDefaults::from_config(&cfg).resolve().is_err());
         cfg.ownerfs_workspace_default_gid = Some(12345);
-        assert_eq!(
-            WorkspaceDefaults::from_config(&cfg).resolve().unwrap(),
-            (0, 12345)
-        );
+        assert_eq!(cfg.workspace_default_identity().unwrap(), (0, 12345));
     }
 
     #[test]

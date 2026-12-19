@@ -263,11 +263,7 @@ pub(super) async fn assemble(
                 cfg.ownerfs_peer_forward_o_direct,
             )
         };
-        let defaults = crate::config::WorkspaceDefaults::from_config(cfg);
-        if cfg.ownerfs_workspace_api.is_some() {
-            defaults.resolve()?;
-        }
-        let owner = Arc::new(owner.with_workspace_defaults(defaults));
+        let owner = Arc::new(owner.with_workspace_defaults(cfg.workspace_default_identity()?));
         outlet_control = Some(super::outlet::OutletControl {
             meta: root_meta,
             peers: peer_connections.clone(),

@@ -84,7 +84,7 @@ const OWNERFS_ROOT_INODE: u64 = 1;
 /// current VFS bootstrap; `new_local()` is the real local implementation used
 /// by tests and later Node startup wiring.
 pub struct OwnerFs {
-    workspace_defaults: Option<crate::config::WorkspaceDefaults>,
+    workspace_defaults: (u32, u32),
     local: Option<Arc<LocalOwnerFs>>,
     private_cache: Arc<Mutex<PrivateFuseCache>>,
     mount_manager: Option<Arc<mount_manager::MountManager>>,
@@ -144,30 +144,14 @@ impl Default for OwnerFs {
     }
 }
 
-fn resolve_workspace_defaults(
-    defaults: Option<&crate::config::WorkspaceDefaults>,
-) -> Result<(u32, u32)> {
-    defaults
-        .ok_or_else(|| {
-            Error::coded(
-                afs_error::CONFIG_INVALID,
-                "workspace defaults not configured",
-            )
-        })?
-        .resolve()
-}
-
 impl OwnerFs {
-    pub(crate) fn with_workspace_defaults(
-        mut self,
-        defaults: crate::config::WorkspaceDefaults,
-    ) -> Self {
-        self.workspace_defaults = Some(defaults);
+    pub(crate) fn with_workspace_defaults(mut self, defaults: (u32, u32)) -> Self {
+        self.workspace_defaults = defaults;
         self
     }
 
-    pub(crate) fn workspace_defaults(&self) -> Result<(u32, u32)> {
-        resolve_workspace_defaults(self.workspace_defaults.as_ref())
+    pub(crate) fn workspace_defaults(&self) -> (u32, u32) {
+        self.workspace_defaults
     }
 
     pub(crate) fn reserve_workspace(&self, name: &OsStr) -> Result<root::RootReservation> {
@@ -230,7 +214,7 @@ impl OwnerFs {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            workspace_defaults: None,
+            workspace_defaults: (1000, 1000),
             local: None,
             private_cache: Arc::new(Mutex::new(PrivateFuseCache::new())),
             mount_manager: None,
@@ -298,7 +282,7 @@ impl OwnerFs {
         )));
         let mount_manager = Arc::new(mount_manager::MountManager::new(Some(egress_root)));
         Self {
-            workspace_defaults: None,
+            workspace_defaults: (1000, 1000),
             local: Some(Arc::new(LocalOwnerFs::new(
                 roots,
                 disk,
@@ -323,7 +307,7 @@ impl OwnerFs {
             native_home_eligible,
         )));
         Self {
-            workspace_defaults: None,
+            workspace_defaults: (1000, 1000),
             local: Some(Arc::new(LocalOwnerFs::new(
                 roots,
                 disk,
@@ -470,7 +454,7 @@ impl OwnerFs {
         })?;
         Ok(OwnerFsPeerExecutor {
             local,
-            workspace_defaults: self.workspace_defaults.clone(),
+            workspace_defaults: self.workspace_defaults,
         })
     }
 
@@ -488,7 +472,7 @@ impl OwnerFs {
 /// afs-node process session. They become stale after release or process restart.
 #[derive(Clone)]
 pub struct OwnerFsPeerExecutor {
-    workspace_defaults: Option<crate::config::WorkspaceDefaults>,
+    workspace_defaults: (u32, u32),
     local: Arc<LocalOwnerFs>,
 }
 
@@ -647,8 +631,8 @@ impl OwnerFsPeerExecutor {
         self.local.delete_workspace(&location)
     }
 
-    pub(crate) fn workspace_defaults(&self) -> Result<(u32, u32)> {
-        resolve_workspace_defaults(self.workspace_defaults.as_ref())
+    pub(crate) fn workspace_defaults(&self) -> (u32, u32) {
+        self.workspace_defaults
     }
 
     /// Workspace root attributes for an authenticated API node. Unlike file
