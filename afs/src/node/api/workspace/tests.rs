@@ -592,7 +592,8 @@ async fn workspace_http_log_contract() {
         .request_with_id("GET", "/v1/workspaces", Value::Null, Some("list-req"))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(response["complete"], true);
+    // 与 list_returns_snapshot_when_node_details_fail 一致：节点详情失败是不完整快照。
+    assert_eq!(response["complete"], false);
     assert_eq!(response["total"], 1);
     assert!(response["items"][0]["node_ip"].is_null());
     assert!(response["items"][0]["uid"].is_null());
@@ -644,7 +645,7 @@ async fn workspace_http_log_contract() {
     );
     let warn = messages("list-req", "WARN");
     assert_eq!(warn.len(), 1, "{logs}");
-    for part in ["home_info", "entry", "meta_unavailable", "complete=true"] {
+    for part in ["home_info", "entry", "meta_unavailable", "complete=false"] {
         assert!(warn[0].contains(part), "{warn:?}");
     }
     assert_eq!(
@@ -1407,15 +1408,20 @@ async fn list_returns_snapshot_when_node_details_fail_or_exhaust_budget() {
                 StatusCode::OK,
                 "delay={delay}, filter={filter}, list={list}"
             );
-            assert_eq!(list["complete"], !filter);
+            // 节点详情超时或失败不是会话丢失：条目标 degraded，整份列表不完整。
+            // 有 IP 过滤时无法判断归属，条目不进入结果，但 complete 仍为 false。
+            assert_eq!(list["complete"], false, "delay={delay}, filter={filter}");
             assert_eq!(list["total"], if filter { 0 } else { 2 });
             if !filter {
                 assert!(
-                    list["items"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|record| record["node_ip"].is_null())
+                    list["items"].as_array().unwrap().iter().all(|record| {
+                        record["node_ip"].is_null()
+                            && record["state"] == "degraded"
+                            && record["uid"].is_null()
+                            && record["gid"].is_null()
+                            && record["mode"].is_null()
+                    }),
+                    "a failed node lookup is an incomplete snapshot, not a dead session: {list}"
                 );
             }
         }
@@ -1464,6 +1470,38 @@ async fn list_returns_snapshot_while_local_home_holds_workspace_lock() {
     }
 }
 
+/// 会话还在，但 gRPC 地址解析不出 host。这不是会话丢失：点查询返回 200
+/// 且 `state=degraded`，属性仍可读；列表同样标 degraded，并且不完整。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lookup_and_list_report_degraded_when_endpoint_has_no_host() {
+    let fixture = Fixture::with_node_address("/no-host").await;
+    fixture.prepare_workspace("alice").await;
+    let (status, record) = fixture
+        .request("GET", "/v1/workspaces/alice", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["state"], "degraded");
+    assert_eq!(record["node_id"], "entry");
+    assert!(record["node_ip"].is_null(), "{record}");
+    assert_eq!(record["mode"], "0700");
+    assert!(record.get("error").is_none(), "{record}");
+
+    let (status, list) = fixture.request("GET", "/v1/workspaces", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["complete"], false);
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["state"], "degraded");
+    assert!(list["items"][0]["node_ip"].is_null());
+    assert_eq!(list["items"][0]["mode"], "0700");
+
+    let (status, filtered) = fixture
+        .request("GET", "/v1/workspaces?node_ip=127.0.0.1", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total"], 0);
+    assert_eq!(filtered["complete"], false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_marks_hostname_ip_filter_as_incomplete() {
     for host in ["localhost", "home.invalid"] {
@@ -1474,6 +1512,7 @@ async fn list_marks_hostname_ip_filter_as_incomplete() {
         assert_eq!(list["total"], 1);
         assert_eq!(list["complete"], true);
         assert_eq!(list["items"][0]["node_ip"], host);
+        assert_eq!(list["items"][0]["state"], "ready");
         for ip in ["127.0.0.1", "127.0.0.2", "::1"] {
             let (status, list) = fixture
                 .request("GET", &format!("/v1/workspaces?node_ip={ip}"), Value::Null)
@@ -1921,6 +1960,139 @@ async fn ip_filtered_list_is_incomplete_when_home_session_expired() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["total"], 0);
     assert_eq!(list["complete"], false);
+}
+
+fn lookup_status_count(api: &WorkspaceApi, status: &str) -> u64 {
+    api.requests.with_label_values(&["lookup", status]).get()
+}
+
+/// Home 会话过期后，点查询必须与调额一样返回 503，不能把登记的 `node_id`
+/// 包装成 `state=ready`。列表仍给出快照，但用 `unavailable` 标出确认的会话丢失。
+/// 无 IP 过滤时这次回答是完整的：Meta 已经说明没有当前会话。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lookup_does_not_report_ready_when_home_has_no_meta_session() {
+    use crate::meta::store::{
+        MetaEntity, MetaRead, MetaTxn, OperationResult, RequestOutcome, StoreOperation,
+        TxnCondition, TxnMutation,
+    };
+    let fixture = Fixture::new().await;
+    let reservation = fixture.prepare_workspace("offline").await;
+    let (status, ready) = fixture
+        .request("GET", "/v1/workspaces/offline", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["node_id"], "entry");
+    assert_eq!(ready["node_ip"], "127.0.0.1");
+    let ready_lookups = lookup_status_count(&fixture.api, "200");
+    assert!(ready_lookups >= 1);
+
+    let state = fixture
+        .store
+        .read(MetaRead::Root {
+            root_id: reservation.id.0,
+        })
+        .await
+        .unwrap();
+    let Some(MetaEntity::Root(mut root)) = state.entity else {
+        panic!("missing root");
+    };
+    let original = root.clone();
+    root.home_node_id = "expired-home".into();
+    fixture
+        .store
+        .register_node_session(
+            RequestKey::new("expired-home", "register-lookup"),
+            NodeSessionLease {
+                node_id: "expired-home".into(),
+                session_id: "old".into(),
+                grpc_addr: "127.0.0.2:1".into(),
+                data_addr: String::new(),
+                rest_addr: String::new(),
+                nfs_addr: "127.0.0.2".into(),
+                ownerfs_enabled: true,
+                storage_devices: Vec::new(),
+                lease_ttl: Duration::from_millis(1),
+            },
+        )
+        .await
+        .unwrap();
+    let mut txn = MetaTxn::new(
+        RequestKey::new("test", "move-home-lookup"),
+        StoreOperation::RecoverRoot,
+    );
+    txn.conditions
+        .push(TxnCondition::RequestAbsent(txn.request.clone()));
+    txn.conditions
+        .push(TxnCondition::EntityEquals(MetaEntity::Root(original)));
+    txn.mutations.push(TxnMutation::Put(MetaEntity::Root(root)));
+    txn.mutations
+        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+            request: txn.request.clone(),
+            operation: txn.operation,
+            result: OperationResult::Empty,
+        }));
+    assert!(matches!(
+        fixture.store.compare_and_commit(txn).await.unwrap(),
+        crate::meta::store::TxnOutcome::Committed { .. }
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let response = fixture
+        .api
+        .clone()
+        .router()
+        .oneshot(
+            Request::get("/v1/workspaces/offline")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[RETRY_AFTER], "1");
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["error"], "owner_node_unavailable");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Home has no current Meta session")),
+        "{body}"
+    );
+    assert!(body.get("state").is_none(), "{body}");
+    assert!(body.get("node_id").is_none(), "{body}");
+    assert!(body.get("node_ip").is_none(), "{body}");
+    assert_eq!(lookup_status_count(&fixture.api, "200"), ready_lookups);
+    assert!(lookup_status_count(&fixture.api, "503") >= 1);
+
+    let (status, list) = fixture.request("GET", "/v1/workspaces", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["owner"] == "offline")
+        .unwrap();
+    assert_eq!(item["node_id"], "expired-home");
+    assert!(item["node_ip"].is_null());
+    assert_eq!(item["state"], "unavailable");
+    assert_eq!(list["complete"], true);
+
+    // 会话仍在时，属性读失败只留空 uid/gid/mode，不把活着的 Home 报成无会话。
+    let live = Fixture::new().await;
+    live.prepare_workspace("stat-failed").await;
+    std::fs::remove_dir(live.directory.path().join("ownerfs/stat-failed")).unwrap();
+    let (status, record) = live
+        .request("GET", "/v1/workspaces/stat-failed", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["state"], "ready");
+    assert_eq!(record["node_id"], "entry");
+    assert_eq!(record["node_ip"], "127.0.0.1");
+    assert!(record["uid"].is_null(), "{record}");
+    assert!(record["gid"].is_null(), "{record}");
+    assert!(record["mode"].is_null(), "{record}");
 }
 
 /// 配额 API（7.2/7.3/7.5，配额未启用的 Home）：`quota_limit_bytes=0`
