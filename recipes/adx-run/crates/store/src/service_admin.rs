@@ -29,18 +29,20 @@ impl AgentState {
             in_flight += u64::from(member.running_requests);
         }
         let (unbound, pinned) = self.waiting_counts(&pool).await?;
-        let version = &pool.version;
-        let ready = states
-            .get(version)
-            .and_then(|counts| counts.get(&ServiceMemberPhase::Ready))
-            .copied()
-            .unwrap_or_default();
-        let missing = json!({(version):pool.target.saturating_sub(ready)});
-        // Keep versioned status at the HTTP boundary only.
-        let mut status = json!(&pool);
-        status["target_by_version"] = json!({(version):pool.target});
+        let missing: BTreeMap<_, _> = pool
+            .target_by_version
+            .iter()
+            .map(|(version, target)| {
+                let ready = states
+                    .get(version)
+                    .and_then(|counts| counts.get(&ServiceMemberPhase::Ready))
+                    .copied()
+                    .unwrap_or(0);
+                (version, target.saturating_sub(ready))
+            })
+            .collect();
         Ok(Some(
-            json!({ "pool": status, "committed_slots": pool.committed_slots(), "serving_members": serving, "cleanup_pending":cleanup, "states": states,
+            json!({ "pool": pool, "committed_slots": pool.committed_slots(), "serving_members": serving, "cleanup_pending":cleanup, "states": states,
                     "ready_shortfall": missing, "sessions": sessions, "in_flight": in_flight, "waiting_sessions":unbound,"pinned_waiters":pinned }),
         ))
     }

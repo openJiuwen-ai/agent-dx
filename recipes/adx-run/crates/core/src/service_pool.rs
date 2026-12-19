@@ -1,7 +1,7 @@
 //! Shared service capacity configuration owned by one template alias.
 use crate::{alias::VersionWeight, ValidationResult};
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU32;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,25 +14,76 @@ pub struct ServicePoolPolicy {
 }
 
 impl ServicePoolPolicy {
-    pub fn active_version(versions: &[VersionWeight]) -> Result<&str, String> {
-        let mut active = versions.iter().filter(|entry| entry.weight > 0);
-        match (active.next(), active.next()) {
-            (Some(version), None) => Ok(&version.version),
-            _ => Err("shared service requires exactly one positive-weight version".into()),
+    pub fn floor(&self, versions: &[VersionWeight]) -> Result<u32, String> {
+        if !versions.iter().any(|entry| entry.weight != 0) {
+            return Err("a shared alias requires an active version".into());
         }
+        if self.max_replicas == 0 {
+            return Err("service_pool.max_replicas must be positive".into());
+        }
+        let floor = self.reserved_replicas;
+        if floor > self.max_replicas {
+            return Err("service pool floor exceeds max_replicas".into());
+        }
+        Ok(floor)
     }
 
+    /// Validate weighted capacity and the forwarding limit.
     pub fn validate(&self, versions: &[VersionWeight]) -> ValidationResult {
-        Self::active_version(versions)?;
-        if self.max_replicas == 0 || self.reserved_replicas > self.max_replicas {
-            return Err(
-                "service pool requires a positive maximum covering reserved replicas".into(),
-            );
-        }
+        self.floor(versions)?;
         if self.target_concurrency == 0 {
             return Err("service_pool.target_concurrency must be positive".into());
         }
+        if self.reserved_replicas == self.max_replicas
+            && self
+                .weighted_targets(versions, self.reserved_replicas)?
+                .values()
+                .any(|n| *n == 0)
+        {
+            return Err("service_pool.max_replicas leaves no room for a positive version without a reservation".into());
+        }
         Ok(())
+    }
+
+    /// Largest remainder allocation with numeric version order as the tie breaker.
+    pub fn weighted_targets(
+        &self,
+        versions: &[VersionWeight],
+        total: u32,
+    ) -> Result<BTreeMap<String, u32>, String> {
+        let floor = self.floor(versions)?;
+        if !(floor..=self.max_replicas).contains(&total) {
+            return Err("service pool target is outside its capacity bounds".into());
+        }
+        let positive: Vec<_> = versions.iter().filter(|entry| entry.weight > 0).collect();
+
+        let weight = positive
+            .iter()
+            .try_fold(0_u64, |sum, entry| sum.checked_add(entry.weight))
+            .ok_or("alias weight sum overflow")? as u128;
+        let mut allocated = 0;
+        let mut targets = Vec::with_capacity(positive.len());
+        for entry in positive {
+            let numerator = u128::from(total) * u128::from(entry.weight);
+            let share =
+                u32::try_from(numerator / weight).map_err(|_| "replica allocation overflow")?;
+            allocated += share;
+            targets.push((entry.version.clone(), share, numerator % weight));
+        }
+        targets.sort_by(|(left, _, a), (right, _, b)| {
+            b.cmp(a)
+                .then_with(|| left.len().cmp(&right.len()))
+                .then_with(|| left.cmp(right))
+        });
+        let unallocated =
+            usize::try_from(total - allocated).map_err(|_| "replica allocation overflow")?;
+        for target in targets.iter_mut().take(unallocated) {
+            target.1 += 1;
+        }
+        Ok(targets
+            .into_iter()
+            .map(|(version, target, _)| (version, target))
+            .collect())
     }
 
     pub fn admission_wait_ms(&self) -> u32 {
@@ -62,8 +113,31 @@ impl Capacity {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ScaleControl {
-    pub capacity: Capacity,
+    pub capacity: BTreeMap<String, Capacity>,
     /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
-    pub pending_creates: Vec<String>,
+    pub pending_creates: BTreeMap<String, Vec<String>>,
     pub demand_sequence: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PoolQueryKind {
+    Status,
+    Members {
+        page_size: usize,
+        page_token: Option<String>,
+    },
+    Session {
+        session_id: String,
+    },
+    Receipt {
+        session_id: String,
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolQuery {
+    pub scope: crate::activator::AliasRequest,
+    pub query: PoolQueryKind,
 }

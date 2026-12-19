@@ -224,7 +224,7 @@ impl AgentState {
             };
             let version = match existing {
                 Some(s) => s.mapping.version.as_str(),
-                None => pool.version.as_str(),
+                None => pool.config.select(&scope.session).map_err(Error::Invalid)?,
             }
             .to_owned();
             let template = self
@@ -239,15 +239,20 @@ impl AgentState {
                 return Ok(Admission::DeadlineElapsed { until: deadline });
             }
             let earlier = queue.earlier(request);
+            let competes = |w: &crate::waiting::Waiter| {
+                pool.config.select(&w.session).is_ok_and(|v| v == version)
+            };
             let available = if let Some((k, row, m)) = directed {
-                let accepts_new = m.ready_for_admission() && pool.version == version;
+                let accepts_new =
+                    m.ready_for_admission() && pool.target_by_version.contains_key(&version);
                 let blocked = earlier.iter().any(|w| match w.pinned.as_deref() {
                     Some(id) => id == m.binding.binding_id,
-                    None => accepts_new,
+                    None => accepts_new && competes(w),
                 });
                 (!blocked && m.running_requests < pool.policy.target_concurrency)
                     .then_some((k, row, m))
-            } else if pinned.is_some() || earlier.iter().any(|w| w.pinned.is_none()) {
+            } else if pinned.is_some() || earlier.iter().any(|w| w.pinned.is_none() && competes(w))
+            {
                 // An unavailable member keeps its waiters pinned until the mapping is released.
                 None
             } else {
@@ -412,7 +417,12 @@ impl AgentState {
         let limit = pool.policy.target_concurrency;
         let blocked: std::collections::BTreeSet<_> =
             earlier.iter().filter_map(|w| w.pinned.as_deref()).collect();
-        let total = pool.allocated();
+        let total = pool
+            .allocated_by_version
+            .values()
+            .copied()
+            .map(u64::from)
+            .sum::<u64>();
         // A page can contain only retired members even when max_replicas is small.
         let start = self
             .candidate_cursors
