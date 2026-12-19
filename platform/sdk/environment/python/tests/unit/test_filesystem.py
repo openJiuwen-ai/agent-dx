@@ -1,4 +1,6 @@
+import io
 import os
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import MagicMock
@@ -6,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from adx_environment._transport import EnvironmentHTTPError
-from adx_environment.filesystem import Filesystem
+from adx_environment.filesystem import Filesystem, _safe_extract_tar
 
 
 class _Client:
@@ -270,3 +272,44 @@ def test_native_search_does_not_hide_runtime_errors():
     )
     with pytest.raises(EnvironmentHTTPError, match="max_results"):
         Filesystem(client, "env").search("/tree")
+
+
+def _single_member_tar(info):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        tar.addfile(info)
+    buffer.seek(0)
+    return tarfile.open(fileobj=buffer)
+
+
+def test_safe_extract_tar_rejects_hardlink_escape():
+    with tempfile.TemporaryDirectory() as root:
+        outside = os.path.join(root, "host-secret.txt")
+        with open(outside, "w", encoding="utf-8") as handle:
+            handle.write("HOST-ONLY-DATA\n")
+        dest = os.path.join(root, "download")
+        os.makedirs(dest)
+
+        info = tarfile.TarInfo("leaked.txt")
+        info.type = tarfile.LNKTYPE
+        info.linkname = outside
+        info.size = 0
+
+        with pytest.raises(RuntimeError, match="link target"):
+            _safe_extract_tar(_single_member_tar(info), dest)
+        assert not os.path.exists(os.path.join(dest, "leaked.txt"))
+
+
+def test_safe_extract_tar_rejects_symlink_escape():
+    for linkname in ("/etc", "../../outside"):
+        with tempfile.TemporaryDirectory() as root:
+            dest = os.path.join(root, "download")
+            os.makedirs(dest)
+
+            info = tarfile.TarInfo("escape")
+            info.type = tarfile.SYMTYPE
+            info.linkname = linkname
+
+            with pytest.raises(RuntimeError, match="link target"):
+                _safe_extract_tar(_single_member_tar(info), dest)
+            assert not os.path.lexists(os.path.join(dest, "escape"))
