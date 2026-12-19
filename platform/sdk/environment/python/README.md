@@ -589,7 +589,11 @@ See the [create contract](../../../api/http/environment-create.md).
 `Access` and `Rule` configure static egress rules for one Environment at creation
 time. Omit `access` to keep the existing ACL. Empty Access is invalid. Only
 the selected HTTP endpoints are constrained; the network must already permit
-them. Use non-secret headers and runsc on nodes with fixed /32 aliases:
+them. Use non-secret headers and runsc with sandboxd DNS. Resolve the domain
+inside the sandbox before connecting and refresh it when its TTL expires.
+Without a live learned IPv4 address, new connections follow the network ACL
+alone, which can mean direct delivery under default ALLOW. No node alias is
+required:
 
 ```python
 from adx_environment import Access, Environment, Rule

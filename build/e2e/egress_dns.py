@@ -1,0 +1,160 @@
+"""Live runsc DNS/TC/TPROXY check. See docs/testing/relay-process-modes.md."""
+
+import argparse
+import logging
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from socketserver import BaseRequestHandler, UDPServer
+from threading import Thread
+
+MODEL, DOCS = "model.example.test", "docs.example.test"
+FIRST, SECOND = "192.0.2.2", "192.0.2.3"
+
+
+def serve(directory):
+    """Serve authoritative A records and echo actual HTTP arrivals inside the upstream namespace."""
+    from dnslib import A, QTYPE, RR, DNSRecord
+
+    class DNS(BaseRequestHandler):
+        def handle(self):
+            data, sock = self.request
+            query = DNSRecord.parse(data)
+            reply = query.reply()
+            host = str(query.q.qname).rstrip(".")
+            if query.q.qtype == QTYPE.A and host in (MODEL, DOCS):
+                ttl, addresses = 60, [FIRST]
+                if host == MODEL:
+                    ttl, *addresses = (directory / "answers").read_text(encoding="ascii").split()
+                for address in addresses:
+                    reply.add_answer(RR(query.q.qname, QTYPE.A, ttl=int(ttl), rdata=A(address)))
+            logging.info("%s: %s", self.client_address[0], reply.rr)
+            sock.sendto(reply.pack(), self.client_address)
+
+    class Echo(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler dispatches by HTTP method.
+            marker = self.headers.get("X-ADX-Test", "absent")
+            row = f"{self.connection.getsockname()[0]} {self.headers['Host']} {self.path} {marker}\n"
+            with (directory / "arrivals").open("a", encoding="ascii") as log:
+                log.write(row)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(row)))
+            self.end_headers()
+            self.wfile.write(row.encode("ascii"))
+
+    for port in (18080, 18081):
+        http = ThreadingHTTPServer(("0.0.0.0", port), Echo)
+        Thread(target=http.serve_forever, daemon=True).start()
+    with UDPServer((FIRST, 53), DNS) as dns:
+        dns.serve_forever()
+
+
+def verify(args):
+    from adx_environment import Access, ConnectionConfig, Environment, LocalRootfs, Rule
+    from adx_environment.types import NetworkPolicy, NetworkRule, TrafficPolicy
+
+    connection = ConnectionConfig(
+        server_address=args.endpoint, token=args.token_file.read_text().strip(), use_tls=True, verify_tls=True
+    )
+    rule = Rule.http(
+        MODEL, port=18080, method="GET", path_exact="/ok", set_request_headers={"X-ADX-Test": "verified"}
+    )
+    access = Access(rules=[rule])
+    expected = []
+
+    def lookup(host, *addresses):
+        result = env.commands.run(f"nslookup -type=a {host}", timeout=10)
+        logging.info("lookup %s: %s %s", host, result.stdout, result.stderr)
+        answers = {line.split()[-1] for line in result.stdout.splitlines() if line.startswith("Address: ")}
+        assert result.exit_code == 0 and answers == set(addresses), result
+
+    def learn(*addresses, ttl=60):
+        (args.directory / "answers").write_text(f"{ttl} {' '.join(addresses)}\n", encoding="ascii")
+        lookup(MODEL, *addresses)
+        return time.monotonic() + ttl
+
+    def request(ip, path, route, host=MODEL, port=18080):
+        # Use the answer explicitly: another guest lookup would renew the TTL.
+        cmd = f"printf 'GET {path} HTTP/1.1\\r\\nHost: {host}:{port}\\r\\nConnection: close\\r\\n\\r\\n'"
+        result = env.commands.run(f"{cmd} | timeout 3 nc {ip} {port}", timeout=10)
+        logging.info("%s %s %s:%s %s: %s %r", route, path, ip, port, host, result.exit_code, result.stdout)
+        if route == "blocked":
+            assert result.exit_code != 0 and not result.stdout, result
+        elif route == "denied":
+            assert result.stdout.startswith("HTTP/1.1 403"), result
+        else:
+            # Echo speaks HTTP/1.0; the ADX proxy replies to this client with HTTP/1.1.
+            version = "1.0" if route == "direct" else "1.1"
+            marker = "verified" if route == "inject" else "absent"
+            row = f"{ip} {host}:{port} {path} {marker}"
+            assert result.stdout.startswith(f"HTTP/{version} 200") and row in result.stdout, result
+            expected.append(row)
+
+    image = LocalRootfs(path=str(args.rootfs))
+    options = dict(rootfs=image, runtime="runsc", connection=connection, cpu=1000, memory=256)
+    with Environment(**options, access=access) as env:
+        lookup(DOCS, FIRST)
+        request(FIRST, "/before", "direct", DOCS)
+        learn(FIRST)
+        lookup(DOCS, FIRST)
+        request(FIRST, "/ok", "inject")
+        request(FIRST, "/shared", "proxy", DOCS)
+        request(FIRST, "/deny", "denied")
+        request(FIRST, "/other-port", "direct", port=18081)
+        learn(FIRST, SECOND)
+        request(FIRST, "/ok", "inject")
+        request(SECOND, "/ok", "inject")
+        expires = learn(SECOND, ttl=4)
+        request(SECOND, "/ok", "inject")
+        request(FIRST, "/retired", "direct", DOCS)
+        time.sleep(max(0, expires - time.monotonic()))
+        request(SECOND, "/expired", "direct")
+        learn(SECOND)
+        request(SECOND, "/ok", "inject")
+
+        deny = NetworkRule(action="deny", protocol="tcp", cidr=f"{SECOND}/32", port_range=18080, priority=1)
+        env.update_network_policy(NetworkPolicy(traffic=TrafficPolicy(rules=[deny])))
+        learn(SECOND)
+        request(SECOND, "/ok", "blocked")
+        allow = NetworkRule(protocol="tcp", domain=MODEL, port_range=18080)
+        env.update_network_policy(NetworkPolicy(traffic=TrafficPolicy(egress_default_action="deny", rules=[allow])))
+        expires = learn(SECOND, ttl=4)
+        request(SECOND, "/ok", "inject")
+        time.sleep(max(0, expires - time.monotonic()))
+        request(SECOND, "/ok", "blocked")
+        learn(SECOND)
+        request(SECOND, "/ok", "inject")
+        request(SECOND, "/other-port", "blocked", port=18081)
+        env.update_network_policy(None)
+        learn(SECOND)
+        request(SECOND, "/ok", "inject")
+        request(SECOND, "/clear", "direct", port=18081)
+
+    with Environment(**options) as env:
+        request(SECOND, "/ok", "direct")
+        env.update_network_policy(NetworkPolicy(traffic=TrafficPolicy(rules=[deny])))
+        request(SECOND, "/ok", "blocked")
+    actual = (args.directory / "arrivals").read_text(encoding="ascii").splitlines()
+    assert expected == actual, actual
+    logging.info("PASS: %s exact HTTP arrivals", len(actual))
+
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    modes.add_parser("serve").add_argument("directory", type=Path)
+    check = modes.add_parser("verify")
+    check.add_argument("directory", type=Path)
+    check.add_argument("--endpoint", required=True)
+    check.add_argument("--token-file", type=Path, required=True)
+    check.add_argument("--rootfs", type=Path, required=True)
+    args = parser.parse_args()
+    if args.mode == "serve":
+        serve(args.directory)
+    else:
+        verify(args)
+
+
+if __name__ == "__main__":
+    main()

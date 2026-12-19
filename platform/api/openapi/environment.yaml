@@ -1826,8 +1826,10 @@ components:
       additionalProperties: false
       required: [inlinePolicy]
       description: >-
-        Selective HTTP rules for fixed node aliases. Rules matching the same
-        request must set the same non-secret request headers.
+        Selective HTTP rules for exact domains. Delivery follows IPv4 answers
+        learned by sandboxd from sandbox DNS within their TTL. Outside that
+        window the network ACL alone applies. Rules matching the same request
+        must set the same non-secret request headers.
       properties:
         inlinePolicy: {$ref: "#/components/schemas/InlinePolicy"}
       examples:

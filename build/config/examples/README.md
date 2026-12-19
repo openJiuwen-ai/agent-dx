@@ -162,8 +162,8 @@ Environments. See
 [Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管).
 
 Only runsc nodes with sandboxd selective delivery and a live transparent
-listener advertise Access. Configure fixed /32 aliases for HTTP services;
-do not store secrets in request headers. See
+listener advertise Access. Use sandboxd DNS for HTTP destinations. Node peer
+aliases still apply to ACLs only. Do not store secrets in request headers. See
 [Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管)
 and the [inline access API](../../../gateway/apiserver/docs/environment-lifecycle-api.md#inline-access).
 

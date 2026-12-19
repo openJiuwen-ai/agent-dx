@@ -1189,9 +1189,8 @@ fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount>
     })
 }
 
-/// Access changes delivery only. A node alias denotes the complete, fixed
-/// IPv4 endpoint of an HTTP service. Never turn a DNS observation into a
-/// permanent network grant or use a CIDR as a substitute for one address.
+/// Translate the ACL first, including any node-local aliases. Access names
+/// remain domains: sandboxd learns their addresses from the sandbox's DNS.
 fn effective_network(
     spec: &EnvironmentSpec,
     config: &Config,
@@ -1244,36 +1243,19 @@ fn effective_network(
             rule.delivery = proxy;
         }
     }
+    let open = traffic.egress_default_action == NetworkPolicyAction::Allow as i32;
     for rule in access.rules() {
         let target = &rule.r#match;
-        let ip =
-            crate::network_baseline::resolve_peer_alias(&config.network_peer_aliases, &target.host)
-                .filter(|net| net.prefix_len() == 32)
-                .ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "selective egress requires a fixed /32 network_peer_alias for {}",
-                        target.host
-                    ))
-                })?;
         let port = u32::from(target.port);
-        let peer = proto::NetworkEndpoint {
-            cidr: ip.to_string(),
-            port_range: Some(proto::PortRange {
-                first: port,
-                last: port,
-            }),
-            ..Default::default()
-        };
-        if port == 53 || control.as_ref() == Some(&peer) {
-            return Err(Error::Invalid(
-                "access target conflicts with a platform endpoint".into(),
-            ));
+        if port == 53 {
+            return Err(Error::Invalid("access conflicts with managed DNS".into()));
         }
-        let open = traffic.egress_default_action == NetworkPolicyAction::Allow as i32;
         let mut marked = false;
+        let mut overlaps = false;
         for existing in &mut traffic.rules {
             if existing.priority == u32::MAX
                 || existing.direction == NetworkDirection::Ingress as i32
+                || existing.action != NetworkPolicyAction::Allow as i32
                 || !matches!(
                     existing.protocol(),
                     NetworkProtocol::Tcp | NetworkProtocol::Any
@@ -1281,52 +1263,66 @@ fn effective_network(
             {
                 continue;
             }
-            let other = existing.peer.as_ref();
-            if other
-                .and_then(|p| p.port_range.as_ref())
+            let Some(peer) = existing.peer.as_ref() else {
+                continue;
+            };
+            if peer
+                .port_range
+                .as_ref()
                 .is_some_and(|range| port < range.first || port > range.last)
+                || (!peer.domain.is_empty()
+                    && !crate::network_baseline::domain_subset(&target.host, &peer.domain))
             {
                 continue;
             }
-            if other.is_some_and(|p| !p.domain.is_empty()) {
-                return Err(Error::Invalid(
-                    "dynamic domain ACL overlaps an access port; configure fixed aliases".into(),
-                ));
-            }
-            if existing.action != NetworkPolicyAction::Allow as i32 {
-                continue;
-            }
-            if other == Some(&peer)
+            if peer
+                .domain
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&target.host)
+                && peer
+                    .port_range
+                    .as_ref()
+                    .is_some_and(|range| range.first == port && range.last == port)
                 && existing.direction == NetworkDirection::Egress as i32
                 && existing.protocol == NetworkProtocol::Tcp as i32
                 && existing.sandbox_port_range.is_none()
             {
                 existing.delivery = proxy;
                 marked = true;
-            } else if !open
-                && other
-                    .and_then(|p| p.cidr.parse::<ipnet::Ipv4Net>().ok())
-                    .is_none_or(|net| net.contains(&ip.addr()))
-            {
-                return Err(Error::Invalid(
-                    "default DENY requires an exact egress TCP permit for the access endpoint"
-                        .into(),
-                ));
+            } else {
+                overlaps = true;
             }
         }
-        // Priority 1 cannot override a DENY (ties deny); delivery is ORed
-        // across matching permits. Never synthesize a permit under DENY.
-        if open && !marked {
-            traffic.rules.push(proto::TrafficRule {
-                action: NetworkPolicyAction::Allow as i32,
-                direction: NetworkDirection::Egress as i32,
-                protocol: NetworkProtocol::Tcp as i32,
-                peer: Some(peer),
-                priority: 1,
-                delivery: proxy,
-                ..Default::default()
-            });
+        if marked {
+            continue;
         }
+        // With default DENY we can only decorate an existing exact permit.
+        // Never proxy a whole subnet or wildcard, or invent a new allowance.
+        if !open {
+            if overlaps {
+                return Err(Error::Invalid(
+                    "default DENY requires an exact egress TCP domain permit for the access endpoint".into(),
+                ));
+            }
+            continue;
+        }
+        // A priority-1 selector cannot override a DENY (ties deny).
+        traffic.rules.push(proto::TrafficRule {
+            action: NetworkPolicyAction::Allow as i32,
+            direction: NetworkDirection::Egress as i32,
+            protocol: NetworkProtocol::Tcp as i32,
+            peer: Some(proto::NetworkEndpoint {
+                domain: target.host.to_ascii_lowercase(),
+                port_range: Some(proto::PortRange {
+                    first: port,
+                    last: port,
+                }),
+                ..Default::default()
+            }),
+            priority: 1,
+            delivery: proxy,
+            ..Default::default()
+        });
     }
     if traffic.rules.len() > 256 {
         return Err(Error::Invalid(
@@ -2000,28 +1996,88 @@ mod tests {
     use super::*;
     use prost::Message;
 
-    #[test]
-    fn selective_delivery_preserves_network_defaults_and_control_direction() {
-        use adx_core::execution::{NetworkAction, NetworkPolicy, TrafficMode, TrafficPolicy};
+    fn selective_spec() -> EnvironmentSpec {
         let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
             "id":"selective", "tenant_id":"tenant", "runtime_class":"runsc",
             "image":"image", "priority":0,
             "resources":{"cpu_millis":1000,"memory_bytes":1024,"disk_bytes":0},
         }))
         .unwrap();
-        let mut config = Config::default();
-        assert!(effective_network(&spec, &config).unwrap().is_none());
         spec.access = Some(
             serde_json::from_value(serde_json::json!({"inlinePolicy":{"rules":[
                 {"match":{"host":"model.test","method":"GET"}},
-                {"match":{"host":"model.test","method":"POST"}}
+                {"match":{"host":"MODEL.test","method":"POST"}}
             ]}}))
             .unwrap(),
         );
+        spec
+    }
+
+    #[test]
+    fn selective_delivery_reuses_only_exact_domain_permissions() {
+        use adx_core::execution::*;
+        let mut spec = selective_spec();
+        let config = Config::default();
+        let permit = NetworkRule {
+            action: NetworkAction::Allow,
+            direction: NetworkDirection::Egress,
+            protocol: NetworkProtocol::Tcp,
+            peer: NetworkPeer {
+                domain: "Model.Test.".into(),
+                port_range: Some(PortRange {
+                    first: 80,
+                    last: 80,
+                }),
+                ..Default::default()
+            },
+            environment_port: 0,
+            environment_port_range: None,
+            priority: 42,
+        };
+        let mut other = permit.clone();
+        other.peer.domain = "docs.test".into();
+        let mut deny = permit.clone();
+        deny.action = NetworkAction::Deny;
+        deny.priority = 43;
+        let mut policy = NetworkPolicy {
+            traffic: Some(TrafficPolicy {
+                ingress_default_action: NetworkAction::Deny,
+                egress_default_action: NetworkAction::Deny,
+                mode: TrafficMode::Stateful,
+                rules: vec![permit, other, deny],
+            }),
+            dns: Some(DnsPolicy {
+                default_action: NetworkAction::Deny,
+                rules: vec![],
+            }),
+        };
+        spec.execution.network = Some(policy.clone());
+        let mut expected = environment_network_policy(&policy, &[], None, &config).unwrap();
+        expected.traffic.as_mut().unwrap().rules[0].delivery =
+            Some(proto::TrafficDelivery::Proxy as i32);
+        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+        assert_eq!(spec.execution.network.as_ref(), Some(&policy));
+
+        // Only an unrelated host is allowed: Access must not add a permit.
+        policy.traffic.as_mut().unwrap().rules.remove(0);
+        spec.execution.network = Some(policy.clone());
+        assert_eq!(
+            effective_network(&spec, &config).unwrap(),
+            Some(environment_network_policy(&policy, &[], None, &config).unwrap())
+        );
+        policy.traffic.as_mut().unwrap().rules[0].peer.domain = "*.test".into();
+        spec.execution.network = Some(policy);
         assert!(effective_network(&spec, &config).is_err());
-        config
-            .network_peer_aliases
-            .insert("model.test".into(), "192.0.2.9/32".parse().unwrap());
+    }
+
+    #[test]
+    fn selective_delivery_preserves_network_defaults_and_control_direction() {
+        use adx_core::execution::{NetworkAction, NetworkPolicy, TrafficMode, TrafficPolicy};
+        let mut spec = selective_spec();
+        let mut config = Config::default();
+        let mut ordinary = spec.clone();
+        ordinary.access = None;
+        assert!(effective_network(&ordinary, &config).unwrap().is_none());
         config.env.insert(
             "ADX_RUNTIME_CONTROL_ADDRESS".into(),
             "http://10.88.0.1:19003".into(),
@@ -2046,7 +2102,15 @@ mod tests {
             .all(|r| r.direction == proto::NetworkDirection::Egress as i32));
         assert!(selected
             .iter()
-            .any(|r| r.priority == 1 && r.peer.as_ref().unwrap().cidr == "192.0.2.9/32"));
+            .any(|r| r.priority == 1 && r.peer.as_ref().unwrap().domain == "model.test"));
+        // Node-local ACL aliases are not a source of Access destinations.
+        config
+            .network_peer_aliases
+            .insert("model.test".into(), "192.0.2.9/32".parse().unwrap());
+        assert_eq!(
+            effective_network(&spec, &config).unwrap().unwrap(),
+            original
+        );
         assert!(selected
             .iter()
             .any(|r| r.priority == u32::MAX && r.peer.as_ref().unwrap().cidr == "10.88.0.1/32"));

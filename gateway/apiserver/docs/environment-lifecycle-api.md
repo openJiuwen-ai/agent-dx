@@ -304,9 +304,14 @@ Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
 
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
-node must advertise `ADX_INLINE_ACCESS=v1`. This release requires a fixed /32
-network peer alias per selected host and a stateful network policy. Header
-values are ordinary configuration, not a secret store. The field is never silently dropped. The same `access` value is
+node must advertise `ADX_INLINE_ACCESS=v1`. Use a stateful network policy.
+Access selects a domain and TCP port, not a node alias. The sandbox must resolve
+the name through sandboxd. New connections follow the IPv4 answers learned for
+that sandbox until replaced or expired. Without a live match the original ACL
+applies; default ALLOW can deliver directly. Under default DENY, only an exact
+outbound TCP domain and port permit can be marked for proxying. Access never
+creates a permit under default DENY. Header values are ordinary configuration,
+not a secret store. The field is never silently dropped. The same `access` value is
 serialized on ordinary creates and snapshot creates; clients must pass it
 explicitly when they want it.
 

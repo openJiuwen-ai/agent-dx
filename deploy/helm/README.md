@@ -124,7 +124,7 @@ For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_bi
 
 The opt-in `node.egress` section configures Relay's Linux TPROXY listener
 (default `0.0.0.0:19004`). Configure the same `selective_egress_port` in
-sandboxd and provide fixed IPv4 service aliases. See
+sandboxd and use its DNS proxy for sandbox lookups. See
 [the deployment requirements](../../docs/testing/relay-process-modes.md#egress-数据面的托管).
 Headers are plain configuration. Do not put secrets in these rules.
 

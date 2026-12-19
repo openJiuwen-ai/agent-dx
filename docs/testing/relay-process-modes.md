@@ -44,8 +44,6 @@ Relay 需要能设置 IP_TRANSPARENT；监听端口只允许经 TPROXY 投递，
 ```yaml
 egress:
   endpoint: 0.0.0.0:19004
-network_peer_aliases:
-  model.example.test: 192.0.2.2/32
 runtime_control:
   listen: 0.0.0.0:19003
   advertised_address: http://10.88.0.1:19003
@@ -60,14 +58,19 @@ runtime_control:
 ### 内联访问规则与请求头
 
 - 省略 Access：完全沿用原网络策略，未配置网络时不创建策略，不登记普通来源。
-- 指定 Access：限定 1～100 条 HTTP 规则，首版仅覆盖平台保证所有地址固定为单个 IPv4
-  的服务，域名和地址必须与节点解析一致。该地址和端口只能承载 HTTP/1.1。
-  不要为轮转域名、混合协议、存在未覆盖 IPv6 路径的服务配置此能力。
-  别名是节点级配置，沿用原来的 ACL 别名解析；不得拿动态 DNS 记录充当静态授权。
+- 指定 Access：1～100 条 HTTP 规则。业务目标直接使用域名与 TCP 端口，不查询
+  `network_peer_aliases`。这个配置仍只用于原有 ACL 的逻辑地址映射。
+  选中的地址和端口只能承载 HTTP/1.1，不覆盖 IPv6 或混合协议。
+- 域名学习：沙箱通过 sandboxd DNS 查询，sandboxd 在返回应答前按沙箱记录匹配的
+  IPv4 地址。多条 A 记录都参与引流，同一问题的新应答替换旧地址。无需 ADX 主动轮询。
+  业务流量只在学习记录有效期间按地址和端口选路。**尚未学习、地址被替换或 TTL 到期时，
+  新连接仍按原 ACL 处理，默认 ALLOW 下可能直连**。使用缓存的客户端应及时重新解析；
+  这不是对所有可能地址的强制代理。不承诺已有连接自动切换路径。
 - 无显式 ACL 且没有基线时，用双向默认 ALLOW 的有状态 V2 策略保留普通 IPv4 出口。
-  显式策略及节点基线照常生效。默认 ALLOW 仅对精确目标加最低优先级 PROXY；
-  同优先级 DENY 优先。默认 DENY 只标注原有精确 ALLOW，不自动授权。
-  无法等价表示的组合（无状态、同端口动态域名规则、默认拒绝下的宽泛许可等）明确报错。
+  显式网络规则、DNS 限制和节点基线照常生效。默认 ALLOW 复用精确许可，缺少时才
+  加最低优先级的域名 PROXY 规则，同优先级 DENY 优先。默认 DENY 只标注原有的
+  精确出站 TCP 域名及单端口许可，不自动授权。只有宽泛许可、同端口 CIDR（含已转换
+  的别名）等无法等价表示的组合时明确报错，不扩大授权或把整个网段送往代理。
   创建、恢复、更新或清空 NetworkPolicy 用同一转换；派生规则不写回原始 spec。
 - Execd 回连：节点单独生成精确 TCP 出站 PROXY 规则，Relay 根据原目的 IP 和端口先转发
   控制流，再由 Runtime Control 认证。入口、公开端口和隧道不按业务目标引流。
@@ -101,15 +104,25 @@ runtime_control:
 2026-09-20更新：`embedded` 已改为 adxlet 和统一部署的默认值。当前源码重新打包后，本地Docker双节点八组公开SDK验收全部通过；`deployment-node1.json` 和 `deployment-node2.json` 均显示每节点只有一个 `adxlet`、没有独立 `relay`。两节点 Proxy `/metrics` 均报告 ready=1，CONNECT错误为0；结果、JUnit和清理检查均通过，证据位于 `out/ci/local-e2e-embedded-default-20260920/`。
 
 选择性引流验证：`egress_control`、`egress_assembly` 和 `egress_host` 覆盖控制契约。
-真实验收另需配套 Linux sandboxd、runsc、管理 SDK 和能记录请求的独立 HTTP 上游。
-不要以进程内测试代替实际 TC/TPROXY 的验证。按以下顺序验收（示例地址见上文）：
+真实验收使用 [egress_dns.py](../../build/e2e/egress_dns.py)。在隔离的 Linux 测试网络
+启动上述组件，节点和 sandboxd 的上游 DNS 都指向 192.0.2.2，不写 hosts 或目标别名。
+独立上游命名空间配置 192.0.2.2 和 192.0.2.3；两处共享一个本轮新建的空目录。
+上游需 dnslib（验证版本 0.9.26），验证侧需本分支的 SDK、管理权限和可信测试 CA。runsc 本地镜像含
+Execd、sh、printf、timeout、nc 和支持 `-type=a` 的 nslookup。
 
-1. 在独立网络命名空间的 192.0.2.2:18080、18081 启动 HTTP 回显服务，记录 Host、
-   请求路径及 X-ADX-Test。节点和沙箱的 model.example.test、docs.example.test 都解析到此地址。
-2. 用 SDK 创建 runsc 环境，只给 model.example.test:18080 的 GET /ok 配置
-   `X-ADX-Test: verified`。不传 NetworkPolicy。应能从 Execd 执行命令。
-3. 同一 HTTP/1.1 连接依次发 model /ok、docs /again、model /rejected。
-   预期为 200（带标记）、200（无标记）、403（未到上游）。18081 普通访问不带标记。
-4. 在线添加优先级 1 的出站 TCP DENY 到 192.0.2.2/32:18080，确认上游无请求。
-   改为默认 DENY 加 18080 精确许可后，/ok 恢复注入，18081 不通。清空 ACL 后，
-   /ok 仍注入，18081 恢复。另建无 Access 的环境，对照同一端点均无标记。
+```bash
+# 上游命名空间内，监听 UDP 53、TCP 18080/18081
+python build/e2e/egress_dns.py serve "$CASE_DIR"
+# 节点侧另一个终端
+python build/e2e/egress_dns.py verify "$CASE_DIR" --endpoint 127.0.0.1:8443 \
+  --token-file "$ADMIN_KEY_FILE" --rootfs "$ROOTFS"
+```
+
+- 沙箱先查普通域名，再查 model.example.test，核对单地址、多 A、轮换、
+  旧地址退出和重新学习。使用解析结果发请求，避免客户端自动续期干扰过期验证。
+- 与 docs.example.test 共享地址和端口时，只有 model 的 GET /ok 带标记；错误路径
+  返回 403。直连回显 HTTP/1.0，经过代理的客户端看到 HTTP/1.1。逐条比对上游记录。
+- 验证优先级 1 的 CIDR DENY、默认 DENY 的精确域名许可、4 秒 TTL 到期后两种默认
+  动作、清空 ACL 和无 Access 对照。每次执行沙箱命令也依赖 Execd 回连正常。
+- 另可手工复核 Keep-Alive：在共享 IP 学习记录有效时，同一连接依次发 model /ok、
+  docs /again、model /rejected，应分别得到 200（有标记）、200（无标记）、403（未到上游）。
