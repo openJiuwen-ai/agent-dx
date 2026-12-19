@@ -6,6 +6,7 @@ Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use t
 
 | Task | Skill |
 | --- | --- |
+| Diagnose deployment, lifecycle, forwarding, runtime or memory issues | [ADX troubleshooting](.agent/skill/adx-troubleshooting/SKILL.md) |
 | Find the source owner, request path, interface contract, or nearest test | [ADX source navigation](.agent/skill/adx-source-navigation/SKILL.md) |
 | Choose build, lint, or developer test commands for a change | [ADX build and test](.agent/skill/adx-build-test/SKILL.md) |
 | Validate OwnerFs or DFS with real mounts, multiple roles, or a release candidate | [AFS acceptance](.agent/skill/afs-acceptance/SKILL.md) |
