@@ -1,4 +1,5 @@
 # Opt-in OwnerFs remote reads on two A3 devices per Node in one super-pod.
+# Check Linux, HDK, CANN and LingQu: docs/deployment/afs.md#hixl-版本与配套要求
 # Replace the example IPs, node IDs, certificate paths and ACL-visible device IDs.
 id = "node-192-0-2-10"
 cluster_nodes = ["192.0.2.10", "192.0.2.11", "192.0.2.20"]

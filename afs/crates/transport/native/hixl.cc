@@ -3,6 +3,7 @@
  * plane owns authorization and this layer owns only ACL/HIXL resources.
  */
 #include "hixl.h"
+#include "hixl_capabilities.h"
 #include "hixl_fabric.h"
 #include "hixl_numa.h"
 
@@ -635,7 +636,7 @@ extern "C" uint32_t afs_hixl_module_abi_version(void) {
     return AFS_HIXL_ABI_VERSION;
 }
 
-extern "C" uint32_t afs_hixl_start(int32_t device_id,
+extern "C" uint32_t afs_hixl_start_v1(int32_t device_id,
                                     const char *engine_id,
                                     uint32_t device_listen_port,
                                     size_t window_bytes,
@@ -646,6 +647,7 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
                                     size_t buffer_pool_size_mib,
                                     const afs_hixl_fabric_options_t *fabric_options,
                                     uint32_t link_priority,
+                                    afs_hixl_capabilities_t *out_capabilities,
                                     uint64_t *out_hccs_domain_id,
                                     void **out_runtime,
                                     char *error,
@@ -665,7 +667,8 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
     const bool fabric = transport == AFS_HIXL_TRANSPORT_HCCS_FABRIC;
     const bool hccs = transport == AFS_HIXL_TRANSPORT_HCCS || fabric;
     const bool relay = buffer_pool_count != 0 && buffer_pool_size_mib != 0;
-    if (out_runtime == nullptr || out_hccs_domain_id == nullptr || device_id < 0 || engine_id == nullptr || engine_id[0] == '\0' ||
+    if (out_capabilities == nullptr || out_runtime == nullptr || out_hccs_domain_id == nullptr ||
+        device_id < 0 || engine_id == nullptr || engine_id[0] == '\0' ||
         device_listen_port > std::numeric_limits<uint16_t>::max() ||
         window_bytes == 0 || window_bytes > kMaxWindowBytes || receive_slots == 0 || export_slots == 0 ||
         receive_slots > kMaxHostSlotsPerPool || export_slots > kMaxHostSlotsPerPool ||
@@ -740,8 +743,14 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
             cleanup_failed_start(holder, out_runtime);
             return status;
         }
+        *out_capabilities = {};
+        auto &caps = *out_capabilities;
+        afs_hixl_capabilities::probe(caps);
+        const char *soc = aclrtGetSocName();
+        if (soc && strnlen(soc, sizeof(caps.soc)) < sizeof(caps.soc)) {
+            std::snprintf(caps.soc, sizeof(caps.soc), "%s", soc);
+        }
         if (ub_ctp) {
-            const char *soc = aclrtGetSocName();
             std::fprintf(stderr, "AFS_HIXL_UB_CTP device=%d soc=%s\n", device_id,
                          soc != nullptr && *soc != '\0' ? soc : "unknown");
             constexpr char family[] = "Ascend950";
@@ -759,7 +768,6 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
             static const std::set<std::string> a3_socs = {
                 "Ascend910_9391", "Ascend910_9381", "Ascend910_9392", "Ascend910_9382",
                 "Ascend910_9372", "Ascend910_9362"};
-            const char *soc = aclrtGetSocName();
             if (soc == nullptr || a3_socs.find(soc) == a3_socs.end()) {
                 write_error(error, error_len, "HCCS requires a supported A3 device");
                 cleanup_failed_start(holder, out_runtime);
@@ -800,6 +808,7 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
                 cleanup_failed_start(holder, out_runtime);
                 return status;
             }
+            caps.allocator = runtime->fabric_provider.uses_adxl() ? 1U : 2U;
             options.emplace(hixl::AscendString(hixl::OPTION_ENABLE_USE_FABRIC_MEM), hixl::AscendString("1"));
             if (fabric_options != nullptr) {
                 const auto json = fabric_config_json(*fabric_options);
