@@ -29,13 +29,14 @@ impl crate::node::gc::GcControl for GrpcDfsMeta {
     fn release(&self, ids: &[String]) -> Result<()> {
         let mut client =
             afs_protocol::meta::dfs_meta_client::DfsMetaClient::new(self.channel.clone());
-        self.run(client.release_gc_references(
-            afs_protocol::meta::ReleaseDfsGcReferencesRequest {
+        self.run(
+            "afs.meta.v1.DfsMeta/ReleaseGcReferences",
+            client.release_gc_references(afs_protocol::meta::ReleaseDfsGcReferencesRequest {
                 node_id: self.node_id.clone(),
                 session_id: self.session_id.clone(),
                 reference_ids: ids.to_vec(),
-            },
-        ))?;
+            }),
+        )?;
         Ok(())
     }
     fn retain_reader(
@@ -48,6 +49,7 @@ impl crate::node::gc::GcControl for GrpcDfsMeta {
             afs_protocol::meta::dfs_meta_client::DfsMetaClient::new(self.channel.clone());
         Ok(self
             .run(
+                "afs.meta.v1.DfsMeta/RetainReader",
                 client.retain_reader(afs_protocol::meta::RetainDfsReaderRequest {
                     node_id: self.node_id.clone(),
                     session_id: self.session_id.clone(),
@@ -63,6 +65,7 @@ impl crate::node::gc::GcControl for GrpcDfsMeta {
         let mut client =
             afs_protocol::meta::dfs_meta_client::DfsMetaClient::new(self.channel.clone());
         self.run(
+            "afs.meta.v1.DfsMeta/ReleaseReaders",
             client.release_readers(afs_protocol::meta::ReleaseDfsReadersRequest {
                 node_id: self.node_id.clone(),
                 session_id: self.session_id.clone(),
@@ -81,6 +84,7 @@ impl crate::node::gc::GcControl for GrpcDfsMeta {
             afs_protocol::meta::dfs_meta_client::DfsMetaClient::new(self.channel.clone());
         Ok(self
             .run(
+                "afs.meta.v1.DfsMeta/ReportReaders",
                 client.report_readers(afs_protocol::meta::ReportDfsReadersRequest {
                     node_id: self.node_id.clone(),
                     session_id: self.session_id.clone(),
@@ -121,6 +125,7 @@ impl crate::node::gc::GcControl for GrpcDfsMeta {
             afs_protocol::meta::dfs_meta_client::DfsMetaClient::new(self.channel.clone());
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/CollectGarbage",
                 client.collect_garbage(afs_protocol::meta::CollectDfsGarbageRequest {
                     node_id: self.node_id.clone(),
                     session_id: self.session_id.clone(),
@@ -162,6 +167,7 @@ impl GrpcDfsMeta {
             afs_protocol::meta::dfs_meta_client::DfsMetaClient::new(self.channel.clone());
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/UpdateGcReference",
                 client.update_gc_reference(afs_protocol::meta::UpdateDfsGcReferenceRequest {
                     capture_gc_fence,
                     node_id: self.node_id.clone(),
