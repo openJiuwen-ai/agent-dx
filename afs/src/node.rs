@@ -84,7 +84,6 @@ impl HixlStartup {
             "hdk": caps.hdk,
             "cann_runtime": caps.cann_runtime,
             "hixl": caps.hixl,
-            "hcomm": caps.hcomm,
             "soc": caps.soc,
             "auto_connect": caps.auto_connect,
             "client_server_comm": caps.client_server_comm,

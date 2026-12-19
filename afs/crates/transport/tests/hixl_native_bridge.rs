@@ -5,16 +5,18 @@ use std::{fs, path::PathBuf, process::Command};
 
 #[test]
 #[ignore = "requires a Linux C++ compiler; does not use devices or CANN libraries"]
-fn probe_tolerates_missing_optional_symbols_and_conflicting_versions() {
+fn probe_reports_package_versions_independently_of_optional_capabilities() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let scratch = tempfile::tempdir().unwrap();
     let executable = scratch.path().join("hixl-capabilities-test");
-    for optional_symbols in [true, false] {
+    for flag in [
+        None,
+        Some("-DAFS_TEST_NO_OPTIONAL_SYMBOLS"),
+        Some("-DAFS_TEST_NO_REGISTER_SYMBOL"),
+    ] {
         let mut build = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()));
         build.args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-rdynamic"]);
-        if !optional_symbols {
-            build.arg("-DAFS_TEST_NO_OPTIONAL_SYMBOLS");
-        }
+        build.args(flag);
         let output = build
             .arg(root.join("tests/native/hixl_capabilities_test.cc"))
             .args(["-ldl", "-o"])

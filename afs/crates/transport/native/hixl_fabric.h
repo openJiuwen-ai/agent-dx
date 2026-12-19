@@ -3,13 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
-#include <string>
 
 namespace afs_hixl_fabric {
-// Read the package belonging to the library implementing RegisterMem.
-// Empty when its location or metadata cannot be verified.
-std::string loaded_hixl_version(const void *register_entry);
-
 // Private sentinel: a vendor call or rollback left uncertain ownership.
 constexpr uint32_t kOwnershipUnknown = UINT32_MAX;
 constexpr size_t kAllocationAlignment = 2U * 1024U * 1024U;

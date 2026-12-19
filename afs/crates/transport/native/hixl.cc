@@ -150,23 +150,6 @@ int write_error(char *out, size_t capacity, const char *message) {
     return -1;
 }
 
-const void *registration_entry() {
-#if defined(__GNUC__) && !defined(__clang__)
-    // GCC can extract the address of this nonvirtual member. The
-    // relocation binds in the same scope as the actual RegisterMem call.
-    using RegisterEntry = hixl::Status (*)(hixl::Hixl *, const hixl::MemDesc &,
-                                           hixl::MemType, hixl::MemHandle &);
-    const auto register_method = &hixl::Hixl::RegisterMem;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpmf-conversions"
-    const auto entry = reinterpret_cast<RegisterEntry>(register_method);
-#pragma GCC diagnostic pop
-    return reinterpret_cast<const void *>(entry);
-#else
-    return nullptr;
-#endif
-}
-
 uint32_t acl_status(aclError status, char *error, size_t error_len, const char *operation) {
     if (status == ACL_SUCCESS) {
         return kSuccess;
@@ -760,10 +743,9 @@ extern "C" uint32_t afs_hixl_start_v1(int32_t device_id,
             cleanup_failed_start(holder, out_runtime);
             return status;
         }
-        const void *register_entry = registration_entry();
         *out_capabilities = {};
         auto &caps = *out_capabilities;
-        afs_hixl_capabilities::probe(caps, register_entry);
+        afs_hixl_capabilities::probe(caps);
         const char *soc = aclrtGetSocName();
         if (soc && strnlen(soc, sizeof(caps.soc)) < sizeof(caps.soc)) {
             std::snprintf(caps.soc, sizeof(caps.soc), "%s", soc);
@@ -816,6 +798,19 @@ extern "C" uint32_t afs_hixl_start_v1(int32_t device_id,
         std::map<hixl::AscendString, hixl::AscendString> options;
         options.emplace(hixl::AscendString(hixl::OPTION_AUTO_CONNECT), hixl::AscendString("0"));
         if (fabric) {
+            const void *register_entry = nullptr;
+#if defined(__GNUC__) && !defined(__clang__)
+            // GCC can extract the address of this nonvirtual member. The
+            // relocation binds in the same scope as the actual RegisterMem call.
+            using RegisterEntry = hixl::Status (*)(hixl::Hixl *, const hixl::MemDesc &,
+                                                   hixl::MemType, hixl::MemHandle &);
+            const auto register_method = &hixl::Hixl::RegisterMem;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpmf-conversions"
+            const auto entry = reinterpret_cast<RegisterEntry>(register_method);
+#pragma GCC diagnostic pop
+            register_entry = reinterpret_cast<const void *>(entry);
+#endif
             status = runtime->fabric_provider.open(error, error_len, register_entry);
             if (status != kSuccess) {
                 cleanup_failed_start(holder, out_runtime);

@@ -1411,7 +1411,7 @@ Linux、HDK、CANN 和 HIXL 版本仅用于诊断。只有 RoCE 直传在 SDK `G
 | 字段 | 含义 |
 | --- | --- |
 | `linux_kernel`、`hdk`、`soc` | 内核 release、`/usr/local/Ascend/driver/version.info` 的 `Version`、ACL 报告的 SoC 名称。非默认安装路径或容器未挂载驱动版本文件时须人工核对 HDK。 |
-| `cann_runtime`、`hcomm`、`hixl` | ACL 查询的运行时、通信库版本；HIXL 以实际加载 `RegisterMem` 的库所属安装树为准。无法定位该库、缺少对应元数据或与 ACL 报告冲突时，HIXL 版本为 `null`，不以 Runtime 版本代替。 |
+| `cann_runtime`、`hixl` | `aclsysGetVersionStr` 分别报告的 `runtime` 和 `hixl` 包版本。查不到时对应字段为 `null`，不用 Runtime 版本代替 HIXL。包版本不能证明进程加载了哪份动态库；混装时按上文核对实际路径。 |
 | `auto_connect`、`client_server_comm` | `GetCapability` 报告的支持状态，非启用状态或链路证明。AFS 仍显式关闭 AutoConnect。 |
 | `allocator` | FabricMem 实际选择的 `adxl` 或 `acl_vmm`；普通 Host 窗口为 `null`。 |
 

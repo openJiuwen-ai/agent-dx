@@ -60,7 +60,7 @@ typedef struct afs_hixl_capability_snapshot {
     char hdk[128];
     char cann_runtime[128];
     char hixl[128];
-    char hcomm[128];
+    uint8_t reserved[128]; /* Keep the ABI v1 output size and field offsets stable. */
     char soc[128];
     uint32_t auto_connect;
     uint32_t client_server_comm;

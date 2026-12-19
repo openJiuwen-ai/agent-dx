@@ -1595,14 +1595,13 @@ enum Command {
 }
 
 /// What the local SDK reported when this lane started, not proof of peer connectivity.
-/// Missing or conflicting evidence remains `None`; support does not imply enablement.
+/// Unavailable values remain `None`; support does not imply enablement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HixlCapabilities {
     pub linux_kernel: Option<String>,
     pub hdk: Option<String>,
     pub cann_runtime: Option<String>,
     pub hixl: Option<String>,
-    pub hcomm: Option<String>,
     pub soc: Option<String>,
     pub auto_connect: Option<bool>,
     pub client_server_comm: Option<bool>,

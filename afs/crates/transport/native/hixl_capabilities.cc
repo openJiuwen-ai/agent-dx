@@ -1,11 +1,9 @@
 #include "hixl_capabilities.h"
-#include "hixl_fabric.h"
 
 #include <dlfcn.h>
 #include <sys/utsname.h>
 #include <cstdio>
 #include <cstring>
-#include <string>
 #include <string_view>
 
 #if __has_include(<acl/acl_rt.h>)
@@ -30,7 +28,6 @@ constexpr size_t version_size = 128;
 static_assert(ACL_PKG_VERSION_MAX_SIZE <= version_size, "ACL version buffer exceeds bridge capacity");
 #endif
 using Version = char[version_size];
-using GetVersion = decltype(&aclsysGetVersionStr);
 #ifdef AFS_HIXL_HAVE_GET_CAPABILITY
 using GetCapability = decltype(&hixl::Hixl::GetCapability);
 static_assert(hixl::AUTO_CONNECT == 0 && hixl::CLIENT_SERVER_COMM == 1);
@@ -82,21 +79,18 @@ void read_driver(Version &out) {
     if (complete) { store(out, driver_version({bytes, n})); }
 }
 
-// Keep a malformed successful response distinct from an unavailable ACL query:
-// the former cannot corroborate the loaded HIXL package.
-template <size_t N>
-bool query(GetVersion get, const char (&package)[N], Version &out) noexcept {
-    if (!get) { return false; }
-    char name[N];
-    std::memcpy(name, package, N);
+// ACL reports package versions, not the identity of a loaded DSO. These
+// strings are diagnostics only; they never determine allocation ownership.
+void query(char *package, Version &out) noexcept {
+    if (!aclsysGetVersionStr) { return; }
     Version value{};
     try {
-        if (get(name, value) != 0) { return false; }
+        if (aclsysGetVersionStr(package, value) == 0) {
+            store(out, {value, strnlen(value, sizeof(value))});
+        }
     } catch (...) {
-        return false;
+        // A failed optional query leaves just this field unknown.
     }
-    store(out, {value, strnlen(value, sizeof(value))});
-    return true;
 }
 
 uint32_t capability(GetCapability get, int32_t feature) noexcept {
@@ -113,28 +107,21 @@ uint32_t capability(GetCapability get, int32_t feature) noexcept {
 }
 } // namespace
 
-void probe(afs_hixl_capabilities_t &out, const void *register_entry) noexcept {
+void probe(afs_hixl_capabilities_t &out) noexcept {
     utsname kernel{};
     if (uname(&kernel) == 0) {
         store(out.linux_kernel, {kernel.release, strnlen(kernel.release, sizeof(kernel.release))});
     }
     read_driver(out.hdk);
-    const auto get = &aclsysGetVersionStr;
-    query(get, "runtime", out.cann_runtime);
-    query(get, "hcomm", out.hcomm);
-    Version reported{};
-    const bool known = query(get, "hixl", reported);
-    try {
-        // ACL reads ASCEND_HOME_PATH, which need not own the loaded RegisterMem.
-        const auto loaded = afs_hixl_fabric::loaded_hixl_version(register_entry);
-        if (!known || loaded == reported) { store(out.hixl, loaded); }
-    } catch (...) {
-        // Missing metadata must not prevent independent capability queries.
-    }
+    char runtime[] = "runtime";
+    char hixl_package[] = "hixl";
+    query(runtime, out.cann_runtime);
+    query(hixl_package, out.hixl);
 
-    // Linux Itanium ABI: hixl::Hixl::GetCapability(hixl::FeatureType, int32_t&).
-    // Never borrow an optional implementation from a different loaded SDK.
-    void *entry = dlsym(RTLD_DEFAULT, "_ZN4hixl4Hixl13GetCapabilityENS_11FeatureTypeERi");
+    // Linux Itanium ABI (GCC and Clang). Only trust GetCapability when it
+    // belongs to the same library as the required Hixl::RegisterMem method.
+    const auto register_entry = dlsym(RTLD_DEFAULT, "_ZN4hixl4Hixl11RegisterMemERKNS_7MemDescENS_7MemTypeERPv");
+    const auto entry = dlsym(RTLD_DEFAULT, "_ZN4hixl4Hixl13GetCapabilityENS_11FeatureTypeERi");
     Dl_info owner{}, provider{};
     if (register_entry && entry && dladdr(register_entry, &owner) && dladdr(entry, &provider) &&
         owner.dli_fbase == provider.dli_fbase) {

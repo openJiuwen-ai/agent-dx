@@ -338,7 +338,6 @@ mod hixl_health_tests {
                         hdk: Some("driver".into()),
                         cann_runtime: Some("runtime".into()),
                         hixl: Some("engine".into()),
-                        hcomm: Some("comm".into()),
                         soc: Some("chip".into()),
                         auto_connect: Some(false),
                         client_server_comm: Some(true),
@@ -358,7 +357,7 @@ mod hixl_health_tests {
             check.body["lanes"][0]["capabilities"],
             serde_json::json!({
                 "linux_kernel": "6.6", "hdk": "driver", "cann_runtime": "runtime",
-                "hixl": "engine", "hcomm": "comm", "soc": "chip",
+                "hixl": "engine", "soc": "chip",
                 "auto_connect": false, "client_server_comm": true, "allocator": null
             })
         );
@@ -366,7 +365,7 @@ mod hixl_health_tests {
             check.body["lanes"][1]["capabilities"],
             serde_json::json!({
                 "linux_kernel": null, "hdk": null, "cann_runtime": null,
-                "hixl": null, "hcomm": null, "soc": null,
+                "hixl": null, "soc": null,
                 "auto_connect": null, "client_server_comm": null, "allocator": null
             })
         );

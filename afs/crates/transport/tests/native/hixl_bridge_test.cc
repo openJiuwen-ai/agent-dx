@@ -247,7 +247,7 @@ extern "C" aclError aclrtMallocHost(void **address, size_t length) {
 }
 extern "C" aclError aclrtFreeHost(void *address) { std::free(address); --allocations; return ACL_SUCCESS; }
 
-void afs_hixl_capabilities::probe(afs_hixl_capabilities_t &out, const void *) noexcept {
+void afs_hixl_capabilities::probe(afs_hixl_capabilities_t &out) noexcept {
     out = injected;
 }
 
