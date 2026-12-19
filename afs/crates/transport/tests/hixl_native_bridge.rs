@@ -4,6 +4,33 @@
 use std::{fs, path::PathBuf, process::Command};
 
 #[test]
+#[ignore = "requires a Linux C++ compiler; does not use devices or CANN libraries"]
+fn probe_tolerates_missing_optional_symbols_and_conflicting_versions() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let scratch = tempfile::tempdir().unwrap();
+    let executable = scratch.path().join("hixl-capabilities-test");
+    for optional_symbols in [true, false] {
+        let mut build = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()));
+        build.args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-rdynamic"]);
+        if !optional_symbols {
+            build.arg("-DAFS_TEST_NO_OPTIONAL_SYMBOLS");
+        }
+        let output = build
+            .arg(root.join("tests/native/hixl_capabilities_test.cc"))
+            .args(["-ldl", "-o"])
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(Command::new(&executable).status().unwrap().success());
+    }
+}
+
+#[test]
 #[ignore = "requires the CANN SDK headers and C++ compiler"]
 fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -98,6 +125,8 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "ub-null-handle",
         "roce",
         "roce-max-listen-port",
+        "roce-old-sdk",
+        "roce-no-cs",
         "roce-initialize-failure",
         "roce-connect-failure",
         "roce-pool-initialize-failure",
@@ -134,6 +163,12 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "fabric-invalid-pool",
         "fabric-listen-port",
         "fabric-sdk-tuning",
+        "fabric-old-kernel",
+        "fabric-old-hdk",
+        "fabric-old-sdk-option",
+        "fabric-old-sdk-batch",
+        "fabric-unknown-versions",
+        "fabric-vmm-25",
         "fabric-sdk-partial",
         "fabric-sdk-invalid",
         "roce-rejects-fabric-sdk-options",

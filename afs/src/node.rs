@@ -57,6 +57,42 @@ use std::time::{Duration, Instant};
 /// Process-wide Node shutdown budget, including services and native cleanup.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(15);
 
+/// Immutable startup diagnostics, separate from live lane counters.
+#[derive(Clone, Default)]
+pub struct HixlStartup {
+    capabilities: Vec<afs_transport::hixl::HixlCapabilities>,
+    fallback_phase: Option<afs_transport::hixl::HixlPhase>,
+    native_status: Option<u32>,
+}
+
+impl HixlStartup {
+    /// Only retain public fields: native messages can include paths and credentials.
+    #[cfg(feature = "ownerfs")]
+    pub fn fallback(error: &afs_transport::hixl::HixlError) -> Self {
+        Self {
+            fallback_phase: Some(error.phase),
+            native_status: error.native_status,
+            ..Self::default()
+        }
+    }
+
+    fn lane_capabilities(&self, index: usize) -> serde_json::Value {
+        let unknown = afs_transport::hixl::HixlCapabilities::default();
+        let caps = self.capabilities.get(index).unwrap_or(&unknown);
+        serde_json::json!({
+            "linux_kernel": caps.linux_kernel,
+            "hdk": caps.hdk,
+            "cann_runtime": caps.cann_runtime,
+            "hixl": caps.hixl,
+            "hcomm": caps.hcomm,
+            "soc": caps.soc,
+            "auto_connect": caps.auto_connect,
+            "client_server_comm": caps.client_server_comm,
+            "allocator": caps.allocator,
+        })
+    }
+}
+
 /// REST 持有的进程级共享对象，不是另一个 Home 服务进程。
 /// OwnerFs 和 DFS 分别绑定自己的 FUSE session；诊断 Storage 与 RDMA 会话表独立。
 pub struct Node {
@@ -74,6 +110,8 @@ pub struct Node {
     /// Shared HIXL runtimes; `None` when HIXL is unconfigured or unavailable in auto mode.
     #[cfg(feature = "ownerfs")]
     pub hixl_runtime: Option<Arc<afs_transport::hixl::HixlRuntimeGroup>>,
+    #[cfg(feature = "ownerfs")]
+    pub hixl_startup: HixlStartup,
     #[cfg(feature = "ownerfs")]
     pub hixl_metrics: Option<crate::node::data_plane::hixl::HixlMetrics>,
 }

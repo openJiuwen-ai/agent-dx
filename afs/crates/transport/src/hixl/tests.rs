@@ -251,6 +251,7 @@ fn runtime_with_fake_backend(backend: FakeBackend, options: RuntimeOptions) -> H
         super::owner_loop(core, receiver, owner_status);
     });
     HixlRuntime {
+        capabilities: Default::default(),
         info,
         sender,
         status,
@@ -599,6 +600,7 @@ fn bounded_owner_queue_refuses_pressure_without_native_dispatch() {
     let core = RuntimeCore::new(FakeBackend::default(), options()).unwrap();
     let (sender, _receiver) = mpsc::sync_channel(1);
     let runtime = HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -633,6 +635,7 @@ fn completed_read_release_survives_full_owner_queue() {
     assert_eq!(core.status().receive_slots_in_use, 1);
     let (sender, receiver) = mpsc::sync_channel(1);
     let runtime = HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -700,6 +703,7 @@ fn completed_read_release_marks_disconnected_owner_quarantined() {
     let (sender, receiver) = mpsc::sync_channel(1);
     drop(receiver);
     let runtime = HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -734,6 +738,7 @@ fn completed_export_release_survives_full_owner_queue() {
     let first = core.reserve_export_slot(4, deadline).unwrap();
     let (sender, receiver) = mpsc::sync_channel(1);
     let runtime = Arc::new(HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -816,6 +821,7 @@ fn completed_export_release_marks_disconnected_owner_quarantined() {
     let (sender, receiver) = mpsc::sync_channel(1);
     drop(receiver);
     let runtime = HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -1056,6 +1062,16 @@ fn explicit_quarantine_retains_unresolved_export_generation() {
     let shutdown = core.shutdown().unwrap_err();
     assert_eq!(shutdown.kind, HixlErrorKind::ShutdownIncomplete);
     assert_eq!(core.backend.shutdown_calls, 0);
+}
+
+#[test]
+fn unsupported_tuning_is_a_configuration_error_not_startup_fallback() {
+    let error = map_native_error(
+        HixlPhase::Initialize,
+        NativeCallError::new(Some(103_900), "fabric_mem_unfold requires HIXL >= 9.2.0"),
+        HixlErrorKind::NativeFailure,
+    );
+    assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
 }
 
 #[test]

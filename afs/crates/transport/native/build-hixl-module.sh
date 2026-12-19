@@ -49,6 +49,16 @@ then
 else
   echo 'CANN SDK lacks ACL external FabricMem VMM declarations; building with ADXL only' >&2
 fi
+# GetCapability is absent in older HIXL headers. Never link the method directly.
+capability_flags=()
+if "$cxx" -std=c++17 -isystem "$sdk/include" -x c++ -fsyntax-only - \
+    >"$stage/hixl-capability-probe.log" 2>&1 <<'CPP'
+#include <hixl/hixl.h>
+using GetCapability = decltype(&hixl::Hixl::GetCapability);
+CPP
+then
+  capability_flags+=(-DAFS_HIXL_HAVE_GET_CAPABILITY)
+fi
 adxl_flags=()
 if [[ -f "$sdk/include/adxl/adxl_engine.h" ]]; then
   adxl_flags+=(-DAFS_HIXL_HAVE_ADXL_HEADER)
@@ -57,6 +67,7 @@ fi
 "$cxx" -std=c++17 -fPIC -shared -Wl,-z,defs -Wl,-soname,libafs_hixl.so \
   -Wl,--version-script,"$native/hixl-module.map" \
   -Wall -Wextra -O2 -I"$sdk/include" "${fabric_flags[@]}" "$native/hixl.cc" "$native/hixl_numa.cc" "$native/hixl_fabric.cc" \
+  "${capability_flags[@]}" "$native/hixl_capabilities.cc" \
   "${link_paths[@]}" -lcann_hixl -lascendcl -lmetadef -lgraph -ldl \
   -o "$stage/libafs_hixl.so"
 "$cxx" -std=c++17 -fPIC -shared -Wl,-z,defs -Wl,-soname,libafs_hixl_fabric.so \

@@ -20,13 +20,12 @@ pub(super) fn health(node: &Node) -> CheckResult {
         let lane_statuses = runtime
             .map(|runtime| runtime.lane_statuses())
             .unwrap_or_default();
-        let lane_count = runtime.map_or(0, |runtime| runtime.len());
         hixl_check(
             &node.config.hixl,
             node.config.data_mode,
             node.config.ownerfs,
             status.as_ref(),
-            lane_count,
+            &node.hixl_startup,
             &infos,
             &lane_statuses,
         )
@@ -37,7 +36,7 @@ pub(super) fn health(node: &Node) -> CheckResult {
         node.config.data_mode,
         node.config.ownerfs,
         None,
-        0,
+        &crate::node::HixlStartup::default(),
         &[],
         &[],
     )
@@ -92,7 +91,7 @@ fn hixl_check(
     data_mode: crate::config::DataMode,
     ownerfs: bool,
     status: Option<&RuntimeStatus>,
-    lane_count: usize,
+    startup: &crate::node::HixlStartup,
     infos: &[afs_transport::hixl::EngineInfo],
     lane_statuses: &[RuntimeStatus],
 ) -> CheckResult {
@@ -102,7 +101,15 @@ fn hixl_check(
     let running = status.is_some_and(|status| status.state == RuntimeState::Running);
     let startup_fallback = configured && data_mode == DataMode::Auto && status.is_none();
     let ready = !configured || running || startup_fallback;
+    let fallback_reason = startup_fallback.then(|| {
+        json!({
+            "phase": startup.fallback_phase.map(|phase| phase.to_string()),
+            "native_status": startup.native_status,
+            "reason": "unsupported",
+        })
+    });
     let devices = &config.devices;
+    let lane_count = lane_statuses.len().max(infos.len());
     let lanes = (0..lane_count)
         .map(|index| {
             let device = devices.get(index);
@@ -116,6 +123,7 @@ fn hixl_check(
                 .or_else(|| device.map(|device| device.engine_id.as_str()));
             let mut lane = json!({
                 "lane_id": index,
+                "capabilities": startup.lane_capabilities(index),
                 "device_id": device.map(|device| device.device_id),
                 "device_listen_port": device.and_then(|device| device.device_listen_port),
                 "engine_id": engine_id,
@@ -149,6 +157,7 @@ fn hixl_check(
             .map(|status| status.state.to_string())
             .unwrap_or_else(|| if configured {"unsupported"} else {"off"}.into()),
         "startup_fallback": startup_fallback,
+        "fallback_reason": fallback_reason,
         "engine_generation": status.map(|status| status.generation),
         "allocated_bytes": status.map_or(0, |status| status.allocated_bytes),
         "quarantined_bytes": status.map_or(0, |status| status.quarantined_bytes),
@@ -167,7 +176,10 @@ fn hixl_check(
 mod hixl_health_tests {
     use super::hixl_check;
     use crate::config::{DataMode, HixlConfig, HixlDeviceConfig, HixlTransport};
-    use afs_transport::hixl::{EngineInfo, ReadTransport, RuntimeState, RuntimeStatus};
+    use crate::node::HixlStartup;
+    use afs_transport::hixl::{
+        EngineInfo, HixlCapabilities, ReadTransport, RuntimeState, RuntimeStatus,
+    };
 
     const MIB: usize = 1024 * 1024;
 
@@ -213,7 +225,7 @@ mod hixl_health_tests {
             DataMode::Auto,
             true,
             Some(&status),
-            1,
+            &HixlStartup::default(),
             &[],
             std::slice::from_ref(&status),
         );
@@ -241,7 +253,7 @@ mod hixl_health_tests {
             DataMode::Hixl,
             true,
             Some(&status),
-            1,
+            &HixlStartup::default(),
             &[],
             std::slice::from_ref(&status),
         );
@@ -319,13 +331,45 @@ mod hixl_health_tests {
             DataMode::Hixl,
             true,
             Some(&aggregate),
-            2,
+            &HixlStartup {
+                capabilities: vec![
+                    HixlCapabilities {
+                        linux_kernel: Some("6.6".into()),
+                        hdk: Some("driver".into()),
+                        cann_runtime: Some("runtime".into()),
+                        hixl: Some("engine".into()),
+                        hcomm: Some("comm".into()),
+                        soc: Some("chip".into()),
+                        auto_connect: Some(false),
+                        client_server_comm: Some(true),
+                        allocator: None,
+                    },
+                    HixlCapabilities::default(),
+                ],
+                ..Default::default()
+            },
             &infos,
             &lane_statuses,
         );
 
         assert!(check.ready);
         assert_eq!(check.body["lane_count"], 2);
+        assert_eq!(
+            check.body["lanes"][0]["capabilities"],
+            serde_json::json!({
+                "linux_kernel": "6.6", "hdk": "driver", "cann_runtime": "runtime",
+                "hixl": "engine", "hcomm": "comm", "soc": "chip",
+                "auto_connect": false, "client_server_comm": true, "allocator": null
+            })
+        );
+        assert_eq!(
+            check.body["lanes"][1]["capabilities"],
+            serde_json::json!({
+                "linux_kernel": null, "hdk": null, "cann_runtime": null,
+                "hixl": null, "hcomm": null, "soc": null,
+                "auto_connect": null, "client_server_comm": null, "allocator": null
+            })
+        );
         #[cfg(feature = "ownerfs")]
         assert_eq!(check.body["internal_protocol_version"], 1);
         assert_eq!(check.body["relay_hbm_budget_bytes"], 128 * MIB);
@@ -372,9 +416,19 @@ mod hixl_health_tests {
             DataMode::Hixl,
             true,
             Some(&status),
-            1,
+            &HixlStartup {
+                capabilities: vec![HixlCapabilities {
+                    allocator: Some("acl_vmm"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
             &[],
             std::slice::from_ref(&status),
+        );
+        assert_eq!(
+            check.body["lanes"][0]["capabilities"]["allocator"],
+            "acl_vmm"
         );
         assert_eq!(check.body["transport"], "roce");
         assert_eq!(check.body["actual_mode"], "hccs_fabric");
@@ -403,7 +457,7 @@ mod hixl_health_tests {
             DataMode::Hixl,
             true,
             Some(&status),
-            1,
+            &HixlStartup::default(),
             &[],
             std::slice::from_ref(&status),
         );
@@ -433,7 +487,7 @@ mod hixl_health_tests {
             DataMode::Hixl,
             true,
             None,
-            1,
+            &HixlStartup::default(),
             &[info],
             &[],
         );
@@ -449,7 +503,7 @@ mod hixl_health_tests {
             DataMode::Grpc,
             true,
             None,
-            0,
+            &HixlStartup::default(),
             &[],
             &[],
         );

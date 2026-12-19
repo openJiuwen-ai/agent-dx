@@ -15,6 +15,41 @@
 #endif
 
 namespace afs_hixl_fabric {
+std::string loaded_hixl_version(const void *register_entry) {
+    // Use the owning DSO's canonical path, never ADX_CANN_PATH or an ACL version.
+    Dl_info owner{};
+    if (register_entry == nullptr || !dladdr(register_entry, &owner) || owner.dli_fname == nullptr ||
+        owner.dli_fname[0] != '/') {
+        return {};
+    }
+    std::error_code error;
+    const auto library = std::filesystem::canonical(owner.dli_fname, error);
+    if (error || library.filename() != "libcann_hixl.so") { return {}; }
+    const auto lib_dir = library.parent_path();
+    const auto target_dir = lib_dir.parent_path();
+    if (lib_dir.filename() != "lib64" ||
+        (target_dir.filename() != "aarch64-linux" && target_dir.filename() != "x86_64-linux")) {
+        return {};
+    }
+
+    // The HIXL package installs this metadata alongside TARGET_ENV/lib64.
+    const auto metadata = target_dir.parent_path() / "share/info/hixl/version.info";
+    if (std::filesystem::canonical(metadata, error) != metadata || error ||
+        !std::filesystem::is_regular_file(metadata, error) || error) {
+        return {};
+    }
+    std::ifstream version(metadata);
+    std::string line;
+    std::string found;
+    while (std::getline(version, line)) {
+        if (!line.empty() && line.back() == '\r') { line.pop_back(); }
+        if (line.compare(0, 8, "Version=") != 0) { continue; }
+        if (!found.empty() || line.size() == 8 || line.size() >= 8 + 128) { return {}; }
+        found = line.substr(8);
+    }
+    return version.eof() && !version.bad() ? found : std::string{};
+}
+
 namespace {
 // dladdr must identify the loaded libafs_hixl.so, even when AFS_HIXL_MODULE
 // points outside the executable directory. Never search the working directory.
@@ -31,40 +66,10 @@ Function symbol(void *library, const char *name) {
 }
 
 bool loaded_hixl_preserves_adxl_allocation(const void *register_entry) {
-    // Use the owning DSO's canonical path, never ADX_CANN_PATH or an ACL version.
-    Dl_info owner{};
-    if (register_entry == nullptr || !dladdr(register_entry, &owner) || owner.dli_fname == nullptr ||
-        owner.dli_fname[0] != '/') {
-        return false;
-    }
-    std::error_code error;
-    const auto library = std::filesystem::canonical(owner.dli_fname, error);
-    if (error || library.filename() != "libcann_hixl.so") { return false; }
-    const auto lib_dir = library.parent_path();
-    const auto target_dir = lib_dir.parent_path();
-    if (lib_dir.filename() != "lib64" ||
-        (target_dir.filename() != "aarch64-linux" && target_dir.filename() != "x86_64-linux")) {
-        return false;
-    }
-
-    // The HIXL package installs this metadata alongside TARGET_ENV/lib64.
     // 9.0's ADXL guard can drop the allocator-owned reference on failure.
-    // The audited 9.1/9.2 package lines preserve it; other versions fail closed.
-    const auto metadata = target_dir.parent_path() / "share/info/hixl/version.info";
-    if (std::filesystem::canonical(metadata, error) != metadata || error ||
-        !std::filesystem::is_regular_file(metadata, error) || error) {
-        return false;
-    }
-    std::ifstream version(metadata);
-    std::string line;
-    bool found = false;
-    while (std::getline(version, line)) {
-        if (!line.empty() && line.back() == '\r') { line.pop_back(); }
-        if (line.compare(0, 8, "Version=") != 0) { continue; }
-        if (found || (line != "Version=9.1.0" && line != "Version=9.2.0")) { return false; }
-        found = true;
-    }
-    return found && version.eof() && !version.bad();
+    // Only the audited releases preserve it; a probe is not proof of ownership.
+    const auto version = loaded_hixl_version(register_entry);
+    return version == "9.1.0" || version == "9.2.0";
 }
 
 #ifdef AFS_HIXL_HAVE_ACL_FABRIC_VMM
