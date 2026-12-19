@@ -115,6 +115,7 @@ fn request(
             port: None,
         },
         ttl_seconds: ttl,
+        retry_of: None,
         metadata_digest: None,
     }
 }
@@ -574,7 +575,7 @@ async fn expired_forwarding_releases_capacity_once_without_replay() {
     complete(&a, &two, &second).await;
     assert!(matches!(
         a.try_admit_service(&two, 200_000).await.unwrap(),
-        Admission::Duplicate(saved) if saved.phase == adx_agent_core::session::ReceiptPhase::Suspect
+        Admission::Duplicate(saved) if !saved.unsent && saved.phase == adx_agent_core::session::ReceiptPhase::Suspect
     ));
     for receipt in [&first, &second] {
         assert!(a
@@ -802,6 +803,52 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     assert_eq!(drained.target, 0);
     assert_eq!(drained.committed_slots(), 3);
     assert_eq!(drained.draining_by_version["1"], 3);
+}
+
+#[tokio::test]
+async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_stop() {
+    let a = AgentState::new(Arc::new(MemoryRepository::default()));
+    ready_pool(&a, "tenant", "prod").await;
+    let mut r = request("tenant", "prod", "retry", "operation", None);
+    let deadline = adx_agent_core::unix_time_millis() + 120000;
+    let first = reserve(&a, &r, deadline).await;
+    let m = member_for(&a, &first).await;
+    r.retry_of = Some(first.admission_id.clone());
+    assert!(matches!(
+        a.try_admit_service(&r, deadline).await.unwrap(),
+        Admission::Duplicate(_)
+    ));
+    a.fence_service_member(&m).await.unwrap();
+    let m = a
+        .service_member_by_binding(&m.binding)
+        .await
+        .unwrap()
+        .unwrap();
+    a.sweep_service_activity(&m).await.unwrap();
+    assert!(matches!(
+        a.try_admit_service(&r, deadline).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    let mut external = r.clone();
+    external.retry_of = None;
+    assert!(matches!(
+        a.try_admit_service(&external, deadline).await.unwrap(),
+        Admission::Duplicate(_)
+    ));
+    let mut config = read_pool(&a, "prod").await;
+    config.policy.max_replicas = 2;
+    config.policy.reserved_replicas = 2;
+    let alias = apply_pool(&a, config, "replace").await;
+    let next = allocate(&a, &alias, "1").await.unwrap();
+    mark_ready(&a, &next, "new-runtime").await;
+    let new = reserve(&a, &r, deadline).await;
+    assert_eq!(new.attempt, 2);
+    assert_eq!(new.mapping.runtime_id, "new-runtime");
+    assert!(a
+        .complete_service_request(&external, &first.admission_id)
+        .await
+        .is_err());
+    assert_eq!(saved_session(&a, &r).await.in_flight, 1);
 }
 
 #[tokio::test]
