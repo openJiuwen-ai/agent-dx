@@ -137,7 +137,7 @@ impl Controller {
         });
         self.operation_intent(adx_core::observation::OperationIntent::User);
         self.publish_operation_intent().await?;
-        self.cleanup().await?;
+        self.cleanup(EgressTeardown::RestartPending).await?;
         self.transition(Event::Fail)?;
         self.start_attempt(
             true,
@@ -741,7 +741,7 @@ impl Controller {
         {
             // The backend may have started checkpointing. Never tell EXECD to cancel an
             // "unstarted" checkpoint here, and never advertise the execution as ready.
-            let cleanup = self.cleanup().await;
+            let cleanup = self.cleanup(EgressTeardown::Terminal).await;
             self.transition(Event::Fail)?;
             self.sync().await?;
             cleanup?;
@@ -927,6 +927,12 @@ impl Controller {
                     .await?,
             );
             let runtime_ms = runtime_started.elapsed().as_secs_f64() * 1_000.0;
+            // The resumed runtime is fenced before readiness is observable,
+            // mirroring the create path: the start-class directive (resume
+            // or transferred recovery) carried the configuration and staged
+            // it as the entry's truth before dispatch; the prior install
+            // was released with the paused runtime.
+            self.services.ensure_egress_ready(&self.record).await?;
             let ready_started = Instant::now();
             self.services.readiness.wait_ready(&self.record).await?;
             let readiness_ms = ready_started.elapsed().as_secs_f64() * 1_000.0;
@@ -961,7 +967,7 @@ impl Controller {
             if let Error::ProbeFailed(failure) = error {
                 self.record.failure = Some(failure.clone().into());
             }
-            match self.cleanup().await {
+            match self.cleanup(EgressTeardown::Terminal).await {
                 Ok(()) => {
                     self.record.runtime.ip = None;
                     if !execution_admitted

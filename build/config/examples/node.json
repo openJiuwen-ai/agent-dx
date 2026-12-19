@@ -22,8 +22,11 @@
   "report_interval_seconds": 5,
   "reconciliation_full_interval_seconds": 60,
   "reconciliation_batch_size": 128,
+  "access_encryption_key_file": "/opt/adx/config/secrets/access-key",
   "sandboxd_health_failure_threshold": 3,
   "sandboxd_health_failure_seconds": 30,
+  "egress_diversion_failure_threshold": 3,
+  "egress_diversion_failure_seconds": 30,
   "rpc_timeout_seconds": 30,
   "execd_port": 50090,
   "runtime_control": {
@@ -57,6 +60,7 @@
   },
   "metrics_listen": "127.0.0.1:19091",
   "runtime_ready_timeout_seconds": 120,
+  "egress": {},
   "runtime_profile": {
     "rootfs": {
       "runtime_class": "runsc",

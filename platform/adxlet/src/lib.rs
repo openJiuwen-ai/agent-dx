@@ -8,6 +8,8 @@ pub mod admin;
 pub mod checkpoint;
 pub mod control_stream;
 mod controller;
+pub mod egress_config;
+pub mod egress_control;
 mod local;
 pub use local::LocalReservation;
 pub mod jiuwenbox;
@@ -514,6 +516,7 @@ pub(crate) struct Admission {
     maintenance: bool,
     pressure_blockers: [Option<NodeAdmissionBlocker>; 2],
     sandboxd_healthy: bool,
+    egress_diversion_healthy: bool,
     runtime_classes: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -528,6 +531,7 @@ impl Admission {
             self.pressure_blockers[0],
             self.pressure_blockers[1],
             (!self.sandboxd_healthy).then_some(Blocker::SandboxdUnhealthy),
+            (!self.egress_diversion_healthy).then_some(Blocker::EgressDiversionUnverified),
             (used.cpu_millis > capacity.cpu_millis).then_some(Blocker::CpuOvercommit),
             (used.memory_bytes > capacity.memory_bytes).then_some(Blocker::MemoryOvercommit),
             (used.disk_bytes > capacity.disk_bytes).then_some(Blocker::DiskOvercommit),
@@ -550,6 +554,7 @@ impl Admission {
         if self.maintenance
             || self.pressure_blockers.iter().any(Option::is_some)
             || !self.sandboxd_healthy
+            || !self.egress_diversion_healthy
             || self
                 .runtime_classes
                 .as_ref()
@@ -625,6 +630,38 @@ pub(crate) struct Services {
     metrics: metrics::Metrics,
     health_failure_threshold: Option<u32>,
     upgrade: Arc<upgrade::UpgradeGate>,
+    /// The node's handle on its Egress data plane once the node
+    /// configuration carries an `egress` section; access-managed
+    /// environments cannot start or resume without it.
+    egress: Option<Arc<egress_control::EgressControl>>,
+    /// The runtime bindings the node asked the data plane to hold, by
+    /// environment: every installed or adopted execution it did not
+    /// release. A replay re-registers exactly these.
+    egress_bindings: Mutex<BTreeMap<String, EgressBinding>>,
+    /// Runs the data plane's binding changes one at a time — a release,
+    /// a replay — so a replay never re-registers an execution whose
+    /// release it would race with.
+    egress_serial: tokio::sync::Mutex<()>,
+}
+
+/// One runtime binding the node holds on the data plane.
+#[derive(Clone)]
+struct EgressBinding {
+    identity: adx_core::runtime::RuntimeIdentity,
+    sandbox_ip: Option<std::net::IpAddr>,
+    /// The environment's static access configuration, when managed;
+    /// `None` registers the transparent relay instead.
+    config: Option<adx_core::access_control::EnvironmentAccessConfig>,
+}
+
+impl EgressBinding {
+    fn of(record: &EnvironmentRecord) -> Self {
+        Self {
+            identity: execution_identity(record),
+            sandbox_ip: record.runtime.ip,
+            config: record.spec.access.clone(),
+        }
+    }
 }
 
 impl Services {
@@ -646,6 +683,153 @@ impl Services {
     async fn reopen_route(&self, record: &EnvironmentRecord) -> Result<()> {
         let _execution = self.execution(record, "route").await?;
         self.routes.reopen(record).await
+    }
+
+    /// Install the access configuration of one access-managed runtime
+    /// before it can become ready, or register an unmanaged sandbox's
+    /// transparent relay (SE-04). On a node with the data plane every
+    /// sandbox's traffic is diverted to the front door, so an unmanaged
+    /// sandbox needs its registration as much as a managed one needs its
+    /// install; an access-managed environment on a node without the data
+    /// plane fails closed. An unmanaged start does not depend on the data
+    /// plane answering: the node-level diversion outlives the data plane
+    /// and keeps the sandbox's connections from leaving the node directly,
+    /// so the binding is held and replayed once the data plane answers
+    /// again. An installed or registered runtime is a binding the node
+    /// holds until it releases it.
+    async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<()> {
+        match (&self.egress, record.spec.access.as_ref()) {
+            (None, None) => Ok(()),
+            (Some(control), None) => {
+                // (SE-04) Unmanaged on a diverted node: register the
+                // transparent relay before the sandbox can become ready —
+                // otherwise its diverted connections answer 451. A data
+                // plane that cannot be reached fails the registration,
+                // not the start: its replay delivers the binding, and the
+                // diversion keeps the traffic from leaving the node
+                // directly in the meantime.
+                let binding = EgressBinding::of(record);
+                // Boxed like the managed gate: the action must not add to
+                // the start chain's stack.
+                let registered =
+                    Box::pin(control.note_unmanaged(&binding.identity, binding.sandbox_ip)).await;
+                if let Err(error @ Error::Unavailable(_)) = &registered {
+                    adx_observability::warn!(
+                        %error,
+                        environment_id = %binding.identity.environment_id,
+                        "unmanaged sandbox started while its Egress registration is pending"
+                    );
+                } else {
+                    registered?;
+                }
+                self.hold_egress_binding(binding);
+                Ok(())
+            }
+            (Some(control), Some(config)) => {
+                let binding = EgressBinding::of(record);
+                // Boxed: the start chain's own state already sits near the
+                // debug test-thread stack budget; the action must not add
+                // to it.
+                Box::pin(control.install(&binding.identity, binding.sandbox_ip, config.clone()))
+                    .await?;
+                self.hold_egress_binding(binding);
+                Ok(())
+            }
+            (None, Some(_)) => Err(Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )),
+        }
+    }
+
+    fn hold_egress_binding(&self, binding: EgressBinding) {
+        self.egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .insert(binding.identity.environment_id.clone(), binding);
+    }
+
+    /// Forget the bindings `matching` selects. Called under the
+    /// serialization of the data plane's binding changes.
+    fn forget_egress_bindings(&self, matching: impl Fn(&EgressBinding) -> bool) {
+        self.egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .retain(|_, binding| !matching(binding));
+    }
+
+    /// Release one environment's entry during terminal teardown (pause,
+    /// destroy, reassignment), between route retirement and runtime
+    /// removal. The whole entry goes; a resume re-creates it from the
+    /// directive's configuration.
+    async fn drop_egress(&self, environment_id: &str) {
+        let _serial = self.egress_serial.lock().await;
+        self.forget_egress_bindings(|binding| binding.identity.environment_id == environment_id);
+        if let Some(control) = &self.egress {
+            control.drop_environment(environment_id).await;
+        }
+    }
+
+    /// Clear only the runtime binding while a local crash-restart is
+    /// pending: the entry's truth stays, so the restart re-installs
+    /// without a Coordinator directive.
+    async fn drop_egress_binding(&self, environment_id: &str) {
+        let _serial = self.egress_serial.lock().await;
+        self.forget_egress_bindings(|binding| binding.identity.environment_id == environment_id);
+        if let Some(control) = &self.egress {
+            control.drop_binding_for_restart(environment_id).await;
+        }
+    }
+
+    /// Best-effort release for one orphaned runtime.
+    async fn drop_egress_runtime(&self, runtime_id: &str) {
+        let _serial = self.egress_serial.lock().await;
+        self.forget_egress_bindings(|binding| binding.identity.runtime_id == runtime_id);
+        if let Some(control) = &self.egress {
+            control.drop_runtime(runtime_id).await;
+        }
+    }
+
+    /// Register a recovered execution with its static access
+    /// configuration — or, for an unmanaged recovery, as the transparent
+    /// relay it was (SE-04). A managed recovery on a node without the
+    /// data plane surfaces as an error instead of running silent.
+    async fn note_egress_adoption(&self, record: &EnvironmentRecord) -> Result<()> {
+        match (&self.egress, record.spec.access.as_ref()) {
+            (None, None) => Ok(()),
+            (Some(control), None) => {
+                // (SE-04) The recovered sandbox's diverted connections
+                // transparently relayed again.
+                let binding = EgressBinding::of(record);
+                control
+                    .note_unmanaged(&binding.identity, binding.sandbox_ip)
+                    .await?;
+                self.hold_egress_binding(binding);
+                Ok(())
+            }
+            (Some(control), Some(config)) => {
+                let binding = EgressBinding::of(record);
+                control
+                    .install(&binding.identity, binding.sandbox_ip, config.clone())
+                    .await?;
+                self.hold_egress_binding(binding);
+                Ok(())
+            }
+            (None, Some(_)) => Err(Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )),
+        }
+    }
+}
+
+/// The execution identity of a node record: what the data plane binds an
+/// access configuration to.
+fn execution_identity(record: &EnvironmentRecord) -> adx_core::runtime::RuntimeIdentity {
+    adx_core::runtime::RuntimeIdentity {
+        environment_id: record.spec.id.clone(),
+        runtime_id: record.runtime.id.clone(),
+        ownership_generation: record.assignment.generation,
     }
 }
 
@@ -748,6 +932,7 @@ impl Adxlet {
                     maintenance: false,
                     pressure_blockers: [None; 2],
                     sandboxd_healthy: true,
+                    egress_diversion_healthy: true,
                     runtime_classes: None,
                 })),
                 pressure: Arc::new(RwLock::new(PressureBoard::default())),
@@ -765,6 +950,9 @@ impl Adxlet {
                 metrics: metrics::Metrics::default(),
                 health_failure_threshold: None,
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
+                egress: None,
+                egress_bindings: Mutex::new(BTreeMap::new()),
+                egress_serial: tokio::sync::Mutex::new(()),
             }),
             environments: Arc::default(),
             reconciliation_overflow: Arc::default(),
@@ -818,6 +1006,61 @@ impl Adxlet {
             .ok_or(Error::Conflict)?
             .pressure_pause_options = options;
         Ok(self)
+    }
+
+    /// Attach the node's handle on its Egress data plane. Configure before
+    /// obtaining any Environment handles; access-managed environments
+    /// cannot start or resume without it once attached here.
+    pub fn with_egress(mut self, control: Arc<egress_control::EgressControl>) -> Result<Self> {
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .egress = Some(control);
+        Ok(self)
+    }
+
+    /// Re-register every runtime binding the node holds with the data
+    /// plane: the replay a data plane needs after it restarted and holds
+    /// no entry. A managed binding installs its static configuration
+    /// again; an unmanaged binding re-registers its transparent relay. A data plane
+    /// that cannot be reached fails the replay; an execution it refuses
+    /// is logged and skipped. A binding the node released is not part of
+    /// the replay.
+    pub async fn replay_egress_adoption(&self) -> Result<()> {
+        let Some(control) = self.services.egress.clone() else {
+            return Ok(());
+        };
+        let _serial = self.services.egress_serial.lock().await;
+        let bindings: Vec<EgressBinding> = self
+            .services
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        for binding in bindings {
+            // Boxed like the start gate: the action must not add to the
+            // state the caller already keeps on its stack.
+            let replayed = match binding.config.clone() {
+                Some(config) => {
+                    Box::pin(control.install(&binding.identity, binding.sandbox_ip, config)).await
+                }
+                None => {
+                    Box::pin(control.note_unmanaged(&binding.identity, binding.sandbox_ip)).await
+                }
+            };
+            if let Err(error) = replayed {
+                if matches!(error, Error::Unavailable(_)) {
+                    return Err(error);
+                }
+                adx_observability::warn!(
+                    environment_id = %binding.identity.environment_id,
+                    %error,
+                    "bound execution was not replayed onto the Egress data plane"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn with_runtime_control(
@@ -939,6 +1182,26 @@ impl Adxlet {
                 .map_err(|_| Error::Unavailable("node admission state unavailable".into()))?;
             let changed = admission.sandboxd_healthy != healthy;
             admission.sandboxd_healthy = healthy;
+            changed
+        };
+        if changed {
+            self.reconciliation_requested.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Apply the observed health of the node's Egress diversion (SE-02)
+    /// without changing maintenance or resource admission. Returns
+    /// Unavailable if the admission state cannot be locked.
+    pub fn set_egress_diversion_healthy(&self, healthy: bool) -> Result<()> {
+        let changed = {
+            let mut admission = self
+                .services
+                .admission
+                .lock()
+                .map_err(|_| Error::Unavailable("node admission state unavailable".into()))?;
+            let changed = admission.egress_diversion_healthy != healthy;
+            admission.egress_diversion_healthy = healthy;
             changed
         };
         if changed {

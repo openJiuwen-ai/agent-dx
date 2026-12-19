@@ -11,6 +11,7 @@
 {{- if .export_environment_labels }}{{ $_ := set $config "metrics" . }}{{ end -}}
 {{- end -}}
 {{- if $v.coordinator.autoscaling_listen }}{{ $_ := set $config "autoscaling_listen" $v.coordinator.autoscaling_listen }}{{ end -}}
+{{- if $v.secrets.access_encryption_key }}{{ $_ := set $config "access_encryption_key_file" "/access-key/access-key" }}{{ end -}}
 {{- if eq $v.internal_security "network" -}}
 {{- $_ := set $config "advertised_address" "http://${POD_IP}:17000" -}}
 {{- end -}}

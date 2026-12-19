@@ -96,6 +96,43 @@ class CoreHelmChartTests(unittest.TestCase):
             {"key": "run-ingress.der", "path": "ingress.der"}, credentials["secret"]["items"]
         )
 
+    def test_access_encryption_key_secret_mounts_into_coordinator_and_nodes(self):
+        objects = _render_core(extra=["secrets.access_encryption_key=adx-access-key"])
+        index = _by_kind_name(objects)
+        coordinator = index[("Deployment", "coordinator")]
+        pod = coordinator["spec"]["template"]["spec"]
+        volume = next(v for v in pod["volumes"] if v["name"] == "access-key")
+        self.assertEqual(volume["secret"]["secretName"], "adx-access-key")
+        self.assertIn(
+            {"mountPath": "/access-key", "name": "access-key", "readOnly": True},
+            pod["containers"][0]["volumeMounts"],
+        )
+        config_map = next(
+            d for d in objects
+            if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
+        )
+        service = json.loads(config_map["data"]["deployment.yaml"])["services"][0]
+        self.assertEqual(
+            service["config"]["access_encryption_key_file"], "/access-key/access-key"
+        )
+        node = index[("StatefulSet", "adx-node")]
+        node_pod = node["spec"]["template"]["spec"]
+        node_volume = next(v for v in node_pod["volumes"] if v["name"] == "access-key")
+        self.assertEqual(node_volume["secret"]["secretName"], "adx-access-key")
+        self.assertIn(
+            {"mountPath": "/access-key", "name": "access-key", "readOnly": True},
+            node_pod["containers"][0]["volumeMounts"],
+        )
+        node_config_map = next(
+            d for d in objects
+            if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-adx-node-")
+        )
+        node_files = json.loads(node_config_map["data"]["deployment.yaml"])
+        node_service = next(s for s in node_files["services"] if s["role"] == "adxlet")
+        self.assertEqual(
+            node_service["config"]["access_encryption_key_file"], "/access-key/access-key"
+        )
+
     def test_helm_show_values_includes_workload_defaults_and_public_redis_image(self):
         result = _helm(["show", "values", str(CORE_CHART)])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -620,3 +657,44 @@ class CoreHelmChartTests(unittest.TestCase):
                 f"auth.unauthenticated_tenant={bad}",
             ])
             self.assertNotEqual(res.returncode, 0, bad)
+
+    def _node_deployment(self, docs):
+        core = _by_kind_name(docs)
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(
+            volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+        )
+        deployment = json.loads(core[("ConfigMap", bootstrap)]["data"]["deployment.yaml"])
+        return core, pod, deployment
+
+    def test_node_egress_reaches_adxlet_with_defaults(self):
+        core, pod, deployment = self._node_deployment(
+            _render_core(extra_json=['node.egress={"internal_endpoints":["10.0.0.5:9000"]}'])
+        )
+        self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))
+        egress_config = deployment["services"][0]["config"]["egress"]
+        self.assertEqual(egress_config["endpoint"], "0.0.0.0:19004")
+        # The diversion covers the range sandboxd assigns sandbox addresses from.
+        self.assertEqual(egress_config["sandbox_cidr"], "10.233.16.0/20")
+        self.assertIn("10.0.0.5:9000", egress_config["internal_endpoints"])
+        self.assertIn("${ADX_NODE_HOST}:17002", egress_config["internal_endpoints"])
+
+    def test_node_egress_diverts_the_sandbox_address_range_of_the_node(self):
+        def sandbox_cidr(target_cidr, egress):
+            _, _, deployment = self._node_deployment(_render_core(
+                extra=[f"node.sandbox_target_cidr={target_cidr}"],
+                extra_json=[f"node.egress={json.dumps(egress)}"],
+            ))
+            return deployment["services"][0]["config"]["egress"]["sandbox_cidr"]
+
+        # The diversion covers the range sandboxd assigns sandbox addresses from.
+        self.assertEqual(sandbox_cidr("10.240.0.0/16", {}), "10.240.0.0/16")
+        # A range named for the data plane is kept as written.
+        self.assertEqual(
+            sandbox_cidr("10.240.0.0/16", {"sandbox_cidr": "10.250.0.0/16"}), "10.250.0.0/16"
+        )
+
+    def test_default_render_has_no_egress_and_no_ca_secret(self):
+        core, pod, deployment = self._node_deployment(_render_core())
+        self.assertNotIn("egress", deployment["services"][0]["config"])
+        self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))

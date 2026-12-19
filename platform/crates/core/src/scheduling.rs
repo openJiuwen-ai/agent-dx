@@ -5,6 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Reserved registration label for the machine identity reported by adxlet.
 pub const NODE_HOST_UUID_LABEL: &str = "ADX_NODE_HOST_UUID";
+/// Reserved registration label reported by an adxlet whose Egress data plane
+/// has confirmed node-level diversion and can enforce inline access rules.
+pub const NODE_INLINE_ACCESS_LABEL: &str = "ADX_INLINE_ACCESS";
+pub const NODE_INLINE_ACCESS_V1: &str = "v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -357,6 +357,16 @@ impl Adxlet {
                     && r.spec.tenant_id == runtime.tenant_id
             }) {
                 self.restore_execution(record, &runtime.runtime_id)?;
+                // Executions that survived the node process register again:
+                // access-managed ones with their static configuration from
+                // the record, unmanaged ones as transparent relays. Older
+                // revisions of the same environment are orphans, reaped by
+                // the controller's authority check instead.
+                if record.runtime.id == runtime.runtime_id {
+                    if let Err(error) = self.services.note_egress_adoption(record).await {
+                        deferred(&mut failure, &record.spec.id, error);
+                    }
+                }
             }
         }
         let protected = stream::iter(controllers.clone())

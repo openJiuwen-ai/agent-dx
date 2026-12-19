@@ -1,4 +1,4 @@
-use super::Controller;
+use super::{Controller, EgressTeardown};
 use adx_core::{EnvironmentState, Error, Event, Result};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -185,7 +185,7 @@ impl Controller {
             }
             if self.restart_after.is_some_and(|due| Instant::now() >= due) {
                 // A failed cleanup is never permission to start a second runtime.
-                self.cleanup().await?;
+                self.cleanup(EgressTeardown::RestartPending).await?;
                 self.start_attempt(true, false, None).await?;
             }
         } else if self.record.state == EnvironmentState::Failed {
@@ -193,7 +193,7 @@ impl Controller {
             let input_count = self.record.execution_artifacts.len();
             // Failed creates release capacity independently of backend cleanup.
             // Retrying cleanup must not delay publication of that released ledger.
-            let cleanup = self.cleanup().await;
+            let cleanup = self.cleanup(EgressTeardown::Terminal).await;
             let record_changed = held != self.record.resources_held
                 || input_count != self.record.execution_artifacts.len();
             if record_changed {
@@ -272,7 +272,7 @@ impl Controller {
 
     async fn unexpected_exit_inner(&mut self) -> Result<()> {
         self.idle = None;
-        let cleanup = self.cleanup().await;
+        let cleanup = self.cleanup(EgressTeardown::RestartPending).await;
         self.transition(Event::Fail)?;
         if self.record.spec.execution.failover {
             self.record.restart_pending = false;

@@ -375,6 +375,34 @@ mod tests {
     }
 
     #[test]
+    fn clone_never_inherits_inline_access_but_keeps_explicit_request_access() {
+        let snapshot = source("s3");
+        let inherited = inherit_template(clone_request(&snapshot), &snapshot, None).unwrap();
+        assert!(inherited.access.is_none());
+
+        let mut request = clone_request(&snapshot);
+        request.access = Some(pb::EnvironmentAccessConfig {
+            inline_policy: Some(pb::InlinePolicy {
+                rules: vec![pb::EgressRule {
+                    r#match: Some(pb::EgressMatch {
+                        scheme: "http".into(),
+                        host: "reports.example.test".into(),
+                        port: Some(80),
+                        method: Some("POST".into()),
+                        path_exact: Some("/v1/reports".into()),
+                    }),
+                    set_request_headers: [("X-API-Key".to_string(), "new-secret".to_string())]
+                        .into_iter()
+                        .collect(),
+                }],
+            }),
+        });
+        let explicit = inherit_template(request, &snapshot, None).unwrap();
+        assert!(explicit.access.is_some());
+        assert_eq!(explicit.access.unwrap().rules().len(), 1);
+    }
+
+    #[test]
     fn clone_accepts_new_scheduling_requests_without_changing_saved_limits() {
         let mut snapshot = source("s3");
         snapshot.template.execution.limits = adx_core::execution::ResourceLimits {

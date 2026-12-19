@@ -387,6 +387,7 @@ macro_rules! coordinator_stub {
 }
 
 coordinator_stub![
+    get_capabilities(GetCapabilitiesRequest) -> GetCapabilitiesResponse,
     get_environment_control(GetEnvironmentControlRequest) -> EnvironmentControlRecord,
     batch_get_environment_control(BatchGetEnvironmentControlRequest) -> BatchGetEnvironmentControlResponse,
     update_environment_control(UpdateEnvironmentControlRequest) -> EnvironmentControlRecord,
@@ -629,4 +630,8 @@ async fn capabilities_advertise_the_denylist_contract() {
         .as_array()
         .unwrap()
         .contains(&json!("host-path-denylist-v1")));
+    assert!(!body["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("inline-access-v1")));
 }

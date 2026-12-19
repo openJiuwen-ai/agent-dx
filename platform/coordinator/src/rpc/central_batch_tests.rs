@@ -156,6 +156,26 @@ async fn actor_continues_across_multiple_rounds_after_capacity_notification() {
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn assigned_reservation_carries_the_create_time_access_authority() {
+    let (_redis, rpc) = fixture().await;
+    let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+        "id":"batch-access","tenant_id":"tenant","image":"image",
+        "runtime_class":"runsc","priority":0,
+        "resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0},
+        "access":{"inlinePolicy":{"rules":[{"match":{"scheme":"http","host":"api.example.com","port":80}}]}}
+    }))
+    .unwrap();
+    let request = submit(&rpc, spec.clone(), Duration::from_secs(4));
+    queued(&rpc, "batch-access", true).await;
+    register(&rpc, 1).await;
+    let (_, plan) = request.await.unwrap().unwrap();
+    let stored = plan.unwrap().stored;
+    assert_eq!(stored.spec.access, spec.access);
+    assert!(stored.spec.access.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
 async fn actor_cancellation_wakes_and_removes_unassigned_request() {
     let (_redis, rpc) = fixture().await;
     let request = submit(&rpc, spec("cancelled"), Duration::from_secs(4));

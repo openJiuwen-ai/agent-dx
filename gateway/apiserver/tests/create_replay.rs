@@ -28,6 +28,62 @@ use tonic::{Request, Response, Status};
 include!("support/create_fixture.rs");
 
 #[tokio::test]
+async fn inline_access_rejects_duplicate_exact_header_keys_at_http_boundary() {
+    let fixture = Fixture::new().await;
+    let headers = [
+        (
+            "Authorization",
+            "Bearer admin-detail-key-00000000000000000000".into(),
+        ),
+        ("Content-Type", "application/json".into()),
+    ];
+    let body = r#"{"image":"tools:1","access":{"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"secret-one","X-API-Key":"secret-two"}}]}}}"#;
+    let response = http::request(
+        fixture.api.clone(),
+        "POST",
+        "/api/environment/v1/environments",
+        &headers,
+        body,
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 400, "{:?}", response.body());
+    let body = String::from_utf8_lossy(response.body());
+    assert!(!body.contains("secret-one"));
+    assert!(!body.contains("secret-two"));
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn inline_access_is_rejected_on_plaintext_transport_without_submission() {
+    let fixture = Fixture::new().await;
+    let headers = [
+        (
+            "Authorization",
+            "Bearer admin-detail-key-00000000000000000000".into(),
+        ),
+        ("Content-Type", "application/json".into()),
+    ];
+    for access in [
+        json!({}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"secret"}}]}}),
+    ] {
+        let body = json!({"image":"tools:1", "access":access});
+        let response = http::request(
+            fixture.api.clone(),
+            "POST",
+            "/api/environment/v1/environments",
+            &headers,
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409, "{:?}", response.body());
+        let error: Value = serde_json::from_slice(response.body()).unwrap();
+        assert!(!error.to_string().contains("secret"));
+    }
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn e2b_queries_report_runtime_sizes_for_oversubscribed_records() {
     let fixture =
         Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;

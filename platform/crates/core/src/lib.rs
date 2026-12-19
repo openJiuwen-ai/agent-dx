@@ -2,7 +2,6 @@
 
 pub mod access_control;
 pub mod checkpoint;
-pub mod egress_ca;
 pub mod lifecycle;
 pub mod runtime_profile;
 pub mod snapshot_preparation;
@@ -20,6 +19,7 @@ pub mod probes;
 pub mod redis_url;
 pub mod runtime;
 pub mod scheduling;
+pub mod secret_storage;
 pub mod volumes;
 
 use scheduling::{DeviceAllocation, DeviceLedger, DeviceRequest};
@@ -244,6 +244,11 @@ impl Resources {
 pub struct EnvironmentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envd: Option<envd::EnvdServiceConfig>,
+    /// Static inline egress access configuration. Presence marks the
+    /// environment egress-managed for its whole lifetime; it travels with
+    /// the spec through checkpoint and resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<access_control::EnvironmentAccessConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_policy: Option<environment_control::RunPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +292,9 @@ impl EnvironmentSpec {
         if let Some(envd) = &self.envd {
             envd.validate()?;
             envd.validate_execution(&self.execution)?;
+        }
+        if let Some(access) = &self.access {
+            access.validate()?;
         }
         if let Some(compatibility) = &self.compatibility {
             compatibility.validate()?;

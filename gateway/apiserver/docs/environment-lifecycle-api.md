@@ -92,8 +92,8 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1"]}` (authenticated; no envelope) |
-| Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId` and `failover` | `{"environmentId":"default-name","environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1"]}` (authenticated; no envelope); `inline-access-v1` is appended only when the public API listener and internal transport are encrypted |
+| Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId`, `failover` and `access` | `{"environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested; access-managed Environments include `access` with the applied state |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
 | List reusable snapshots | `GET /api/environment/v1/snapshots?name=&environmentId=&pageToken=&pageSize=` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService; a non-empty `environmentId` keeps only snapshots captured from that source Environment |
@@ -258,6 +258,115 @@ separate EXECD HTTP data path.
 For snapshot creation, the enabled oversubscription policy derives each new request from an explicit limit, an explicit request used as the limit, or the saved effective limit, in that order. Without the policy, omitted/zero requests and limits inherit independently and explicit values may change. Limits must cover requests, and runtime restore compatibility is checked separately. Existing Environments and resumes retain their recorded resources.
 
 Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
+
+## Inline access
+
+Create accepts an optional `access` object that makes the Environment
+access-managed for its entire lifetime. Omitting `access` leaves egress
+unmanaged. An empty object `{}` is managed default-deny: the Environment may
+start, but no outbound request is authorized. An explicit `inlinePolicy` carries
+1 through 100 rules:
+
+```json
+{
+  "name": "build-agent",
+  "image": "example/builder:latest",
+  "access": {
+    "inlinePolicy": {
+      "rules": [
+        {
+          "match": {
+            "scheme": "http",
+            "host": "reports.example.test",
+            "port": 80,
+            "method": "POST",
+            "pathExact": "/v1/reports"
+          },
+          "setRequestHeaders": {
+            "X-API-Key": "REPLACE_WITH_TOKEN"
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+Each rule requires an exact domain `host`; `scheme` is fixed to `http` and
+defaults to it, `port` defaults to 80, and `method` and `pathExact` are optional.
+`pathExact` starts with `/`, contains no query string and is matched against the
+request path after the query is split off. Rules with the same match criteria
+may not set different headers. `setRequestHeaders` is a case-insensitively
+unique map of header names to non-empty, non-whitespace printable ASCII values
+of at most 8192 bytes without newlines. Control headers such as `Host`,
+`Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade` are rejected.
+Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
+`access: null` is invalid, and duplicate JSON object keys are rejected.
+
+Configuring `access` requires an administrator API key. Callers without that
+permission receive `PERMISSION_DENIED`. The feature is available only when the
+API Server public listener and internal transport are encrypted and every
+participating component supports `inline-access-v1`. A create carrying `access`
+fails with `FAILED_PRECONDITION` when the API Server uses `loopback_http`,
+`allow_http_credentials` or `internal_security: network`, when the Coordinator
+reports no `inline-access-v1` capability (including an older Coordinator
+returning `UNIMPLEMENTED`), when no registered node advertises
+`ADX_INLINE_ACCESS=v1`, or when the Coordinator has no
+`access_encryption_key_file` configured for rules carrying request-header
+values. The field is never silently dropped. The same `access` value is
+serialized on ordinary creates and snapshot creates; clients must pass it
+explicitly when they want it.
+
+On success the decoded create result reports only the applied state, never header
+values:
+
+```json
+{
+  "environmentId": "build-agent",
+  "status": "running",
+  "requestId": "...",
+  "access": {"revision": 1, "appliedRevision": 1, "state": "applied"}
+}
+```
+
+The same response shape is used for SSE `final` events and for replay of the
+same request ID and content. `requestId` replays return the original result and
+do not create a new Environment or version. Unmanaged Environments omit
+`access`. A replay that requests `access` against an existing Environment whose
+record is unmanaged fails with `FAILED_PRECONDITION` rather than succeeding
+without the requested configuration. Instance and lifecycle views do not expose
+the access rules or header values.
+
+At request time the Egress data plane enforces the rules independently of the
+network ACL, which still applies first. Each HTTP/1.1 request on a managed
+client connection is parsed, re-checked against the current source mapping and
+rules, and forwarded only when its Host, port and resolved destination agree
+with the actual destination endpoint and, when it carries configured headers,
+the upstream is listed in the platform's verified credential upstreams. Header
+values are written only to the upstream request, with same-name headers
+replaced case-insensitively; they are never echoed to the guest, and no
+authorization or header value carries over to the next request on a reused
+connection. Any parse, verification or header-setting failure rejects the whole
+request with `403 egress denied` without connecting to the upstream and closes
+the connection. Responses are forwarded with their framing (`Content-Length`,
+`chunked`, or no body for HEAD/204/304) and hop-by-hop headers removed; the
+client connection remains reusable unless the client sent `Connection: close`
+or the response is close-delimited. HTTPS, CONNECT, protocol upgrades and
+`Transfer-Encoding` requests are rejected fail-closed, as are unsupported or
+malformed upstream response framings (see
+[Egress data plane hosting](../../../docs/testing/relay-process-modes.md#内联访问规则与请求头)).
+Audit records carry `environment_id`, `policy_revision` (`1`), `rule_index`
+(zero-based in submission order) and header names only; header values never
+appear in logs, errors, audit records or read responses.
+
+The access rules persist with the Environment record and its header values are
+encrypted at rest with the platform key. Pause cleans up the node data-plane
+entry but retains the persisted configuration; resume reloads and re-applies the
+same version before the runtime becomes ready, and fails closed if the header
+values cannot be restored safely. Delete removes the persisted configuration and
+any hosted values and stops injection. Snapshot creation and Fork do not
+inherit the source Environment's access rules or credentials; a new Environment
+receives them only when its create request carries `access` explicitly.
 
 ## Idle pause and auto resume
 

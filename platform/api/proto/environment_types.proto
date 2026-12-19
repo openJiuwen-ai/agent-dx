@@ -29,12 +29,39 @@ message EnvironmentSpec {
   // Create-only policy from the API Server. Consumed after snapshot defaults
   // are resolved, before admission; absent from persisted/normalized specs.
   ResourceOversubscription snapshot_oversubscription = 17;
+  // Static inline access configuration. Absent means the environment is
+  // not access-managed.
+  optional EnvironmentAccessConfig access = 18;
 }
 
 message ResourceOversubscription {
   double cpu = 1;
   double memory = 2;
   double disk = 3;
+}
+
+// Static inline egress access configuration attached to an environment.
+// Absent inline_policy is the managed default-deny configuration (wire JSON
+// `access: {}`); a present inline_policy carries 1..=100 rules.
+message EnvironmentAccessConfig {
+  optional InlinePolicy inline_policy = 1;
+}
+
+message InlinePolicy {
+  repeated EgressRule rules = 1;
+}
+
+message EgressRule {
+  EgressMatch match = 1;
+  map<string, string> set_request_headers = 2;
+}
+
+message EgressMatch {
+  string scheme = 1;
+  string host = 2;
+  optional uint32 port = 3;
+  optional string method = 4;
+  optional string path_exact = 5;
 }
 
 // Optional deployment-owned guest service, independent of compatibility routing.

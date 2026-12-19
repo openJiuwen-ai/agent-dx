@@ -113,20 +113,11 @@ dependencies = [
 name = "adx-core"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "adx-credential-provider"
-version = "0.1.0"
-dependencies = [
- "adx-core",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -166,6 +157,25 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "adx-egress"
+version = "0.1.0"
+dependencies = [
+ "adx-core",
+ "adx-observability",
+ "adx-protocol",
+ "async-trait",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tower 0.5.3",
 ]
 
 [[package]]
@@ -1369,6 +1379,7 @@ version = "0.1.0"
 dependencies = [
  "adx-core",
  "adx-discovery",
+ "adx-egress",
  "adx-observability",
  "adx-process",
  "adx-protocol",

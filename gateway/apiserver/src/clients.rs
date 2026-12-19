@@ -345,6 +345,13 @@ impl Clients {
         budget: Duration,
     ) -> Result<(pb::EnvironmentResult, &'static str), Status> {
         let budget = adx_transport::deadline::create_response_timeout(budget);
+        if request
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.access.is_some())
+        {
+            self.require_inline_access(budget).await?;
+        }
         if request.expected_assignment.is_none()
             && self.config.create_mode == crate::config::CreateMode::LocalFirst
             // Only the Coordinator can resolve a Snapshot's source-node hint
@@ -404,6 +411,51 @@ impl Clients {
             drop(select);
         }
         self.create_via_coordinator(request, budget).await
+    }
+    /// A create carrying inline access must not be sent to a Coordinator that
+    /// would ignore the field or schedule it onto an old node. Unimplemented
+    /// means the peer predates the capability query.
+    async fn require_inline_access(&self, budget: Duration) -> Result<(), Status> {
+        if !self.config.inline_access_transport_encrypted() {
+            return Err(Status::failed_precondition(
+                "inline access requires encrypted API and internal transport",
+            ));
+        }
+        let response = self
+            .with_primary_retry(budget, false, |timeout| async move {
+                let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+                    self.coordinator().await?,
+                );
+                let mut request = trace::inject(pb::GetCapabilitiesRequest {});
+                request.set_timeout(timeout);
+                self.rpc_with_timeout(
+                    "apiserver.get_capabilities",
+                    timeout,
+                    client.get_capabilities(request),
+                )
+                .await
+            })
+            .await
+            .map_err(|error| {
+                if error.code() == Code::Unimplemented {
+                    Status::failed_precondition(
+                        "Coordinator does not support inline access configuration",
+                    )
+                } else {
+                    error
+                }
+            })?;
+        if response
+            .capabilities
+            .iter()
+            .any(|name| name == adx_core::access_control::INLINE_ACCESS_CAPABILITY_V1)
+        {
+            Ok(())
+        } else {
+            Err(Status::failed_precondition(
+                "Coordinator does not support inline access configuration",
+            ))
+        }
     }
     /// Central create, retried across a primary change: a structured "not
     /// accepted" rejection from a draining primary guarantees nothing was

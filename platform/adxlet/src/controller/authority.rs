@@ -28,6 +28,7 @@ impl Controller {
             if runtime.generation != self.record.assignment.generation {
                 self.services.routes.retire_orphan(&runtime).await?;
             }
+            self.services.drop_egress_runtime(&runtime.runtime_id).await;
             self.services.runtime.remove(&runtime.runtime_id).await
         })
         .await
@@ -128,7 +129,7 @@ impl Controller {
                 .iter()
                 .all(|a| a.size_bytes != 0)
         {
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
         }
         if check.recover
             && self.record.resources_held

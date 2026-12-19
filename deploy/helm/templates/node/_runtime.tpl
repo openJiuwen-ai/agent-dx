@@ -6,10 +6,27 @@
 {{- if hasKey $n "runtime_control_port" -}}
 {{- $_ := set $node "runtime_control" (dict "listen" (printf "0.0.0.0:%v" $n.runtime_control_port) "advertised_address" (printf "http://${ADX_NODE_HOST}:%v" $n.runtime_control_port) "key_file" "/work/runtime-control.key") -}}
 {{- end -}}
+{{- if $v.secrets.access_encryption_key }}{{ $_ := set $node "access_encryption_key_file" "/access-key/access-key" }}{{ end -}}
 {{- if hasKey $n "storage_mounts" }}{{ $_ := set $node "storage_mounts" $n.storage_mounts }}{{ end -}}
 {{- if and (hasKey $n "checkpoint_storage") (dig "checkpoint_storage" "enabled" true $n) }}{{ $_ := set $node "checkpoint_storage" (omit $n.checkpoint_storage "enabled") }}{{ end -}}
 {{- range $key := list "checkpoint_runtime_binaries" "max_concurrent_checkpoints" -}}
 {{- if hasKey $n $key }}{{ $_ := set $node $key (index $n $key) }}{{ end -}}
+{{- end -}}
+{{- if hasKey $n "egress" -}}
+{{- $eg := deepCopy $n.egress -}}
+{{- if not (dig "endpoint" "" $eg) -}}
+{{- $_ := set $eg "endpoint" "0.0.0.0:19004" -}}
+{{- end -}}
+{{- if not (dig "sandbox_cidr" "" $eg) -}}
+{{- $_ := set $eg "sandbox_cidr" $n.sandbox_target_cidr -}}
+{{- end -}}
+{{- if hasKey $n "runtime_control_port" -}}
+{{- $rc := printf "${ADX_NODE_HOST}:%v" $n.runtime_control_port -}}
+{{- $ie := default (list) (dig "internal_endpoints" (list) $eg) -}}
+{{- if not (has $rc $ie) }}{{ $ie = append $ie $rc }}{{ end -}}
+{{- $_ := set $eg "internal_endpoints" $ie -}}
+{{- end -}}
+{{- $_ := set $node "egress" $eg -}}
 {{- end -}}
 {{- $env := dict "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "mtls" "ADX_DATA_PLANE_RELAY_BIND" "0.0.0.0:18443" "ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS" "${ADX_NODE_HOST}:18443" "ADX_DATA_PLANE_RELAY_HEALTH_BIND" "0.0.0.0:19443" "ADX_DATA_PLANE_ALLOWED_TARGET_CIDRS" $n.sandbox_target_cidr "ADX_DATA_PLANE_ALLOWED_INGRESS_CIDRS" "0.0.0.0/0" "ADX_DATA_PLANE_RELAY_TLS_CERT" "/node-identity/tls.pem" "ADX_DATA_PLANE_RELAY_TLS_KEY" "/node-identity/tls.key" "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA" "/secrets/ca.pem" "ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR" "/work/proxy" -}}
 {{- if eq $v.internal_security "network" -}}

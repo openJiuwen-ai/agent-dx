@@ -562,7 +562,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     return Err(Status::failed_precondition("node process session changed"));
                 }
                 self.fence_coordinator_epoch(r.coordinator_epoch)?;
-                let record = r
+                let record: EnvironmentRecord = r
                     .record
                     .ok_or_else(|| Status::invalid_argument("recovery record required"))?
                     .try_into()
@@ -783,7 +783,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                         .instant(),
                     )
                 };
-                let spec = r
+                let spec: adx_core::EnvironmentSpec = r
                     .spec
                     .ok_or_else(|| Status::invalid_argument("spec required"))?
                     .try_into()
@@ -1188,7 +1188,7 @@ impl CoordinatorStateSink {
                 pb::snapshot_service_client::SnapshotServiceClient::new(channel.clone()),
             )),
             client: Arc::new(std::sync::RwLock::new(
-                pb::coordinator_service_client::CoordinatorServiceClient::new(channel),
+                pb::coordinator_service_client::CoordinatorServiceClient::new(channel.clone()),
             )),
             inspection_version: Arc::default(),
             session_id: String::new(),
@@ -1214,10 +1214,11 @@ impl CoordinatorStateSink {
             .client
             .write()
             .map_err(|_| Error::Unavailable("Coordinator RPC client unavailable".into()))? =
-            pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
+            pb::coordinator_service_client::CoordinatorServiceClient::new(channel.clone());
         Ok(())
     }
 }
+
 #[async_trait::async_trait]
 impl StateSink for CoordinatorStateSink {
     async fn has_current_assignment(&self, record: &EnvironmentRecord) -> Result<bool> {

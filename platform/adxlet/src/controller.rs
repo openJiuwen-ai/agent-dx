@@ -31,6 +31,17 @@ pub(super) enum AuthorityComparison {
     RetiredByAuthority,
 }
 
+/// What a cleanup does with the environment's egress entry: terminal
+/// teardowns delete it (the next start-class directive re-creates it from
+/// the configuration it carries), while a cleanup that a local restart
+/// follows clears only the runtime binding and keeps the truth, so the
+/// restart re-installs without a Coordinator directive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EgressTeardown {
+    Terminal,
+    RestartPending,
+}
+
 // A live claim can precede its create RPC. Startup recovery deliberately does
 // not use this exemption: an old process may have started an uncommitted runtime.
 pub(super) fn unstarted(record: &EnvironmentRecord) -> bool {
@@ -1381,7 +1392,7 @@ impl Controller {
     }
     async fn discard_execution(&mut self, references: Option<&CheckpointReferences>) -> Result<()> {
         if !self.retired {
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             // Stop accepting serial operations before deleting retired artifacts.
             // A failed object deletion is retried without republishing old state.
             self.retired = true;
@@ -1433,7 +1444,7 @@ impl Controller {
             {
                 return Err(Error::Conflict);
             }
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             // Cleanup retires the uncommitted execution at its local revision.
             // A live Relay retains that version across full catalog replacement;
             // publishing the older paused revision would prevent reconciliation
@@ -1470,7 +1481,7 @@ impl Controller {
             .any(|a| a.size_bytes == 0)
         {
             // Capture RPC outcome was not durably sealed. Stop the writer before dropping its reservation.
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             self.record.runtime.ip = None;
             if self.record.state == EnvironmentState::Failed {
                 // Coordinator may already have invalidated this execution. Its
@@ -1543,7 +1554,7 @@ impl Controller {
                     // indefinitely (2026-11-10 test cluster). Record why, so
                     // the failure distinguishes a missing artifact from a
                     // node missing its checkpoint backend.
-                    self.cleanup().await?;
+                    self.cleanup(EgressTeardown::Terminal).await?;
                     self.record.failure = Some(adx_core::RuntimeFailure {
                         probe_failure: None,
                         reason: adx_core::RuntimeFailureReason::Missing,
@@ -1562,7 +1573,7 @@ impl Controller {
                 }
             };
             let had_inputs = !self.record.execution_artifacts.is_empty();
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             if had_inputs {
                 self.record.revision =
                     self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
@@ -1581,7 +1592,7 @@ impl Controller {
             if lost_running && !self.intended_execution_absence() {
                 self.mark_interruption(adx_core::observation::EvidenceSource::Reconcile)?;
             }
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             if !matches!(
                 self.record.state,
                 EnvironmentState::Deleted | EnvironmentState::Failed
@@ -1906,6 +1917,10 @@ impl Controller {
                     .await?,
             );
             let runtime_start_ms = runtime_start_started.elapsed().as_secs_f64() * 1_000.0;
+            // Fence, configure and open egress access before readiness is
+            // observable: an access-managed runtime never reports Ready
+            // while unfenced. Unmanaged environments are untouched.
+            self.services.ensure_egress_ready(&self.record).await?;
             awaiting_readiness = true;
             self.create_stage(adx_core::observation::CreateStage::Readiness);
             stage = "Execd readiness";
@@ -2036,7 +2051,13 @@ impl Controller {
                     return Err(start_error);
                 }
                 let mut commit = self.sync().await;
-                let cleanup = self.cleanup().await;
+                let cleanup = self
+                    .cleanup(if self.record.restart_pending {
+                        EgressTeardown::RestartPending
+                    } else {
+                        EgressTeardown::Terminal
+                    })
+                    .await;
                 if cleanup.is_ok() && (restore_cancelled || !self.stopped_runtime_ids.is_empty()) {
                     // Failure publication precedes physical cleanup. Publish the
                     // completed cleanup separately before opening Volume admission.
@@ -2100,12 +2121,26 @@ impl Controller {
         Ok(())
     }
 
-    async fn cleanup(&mut self) -> Result<()> {
+    async fn cleanup(&mut self, egress: EgressTeardown) -> Result<()> {
         self.services.metrics.remove(&self.metrics_registration);
         self.cleanup_pending
             .store(true, std::sync::atomic::Ordering::Release);
         timeout(self.services.operation_timeout, async {
             self.services.routes.retire(&self.record).await?;
+            // Fence release runs between route retirement and runtime
+            // removal. A crash-pending restart keeps the entry's truth for
+            // the local restart; every other teardown deletes the entry
+            // and the next start-class directive re-creates it.
+            match egress {
+                EgressTeardown::RestartPending => {
+                    self.services
+                        .drop_egress_binding(&self.record.spec.id)
+                        .await;
+                }
+                EgressTeardown::Terminal => {
+                    self.services.drop_egress(&self.record.spec.id).await;
+                }
+            }
             if let Some(control) = &self.services.runtime_control {
                 control.retire(&self.record);
             }
@@ -2188,7 +2223,7 @@ impl Controller {
         if self.record.state != EnvironmentState::Deleting {
             self.transition(Event::Delete)?;
         }
-        if let Err(error) = self.cleanup().await {
+        if let Err(error) = self.cleanup(EgressTeardown::Terminal).await {
             if let Some(failure) = termination {
                 self.record.failure = Some(failure);
             }

@@ -23,6 +23,16 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
                 self.assertEqual(gateway.ip, gateway.network.network_address + 1)
                 self.assertNotEqual(gateway.ip, gateway.network.network_address)
 
+    def test_the_diversion_range_is_the_network_of_the_bridge_gateway(self):
+        spec = importlib.util.spec_from_file_location(
+            "e2e_network_config", ROOT / "network_config.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for node, subnet in (("node1", "10.231.16.0/20"),
+                             ("node2", "10.231.32.0/20")):
+            with self.subTest(node=node):
+                self.assertEqual(module.sandbox_cidr(node), subnet)
+
 
 if __name__ == "__main__":
     unittest.main()

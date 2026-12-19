@@ -103,6 +103,50 @@ impl SandboxdHealth {
     }
 }
 
+/// Close admission after the node's Egress diversion stays unverifiable
+/// past both the failure count and duration (SE-02): a node whose
+/// sandboxes could leave without adjudication accepts no new start. The
+/// data plane already runs the same gate over its maintenance attempts;
+/// this one keeps the node's decision stable against single poll
+/// failures, exactly as the sandboxd health does.
+pub struct EgressDiversionHealth {
+    failure_threshold: u32,
+    failure_duration: Duration,
+    consecutive_failures: u32,
+    failing_since: Option<Instant>,
+}
+
+impl EgressDiversionHealth {
+    pub fn new(failure_threshold: u32, failure_duration: Duration) -> Result<Self> {
+        if failure_threshold == 0 || failure_duration.is_zero() {
+            return Err(Error::Invalid(
+                "egress diversion health failure threshold and duration must be positive".into(),
+            ));
+        }
+        Ok(Self {
+            failure_threshold,
+            failure_duration,
+            consecutive_failures: 0,
+            failing_since: None,
+        })
+    }
+
+    pub fn update(&mut self, manager: &Adxlet, healthy: bool) -> Result<()> {
+        if healthy {
+            self.consecutive_failures = 0;
+            self.failing_since = None;
+            manager.set_egress_diversion_healthy(true)
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            let since = self.failing_since.get_or_insert_with(Instant::now);
+            manager.set_egress_diversion_healthy(
+                self.consecutive_failures < self.failure_threshold
+                    || since.elapsed() < self.failure_duration,
+            )
+        }
+    }
+}
+
 /// Keep one sample in flight, publishing each completed round before the next.
 pub async fn observe<T, F, S, P>(period: Duration, mut sample: S, mut publish: P) -> Result<()>
 where

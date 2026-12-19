@@ -260,7 +260,10 @@ paths:
       summary: Query supported environment management capabilities
       responses:
         "200":
-          description: Authenticated capability document without an envelope.
+          description: >-
+            Authenticated capability document without an envelope.
+            inline-access-v1 is present only when the public API listener and
+            internal transport are encrypted.
           content:
             application/json:
               schema:
@@ -270,7 +273,15 @@ paths:
                   capabilities:
                     type: array
                     items: {type: string}
-              example: {capabilities: [workload-probes-v1, host-path-denylist-v1, host-path-lookup-v1, workspace-quota-termination-v1]}
+              example:
+                capabilities:
+                  - workload-probes-v1
+                  - tunnel-http-timeout-v1
+                  - tunnel-concurrency-v1
+                  - host-path-denylist-v1
+                  - host-path-lookup-v1
+                  - workspace-quota-termination-v1
+                  - inline-access-v1
         default: {$ref: "#/components/responses/Error"}
   /global-scheduler/resources:
     get:
@@ -1293,6 +1304,20 @@ components:
           items: {$ref: "#/components/schemas/Mount"}
         network: {$ref: "#/components/schemas/NetworkPolicy"}
         dataPlane: {$ref: "#/components/schemas/DataPlanePolicy"}
+        access:
+          $ref: "#/components/schemas/EnvironmentAccessConfig"
+          description: >-
+            Inline egress access configuration. Presence makes the Environment
+            access-managed for its entire lifetime with default-deny egress:
+            only HTTP/1.1 requests matching a listed rule are forwarded, and a
+            rule may set request headers before forwarding. An empty object
+            stays managed and denies all egress. Omission keeps the Environment
+            unmanaged with unrestricted egress. Rules and header values follow
+            the Environment through checkpoint, pause/resume and restore and
+            cannot change while the Environment exists. Configuring rules
+            requires inline authorization permission. Snapshot creation and
+            clones do not inherit source access; a new Environment must pass
+            access explicitly.
         extra_config:
           type: object
           additionalProperties: true
@@ -1662,6 +1687,17 @@ components:
         generation: {type: [integer, "null"], description: Current assignment generation when known}
         creationGeneration: {type: [integer, "null"], description: First assignment generation of this lifetime when known}
         tunnel: {type: object, additionalProperties: true}
+        access:
+          type: object
+          additionalProperties: false
+          required: [revision, appliedRevision, state]
+          description: >-
+            Applied access configuration state for an access-managed
+            Environment. Header values are never returned.
+          properties:
+            revision: {type: integer, format: int64, minimum: 1}
+            appliedRevision: {type: integer, format: int64, minimum: 1}
+            state: {type: string, const: applied}
     InstanceView:
       type: object
       required: [id, tenant_id, status, required_cpu, required_mem, image]
@@ -1789,6 +1825,99 @@ components:
           enum: [configured, local, shared]
           default: configured
           description: Anonymous checkpoint publication policy. Shared requires complete object-store publication and supports compatible cross-node resume.
+    EnvironmentAccessConfig:
+      type: object
+      additionalProperties: false
+      description: >-
+        Inline access configuration for one Environment. The empty object
+        stays access-managed with default-deny egress. An explicit
+        inlinePolicy must carry 1 through 100 rules. Unknown fields are
+        rejected. Rules that can match the same request must set the same
+        request headers.
+      properties:
+        inlinePolicy: {$ref: "#/components/schemas/InlinePolicy"}
+      examples:
+        - inlinePolicy:
+            rules:
+              - match:
+                  scheme: http
+                  host: reports.example.test
+                  port: 80
+                  method: POST
+                  pathExact: /v1/reports
+                setRequestHeaders:
+                  X-Report-Source: build-agent
+                  X-API-Key: REPLACE_WITH_TOKEN
+    InlinePolicy:
+      type: object
+      additionalProperties: false
+      required: [rules]
+      properties:
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/EgressRule"}
+    EgressRule:
+      type: object
+      additionalProperties: false
+      required: [match]
+      properties:
+        match: {$ref: "#/components/schemas/EgressMatch"}
+        setRequestHeaders:
+          type: object
+          additionalProperties:
+            type: string
+            minLength: 1
+            maxLength: 8192
+          description: >-
+            Optional complete request header values applied to the upstream
+            request only. Missing headers are added and existing same-name
+            headers are replaced case-insensitively. Header names are
+            case-insensitively unique; control headers, invalid names, empty
+            values, newlines and non-printable values are rejected. Values
+            are secrets: never returned, logged, audited or placed in error
+            messages. Omission or an empty map leaves request headers
+            unchanged.
+      examples:
+        - match:
+            scheme: http
+            host: reports.example.test
+            port: 80
+            method: POST
+            pathExact: /v1/reports
+          setRequestHeaders:
+            X-Report-Source: build-agent
+            X-API-Key: REPLACE_WITH_TOKEN
+    EgressMatch:
+      type: object
+      additionalProperties: false
+      required: [host]
+      properties:
+        scheme:
+          type: string
+          const: http
+          default: http
+          description: First version supports only plain HTTP/1.1; HTTPS, CONNECT and protocol upgrades are rejected fail-closed for managed egress.
+        host:
+          type: string
+          pattern: "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+          description: Exact domain matched case-insensitively. Wildcards and IP literals are rejected; the matched host is verified against the actual destination endpoint.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          default: 80
+          description: Exact destination port; must match the verified upstream destination.
+        method:
+          type: string
+          enum: [GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS]
+          description: Optional uppercase HTTP method restriction; omitted means unrestricted.
+        pathExact:
+          type: string
+          pattern: "^/[^?]*$"
+          maxLength: 1024
+          description: Optional exact request path without query string; omitted means unrestricted.
     PauseRequest:
       type: object
       additionalProperties: false

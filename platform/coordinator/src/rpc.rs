@@ -669,6 +669,42 @@ impl CreateLocks {
 
 #[cfg(test)]
 #[test]
+fn inline_access_detects_configured_request_headers() {
+    let no_access = None;
+    assert!(!access_sets_request_headers(&no_access));
+    let managed_default = Some(pb::EnvironmentAccessConfig {
+        inline_policy: None,
+    });
+    assert!(!access_sets_request_headers(&managed_default));
+    let headerless = Some(pb::EnvironmentAccessConfig {
+        inline_policy: Some(pb::InlinePolicy {
+            rules: vec![pb::EgressRule {
+                r#match: Some(pb::EgressMatch {
+                    host: "api.example.test".into(),
+                    ..Default::default()
+                }),
+                set_request_headers: Default::default(),
+            }],
+        }),
+    });
+    assert!(!access_sets_request_headers(&headerless));
+    let credentials = Some(pb::EnvironmentAccessConfig {
+        inline_policy: Some(pb::InlinePolicy {
+            rules: vec![pb::EgressRule {
+                r#match: Some(pb::EgressMatch {
+                    host: "api.example.test".into(),
+                    ..Default::default()
+                }),
+                set_request_headers: [("X-API-Key".into(), "secret".into())]
+                    .into_iter()
+                    .collect(),
+            }],
+        }),
+    });
+    assert!(access_sets_request_headers(&credentials));
+}
+
+#[test]
 fn create_lock_cleanup_preserves_live_identity() {
     let mut locks = CreateLocks::default();
     let live = locks.get("live".into());
@@ -717,6 +753,9 @@ struct Inner {
     draining: watch::Sender<bool>,
     peers: Peers,
     node_tls: RpcClient,
+    /// Inline access header values may cross internal RPCs and persisted
+    /// records only over encrypted transport with TLS-authenticated peers.
+    inline_access_transport_encrypted: bool,
     session: Session,
     timeout: Duration,
     heartbeat_timeout: Duration,
@@ -857,6 +896,18 @@ pub struct CoordinatorMemorySnapshot {
     /// Node records retained by State, including offline registrations.
     pub nodes: usize,
 }
+fn access_sets_request_headers(access: &Option<pb::EnvironmentAccessConfig>) -> bool {
+    access
+        .as_ref()
+        .and_then(|config| config.inline_policy.as_ref())
+        .is_some_and(|policy| {
+            policy
+                .rules
+                .iter()
+                .any(|rule| !rule.set_request_headers.is_empty())
+        })
+}
+
 impl CoordinatorRpc {
     /// Observe scalar map lengths without record traversal, payload clones or IO.
     /// Awaiting State can be cancelled by the caller's observation budget.
@@ -1084,6 +1135,7 @@ impl CoordinatorRpc {
                 Some((id.clone(), node.session.as_ref()?.id.clone()))
             })
             .collect();
+        let inline_access_transport_encrypted = node_tls.is_encrypted() && !peers.is_network();
         let service = Self(Arc::new(Inner {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
@@ -1155,6 +1207,7 @@ impl CoordinatorRpc {
             draining: watch::channel(false).0,
             peers,
             node_tls,
+            inline_access_transport_encrypted,
             timeout,
             heartbeat_timeout,
             unconfirmed_probe_failures,
@@ -1670,6 +1723,18 @@ impl CoordinatorRpc {
         _expected_assignment: Option<adx_core::Assignment>,
         request_id: String,
     ) -> std::result::Result<pb::EnvironmentResult, Status> {
+        if raw.access.is_some() && !self.0.inline_access_transport_encrypted {
+            return Err(Status::failed_precondition(
+                "inline access requires encrypted internal transport",
+            ));
+        }
+        if access_sets_request_headers(&raw.access)
+            && !adx_core::secret_storage::access_encryption_key_configured()
+        {
+            return Err(Status::failed_precondition(
+                "inline access header encryption key is not configured",
+            ));
+        }
         // Lock identities before selecting an execution. No scheduler lock is
         // held while another operation, storage, or a remote node is awaited.
         let request_key = serde_json::to_string(&("request", &raw.tenant_id, &request_id))
@@ -1878,6 +1943,20 @@ impl CoordinatorRpc {
         // Resolve replay before normalizing a snapshot request: the source
         // snapshot can already be gone when the same request is retried.
         let spec = cloning::normalize(&session, raw).await.map_err(status)?;
+        spec.validate().map_err(status)?;
+        if missing && spec.access.is_some() {
+            let state = self.0.state.lock().await;
+            if !state.nodes.values().any(|node| {
+                node.node
+                    .labels
+                    .get(adx_core::scheduling::NODE_INLINE_ACCESS_LABEL)
+                    .is_some_and(|value| value == adx_core::scheduling::NODE_INLINE_ACCESS_V1)
+            }) {
+                return Err(Status::failed_precondition(
+                    "no registered node supports inline access configuration",
+                ));
+            }
+        }
         *prepared_spec = Some(spec.clone());
         let (inspection, mut schedule_deadline, prepared_dispatch) =
             if missing && spec.snapshot_id.is_none() && !crate::storage::has_volumes(&spec) {
@@ -2408,6 +2487,26 @@ impl CoordinatorRpc {
 }
 #[tonic::async_trait]
 impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
+    async fn get_capabilities(
+        &self,
+        request: Request<pb::GetCapabilitiesRequest>,
+    ) -> std::result::Result<Response<pb::GetCapabilitiesResponse>, Status> {
+        self.admission()?;
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
+            return Err(Status::permission_denied("API Server required"));
+        }
+        let capabilities = if self.0.inline_access_transport_encrypted {
+            vec![adx_core::access_control::INLINE_ACCESS_CAPABILITY_V1.into()]
+        } else {
+            Vec::new()
+        };
+        Ok(Response::new(pb::GetCapabilitiesResponse { capabilities }))
+    }
     async fn retire_dormant(
         &self,
         request: Request<pb::RetireDormantRequest>,

@@ -21,7 +21,8 @@ impl From<pb::SnapshotKind> for SnapshotKind {
 }
 impl TryFrom<Snapshot> for pb::ReusableSnapshot {
     type Error = Error;
-    fn try_from(s: Snapshot) -> Result<Self> {
+    fn try_from(mut s: Snapshot) -> Result<Self> {
+        s.template.access = None;
         s.validate()?;
         Ok(Self {
             id: s.id,
@@ -118,6 +119,11 @@ impl TryFrom<pb::ReusableSnapshot> for Snapshot {
         }
         let kind = pb::SnapshotKind::try_from(s.kind)
             .map_err(|_| Error::Invalid("invalid snapshot kind".into()))?;
+        let mut template: adx_core::EnvironmentSpec = s
+            .template
+            .ok_or_else(|| Error::Invalid("snapshot template required".into()))?
+            .try_into()?;
+        template.access = None;
         let result = Snapshot {
             id: s.id,
             names: s.names,
@@ -126,10 +132,7 @@ impl TryFrom<pb::ReusableSnapshot> for Snapshot {
             preparation_template_id: None,
             agent_retiring: s.agent_retiring,
             agent_admission_revision: s.agent_admission_revision,
-            template: s
-                .template
-                .ok_or_else(|| Error::Invalid("snapshot template required".into()))?
-                .try_into()?,
+            template,
             source_node_id: s.source_node_id,
             source_runtime_id: s.source_runtime_id,
             artifact: CheckpointArtifact {
