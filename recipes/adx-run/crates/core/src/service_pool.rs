@@ -35,8 +35,10 @@ impl ServicePoolPolicy {
         Ok(())
     }
 
-    pub fn admission_wait_ms(&self) -> u32 {
-        self.admission_wait_timeout_ms.map_or(2000, NonZeroU32::get)
+    pub fn admission_wait_ms(&self, version: &crate::TemplateVersion) -> u32 {
+        self.admission_wait_timeout_ms
+            .or(version.admission_wait_timeout_ms)
+            .map_or(2000, NonZeroU32::get)
     }
 }
 

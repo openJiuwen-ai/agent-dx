@@ -102,7 +102,7 @@ impl Environment for Platform {
 }
 
 async fn two_version_alias(state: &AgentState, service: &Activator) -> AliasUpdate {
-    let draft = shared_draft();
+    let draft = shared_draft(0);
     for _ in 0..2 {
         state.publish("tenant", &draft).await.unwrap();
     }
@@ -186,14 +186,16 @@ fn call(id: &str, session: &str, ttl: Option<u32>) -> AdmissionRequest {
     }
 }
 
-fn shared_draft() -> TemplateDraft {
-    serde_json::from_value(json!({
+fn shared_draft(wait_ms: u32) -> TemplateDraft {
+    let mut draft: TemplateDraft = serde_json::from_value(json!({
         "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
         "resources":{"cpu_millis":1000,"memory_mib":512},
         "shared_service":true,"service":[{"protocol":"http","port":8080}],
         "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
     }))
-    .unwrap()
+    .unwrap();
+    draft.admission_wait_timeout_ms = std::num::NonZeroU32::new(wait_ms);
+    draft
 }
 
 fn alias(name: &str, replicas: u32) -> AliasUpdate {
@@ -218,7 +220,7 @@ async fn pool_reuses_stable_id_and_admits_ready_runtime_without_gateway() {
     let platform = Arc::new(Platform::default());
     let a = Activator::new(state.clone(), platform.clone());
     let b = Activator::new(state.clone(), platform.clone());
-    let draft = shared_draft();
+    let draft = shared_draft(0);
     state.publish("tenant", &draft).await.unwrap();
     a.reconcile_service_pools().await.unwrap();
     assert!(platform.attempts.lock().unwrap().is_empty());
@@ -286,7 +288,7 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
     let clock = Arc::new(AtomicU64::new(1000));
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
     let service = Activator::new(state.clone(), Arc::new(Platform::default()));
-    let draft = shared_draft();
+    let draft = shared_draft(4000);
     state.publish("tenant", &draft).await.unwrap();
     let mut update = alias("prod", 1);
     let policy = update.service_pool.as_mut().unwrap();
