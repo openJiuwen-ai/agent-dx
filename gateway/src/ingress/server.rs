@@ -2500,10 +2500,10 @@ impl Ingress {
                 format!("?{query}")
             }
         };
-        let Ok(uri) = format!("{}{query}", parsed.stripped_path).parse() else {
+        if replace_request_path(&mut request, &format!("{}{query}", parsed.stripped_path)).is_err()
+        {
             return Ok(plain(StatusCode::BAD_REQUEST, "invalid backend URI"));
-        };
-        *request.uri_mut() = uri;
+        }
         {
             request.headers_mut().remove(H_INSTANCE_ID);
             request.headers_mut().remove(H_WORKLOAD_ID);
