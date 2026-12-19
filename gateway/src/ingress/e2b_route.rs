@@ -280,28 +280,52 @@ fn reserved_port(port: u16) -> bool {
     matches!(port, EXECD_PORT | 8765 | 8766)
 }
 
+/// Resolve `.` / `..` the way a downstream router could, so that no plausible
+/// normalization hides a blocked endpoint. `keep_empty` preserves empty
+/// segments per RFC 3986 §5.2.4; without it they are collapsed first, which
+/// matches Go's `path.Clean`. Both results are checked because a path such as
+/// `/init//../files` resolves to `/init/files` under strict RFC handling but to
+/// `/files` once empty segments are dropped.
+/// Returns `None` when the path is not absolute or `..` climbs above the root;
+/// the caller treats that as blocked because the effective target is ambiguous.
+fn normalize_envd_path(decoded: &str, keep_empty: bool) -> Option<String> {
+    let mut segments = Vec::new();
+    for segment in decoded.strip_prefix('/')?.split('/') {
+        match segment {
+            "" => {
+                if keep_empty {
+                    segments.push(segment);
+                }
+            }
+            "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            segment => segments.push(segment),
+        }
+    }
+    Some(format!("/{}", segments.join("/")))
+}
+
 fn blocked_envd_path(path: &str) -> bool {
     let Ok(decoded) = percent_decode_str(path).decode_utf8() else {
         return true;
     };
-    let normalized = format!(
-        "/{}",
-        decoded
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .collect::<Vec<_>>()
-            .join("/")
-    );
-    [
-        "/init",
-        "/freeze",
-        "/unfreeze",
-        "/collapse",
-        "/fsfreeze",
-        "/fsthaw",
-    ]
-    .iter()
-    .any(|blocked| normalized == *blocked || normalized.starts_with(&format!("{blocked}/")))
+    [false, true].iter().any(|keep_empty| {
+        let Some(normalized) = normalize_envd_path(&decoded, *keep_empty) else {
+            return true;
+        };
+        [
+            "/init",
+            "/freeze",
+            "/unfreeze",
+            "/collapse",
+            "/fsfreeze",
+            "/fsthaw",
+        ]
+        .iter()
+        .any(|blocked| normalized == *blocked || normalized.starts_with(&format!("{blocked}/")))
+    })
 }
 
 fn hex_sha256(value: &[u8]) -> String {
@@ -477,14 +501,58 @@ mod tests {
             .headers_mut()
             .insert(ACCESS_TOKEN, "envd".parse().unwrap());
         assert_eq!(config(true).authorize(&envd_request, &target), Ok(()));
-        let mut blocked = request(Some("49983-sandbox-a.example.test"), "/%69nit");
-        blocked
-            .headers_mut()
-            .insert(ACCESS_TOKEN, "envd".parse().unwrap());
-        assert_eq!(
-            config(true).authorize(&blocked, &target),
-            Err(E2bAuthorizationError::Forbidden)
-        );
+        for path in ["/%69nit", "/x/../init", "/x/%2e%2e/init"] {
+            let mut blocked = request(Some("49983-sandbox-a.example.test"), path);
+            blocked
+                .headers_mut()
+                .insert(ACCESS_TOKEN, "envd".parse().unwrap());
+            assert_eq!(
+                config(true).authorize(&blocked, &target),
+                Err(E2bAuthorizationError::Forbidden),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn envd_blacklist_resolves_dot_segments_before_matching() {
+        for path in [
+            "/init",
+            "/init/",
+            "//init",
+            "/./init",
+            "/files/../init",
+            "/x/%2e%2e/init",
+            "/x/%2E%2E/init",
+            "/x/..%2finit",
+            "/x/..%2F..%2Finit",
+            "/../init",
+            "/x/../freeze",
+            "/x/../unfreeze/",
+            "/a/b/../../collapse",
+            "/x/../fsfreeze",
+            "/x/../fsthaw",
+            "/init//../files",
+            "/init//..",
+            "/freeze//..",
+            "/x//../init",
+            "/init//./../freeze",
+        ] {
+            assert!(blocked_envd_path(path), "{path} must be blocked");
+        }
+        for path in [
+            "/files",
+            "/init/../files",
+            "/files/..",
+            "/x/..",
+            "/initialize",
+            "/freezer",
+            "/init-history",
+            "/files//../x",
+            "/x//..",
+        ] {
+            assert!(!blocked_envd_path(path), "{path} must be allowed");
+        }
     }
 
     #[test]
