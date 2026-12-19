@@ -27,6 +27,8 @@ fn observed(id: &str, phase: EnvironmentPhase) -> EnvironmentObservation {
         tenant: "tenant".into(),
         ready: phase == EnvironmentPhase::Running,
         phase,
+        assignment_generation: None,
+        creation_generation: None,
         runtime_id: None,
         message: None,
     }
@@ -119,6 +121,7 @@ impl Fixture {
                 .unwrap();
         }
         let mut alias = AliasConfig {
+            rules: Vec::new(),
             tenant: "tenant".into(),
             template: "agent".into(),
             alias: "live".into(),

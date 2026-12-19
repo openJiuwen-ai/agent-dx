@@ -3,6 +3,7 @@
 //! Node readers never take a record shard. A move changes both memberships
 //! before releasing either node shard; unrelated nodes do not share a workflow lock.
 use super::*;
+use crate::storage::PendingIds;
 #[path = "observation_index.rs"]
 mod observation_index;
 pub(in super::super) use observation_index::Summary as ObservationSummary;
@@ -27,6 +28,14 @@ struct Directory {
     #[cfg(test)]
     owner_scans: std::sync::atomic::AtomicUsize,
     observations: observation_index::Observations,
+    pending: [[RwLock<PendingIds<String>>; SHARDS]; 5],
+    scans: [std::sync::Mutex<PendingCursor>; 5],
+}
+
+#[derive(Default)]
+struct PendingCursor {
+    next: usize,
+    active: u16,
 }
 
 /// A publication change token, not an Environment business version. Ownership
@@ -93,6 +102,19 @@ impl Directory {
             }
             return;
         }
+        let shard = (self.records.hash.hash_one(id) % SHARDS as u64) as usize;
+        for kind in maintenance::Cursor::ALL {
+            let pending = new.is_some_and(|r| kind.pending(r));
+            if pending == old.is_some_and(|r| kind.pending(r)) {
+                continue;
+            }
+            let mut keys = write(&self.pending[kind.index()][shard]);
+            if pending {
+                keys.insert(id.to_owned());
+            } else {
+                keys.remove(id);
+            }
+        }
         self.observations.publish(
             (self.records.hash.hash_one(id) % SHARDS as u64) as usize,
             old.map(Arc::as_ref),
@@ -122,9 +144,9 @@ impl Directory {
                     members.records.remove(id);
                 }
             }
-            if members.records.is_empty() {
-                nodes.members.remove(node);
-            }
+            // Keep the last revision even when the final member leaves. The
+            // live node rejects a lower version in the same recovery generation.
+            // Rebuilding the directory drops empty entries with the old generation.
         };
         match (old_shard, new_shard) {
             (Some(a), Some(b)) if a != b => {
@@ -246,6 +268,7 @@ impl EnvironmentCatalog {
         self.snapshot().into_values()
     }
 
+    #[cfg(test)]
     pub(in super::super) fn scan(
         &self,
         cursor: &mut ScanCursor,
@@ -254,16 +277,108 @@ impl EnvironmentCatalog {
         read(&self.directory).records.scan(cursor, limit)
     }
 
+    pub(in super::super) fn has_recovery_candidates(&self) -> bool {
+        let directory = read(&self.directory);
+        [
+            maintenance::Cursor::RecoveryAdmission,
+            maintenance::Cursor::RecoveryExecution,
+        ]
+        .iter()
+        .any(|kind| {
+            directory.pending[kind.index()]
+                .iter()
+                .any(|keys| !read(keys).is_empty())
+        })
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn reset_scan(&self, kind: maintenance::Cursor) {
+        let directory = read(&self.directory);
+        let mut cursor = directory.scans[kind.index()].lock().unwrap();
+        for shard in &directory.pending[kind.index()] {
+            write(shard).reset();
+        }
+        *cursor = PendingCursor::default();
+    }
+
+    pub(in super::super) fn maintenance_scan(
+        &self,
+        kind: maintenance::Cursor,
+        limit: usize,
+    ) -> Result<(usize, Vec<Arc<StoredEnvironment>>, bool)> {
+        let directory = read(&self.directory);
+        let shards = &directory.pending[kind.index()];
+        let mut cursor = directory.scans[kind.index()]
+            .lock()
+            .map_err(|_| Error::Unavailable("Coordinator maintenance cursor poisoned".into()))?;
+        if cursor.active == 0 {
+            for (i, shard) in shards.iter().enumerate() {
+                let mut keys = write(shard);
+                keys.begin_pass();
+                if !keys.finished() {
+                    cursor.active |= 1 << i;
+                }
+            }
+        }
+        let mut values = Vec::new();
+        let mut examined = 0;
+        while examined < limit && cursor.active != 0 {
+            let i = cursor.next;
+            cursor.next = (i + 1) % SHARDS;
+            if cursor.active & (1 << i) == 0 {
+                continue;
+            }
+            // Publication locks the record before the index. Release the
+            // index before loading the record to avoid reversing that order.
+            let id = {
+                let mut keys = write(&shards[i]);
+                let id = keys.visit();
+                if keys.finished() {
+                    cursor.active &= !(1 << i);
+                }
+                id
+            };
+            if let Some(id) = id {
+                examined += 1;
+                if let Some(record) = directory.records.get(&id).filter(|r| kind.pending(r)) {
+                    values.push(record);
+                }
+            }
+        }
+        Ok((examined, values, cursor.active == 0))
+    }
+
     /// Build before taking the publication lock; readers see one complete
     /// directory. Recovery callers retain their existing recovery fence.
     pub(in super::super) fn replace(&self, values: BTreeMap<String, StoredEnvironment>) {
-        drop(self.install(Self::build(values)));
+        drop(self.install(self.build(values)));
     }
 
-    pub(in super::super) fn build(values: BTreeMap<String, StoredEnvironment>) -> Self {
-        let next = Self::default();
+    pub(in super::super) fn build(&self, values: BTreeMap<String, StoredEnvironment>) -> Self {
+        // Keep the same shards so the unvisited portion of each pass can
+        // be matched against the authoritative records outside State.
+        let old = Arc::clone(&read(&self.directory));
+        let directory = Arc::new(Directory {
+            records: Catalog {
+                hash: old.records.hash.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let next = Self {
+            directory: RwLock::new(Arc::clone(&directory)),
+        };
         for (id, value) in values {
             next.insert(id, value);
+        }
+        for (previous, rebuilt) in old
+            .pending
+            .iter()
+            .flatten()
+            .zip(directory.pending.iter().flatten())
+        {
+            let unvisited = read(previous).unvisited();
+            write(rebuilt).resume_pass(&unvisited);
         }
         next
     }
@@ -276,6 +391,15 @@ impl EnvironmentCatalog {
             &mut *write(&prepared.directory),
         );
         prepared
+    }
+
+    pub(in super::super) fn node_has_records(&self, node: &str) -> bool {
+        let directory = read(&self.directory);
+        let nodes = read(&directory.nodes[directory.node_shard(node)]);
+        nodes
+            .members
+            .get(node)
+            .is_some_and(|members| !members.records.is_empty())
     }
 
     /// O(log(nodes) + members): an empty node never visits the global catalog.
@@ -442,6 +566,21 @@ mod tests {
                 .revalidated_node_version("a", &captured.version, &captured.records)
                 .is_none());
         }
+    }
+
+    #[test]
+    fn removing_the_last_member_advances_the_live_inspection_version() {
+        let catalog = EnvironmentCatalog::default();
+        catalog.insert("one".into(), environment("one", "a"));
+        let previous = catalog.node_records("a").version;
+        catalog.remove("one");
+        let empty = catalog.node_records("a");
+        assert!(empty.records.is_empty());
+        assert!(empty.version.revision() > previous.revision());
+        assert!(!catalog.node_has_records("a"));
+        assert!(catalog.node_is_current("a", &empty.version));
+        catalog.insert("two".into(), environment("two", "a"));
+        assert!(!catalog.node_is_current("a", &empty.version));
     }
 
     #[test]

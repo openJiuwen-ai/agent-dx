@@ -1,136 +1,233 @@
-//! Warm-standby read-only synchronization.
-//!
-//! The standby never takes an epoch and never writes: it periodically reads
-//! the full control state through [`RedisStore::read_snapshot`] and tracks
-//! how fresh its view is. The tracked state is eventual-consistency and
-//! takeover-readiness evidence — the takeover itself never trusts it and
-//! always re-reads the complete state after acquiring the lease.
+//! Read-only standby checks. Lightweight header probes and infrequent complete
+//! validation are evidence only; promotion always runs authoritative recovery.
 use crate::lease::CoordinatorLease;
-use crate::storage::RedisStore;
-use adx_core::Result;
+use crate::storage::{ControlHeaderReader, RedisStore};
+use adx_core::{Error, Result};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-/// The standby's view of its last successful synchronization.
+pub const DEFAULT_CHECK_PERIOD: Duration = Duration::from_secs(5);
+pub const DEFAULT_FULL_PERIOD: Duration = Duration::from_secs(600);
+
+/// Evidence from the most recent successful complete validation, never a
+/// takeover snapshot. Header revision is not a per-Environment change cursor.
 #[derive(Debug, Clone)]
 pub struct SyncState {
-    /// Header revision at the last successful sync.
     pub revision: u64,
-    /// Highest stored generation at the last successful sync.
     pub generation: u64,
-    /// When the last successful sync completed.
     pub synced_at: Instant,
-    /// Set when the latest refresh attempt failed: the numbers above may be
-    /// stale. Cleared by the next successful refresh.
+    /// Latest complete validation failed. Lightweight success cannot clear it.
     pub stale: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CheckState {
+    pub succeeded_at: Option<Instant>,
+    /// Cleared only by a success of the SAME check, including before its first success.
+    pub failed_at: Option<Instant>,
+}
+impl CheckState {
+    fn completed(&mut self, success: bool) {
+        if success {
+            self.succeeded_at = Some(Instant::now());
+            self.failed_at = None;
+        } else {
+            self.failed_at = Some(Instant::now());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StandbyStatus {
+    pub light: CheckState,
+    pub full: CheckState,
+    pub snapshot: Option<SyncState>,
+    /// No full success yet, or its age exceeds the configured full period.
+    /// This diagnostic does not unlatch standby readiness.
+    pub full_overdue: bool,
 }
 
 pub struct Standby {
     store: RedisStore,
-    state: Mutex<Option<SyncState>>,
+    header: ControlHeaderReader,
+    check_period: Duration,
+    state: Mutex<StandbyStatus>,
+    // Per instance, held only by complete validation, never by lease observation.
+    full_in_flight: Arc<Mutex<()>>,
 }
-
 impl Standby {
     pub fn new(store: RedisStore) -> Self {
+        Self::with_check_period(store, DEFAULT_CHECK_PERIOD)
+    }
+
+    pub fn with_check_period(store: RedisStore, check_period: Duration) -> Self {
         Self {
+            header: store.control_header_reader(),
             store,
-            state: Mutex::new(None),
+            check_period,
+            state: Mutex::new(StandbyStatus::default()),
+            full_in_flight: Arc::default(),
         }
     }
 
-    /// One read-only synchronization attempt. A failure keeps the last
-    /// successful state and marks it stale instead of discarding it, so the
-    /// standby always knows how far behind it may be. Returns whether this
-    /// attempt succeeded.
+    /// Probe only the existing header, on a dedicated read-only connection.
+    /// Success proves reachability and valid metadata, not complete state validity.
+    pub async fn check(&self) -> bool {
+        let result = self.header.read().await;
+        self.state.lock().await.light.completed(result.is_ok());
+        if let Err(error) = &result {
+            adx_observability::warn!("standby lightweight check failed: {error}");
+        }
+        result.is_ok()
+    }
+
+    /// Validate the complete hash once. Concurrent callers do not queue another
+    /// full scan. Failures preserve the previous successful snapshot and timestamp.
     pub async fn refresh(&self) -> bool {
-        match self.store.read_snapshot().await {
-            Ok(snapshot) => {
-                let mut state = self.state.lock().await;
-                let recovered = state.as_ref().is_some_and(|state| state.stale);
-                *state = Some(SyncState {
-                    revision: snapshot.revision,
-                    generation: snapshot.generation,
+        let Ok(in_flight) = self.full_in_flight.clone().try_lock_owned() else {
+            return false;
+        };
+        let result = self.store.read_snapshot_summary(in_flight).await;
+        let mut state = self.state.lock().await;
+        state.full.completed(result.is_ok());
+        match result {
+            Ok((revision, generation)) => {
+                state.snapshot = Some(SyncState {
+                    revision,
+                    generation,
                     synced_at: Instant::now(),
                     stale: false,
                 });
-                drop(state);
-                if recovered {
-                    adx_observability::info!("standby read-only synchronization recovered");
-                }
                 true
             }
             Err(error) => {
-                let mut state = self.state.lock().await;
-                if let Some(state) = state.as_mut() {
-                    state.stale = true;
+                if let Some(snapshot) = state.snapshot.as_mut() {
+                    snapshot.stale = true;
                 }
-                adx_observability::warn!(
-                    "standby read-only sync failed; last snapshot marked stale: {error}"
-                );
+                adx_observability::warn!("standby complete validation failed: {error}");
                 false
             }
         }
     }
 
-    /// The latest synchronization state, once any sync has succeeded.
     pub async fn state(&self) -> Option<SyncState> {
-        self.state.lock().await.clone()
+        self.state.lock().await.snapshot.clone()
     }
 
-    /// The standby role loop: read-only synchronization plus lease
-    /// observation, competing for the lease once it is absent or expired.
-    /// Returns `true` when the lease was acquired (this process should
-    /// promote to primary and run `begin`), `false` when `stop` fired.
-    ///
-    /// While a live lease exists the loop stays completely read-only — no
-    /// epoch, no writes, no discovery advertisement — so a running primary
-    /// is unaffected by standby presence. Synchronization outcomes latch
-    /// the standby's readiness (first success ready; later failures never
-    /// un-ready it — a stale-but-synced standby is still promotable).
+    pub async fn status(&self, full_period: Duration) -> StandbyStatus {
+        let mut status = self.state.lock().await.clone();
+        status.full_overdue = status
+            .full
+            .succeeded_at
+            .is_none_or(|at| at.elapsed() > full_period);
+        status
+    }
+
+    async fn log_status(&self, full_period: Duration) {
+        let status = self.status(full_period).await;
+        let age = |at: Option<Instant>| at.map(|time| time.elapsed().as_millis() as u64);
+        adx_observability::info!(
+            light_success_age_ms = ?age(status.light.succeeded_at),
+            light_failed = status.light.failed_at.is_some(),
+            full_success_age_ms = ?age(status.full.succeeded_at),
+            full_failed = status.full.failed_at.is_some(),
+            full_overdue = status.full_overdue,
+            "standby check status"
+        );
+    }
+
+    /// Retry initialization with backoff, then sleep a full period after each attempt.
+    /// Scoped futures let stop and lease observation progress during both checks;
+    /// dropping this function cancels the standby work before begin may start.
+    /// Only full success latches readiness. Lease acquisition never promotes it.
     pub async fn run_until_promotion(
         &self,
         lease: &CoordinatorLease,
         holder: &str,
         lease_ttl: Duration,
-        sync_period: Duration,
+        full_period: Duration,
         readiness: &crate::readiness::Readiness,
         stop: impl std::future::Future<Output = ()>,
     ) -> Result<bool> {
-        let mut sync = tokio::time::interval(sync_period);
-        let mut observe = tokio::time::interval(lease_ttl / 3);
-        tokio::pin!(stop);
-        loop {
-            tokio::select! {
-                _ = &mut stop => return Ok(false),
-                _ = sync.tick() => {
-                    // Bound each synchronization: a slow read_snapshot must
-                    // not hold off lease observation or the stop signal for
-                    // a full RPC timeout (read-only, so cancelling mid-read
-                    // is safe; the next tick retries).
-                    let refreshed = tokio::time::timeout(sync_period, self.refresh()).await;
-                    readiness.standby(refreshed.unwrap_or(false));
-                }
-                _ = observe.tick() => {
-                    match lease.observe().await {
-                        Ok(view) if view.live() => {}
-                        Ok(_) => {
-                            // Absent or expired: compete for takeover. Losing
-                            // the race just means another standby won; keep
-                            // observing.
-                            match lease.acquire(holder, lease_ttl).await {
-                                Ok(true) => return Ok(true),
-                                Ok(false) => {}
-                                Err(error) => adx_observability::warn!(
-                                    "Coordinator lease takeover attempt unavailable: {error}"
-                                ),
-                            }
-                        }
-                        Err(error) => adx_observability::warn!(
-                            "Coordinator lease observation unavailable: {error}"
-                        ),
-                    }
+        if full_period.is_zero() || self.check_period.is_zero() || (lease_ttl / 3).is_zero() {
+            return Err(Error::Invalid("standby periods must be positive".into()));
+        }
+        readiness.standby(false);
+        let full = async {
+            let mut initialized = false;
+            let max_retry = full_period.min(Duration::from_secs(60));
+            let mut retry = self.check_period.min(DEFAULT_CHECK_PERIOD).min(max_retry);
+            loop {
+                let success = self.refresh().await;
+                initialized |= success;
+                readiness.standby(success);
+                self.log_status(full_period).await;
+                if initialized {
+                    tokio::time::sleep(full_period).await;
+                } else {
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(max_retry);
                 }
             }
+        };
+        let light = async {
+            let mut last = None;
+            let mut reported = Instant::now();
+            loop {
+                let ok = self.check().await;
+                if last != Some(ok) || reported.elapsed() >= Duration::from_secs(60) {
+                    self.log_status(full_period).await;
+                    reported = Instant::now();
+                    last = Some(ok);
+                }
+                tokio::time::sleep(self.check_period).await;
+            }
+        };
+        let observe = async {
+            let mut tick = tokio::time::interval(lease_ttl / 3);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                match lease.observe().await {
+                    Ok(view) if view.live() => {}
+                    Ok(view) => {
+                        let started = Instant::now();
+                        let expired_for_ms = view.record.as_ref().map(|record| {
+                            view.server_now_ms
+                                .saturating_sub(record.renewed_at.saturating_add(record.lease_ms))
+                        });
+                        adx_observability::info!(
+                            ?expired_for_ms,
+                            "standby observed absent or expired lease"
+                        );
+                        match lease.acquire(holder, lease_ttl).await {
+                            Ok(true) => {
+                                adx_observability::info!(
+                                    acquire_us = started.elapsed().as_micros() as u64,
+                                    "standby acquired Coordinator lease"
+                                );
+                                return true;
+                            }
+                            Ok(false) => {}
+                            Err(error) => adx_observability::warn!(
+                                "Coordinator lease takeover unavailable: {error}"
+                            ),
+                        }
+                    }
+                    Err(error) => adx_observability::warn!(
+                        "Coordinator lease observation unavailable: {error}"
+                    ),
+                }
+            }
+        };
+        tokio::pin!(stop);
+        tokio::select! {
+            biased;
+            _ = &mut stop => Ok(false),
+            promoted = observe => Ok(promoted),
+            _ = full => Ok(false),
+            _ = light => Ok(false),
         }
     }
 }

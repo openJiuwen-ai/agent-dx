@@ -1,6 +1,74 @@
 //! One durable rolling-upgrade owner, fenced by the normal Coordinator header CAS.
 use super::*;
 
+// Every upgrade write advances the same Redis version, including scoped
+// acknowledgements and node retirement. Keep only the facts used by admission.
+pub(super) struct UpgradeCache {
+    version: Option<String>,
+    transport: u64,
+    pub(super) index: tokio::sync::OnceCell<Option<Arc<UpgradeIndex>>>,
+}
+
+pub(super) struct UpgradeIndex {
+    ids: Arc<BTreeSet<String>>,
+    deferred: BTreeSet<(String, String, u64)>,
+    task: Option<UpgradeTask>,
+}
+
+impl UpgradeIndex {
+    fn new(task: Option<&UpgradeTask>) -> Self {
+        let mut ids = BTreeSet::new();
+        let mut deferred = BTreeSet::new();
+        let task = task.filter(|task| task.active()).map(|active| {
+            for op in active.operations.values() {
+                if !op.settled() {
+                    ids.insert(op.environment_id.clone());
+                } else if op.phase == "Deferred" {
+                    deferred.insert((
+                        op.environment_id.clone(),
+                        op.source_node_id.clone(),
+                        op.source_generation,
+                    ));
+                }
+            }
+            UpgradeTask {
+                task_id: active.task_id.clone(),
+                epoch: active.epoch,
+                phase: active.phase.clone(),
+                nodes: active.nodes.clone(),
+                ..Default::default()
+            }
+        });
+        Self {
+            ids: Arc::new(ids),
+            deferred,
+            task,
+        }
+    }
+
+    pub(super) fn blocks_resume(&self, stored: &StoredEnvironment) -> bool {
+        self.ids.contains(&stored.spec.id)
+            || self
+                .task
+                .as_ref()
+                .is_some_and(|task| task.blocks_resume(stored))
+    }
+
+    pub(super) fn allows_deferred_route(&self, stored: &StoredEnvironment) -> bool {
+        !self.ids.contains(&stored.spec.id)
+            && self
+                .task
+                .as_ref()
+                .and_then(|task| task.nodes.get(&stored.assignment.node_id))
+                .is_some_and(|node| node.phase == "evacuating")
+            && self.deferred.contains(&(
+                stored.spec.id.clone(),
+                stored.assignment.node_id.clone(),
+                stored.assignment.generation,
+            ))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpgradeNode {
@@ -78,6 +146,9 @@ pub struct ScopedRetirement {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(try_from = "UpgradeTaskWire")]
 pub struct UpgradeTask {
+    /// Immutable optional stream-disconnection grace, at most 3600 seconds.
+    #[serde(default)]
+    pub disconnect_streams_after_seconds: Option<u64>,
     pub protocol_version: u32,
     pub task_id: String,
     pub epoch: u64,
@@ -102,6 +173,7 @@ pub struct UpgradeTask {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct UpgradeTaskWire {
+    disconnect_streams_after_seconds: Option<u64>,
     protocol_version: u32,
     task_id: String,
     epoch: u64,
@@ -144,6 +216,7 @@ impl TryFrom<UpgradeTaskWire> for UpgradeTask {
             }
         }
         Ok(Self {
+            disconnect_streams_after_seconds: value.disconnect_streams_after_seconds,
             protocol_version: value.protocol_version,
             task_id: value.task_id,
             epoch: value.epoch,
@@ -265,21 +338,6 @@ impl UpgradeTask {
             })
     }
 
-    pub(crate) fn allows_deferred_route(&self, stored: &StoredEnvironment) -> bool {
-        self.active()
-            && self
-                .nodes
-                .get(&stored.assignment.node_id)
-                .is_some_and(|node| node.phase == "evacuating")
-            && !self.has_unsettled_migration(&stored.spec.id)
-            && self.operations.values().any(|op| {
-                op.phase == "Deferred"
-                    && op.environment_id == stored.spec.id
-                    && op.source_node_id == stored.assignment.node_id
-                    && op.source_generation == stored.assignment.generation
-            })
-    }
-
     fn has_unsettled_migration(&self, id: &str) -> bool {
         self.operations
             .values()
@@ -301,6 +359,14 @@ impl UpgradeTask {
                     }))
     }
     pub fn validate(&self) -> Result<()> {
+        if self
+            .disconnect_streams_after_seconds
+            .is_some_and(|seconds| seconds > 3600)
+        {
+            return Err(Error::Invalid(
+                "disconnect grace must be at most 3600 seconds".into(),
+            ));
+        }
         if self.task_id.trim().is_empty()
             || self.task_id.len() > 128
             || self.epoch == 0
@@ -354,6 +420,85 @@ impl Session {
             .is_some_and(|receipt| {
                 receipt.environment_id == id && receipt.generation >= minimum_generation
             }))
+    }
+
+    pub(crate) async fn recovery_upgrade_owners(
+        &self,
+        pending: bool,
+    ) -> Result<Option<Arc<BTreeSet<String>>>> {
+        // Keep the epoch check even on an empty round. A candidate arriving
+        // after an empty check waits until the next round.
+        let [header, version] = self
+            .store
+            .fields([HEADER.into(), UPGRADE_VERSION.into()])
+            .await?;
+        self.header(&header)?;
+        if !pending {
+            return Ok(None);
+        }
+        Ok(self
+            .indexed_upgrade(&version)
+            .await?
+            .map(|index| index.ids.clone()))
+    }
+
+    pub(crate) async fn allows_drain_resume(&self, node: &StoredNode) -> Result<bool> {
+        let [header, version] = self
+            .store
+            .fields([HEADER.into(), UPGRADE_VERSION.into()])
+            .await?;
+        self.header(&header)?;
+        Ok(self.indexed_upgrade(&version).await?.is_some_and(|index| {
+            index
+                .task
+                .as_ref()
+                .is_some_and(|task| task.allows_drain_resume(node))
+        }))
+    }
+
+    // The caller observed this version alongside the Environment. A miss
+    // racing a new task must restart that read. No cache lock spans Redis.
+    pub(super) async fn indexed_upgrade(
+        &self,
+        version: &Option<String>,
+    ) -> Result<Option<Arc<UpgradeIndex>>> {
+        let transport = self.transport_generation();
+        let mut current = self.upgrade_index.lock().await;
+        let cache = match current.as_ref() {
+            Some(cached) if cached.transport == transport && &cached.version == version => {
+                let cached = cached.clone();
+                drop(current);
+                cached
+            }
+            _ => {
+                let next = Arc::new(UpgradeCache {
+                    version: version.clone(),
+                    transport,
+                    index: Default::default(),
+                });
+                let previous = current.replace(next.clone());
+                drop(current);
+                drop(previous);
+                next
+            }
+        };
+        // Concurrent callers share one cold read, including after cancellation.
+        cache
+            .index
+            .get_or_try_init(|| async {
+                let [header, observed, value] = self
+                    .store
+                    .fields([HEADER.into(), UPGRADE_VERSION.into(), UPGRADE.into()])
+                    .await?;
+                self.header(&header)?;
+                if &observed != version {
+                    return Ok(None);
+                }
+                let task = value.as_deref().map(decode::<UpgradeTask>).transpose()?;
+                Ok(Some(Arc::new(UpgradeIndex::new(task.as_ref()))))
+            })
+            .await
+            .cloned()
     }
 
     pub async fn upgrade_task(&self) -> Result<Option<UpgradeTask>> {
@@ -468,6 +613,7 @@ impl Session {
                     or (ARGV[10] ~= '' and (redis.call('HGET',KEYS[1],ARGV[10]) or '') ~= ARGV[11])
                     then return 0 end
                 redis.call('HSET',KEYS[1],'header',ARGV[7],'node-upgrade',ARGV[8],ARGV[3],ARGV[9]);
+                redis.call('HINCRBY',KEYS[1],'node-upgrade-version',1)
                 for i=12,#ARGV,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
                 return 1
             "#,
@@ -546,9 +692,17 @@ impl Session {
             } else {
                 Some(self.store.raw().await?)
             };
-            let [raw, value] = match &terminal {
-                Some(values) => [values.get(HEADER).cloned(), values.get(UPGRADE).cloned()],
-                None => self.store.fields([HEADER.into(), UPGRADE.into()]).await?,
+            let [raw, value, version] = match &terminal {
+                Some(values) => [
+                    values.get(HEADER).cloned(),
+                    values.get(UPGRADE).cloned(),
+                    values.get(UPGRADE_VERSION).cloned(),
+                ],
+                None => {
+                    self.store
+                        .fields([HEADER.into(), UPGRADE.into(), UPGRADE_VERSION.into()])
+                        .await?
+                }
             };
             let header = self.header(&raw)?;
             let previous = value.as_deref().map(decode::<UpgradeTask>).transpose()?;
@@ -567,6 +721,25 @@ impl Session {
                 _ => return Err(Error::Conflict),
             }
             let mut checks = vec![(HEADER.into(), raw.clone())];
+            if expected_revision.is_none() {
+                let values = self.store.raw().await?;
+                if values.get(HEADER) != raw.as_ref() {
+                    continue;
+                }
+                let now = adx_core::observation::now_millis()?;
+                for (field, value) in &values {
+                    if field.starts_with("node:") {
+                        let node: StoredNode = decode(value)?;
+                        if node
+                            .process_maintenance
+                            .is_some_and(|maintenance| !maintenance.expired_at(now))
+                        {
+                            return Err(Error::Conflict);
+                        }
+                        checks.push((field.clone(), Some(value.clone())));
+                    }
+                }
+            }
             let old_active = previous.as_ref().filter(|old| old.active());
             if old_active.is_some_and(|old| {
                 old.scoped_registration != task.scoped_registration
@@ -882,14 +1055,34 @@ impl Session {
                 .checked_add(1)
                 .ok_or(Error::Conflict)?;
             raw.as_deref().ok_or(Error::Conflict)?;
+            let encoded = encode(&task)?;
+            let next_version = version
+                .as_deref()
+                .unwrap_or("0")
+                .parse::<i64>()
+                .ok()
+                .and_then(|v| v.checked_add(1))
+                .ok_or(Error::Conflict)?;
+            let transport = self.transport_generation();
             if Box::pin(self.store.object_cas_checked(
                 &header,
-                Some((UPGRADE, value.as_deref(), encode(&task)?)),
+                Some((UPGRADE, value.as_deref(), encoded)),
                 None,
                 &checks,
             ))
             .await?
             {
+                // The header comparison fences every task writer. Seed only
+                // the exact version advanced by this successful commit.
+                let next = Arc::new(UpgradeCache {
+                    transport,
+                    version: Some(next_version.to_string()),
+                    index: tokio::sync::OnceCell::new_with(Some(Some(Arc::new(
+                        UpgradeIndex::new(Some(&task)),
+                    )))),
+                });
+                let previous = self.upgrade_index.lock().await.replace(next);
+                drop(previous);
                 return Ok(task);
             }
         }

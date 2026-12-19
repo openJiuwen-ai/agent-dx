@@ -378,8 +378,12 @@ impl CoordinatorRpc {
             }
         }
         let snapshot = if let Some(id) = &spec.snapshot_id {
-            if existing.is_none() {
-                let normalized = cloning::normalize(&state.session, spec.clone().into())
+            // The publication guard protects this ID, but node capacity,
+            // session and scheduler ownership can change while a writer waits.
+            let generation = state.recovery_generation;
+            drop(state);
+            let snapshot = if existing.is_none() {
+                let normalized = cloning::normalize(&session, spec.clone().into())
                     .await
                     .map_err(status)?;
                 if normalized != spec {
@@ -387,8 +391,7 @@ impl CoordinatorRpc {
                         "snapshot specification must be normalized",
                     ));
                 }
-                state
-                    .session
+                session
                     .acquire_snapshot(
                         id,
                         &spec.tenant_id,
@@ -397,9 +400,31 @@ impl CoordinatorRpc {
                         },
                     )
                     .await
-                    .map_err(status)?;
+                    .map_err(status)?
+            } else {
+                session.get_snapshot(id).await.map_err(status)?
+            };
+            state = self.0.recovered_state().await.map_err(status)?;
+            state
+                .live_claimant(&node, &candidate.node_session_id, self.0.heartbeat_timeout)
+                .map_err(status)?;
+            let same_owner = match (&existing, state.lifecycle.environments.get(&spec.id)) {
+                (Some(old), Some(current)) => Arc::ptr_eq(old, &current),
+                (None, None) => {
+                    !state.specs.contains_key(&spec.id)
+                        && state
+                            .scheduler
+                            .local_candidate(&spec, &node, &candidate.devices)
+                            .map_err(status)?
+                }
+                _ => false,
+            };
+            if state.recovery_generation != generation || !same_owner {
+                return Ok(pb::ClaimEnvironmentResponse {
+                    outcome: Some(Outcome::Fallback(true)),
+                });
             }
-            Some(state.session.get_snapshot(id).await.map_err(status)?)
+            Some(snapshot)
         } else {
             None
         };

@@ -53,15 +53,16 @@ impl Adxlet {
                 devices: hold.devices.clone(),
             });
         }
+        // Persist before taking admission. Isolation can change while we wait.
+        self.services.upgrade.record_action(&spec.id, 0, "create")?;
         let mut admission = self
             .services
             .admission
             .lock()
             .expect("shared state lock poisoned");
-        // Local-first claims have no assignment yet; node upgrade isolation
-        // still applies to their tentative reservation.
-        self.services.upgrade.record_action(&spec.id, 0, "create")?;
-        let devices = select_devices(&spec.scheduling.devices, &admission.devices.available())?;
+        let devices = select_devices(&spec.scheduling.devices, &admission.devices.available());
+        let _upgrade = self.services.upgrade.guard_local_create(&spec.id)?;
+        let devices = devices?;
         let token = format!("local-claim:{}", uuid::Uuid::new_v4());
         admission.reserve(
             &token,
@@ -120,18 +121,16 @@ impl Adxlet {
             .admission
             .lock()
             .expect("shared state lock poisoned");
-        let mut scalar = admission.ledger.clone();
-        let mut devices = admission.devices.clone();
-        scalar.release(&hold.token)?;
-        devices.release(&hold.token)?;
         let adopted = hold.devices == assignment.devices;
         if adopted {
             let runtime_id = adx_core::runtime_id(&spec.id, assignment.generation);
-            scalar.restore(&runtime_id, spec.resources)?;
-            devices.restore(&runtime_id, &assignment.devices)?;
+            let Admission {
+                ledger, devices, ..
+            } = &mut *admission;
+            ledger.transfer_with_devices(devices, &hold.token, &runtime_id)?;
+        } else {
+            admission.release(&hold.token)?;
         }
-        admission.ledger = scalar;
-        admission.devices = devices;
         holds.remove(&spec.id);
         Ok(adopted)
     }

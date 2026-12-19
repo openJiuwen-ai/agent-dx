@@ -1,4 +1,5 @@
 //! Persistent committed reference counts. Snapshots of the wire set are O(1).
+use crate::storage::maintenance::Releases;
 use adx_core::CheckpointArtifact;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -23,6 +24,7 @@ pub(crate) struct References {
     history: VecDeque<(u64, Identity)>,
     floor: u64,
     history_bytes: usize,
+    releases: Releases,
 }
 static NEXT_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 pub(super) fn next_version() -> u64 {
@@ -40,10 +42,18 @@ impl Default for References {
             history: VecDeque::new(),
             floor: version,
             history_bytes: 0,
+            releases: Default::default(),
         }
     }
 }
 impl References {
+    pub(in crate::storage) fn tracking(releases: Releases) -> Self {
+        Self {
+            releases,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn view(&self) -> Arc<ReferenceView> {
         self.view.clone()
     }
@@ -76,6 +86,41 @@ impl References {
         &mut self,
         old: impl IntoIterator<Item = CheckpointArtifact>,
         next: impl IntoIterator<Item = CheckpointArtifact>,
+    ) {
+        self.update(old, next, true);
+    }
+
+    pub(super) fn replace_snapshot(
+        &mut self,
+        old: Option<CheckpointArtifact>,
+        next: Option<CheckpointArtifact>,
+    ) {
+        let notify = next.is_some();
+        self.update(old, next, notify);
+    }
+
+    // Authority can commit a release without returning its reply. Rebuild
+    // from the two immutable views without another registry read.
+    pub(in crate::storage) fn enqueue_missing(&self, previous: &ReferenceView) {
+        for key in previous.artifacts.keys() {
+            if !self.view.artifacts.contains_key(key) {
+                self.enqueue(key);
+            }
+        }
+    }
+
+    fn enqueue(&self, key: &Identity) {
+        self.releases
+            .lock()
+            .expect("artifact releases poisoned")
+            .enqueue(format!("{}:{}", key.0, key.1).into());
+    }
+
+    fn update(
+        &mut self,
+        old: impl IntoIterator<Item = CheckpointArtifact>,
+        next: impl IntoIterator<Item = CheckpointArtifact>,
+        notify: bool,
     ) {
         let mut changes = BTreeMap::<Identity, BTreeMap<(u64, String), isize>>::new();
         for a in old {
@@ -147,6 +192,11 @@ impl References {
                 artifacts.insert(key.clone(), a);
             } else {
                 artifacts.remove(&key);
+                // The other index can still own the artifact. The collector
+                // rechecks both under per-artifact deletion exclusion.
+                if notify {
+                    self.enqueue(&key);
+                }
             }
             changed.push(key);
         }

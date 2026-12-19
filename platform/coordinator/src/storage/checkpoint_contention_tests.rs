@@ -486,10 +486,7 @@ async fn committed_reference_index_preserves_cross_node_snapshots_and_excludes_n
             .unwrap()
             .referenced
     );
-    session
-        .finish_snapshot_deletion(&deleting.id, deleting.revision)
-        .await
-        .unwrap();
+    session.finish_snapshot_deletion(&deleting).await.unwrap();
     assert!(
         !session
             .artifact_reference_status(&point, None)

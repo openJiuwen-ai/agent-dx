@@ -9,7 +9,7 @@ use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 use super::{HIXL_UNSUPPORTED, NativeCallError};
 
 const MODULE_NAME: &str = "libafs_hixl.so";
-const ABI_VERSION: u32 = 3;
+const ABI_VERSION: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -83,12 +83,20 @@ bridge_api! {
         buffer_pool_count: usize,
         buffer_pool_size_mib: usize,
         fabric_options: *const FabricOptions,
+        link_priority: u32,
         out_hccs_domain_id: *mut u64,
         out: *mut *mut c_void,
         error: *mut c_char,
         error_len: usize,
     ) -> u32;
     fn afs_hixl_connect(
+        runtime: *mut c_void,
+        peer: *const c_char,
+        timeout_ms: u32,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+    fn afs_hixl_disconnect(
         runtime: *mut c_void,
         peer: *const c_char,
         timeout_ms: u32,
@@ -221,7 +229,7 @@ fn resolve(library: &Library) -> Result<Api, String> {
     // SAFETY: the deployment module must expose the stable ABI probe with this
     // signature. Check its result before interpreting any operational symbols.
     let version_probe =
-        unsafe { library.get::<unsafe extern "C" fn() -> u32>(b"afs_hixl_abi_version") }
+        unsafe { library.get::<unsafe extern "C" fn() -> u32>(b"afs_hixl_module_abi_version") }
             .map_err(|error| format!("missing ABI version probe: {error}"))?;
     // SAFETY: calling the probe does not initialize the transport or hardware.
     let version = unsafe { version_probe() };
@@ -263,6 +271,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_pre_release_module_with_the_same_version_number() {
+        let temp = tempfile::tempdir().unwrap();
+        let module = temp.path().join(MODULE_NAME);
+        compile(
+            &module,
+            "unsigned afs_hixl_abi_version(void) { return 1; }",
+            &[],
+        );
+        let loaded = load(module).unwrap_or_else(|error| panic!("{}", error.message));
+        let error = loaded.api.err().unwrap();
+        assert_eq!(error.status, None);
+        assert!(error.message.contains("missing ABI version probe"));
+    }
+
+    #[test]
     fn only_missing_module_or_dependency_is_unsupported() {
         let temp = tempfile::tempdir().unwrap();
         let module = temp.path().join(MODULE_NAME);
@@ -277,7 +300,7 @@ mod tests {
         let wrong_abi = temp.path().join("wrong-abi.so");
         compile(
             &wrong_abi,
-            "unsigned afs_hixl_abi_version(void) { return 2; }",
+            "unsigned afs_hixl_module_abi_version(void) { return 0; }",
             &[],
         );
         let incompatible = load(wrong_abi).unwrap_or_else(|error| panic!("{}", error.message));
@@ -286,7 +309,7 @@ mod tests {
         assert!(
             error
                 .message
-                .contains("ABI version 2 is incompatible with required version 3")
+                .contains("ABI version 0 is incompatible with required version 1")
         );
 
         let library = temp.path().join("libafs_test_hixl_dependency.so");
@@ -295,7 +318,7 @@ mod tests {
             &module,
             concat!(
                 "extern unsigned dependency(void);\n",
-                "unsigned afs_hixl_abi_version(void) { return dependency(); }",
+                "unsigned afs_hixl_module_abi_version(void) { return dependency(); }",
             ),
             &[library.as_os_str()],
         );

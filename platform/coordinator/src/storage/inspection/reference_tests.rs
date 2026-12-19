@@ -105,16 +105,14 @@ fn local_references_protect_deletion_without_entering_the_global_wire_view() {
     assert_eq!(index.count(&local), 0);
 }
 
-#[test]
-fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
+fn snapshot_and_hold() -> (super::Snapshot, super::artifacts::ExecutionHold) {
     use super::*;
     let spec = serde_json::from_value(serde_json::json!({
         "id":"source", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
         "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
     }))
     .unwrap();
-    let mut inventory = InspectionInventory::default();
-    let mut snapshot = Snapshot::new(
+    let snapshot = Snapshot::new(
         "snapshot".into(),
         vec![],
         spec,
@@ -123,14 +121,6 @@ fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
         artifact(1),
     )
     .unwrap();
-    drop(inventory.put_snapshot(snapshot.clone()));
-    drop(inventory.put_snapshot(snapshot.clone()));
-    assert_eq!(inventory.references.count(&artifact(1)), 1);
-    snapshot.state = adx_core::snapshots::SnapshotState::Deleted;
-    snapshot.revision += 1;
-    drop(inventory.put_snapshot(snapshot.clone()));
-    drop(inventory.put_snapshot(snapshot));
-    assert_eq!(inventory.references.count(&artifact(1)), 0);
     let hold = artifacts::ExecutionHold {
         assignment: Assignment {
             node_id: "node".into(),
@@ -141,6 +131,24 @@ fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
         },
         artifacts: vec![artifact(1), artifact(1)],
     };
+    (snapshot, hold)
+}
+
+#[test]
+fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
+    let (mut snapshot, hold) = snapshot_and_hold();
+    let mut inventory = super::InspectionInventory::default();
+    drop(inventory.put_snapshot(snapshot.clone()));
+    drop(inventory.put_snapshot(snapshot.clone()));
+    assert_eq!(inventory.references.count(&artifact(1)), 1);
+    snapshot.state = adx_core::snapshots::SnapshotState::Deleted;
+    snapshot.revision += 1;
+    drop(inventory.put_snapshot(snapshot.clone()));
+    drop(inventory.put_snapshot(snapshot));
+    assert!(inventory.snapshots.is_empty());
+    assert!(inventory.snapshot_owners.is_empty());
+    assert!(inventory.by_source.is_empty());
+    assert_eq!(inventory.references.count(&artifact(1)), 0);
     drop(inventory.put_hold("hold".into(), hold.clone()));
     drop(inventory.put_hold("hold".into(), hold));
     assert_eq!(inventory.references.count(&artifact(1)), 2);
@@ -307,4 +315,143 @@ async fn independent_writes_and_reads_do_not_wait_for_a_slow_snapshot_transactio
         cache.read(|_| Ok(())).await.is_err(),
         "unknown is never zero references"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; author maintenance acceptance"]
+async fn maintenance_reference_checks_do_not_rebuild_100k_snapshots_and_holds() {
+    use super::*;
+    let rig = crate::rpc::cancellation_test_redis::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+        "id":"source","tenant_id":"tenant","image":"image","runtime_class":"runsc","priority":0,
+        "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+    }))
+    .unwrap();
+    let mut inventory = InspectionInventory::default();
+    for id in 0..100_000 {
+        let mut snapshot = Snapshot::new(
+            format!("snapshot-{id:06}"),
+            vec![],
+            spec.clone(),
+            format!("node-{}", id % 1000),
+            "source-1".into(),
+            artifact(id),
+        )
+        .unwrap();
+        if id < 32 {
+            snapshot.state = adx_core::snapshots::SnapshotState::Deleting;
+        }
+        drop(inventory.put_snapshot(snapshot));
+        drop(inventory.put_hold(
+            format!("hold-{id:06}"),
+            artifacts::ExecutionHold {
+                assignment: Assignment {
+                    environment_id: format!("env-{id}"),
+                    node_id: format!("node-{}", id % 1000),
+                    generation: 1,
+                    shard_id: 0,
+                    devices: vec![],
+                },
+                artifacts: vec![artifact(id)],
+            },
+        ));
+    }
+    session
+        .inspection
+        .publish(
+            inventory,
+            session.transport_generation(),
+            session.inspection.invalidate(),
+        )
+        .await
+        .unwrap();
+    let before = session
+        .inspection
+        .read(|v| Ok(v.references.view()))
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    for id in 0..16 {
+        let cleanup = adx_core::CheckpointCleanup {
+            assignment: Assignment {
+                environment_id: format!("retired-{id}"),
+                node_id: "node".into(),
+                shard_id: 0,
+                generation: 1,
+                devices: vec![],
+            },
+            revision: 2,
+            artifacts: vec![artifact(id)],
+        };
+        assert!(!session
+            .checkpoint_cleanup_indexed_unreferenced(&cleanup, None)
+            .await
+            .unwrap());
+        assert!(
+            session
+                .artifact_reference_status(&artifact(id), Some(&format!("snapshot-{id:06}")))
+                .await
+                .unwrap()
+                .referenced
+        );
+    }
+    let after = session
+        .inspection
+        .read(|v| Ok(v.references.view()))
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&before, &after),
+        "candidate checks rebuilt the reference view"
+    );
+    let page = session.snapshot_gc_page().await.unwrap();
+    assert_eq!(page.len(), 16);
+    let next = session.snapshot_gc_page().await.unwrap();
+    assert_eq!(next.len(), 16);
+    assert!(page.last().unwrap().id < next[0].id);
+    println!("maintenance_reference_scale snapshots=100000 holds=100000 candidates=16 indexed_checks=32 global_rebuilds=0 redis_inventory_reads=0 elapsed_us={}",start.elapsed().as_micros());
+    session.inspection.invalidate();
+    assert!(matches!(
+        session.snapshot_gc_page().await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(matches!(
+        session
+            .claim_maintenance_artifact_deletion(&artifact(100_001), None)
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+}
+
+#[test]
+fn snapshot_retirement_scan_deduplicates_owners_and_rejects_corruption() {
+    use super::*;
+    let (mut snapshot, hold) = snapshot_and_hold();
+    let mut view = InspectionInventory::default();
+    let row = |s: &Snapshot| (s.id.clone(), encode(s).unwrap());
+    view.merge_page(true, vec![row(&snapshot)]).unwrap();
+    view.merge_page(true, vec![]).unwrap();
+    view.merge_page(true, vec![row(&snapshot)]).unwrap();
+    let held = (
+        artifacts::hold_key(&hold.assignment),
+        encode(&hold).unwrap(),
+    );
+    view.merge_page(false, vec![held.clone(), held]).unwrap();
+    assert_eq!(
+        view.references.count(&artifact(1)),
+        1 + hold.artifacts.len()
+    );
+    let wrong = ("wrong".into(), encode(&hold).unwrap());
+    assert!(view.merge_page(false, vec![wrong]).is_err());
+
+    snapshot.delete("tenant").unwrap();
+    assert!(view.merge_page(true, vec![row(&snapshot)]).is_err());
+    snapshot.deleted(snapshot.revision).unwrap();
+    snapshot.id = "old".into();
+    view.merge_page(true, vec![row(&snapshot)]).unwrap();
+    assert_eq!(view.snapshots.len(), 1);
+    assert!(view.historical.is_some());
+    let wrong = ("other".into(), encode(&snapshot).unwrap());
+    assert!(view.merge_page(true, vec![wrong]).is_err());
 }

@@ -29,6 +29,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 /// workspace creation requests to Home.
 #[cfg(feature = "ownerfs")]
 struct OwnerFilesFactory {
+    reads: rpc::peer::OwnerReadCaches,
     meta: Arc<rpc::meta::GrpcRootMeta>,
     peers: Arc<rpc::peer::PeerConnectionPool>,
     runtime: tokio::runtime::Handle,
@@ -80,21 +81,22 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
 
     fn connect(
         &self,
-        home_node_id: &str,
+        grant: &vfs::ownerfs::root::RootGrant,
     ) -> afs_error::Result<Arc<dyn vfs::ownerfs::remote::RemoteFiles>> {
+        let home_node_id = grant.home_node_id.as_str();
         let (uri, node_epoch) = self.meta.lookup_node_location(home_node_id)?;
-        let channel = bridge::block_on(
+        let channels = bridge::block_on(
             &self.runtime,
             self.peers
-                .owner_files_channel(home_node_id, node_epoch, &uri),
+                .owner_files_channels(home_node_id, node_epoch, &uri),
         )?;
         let long_wait_channel = bridge::block_on(
             &self.runtime,
             self.peers.long_wait_channel(home_node_id, node_epoch, &uri),
         )?;
-        let client = rpc::peer::owner_files_client_from_channel_with_runtime_and_metrics(
-            channel,
-            self.runtime.clone(),
+        let client = rpc::peer::OwnerPeerClient::from_channels(
+            channels,
+            bridge::SyncRuntime::Existing(self.runtime.clone()),
             Some(self.metrics.clone()),
         )
         .with_data_transport(self.data_mode, self.rdma_device.clone(), self.timeout)
@@ -108,7 +110,7 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
             Some(reader) => client.with_hixl(reader.clone(), home_node_id.to_owned()),
             None => client,
         };
-        Ok(Arc::new(client))
+        Ok(Arc::new(self.reads.attach(grant, client)))
     }
 }
 
@@ -174,6 +176,7 @@ pub(super) async fn assemble(
             })?;
         }
         let remote_factory = Arc::new(OwnerFilesFactory {
+            reads: Default::default(),
             meta: root_meta.clone(),
             peers: peer_connections.clone(),
             runtime: tokio::runtime::Handle::current(),
@@ -250,9 +253,15 @@ pub(super) async fn assemble(
                 disk,
                 remote_factory,
                 egress_root,
+                cfg.ownerfs_peer_forward_o_direct,
             )
         } else {
-            vfs::ownerfs::OwnerFs::new_local_with_remote(roots, disk, remote_factory)
+            vfs::ownerfs::OwnerFs::new_local_with_remote(
+                roots,
+                disk,
+                remote_factory,
+                cfg.ownerfs_peer_forward_o_direct,
+            )
         };
         let owner = Arc::new(owner.with_workspace_defaults(cfg.workspace_default_identity()?));
         outlet_control = Some(super::outlet::OutletControl {

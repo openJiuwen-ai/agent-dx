@@ -1,6 +1,8 @@
 //! Environment, runtime, and resource contracts shared by the control plane.
 
+pub mod access_control;
 pub mod checkpoint;
+pub mod egress_ca;
 pub mod lifecycle;
 pub mod runtime_profile;
 pub mod snapshot_preparation;
@@ -20,6 +22,7 @@ pub mod runtime;
 pub mod scheduling;
 pub mod volumes;
 
+use scheduling::{DeviceAllocation, DeviceLedger, DeviceRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -320,7 +323,7 @@ impl EnvironmentSpec {
 }
 
 /// In-memory accounting. A resource observation updates capacity, never usage.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ResourceLedger {
     capacity: Resources,
     used: Resources,
@@ -351,20 +354,37 @@ impl ResourceLedger {
     pub fn available(&self) -> Resources {
         self.capacity.saturating_sub(self.used)
     }
-    pub fn reserve(&mut self, id: &str, resources: Resources) -> Result<()> {
+    // A replay needs no scalar write, but may still repair missing device ownership.
+    fn next_usage(
+        &self,
+        id: &str,
+        resources: Resources,
+        check_capacity: bool,
+    ) -> Result<Option<Resources>> {
         resources.validate()?;
         if let Some(existing) = self.reservations.get(id) {
             return if *existing == resources {
-                Ok(())
+                Ok(None)
             } else {
                 Err(Error::Conflict)
             };
         }
-        if !resources.fits(&self.available()) {
+        if check_capacity && !resources.fits(&self.available()) {
             return Err(Error::NoCapacity);
         }
-        self.used = self.used.checked_add(resources)?;
-        self.reservations.insert(id.into(), resources);
+        self.used.checked_add(resources).map(Some)
+    }
+
+    fn record(&mut self, id: &str, resources: Resources, next: Option<Resources>) {
+        if let Some(used) = next {
+            self.reservations.insert(id.into(), resources);
+            self.used = used;
+        }
+    }
+
+    pub fn reserve(&mut self, id: &str, resources: Resources) -> Result<()> {
+        let next = self.next_usage(id, resources, true)?;
+        self.record(id, resources, next);
         Ok(())
     }
     pub fn release(&mut self, id: &str) -> Result<()> {
@@ -372,19 +392,77 @@ impl ResourceLedger {
         self.used = self.used.saturating_sub(resources);
         Ok(())
     }
-    /// Rebuild authoritative usage after restart. Existing usage may exceed a
-    /// newly reduced capacity; retain it and make new admission fail closed.
+    /// Rebuild authoritative usage even after a capacity reduction.
     pub fn restore(&mut self, id: &str, resources: Resources) -> Result<()> {
-        resources.validate()?;
-        if let Some(old) = self.reservations.get(id) {
-            return if *old == resources {
-                Ok(())
-            } else {
-                Err(Error::Conflict)
-            };
+        let next = self.next_usage(id, resources, false)?;
+        self.record(id, resources, next);
+        Ok(())
+    }
+
+    /// Reject invalid, conflicting or unavailable resources without changing either ledger.
+    pub fn reserve_with_devices(
+        &mut self,
+        devices: &mut DeviceLedger,
+        id: &str,
+        resources: Resources,
+        requests: &[DeviceRequest],
+        allocated: &[DeviceAllocation],
+    ) -> Result<()> {
+        let next = self.next_usage(id, resources, true)?;
+        devices.reserve(id, requests, allocated)?;
+        self.record(id, resources, next);
+        Ok(())
+    }
+
+    /// Restore existing usage regardless of current capacity or device health.
+    /// Invalid allocations, conflicting ownership and overflow leave both ledgers intact.
+    pub fn restore_with_devices(
+        &mut self,
+        devices: &mut DeviceLedger,
+        id: &str,
+        resources: Resources,
+        allocated: &[DeviceAllocation],
+    ) -> Result<()> {
+        let next = self.next_usage(id, resources, false)?;
+        devices.restore(id, allocated)?;
+        self.record(id, resources, next);
+        Ok(())
+    }
+
+    /// Return NotFound without releasing either side if one entry is missing.
+    pub fn release_with_devices(&mut self, devices: &mut DeviceLedger, id: &str) -> Result<()> {
+        let (owner, resources) = self.reservations.remove_entry(id).ok_or(Error::NotFound)?;
+        if let Err(error) = devices.release(id) {
+            self.reservations.insert(owner, resources);
+            return Err(error);
         }
-        self.used = self.used.checked_add(resources)?;
-        self.reservations.insert(id.into(), resources);
+        self.used = self.used.saturating_sub(resources);
+        Ok(())
+    }
+
+    /// Move a local hold to its runtime without re-admission. Missing holds or
+    /// conflicting runtime reservations leave both owners unchanged.
+    pub fn transfer_with_devices(
+        &mut self,
+        devices: &mut DeviceLedger,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        let resources = *self.reservations.get(from).ok_or(Error::NotFound)?;
+        let target = self.reservations.get(to);
+        if target.is_some_and(|old| *old != resources) {
+            return Err(Error::Conflict);
+        }
+        devices.transfer(from, to)?;
+        if from != to {
+            if target.is_some() {
+                // The runtime was already charged for the same resources.
+                self.used = self.used.saturating_sub(resources);
+            } else {
+                self.reservations.insert(to.into(), resources);
+            }
+            self.reservations.remove(from);
+        }
         Ok(())
     }
 }
@@ -530,6 +608,101 @@ mod tests {
             memory_bytes: n,
             disk_bytes: n,
         }
+    }
+
+    #[test]
+    fn paired_accounting_preserves_replays_and_partial_entries() {
+        use scheduling::{DeviceAllocation, DeviceKind, DeviceLedger, DeviceRequest};
+        let mut scalar = ResourceLedger::new(r(2));
+        let mut cards = DeviceLedger::default();
+        let request = [DeviceRequest {
+            kind: DeviceKind::Gpu,
+            model: None,
+            count: 1,
+        }];
+        let gpu = [DeviceAllocation {
+            kind: DeviceKind::Gpu,
+            id: 3,
+            model: "card".into(),
+        }];
+        scalar.reserve("old", r(1)).unwrap();
+        assert_eq!(
+            scalar.reserve_with_devices(&mut cards, "old", r(1), &request, &gpu),
+            Err(Error::NoCapacity)
+        );
+        assert_eq!(
+            scalar.release_with_devices(&mut cards, "old"),
+            Err(Error::NotFound)
+        );
+        assert!(scalar.contains("old"));
+        assert_eq!(scalar.used(), r(1));
+        cards.restore("other", &gpu).unwrap();
+        assert_eq!(
+            scalar.restore_with_devices(&mut cards, "old", r(1), &gpu),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            scalar.restore_with_devices(&mut cards, "new", r(1), &gpu),
+            Err(Error::Conflict)
+        );
+        assert!(!scalar.contains("new"));
+        assert_eq!(
+            scalar.release_with_devices(&mut cards, "other"),
+            Err(Error::NotFound)
+        );
+        assert_eq!(cards.allocated().collect::<Vec<_>>(), vec![&gpu[0]]);
+        cards.release("other").unwrap();
+        scalar.set_capacity(r(0));
+        for _ in 0..2 {
+            scalar
+                .restore_with_devices(&mut cards, "old", r(1), &gpu)
+                .unwrap();
+        }
+        assert_eq!(scalar.used(), r(1));
+        assert_eq!(
+            scalar.restore_with_devices(&mut cards, "old", r(2), &[]),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            scalar.restore_with_devices(&mut cards, "overflow", r(u64::MAX), &[]),
+            Err(Error::NoCapacity)
+        );
+        assert_eq!(cards.release("overflow"), Err(Error::NotFound));
+        scalar.release_with_devices(&mut cards, "old").unwrap();
+        assert_eq!(
+            scalar.release_with_devices(&mut cards, "old"),
+            Err(Error::NotFound)
+        );
+        assert_eq!(scalar.used(), r(0));
+        assert_eq!(cards.allocated().count(), 0);
+    }
+
+    #[test]
+    fn transfer_merges_an_identical_runtime_charge_but_rejects_a_conflict() {
+        let mut scalar = ResourceLedger::new(r(3));
+        let mut cards = DeviceLedger::default();
+        for (id, amount) in [("runtime", 2), ("hold", 1)] {
+            scalar
+                .reserve_with_devices(&mut cards, id, r(amount), &[], &[])
+                .unwrap();
+        }
+        assert_eq!(
+            scalar.transfer_with_devices(&mut cards, "hold", "runtime"),
+            Err(Error::Conflict)
+        );
+        assert_eq!(scalar.used(), r(3));
+        scalar.release_with_devices(&mut cards, "runtime").unwrap();
+        scalar
+            .restore_with_devices(&mut cards, "runtime", r(1), &[])
+            .unwrap();
+        scalar
+            .transfer_with_devices(&mut cards, "hold", "runtime")
+            .unwrap();
+        assert_eq!(scalar.used(), r(1));
+        assert!(!scalar.contains("hold"));
+        assert!(cards.held("hold").is_none());
+        scalar.release_with_devices(&mut cards, "runtime").unwrap();
+        assert_eq!(scalar.used(), r(0));
     }
 
     #[test]

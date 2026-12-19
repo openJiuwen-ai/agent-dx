@@ -1,4 +1,7 @@
 //! Generated transport contracts and validated conversions, without services.
+/// Validated conversions between the access-control wire types of
+/// [`control`] and the core schema, and the node-side frame conversion.
+pub mod access_control;
 mod admission;
 mod checkpoint_cleanup;
 pub mod directory;
@@ -8,6 +11,7 @@ pub mod inspection;
 pub use admission::{scheduling_deadline, scheduling_failure};
 mod runtime_profile;
 mod snapshots;
+pub use snapshots::SnapshotDeletionAck;
 mod volumes;
 pub mod control {
     tonic::include_proto!("adx.control.v1");

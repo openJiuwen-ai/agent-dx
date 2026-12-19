@@ -72,6 +72,7 @@ impl ExecutionSpec {
     pub fn validate(&self) -> ValidationResult {
         let template = TemplateVersion {
             name: "execution".into(),
+            shared_service: false,
             version: "1".into(),
             image: self.image.clone(),
             isolation_runtime: self.isolation_runtime.clone(),
@@ -160,6 +161,10 @@ pub struct EnvironmentObservation {
     pub phase: EnvironmentPhase,
     pub ready: bool,
     pub runtime_id: Option<String>,
+    #[serde(default)]
+    pub assignment_generation: Option<u64>,
+    #[serde(default)]
+    pub creation_generation: Option<u64>,
     pub message: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +178,8 @@ pub enum EnvironmentError {
     Unavailable(String),
     OutcomeUnknown(String),
     SnapshotAdmissionStale,
+    /// The platform returned a non-retryable terminal failure for this exact CREATE.
+    CreationFailed,
     /// Coordinator confirmed cancellation before assignment, not an ambiguous RPC timeout.
     SchedulingCancelled(Box<adx_core::scheduling::SchedulingFailure>),
 }
@@ -337,14 +344,12 @@ pub trait Environment: Send + Sync {
         ))
     }
 
-    /// Pause using a caller-persisted attempt. Replay the same attempt and arguments
-    /// while its outcome is unknown.
-    async fn pause_attempt(
+    /// Replay the same candidate pause operation and arguments while its outcome is unknown.
+    async fn pause_candidate(
         &self,
         tenant: &str,
         id: &str,
         timeout_seconds: u64,
-        _attempt: u8,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
         self.pause(tenant, id, timeout_seconds).await
     }

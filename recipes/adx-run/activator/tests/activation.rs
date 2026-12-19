@@ -52,6 +52,8 @@ impl Environment for Platform {
                 tenant: r.tenant.clone(),
                 phase: EnvironmentPhase::Running,
                 ready: true,
+                assignment_generation: None,
+                creation_generation: None,
                 runtime_id: Some("runtime".into()),
                 message: None,
             })
@@ -603,6 +605,7 @@ async fn alias_switch_keeps_logical_identity_and_restart_finishes_retirement() {
         .await
         .unwrap();
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "app".into(),
         alias: "production".into(),
@@ -686,6 +689,7 @@ async fn late_candidate_creation_after_target_change_is_cleaned_using_its_saved_
         .await
         .unwrap();
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "app".into(),
         alias: "production".into(),
@@ -791,6 +795,7 @@ async fn dormant_previous_environment_checkpoints_candidate_before_switch() {
         .await
         .unwrap();
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "app".into(),
         alias: "production".into(),
@@ -853,6 +858,7 @@ async fn active_previous_environment_keeps_candidate_running_before_switch() {
         .await
         .unwrap();
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "app".into(),
         alias: "production".into(),
@@ -891,6 +897,8 @@ async fn active_previous_environment_keeps_candidate_running_before_switch() {
             tenant: "tenant".into(),
             phase: EnvironmentPhase::Running,
             ready: true,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: Some("runtime".into()),
             message: None,
         },
@@ -937,6 +945,7 @@ async fn failed_previous_environment_takes_the_active_path_without_checkpointing
         .await
         .unwrap();
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "app".into(),
         alias: "production".into(),
@@ -974,6 +983,8 @@ async fn failed_previous_environment_takes_the_active_path_without_checkpointing
             tenant: "tenant".into(),
             phase: EnvironmentPhase::Running,
             ready: true,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: Some("runtime".into()),
             message: None,
         },
@@ -1021,6 +1032,7 @@ async fn slow_checkpoint_converges_on_the_next_pass_after_the_step_budget_drops(
         .await
         .unwrap();
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "app".into(),
         alias: "production".into(),
@@ -1114,6 +1126,7 @@ async fn checkpoint_is_skipped_when_the_step_deadline_already_expired() {
         .await
         .unwrap();
     let mut config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "app".into(),
         alias: "production".into(),
@@ -1154,6 +1167,8 @@ async fn checkpoint_is_skipped_when_the_step_deadline_already_expired() {
             tenant: "tenant".into(),
             phase: EnvironmentPhase::Running,
             ready: true,
+            assignment_generation: None,
+            creation_generation: None,
             runtime_id: Some("runtime".into()),
             message: None,
         },

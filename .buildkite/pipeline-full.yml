@@ -31,7 +31,7 @@ steps:
           resources:
             requests: {cpu: '8', memory: 16Gi}
             limits: {cpu: '8', memory: 16Gi}
-          env: &registry-env
+          env:
           - name: SWR_USERNAME
             valueFrom:
               secretKeyRef: {name: swr-credentials, key: username, optional: true}
@@ -41,6 +41,12 @@ steps:
           - name: SWR_DOCKER_CONFIG_JSON
             valueFrom:
               secretKeyRef: {name: swr-pull-secret, key: .dockerconfigjson, optional: true}
+          - name: OBS_ACCESS_KEY_ID
+            valueFrom:
+              secretKeyRef: {name: obs-credentials, key: AK, optional: true}
+          - name: OBS_SECRET_ACCESS_KEY
+            valueFrom:
+              secretKeyRef: {name: obs-credentials, key: SK, optional: true}
         volumes:
         - {name: docker-graph, emptyDir: {}}
 - label: 'Acceptance · Environment SDK · Kubernetes Full (11 groups)'
@@ -69,7 +75,16 @@ steps:
           resources:
             requests: {cpu: '2', memory: 4Gi}
             limits: {cpu: '4', memory: 8Gi}
-          env: *registry-env
+          env: &registry-env
+          - name: SWR_USERNAME
+            valueFrom:
+              secretKeyRef: {name: swr-credentials, key: username, optional: true}
+          - name: SWR_PASSWORD
+            valueFrom:
+              secretKeyRef: {name: swr-credentials, key: password, optional: true}
+          - name: SWR_DOCKER_CONFIG_JSON
+            valueFrom:
+              secretKeyRef: {name: swr-pull-secret, key: .dockerconfigjson, optional: true}
 - label: 'Acceptance · Environment · Firecracker checkpoint + snapshots + faults'
   key: platform-fc-e2e
   if: build.env("ADX_E2E_ARTIFACT_BUILD") == null && build.env("ADX_E2E_CHECKPOINT") == "1"

@@ -288,6 +288,7 @@ service_overrides:
         certificate: /etc/adx/tls/custom-node.pem
     env:
       ADX_DATA_PLANE_RELAY_BIND: 192.0.2.10:19002
+      EXECD_HTTP_TOKEN: 'token-$${literal}-$$$$'
 "#,
     )
     .unwrap();
@@ -324,7 +325,10 @@ service_overrides:
     std::fs::write(&effective_path, deployment.effective_yaml().unwrap()).unwrap();
     let reloaded = Deployment::load(&effective_path).unwrap();
     assert_eq!(reloaded.services.len(), deployment.services.len());
-    assert_eq!(reloaded.namespace, deployment.namespace);
+    assert_eq!(
+        (reloaded.namespace, &reloaded.services[0].env),
+        (deployment.namespace, &deployment.services[0].env)
+    );
 }
 
 #[test]
@@ -395,6 +399,29 @@ fn api_profiles_render_wildcard_host_paths_and_preserve_explicit_overrides() {
             ).unwrap();
             assert_eq!(api["allowed_host_paths"], expected, "{profile}/{case}");
         }
+    }
+}
+
+#[test]
+fn ingress_api_only_renders_workspace_switch_when_explicitly_set() {
+    for enabled in [None, Some(false), Some(true)] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("deployment.yaml");
+        let mut yaml = String::from("schema_version: 1\nprofile: ingress-api\n");
+        if let Some(enabled) = enabled {
+            yaml.push_str(&format!(
+                "service_overrides:\n  apiserver:\n    config:\n      workspace_affinity:\n        enabled: {enabled}\n"
+            ));
+        }
+        std::fs::write(&path, yaml).unwrap();
+        let output = root.path().join("rendered");
+        Deployment::load(&path).unwrap().render(&output).unwrap();
+        let bytes = std::fs::read(output.join("apiserver.json")).unwrap();
+        let api: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let affinity = &api["workspace_affinity"];
+        assert_eq!(affinity["root"], "/home/agentos/users");
+        let expected = enabled.map(serde_json::Value::Bool);
+        assert_eq!(affinity.get("enabled"), expected.as_ref());
     }
 }
 
@@ -1049,12 +1076,18 @@ fn metrics_endpoints_are_preserved_by_deployment_rendering() {
         (Role::Adxlet, "127.0.0.1:19091"),
         (Role::Coordinator, "127.0.0.1:19090"),
     ] {
-        deployment
+        let service = deployment
             .services
             .iter_mut()
             .find(|service| service.role == role)
-            .unwrap()
-            .config["metrics_listen"] = json!(address);
+            .unwrap();
+        service.config["metrics_listen"] = json!(address);
+        if role == Role::Coordinator {
+            service.config["metrics"] = json!({
+                "export_environment_labels": true,
+                "environment_labels_max_bytes": 320,
+            });
+        }
     }
     let output_directory = root.path().join("metrics-config");
     deployment.render(&output_directory).unwrap();
@@ -1064,6 +1097,12 @@ fn metrics_endpoints_are_preserved_by_deployment_rendering() {
         )
         .unwrap();
         assert_eq!(config["metrics_listen"], format!("127.0.0.1:{port}"));
+        if id == "coordinator" {
+            assert_eq!(config["metrics"]["export_environment_labels"], true);
+            assert_eq!(config["metrics"]["environment_labels_max_bytes"], 320);
+        } else {
+            assert!(config.get("metrics").is_none());
+        }
     }
 }
 
@@ -1187,6 +1226,67 @@ fn common_oci_environment_is_rendered_to_node_and_api() {
             rendered_config["runtime_profile"]["bootstrap"]["image"],
             image
         );
+    }
+}
+
+#[test]
+fn network_services_reject_enabled_https_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let mut deployment = test_deployment(root.path());
+    let api = &mut deployment.services[0];
+    api.role = Role::ApiServer;
+    api.config = json!({
+        "internal_security": "network", "loopback_http": true,
+        "workspace_affinity": {"endpoints": ["https://127.0.0.1:18889"]}
+    });
+    let error = deployment.validate().unwrap_err().to_string();
+    assert!(error.contains("network mode does not support HTTPS workspace_affinity"));
+    let config = &mut deployment.services[0].config;
+    config["ca"] = json!("/client/ca");
+    config["certificate"] = json!("/client/cert");
+    config["private_key"] = json!("/client/key");
+    let output = root.path().join("rendered");
+    assert_eq!(deployment.render(&output).err().unwrap().to_string(), error);
+    assert!(!output.exists());
+    deployment.services[0].config["workspace_affinity"]["enabled"] = json!(false);
+    deployment.validate().unwrap();
+    deployment.services[0].config["workspace_affinity"] =
+        json!({"endpoints": ["http://127.0.0.1:18889"]});
+    deployment.validate().unwrap();
+    deployment.services[0].config["internal_security"] = json!("mtls");
+    deployment.validate().unwrap();
+    deployment.services[0].config["workspace_affinity"]["endpoints"] =
+        json!(["https://127.0.0.1:18889"]);
+    deployment.validate().unwrap();
+}
+
+#[test]
+fn network_profile_rejects_https_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    let mut input = json!({
+        "schema_version": 1, "profile": "standalone", "internal_security": "network",
+        "service_overrides": {"apiserver": {"config": {
+            "workspace_affinity": {"endpoints": ["https://127.0.0.1:18889"]},
+            "ca": "/client/ca", "certificate": "/client/cert", "private_key": "/client/key"
+        }}}
+    });
+    let load = |value: &serde_json::Value| {
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        Deployment::load(&path)
+    };
+    let error = load(&input).err().unwrap().to_string();
+    assert!(error.contains("network mode does not support HTTPS workspace_affinity"));
+    input["service_overrides"]["apiserver"]["config"]["workspace_affinity"]["enabled"] =
+        json!(false);
+    let deployment = load(&input).unwrap();
+    let api = deployment
+        .services
+        .iter()
+        .find(|s| s.role == Role::ApiServer)
+        .unwrap();
+    for key in ["ca", "certificate", "private_key", "server_name"] {
+        assert!(api.config.get(key).is_none());
     }
 }
 
@@ -1652,4 +1752,16 @@ fn service_env_redis_tls_material_rejects_plaintext_url() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("not rediss"), "{error}");
+}
+
+#[test]
+fn profile_resolution_preserves_optional_artifacts_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    std::fs::write(&path, "schema_version: 1\nprofile: node\nartifacts_file: /etc/adx/artifacts.yaml\nservice_overrides:\n  adxlet:\n    config:\n      node_id: test-node\n").unwrap();
+    let deployment = adx_deployment::config::Deployment::load(&path).unwrap();
+    assert_eq!(
+        deployment.artifacts_file.as_deref(),
+        Some(std::path::Path::new("/etc/adx/artifacts.yaml"))
+    );
 }

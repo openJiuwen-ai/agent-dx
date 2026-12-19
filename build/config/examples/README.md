@@ -4,6 +4,13 @@
 
 Shipped deployment examples:
 
+Coordinator standby probes default to `standby_check_seconds: 5` for a small
+header read and `standby_sync_seconds: 600` for complete validation after the
+first successful check. Startup failures retry with backoff, by default from
+5 to 60 seconds. Configure these periods through `service_overrides.coordinator.config`.
+Explicit short sync overrides still request full scans. See
+[standby and takeover](../../../docs/deployment/coordinator-standby.md).
+
 | File | Host roles | Redis mode |
 | --- | --- | --- |
 | `deployment.yaml` | Single-host Coordinator, Adxlet with embedded Relay, API Server and Ingress | External Redis |
@@ -78,17 +85,32 @@ storage view and leave admission for work without volumes available.
 
 The optional Adxlet `pressure` configuration has independent `memory_enabled`
 and `disk_enabled` switches, both defaulting to `true`. Only enabled resources
-are sampled and their thresholds validated. Disk sampling observes the filesystem
-at `disk_path`; this path is required only when `disk_enabled` is `true`.
+are sampled and their thresholds validated. With disk sampling enabled, specify
+either the legacy `disk_path` or a nonempty `disk_paths` list of absolute paths.
 The default high/low thresholds are 90%/80% for both resources: any enabled
 resource reaching its high threshold closes pressure admission, and all enabled
-resources falling to or below their low thresholds reopens it. A failed sample or sampling
+resources falling to or below their low thresholds reopens it.
+
+In legacy or memory-only mode, a failed sample or sampling
 task emits a warning and opens the pressure gate, resetting its hysteresis.
 Failed rounds retain the last successful pressure snapshot and increment the
 consecutive failure count. The next successful round starts fresh hysteresis
 for each resource.
 After sampling resumes, a new high-threshold observation is required to close
-it again. Resource reservations, maintenance and the other node admission
+it again.
+
+With `disk_paths`, admission waits for a complete first sample. The maximum
+usage across disks drives admission. Read errors preserve the gate, while a
+high reading or confirmed mount fault closes it until a complete low sample.
+The [ordinary node](pressure-multi-disk-node.yaml) and [bare metal](pressure-multi-disk-baremetal.yaml)
+snippets enable `require_distinct_mounts`. Replace both paths with actual mount
+points on different filesystems visible to adxlet. Creating two directories on
+one filesystem will keep admission closed. In strict mode, adxlet rechecks
+mount IDs after all disk and memory reads. An unverified mount prevents
+admission from reopening. Leave `resource_source.disk_path` unchanged unless
+you also intend to change the capacity source.
+
+Resource reservations, maintenance and the other node admission
 checks continue to apply independently. See [node pressure](../../../docs/testing/node-lifecycle.md)
 for the resource and admission contract.
 
@@ -156,6 +178,14 @@ Terminated Runtime logs are retained for 24 hours, with at most 50 pairs and a
 total 1 GiB budget. See [Runtime logs](../../../docs/testing/runtime-logs.md)
 for backend limits on files belonging to running Runtimes.
 
+Coordinator always includes the platform `tenant_id` in `adx_environment_info`.
+The Coordinator service configuration can omit `metrics`. Label export defaults
+to off. Set `metrics.export_environment_labels: true` to export eligible Environment
+labels as `label_*` on the private detail endpoint.
+Each raw value is limited to 128 UTF-8 bytes and
+`metrics.environment_labels_max_bytes` defaults to 512 encoded bytes per Environment.
+See [label rules and Job queries](../../../docs/testing/observability-capacity.md).
+
 Coordinator examples enable `autoscaling_listen: 127.0.0.1:19092` for direct HTTP queue, node admission and node Environment queries. This endpoint has no authentication or authorization checks. See [Coordinator autoscaling HTTP](../../../docs/deployment/coordinator-autoscaling.md) for request and shutdown semantics.
 
 The optional adxlet setting `max_concurrent_checkpoints` limits simultaneous lifecycle Pause captures per `adxlet` and defaults to 100. Deployments with large snapshots or slower local storage can set a lower per-`adxlet` value. A request whose checkpoint budget expires while waiting for a slot returns unavailable before workload preparation or route retirement.
@@ -181,3 +211,10 @@ Prepare the recovery pool before updating Coordinator:
 API Server examples enable private `metrics_listen` at `127.0.0.1:19093` for creation telemetry. Coordinator/adxlet expose optional per-Environment inventory/resource samples at `/metrics/environments`; use the separate short-retention collector described in [observability capacity](../../../docs/testing/observability-capacity.md).
 
 可信内网的单租户配置使用 [deployment-no-tls.yaml](deployment-no-tls.yaml)，选择 `internal_security: network`、显式 HTTP 入口及 `unauthenticated_tenant: default`，无需证书或 API Key。详见[无 TLS 部署指南](../../../docs/deployment/no-tls.md)。
+
+Node authority polling keeps `report_interval_seconds`; optional adxlet settings
+`reconciliation_full_interval_seconds` (60) and `reconciliation_batch_size` (128)
+control fallback inventory/audit cadence and per-round object work. Runtime exits
+and control observations continue to drive each controller directly. See the
+[node lifecycle contract](../../../docs/testing/node-lifecycle.md) for queue
+bounds and detection latency.

@@ -27,11 +27,31 @@ fn default_timeout_seconds() -> u64 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SessionStoreConfig {
+    pub redis_url: String,
+    pub redis_password_env: Option<String>,
+    pub namespace: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    pub session_store: Option<SessionStoreConfig>,
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
     pub activator: Option<ActivatorClientConfig>,
 }
+impl AgentConfig {
+    pub fn activator_token(&self) -> Result<String, Error> {
+        let settings = self
+            .activator
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
+        std::env::var(&settings.token_env)
+            .map_err(|_| Error::Invalid("Activator token environment variable missing".into()))
+    }
+}
+
 pub struct AgentApi {
     pub managed: Arc<ManagedService>,
     pub request_timeout: Duration,
@@ -39,7 +59,7 @@ pub struct AgentApi {
 impl AgentApi {
     /// Configure the independent Activator client. Invalid credentials, TLS or deadlines
     /// fail startup; service availability is reported by individual requests.
-    pub fn new(config: AgentConfig) -> Result<Self, Box<dyn std::error::Error>> {
+    pub async fn new(config: AgentConfig) -> Result<Self, Box<dyn std::error::Error>> {
         let request_timeout = Duration::from_secs(config.timeout_seconds);
         if request_timeout.is_zero()
             || tokio::time::Instant::now()
@@ -50,12 +70,12 @@ impl AgentApi {
                 Error::Invalid("Agent timeout must be positive and representable".into()).into(),
             );
         }
+        let token = config.activator_token()?;
         let settings = config
             .activator
             .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
-        let token = std::env::var(&settings.token_env)
-            .map_err(|_| Error::Invalid("Activator token environment variable missing".into()))?;
         let ca = settings.ca_path.map(std::fs::read).transpose()?;
+        let sessions = config.session_store;
         let control = Arc::new(match settings.discovery {
             Some(discovery) => {
                 if !settings.urls.is_empty() {
@@ -80,8 +100,23 @@ impl AgentApi {
                 settings.allow_plaintext,
             )?,
         });
+        let mut managed = ManagedService::new(control);
+        if let Some(config) = sessions {
+            let url = adx_agent_core::redis_url::resolve(
+                &config.redis_url,
+                config.redis_password_env.as_deref(),
+            )
+            .map_err(Error::Invalid)?;
+            let store = adx_agent_store::RedisRepository::connect(
+                &url,
+                &config.namespace,
+                Duration::from_secs(3),
+            )
+            .await?;
+            managed = managed.with_sessions(adx_agent_store::AgentState::ingress(Arc::new(store))?);
+        }
         Ok(Self {
-            managed: Arc::new(ManagedService::new(control)),
+            managed: Arc::new(managed),
             request_timeout,
         })
     }
@@ -121,11 +156,44 @@ struct ResolveInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AliasInput {
+    #[serde(default, deserialize_with = "present_rules")]
+    rules: Option<Vec<adx_agent_core::alias::Rule>>,
     seed: String,
     versions: Vec<adx_agent_core::alias::VersionWeight>,
     expected_revision: Option<String>,
+    service_pool: Option<adx_agent_core::service_pool::ServicePoolPolicy>,
+    operation_id: Option<String>,
 }
-fn segment(value: &str) -> Result<String, Error> {
+fn present_rules<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<adx_agent_core::alias::Rule>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+fn alias_response(
+    snapshot: adx_agent_core::activator::AliasSnapshot,
+) -> Result<serde_json::Value, Error> {
+    let compiled = snapshot.config.compile().map_err(Error::Invalid)?;
+    let mut buckets: std::collections::BTreeMap<_, usize> = snapshot
+        .config
+        .versions
+        .iter()
+        .map(|entry| (entry.version.as_str(), 0))
+        .collect();
+    for i in 0..adx_agent_core::alias::BUCKETS {
+        if let Some(version) = compiled.bucket_version(i) {
+            *buckets.entry(version).or_default() += 1;
+        }
+    }
+    Ok(serde_json::json!({"alias":snapshot,"effective_buckets":buckets}))
+}
+
+fn rollout(policy: &adx_agent_core::alias::CompiledAlias, id: &str) -> serde_json::Value {
+    let (target, rule) = policy.selection(id);
+    serde_json::json!({"binding_id":id,"target_version":target,"matched_rule":rule})
+}
+
+pub(crate) fn segment(value: &str) -> Result<String, Error> {
     let value = percent_encoding::percent_decode_str(value)
         .decode_utf8()
         .map_err(|_| Error::Invalid("invalid UTF-8 path identifier".into()))?
@@ -217,16 +285,36 @@ impl AgentApi {
                     _ => return Err(Error::Invalid("unknown pagination parameter".into())),
                 }
             }
-            return serde_json::to_value(managed.list_bindings(ctx, &query).await?)
-                .map_err(|_| Error::Unavailable("AgentBinding page serialization failed".into()));
+            let page = managed.list_bindings(ctx, &query).await?;
+            let mut response = serde_json::to_value(&page)
+                .map_err(|_| Error::Unavailable("AgentBinding page serialization failed".into()))?;
+            if let adx_agent_core::TemplateRef::Alias(alias) = &query.template_ref {
+                let policy = managed
+                    .alias_config(ctx, tenant, &query.template, alias)
+                    .await?
+                    .config
+                    .compile()
+                    .map_err(Error::Invalid)?;
+                response["rollouts"] = serde_json::Value::Array(
+                    page.bindings
+                        .iter()
+                        .map(|b| rollout(&policy, &b.scope.binding_id))
+                        .collect(),
+                );
+            }
+            return Ok(response);
         }
         if rest.is_empty() && parts.method == http::Method::PUT {
             let adx_agent_core::TemplateRef::Alias(alias) = &template_ref else {
                 return Err(Error::NotFound);
             };
-            let input: AliasInput = decode_body(body).await?;
+            let bytes = read_body(body).await?;
+            let input: AliasInput = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::Invalid(format!("invalid alias or service_pool: {e}")))?;
             let request = adx_agent_core::activator::AliasUpdate {
+                rules_omitted: input.rules.is_none(),
                 config: adx_agent_core::alias::AliasConfig {
+                    rules: input.rules.unwrap_or_default(),
                     tenant: tenant.into(),
                     template: name,
                     alias: alias.clone(),
@@ -234,17 +322,19 @@ impl AgentApi {
                     versions: input.versions,
                 },
                 expected_revision: input.expected_revision,
+                service_pool: input.service_pool,
+                operation_id: input.operation_id,
             };
-            return Ok(serde_json::json!({"alias":managed.update_alias(ctx, &request).await?}));
+            return alias_response(managed.update_alias(ctx, &request).await?);
         }
         if rest.is_empty() && parts.method == http::Method::GET {
             return match &template_ref {
                 adx_agent_core::TemplateRef::Version(version) => Ok(
                     serde_json::json!({"template":managed.template_view(ctx, tenant,&name,version).await?}),
                 ),
-                adx_agent_core::TemplateRef::Alias(alias) => Ok(
-                    serde_json::json!({"alias":managed.alias_config(ctx,tenant,&name,alias).await?}),
-                ),
+                adx_agent_core::TemplateRef::Alias(alias) => {
+                    alias_response(managed.alias_config(ctx, tenant, &name, alias).await?)
+                }
             };
         }
         let ["bindings", binding, action @ ..] = rest else {
@@ -259,7 +349,18 @@ impl AgentApi {
         scope.validate().map_err(Error::Invalid)?;
         match (parts.method, action) {
             (http::Method::GET, []) => {
-                Ok(serde_json::json!({"binding":managed.binding(ctx, &scope).await?}))
+                let binding = managed.binding(ctx, &scope).await?;
+                let mut response = serde_json::json!({"binding":binding});
+                if let adx_agent_core::TemplateRef::Alias(alias) = &scope.template_ref {
+                    let policy = managed
+                        .alias_config(ctx, tenant, &scope.template, alias)
+                        .await?
+                        .config
+                        .compile()
+                        .map_err(Error::Invalid)?;
+                    response["rollout"] = rollout(&policy, &scope.binding_id);
+                }
+                Ok(response)
             }
             (http::Method::DELETE, []) => {
                 managed.delete_binding(ctx, &scope).await?;
@@ -364,7 +465,7 @@ impl AgentApi {
     }
 }
 
-async fn decode_body<T: serde::de::DeserializeOwned>(
+pub(crate) async fn decode_body<T: serde::de::DeserializeOwned>(
     body: hyper::body::Incoming,
 ) -> Result<T, Error> {
     let bytes = read_body(body).await?;
@@ -384,4 +485,27 @@ async fn read_body(body: hyper::body::Incoming) -> Result<Bytes, Error> {
 struct SelectionRetry {
     selection: crate::agent_service::ServiceSelection,
     backend_uri: http::Uri,
+}
+
+#[cfg(test)]
+mod alias_input_tests {
+    use super::*;
+    #[test]
+    fn distinguishes_omitted_clear_and_invalid_null() {
+        let mut value =
+            serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":1}]});
+        assert!(serde_json::from_value::<AliasInput>(value.clone())
+            .unwrap()
+            .rules
+            .is_none());
+        value["rules"] = serde_json::json!([]);
+        assert_eq!(
+            serde_json::from_value::<AliasInput>(value.clone())
+                .unwrap()
+                .rules,
+            Some(vec![])
+        );
+        value["rules"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<AliasInput>(value).is_err());
+    }
 }

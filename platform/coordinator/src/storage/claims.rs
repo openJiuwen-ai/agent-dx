@@ -31,7 +31,7 @@ for _=1,nodes do
 end
 if ARGV[cursor] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[cursor] then return 0 end
 local next_header=ARGV[cursor+1]; cursor=cursor+2
-for i=first,first+tonumber(ARGV[2])*2-1,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
+for i=first,first+tonumber(ARGV[2])*2-1,2 do environment_put(ARGV[i],ARGV[i+1]) end
 for i=node_start,node_start+nodes*2-1,2 do redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[i],14),1) end
 local count=tonumber(ARGV[cursor]); cursor=cursor+1
 for _=1,count do
@@ -131,10 +131,8 @@ impl Session {
                 ])
                 .await?;
             let header = self.header(&header_value)?;
-            let mut node = self.get_node(&candidate.node_id).await?;
-            // A heartbeat overlay can lag the durable pause that supplied this fence.
-            let durable: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
-            node.scheduling_paused |= durable.scheduling_paused;
+            let node =
+                self.node_with_heartbeat(decode(node_value.as_deref().ok_or(Error::NotFound)?)?);
             if node.node.id != candidate.node_id
                 || node.shard_id >= header.shards
                 || node
@@ -204,16 +202,16 @@ impl Session {
             record.validate()?;
 
             let mut command = redis::cmd("EVAL");
-            command.arg(r#"
+            command.arg(membership::script(r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
                 if ARGV[5] ~= '' and redis.call('HGET', KEYS[2], ARGV[5]) ~= ARGV[6] then return 0 end
                 if (redis.call('HGET',KEYS[1],'claim-fence') or '0') ~= ARGV[7] then return 0 end
                 if redis.call('HGET',KEYS[1],ARGV[8]) ~= ARGV[9] then return 0 end
                 if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[10] then return 0 end
                 if redis.call('HEXISTS',KEYS[1],ARGV[3]) == 1 then return 0 end
-                redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
+                environment_put(ARGV[3],ARGV[4])
                 redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[8],14),1); return 1
-            "#)
+            "#))
                 .arg(2).arg(&self.store.key).arg(self.snapshots_key())
                 .arg(self.epoch.to_string())
                 .arg(encode(&header)?).arg(&field).arg(encode(&record)?)
@@ -327,9 +325,7 @@ impl Session {
                 let Some(value) = by_field.remove(field).flatten() else {
                     continue;
                 };
-                let durable: StoredNode = decode(&value)?;
-                let mut node = self.get_node(&durable.node.id).await?;
-                node.scheduling_paused |= durable.scheduling_paused;
+                let node = self.node_with_heartbeat(decode(&value)?);
                 nodes.insert(node.node.id.clone(), node);
             }
             let snapshot_ids: BTreeSet<_> = claims
@@ -434,7 +430,7 @@ impl Session {
             }
             let mut command = redis::cmd("EVAL");
             command
-                .arg(CLAIM_BATCH)
+                .arg(membership::script(CLAIM_BATCH))
                 .arg(3)
                 .arg(&self.store.key)
                 .arg(self.snapshots_key())
@@ -532,14 +528,26 @@ mod tests {
             )
             .await
             .unwrap();
-        let [fence] = store.fields(["claim-fence".into()]).await.unwrap();
         // The candidate already passed admission. Its exact claim command was
         // delayed until after the caller observed the stored pause.
-        for _ in 0..2 {
-            session.set_node_scheduling("n", true, false).await.unwrap();
+        for maintenance in [false, true] {
+            let [fence] = store.fields(["claim-fence".into()]).await.unwrap();
+            if maintenance {
+                session
+                    .prepare_process_maintenance(
+                        "owner".into(),
+                        "n".into(),
+                        "pod".into(),
+                        Some("boot"),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                session.set_node_scheduling("n", true, false).await.unwrap();
+            }
             let mut delayed = redis::cmd("EVAL");
             delayed
-                .arg(CLAIM_BATCH)
+                .arg(membership::script(CLAIM_BATCH))
                 .arg(3)
                 .arg(&store.key)
                 .arg(session.snapshots_key())
@@ -550,7 +558,7 @@ mod tests {
                 .arg("")
                 .arg(fence.as_deref().unwrap_or("0"))
                 .arg("environment:delayed")
-                .arg("unexpected-late-assignment")
+                .arg(r#"{"assignment":{"node_id":"n"}}"#)
                 .arg(1)
                 .arg("node-session:n")
                 .arg("boot")
@@ -558,6 +566,9 @@ mod tests {
                 .arg("")
                 .arg(0);
             assert_eq!(store.query::<u8>(delayed).await.unwrap(), 0);
+            if !maintenance {
+                session.set_node_scheduling("n", false, true).await.unwrap();
+            }
         }
     }
 }

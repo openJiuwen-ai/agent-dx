@@ -16,6 +16,8 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 
 模板发布者通过 `auto_prepare_snapshot: true` 启动 Golden Snapshot 制备。Activator 基于不可变模板版本构造匿名制备任务，通过原生 Environment HTTP 接口提交给 API Server 和 Coordinator。版本与入队使用同一事务，后台扫描持久任务并沿原 UUID 重试，取得 Platform 制品保护后回填对应版本。新 Environment 的 Golden Snapshot 选择按版本和已提交的决议执行。部署需同步更新使用 Agent 模板类型的 Gateway 和 Activator。业务镜像须遵守模板声明的就绪契约，并在首次认证连接后绑定真实工作区。新制备的版本 3 契约不注入 `GOLDEN_PHASE`，且 `restore_env` 必须为空；版本 2 的预热配置不用于新分配，已有 Binding 的固定决议仍保留原预热配置中的环境变量。升级前在途任务完成时仍先取得制品保护。使用契约版本 3 的 Golden Snapshot 需发布新模板版本。模板发布者负责可进入种子和快照的环境配置，Activator 不按变量名或内容实施 Golden Snapshot 专属过滤。
 
+后台按索引游标分页领取制备任务。遇到损坏的索引成员、缺失的任务正文或任务身份与键不匹配时，记录告警并继续处理后续任务。修复记录后，后续扫描会重新读取该任务。
+
 模板版本的 `prefer_golden_snapshot_source: false` 仅在新建 Environment 使用 Golden Snapshot 时生效。共用请求构造保留 `snapshotId`，并通过现有 `scheduleAffinities` 提交 `ADX_CHECKPOINT_STORAGE Exists` 软节点亲和；共享快照的合格节点获得相同加分，Coordinator 跳过默认源节点偏好。发布含 `false` 的模板之前，先更新所有读取 Agent 模板的 Gateway 和 Activator。
 
 内部端点统一为 POST `/internal/adx/v1/`：
@@ -33,7 +35,7 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 | `bindings/activate` | scope、expected_generation?、bypasscache?、parameters? | 热命中续期返回 AgentBinding 绑定；未命中或显式 bypass 时读取 Redis 并查询/创建 Environment |
 | `bindings/delete` | scope | 平台确认删除或明确返回 NotFound 后条件清理元数据 |
 
-仅可信服务可传入租户 scope；公网租户认证在 Gateway 完成。端点不持有用户流量，不限制 HTTP/WS/SSH 并发。`x-adx-deadline-ms` 传递入口绝对期限，创建 Environment 时以剩余期限限制 API Server HTTP 等待。API Server 当前不接受此绝对期限：`createTimeoutSeconds` 使用固定配置，使相同创建操作的重试请求体保持一致；后端可能继续运行到自己的期限。参与调用的主机需要同步时钟。写入响应超时不表示拒绝，调用方复用原身份查询或重试。
+仅可信服务可传入租户 scope；公网租户认证在 Gateway 完成。端点不持有用户流量。普通 Binding 不限制 HTTP/WS/SSH 并发，共享池通过准入事务限制成员并发。`x-adx-deadline-ms` 传递入口绝对期限，创建 Environment 时以剩余期限限制 API Server HTTP 等待。API Server 当前不接受此绝对期限：`createTimeoutSeconds` 使用固定配置，使相同创建操作的重试请求体保持一致；后端可能继续运行到自己的期限。参与调用的主机需要同步时钟。写入响应超时不表示拒绝，调用方复用原身份查询或重试。
 
 列表默认每页 50 条，最多 100 条，返回 `bindings` 和 `next_page_token`。分页 token 绑定租户、模板及 template_ref，非法参数或跨范围 token 返回 Invalid；模板不存在返回 NotFound。列表包含 Deleting 元数据，不表示平台运行状态，并发更新期间不提供快照。删除完成后的独立回源请求可重建同名 AgentBinding；回源发现 Deleting 返回 Conflict。其他副本的热缓存允许短暂陈旧，删除中的并发请求可能成功或失败。
 
@@ -154,7 +156,7 @@ incarnation 在进程生命周期内保持稳定：初始化重试复用同一�
 
 参与后台收敛的所有副本使用相同 Redis URL/namespace 和各自稳定且唯一的实例 ID。Gateway 请求侧通过同一 Redis 注册目录发现可调用的 Activator。
 
-启用 registration 时，Redis 由部署者配置 `notify-keyspace-events 'K$g'`；Activator 仅检查，不自动修改。需要 CONFIG GET、PSUBSCRIBE 和普通元数据访问权限。启动先确认订阅，再扫描持久化 Binding；断线后先订阅再补读，恢复期间 readiness 返回 503 且 alias 缓存不作为最新状态。成员列表默认每 5 秒刷新，变化后重新分配 owner 并扫描，包括缩容和租约过期。没有周期全量 Binding 扫描；已开始工作的对象按结果短暂退避后继续核对。owner 只用于减少重复调用，CAS 与 Platform 幂等仍为正确性边界。
+启用 registration 时，部署者配置 Redis `notify-keyspace-events 'K$g'`，授权 CONFIG GET、PSUBSCRIBE 和[元数据命令](../crates/store/README.md#redis-配置)。断线时订阅就绪检查失败。订阅恢复并清空旧缓存后即可使用热缓存，前台就绪不等待后台扫描。成员列表默认每 5 秒刷新，订阅连续时成员变动保留热缓存。
 
 Scope 请求示例：`{"scope":{"tenant":"tenant","template":"app","template_ref":{"alias":"production"},"binding_id":"workspace"}}`。版本引用改用 `"template_ref":{"version":"1"}`。内部 Scope 保留类型，外部 URN 只通过 reference 是否纯数字解析版本或 Alias。返回的 AgentBinding current/secondary 包含真实版本及 EnvID；Binding generation 在升级期间不变。
 
@@ -169,9 +171,17 @@ curl --fail-with-body -X PUT "$ADX_SERVER_ADDRESS/api/agent/v2/templates/app/ali
   --data-binary '{"seed":"stable","versions":[{"version":"1","weight":9},{"version":"2","weight":1}],"expected_revision":null}'
 ```
 
-响应为 `{"alias":{"config":{...},"revision":"..."}}`。更新前 GET 同一路径，将 `alias.revision` 填入 expected_revision，并提交最新完整分布；seed 保持不变。409 表示并发修改，应重读后编辑；超时可能已写入，先查询同一 Alias，不能盲目重试。首次配置和改权都只保存目标态，由后台主动准备，不等待流量触发。
+响应包含 `alias.config`、`alias.revision` 和按版本统计的 `effective_buckets`。更新时 GET 最新 revision 填入 expected_revision，保持 seed 不变，提交完整权重及规则。409 时重读，超时先核对状态。可用 `"rules":[{"pattern":"^internal-.*$","version":"2"}]` 让内部账号优先选 2，清空时显式提交 `[]`。参见[规则契约](../reference.md#别名目标态与灰度升级)。
 
-Alias 更新仅分页读取该 tenant/template/alias 的现有 Binding 索引，再按 owner 分工。启动、订阅恢复和成员变化仍进行全量恢复扫描；单个 Binding 通知只入队该对象并失效缓存。
+找不到 Alias、记录损坏或策略校验失败时，后台记录警告并暂停该 Alias 的收敛，其他 Alias 继续处理。修复配置并收到 Alias 通知后，副本补扫自己负责的该 Alias 范围。Redis 连接故障仍会触发重连和恢复扫描。
+
+后台扫描每处理一页就将未完成的工作移到队尾。遇到无法解码的索引成员、损坏的 Binding 正文、Scope 与键不匹配或悬空索引成员时记录告警。扫描使用原始索引成员的字节推进游标，继续处理健康记录。管理列表和离线索引校验仍报告损坏。
+
+灰度桶中无效或归属错误的 Binding ID 按成员跳过，Redis 类型错误时跳过当前桶。订阅丢弃格式错误的通知，成员发现跳过损坏或缺失的登记。Worker 跳过损坏的 Binding 正文。修好后可通过有效的元数据通知或滚动重启 Activator 重新补扫。
+
+后台按 250 个查询分片分工。启动和断线重连恢复本副本负责的分片，成员变化仅补扫新接管分片。页内跳过已收敛的 Active Binding。就绪队列达到 10,000 条时暂停批量取页，通知和 Worker 继续推进。延迟重试按到期时间排队，不计入取页阈值。单条 Binding 通知在各副本失效缓存，负责人将通知合并到该 Scope 的待办中。执行期间和退避期间收到的 Binding 通知都遵守本轮重试时间。Alias 变更命中该 Scope 时可以提前唤醒已排队的重试。Alias 更新按变化桶、ID 或前缀范围处理。仅被单个精确键隔开的前缀区间合并扫描，页内核对目标。revision 不连续时补扫本副本负责的该 Alias 范围。
+
+存量库首次切换须先停写并[离线重建索引](../deploy/helm/README.md#存量-binding-索引升级)。命令使用 `ADX_ACTIVATOR_CONFIG` 和已有 Redis 凭据，执行后退出，不注册成员或调用 Platform。
 
 目标模板缺失时不创建新的 secondary。已有 Preparing 候选缺失模板时记录带 scope、版本与 EnvID 的错误，先 CAS 标记 Retiring，再清理候选 Env/卷关联，确认完成后 CAS 清除 secondary；current 保持不变。清理失败或结果未知保留退役引用，后台重试；不会把模板 NotFound 当作完成，也不会因重试不断生成新的候选身份。
 
@@ -202,9 +212,13 @@ ADX_AGENT_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
 
 ### 候选 Checkpoint 与失败恢复
 
-别名收敛的单轮预算默认 120 秒，下限 60 秒，后台任务另为 Pause 发布留出 15 秒。旧 Environment 已休眠时，Activator 需要至少 60 秒剩余预算才发送候选 Pause。预算不足时将候选保留为 Running，交给下一轮处理。候选 Pause 的捕获预算固定为 60 秒。HTTP 适配器在捕获预算之外最多再等 15 秒，以接收 Paused 发布结果。未知结果在其他副本和后续轮次仍可用原操作 ID 和相同请求体重放。确认 Pause 被拒绝且候选仍为 Running 时推进尝试序号，最多四个序号。权威状态已是 Paused 时直接提交切换。
+别名收敛的单轮预算默认 120 秒，下限 60 秒，后台任务另为 Pause 发布留出 15 秒。旧 Environment 已休眠时，Activator 需要至少 60 秒剩余预算才发送候选 Pause。预算不足时将候选保留为 Running，交给下一轮处理。候选 Pause 的捕获预算固定为 60 秒。HTTP 适配器在捕获预算之外最多再等 15 秒，以接收 Paused 发布结果。同一候选的 Pause 请求 ID 固定。结果未知时，下一轮先查同一候选，必要时重放原请求。
 
-确认候选进入 Failed 或 Deleted 后，Activator 先提交退役意图，再经 Platform 清理 Environment 和关联。连续四次明确拒绝 Pause 的候选也按此流程退役。同一 Binding generation 和版本变更的重建间隔为 5 秒、15 秒、45 秒、2 分钟和 5 分钟，后续每 5 分钟重试。冷却期间继续使用原 current。进入分钟级冷却时记录 Binding scope、源版本、目标版本和失败次数。切换完成或 Binding 删除时清除这组重试元数据。
+Pause 返回 Invalid 或 Conflict 后，Activator 重新查询候选。已 Paused 就提交切换。仍为 Running 时保留候选，按普通错误处理，Conflict 可重试，Invalid 记录阻塞并等待变更或恢复扫描。过渡中的候选留待下一轮检查。
+
+候选进入 Failed、Deleted，或 Pause 被拒后确认候选已不存在时，Activator 先将候选标记为 Retiring。确认环境已删除或不存在、释放关联资源后才清除 secondary。清理遇到临时故障时继续处理同一个候选。期间 current 继续服务。
+
+同一 Binding generation 连续重建同一目标版本时，后台从失败候选清理完成起依次等待 5、10、20、40、60 秒，后续每次等待 60 秒。重试清理只算一次候选失败。等待期间释放 Worker，Binding 通知和仍选中同一版本的策略更新都保留原截止时间。切换成功、目标版本变化、Binding 删除或更换 generation 后清除退避。重建退避仅保存在负责分片的 Activator 内存中，重启、订阅重连或分片移交后重新计数。
 
 ### 创建排队取消与退避
 
@@ -212,7 +226,7 @@ ADX_AGENT_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
 
 Activator 将每个仍被 Binding 引用的 Env 的当前尝试序号、下次检查时间和退避秒数保存在 `creation_attempts`。收到确定取消后按 Binding generation、活动引用和原尝试元数据做 revision CAS，仅推进一次序号；同一个 Env ID、版本、规格及 Volume UID 不变。序号0保持原 Request ID，后续 Request ID由tenant、Env ID和序号派生；多副本及进程重启复用同一尝试身份。结果未知继续查询或重放原身份，不能通过新序号续开未知操作的预算。
 
-确认取消后，退避为5、10、20、40、60秒并在60秒封顶。后台将对象放回待处理队列，等待期间不占worker；元数据通知、成员变化或进程重启可能提前唤醒检查，但持久化的下次创建时间仍生效。每轮先查询候选 Env；已有 Pending/Starting、重启恢复、Paused或Failed 执行均直接观察，不再 CREATE。候选不存在且达到检查时间后，统一查询旧current Env，不区分无卷、共享卷或独占卷模板：旧Env仍在运行、启动、暂停中、恢复或失败时只延后检查，不发创建请求、不推进尝试序号；旧Env已Paused/Deleted或查询不存在时才提交候选创建。这项升级策略在候选第一次创建前即生效，也适用于后续重试；Binding首次激活current不检查旧Env。Running仅表示旧Env尚未暂停，不证明有活跃连接；该检查不主动pause旧Env，也不构成查询与创建之间的原子排空保证。仅查询不存在不授权改变Request ID，结果未知仍保留原尝试身份。
+确认取消后，退避为5、10、20、40、60秒并在60秒封顶。后台将对象放回待处理队列，等待期间不占worker；Alias 变化、成员变化或进程重启可能提前唤醒检查，但持久化的下次创建时间仍生效。每轮先查询候选 Env；已有 Pending/Starting、重启恢复、Paused或Failed 执行均直接观察，不再 CREATE。候选不存在且达到检查时间后，统一查询旧current Env，不区分无卷、共享卷或独占卷模板：旧Env仍在运行、启动、暂停中、恢复或失败时只延后检查，不发创建请求、不推进尝试序号；旧Env已Paused/Deleted或查询不存在时才提交候选创建。这项升级策略在候选第一次创建前即生效，也适用于后续重试；Binding首次激活current不检查旧Env。Running仅表示旧Env尚未暂停，不证明有活跃连接；该检查不主动pause旧Env，也不构成查询与创建之间的原子排空保证。仅查询不存在不授权改变Request ID，结果未知仍保留原尝试身份。
 
 Activator不读取卷occupancy；卷的实际占用、释放与准入始终由Platform判定。重试前仍按既有流程ensure并固定Volume UID，不新增卷管理接口。
 
@@ -225,3 +239,11 @@ HTTP 模式复用线上既有 CREATE 错误协议：409 的 `message` 必须精�
 API Server 在重放 CREATE 成功缓存前校验现有本地 Env 目录，Activator 直接使用已确认的 CREATE 成功响应，不再增加成功后的 GET。该 Activator 行为需要配套 API Server 的成功缓存校验修复；终态 409 后确认原 Env 不存在的 GET 仍保留。
 
 Alias目标变化会先退役原候选；清理完成时同时移除该候选的创建尝试元数据，不改Binding generation。此机制不会改变业务请求对current的解析、主动暂停旧Env或保留休眠状态的既有灰度行为。
+
+### 共享别名成员就绪
+
+Activator 启动后自动对账共享池。控制器在别名配置提交后逐批持久化并创建固定版本成员。Platform 报告 `Running`、`ready=true` 和运行 ID 后，成员进入 `ready`。Run 记录观察到的分配代次和创建代次，已隔离的成员不能被迟到的就绪响应重新启用。Activator 无需访问 Run Ingress。
+
+实际接收请求的 Run Ingress 在准入后等待本地订阅出现与该 Environment 和运行 ID 匹配的可连接路由。路由传播延迟不改变全池的成员状态。
+
+共享池按 `(tenant, template, alias)` 管理。启用注册时，Activator 订阅 Redis 中的等待队列变更，按池汇集 100 ms 内的变化，定向计算容量和调度成员，每秒全量对账以补偿跨副本或丢失的通知。成员对账负责检查排空超时，扩容依据未绑定的等待会话和可用转发名额。每个 Run Ingress 副本对有本地等待者的池合并续租，名额释放时唤醒对应成员或版本的队首。其他入口副本订阅 Redis 的成员变更，并以 150 ms 周期检查补偿丢失的通知。多个副本通过条件事务复核池修订、等待组与成员状态。弹性创建先登记唯一 ID 并预留服务名额，随后转换成同一 ID 的成员。并发准入与排空竞争同一条成员记录。详情见[共享池管理](../reference.md#共享池管理)及[运维设置](../reference.md#自动扩缩容及运维配置)。

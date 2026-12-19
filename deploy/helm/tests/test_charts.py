@@ -2,7 +2,9 @@ import json
 import posixpath
 import shutil
 import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import tomllib
@@ -69,6 +71,20 @@ def _apiserver_configs(docs):
 
 
 class CoreHelmChartTests(unittest.TestCase):
+    def test_environment_label_export_reaches_coordinator(self):
+        docs = _render_core(extra=[
+            "coordinator.metrics.export_environment_labels=true",
+            "coordinator.metrics.environment_labels_max_bytes=320",
+        ])
+        config_map = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
+        )
+        service = json.loads(config_map["data"]["deployment.yaml"])["services"][0]
+        self.assertEqual(service["config"]["metrics"], {
+            "export_environment_labels": True,
+            "environment_labels_max_bytes": 320,
+        })
+
     def test_coordinator_mounts_configured_ingress_peer_key(self):
         objects = _render_core(
             mode="disabled", extra=["secrets.ingress_der_key=run-ingress.der"]
@@ -126,28 +142,73 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(api["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"], "50m")
 
     def test_node_only_renders_static_config_without_an_init_image(self):
+        image = "example.invalid/adx-node@sha256:" + "3" * 64
+        artifacts = {
+            "adxlet": {"url": "https://artifacts.example/adxlet", "sha256": "1" * 64},
+            "relay": {"url": "https://artifacts.example/adx-relay", "sha256": "2" * 64},
+        }
         core = _by_kind_name(_render_core(extra=[
             "deployment_component=adx-node", "images.control=", "node.dns_address=10.0.0.53",
-        ]))
+            "node.mode=standalone", "node.update_strategy=OnDelete", f"images.node={image}",
+        ], extra_json=[f"node.artifacts={json.dumps(artifacts)}"]))
         node = core[("StatefulSet", "adx-node")]
         pod = node["spec"]["template"]["spec"]
         self.assertNotIn("initContainers", pod)
-        self.assertEqual(pod["containers"][0]["image"], "example.invalid/adx-node:v1")
-        self.assertIn({"name": "POD_UID", "valueFrom": {
-            "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"},
-        }}, pod["containers"][0]["env"])
+        self.assertEqual((pod["containers"][0]["image"], node["spec"]["updateStrategy"]),
+                         (image, {"type": "OnDelete"}))
+        for name in ("POD_UID", "ADX_POD_UID"):
+            self.assertIn({"name": name, "valueFrom": {
+                "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"},
+            }}, pod["containers"][0]["env"])
         bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
         files = core[("ConfigMap", bootstrap)]["data"]
         self.assertTrue(files["resolv.conf"].startswith("nameserver 10.0.0.53\n"))
         sandboxd = tomllib.loads(files["config.toml"])
         self.assertEqual(sandboxd["rootDir"], "/work/sandboxd/root")
         self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], "/opt/adx/backend/runsc")
+        self.assertNotIn("oci_zero_ref_ttl", sandboxd["plugin"]["image"])
         deployment = json.loads(files["deployment.yaml"])
-        self.assertEqual(deployment["redis_url"], "${ADX_NODE_REDIS_URL}")
-        self.assertEqual(deployment["services"][0]["config"]["node_id"], "${POD_NAME}")
+        self.assertEqual((deployment["redis_url"], deployment["artifacts_file"],
+                          yaml.safe_load(files["artifacts.yaml"])),
+                         ("${ADX_NODE_REDIS_URL}", "/etc/adx-iac/artifacts.yaml", {"components": artifacts}))
+        self.assertEqual((deployment["services"][0]["config"]["node_id"],
+                          deployment["services"][0]["config"]["proxy_mode"],
+                          [service["role"] for service in deployment["services"]]),
+                         ("${POD_NAME}", "standalone", ["adxlet", "relay"]))
         self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
         self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
         self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
+        namespace = {"__name__": "node_start"}
+        source = (CORE_CHART / "files/node/start.py").read_text()
+        with patch.object(Path, "read_text", return_value='{"node":{}}'):
+            exec(compile(source, "node-start.py", "exec"), namespace)
+        with tempfile.TemporaryDirectory() as directory:
+            namespace["W"] = Path(directory)
+            target = Path(directory) / "deployment.yaml"
+            target.write_text("previous config")
+            resolved = {"state_dir": "/work/supervisor-current-pod", "redis_url": "redis://:test@redis/"}
+
+            def dump(_command, *, env, stdout, check):
+                self.assertEqual(env, {"POD_UID": "current-pod"})
+                json.dump(resolved, stdout)
+                self.assertEqual(target.read_text(), "previous config")
+
+            with patch.object(subprocess, "run", side_effect=dump):
+                result = namespace["write_deployment"]({"POD_UID": "current-pod"})
+            self.assertEqual(result, target)
+            self.assertEqual(json.loads(target.read_text()), resolved)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_node_renders_oci_zero_ref_ttl(self):
+        for ttl in ("240h", "0s"):
+            with self.subTest(ttl=ttl):
+                core = _by_kind_name(_render_core(extra=[f"node.oci_zero_ref_ttl={ttl}"]))
+                pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+                bootstrap = next(
+                    volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+                )
+                config = tomllib.loads(core[("ConfigMap", bootstrap)]["data"]["config.toml"])
+                self.assertEqual(config["plugin"]["image"]["oci_zero_ref_ttl"], ttl)
 
     def test_node_renders_checkpoint_recovery_settings(self):
         runsc_path = "/usr/local/bin/runsc"
@@ -329,6 +390,8 @@ class CoreHelmChartTests(unittest.TestCase):
         coord_cfg = json.loads(coord_cm["data"]["deployment.yaml"])["services"][0]["config"]
         self.assertEqual(coord_cfg["advertised_address"], "auto")
         self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
+        self.assertEqual(coord_cfg["autoscaling_listen"], "127.0.0.1:19092")
+        self.assertNotIn("metrics", coord_cfg)
 
         ingress_deploy = index[("Deployment", "ingress")]
         self.assertEqual(

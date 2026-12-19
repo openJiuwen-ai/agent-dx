@@ -162,7 +162,14 @@ impl RedisStore {
         let retry_read = matches!(
             cmd.args_iter().next(),
             Some(redis::Arg::Simple(
-                b"GET" | b"HGET" | b"HMGET" | b"HGETALL" | b"HKEYS" | b"HVALS" | b"PING"
+                b"GET"
+                    | b"HGET"
+                    | b"HMGET"
+                    | b"HGETALL"
+                    | b"HKEYS"
+                    | b"HVALS"
+                    | b"PING"
+                    | b"ZRANGEBYLEX"
             ))
         );
         self.exchange(&Operation::Command(cmd), retry_read).await

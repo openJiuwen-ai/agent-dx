@@ -18,8 +18,21 @@
 {{- $env = omit $env "ADX_DATA_PLANE_RELAY_TLS_CERT" "ADX_DATA_PLANE_RELAY_TLS_KEY" "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA" -}}
 {{- end -}}
 {{- $profile := include "adx.runtime.profile" (dict "payload" $v.runtime_payload_path "execdToken" $execdToken) | fromJson -}}
-{{- $deployment := dict "schema_version" 1 "package_dir" "/opt/adx" "state_dir" "/work/supervisor-${POD_UID}" "redis_url" "${ADX_NODE_REDIS_URL}" "namespace" $v.platform_namespace "restart_delay_ms" 1000 "stop_timeout_seconds" 90 "shutdown_mode" $n.shutdown_mode "runtime_profile" $profile "services" (list (dict "id" "node" "role" "adxlet" "config" $node "env" $env)) -}}
-{{- dict "deployment.yaml" ($deployment | toPrettyJson) "config.toml" (include "adx.runtime.sandboxdConfig" $v) "resolv.conf" (include "adx.runtime.nodeResolver" $v) | toJson -}}
+{{- $nodeService := dict "id" "node" "role" "adxlet" "config" $node "env" $env -}}
+{{- $services := list $nodeService -}}
+{{- if eq $n.mode "standalone" -}}
+{{- $_ := set $node "proxy_mode" "standalone" -}}
+{{- $_ := set $nodeService "env" (dict) -}}
+{{- $services = append $services (dict "id" "relay" "role" "relay" "env" $env) -}}
+{{- end -}}
+{{- $deployment := dict "schema_version" 1 "package_dir" "/opt/adx" "state_dir" "/work/supervisor-${POD_UID}" "redis_url" "${ADX_NODE_REDIS_URL}" "namespace" $v.platform_namespace "restart_delay_ms" 1000 "stop_timeout_seconds" 90 "shutdown_mode" $n.shutdown_mode "runtime_profile" $profile "services" $services -}}
+{{- $files := dict "config.toml" (include "adx.runtime.sandboxdConfig" $v) "resolv.conf" (include "adx.runtime.nodeResolver" $v) -}}
+{{- with $n.artifacts -}}
+{{- $_ := set $deployment "artifacts_file" "/etc/adx-iac/artifacts.yaml" -}}
+{{- $_ := set $files "artifacts.yaml" (dict "components" . | toPrettyJson) -}}
+{{- end -}}
+{{- $_ := set $files "deployment.yaml" ($deployment | toPrettyJson) -}}
+{{- $files | toJson -}}
 {{- end -}}
 
 {{- define "adx.runtime.nodeResolver" -}}

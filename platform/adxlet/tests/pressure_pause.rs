@@ -856,6 +856,7 @@ async fn a_resumed_environment_wakes_on_pressure_without_a_tick() {
         fixture(immediate(300), adx_core::lifecycle::IdleAction::Pause).await;
     handle
         .pause(PauseRequest {
+            disconnect_streams_after_seconds: None,
             operation_id: "pause-user".into(),
             expected_revision: created.record.revision,
             retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 600 },
@@ -1083,15 +1084,10 @@ async fn failed_pause_keeps_the_rate_slot_consumed() {
     );
 }
 
-/// A failed reopen after a failed pressure pause arms a retrying
-/// recovery instead of stranding a closed admission. This fixture runs
-/// without runtime control, so no lifecycle deadline exists and the
-/// recovery rides the monitoring ticks alone: the tick's admission hook
-/// retries the reopen while the relay stays unreachable, the route
-/// restores even after the pressure has fully subsided (no further
-/// High signal ever rings), and the recovered environment still pauses
-/// on a later high round. The deadline-driven retry that needs no tick
-/// is covered by the runtime-control test below.
+/// A failed reopen after a failed pressure pause arms deadline-driven
+/// recovery even without runtime control. The route restores after the
+/// pressure subsides without another monitoring tick or High signal,
+/// and the recovered environment still pauses on a later high round.
 #[tokio::test]
 async fn failed_reopen_is_retried_after_pressure_relieves() {
     let (_temp, backend, node, handle, _) =
@@ -1101,50 +1097,39 @@ async fn failed_reopen_is_retried_after_pressure_relieves() {
     *backend.fail_prepare.lock().unwrap() = true;
     *backend.fail_reopen.lock().unwrap() = true;
     publish(&node, board(PressureLevel::High, 0, now_plus(100)));
-    let _ = handle.tick().await;
+    settle(
+        || backend.reopen_attempts() == 2,
+        "the failed pause and its first deadline recovery to attempt reopening",
+    )
+    .await;
     assert_eq!(
         handle.sync().await.unwrap().record.state,
         EnvironmentState::Running
     );
-    // The signal-driven evaluation runs ahead of the queued tick (the
-    // submission queue yields before the command lands), and its failed
-    // reopen arms the recovery: the tick's own admission-recovery hook
-    // retries once — two attempts land inside the tick.
-    assert_eq!(
-        backend.reopen_attempts(),
-        2,
-        "the failed pause reopened once and the armed recovery retried once"
-    );
-    // Without runtime control the retry deadline never arms, so the
-    // recovery stays silent between ticks: nothing retries on its own.
+    // The failed deadline recovery backs off for a second instead of
+    // spinning while the relay remains unreachable.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         backend.reopen_attempts(),
         2,
         "the backoff holds: no third attempt within the window"
     );
-    // The pressure fully subsides: only normal boards follow, so no
-    // further High signal rings. The monitoring tick retries the
-    // recovery: the relay still fails, so the recovery stays armed.
+    // The pressure subsides and the relay recovers. Only the armed
+    // deadline, never a tick or monitoring round, restores the route.
     publish(&node, board(PressureLevel::Normal, 0, now_plus(200)));
-    let _ = handle.tick().await;
-    assert_eq!(
-        backend.reopen_attempts(),
-        3,
-        "the recovery retried the reopen on the next tick"
-    );
-    // The relay recovers and the pause failure clears: the next
-    // monitoring tick restores the route.
     *backend.fail_reopen.lock().unwrap() = false;
-    *backend.fail_prepare.lock().unwrap() = false;
-    node.monitor_environments().await.unwrap();
-    assert_eq!(backend.reopen_attempts(), 4, "the reopen finally lands");
+    settle(
+        || backend.reopen_attempts() == 3,
+        "the backoff deadline to restore the route without runtime control",
+    )
+    .await;
     assert_eq!(
         handle.sync().await.unwrap().record.state,
         EnvironmentState::Running
     );
     // The recovered environment still pauses on a later high round, and
     // the cleared recovery state never reopens the route again.
+    *backend.fail_prepare.lock().unwrap() = false;
     publish(&node, board(PressureLevel::High, 0, now_plus(300)));
     node.monitor_environments().await.unwrap();
     assert_eq!(
@@ -1153,7 +1138,7 @@ async fn failed_reopen_is_retried_after_pressure_relieves() {
     );
     assert_eq!(
         backend.reopen_attempts(),
-        4,
+        3,
         "a successful pause keeps the route retired without further reopens"
     );
 }
@@ -1473,6 +1458,7 @@ async fn user_pause_keeps_its_own_intent() {
         fixture(immediate(0), adx_core::lifecycle::IdleAction::Pause).await;
     handle
         .pause(PauseRequest {
+            disconnect_streams_after_seconds: None,
             operation_id: "pause-user".into(),
             expected_revision: created.record.revision,
             retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 600 },

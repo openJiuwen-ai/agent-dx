@@ -203,12 +203,16 @@ impl RuntimeDriver for RuntimeRouter {
         }
         Ok(inventory)
     }
-    async fn reconcile_unowned_executions(&self) -> Result<()> {
+    async fn reconcile_unowned_executions(
+        &self,
+        catalog: &[EnvironmentRecord],
+        budget: usize,
+    ) -> Result<()> {
         if let Some(r) = &self.sandboxd {
-            r.reconcile_unowned_executions().await?;
+            r.reconcile_unowned_executions(catalog, budget).await?;
         }
         if let Some(r) = &self.jiuwenbox {
-            r.reconcile_unowned_executions().await?;
+            r.reconcile_unowned_executions(catalog, budget).await?;
         }
         Ok(())
     }

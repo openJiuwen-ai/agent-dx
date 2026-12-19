@@ -21,6 +21,7 @@ pub mod proxy;
 pub mod readiness;
 mod reconciliation;
 pub use pressure_pause::{EscalationMode, PressurePauseLedger, PressurePauseOptions};
+pub use reconciliation::ReconciliationStats;
 pub mod resources;
 pub mod routes;
 pub mod rpc;
@@ -38,6 +39,7 @@ use adx_core::{
 use adx_protocol::control::NodeAdmissionBlocker;
 use async_trait::async_trait;
 pub use controller::EnvironmentHandle;
+use resources::{DiskSamples, PressureGate, PressureResources};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -278,9 +280,14 @@ pub trait RuntimeDriver: Send + Sync {
         ))
     }
     /// Reclaim native executions whose platform identity cannot be recovered.
-    /// Called only after validating a complete current node catalog, with new
-    /// admission closed. Known executions are handled by their controller queues.
-    async fn reconcile_unowned_executions(&self) -> Result<()> {
+    /// Called after validating a complete current node catalog. Implementations
+    /// serialize collection against creation of each backend ID. Known executions
+    /// are handled by their controller queues; at most `budget` unowned IDs are attempted.
+    async fn reconcile_unowned_executions(
+        &self,
+        _catalog: &[EnvironmentRecord],
+        _budget: usize,
+    ) -> Result<()> {
         Ok(())
     }
     /// Rediscover executions using the validated, complete current node catalog.
@@ -399,10 +406,19 @@ pub trait Routes: Send + Sync {
     async fn finish_reconcile(&self) -> Result<()> {
         Ok(())
     }
+    /// Commit the recovered catalog before controllers perform lifecycle work.
+    async fn complete_reconcile(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn relay_takeover_complete(&self) -> bool {
+        false
+    }
+    async fn takeover_buffering(&self) -> bool {
+        false
+    }
     async fn ensure_synced(&self) -> Result<()> {
         Ok(())
     }
-
     /// Preserve ownership/version while withholding a temporarily unavailable route.
     async fn suspend(&self, _record: &EnvironmentRecord) -> Result<()> {
         Ok(())
@@ -420,6 +436,10 @@ pub trait Routes: Send + Sync {
     }
     /// Return after the local binding is applied, not merely enqueued.
     async fn activate(&self, record: &EnvironmentRecord) -> Result<()>;
+    /// Restore the route of a Running execution after runtime readiness is verified.
+    async fn recover_running(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.activate(record).await
+    }
     /// Close local admission and retire sessions for this assignment identity.
     async fn retire(&self, record: &EnvironmentRecord) -> Result<()>;
 }
@@ -546,39 +566,58 @@ impl Admission {
         if !spec.scheduling.devices.is_empty() && self.devices_valid_until.is_none() {
             return Err(Error::NoCapacity);
         }
-        let mut scalar = self.ledger.clone();
-        let mut devices = self.devices.clone();
-        scalar.reserve(id, spec.resources)?;
-        devices.reserve(id, &spec.scheduling.devices, &assignment.devices)?;
-        self.ledger = scalar;
-        self.devices = devices;
-        Ok(())
+        self.ledger.reserve_with_devices(
+            &mut self.devices,
+            id,
+            spec.resources,
+            &spec.scheduling.devices,
+            &assignment.devices,
+        )
     }
     fn release(&mut self, id: &str) -> Result<()> {
-        let mut scalar = self.ledger.clone();
-        let mut devices = self.devices.clone();
-        scalar.release(id)?;
-        devices.release(id)?;
-        self.ledger = scalar;
-        self.devices = devices;
-        Ok(())
+        self.ledger.release_with_devices(&mut self.devices, id)
+    }
+
+    fn restore(&mut self, id: &str, record: &EnvironmentRecord) -> Result<()> {
+        self.ledger.restore_with_devices(
+            &mut self.devices,
+            id,
+            record.spec.resources,
+            &record.assignment.devices,
+        )
     }
 }
 
 /// Default per-adxlet limit for concurrent lifecycle checkpoints.
 pub const DEFAULT_MAX_CONCURRENT_CHECKPOINTS: usize = 100;
 
+#[derive(Clone, Default)]
+struct DiskGauge {
+    success: bool,
+    last: Option<(u8, u64)>,
+}
+
+#[derive(Default)]
+struct PressureBoard {
+    state: resources::NodePressureState,
+    disks: Vec<DiskGauge>,
+}
+
 pub(crate) struct Services {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    timer_handoff: Mutex<Option<controller::run_timer::TimerHandoff>>,
     runtime: Arc<dyn RuntimeDriver>,
     runtime_control: Option<runtime_control::RuntimeControlClient>,
     readiness: Arc<dyn Readiness>,
     routes: Arc<dyn Routes>,
     sink: Arc<dyn StateSink>,
     admission: Arc<Mutex<Admission>>,
-    pressure: Arc<RwLock<resources::NodePressureState>>,
+    pressure: Arc<RwLock<PressureBoard>>,
     pressure_signal: watch::Sender<()>,
     pressure_pause_options: PressurePauseOptions,
     pressure_pause_ledger: Arc<Mutex<PressurePauseLedger>>,
+    local_changes: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    local_change_requested: Arc<tokio::sync::Notify>,
     operation_timeout: Duration,
     checkpoint: Option<Arc<checkpoint::CheckpointServices>>,
     checkpoint_slots: Arc<tokio::sync::Semaphore>,
@@ -611,19 +650,20 @@ impl Services {
 }
 
 type EnvironmentDirectory = BTreeMap<String, (EnvironmentSpec, Assignment, EnvironmentHandle)>;
-type AuthorityTasks = BTreeMap<
-    (String, Option<String>),
-    tokio::sync::oneshot::Receiver<Result<controller::AuthorityResult>>,
->;
+use reconciliation::AuthorityTasks;
 
 #[derive(Clone)]
 pub struct Adxlet {
+    admin_state: Arc<admin::AdminState>,
+    recovery_complete: Arc<std::sync::atomic::AtomicBool>,
+    last_recovery_error: Arc<Mutex<String>>,
     node_id: String,
     local_holds: Arc<Mutex<BTreeMap<String, local::LocalHold>>>,
     draining: Arc<std::sync::atomic::AtomicBool>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     lifecycle_ready: Arc<tokio::sync::RwLock<bool>>,
     recovery: Arc<tokio::sync::Mutex<()>>,
+    preserve_actions: Arc<tokio::sync::RwLock<()>>,
     authority_reconciling: Arc<std::sync::atomic::AtomicBool>,
     authority_initialized: Arc<std::sync::atomic::AtomicBool>,
     inspection_references: Arc<Mutex<Arc<node_reconciliation::references::Published>>>,
@@ -635,6 +675,10 @@ pub struct Adxlet {
     retired_environments: Arc<Mutex<BTreeMap<String, RetiredEnvironment>>>,
     services: Arc<Services>,
     environments: Arc<Mutex<EnvironmentDirectory>>,
+    reconciliation_overflow: Arc<std::sync::atomic::AtomicBool>,
+    reconciliation_generation: Arc<std::sync::atomic::AtomicU64>,
+    live_reconciliation: Arc<tokio::sync::Mutex<reconciliation::LiveState>>,
+    reconciliation_counters: Arc<reconciliation::Counters>,
     authority_tasks: Arc<Mutex<AuthorityTasks>>,
     authority_progress: Arc<tokio::sync::Notify>,
     reconciliation_requested: Arc<tokio::sync::Notify>,
@@ -668,13 +712,18 @@ impl Adxlet {
         sink: Arc<dyn StateSink>,
     ) -> Self {
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_change_requested = Arc::new(tokio::sync::Notify::new());
         Self {
+            admin_state: Arc::default(),
+            recovery_complete: Arc::default(),
+            last_recovery_error: Arc::default(),
             node_id,
             local_holds: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopping: stopping.clone(),
             lifecycle_ready: Arc::new(tokio::sync::RwLock::new(true)),
             recovery: Arc::default(),
+            preserve_actions: Arc::default(),
             authority_reconciling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             authority_initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inspection_references: Arc::default(),
@@ -683,6 +732,8 @@ impl Adxlet {
             coordinator_epoch: Arc::new(CoordinatorEpochFence::default()),
             retired_environments: Arc::default(),
             services: Arc::new(Services {
+                stopping: stopping.clone(),
+                timer_handoff: Mutex::new(None),
                 runtime,
                 runtime_control: None,
                 readiness,
@@ -699,10 +750,12 @@ impl Adxlet {
                     sandboxd_healthy: true,
                     runtime_classes: None,
                 })),
-                pressure: Arc::new(RwLock::new(resources::NodePressureState::default())),
+                pressure: Arc::new(RwLock::new(PressureBoard::default())),
                 pressure_signal: watch::channel(()).0,
                 pressure_pause_options: PressurePauseOptions::default(),
                 pressure_pause_ledger: Arc::new(Mutex::new(PressurePauseLedger::default())),
+                local_changes: Arc::default(),
+                local_change_requested: local_change_requested.clone(),
                 operation_timeout: Duration::from_secs(30),
                 checkpoint: None,
                 checkpoint_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -714,9 +767,13 @@ impl Adxlet {
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
             }),
             environments: Arc::default(),
+            reconciliation_overflow: Arc::default(),
+            reconciliation_generation: Arc::default(),
+            live_reconciliation: Arc::default(),
+            reconciliation_counters: Arc::default(),
             authority_tasks: Arc::default(),
             authority_progress: Arc::default(),
-            reconciliation_requested: Arc::default(),
+            reconciliation_requested: local_change_requested,
         }
     }
 
@@ -726,17 +783,33 @@ impl Adxlet {
     /// (never-observed stamp plus a growing failure count) instead of
     /// vanishing together with the series.
     pub fn mark_pressure_configured(&self, resources: resources::PressureResources) {
+        self.configure_pressure(resources, &[]);
+    }
+
+    pub fn configure_pressure(&self, resources: PressureResources, paths: &[std::path::PathBuf]) {
+        for (disk, path) in paths.iter().enumerate() {
+            adx_observability::info!(disk, path = %path.display(), "pressure disk configured");
+        }
         let mut board = self
             .services
             .pressure
             .write()
             .expect("pressure board lock poisoned");
-        board.memory.enabled = resources.memory_enabled;
-        board.disk.enabled = resources.disk_enabled;
+        board.state.memory.enabled = resources.memory_enabled;
+        board.state.disk.enabled = resources.disk_enabled;
+        board.disks.resize(paths.len(), DiskGauge::default());
         self.pressure_configured.store(
             resources.any_enabled(),
             std::sync::atomic::Ordering::Release,
         );
+        drop(board);
+        if !paths.is_empty() {
+            self.services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned")
+                .pressure_blockers[0] = Some(NodeAdmissionBlocker::PressureRecovery);
+        }
     }
 
     /// Injects static admission configuration for pressure-triggered pauses.
@@ -796,6 +869,13 @@ impl Adxlet {
     }
 
     pub async fn sync_proxy(&self) -> Result<()> {
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
+        let _recovery = self.recovery.lock().await;
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
         self.services.routes.ensure_synced().await
     }
 
@@ -928,12 +1008,23 @@ impl Adxlet {
     /// written unconditionally so it always shows the present, and the
     /// payload-free signal rings only when either resource level is high.
     pub fn set_pressure_state(&self, update: &resources::PressureUpdate) {
-        use resources::PressureLevel;
-        use NodeAdmissionBlocker as Blocker;
+        self.publish_pressure(update, update.state.high_resources(), None);
+    }
 
-        let memory_high =
-            update.state.memory.enabled && update.state.memory.level == PressureLevel::High;
-        let disk_high = update.state.disk.enabled && update.state.disk.level == PressureLevel::High;
+    pub fn set_disk_pressure(&self, gate: &mut PressureGate, samples: DiskSamples) {
+        let (update, high) = gate.record_disks(&samples);
+        self.publish_pressure(&update, high, Some(&samples));
+    }
+
+    // Partial observations can close admission without changing the last
+    // complete snapshot used for reporting and pressure-triggered pause.
+    fn publish_pressure(
+        &self,
+        update: &resources::PressureUpdate,
+        [memory_high, disk_high]: [bool; 2],
+        samples: Option<&DiskSamples>,
+    ) {
+        use NodeAdmissionBlocker as Blocker;
         let blockers = if update.accepting {
             // Failed observations can retain an old HIGH level while reopening the gate.
             [None; 2]
@@ -951,11 +1042,23 @@ impl Adxlet {
             .lock()
             .expect("shared state lock poisoned")
             .pressure_blockers = blockers;
-        *self
+        let mut board = self
             .services
             .pressure
             .write()
-            .expect("pressure board lock poisoned") = update.state.clone();
+            .expect("pressure board lock poisoned");
+        board.state = update.state.clone();
+        if let Some(samples) = samples {
+            for (i, gauge) in board.disks.iter_mut().enumerate() {
+                let usage = samples.disks.get(i).and_then(|r| r.as_ref().ok()).copied();
+                gauge.success = usage.is_some();
+                gauge.last = usage.or(gauge.last);
+            }
+            if update.state.consecutive_failures != 0 {
+                return;
+            }
+        }
+        drop(board);
         if update.state.has_high_pressure() {
             let _ = self.services.pressure_signal.send(());
         }
@@ -967,6 +1070,7 @@ impl Adxlet {
             .pressure
             .read()
             .expect("pressure board lock poisoned")
+            .state
             .clone()
     }
 
@@ -1219,7 +1323,7 @@ impl Adxlet {
     pub async fn expire_checkpoints(&self) -> Result<()> {
         self.prune_retired_environments();
         let gate = self.lifecycle_ready.read().await;
-        if !*gate || self.is_draining() {
+        if !*gate || self.is_draining() || self.is_stopping() {
             return Ok(());
         }
         let handles: Vec<_> = self
@@ -1250,7 +1354,7 @@ impl Adxlet {
         identity: &adx_core::runtime::RuntimeIdentity,
     ) -> Result<()> {
         let gate = self.lifecycle_ready.read().await;
-        if !*gate || self.is_draining() {
+        if !*gate || self.is_draining() || self.is_stopping() {
             return Ok(());
         }
         let handle = self
@@ -1260,7 +1364,20 @@ impl Adxlet {
             .get(&identity.environment_id)
             .map(|(_, _, handle)| handle.clone());
         if let Some(handle) = handle {
+            self.services
+                .local_changes
+                .lock()
+                .expect("local change queue poisoned")
+                .insert(identity.environment_id.clone());
+            self.reconciliation_requested.notify_one();
             handle.observe_runtime(identity.clone()).await?;
+        } else {
+            // A backend can report an execution that has no local controller.
+            // Resample inventory before fresh authority rather than treating the
+            // notification itself as permission to remove it.
+            self.reconciliation_overflow
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.reconciliation_requested.notify_one();
         }
         Ok(())
     }
@@ -1331,7 +1448,7 @@ impl Adxlet {
     pub async fn monitor_environments(&self) -> Result<()> {
         self.prune_retired_environments();
         let gate = self.lifecycle_ready.read().await;
-        if !*gate || self.is_draining() {
+        if !*gate || self.is_draining() || self.is_stopping() {
             return Ok(());
         }
         let handles: Vec<_> = self

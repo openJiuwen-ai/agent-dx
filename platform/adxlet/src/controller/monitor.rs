@@ -12,6 +12,19 @@ impl Controller {
 
     async fn tick_inner(&mut self) -> Result<()> {
         let demand = self.sync_demand();
+        if self.held && self.record.resources_held {
+            let mut admission = self
+                .services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned");
+            let missing = !admission.ledger.contains(&self.record.runtime.id);
+            admission.restore(&self.record.runtime.id, &self.record)?;
+            drop(admission);
+            if missing {
+                adx_observability::warn!(environment_id=%self.record.spec.id, "restored missing execution reservation");
+            }
+        }
         let failed_cleanup =
             self.record.state == EnvironmentState::Failed && !self.record.restart_pending;
         if self.durability == Some(crate::Durability::Journaled) && !failed_cleanup {
@@ -126,6 +139,7 @@ impl Controller {
                                             .unwrap_or_default();
                                         self.auto_pause(
                                             crate::checkpoint::PauseRequest {
+                                                disconnect_streams_after_seconds: None,
                                                 // An aborted preparation does not advance the
                                                 // Environment revision. A later idle attempt
                                                 // must not replay that terminal operation.

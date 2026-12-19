@@ -111,6 +111,14 @@ impl SecurityManager {
             authenticated,
         })
     }
+    /// Reuse the verified node identity and client CA for standard HTTPS.
+    /// HTTP keeps TLS active even when gRPC only encrypts the handshake.
+    pub fn http_tls_acceptor(&self) -> Option<tokio_rustls::TlsAcceptor> {
+        let mut server = self.authenticated.as_ref()?.server.as_ref().clone();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Some(tokio_rustls::TlsAcceptor::from(Arc::new(server)))
+    }
+
     /// Normalises a configured URI to match the transport's plain or encrypted mode.
     pub fn endpoint_uri(&self, uri: &str) -> String {
         match &self.config {

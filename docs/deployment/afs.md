@@ -82,6 +82,23 @@ checkpoint 文件头与状态 image，以及 Node 的 `catalog.snapshot`、CRC32
 识别并统一返回 `STORAGE_FORMAT_INCOMPATIBLE`，与 CRC／hash／身份不符（`CONFIG_INVALID` 或 Node 存储错误码）
 区分；处置是换用匹配的二进制或重建数据目录。规则见架构文档“持久格式与协议版本规则”。
 
+打开或恢复 Meta 日志时若拒绝启动，错误消息末尾会追加一段 `Recovery:` 指引（`CONFIG_INVALID`）：
+启动在绑定端口前已拒绝且未写入任何字节；应保留原目录及 `incomplete-tail-*` 证据，先核对 `data_dir`
+与挂载卷是否指向本节点数据，若改过 `meta_record_max_bytes` 等限制则先恢复原值。不要单独回滚 Meta：
+DFS 场景下 Meta 必须与业务数据恢复到同一时间点。段头（含尾槽）或帧的 CRC／hash 损坏同样给出文件、
+偏移和该指引；段头身份/基址不匹配也追加该指引，用于提醒核对 `data_dir` 与挂载。
+只有启动恢复阶段校验既有日志时追加该指引；初始化失败、`STORAGE_FORMAT_INCOMPATIBLE` 与系统 I/O
+错误不追加，运行期复用同一段头/记录校验时也不追加。
+
+如果没有任何可用备份，且这个 Meta 只服务 OwnerFs（`fs = "ownerfs"`，未启用 DFS），最后手段是
+整目录备份 `data_dir/meta-store` 后清空 Meta，再让 Node 重新纳管。`ownerfs_adopt_on_startup = true`
+只能配置在 **Node** 上；配置在 Meta 上会被当作未知配置拒绝启动。操作顺序：先停 Node 和 Meta →
+备份并清空 Meta 目录 → 以空 Meta 启动 → 在 Node 配置中设置 `ownerfs_adopt_on_startup = true` 并启动
+Node → 核对 `ownerfs_data_dir` 下各 workspace 是否纳管、`lost+found` 内容、workspace 列表和配额 →
+确认后删除该开关并重启 Node。该操作会丢失 Meta 侧的 tombstone、配额和 workspace ID，已删除的
+workspace 可能被重新纳管；`lost+found`、隐藏项、非 UTF-8 名和超长名不会纳管。启用 DFS 时禁止使用
+该手段，DFS 数据无法通过纳管恢复。它不会由启动流程自动执行。
+
 每次以写者身份打开 Meta 日志都会把 term 加一，并在 CURRENT 与目录同步落盘后才开始恢复后的服务；
 新库从 term 1 开始，每帧记录写入它的 term。恢复时帧 term 必须不递减且不超过 CURRENT 的
 term，否则拒绝启动（`CONFIG_INVALID`）。持有旧 term 的句柄（已被更新的写者接管）任何追加、
@@ -293,7 +310,7 @@ Redis 使用明文连接、不带认证配置（URL 可带口令，打印配置�
 
 ## 配置分类
 
-Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 拒绝未知键。下表登记全部 92 个顶层键：90 个 TOML 键，加上只在 CLI 上的 `config` 和 `print_config`。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
+Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 拒绝未知键。下表列出配置键，其中 `config` 和 `print_config` 仅支持 CLI。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
 
 - **产品差异**：不同部署按需选择的功能或拓扑。
 - **调优**：资源与性能预算，默认值可以直接用于部署。
@@ -331,7 +348,9 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_quota_enforced` | 产品差异 | Node | `false` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。默认关闭：数据卷必须先用 `mkfs.ext4 -O quota,project` 制备并以 `prjquota` 挂载才能启用，这属于显式部署决策，不能靠默认值替运维担保。开启时先探测卷能否执行硬配额：不满足前提（缺 `prjquota` 挂载、默认额度超过卷容量派生上限）则启动失败；create/纳管/调额在打标之前做同一检查，失败一律 503（`quota_not_supported`），workspace 绝不进入可写路径；Meta 还对新建与提额做容量准入（Σ 活跃根限额 ≤ 节点会话启动时 statvfs `f_bavail` 快照，超出返回 503；降额/持平不受容量线约束），存量目录纳管激活豁免该准入并只记 `ownerfs.quota.adopt_overcommitted` 观测日志；调额按方向选择顺序：提额先经 Meta `UpdateRootQuota` 容量准入/落账再改内核，降额/持平先改内核再落 Meta；内核失败时回滚，回滚不完整时保留“内核不高于 Meta”的欠配状态，不封闭 workspace，由重启 reconcile 收敛。关闭后不再为新 create/纳管设置配额；已有 workspace 的内核硬限额仍生效，删除只回收有 Meta 记录（或本次刚打标）的代次，记录已注销的 tombstone 不再清账（残留由运维清零）已有 workspace 的 PUT 调额返回 503（`IO_QUOTA_NOT_SUPPORTED`），启动 reconcile 跳过。`FS_IOC_FSGETXATTR` 不受支持时删除按“未打标”处理，不阻塞删除 |
 | `ownerfs_quota_default_limit_bytes` | 产品差异 | Node | `21474836480` | create 请求未带 `quota_limit_bytes` 时回落到的默认硬配额（字节，默认 20 GiB）；启用配额时必须为正。请求上限还受卷容量约束：节点启动时按卷容量推导一次（statvfs 总量 − 5% 保留），运行期卷扩缩容不刷新；越界返回 400。默认额度超过推导上限时节点启动失败（`CONFIG_INVALID`），因此默认配置下数据卷总容量需大于约 21.05 GiB；较小卷请显式下调本值 |
 | `uds_path` | 产品差异 | Node | `/tmp/afs-<id>/local.sock` | Local SDK 的 Unix socket 路径 |
+| `ownerfs_peer_connections` | 调优 | Node | `5` | 取值范围 `1..=16`。每个远端 Home 的 OwnerFiles 连接数上限，按需建连。同一 Home 的 workspace 共享连接，只有普通 gRPC 读请求轮询，写入和同步走主连接。CLI 参数为 `--ownerfs-peer-connections` |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
+| `ownerfs_peer_forward_o_direct` | 产品差异 | Home Node | `false` | 在 Home 节点的 `node.toml` 设置。默认只读远端句柄在 Home 以缓冲方式打开；设为 `true`（或启动时传 `--ownerfs-peer-forward-o-direct true`）恢复透传。可写句柄不受影响 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
 | `ownerfs_adopt_on_startup` | 产品差异 | Node | `false` | 启动时把 OwnerFs 数据根下已存在的一级目录纳管为 workspace；隐藏项、`lost+found`、非 ASCII/非 UTF-8 名、挂载点与超长名跳过并告警；Meta tombstone 记录为已删除的 workspace 不纳管，其目录移入 trash 回收；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
 | `dfs_mount` | 产品差异 | Node | 无 | DFS FUSE 挂载点；不设则不挂载 |
@@ -455,7 +474,7 @@ OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 
 AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集群停机替换。纯 OwnerFs 部署、纯 DFS 部署和同时开两者的混合 Node 都一样：所有 Node 都经同一个 Meta 注册、受同一个注册协议版本约束，所以同一 Meta 下的全部 Node 与 Meta 必须全停后配套换成同一版本：
 
-- **集群线协议**：Node 注册带 `protocol_version`（当前 13，`afs_protocol::CLUSTER_PROTOCOL_VERSION`），Meta 严格比较，不符（含旧 Node 缺省的 0）返回 `META_NODE_PROTOCOL_VERSION`，Node 直接启动失败；Node 之间的通道不握手，依赖经 Meta 准入的同版本部署。
+- **集群线协议**：Node 注册带 `protocol_version`（当前 14，`afs_protocol::CLUSTER_PROTOCOL_VERSION`），Meta 严格比较，不符（含旧 Node 缺省的 0）返回 `META_NODE_PROTOCOL_VERSION`，Node 直接启动失败；Node 之间的通道不握手，依赖经 Meta 准入的同版本部署。
 - **持久格式**：Meta 数据目录（`CURRENT`、WAL 信封、记录决策、状态 image 等）、Redis／etcd key 布局、Node catalog、外部对象 key 前缀，版本不符一律 `STORAGE_FORMAT_INCOMPATIBLE`，不迁移、不自动删除（[规则](../architecture/afs.md#持久格式与协议版本规则)）。
 
 从默认值为 `local-file` 的旧版本升级时，如果部署没有显式写 `meta_store`，新版本会按默认选择 `etcd`，并在缺少 `meta_etcd_endpoints` 时拒绝启动。继续使用本地文件的部署必须在升级前显式设置 `meta_store = "local-file"`；改用 etcd 的部署需要提供 endpoint，并按下面的步骤新建元数据，旧的本地日志不会自动迁移。
@@ -469,6 +488,20 @@ AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集�
 5. 用**同一版本**的二进制先启动 Meta，再启动全部 Node。
 
 回滚只能用旧二进制配旧的完整数据目录与旧桶，不得让旧二进制打开新目录。
+
+#### 协议 13→14（OwnerFs 同一 Home 内复制）
+
+协议 14 新增 `OwnerFiles.CopyFileRange`，只改线协议。升级或回滚时，按上文第 1、2 步卸载并停机，
+备份后**沿用原数据目录、前缀及存储根**，跳过第 3 步的新建操作。按第 4、5 步检查配置并配套替换
+Meta 和全部 Node，包括纯 DFS 节点。无需新增配置。
+
+验证时，在 Access 的同一 OwnerFs 挂载内复制同一远端 Home 上的普通文件。查看 Access 的
+`afs_fuse_copy_file_range_results_total{filesystem="ownerfs"}`，`outcome` 区分成功（`success`）、
+跨设备（`cross_device`）、不支持（`unsupported`）和其他错误（`error`）。
+`afs_fuse_copy_file_range_bytes_total{filesystem="ownerfs"}` 只累计后端实际复制的字节数。
+对照 Home 的 `afs_ownerfiles_rpc_duration_seconds_count{side="server",method="OwnerFiles.CopyFileRange"}`
+和 `afs_ownerfiles_payload_bytes_total` 的读写增量，区分 Home 直接复制与内核回退。
+仅凭 `strace` 看到 `copy_file_range` 成功无法区分两条路径。
 
 #### 协议 12→13（OwnerFs workspace 磁盘配额）
 
@@ -1029,7 +1062,7 @@ Meta 注册回复提供实际已持久化租约的相对剩余期限 `lease_rema
 需配套升级 Meta 与 Node。旧 Meta 未返回相对期限时，新 Node 明确拒绝注册授权，
 不回退到跨机墙钟或任意30秒授权。Meta persistence readiness 的判定保持独立。
 
-注册请求携带集群线协议代际 `protocol_version`（当前为 13，`afs_protocol::CLUSTER_PROTOCOL_VERSION`，涵盖 Node↔Meta 注册与 Node↔Node service
+注册请求携带集群线协议代际 `protocol_version`（当前为 14，`afs_protocol::CLUSTER_PROTOCOL_VERSION`，涵盖 Node↔Meta 注册与 Node↔Node service
 布局）。Meta 在登记会话前校验，
 不符或缺省（0，旧 Node）返回 `META_NODE_PROTOCOL_VERSION`（`0x03050001`，FailedPrecondition），
 不写入任何状态；该错误不属于首次注册的可重试类别，Node 直接启动失败。DFS 与 OwnerFs Node
@@ -1351,7 +1384,7 @@ uid/gid/mode。
 
 部署 HIXL 需要开启 `hixl` feature 的 `afs-node`、配套的 `libafs_hixl.so` 和 CANN 运行环境。
 模块默认从 `afs-node` 实际二进制所在目录加载，也可用进程环境变量 `AFS_HIXL_MODULE` 指定绝对路径。
-Fabric 模式使用每条 lane 唯一的 `engine_id` 监听地址，请勿设置 `device_listen_port`。Fabric 另需 `libafs_hixl_fabric.so`；运行时从 `libafs_hixl.so` 所在目录加载这个 provider，即使主模块是用 `AFS_HIXL_MODULE` 指定的。请将模块和 CANN 库放在受部署方管理的目录。主程序可在普通 Linux 上编译，只有构建模块需要 CANN SDK。
+Fabric 和 UB CTP 模式使用每条 lane 唯一的 `engine_id` 监听地址，请勿设置 `device_listen_port`。Fabric 另需 `libafs_hixl_fabric.so`；运行时从 `libafs_hixl.so` 所在目录加载这个 provider，即使主模块是用 `AFS_HIXL_MODULE` 指定的。请将模块和 CANN 库放在受部署方管理的目录。主程序可在普通 Linux 上编译，只有构建模块需要 CANN SDK。
 配置 gRPC 时不加载模块。配置显式 HIXL 时，缺模块或缺运行库会报出缺失信息。
 Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不匹配、符号损坏和本机初始化失败仍会报错。
 
@@ -1413,6 +1446,11 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 | `"roce"` | `true` | `false` | RoCE，经中转池 |
 | `"hccs"` | `true` | `false` | HCCS，经中转池 |
 | `"hccs"` | `false` | `true` | HCCS FabricMem 直传 |
+| `"ub-ctp"` | `false` | `false` | A5 Device UB CTP，普通 Host 槽 |
+
+UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `data_mode = "hixl"`，使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。使用缓冲写时，两端均须开启 `ownerfs_buffered_writes`。
+
+`link_priority` 仅用于 UB CTP，可省略或设为 `PEER2NET`、`PEER2PEER`。显式配置时，部署方须确认实际加载的 HIXL 9.3.0 系列 SDK 支持该选项，Node 不检测此能力。健康检查的 `ub_super_pod_id` 表示硬件域，`configured_link_priority` 仅表示本地配置偏好。首选链路不可用时，SDK 可选择其他链路，实际选路以 SDK 匹配日志为准。切换前排空并停止两端 Node，同步更新二进制、模块和配置。
 
 两种 HCCS 模式均要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。两端须匹配链路、内存模式、中转池开关，以及启用中转池时的 `buffer_pool_count` 和 `buffer_pool_size_mib`。启动后用 Node 健康状态核对实际窗口内存模式。
 
@@ -1523,7 +1561,7 @@ device_id = 1
   `advertise_endpoint` 时才从 `grpc_listen` 取 IP。关闭 HIXL 时可保留未解析的设备地址；启用 HIXL 且无法从发布地址或监听地址推导可达 IP 时，请显式配置 `engine_ip` 或该卡的 `engine_id`。
 - 未覆盖 `engine_id` 时，引擎端口为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`。
   结果必须在 `1..=65535` 内，超出范围时拒绝配置。
-- Fabric 模式只使用引擎地址，不配置独立的 SDK 监听端口。其他模式未覆盖 `device_listen_port` 时，SDK 设备监听端口为实际引擎端口加 `10000`；若结果超过 `65535`，
+- Fabric 和 UB CTP 模式只使用引擎地址，不配置独立的 SDK 监听端口。其他模式未覆盖 `device_listen_port` 时，SDK 设备监听端口为实际引擎端口加 `10000`；若结果超过 `65535`，
   则从实际引擎端口减 `10000`。例如，引擎端口 `60000` 对应 SDK 监听端口 `50000`。单卡和多卡
   都使用这个规则；推导值和显式值一样参与冲突检查，端口冲突会被拒绝。
 - 中转池参数 `buffer_pool_count` 和 `buffer_pool_size_mib` 放在共用的 `[hixl]` 表中。

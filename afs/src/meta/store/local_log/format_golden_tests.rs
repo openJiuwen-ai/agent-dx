@@ -126,7 +126,10 @@ fn golden_containers_decode_with_current_readers() {
         tip,
         end: LOG_HEADER_BYTES + frame.len() as u64,
     };
-    assert_eq!(parse_tail(&tail_bytes(tail)).unwrap(), Some(tail));
+    assert_eq!(
+        parse_tail(&tail_bytes(tail), "wal-test", STATIC_BYTES as u64).unwrap(),
+        Some(tail)
+    );
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join(IDENTITY), identity_bytes(identity())).unwrap();
     assert_eq!(read_identity(temp.path()).unwrap(), identity());

@@ -74,6 +74,10 @@ struct Config {
     #[serde(default)]
     degradation_journal: Option<PathBuf>,
     report_interval_seconds: u64,
+    #[serde(default = "reconciliation_full_interval")]
+    reconciliation_full_interval_seconds: u64,
+    #[serde(default = "reconciliation_batch_size")]
+    reconciliation_batch_size: usize,
     #[serde(default = "sandboxd_health_failure_threshold")]
     sandboxd_health_failure_threshold: u32,
     #[serde(default = "sandboxd_health_failure_seconds")]
@@ -101,6 +105,13 @@ struct Config {
     #[serde(default)]
     platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
 }
+fn reconciliation_full_interval() -> u64 {
+    60
+}
+fn reconciliation_batch_size() -> usize {
+    128
+}
+
 fn default_max_concurrent_checkpoints() -> usize {
     adxlet::DEFAULT_MAX_CONCURRENT_CHECKPOINTS
 }
@@ -117,6 +128,8 @@ struct PressureConfig {
     memory_enabled: bool,
     disk_enabled: bool,
     disk_path: Option<PathBuf>,
+    disk_paths: Option<Vec<PathBuf>>,
+    require_distinct_mounts: bool,
     thresholds: PressurePolicy,
     pause: PressurePauseConfig,
 }
@@ -127,6 +140,8 @@ impl Default for PressureConfig {
             memory_enabled: true,
             disk_enabled: true,
             disk_path: None,
+            disk_paths: None,
+            require_distinct_mounts: false,
             thresholds: PressurePolicy::default(),
             pause: PressurePauseConfig::default(),
         }
@@ -141,14 +156,37 @@ impl PressureConfig {
         }
     }
 
+    fn paths(&self) -> Option<&[PathBuf]> {
+        self.disk_paths.as_deref().filter(|_| self.disk_enabled)
+    }
+
     fn gate(&self) -> adx_core::Result<Option<PressureGate>> {
+        use adx_core::Error::Invalid;
+        use std::path::Component::ParentDir;
+        if self.disk_path.is_some() && self.disk_paths.is_some() {
+            return Err(Invalid("use only disk_path or disk_paths".into()));
+        }
+        if self.disk_enabled && self.require_distinct_mounts && self.disk_paths.is_none() {
+            return Err(Invalid("require_distinct_mounts needs disk_paths".into()));
+        }
         if !self.resources().any_enabled() {
             return Ok(None);
         }
         if self.disk_enabled && self.disk_path.is_none() {
-            return Err(adx_core::Error::Invalid(
-                "pressure disk_path is required when disk_enabled is true".into(),
-            ));
+            let paths = self.disk_paths.as_deref().unwrap_or_default();
+            if paths.is_empty() {
+                return Err(Invalid("pressure requires disk_path or disk_paths".into()));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for (i, path) in paths.iter().enumerate() {
+                if !path.is_absolute()
+                    || path.components().any(|c| c == ParentDir)
+                    || path.as_os_str().as_encoded_bytes().contains(&0)
+                    || !seen.insert(path)
+                {
+                    return Err(Invalid(format!("pressure.disk_paths[{i}] must be a unique absolute path without '..' or NUL")));
+                }
+            }
         }
         PressureGate::with_resources(self.thresholds.clone(), self.resources()).map(Some)
     }
@@ -310,13 +348,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .tls
         .load_rpc(adx_protocol::auth::Principal::Node(config.node_id.clone()))?;
     let timeout = Duration::from_secs(config.rpc_timeout_seconds);
+    let period = Duration::from_secs(config.report_interval_seconds);
+    // A stale Coordinator must not hold up rediscovery for a full business RPC timeout.
+    let report_timeout = timeout.min(period);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let discovery = match (&config.coordinator_address, &config.discovery) {
         (Some(_), None) => None,
         (None, Some(d)) => Some(adx_discovery::RedisDiscovery::new(
             &d.redis_url,
             &d.namespace,
-            timeout,
+            report_timeout,
         )?),
         _ => return Err("configure exactly one of coordinator_address and discovery".into()),
     };
@@ -333,13 +374,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(found) => break found.address,
             Err(_) => {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(config.report_interval_seconds)) => {}
+                    _ = tokio::time::sleep(period) => {}
                     _ = shutdown() => return Ok(()),
                 }
             }
         }
     };
-    let channel = coordinator_channel(&client_tls, &endpoint, timeout)?;
+    let channel = coordinator_channel(&client_tls, &endpoint, report_timeout)?;
     let session_id = uuid::Uuid::new_v4().to_string();
     // Leave part of the operation deadline for a durable fallback after RPC timeout.
     let commit_timeout = if config.degradation_journal.is_some() {
@@ -414,7 +455,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(socket) => Some(tokio::select! {
             result = connect_when_ready(socket, runtime_config,
                 Duration::from_secs(config.runtime_ready_timeout_seconds),
-                Duration::from_secs(config.report_interval_seconds)) => result?,
+                period) => result?,
             _ = shutdown() => return Ok(()),
         }),
         None => None,
@@ -449,12 +490,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(UdsRoutes::new(config.proxy_socket.clone(), timeout)?),
         state_sink,
     )
+    .with_admin(
+        session_id.clone(),
+        config.proxy_mode,
+        config.admin_socket.as_deref(),
+    )?
     .with_runtime_control(control.clone())?
     .with_upgrade_control(
         config.proxy_socket.with_file_name("upgrade-control.json"),
         session_id.clone(),
     )?
     .with_operation_timeout(timeout)?
+    .with_reconciliation_policy(
+        Duration::from_secs(config.reconciliation_full_interval_seconds),
+        config.reconciliation_batch_size,
+    )?
     .with_max_concurrent_checkpoints(config.max_concurrent_checkpoints)?
     .with_health_check(config.execd_health_failure_threshold)?;
     let checkpoint_storage = match (config.checkpoint_dir, config.checkpoint_storage) {
@@ -474,7 +524,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(pressure) = config.pressure.as_ref().filter(|_| pressure_gate.is_some()) {
         manager = manager.with_pressure_pause_options(pressure.pause.clone().into())?;
-        manager.mark_pressure_configured(pressure.resources());
+        manager.configure_pressure(pressure.resources(), pressure.paths().unwrap_or_default());
     }
     let manager = Arc::new(manager);
     if std::env::var("ADX_NODE_UPGRADE_ISOLATED").as_deref() == Ok("true") {
@@ -487,7 +537,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => {
                 adx_observability::warn!("waiting for first valid capacity observation: {error}");
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(config.report_interval_seconds)) => {}
+                    _ = tokio::time::sleep(period) => {}
                     _ = shutdown() => return Ok(()),
                 }
             }
@@ -550,8 +600,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node_rpc = NodeRpc::new(manager.clone(), peers, session_id.clone())
         .with_local_creation((*sink).clone());
     let claim_retries = async {
-        let mut interval =
-            tokio::time::interval(Duration::from_secs(config.report_interval_seconds));
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
@@ -576,18 +625,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     };
-    let period = Duration::from_secs(config.report_interval_seconds);
-    let sample_timeout = timeout.min(period);
     // Seed registration with measured capabilities. The durable session identity
     // must contain the first inventory before periodic, memory-only reports begin.
     let (observed, latest) = tokio::sync::watch::channel(observations::Snapshot::new(o));
     manager.update_runtime_classes(vec![])?;
     let (mounts, classes) =
-        sample_capabilities(&runtime, config.storage_mounts.clone(), sample_timeout).await;
+        sample_capabilities(&runtime, config.storage_mounts.clone(), report_timeout).await;
     observations::publish_capabilities(&manager, &observed, mounts, classes)?;
     let capacity_samples = observations::observe(
         period,
-        || source.sample(sample_timeout),
+        || source.sample(report_timeout),
         |result| {
             if let Ok((capacity, valid)) = result {
                 manager.update_capacity(capacity.capacity, valid)?;
@@ -599,7 +646,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let capability_samples = observations::observe(
         period,
-        || sample_capabilities(&runtime, config.storage_mounts.clone(), sample_timeout),
+        || sample_capabilities(&runtime, config.storage_mounts.clone(), report_timeout),
         |(mounts, classes)| {
             observations::publish_capabilities(&manager, &observed, mounts, classes)
         },
@@ -609,7 +656,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             observations::observe(
                 period,
                 || async {
-                    tokio::time::timeout(sample_timeout, runtime.check_health())
+                    tokio::time::timeout(report_timeout, runtime.check_health())
                         .await
                         .map_err(|_| {
                             adx_core::Error::Unavailable("sandboxd health check timed out".into())
@@ -629,6 +676,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let pressure_samples = async {
         if let (Some(config), Some(gate)) = (&config.pressure, &mut pressure_gate) {
+            if let Some(paths) = config.paths() {
+                use adxlet::resources::DiskSamples;
+                let strict = config.require_distinct_mounts;
+                return observations::observe(
+                    period,
+                    || DiskSamples::collect(paths.to_vec(), strict, config.memory_enabled),
+                    |samples| {
+                        manager.set_disk_pressure(gate, samples);
+                        Ok(())
+                    },
+                )
+                .await;
+            }
             observations::observe(
                 period,
                 || {
@@ -672,22 +732,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (*manager).clone(),
         coordinator.clone(),
         registration.clone(),
-        timeout,
+        report_timeout,
         period,
     )?;
     let mut reporting_tasks = tokio::task::JoinSet::new();
     reporting_tasks
         .spawn(reporting_task.run(move |registration| latest.borrow().apply(registration)));
     let reconciliation = async {
-        let mut interval =
-            tokio::time::interval(Duration::from_secs(config.report_interval_seconds));
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             manager.wait_for_reconciliation(&mut interval).await;
             if let Some(discovery) = &discovery {
                 match discovery.lookup().await {
                     Ok(found) if found.address != endpoint => {
-                        let channel = coordinator_channel(&client_tls, &found.address, timeout)?;
+                        let channel =
+                            coordinator_channel(&client_tls, &found.address, report_timeout)?;
                         sink.reconnect(channel.clone())?;
                         coordinator =
                             pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
@@ -698,16 +758,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => (),
                 }
             }
-            // Startup and every reporting period use the same complete authority
-            // cycle for every configured runtime. The cycle publishes readiness
-            // immediately after success, before waiting for the next report tick.
+            // Every poll receives complete authority. Unchanged versions reuse
+            // converted records; local events and budgeted audits select work.
             match adxlet::node_reconciliation::reconcile_node(
                 &mut coordinator,
                 &reporting,
                 &manager,
                 journal.as_deref(),
-                timeout,
-                Duration::from_secs(config.report_interval_seconds),
+                report_timeout,
+                period,
             )
             .await
             {
@@ -788,6 +847,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = async {
         tokio::select! {
             _ = preserve.recv() => adxlet::proxy::ShutdownMode::Preserve,
+            _ = manager.wait_for_preserve_exit() => adxlet::proxy::ShutdownMode::Preserve,
             _ = shutdown() => adxlet::proxy::ShutdownMode::Drain,
         }
     };
@@ -814,6 +874,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_validates_disk_lists_without_probing_mounts() {
+        use serde_json::json;
+        for (value, field) in [
+            (json!({"disk_path":"/a","disk_paths":["/a"]}), "disk_path"),
+            (json!({"disk_paths":[]}), "disk_paths"),
+            (json!({"disk_paths":[""]}), "disk_paths[0]"),
+            (json!({"disk_paths":["/a","relative"]}), "disk_paths[1]"),
+            (json!({"disk_paths":["/a/../b"]}), "disk_paths[0]"),
+            (json!({"disk_paths":["/a/b","/a//./b/"]}), "disk_paths[1]"),
+            (json!({"require_distinct_mounts":true}), "disk_paths"),
+            (
+                json!({"disk_paths":["/a"],"thresholds":{"disk_low_percent":90}}),
+                "thresholds",
+            ),
+        ] {
+            let config: PressureConfig = serde_json::from_value(value).unwrap();
+            let error = config.gate().err().expect("invalid configuration");
+            assert!(error.to_string().contains(field), "{error}");
+        }
+    }
+
+    #[test]
+    fn disabled_disk_ignores_strict_mounts_and_paths() {
+        for memory_enabled in [true, false] {
+            let config = PressureConfig {
+                memory_enabled,
+                disk_enabled: false,
+                disk_paths: Some(vec!["/a".into(), "/b".into()]),
+                require_distinct_mounts: true,
+                ..Default::default()
+            };
+            assert!(config.paths().is_none());
+            assert_eq!(config.gate().unwrap().is_some(), memory_enabled);
+        }
+    }
 
     #[test]
     fn memory_only_pressure_configuration_omits_disk_path() {

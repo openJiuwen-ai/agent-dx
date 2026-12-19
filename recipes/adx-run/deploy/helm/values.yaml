@@ -20,6 +20,7 @@ run:
   redis_host: ''
   redis_db: 1
   timeout_seconds: 120
+  # Set shared_pool: {} to enable Session routing.
 
 secrets:
   core: runtime-credentials
@@ -31,6 +32,14 @@ bootstrap:
   enabled: true
 
 components:
+  index-rebuild:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
   activator:
     replicas: 1
     resources:
@@ -57,6 +66,13 @@ sandbox_network:
   internal_cidrs: []
   public_egress: false
   egress_allow: []
+  priorities:
+    platform_allow: 400
+    sandbox_deny: 300
+    internal_deny: 300
+    template: 200
+    reserved_deny: 100
+    public_allow: 50
 
 kubernetes_scheduling:
   node_names: []

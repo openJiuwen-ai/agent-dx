@@ -11,6 +11,7 @@ pub enum MetadataChange {
         alias: String,
     },
     Binding(Scope),
+    Pool([String; 3]),
 }
 
 pub struct RedisChanges {
@@ -20,15 +21,21 @@ pub struct RedisChanges {
 impl RedisChanges {
     /// A disconnected subscription is an error: reconnect then scan, never assume no changes.
     pub async fn recv(&mut self) -> Result<MetadataChange> {
-        let channel = {
-            let mut messages = self.subscription.on_message();
+        let mut messages = self.subscription.on_message();
+        loop {
             let message = messages.next().await.ok_or_else(|| {
                 Error::Unavailable("Redis change subscription disconnected".into())
             })?;
-            message.get_channel_name().to_owned()
-        };
+            match Self::parse_change(&self.prefix, message.get_channel_name()) {
+                Ok(change) => return Ok(change),
+                Err(_) => tracing::warn!("Skipping malformed Redis metadata notification"),
+            }
+        }
+    }
+
+    fn parse_change(prefix: &str, channel: &str) -> Result<MetadataChange> {
         let key = channel
-            .strip_prefix(&self.prefix)
+            .strip_prefix(prefix)
             .ok_or_else(|| Error::Corrupt("unexpected change channel".into()))?;
         let (kind, encoded) = key
             .split_once(':')
@@ -49,6 +56,12 @@ impl RedisChanges {
         let parts: Vec<String> = serde_json::from_slice(&bytes)
             .map_err(|_| Error::Corrupt("invalid change key tuple".into()))?;
         match (kind, parts.as_slice()) {
+            ("service-waiters", [tenant, template, alias])
+            | ("service-member", [tenant, template, alias, _]) => Ok(MetadataChange::Pool([
+                tenant.clone(),
+                template.clone(),
+                alias.clone(),
+            ])),
             ("alias", [tenant, template, alias]) => Ok(MetadataChange::Alias {
                 tenant: tenant.clone(),
                 template: template.clone(),
@@ -93,21 +106,24 @@ impl RedisRepository {
                 "Redis requires notify-keyspace-events K$g for alias reconciliation".into(),
             ));
         }
+        self.subscribe_keys(&["alias", "binding", "service-waiters"])
+            .await
+    }
+
+    pub(crate) async fn subscribe_keys(&self, kinds: &[&str]) -> Result<RedisChanges> {
         let prefix = format!(
             "__keyspace@{}__:{}",
             self.client.get_connection_info().redis_settings().db(),
             self.prefix
         );
         tokio::time::timeout(self.timeout, async {
-            let mut subscription =
-                self.client.get_async_pubsub().await.map_err(|_| {
-                    Error::Unavailable("Redis subscription connection failed".into())
-                })?;
+            let mut subscription = self.pubsub().await?;
+            let patterns: Vec<_> = kinds
+                .iter()
+                .map(|kind| format!("{prefix}{kind}:*"))
+                .collect();
             subscription
-                .psubscribe(vec![
-                    format!("{prefix}alias:*"),
-                    format!("{prefix}binding:*"),
-                ])
+                .psubscribe(patterns)
                 .await
                 .map_err(|_| Error::Unavailable("Redis subscription setup failed".into()))?;
             Ok(RedisChanges {

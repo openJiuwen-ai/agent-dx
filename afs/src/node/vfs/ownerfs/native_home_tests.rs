@@ -10,7 +10,7 @@ use crate::node::vfs::ownerfs::root::{
 struct RejectRemoteFactory;
 
 impl RemoteFilesFactory for RejectRemoteFactory {
-    fn connect(&self, _: &str) -> Result<Arc<dyn remote::RemoteFiles>> {
+    fn connect(&self, _: &RootGrant) -> Result<Arc<dyn remote::RemoteFiles>> {
         Err(Error::coded(
             afs_error::NODE_VFS_UNIMPLEMENTED,
             "native home test does not connect remote files",
@@ -282,6 +282,7 @@ pub(crate) fn fixture_with_mount_manager(
         disk,
         Arc::new(RejectRemoteFactory),
         egress_root,
+        false,
     );
     (temp, fs, ctx)
 }
@@ -1372,6 +1373,7 @@ impl RemoteCreateFixture {
                 disk,
                 Arc::new(RejectRemoteFactory),
                 path,
+                false,
             ),
             None => base,
         });

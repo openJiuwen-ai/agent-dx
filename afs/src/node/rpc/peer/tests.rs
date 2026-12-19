@@ -1777,7 +1777,7 @@ async fn owner_release_retries_transient_failures_without_losing_handle() {
 
 #[tokio::test]
 #[cfg(feature = "ownerfs")]
-async fn owner_release_treats_stale_handle_as_idempotent_success() {
+async fn owner_release_does_not_retry_a_stale_handle() {
     let handler = std::sync::Arc::new(ReleaseTestHandler::stale_handle());
     let (channel, server) = spawn_owner_release_server(handler.clone()).await;
     let client =
@@ -1895,6 +1895,24 @@ async fn owner_rdma_missing_device_errors_are_counted_by_client_timer() {
 }
 
 #[cfg(feature = "ownerfs")]
+type OwnerReadHook = Box<dyn FnOnce(&mut OwnerReadReply)>;
+
+#[cfg(feature = "ownerfs")]
+std::thread_local! {
+    // The synchronous client resumes on the calling thread after block_on.
+    static NEXT_OWNER_READ: std::cell::Cell<Option<OwnerReadHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "ownerfs")]
+pub(super) fn on_owner_read_decoded(mut reply: OwnerReadReply) -> OwnerReadReply {
+    if let Some(hook) = NEXT_OWNER_READ.take() {
+        hook(&mut reply);
+    }
+    reply
+}
+
+#[cfg(feature = "ownerfs")]
 #[tokio::test]
 async fn owner_grpc_payload_bytes_count_successful_logical_bytes() {
     let registry = afs_metrics::Registry::new();
@@ -1913,15 +1931,74 @@ async fn owner_grpc_payload_bytes_count_successful_logical_bytes() {
         let mut out = [0_u8; 8];
         assert_eq!(client.read(&grant, &file, 0, &mut out).unwrap(), 3);
         assert_eq!(&out[..3], b"abc");
+        // Keep the decoded allocation alive until the FUSE reply is available.
+        let (sender, decoded) = std::sync::mpsc::channel();
+        NEXT_OWNER_READ.set(Some(Box::new(move |reply| {
+            sender.send(reply.data.clone()).unwrap();
+        })));
+        let data = client.read_reply(&grant, &file, 0, 8).unwrap();
+        assert_eq!(data.as_ref(), b"abc");
+        let decoded = decoded.try_recv().expect("client decoded a gRPC reply");
+        assert_eq!(data.as_ptr(), decoded.as_ptr());
         assert_eq!(client.write(&grant, &file, 0, b"hello").unwrap(), 2);
     })
     .await
     .expect("payload metrics worker");
 
-    assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 3);
-    assert_eq!(owner_payload_bytes(&registry, "server", "read", "grpc"), 3);
+    assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 6);
+    assert_eq!(owner_payload_bytes(&registry, "server", "read", "grpc"), 6);
     assert_eq!(owner_payload_bytes(&registry, "client", "write", "grpc"), 2);
     assert_eq!(owner_payload_bytes(&registry, "server", "write", "grpc"), 2);
+    assert_eq!(owner_rpc_histogram_count(&registry, "client", "read"), 2);
+    server.abort();
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_grpc_read_reply_validates_length_and_checksum_before_counting_bytes() {
+    let registry = afs_metrics::Registry::new();
+    let metrics = crate::node::rpc::OwnerRpcMetrics::register(&registry).unwrap();
+    let handler = std::sync::Arc::new(PayloadMetricsHandler::success());
+    let (channel, server) = spawn_owner_payload_server(handler, metrics.clone()).await;
+    let client = owner_files_client_from_channel_with_runtime_and_metrics(
+        channel,
+        tokio::runtime::Handle::current(),
+        Some(metrics),
+    );
+
+    tokio::task::spawn_blocking(move || {
+        let grant = test_grant();
+        let file = test_remote_file(b"handle-validate".to_vec());
+        let read = |size| client.read_reply(&grant, &file, 0, size);
+
+        // The server accepts its internally consistent three-byte response.
+        let error = read(2).unwrap_err();
+        assert_eq!(error.code(), afs_error::CLIENT_PROTOCOL_VIOLATION);
+        assert_eq!(owner_payload_bytes(&registry, "server", "read", "grpc"), 3);
+
+        // The production server rejects inconsistent lengths and omits inline checksums.
+        NEXT_OWNER_READ.set(Some(Box::new(|reply| reply.read = 4)));
+        assert_eq!(
+            read(8).unwrap_err().code(),
+            afs_error::CLIENT_PROTOCOL_VIOLATION
+        );
+        NEXT_OWNER_READ.set(Some(Box::new(|reply| {
+            reply.data_checksum = blake3::hash(b"bad").as_bytes().to_vec();
+        })));
+        assert_eq!(
+            read(8).unwrap_err().code(),
+            afs_error::NODE_TRANSFER_CORRUPT_DATA
+        );
+        assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 0);
+
+        NEXT_OWNER_READ.set(Some(Box::new(|reply| {
+            reply.data_checksum = blake3::hash(b"abc").as_bytes().to_vec();
+        })));
+        assert_eq!(read(8).unwrap().as_ref(), b"abc");
+        assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 3);
+    })
+    .await
+    .unwrap();
     server.abort();
 }
 
@@ -2035,6 +2112,171 @@ fn deterministic_bytes(len: usize) -> Vec<u8> {
             mixed as u8
         })
         .collect()
+}
+
+#[cfg(feature = "ownerfs")]
+async fn owner_wire_client() -> (OwnerPeerClient, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let channels = owner_pool(1)
+        .with_owner_files_connections(2)
+        .owner_files_channels("node-a", 1, &endpoint)
+        .await
+        .unwrap();
+    let client = OwnerPeerClient::from_channels(
+        channels,
+        OwnerRuntime::Existing(tokio::runtime::Handle::current()),
+        None,
+    );
+    (client, listener)
+}
+
+// Inspect HTTP/2 before a server can merge DATA frames. Closing the socket
+// without replying also lets us inspect requests retried after a disconnect.
+#[cfg(feature = "ownerfs")]
+async fn capture_owner_data(listener: &TcpListener) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).await.unwrap();
+        // Empty server SETTINGS.
+        socket
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        loop {
+            let mut header = [0; 9];
+            socket.read_exact(&mut header).await.unwrap();
+            let [a, b, c, kind, flags, ..] = header;
+            let len = u32::from_be_bytes([0, a, b, c]) as usize;
+            let mut payload = vec![0; len];
+            socket.read_exact(&mut payload).await.unwrap();
+            if kind == 0 {
+                assert_eq!(flags & 1, 1, "missing END_STREAM at {len} bytes");
+                assert!(len >= 5);
+                return payload;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_request_ends_on_its_data_frame() {
+    use prost::Message;
+
+    for size in [255, 256, 257] {
+        let grant = test_grant();
+        let mut message = OwnerLookupRequest {
+            access: Some(root_access(&grant)),
+            path: vec![b'x'; 128],
+            ..Default::default()
+        };
+        // Keep the two-byte path length and account for the gRPC prefix.
+        let path_len = 128 + size - 5 - message.encoded_len();
+        message.path.resize(path_len, b'x');
+        let path = OsStr::from_bytes(&message.path).to_owned();
+        let (client, listener) = owner_wire_client().await;
+        let lookup = tokio::task::spawn_blocking(move || client.lookup(&grant, &path, None));
+        let payload = capture_owner_data(&listener).await;
+        assert!(lookup.await.unwrap().is_err());
+        assert_eq!(payload.len(), size);
+        assert_eq!(&payload[5..], message.encode_to_vec());
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_pooled_read_ends_on_data() {
+    let (client, listener) = owner_wire_client().await;
+    // Advance past the primary to exercise a pooled read connection.
+    assert_eq!(client.channels.next_read(), 0);
+    let read = tokio::task::spawn_blocking(move || {
+        client.read_reply(&test_grant(), &test_remote_file(vec![1]), 0, 4096)
+    });
+    capture_owner_data(&listener).await;
+    drop(listener);
+    assert!(read.await.unwrap().is_err());
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_release_retry_ends_on_data() {
+    let (client, listener) = owner_wire_client().await;
+    client.channels.read_succeeded(1);
+    client
+        .release(&test_grant(), test_remote_file(vec![1]))
+        .unwrap();
+    let first = capture_owner_data(&listener).await;
+    assert_eq!(capture_owner_data(&listener).await, first);
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_release_locks_ends_on_data() {
+    use crate::node::vfs::types::{FileLockOwner, ReleaseKind};
+
+    let (client, listener) = owner_wire_client().await;
+    let release = tokio::task::spawn_blocking(move || {
+        client.release_locks(
+            &test_grant(),
+            &test_remote_file(vec![1]),
+            FileLockOwner {
+                ingress_session_id: "session".into(),
+                kernel_owner: 1,
+            },
+            ReleaseKind::PosixOwner,
+        )
+    });
+    capture_owner_data(&listener).await;
+    assert!(release.await.unwrap().is_err());
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn owner_unary_request_preserves_pending_frames_and_errors() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use http_body::Body as _;
+    use tokio_stream::wrappers::ReceiverStream;
+    use tonic::{body::Body, codegen::http::Request};
+    use tower::ServiceExt;
+
+    let (tx, rx) = tokio::sync::mpsc::channel(3);
+    let inner = axum::body::Body::from_stream(ReceiverStream::new(rx));
+    let service = tower::service_fn(|request: Request<Body>| async move {
+        Ok::<_, tonic::Status>(request.into_body())
+    });
+    let mut body = owner_unary::unary(service)
+        .oneshot(Request::new(Body::new(inner)))
+        .await
+        .unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut next = |body: &mut Body| Pin::new(body).poll_frame(&mut cx);
+    assert!(next(&mut body).is_pending());
+    tx.try_send(Ok("one")).unwrap();
+    let mut check_data = |expected: &str| {
+        let Poll::Ready(Some(Ok(frame))) = next(&mut body) else {
+            panic!("expected data without waiting for EOF");
+        };
+        assert_eq!(frame.into_data().unwrap(), expected);
+        assert!(!body.is_end_stream());
+    };
+    check_data("one");
+    tx.try_send(Ok("two")).unwrap();
+    tx.try_send(Ok("three")).unwrap();
+    tx.try_send(Err(tonic::Status::aborted("encode"))).unwrap();
+    check_data("two");
+    check_data("three");
+    assert!(matches!(next(&mut body), Poll::Ready(Some(Err(_)))));
+    assert!(body.is_end_stream());
 }
 
 #[cfg(feature = "ownerfs")]
@@ -2164,12 +2406,65 @@ async fn owner_grpc_write_rejects_bad_inline_checksum_before_handler() {
 
 #[cfg(feature = "ownerfs")]
 #[tokio::test]
+async fn copy_file_range_bad_count_or_lost_reply_is_unknown_without_replay() {
+    for mode in [
+        PayloadMetricsMode::MissingCopyCount,
+        PayloadMetricsMode::Malformed,
+        PayloadMetricsMode::WriteDeadline,
+    ] {
+        let registry = afs_metrics::Registry::new();
+        let metrics = crate::node::rpc::OwnerRpcMetrics::register(&registry).unwrap();
+        let handler = Arc::new(PayloadMetricsHandler {
+            mode,
+            ..PayloadMetricsHandler::success()
+        });
+        let (channel, server) = spawn_owner_payload_server(handler.clone(), metrics.clone()).await;
+        let client = owner_files_client_from_channel_with_runtime_and_metrics(
+            channel,
+            tokio::runtime::Handle::current(),
+            Some(metrics),
+        );
+        let error = tokio::task::spawn_blocking(move || {
+            let grant = test_grant();
+            let src = test_remote_file(vec![1]);
+            let dst = test_remote_file(vec![2]);
+            client
+                .copy_file_range(
+                    CopyEndpoint {
+                        access: &grant,
+                        file: &src,
+                        offset: 0,
+                    },
+                    CopyEndpoint {
+                        access: &grant,
+                        file: &dst,
+                        offset: 0,
+                    },
+                    16,
+                )
+                .unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(error.code(), afs_error::NODE_OWNER_WRITE_UNKNOWN);
+        assert_eq!(
+            owner_rpc_histogram_count(&registry, "client", "copy_file_range"),
+            1
+        );
+        assert_eq!(handler.copies.load(TestOrdering::Relaxed), 1);
+        assert!(handler.writes().is_empty());
+        server.abort();
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
 async fn owner_write_reply_deadline_reports_unknown_without_replay() {
     let registry = afs_metrics::Registry::new();
     let metrics = crate::node::rpc::OwnerRpcMetrics::register(&registry).unwrap();
     let handler = Arc::new(PayloadMetricsHandler {
         mode: PayloadMetricsMode::WriteDeadline,
-        writes: StdMutex::new(Vec::new()),
+        ..PayloadMetricsHandler::success()
     });
     let (channel, server) = spawn_owner_payload_server(handler.clone(), metrics.clone()).await;
     let client = owner_files_client_from_channel_with_runtime_and_metrics(
@@ -2210,6 +2505,8 @@ async fn owner_grpc_malformed_replies_do_not_count_successful_payload_bytes() {
         let mut out = [0_u8; 8];
         let read = client.read(&grant, &file, 0, &mut out).unwrap_err();
         assert_eq!(read.code(), afs_error::NODE_TRANSFER_INVALID);
+        let reply = client.read_reply(&grant, &file, 0, out.len()).unwrap_err();
+        assert_eq!(reply.code(), afs_error::NODE_TRANSFER_INVALID);
         let write = client.write(&grant, &file, 0, b"abc").unwrap_err();
         assert_eq!(write.code(), afs_error::NODE_OWNER_WRITE_UNKNOWN);
     })
@@ -2247,6 +2544,11 @@ async fn owner_prefetch_cache_hits_do_not_count_as_client_rpc_or_payload() {
     let mut out = [0_u8; 6];
     assert_eq!(client.read(&grant, &file, 0, &mut out).unwrap(), 6);
     assert_eq!(&out, b"cached");
+    assert_eq!(
+        client.read_reply(&grant, &file, 3, 8).unwrap().as_ref(),
+        b"hed"
+    );
+    assert!(client.read_reply(&grant, &file, 6, 1).unwrap().is_empty());
     assert_eq!(owner_rpc_histogram_count(&registry, "client", "read"), 0);
     assert_eq!(owner_payload_bytes(&registry, "client", "read", "grpc"), 0);
 }
@@ -2298,12 +2600,14 @@ enum ReleaseFailureMode {
 enum PayloadMetricsMode {
     Success,
     Malformed,
+    MissingCopyCount,
     WriteDeadline,
 }
 
 #[cfg(feature = "ownerfs")]
 struct PayloadMetricsHandler {
     mode: PayloadMetricsMode,
+    copies: TestAtomicUsize,
     writes: StdMutex<Vec<PayloadWriteRecord>>,
 }
 
@@ -2322,6 +2626,7 @@ impl PayloadMetricsHandler {
     fn success() -> Self {
         Self {
             mode: PayloadMetricsMode::Success,
+            copies: TestAtomicUsize::new(0),
             writes: StdMutex::new(Vec::new()),
         }
     }
@@ -2329,7 +2634,7 @@ impl PayloadMetricsHandler {
     fn malformed() -> Self {
         Self {
             mode: PayloadMetricsMode::Malformed,
-            writes: StdMutex::new(Vec::new()),
+            ..Self::success()
         }
     }
 
@@ -2340,6 +2645,29 @@ impl PayloadMetricsHandler {
 
 #[cfg(feature = "ownerfs")]
 impl OwnerFilesHandler for PayloadMetricsHandler {
+    fn copy_file_range(
+        &self,
+        peer: &str,
+        request: OwnerCopyFileRangeRequest,
+    ) -> afs_error::Result<afs_protocol::node_data::OwnerCopyFileRangeReply> {
+        assert_eq!(peer, "node-b");
+        self.copies.fetch_add(1, TestOrdering::Relaxed);
+        let copied = match self.mode {
+            PayloadMetricsMode::Success => request.length,
+            PayloadMetricsMode::MissingCopyCount => return Ok(Default::default()),
+            PayloadMetricsMode::Malformed => request.length + 1,
+            PayloadMetricsMode::WriteDeadline => {
+                return Err(afs_error::Error::coded(
+                    afs_error::CLIENT_DEADLINE_EXCEEDED,
+                    "copy reply lost",
+                ));
+            }
+        };
+        Ok(afs_protocol::node_data::OwnerCopyFileRangeReply {
+            copied: Some(copied),
+        })
+    }
+
     fn read(&self, peer: &str, _request: OwnerReadRequest) -> afs_error::Result<OwnerReadReply> {
         assert_eq!(peer, "node-b");
         match self.mode {
@@ -2349,12 +2677,14 @@ impl OwnerFilesHandler for PayloadMetricsHandler {
                 eof: true,
                 data_checksum: Vec::new(),
             }),
-            PayloadMetricsMode::Malformed => Ok(OwnerReadReply {
-                data: b"abc".to_vec().into(),
-                read: 4,
-                eof: false,
-                data_checksum: Vec::new(),
-            }),
+            PayloadMetricsMode::Malformed | PayloadMetricsMode::MissingCopyCount => {
+                Ok(OwnerReadReply {
+                    data: b"abc".to_vec().into(),
+                    read: 4,
+                    eof: false,
+                    data_checksum: Vec::new(),
+                })
+            }
         }
     }
 
@@ -2369,9 +2699,11 @@ impl OwnerFilesHandler for PayloadMetricsHandler {
         });
         match self.mode {
             PayloadMetricsMode::Success => Ok(OwnerWriteReply { written: 2 }),
-            PayloadMetricsMode::Malformed => Ok(OwnerWriteReply {
-                written: request.length + 1,
-            }),
+            PayloadMetricsMode::Malformed | PayloadMetricsMode::MissingCopyCount => {
+                Ok(OwnerWriteReply {
+                    written: request.length + 1,
+                })
+            }
             PayloadMetricsMode::WriteDeadline => Err(afs_error::Error::coded(
                 afs_error::CLIENT_DEADLINE_EXCEEDED,
                 "fixture: Home recorded write before missing its reply deadline",
@@ -3774,38 +4106,174 @@ async fn peer_stream_shared_work_pins_one_channel_and_drains_after_last_block() 
 
 #[cfg(feature = "ownerfs")]
 #[tokio::test]
-async fn peer_pool_owner_profile_is_separate_but_shares_epoch_fencing() {
-    let pool = PeerConnectionPool::new(
+async fn peer_pool_counts_one_slot_per_home() {
+    let pool = owner_pool(64);
+    let endpoint = "http://127.0.0.1:9";
+    pool.channel("dfs", 1, endpoint).await.unwrap();
+    for home in 0..16 {
+        pool.owner_files_channels(&format!("home-{home}"), 1, endpoint)
+            .await
+            .unwrap();
+    }
+    let state = pool.state.lock().await;
+    assert!(state.channels.keys().any(|key| key.0 == "dfs"));
+    assert_eq!(state.channels.len(), 17);
+}
+
+#[cfg(feature = "ownerfs")]
+fn owner_pool(capacity: usize) -> PeerConnectionPool {
+    PeerConnectionPool::new(
         afs_transport::GrpcConfig::default(),
         afs_transport::TlsConfig::Disabled,
-        4,
+        capacity,
     )
-    .unwrap();
+    .unwrap()
+    .with_channel_runtime(tokio::runtime::Handle::current())
+    .with_owner_files_connections(crate::config::DEFAULT_OWNER_FILES_CONNECTIONS)
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn peer_pool_reuses_evicted_group_only_while_live_and_current() {
+    let pool = owner_pool(1);
     let endpoint = "http://127.0.0.1:9";
-    pool.channel("peer", 1, endpoint).await.unwrap();
-    pool.owner_files_channel("peer", 1, endpoint).await.unwrap();
-    pool.owner_files_channel("peer", 1, endpoint).await.unwrap();
+    let live = pool
+        .owner_files_channels("home", 1, endpoint)
+        .await
+        .unwrap();
+    pool.channel("dfs", 1, endpoint).await.unwrap();
     {
         let state = pool.state.lock().await;
-        assert_eq!(state.channels.len(), 2);
-        assert!(
-            state
-                .channels
-                .contains_key(&("peer".into(), 1, endpoint.into(), false))
+        assert_eq!(state.channels.len(), 1);
+        assert!(state.channels.keys().all(|key| key.0 == "dfs"));
+    }
+    let reused = pool
+        .owner_files_channels("home", 1, endpoint)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&live, &reused));
+    pool.channel("dfs", 1, endpoint).await.unwrap();
+    pool.channel("home", 2, endpoint).await.unwrap();
+    assert!(
+        pool.owner_files_channels("home", 1, endpoint)
+            .await
+            .is_err()
+    );
+    let current = pool
+        .owner_files_channels("home", 2, endpoint)
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&live, &current));
+    let weak = Arc::downgrade(&current);
+    pool.channel("dfs", 1, endpoint).await.unwrap();
+    drop(current);
+    assert!(weak.upgrade().is_none());
+}
+
+#[cfg(feature = "ownerfs")]
+mod owner_connection_failures;
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn peer_pool_spreads_first_rpc_across_workspaces() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(TestAtomicUsize::new(0));
+    let counter = accepted.clone();
+    let incoming =
+        futures_util::StreamExt::inspect(TcpListenerStream::new(listener), move |socket| {
+            if socket.is_ok() {
+                counter.fetch_add(1, TestOrdering::Relaxed);
+            }
+        });
+    let handler = Arc::new(PayloadMetricsHandler::success());
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(make_owner_files_server_with_handler(
+                handler,
+                Arc::new(AllowPeer),
+            ))
+            .serve_with_incoming(incoming),
+    );
+    let pool = owner_pool(4).with_owner_files_connections(3);
+    // A short-lived caller may dial first. All connection tasks must keep
+    // running on the Node runtime after the caller's runtime is dropped.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(pool.owner_files_channels("node-a", 1, &endpoint))
+                .unwrap();
+        });
+    });
+    let group = pool
+        .owner_files_channels("node-a", 1, &endpoint)
+        .await
+        .unwrap();
+    for workspace in 0..6 {
+        let channels = pool
+            .owner_files_channels("node-a", 1, &endpoint)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&group, &channels));
+        let client = OwnerPeerClient::from_channels(
+            channels,
+            OwnerRuntime::Existing(tokio::runtime::Handle::current()),
+            None,
         );
-        assert!(
-            state
-                .channels
-                .contains_key(&("peer".into(), 1, endpoint.into(), true))
+        tokio::task::spawn_blocking(move || {
+            let mut grant = test_grant();
+            grant.id = RootId(format!("workspace-{workspace}"));
+            let mut file = test_remote_file(vec![workspace]);
+            file.root_id = grant.id.clone();
+            assert_eq!(
+                client.read_reply(&grant, &file, 0, 3).unwrap().as_ref(),
+                b"abc"
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(group.round_robin_position(), usize::from(workspace) + 1);
+        assert_eq!(
+            accepted.load(TestOrdering::Relaxed),
+            (usize::from(workspace) + 1).min(3)
         );
     }
-    pool.owner_files_channel("peer", 2, endpoint).await.unwrap();
+    server.abort();
+    assert_eq!(accepted.load(TestOrdering::Relaxed), 3);
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn peer_pool_owner_profile_is_separate_but_shares_epoch_fencing() {
+    let pool = owner_pool(4);
+    let endpoint = "http://127.0.0.1:9";
+    pool.channel("peer", 1, endpoint).await.unwrap();
+    let first = pool
+        .owner_files_channels("peer", 1, endpoint)
+        .await
+        .unwrap();
+    let second = pool
+        .owner_files_channels("peer", 1, endpoint)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(pool.state.lock().await.channels.len(), 2);
+    pool.owner_files_channels("peer", 2, endpoint)
+        .await
+        .unwrap();
     assert_eq!(pool.state.lock().await.channels.len(), 1);
     assert!(pool.channel("peer", 1, endpoint).await.is_err());
     assert!(pool.long_wait_channel("peer", 1, endpoint).await.is_err());
     pool.channel("peer", 3, endpoint).await.unwrap();
     assert_eq!(pool.state.lock().await.channels.len(), 1);
-    assert!(pool.owner_files_channel("peer", 2, endpoint).await.is_err());
+    assert!(
+        pool.owner_files_channels("peer", 2, endpoint)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

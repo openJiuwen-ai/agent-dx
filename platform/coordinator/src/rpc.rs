@@ -23,17 +23,26 @@ mod environment_control;
 mod host_path_policy;
 #[cfg(test)]
 mod inspect_node_tests;
+#[cfg(test)]
+#[path = "../tests/common/inspection.rs"]
+mod inspection;
 mod inspection_sync;
 mod lifecycle;
 mod maintenance;
 mod metrics;
 mod node_directory;
+mod node_failure;
+#[cfg(test)]
+mod node_failure_batch_tests;
+#[cfg(test)]
+pub(crate) mod node_failure_tests;
 mod node_retirement;
 #[cfg(test)]
 mod observability_latency_tests;
 #[cfg(test)]
 mod observability_load_tests;
 mod observation;
+mod process_maintenance;
 mod recovery;
 mod resume;
 mod scheduling;
@@ -97,6 +106,26 @@ struct LiveNode {
     inspected: bool,
     report: pb::RegisterNodeRequest,
     create_channel: Arc<OnceCell<Channel>>,
+}
+
+struct ReplacementPredecessor {
+    session_id: String,
+    address: String,
+    proxy_address: String,
+    maintenance_owner: Option<String>,
+    pod_replaced: bool,
+}
+
+impl ReplacementPredecessor {
+    fn matches(&self, node: &StoredNode) -> bool {
+        node.session
+            .as_ref()
+            .is_some_and(|session| session.id == self.session_id)
+            && node.address == self.address
+            && node.proxy_address == self.proxy_address
+            && node.process_maintenance.as_ref().map(|m| &m.owner)
+                == self.maintenance_owner.as_ref()
+    }
 }
 
 impl LiveNode {
@@ -315,13 +344,11 @@ struct State {
     failed_environments: BTreeSet<String>,
     nodes: BTreeMap<String, StoredNode>,
     needs_recovery: bool,
+    scheduler_only: bool,
     recovery_generation: u64,
     recovery_generation_exhausted: bool,
     recovery_backoff: claims::RecoveryBackoff,
     placement: Placement,
-    collection_cursor: Option<String>,
-    volume_reference_cursor: u64,
-    checkpoint_cleanup_cursor: Option<String>,
     live: BTreeMap<String, LiveNode>,
     recovering: BTreeMap<String, RecoveryWatch>,
     retired_sessions: BTreeSet<(String, String)>,
@@ -330,6 +357,7 @@ struct State {
     // wait until their result has been synchronized or authoritatively fenced.
     claims_in_flight: BTreeMap<String, BTreeMap<String, usize>>,
     claims_by_node: BTreeMap<String, usize>,
+    pending_failures: BTreeMap<String, String>,
     volume_waiters: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -430,7 +458,14 @@ fn attach_retry_metadata(
 }
 
 impl State {
+    fn recover_scheduler(&mut self) {
+        let independent = !self.needs_recovery || self.scheduler_only;
+        self.set_recovery(true);
+        self.scheduler_only = independent;
+    }
+
     fn set_recovery(&mut self, required: bool) {
+        self.scheduler_only = false;
         if required {
             match self.recovery_generation.checked_add(1) {
                 Some(generation) => self.recovery_generation = generation,
@@ -499,9 +534,17 @@ impl State {
         }
         self.lifecycle.environments.insert(id, stored);
     }
+    fn in_process_maintenance(&self, id: &str) -> bool {
+        self.nodes
+            .get(id)
+            .is_some_and(|node| node.process_maintenance.is_some())
+    }
     /// A node that registered during this process's life and then went
     /// silent: its silence is evidence, exactly as before relay-01.
     fn heartbeat_expired(&self, id: &str, timeout: Duration) -> bool {
+        if self.in_process_maintenance(id) {
+            return false;
+        }
         self.live
             .get(id)
             .is_some_and(|live| !live.expired && live.last_seen.elapsed() >= timeout)
@@ -509,6 +552,9 @@ impl State {
     /// A restored node whose registration grace has passed. It is
     /// unconfirmed, not lost: its stored heartbeat predates this process.
     fn unconfirmed(&self, id: &str, grace: Duration) -> bool {
+        if self.in_process_maintenance(id) {
+            return false;
+        }
         self.recovering
             .get(id)
             .is_some_and(|watch| watch.since.elapsed() >= grace)
@@ -522,9 +568,14 @@ impl State {
             Ok(())
         }
     }
+    #[cfg(test)]
     async fn invalidate_node(&mut self, id: &str) -> Result<()> {
+        if self.in_process_maintenance(id) {
+            return Ok(());
+        }
         self.invalidate_node_with_departure(id, false).await
     }
+    #[cfg(test)]
     async fn invalidate_node_with_departure(&mut self, id: &str, departed: bool) -> Result<()> {
         // Fence independent preflights before changing local or durable owners.
         self.lifecycle.revoke(id);
@@ -546,33 +597,49 @@ impl State {
                 return Err(error);
             }
         };
-        self.nodes.insert(id.to_owned(), saved.nodes[id].clone());
-        self.observe_metric_node(id);
-        self.scheduler.generation = self.scheduler.generation.max(saved.generation);
-        for (environment_id, stored) in saved.environments {
-            if stored.assignment.node_id == id && stored.invalidated {
-                if self
-                    .scheduler
-                    .snapshot()
-                    .environments()
-                    .contains_key(&environment_id)
-                {
-                    if let Err(error) = self.scheduler.release(&stored.assignment) {
-                        self.set_recovery(true);
-                        return Err(error);
-                    }
-                }
-                self.specs
-                    .insert(environment_id.clone(), stored.spec.clone());
-                self.remember_environment(stored);
-            }
-        }
+        self.apply_node_failure(id, saved)?;
         self.recovering.remove(id);
         if let Some(live) = self.live.get_mut(id) {
             live.inspected = false;
             live.expired = true;
         }
         self.observe_metric_node(id);
+        Ok(())
+    }
+    fn apply_node_failure(&mut self, id: &str, saved: crate::storage::NodeFailure) -> Result<()> {
+        self.nodes.insert(id.to_owned(), saved.node);
+        self.observe_metric_node(id);
+        self.scheduler.generation = self.scheduler.generation.max(saved.generation);
+        for (environment_id, stored) in saved.environments {
+            if !stored.invalidated {
+                continue;
+            }
+            if self
+                .lifecycle
+                .environments
+                .get(&environment_id)
+                .is_some_and(|current| {
+                    current.assignment != stored.assignment
+                        || current
+                            .result
+                            .as_ref()
+                            .zip(stored.result.as_ref())
+                            .is_some_and(|(current, next)| current.revision > next.revision)
+                })
+            {
+                continue;
+            }
+            if self
+                .scheduler
+                .snapshot()
+                .environments()
+                .contains_key(&environment_id)
+            {
+                self.scheduler.release(&stored.assignment)?;
+            }
+            self.specs.insert(environment_id, stored.spec.clone());
+            self.remember_environment(stored);
+        }
         Ok(())
     }
 }
@@ -618,7 +685,9 @@ struct Inner {
     business_fenced: Arc<std::sync::atomic::AtomicBool>,
     volume_domains: std::sync::RwLock<BTreeMap<String, adx_core::volumes::StorageDomain>>,
     upgrade_lock: Mutex<()>,
+    upgrade_pauses: upgrade::PauseFlights,
     recovery_lock: Arc<Mutex<()>>,
+    node_failure_slots: tokio::sync::Semaphore,
     #[cfg(test)]
     recovery_build_pause: StdMutex<Option<Arc<authoritative_recovery_tests::BuildPause>>>,
     created: std::sync::atomic::AtomicU64,
@@ -628,7 +697,7 @@ struct Inner {
     state: Mutex<State>,
     lifecycle: Arc<lifecycle::Lifecycle>,
     metrics: Arc<metrics::Published>,
-    maintenance_cursors: maintenance::Cursors,
+    storage_cursors: std::sync::Mutex<[Option<crate::storage::PageCursor>; 4]>,
     create_locks: std::sync::Mutex<CreateLocks>,
     create_inspections: create_inspection::Inspections,
     inspection_sync: inspection_sync::SyncCache,
@@ -636,6 +705,7 @@ struct Inner {
     central_admissions: mpsc::Sender<central_batch::Pending>,
     commit_preflights: mpsc::Sender<commit_preflight::Pending>,
     commit_applies: mpsc::Sender<commit_apply::Pending>,
+    restored_deletion_slots: Arc<tokio::sync::Semaphore>,
     worker_releases: worker_release::Releases,
     /// Host path admission policy. It keeps its own lock and revision instead of
     /// living in `state`: the set is published independently of scheduler
@@ -895,15 +965,32 @@ impl CoordinatorRpc {
         }
         let saved = session.snapshot().await?;
         session.refresh_inspection_inventory().await?;
+        session.recover_artifact_releases().await?;
         // The pending queues are intentionally memory-only. Release their old
         // source pins after a new Coordinator epoch has fenced all previous writers.
-        for snapshot in session.retained_snapshots().await? {
-            for reference in snapshot.references {
-                if let adx_core::snapshots::Reference::Restore { environment_id } = &reference {
-                    if !saved.environments.contains_key(environment_id) {
-                        session.release_snapshot(&snapshot.id, reference).await?;
-                    }
-                }
+        let mut after = String::new();
+        loop {
+            let page = session.snapshot_handles(&after).await?;
+            let Some(last) = page.last() else { break };
+            after.clone_from(&last.id);
+            for snapshot in page.iter().filter(|s| !s.references.is_empty()) {
+                // No new creates are admitted yet. Compare all absent owners in
+                // one Snapshot CAS instead of rewriting the record for each pin.
+                let orphans: Vec<_> = snapshot
+                    .references
+                    .iter()
+                    .filter_map(|reference| match reference {
+                        adx_core::snapshots::Reference::Restore { environment_id }
+                            if !saved.environments.contains_key(environment_id) =>
+                        {
+                            Some((environment_id.as_str(), None))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                session
+                    .release_restore_group(&snapshot.id, &orphans)
+                    .await?;
             }
         }
         // Handover preserves valid routes: stored node sessions keep their
@@ -978,10 +1065,30 @@ impl CoordinatorRpc {
         let host_path_policy = Arc::new(crate::host_path_policy::HostPathPolicy::new(
             session.epoch(),
         ));
+        // A crash after closing admission may precede the last member page.
+        // Completed retirements need no job; scan authority once at startup.
+        let pending_failures = saved
+            .environments
+            .values()
+            .filter(|environment| {
+                !environment.invalidated
+                    && environment
+                        .result
+                        .as_ref()
+                        .is_none_or(|result| result.state != EnvironmentState::Deleted)
+            })
+            .filter_map(|environment| {
+                let id = &environment.assignment.node_id;
+                let node = saved.nodes.get(id)?;
+                node.retirement.as_ref()?;
+                Some((id.clone(), node.session.as_ref()?.id.clone()))
+            })
+            .collect();
         let service = Self(Arc::new(Inner {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
             upgrade_lock: Mutex::new(()),
+            upgrade_pauses: Default::default(),
             recovery_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             recovery_build_pause: Default::default(),
@@ -991,11 +1098,12 @@ impl CoordinatorRpc {
             inspection_sync: Default::default(),
             reclaimers: Default::default(),
             resume_admission: Arc::new(tokio::sync::Semaphore::new(1024)),
+            node_failure_slots: tokio::sync::Semaphore::new(2),
             resume_locks: std::sync::Mutex::new(BTreeMap::new()),
             session: session.clone(),
             lifecycle: Arc::clone(&lifecycle),
             metrics: Arc::clone(&published_metrics),
-            maintenance_cursors: Default::default(),
+            storage_cursors: Default::default(),
             state: Mutex::new(State {
                 session,
                 scheduler,
@@ -1014,16 +1122,15 @@ impl CoordinatorRpc {
                     lifecycle.environments.replace(saved.environments);
                     lifecycle
                 },
+                pending_failures,
                 nodes: saved.nodes,
                 metrics: published_metrics,
                 needs_recovery: false,
+                scheduler_only: false,
                 recovery_generation: 0,
                 recovery_generation_exhausted: false,
                 recovery_backoff: Default::default(),
                 placement,
-                collection_cursor: None,
-                volume_reference_cursor: 0,
-                checkpoint_cleanup_cursor: None,
                 live: BTreeMap::new(),
                 recovering,
                 retired_sessions: departed_sessions,
@@ -1038,6 +1145,9 @@ impl CoordinatorRpc {
             central_admissions,
             commit_preflights,
             commit_applies,
+            restored_deletion_slots: Arc::new(tokio::sync::Semaphore::new(
+                commit_apply::RESTORED_DELETION_CAPACITY,
+            )),
             host_path_policy,
             changed: Notify::new(),
             node_directory: watch::channel(None).0,
@@ -1103,21 +1213,23 @@ impl CoordinatorRpc {
         // Keep it independent of the one-second scalar-cache reader, and let
         // only that reader publish snapshots so an older audit result cannot
         // overwrite a newer read.
-        let audit_owner = weak.clone();
-        let audit = monitoring.clone();
+        // The five-minute timer must not keep a retired Session's catalogs alive.
+        let audit_owner = Arc::downgrade(&service.0);
         tokio::spawn(async move {
-            let mut reconciled = std::time::Instant::now();
+            let mut revision = None;
+            let mut full = std::time::Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if audit_owner.strong_count() == 0 {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                let Some(audit) = audit_owner.upgrade().map(|owner| owner.session.clone()) else {
                     break;
+                };
+                // Still repair drift without a recorded write at least hourly.
+                if full.elapsed() >= Duration::from_secs(3600) {
+                    revision = None;
                 }
-                if reconciled.elapsed() < Duration::from_secs(300) {
-                    continue;
-                }
-                reconciled = std::time::Instant::now();
-                match audit.reconcile_business_counters().await {
-                    Ok(_) => (),
+                match audit.audit_business_changes(&mut revision).await {
+                    Ok(true) => full = std::time::Instant::now(),
+                    Ok(false) => (),
                     Err(Error::Conflict) => break,
                     Err(error) => {
                         adx_observability::warn!(%error, "business summary reconciliation deferred")
@@ -1207,7 +1319,24 @@ impl CoordinatorRpc {
     pub async fn expire_nodes(&self) -> Result<usize> {
         let mut invalidated = 0;
         let unconfirmed: Vec<_> = {
-            let mut state = self.0.recovered_state().await?;
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            let now = adx_core::observation::now_millis()?;
+            let abandoned: Vec<_> = state
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| {
+                    node.process_maintenance
+                        .as_ref()
+                        .filter(|maintenance| maintenance.expired_at(now))
+                        .map(|_| id.clone())
+                })
+                .collect();
+            drop(state);
+            for id in abandoned {
+                self.expire_process_maintenance(&id, now).await?;
+            }
+            let state = self.0.recovered_state().await?;
             state.healthy()?;
             let expired: Vec<_> = state
                 .nodes
@@ -1215,30 +1344,64 @@ impl CoordinatorRpc {
                 .filter(|id| state.heartbeat_expired(id, self.0.heartbeat_timeout))
                 .cloned()
                 .collect();
-            for id in &expired {
-                let result = state.invalidate_node(id).await;
-                self.0.changed.notify_waiters();
-                result?;
+            let pending: Vec<_> = state.pending_failures.keys().cloned().collect();
+            drop(state);
+            use futures_util::StreamExt;
+            let candidates = expired.into_iter().chain(pending).collect::<BTreeSet<_>>();
+            let mut jobs =
+                futures_util::stream::iter(candidates.into_iter().map(|id| async move {
+                    self.invalidate_node_off_state(&id, false, true, None, None)
+                        .await
+                }))
+                .buffer_unordered(2);
+            let mut failure = None;
+            while let Some(result) = jobs.next().await {
+                match result {
+                    Ok(done) => invalidated += usize::from(done),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
             }
-            invalidated += expired.len();
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            let state = self.0.recovered_state().await?;
             state
                 .nodes
                 .iter()
                 .filter(|(id, node)| {
                     node.session.is_some() && state.unconfirmed(id, self.0.heartbeat_timeout)
                 })
-                .map(|(id, _)| id.clone())
+                .filter_map(|(id, node)| {
+                    Some((
+                        id.clone(),
+                        node.session.as_ref()?.id.clone(),
+                        state.recovering.get(id)?.since,
+                    ))
+                })
                 .collect()
         };
-        for id in unconfirmed {
+        for (id, session_id, since) in unconfirmed {
             let alive = self.probe_unconfirmed_node(&id).await;
             let lost = {
                 // The node may have registered while the probe was in
                 // flight; retention then ended on its own.
                 let mut state = self.0.state.lock().await;
+                if state
+                    .nodes
+                    .get(&id)
+                    .and_then(|n| n.session.as_ref())
+                    .is_none_or(|s| s.id != session_id)
+                {
+                    continue;
+                }
                 let Some(watch) = state.recovering.get_mut(&id) else {
                     continue;
                 };
+                if watch.since != since {
+                    continue;
+                }
                 if alive {
                     watch.probe_failures = 0;
                 } else {
@@ -1256,18 +1419,10 @@ impl CoordinatorRpc {
             adx_observability::warn!(
                 "unconfirmed node {id} declared lost (probe alive={alive}); revoking ownership"
             );
-            let mut state = self.0.state.lock().await;
-            // Re-check under the same lock: a registration that arrived
-            // after the probe must not be invalidated as lost, and a state
-            // that needs recovery must not be invalidated against.
-            state.healthy()?;
-            if !state.recovering.contains_key(&id) {
-                continue;
-            }
-            let result = state.invalidate_node(&id).await;
-            self.0.changed.notify_waiters();
-            result?;
-            invalidated += 1;
+            invalidated += usize::from(
+                self.invalidate_node_off_state(&id, false, true, Some(&session_id), None)
+                    .await?,
+            );
         }
         self.expire_local_reservations().await?;
         Ok(invalidated)
@@ -1320,7 +1475,7 @@ impl CoordinatorRpc {
             .collect();
         for (id, assignment) in expired {
             let _publication = self.create_guard(format!("publication:{id}")).await;
-            let mut state = self.0.state.lock().await;
+            let state = self.0.state.lock().await;
             state.healthy()?;
             if state
                 .lifecycle
@@ -1347,11 +1502,12 @@ impl CoordinatorRpc {
             }
             // A persistent opt-in may still have an unfinished Claim. This CAS
             // cannot erase a result or a replacement assignment.
-            if let Err(error) = state.session.abandon_initial(&assignment).await {
-                state.set_recovery(true);
+            let session = state.session.clone();
+            drop(state);
+            if let Err(error) = session.abandon_initial(&assignment).await {
+                self.0.state.lock().await.set_recovery(true);
                 return Err(error);
             }
-            drop(state);
             if let Some(spec) = spec {
                 self.discard_unconfirmed_locked(&spec).await;
             }
@@ -1359,25 +1515,45 @@ impl CoordinatorRpc {
         Ok(())
     }
 
-    /// A restarted process can retain unexpired assignments only if it is the
-    /// authenticated service at the existing address. Probe without holding the
-    /// scheduler lock; the caller rechecks the old session and deadline on commit.
-    async fn replacement_predecessor(&self, r: &pb::RegisterNodeRequest) -> Option<String> {
-        let predecessor = {
-            let state = self.0.state.lock().await;
-            let live = state.live.get(&r.node_id)?;
+    /// Probe the registering service before changing the predecessor's ownership.
+    /// Only a verified new Pod may replace different endpoints during maintenance.
+    async fn replacement_predecessor(
+        &self,
+        r: &pb::RegisterNodeRequest,
+    ) -> Option<ReplacementPredecessor> {
+        let (mut predecessor, pod_uid, same_addresses) = {
+            let state = self.0.recovered_state().await.ok()?;
+            let node = state.nodes.get(&r.node_id)?;
+            let maintenance = node.process_maintenance.as_ref();
+            let same_addresses =
+                node.address == r.node_address && node.proxy_address == r.proxy_address;
+            let session = node.session.as_ref()?;
             if !r.reconciling
-                || live.session == r.session_id
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-                || live.report.node_address != r.node_address
-                || live.report.proxy_address != r.proxy_address
+                || node.retirement.is_some()
+                || !node.serves_existing_routes()
+                || session.id == r.session_id
+                || (maintenance.is_none()
+                    && (!same_addresses
+                        || state.live.get(&r.node_id).is_none_or(|live| {
+                            live.last_seen.elapsed() >= self.0.heartbeat_timeout
+                        })))
                 || state
                     .retired_sessions
                     .contains(&(r.node_id.clone(), r.session_id.clone()))
             {
                 return None;
             }
-            live.session.clone()
+            (
+                ReplacementPredecessor {
+                    session_id: session.id.clone(),
+                    address: node.address.clone(),
+                    proxy_address: node.proxy_address.clone(),
+                    maintenance_owner: maintenance.map(|m| m.owner.clone()),
+                    pod_replaced: false,
+                },
+                maintenance.map(|m| m.pod_uid.clone()),
+                same_addresses,
+            )
         };
         let endpoint = self
             .0
@@ -1387,12 +1563,32 @@ impl CoordinatorRpc {
             .connect_timeout(self.0.timeout)
             .timeout(self.0.timeout);
         let channel = endpoint.connect().await.ok()?;
-        let actual = pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel))
+        let mut client =
+            pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel));
+        let actual = client
             .get_session(pb::GetNodeSessionRequest {})
             .await
             .ok()?
             .into_inner();
-        (actual.node_id == r.node_id && actual.session_id == r.session_id).then_some(predecessor)
+        if actual.node_id != r.node_id || actual.session_id != r.session_id {
+            return None;
+        }
+        if let Some(pod_uid) = pod_uid {
+            let actual = client
+                .inspect_node_upgrade(pb::NodeUpgradeInspectRequest {
+                    node_session_id: r.session_id.clone(),
+                    ..Default::default()
+                })
+                .await
+                .ok()?
+                .into_inner();
+            let observed_pod_uid = actual.observed_pod_uid.trim();
+            predecessor.pod_replaced = actual.protocol_version == 3
+                && actual.node_session_id == r.session_id
+                && !observed_pod_uid.is_empty()
+                && observed_pod_uid != pod_uid.trim();
+        }
+        (same_addresses || predecessor.pod_replaced).then_some(predecessor)
     }
 
     fn create_lock(&self, key: String) -> Arc<Mutex<()>> {
@@ -1990,6 +2186,13 @@ impl CoordinatorRpc {
         spec: &EnvironmentSpec,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<Option<adx_core::scheduling::SchedulingFailure>, Status> {
+        // A same-ID Claim must not reuse the pin between queue cancellation
+        // and release. Plain queue entries have no storage work to serialize.
+        let _publication = if spec.snapshot_id.is_some() || crate::storage::has_volumes(spec) {
+            Some(self.create_guard(format!("publication:{}", spec.id)).await)
+        } else {
+            None
+        };
         let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         if state.claims_in_flight.contains_key(&spec.id) {
@@ -2010,10 +2213,14 @@ impl CoordinatorRpc {
         state.specs.remove(&spec.id);
         state.scheduling_deadlines.remove(&spec.id);
         state.forget_volume_waiter(&spec.id);
-        state.session.unpin_volumes(spec).await.map_err(status)?;
+        let session = state.session.clone();
+        drop(state);
+        self.0.changed.notify_waiters();
+        if crate::storage::has_volumes(spec) {
+            session.unpin_volumes(spec).await.map_err(status)?;
+        }
         if let Some(snapshot_id) = &spec.snapshot_id {
-            state
-                .session
+            session
                 .release_snapshot(
                     snapshot_id,
                     adx_core::snapshots::Reference::Restore {
@@ -2023,7 +2230,6 @@ impl CoordinatorRpc {
                 .await
                 .map_err(status)?;
         }
-        self.0.changed.notify_waiters();
         Ok(Some(failure))
     }
     fn commit(
@@ -2031,7 +2237,7 @@ impl CoordinatorRpc {
         record: EnvironmentRecord,
         session_id: String,
     ) -> RpcFuture<'_, EnvironmentRecord> {
-        Box::pin(self.commit_releasing(record, session_id, vec![], &[]))
+        Box::pin(self.commit_releasing(record, session_id, vec![], &[], None))
     }
 
     async fn commit_releasing(
@@ -2040,10 +2246,29 @@ impl CoordinatorRpc {
         session_id: String,
         stopped_runtime_ids: Vec<String>,
         cleanup_artifacts: &[adx_core::CheckpointArtifact],
+        retirement: Option<&mut maintenance::RetirementPublication>,
     ) -> Result<EnvironmentRecord> {
         let publication = self
             .create_guard(format!("publication:{}", record.spec.id))
             .await;
+        // Reserve bounded completion capacity before issuing a durable delete.
+        // This independent admission cannot consume the general apply queue
+        // while Snapshot reference I/O waits. The owned task retains it and the
+        // publication guard if its caller stops waiting after confirmed deletion.
+        let restored_deletion = if record.state == EnvironmentState::Deleted
+            && record.spec.snapshot_id.is_some()
+        {
+            Some(
+                self.0
+                    .restored_deletion_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Unavailable("restored deletion admission closed".into()))?,
+            )
+        } else {
+            None
+        };
         let commit_preflight::Prepared {
             session,
             creation,
@@ -2096,17 +2321,48 @@ impl CoordinatorRpc {
             self.0.changed.notify_waiters();
             return Ok(record);
         } else {
-            let committed = session
+            // A rejected preflight cannot have retired anything.
+            if let Some(guard) = retirement {
+                *guard = maintenance::RetirementPublication::new(session.clone());
+            }
+            let (committed, replayed_deletion) = session
                 .commit_releasing_with_cleanup_state(
                     record,
                     &session_id,
                     &stopped_runtime_ids,
                     cleanup_artifacts,
+                    None,
                 )
                 .await?;
+            // An exact receipt can outlive the assignment. Under the publication
+            // guard, only finish a missed local apply for that same assignment.
+            // A queued replacement may already own the ID's Restore reference.
+            if replayed_deletion
+                && self
+                    .0
+                    .lifecycle
+                    .environments
+                    .get(&committed.result.spec.id)
+                    .is_none_or(|owner| owner.assignment != committed.result.assignment)
+            {
+                return Ok(committed.result);
+            }
             authoritative = committed.stored;
             committed.result
         };
+        if let Some(permit) = restored_deletion {
+            return self
+                .0
+                .apply_restored_deletion(
+                    permit,
+                    publication,
+                    accepted,
+                    authoritative,
+                    initial,
+                    first_create,
+                )
+                .await;
+        }
         if initial && authoritative.is_none() && accepted.state != EnvironmentState::Deleted {
             authoritative = Some(session.get(&accepted.spec.id).await?);
         }
@@ -2688,8 +2944,29 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 .map_err(|_| Status::invalid_argument("invalid advertised address"))?;
         }
         let service = self.clone();
-        tokio::spawn(async move {
+        let release = (!r.reconciling).then(|| (r.node_id.clone(), r.session_id.clone()));
+        let register = async move {
             let predecessor = service.replacement_predecessor(&r).await;
+            // Expire an elapsed process maintenance before registration reuses
+            // its owner or session.
+            service
+                .expire_process_maintenance(
+                    &r.node_id,
+                    adx_core::observation::now_millis().map_err(status)?,
+                )
+                .await
+                .map_err(status)?;
+            let expired = {
+                let state = service.0.state.lock().await;
+                state.pending_failures.contains_key(&r.node_id)
+                    || state.heartbeat_expired(&r.node_id, service.0.heartbeat_timeout)
+            };
+            if expired {
+                service
+                    .invalidate_node_off_state(&r.node_id, false, true, None, None)
+                    .await
+                    .map_err(status)?;
+            }
             let mut state = service.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
             if state.nodes.get(&r.node_id).is_some_and(|n| {
@@ -2704,14 +2981,56 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             {
                 return Err(Status::failed_precondition("retired node session"));
             }
-            // A node registered under this process that went silent and is
-            // now returning still invalidates on arrival. A recovered node
-            // registering late is the confirmation itself (relay-01): its
-            // registration and reconciliation decide the facts.
-            if state.heartbeat_expired(&r.node_id, service.0.heartbeat_timeout) {
-                let result = state.invalidate_node(&r.node_id).await;
+            if state.pending_failures.contains_key(&r.node_id) {
+                return Err(Status::unavailable("node failure processing is pending"));
+            }
+            let predecessor = predecessor.filter(|proof| {
+                state
+                    .nodes
+                    .get(&r.node_id)
+                    .is_some_and(|node| proof.matches(node))
+            });
+            if let Some(node) = state
+                .nodes
+                .get(&r.node_id)
+                .filter(|node| node.process_maintenance.is_some())
+            {
+                let current = node
+                    .session
+                    .as_ref()
+                    .ok_or_else(|| status(Error::Conflict))?;
+                let same_addresses =
+                    node.address == r.node_address && node.proxy_address == r.proxy_address;
+                if (current.id == r.session_id && !same_addresses)
+                    || (current.id != r.session_id && predecessor.is_none())
+                {
+                    return Err(Status::failed_precondition(
+                        "maintenance takeover requires an authenticated same-address session or new Pod",
+                    ));
+                }
+            }
+            if let Some(proof) = predecessor.as_ref().filter(|proof| proof.pod_replaced) {
+                let maintenance_owner = proof
+                    .maintenance_owner
+                    .as_deref()
+                    .ok_or_else(|| status(Error::Conflict))?;
+                let previous_session = proof.session_id.clone();
+                drop(state);
+                service
+                    .invalidate_node_off_state(
+                        &r.node_id,
+                        false,
+                        false,
+                        Some(&previous_session),
+                        Some(maintenance_owner),
+                    )
+                    .await
+                    .map_err(status)?;
+                state = service.0.recovered_state().await.map_err(status)?;
+                state
+                    .retired_sessions
+                    .insert((r.node_id.clone(), previous_session));
                 service.0.changed.notify_waiters();
-                result.map_err(status)?;
             }
             let mut inspected = false;
             if let Some(live) = state.live.get(&r.node_id) {
@@ -2747,9 +3066,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     inspected =
                         live.inspected && live.last_seen.elapsed() < service.0.heartbeat_timeout;
                 } else if live.last_seen.elapsed() < service.0.heartbeat_timeout
-                    && (predecessor.as_ref() != Some(&live.session)
-                        || live.report.node_address != r.node_address
-                        || live.report.proxy_address != r.proxy_address)
+                    && predecessor.as_ref().is_none_or(|proof| {
+                        proof.session_id != live.session
+                            || (!proof.pod_replaced
+                                && (live.report.node_address != r.node_address
+                                    || live.report.proxy_address != r.proxy_address))
+                    })
                 {
                     return Err(Status::failed_precondition(
                         "another node process is still registered",
@@ -2759,7 +3081,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 .nodes
                 .get(&r.node_id)
                 .and_then(|node| node.session.as_ref())
-                .filter(|session| session.routable && session.id == r.session_id)
+                .filter(|session| session.id == r.session_id)
             {
                 // Continuation through a primary change: no live entry yet,
                 // but the stored session is this same node process in good
@@ -2768,8 +3090,8 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 // serving without a full reconciliation — the Redis record is
                 // authoritative and routes stay open through the handover.
                 match r.heartbeat_sequence.cmp(&stored.sequence) {
-                    std::cmp::Ordering::Greater => inspected = true,
-                    std::cmp::Ordering::Equal => {
+                    std::cmp::Ordering::Greater => inspected = stored.routable && !r.reconciling,
+                    std::cmp::Ordering::Equal if stored.routable => {
                         // A retry of the report whose registration was
                         // already persisted (the reply was lost across the
                         // primary change): answer from the stored record
@@ -2836,6 +3158,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     std::cmp::Ordering::Less => {
                         return Err(Status::failed_precondition("stale heartbeat"));
                     }
+                    std::cmp::Ordering::Equal => {}
                 }
             }
             if !r.reconciling && !inspected {
@@ -2887,19 +3210,6 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             state.nodes.insert(saved.node.id.clone(), saved);
             state.recovering.remove(&r.node_id);
             state.observe_metric_node(&r.node_id);
-            if !r.reconciling
-                && inspected
-                && state
-                    .live
-                    .get(&r.node_id)
-                    .is_some_and(|live| live.report.reconciling)
-            {
-                state
-                    .session
-                    .release_execution_holds(&r.node_id, &r.session_id)
-                    .await
-                    .map_err(status)?;
-            }
             let topology_changed = state.live.get(&r.node_id).is_none_or(|old| {
                 old.expired
                     || old.session != r.session_id
@@ -2942,6 +3252,20 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 coordinator_epoch: state.session.epoch(),
                 upgrade_control,
             }))
+        };
+        // Keep the accepted registration and any issued hold deletion alive
+        // across caller cancellation. The registration drops State first.
+        let owner = self.0.clone();
+        tokio::spawn(async move {
+            let response = register.await?;
+            let session = &owner.session;
+            if let Some((node, boot)) = release {
+                session
+                    .release_execution_hold_page(&node, &boot)
+                    .await
+                    .map_err(status)?;
+            }
+            Ok(response)
         })
         .await
         .map_err(|_| Status::internal("registration task failed"))?
@@ -3075,6 +3399,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                                     r.node_session_id,
                                     r.stopped_runtime_ids,
                                     &cleanup_artifacts,
+                                    None,
                                 )
                                 .await
                                 .map_err(status)?;
@@ -3430,15 +3755,17 @@ mod cancellation_tests {
             .claim(pending.spec, &pending.candidate)
             .await
             .unwrap();
-        rpc.0
-            .state
-            .lock()
-            .await
-            .invalidate_node("node")
+        rpc.invalidate_node_off_state("node", false, false, Some("boot"), None)
             .await
             .unwrap();
         // The durable claim succeeded, but the RPC has not consumed its result.
-        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), rpc.collect_failed(Duration::ZERO))
+                .await
+                .expect("collector must skip a claim awaiting its result")
+                .unwrap(),
+            0
+        );
         assert!(session.get(&spec.id).await.unwrap().invalidated);
         pending.response.send(Ok(outcome)).unwrap();
         assert_eq!(
@@ -3460,7 +3787,17 @@ mod cancellation_tests {
                 .contains_key(&spec.id));
             assert!(state.claims_in_flight.is_empty());
         }
-        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 1);
+        let mut completed = 0;
+        for _ in 0..3 {
+            completed += rpc.collect_failed(Duration::ZERO).await.unwrap();
+            if completed == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            completed, 1,
+            "the released claim must be collected after cursor wrap"
+        );
         assert!(matches!(session.get(&spec.id).await, Err(Error::NotFound)));
         let state = rpc.0.state.lock().await;
         assert!(!state.lifecycle.environments.contains_key(&spec.id));

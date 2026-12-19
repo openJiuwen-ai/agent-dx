@@ -299,24 +299,56 @@ pub(super) fn frame_size(cursor: LogCursor, decision: &Record) -> Result<usize> 
         .checked_add(FRAME_OVERHEAD)
         .ok_or_else(|| invalid_log("frame length overflow"))
 }
+const LOG_PREFIX: &str = "Meta operation log: ";
 pub(super) fn invalid_log(message: impl Into<String>) -> Error {
     Error::coded(
         afs_error::CONFIG_INVALID,
-        format!("Meta operation log: {}", message.into()),
+        format!("{LOG_PREFIX}{}", message.into()),
     )
+}
+/// The message of a log error without the single `LOG_PREFIX` that
+/// `invalid_log` adds. Messages that did not come from `invalid_log` (a system
+/// I/O failure, for example) are returned unchanged.
+pub(super) fn log_detail(error: &Error) -> &str {
+    let message = error.message();
+    message.strip_prefix(LOG_PREFIX).unwrap_or(message)
 }
 /// Adds `context` (file, offset) to a log error. A format incompatibility
 /// keeps `STORAGE_FORMAT_INCOMPATIBLE` so operators can tell a binary/data
-/// mismatch from corruption; every other error stays an invalid log, as before.
+/// mismatch from corruption; every other inner error stays an invalid log with
+/// a single prefix, matching the pre-hint classification.
 pub(super) fn log_context(error: Error, context: impl std::fmt::Display) -> Error {
     if error.code() == afs_error::STORAGE_FORMAT_INCOMPATIBLE {
         Error::coded(
             afs_error::STORAGE_FORMAT_INCOMPATIBLE,
-            format!("Meta operation log: {context}: {}", error.message()),
+            format!("{LOG_PREFIX}{context}: {}", error.message()),
         )
     } else {
-        invalid_log(format!("{context}: {error}"))
+        invalid_log(format!("{context}: {}", log_detail(&error)))
     }
+}
+/// What the operator should do next when opening the log refuses to start.
+///
+/// The log message names the file, offset and sequence; this adds what an
+/// on-call reader cannot infer from the bytes: the refusal wrote nothing, the
+/// directory and evidence must be kept, the mount and configuration must be
+/// checked first, and Meta must never be rolled back on its own. Only startup
+/// replay takes this hint; format mismatches, initialization failures and
+/// system I/O errors keep their own message, and runtime reuse of the same
+/// header/decode checks does not add it.
+const STARTUP_RECOVERY_HINT: &str = ". Recovery: no byte was changed by the refusal. Keep the directory and any incomplete-tail-* evidence; verify data_dir and the mounted volume are this node's own Meta data, and if configuration limits such as meta_record_max_bytes were changed restore the previous value first. Do not roll back Meta alone: in DFS a restored Meta must match the business data recovery point. See docs/deployment/afs.md.";
+/// A startup refusal while decoding or validating an already-listed log.
+pub(super) fn recovery_refusal(message: impl Into<String>) -> Error {
+    invalid_log(format!("{}{STARTUP_RECOVERY_HINT}", message.into()))
+}
+/// `log_context` for startup decode refusals. A format incompatibility keeps
+/// its code, message and "rebuild the data directory" advice, so it takes no
+/// hint.
+pub(super) fn recovery_context(error: Error, context: impl std::fmt::Display) -> Error {
+    if error.code() == afs_error::STORAGE_FORMAT_INCOMPATIBLE {
+        return log_context(error, context);
+    }
+    recovery_refusal(format!("{context}: {}", log_detail(&error)))
 }
 pub(super) fn unavailable(message: impl Into<String>) -> Error {
     Error::coded(afs_error::IO_UNAVAILABLE, message)
@@ -408,8 +440,15 @@ pub(super) fn frame_length(header: &[u8], limit: usize) -> Result<usize> {
     let length = (u32::from_be_bytes(bytes) as usize)
         .checked_add(8)
         .ok_or_else(|| invalid_log("frame length overflow"))?;
-    if length < FRAME_OVERHEAD || length > limit {
-        return Err(invalid_log("frame length outside record bound"));
+    if length < FRAME_OVERHEAD {
+        return Err(invalid_log(format!(
+            "frame length {length} below the {FRAME_OVERHEAD}-byte frame overhead"
+        )));
+    }
+    if length > limit {
+        return Err(invalid_log(format!(
+            "frame length {length} outside record bound {limit}"
+        )));
     }
     Ok(length)
 }
@@ -891,7 +930,7 @@ mod tests {
             frame[4..8].copy_from_slice(&crc.to_be_bytes());
             frame
         }
-        async fn refused(dir: &Path, file: &str, markers: &[&str]) {
+        async fn refused(dir: &Path, file: &str, markers: &[&str], hint: bool) {
             let root = dir.join("meta-store");
             let before = inventory(&root);
             let mut cfg = Config::resolve(
@@ -913,6 +952,11 @@ mod tests {
                 afs_error::CONFIG_INVALID
             );
             assert!(message.contains(file), "{message}");
+            assert_eq!(
+                message.contains("Recovery:"),
+                hint,
+                "startup refusal guidance mismatch: {message}"
+            );
             for marker in markers {
                 assert!(message.contains(marker), "missing {marker}: {message}");
             }
@@ -1022,11 +1066,12 @@ mod tests {
                 &dir,
                 "wal-00000000000000000001.log",
                 &["offset 4096", "sequence 0", item],
+                true,
             )
             .await;
             fs::remove_dir_all(dir).unwrap();
         }
-        for case in ["missing-middle", "rotated-header"] {
+        for (case, hint) in [("missing-middle", false), ("rotated-header", true)] {
             let dir = tempfile::Builder::new()
                 .prefix(&format!("p3-corrupt-{case}-"))
                 .tempdir()
@@ -1066,9 +1111,56 @@ mod tests {
                 bytes[6] ^= 1;
                 fs::write(&wal, bytes).unwrap();
             }
-            refused(&dir, name, &["offset 0", "sequence"]).await;
+            // Missing segments are open failures and take no hint; a corrupted
+            // header is a startup validation refusal and does.
+            refused(&dir, name, &["offset 0", "sequence"], hint).await;
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn startup_guidance_excludes_initialization_and_open_refusals() {
+        use super::super::local_log::{LocalLog, LocalLogOptions};
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        // Initialization refusal of a foreign directory: no recovery advice.
+        let foreign = tempfile::tempdir().unwrap();
+        fs::write(foreign.path().join("junk"), b"x").unwrap();
+        let error = LocalLog::open(foreign.path(), LocalLogOptions::default())
+            .err()
+            .expect("a nonempty directory without IDENTITY must be refused");
+        let message = error.to_string();
+        assert_eq!(error.code(), afs_error::CONFIG_INVALID);
+        assert!(
+            message.contains("nonempty directory without IDENTITY"),
+            "{message}"
+        );
+        assert!(!message.contains("Recovery:"), "{message}");
+
+        // A non-segment entry is refused before decoding. The message still
+        // carries the log prefix but must not suggest restoring a backup.
+        let io = tempfile::tempdir().unwrap();
+        let log = LocalLog::open(io.path(), LocalLogOptions::default()).unwrap();
+        log.append_and_sync(LogTip::EMPTY.at(log.term()), test_records(1))
+            .await
+            .unwrap();
+        drop(log);
+        let wal = fs::read_dir(io.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .find(|name| name.to_string_lossy().starts_with("wal-"))
+            .expect("active segment");
+        let path = io.path().join(&wal);
+        fs::remove_file(&path).unwrap();
+        symlink("/dev/null", &path).unwrap();
+        let error = LocalLog::open(io.path(), LocalLogOptions::default())
+            .err()
+            .expect("a symlinked segment must be refused");
+        let message = error.to_string();
+        // p3's missing-middle case covers the wrapped ENOENT refusal.
+        assert!(message.contains("not a regular file"), "{message}");
+        assert!(!message.contains("Recovery:"), "{message}");
     }
 
     #[test]

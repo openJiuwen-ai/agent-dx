@@ -283,6 +283,7 @@ pub struct OwnerHixlService {
 #[derive(Default)]
 struct HomeTransfers {
     registry: Mutex<Registry>,
+    disconnect: tokio::sync::watch::Sender<bool>,
     preparing: AtomicUsize,
     writes_changed: Condvar,
 }
@@ -480,11 +481,15 @@ impl OwnerHixlService {
             let pending = tokio::task::spawn_blocking(move || {
                 let mut registry = service.lock_registry()?;
                 registry.draining = true;
-                let pending = registry.active_slot_count() != 0
+                let busy = registry.active_slot_count() != 0
                     || service.transfers.preparing.load(Ordering::Acquire) != 0;
+                if !busy && !*service.transfers.disconnect.borrow() {
+                    service.transfers.disconnect.send_replace(true);
+                }
+                let pending = busy || !registry.inbound.is_empty();
                 if pending && Instant::now() >= deadline {
                     let message = match service.quarantine_pending(&mut registry, true) {
-                        Ok(()) => "OwnerFs HIXL drain deadline exceeded; pending slots retained".into(),
+                        Ok(()) => format!("OwnerFs HIXL drain deadline exceeded; pending slots retained; {} unconfirmed native links", registry.inbound.len()),
                         Err(error) => format!("OwnerFs HIXL drain deadline exceeded; runtime quarantine failed: {error}"),
                     };
                     return Err(coded_status(
@@ -504,6 +509,60 @@ impl OwnerHixlService {
             )
             .await;
         }
+    }
+
+    pub(super) async fn control_link(
+        &self,
+        peer: String,
+        request: afs_protocol::node_data::OwnerHixlLinkRequest,
+    ) -> Result<Response<afs_protocol::node_data::OwnerHixlLinkReply>, Status> {
+        use afs_protocol::node_data::{OwnerHixlLinkReply, owner_hixl_link_request::Action};
+        let mut drain = self.transfers.disconnect.subscribe();
+        let action = request.action();
+        let id = request.session_id;
+        let identity = (
+            peer,
+            request.home_session_id,
+            request.lane_id,
+            request.engine_generation,
+        );
+        {
+            let mut registry = self.lock_registry()?;
+            match action {
+                Action::Pin => {
+                    let session = registry.admitting_session(id, &identity.0)?;
+                    let index = usize::try_from(request.lane_id).map_err(|_| unavailable())?;
+                    let lane = session.lanes.get(index).ok_or_else(unavailable)?;
+                    if lane.transport != afs_transport::hixl::ReadTransport::UbCtp
+                        || lane.generation != request.engine_generation
+                        || session.home_session_id != identity.1
+                        || session.link_issued
+                    {
+                        return Err(Status::failed_precondition("invalid UB CTP link grant"));
+                    }
+                    session.link_issued = true;
+                    if registry.inbound.len() >= MAX_OWNER_HIXL_SESSIONS * 16 {
+                        return Err(Status::resource_exhausted("UB CTP link limit reached"));
+                    }
+                    registry.inbound.insert(id, identity);
+                }
+                Action::Watch | Action::Disconnected => {
+                    if registry.inbound.get(&id) != Some(&identity) {
+                        return Err(Status::permission_denied("UB CTP link identity mismatch"));
+                    }
+                    if action == Action::Disconnected {
+                        registry.inbound.remove(&id);
+                        afs_logging::info!("ownerfs.hixl_inbound_released"; "lane" => request.lane_id, "peer" => identity.0.as_str());
+                    }
+                }
+                Action::Unspecified => return Err(Status::invalid_argument("missing link action")),
+            }
+        }
+        if action == Action::Watch && !*drain.borrow() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), drain.changed()).await;
+        }
+        let disconnect = *drain.borrow();
+        Ok(Response::new(OwnerHixlLinkReply { disconnect }))
     }
 
     pub async fn negotiate(
@@ -712,6 +771,7 @@ impl OwnerHixlService {
                 peer: peer.to_owned(),
                 home_session_id: access.home_session_id.clone(),
                 lanes: self.provider.lane_infos(),
+                link_issued: false,
                 closed: false,
                 last_used: Instant::now(),
                 reads: HashMap::new(),
@@ -1843,6 +1903,9 @@ pub(crate) use super::hixl::unsupported_status;
 
 #[derive(Default)]
 struct Registry {
+    // Native mappings survive Close, session rotation, and idle expiry. Only the
+    // authenticated reader that owns this link can acknowledge its Disconnect.
+    inbound: HashMap<u64, (String, String, u32, u64)>,
     next_session: u64,
     sessions: HashMap<u64, Session>,
     admission_frozen: bool,
@@ -1975,6 +2038,7 @@ struct PreparingReadId {
 }
 
 struct Session {
+    link_issued: bool,
     peer: String,
     home_session_id: String,
     lanes: Vec<EngineInfo>,

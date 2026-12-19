@@ -96,19 +96,10 @@ fn operation_unknown(env: &StoredEnvironment) -> bool {
 impl SummaryView {
     fn apply(&mut self, env: &StoredEnvironment, add: bool) {
         let view = self;
-        let name = if env.invalidated {
-            "Invalidated".into()
-        } else if env.recovery.as_ref().is_some_and(|r| r.pending) {
-            "Recovering".into()
-        } else {
-            env.result
-                .as_ref()
-                .map_or("Reserved".into(), |r| format!("{:?}", r.state))
-        };
         let key = (
             env.assignment.shard_id,
             env.assignment.node_id.clone(),
-            name,
+            env.metric_state(),
         );
         if add {
             *view.summary.states.entry(key).or_default() += 1;

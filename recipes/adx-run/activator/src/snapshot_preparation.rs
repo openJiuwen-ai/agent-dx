@@ -136,12 +136,8 @@ impl Activator {
     pub async fn reconcile_snapshot_preparations(&self) -> Result<()> {
         let mut cursor = None;
         loop {
-            let jobs = self.state.preparation_jobs(cursor.as_deref()).await?;
-            if jobs.is_empty() {
-                return Ok(());
-            }
-            for (key, job) in jobs {
-                cursor = Some(key);
+            let (jobs, next) = self.state.preparation_jobs(cursor.as_deref()).await?;
+            for job in jobs {
                 match tokio::time::timeout(PREPARATION_ATTEMPT_CAP, self.prepare_golden(&job)).await
                 {
                     Ok(Ok(())) => {}
@@ -153,6 +149,10 @@ impl Activator {
                         template = %job.template, version = %job.version, "Golden preparation attempt timed out"),
                 }
             }
+            let Some(next) = next else {
+                return Ok(());
+            };
+            cursor = Some(next);
         }
     }
 
@@ -355,6 +355,8 @@ mod tests {
                 tenant: request.tenant.clone(),
                 phase: EnvironmentPhase::Running,
                 ready: true,
+                assignment_generation: None,
+                creation_generation: None,
                 runtime_id: None,
                 message: None,
             })

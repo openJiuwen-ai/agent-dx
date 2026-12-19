@@ -1,8 +1,12 @@
 # adx-run：按需运行 Agent
 
+**存量库升级** 首次切换到分片索引前，结束所有 Alias 灰度，停写并[运行索引重建 Job](deploy/helm/README.md#存量-binding-索引升级)。空库直接启动。
+
 `adx-run` 是 Agent DX 的可选 Agent 能力。你可以用模板定义 Agent 的镜像、资源和服务端口，为用户分配稳定的绑定，并在首次访问时启动运行环境。业务服务可以通过 HTTP、WebSocket 或 SSH 接入。
 
 ## 快速开始
+
+以下步骤使用无 TLS、单租户模式。需要多租户鉴权或 TLS 时，请先选择相应的部署方式。[选择部署方式](deploy/quickstart.md#选择部署方式)
 
 1. 部署执行平台，准备能调度工作负载的节点。[Core Helm 快速部署](../../docs/deployment/helm-quickstart.md)
 2. 在同一命名空间安装 `adx-run`，并将入口转发到本机。[安装 adx-run](deploy/quickstart.md#安装-adx-run)
@@ -15,7 +19,7 @@
 | 概念 | 用途 |
 | --- | --- |
 | 模板（`Template`） | 定义 Agent 的镜像、资源、服务端口和运行策略。发布后的模板版本不可变。 |
-| 别名（`Alias`） | 给一组模板版本提供固定名称，按权重分配绑定，便于灰度升级。 |
+| 别名（`Alias`） | 给一组模板版本提供固定名称，按 [Binding ID 规则与权重](reference.md#别名目标态与灰度升级)灰度升级。 |
 | 绑定（`AgentBinding`） | 保存业务实例的逻辑身份及其当前使用的模板版本和 Environment。业务网关可以为每个账号分配一个绑定。 |
 | 运行环境（`Environment`） | 由 Agent DX 平台负责调度、执行、暂停和恢复。首次访问启动环境后，后续请求沿同一绑定访问。 |
 
@@ -25,13 +29,15 @@
 2. `adx-activator` 解析实际模板版本和服务端口，为该身份创建或复用绑定，并通过 Environment API 申请运行环境。
 3. 环境就绪后，入口把请求转发给镜像中的业务服务。再次访问时沿用同一模板目标和绑定 ID。
 
+共享服务模板可通过别名启用实例池。Run Ingress 在显式配置的 Session 存储中为 HTTP、SSE 和 WebSocket 转发预留并结算名额。Activator 从 Redis 恢复池状态，按池汇集新会话需求，隔离失效成员并补足可服务容量。Environment 生命周期由 Core 管理。共享会话由 `X-ADX-Session` 请求头指定。仅带业务查询参数 `sessionId` 的请求沿用普通 AgentBinding 路径。[共享别名的 Session 请求](reference.md#共享别名的-session-请求)
+
 ## 接入与部署资料
 
 | 要了解的内容 | 文档 |
 | --- | --- |
 | 认证、模板和绑定管理、HTTP、WebSocket 与 SSH 接入 | [接口与配置参考](reference.md) |
 | 镜像入口、Golden Snapshot、挂载、受管卷和自动暂停 | [模板与运行环境配置](reference.md#镜像启动与-environment-配置) |
-| 进程拓扑、服务间连接和 Helm 部署 | [部署说明](deploy/README.md)、[Helm 配置](deploy/helm/README.md) |
+| Helm 安装、多租户与 TLS | [部署说明](deploy/README.md#helm-部署)、[多租户部署](deploy/README.md#多租户部署)、[TLS 部署](deploy/README.md#tls-部署) |
 | 使用 `adx` 发布模板、发送 HTTP 请求和打开 SSH 终端 | [命令行用法](cli/README.md) |
 | 激活缓存、实例发现和别名收敛 | [Activator](activator/README.md)、[状态存储](crates/store/README.md) |
 | 构建与验证 | [构建步骤](deploy/README.md#构建与打包)、[验证命令](reference.md#验证) |

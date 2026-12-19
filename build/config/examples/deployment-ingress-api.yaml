@@ -26,8 +26,7 @@ services:
       loopback_http: true
       workspace_affinity:
         root: /home/agentos/users
-        endpoints:
-          - http://127.0.0.1:18889
+        # Default: local port 18889 using the API server internal security mode.
         timeout_seconds: 3
         on_error: fail_open
   - id: ingress

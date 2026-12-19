@@ -20,6 +20,16 @@ pub(super) fn decode_template(raw: &str) -> Result<SnapshotTemplate> {
     Ok(template)
 }
 
+pub(super) fn idle_template(template: &SnapshotTemplate) -> bool {
+    !template.deleted
+        && !template.is_agent_managed()
+        && !template.preparation.cleanup_pending
+        && matches!(
+            template.preparation.state,
+            PreparationState::Registered | PreparationState::Ready | PreparationState::Failed
+        )
+}
+
 fn name_field(tenant: &str, name: &str) -> Result<String> {
     encode(&(tenant, name))
 }
@@ -132,7 +142,7 @@ impl Session {
         };
         let mut command = redis::cmd("EVAL");
         command
-            .arg(
+            .arg(maintenance::script(
                 r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return -1 end
             local old=redis.call('HGET',KEYS[2],ARGV[2]) or ''
@@ -144,11 +154,11 @@ impl Session {
                     local now=redis.call('TIME')
                     if tonumber(now[1])*1000+math.floor(tonumber(now[2])/1000) >= tonumber(ARGV[12]) then return 3 end
                 end
-                if ARGV[13] ~= '' and redis.call('HEXISTS',KEYS[4],ARGV[13]) == 1 then return 3 end
+                if ARGV[13] ~= '' and (redis.call('HEXISTS',KEYS[4],ARGV[13]) == 1 or redis.call('EXISTS',KEYS[5]) == 1) then return 3 end
                 if redis.call('HLEN',KEYS[2]) >= tonumber(ARGV[8]) then return 2 end
             end
             if ARGV[9] ~= '' and (redis.call('HGET',KEYS[4],ARGV[9]) or '') ~= ARGV[10] then return 0 end
-            redis.call('HSET',KEYS[2],ARGV[2],ARGV[4])
+            maintenance_put(KEYS[2],ARGV[2],ARGV[4],ARGV[14]=='1')
             if ARGV[9] ~= '' then redis.call('HSET',KEYS[4],ARGV[9],ARGV[11]) end
             if ARGV[7] == 'active' then
                 redis.call('HSET',KEYS[3],ARGV[5],ARGV[2])
@@ -157,12 +167,13 @@ impl Session {
             end
             return 1
         "#,
-            )
-            .arg(4)
+            ))
+            .arg(5)
             .arg(&self.store.key)
             .arg(self.snapshot_templates_key())
             .arg(self.snapshot_template_names_key())
             .arg(self.snapshots_key())
+            .arg(self.snapshot_tombstone_key(capture.as_deref().unwrap_or("")))
             .arg(self.epoch.to_string())
             .arg(&next.id)
             .arg(old.unwrap_or(""))
@@ -175,7 +186,8 @@ impl Session {
             .arg(binding.as_ref().map_or("", |(raw, _)| raw.as_str()))
             .arg(binding.as_ref().map(|(_, snapshot)| encode(snapshot)).transpose()?.unwrap_or_default())
             .arg(next.registration_deadline_unix_ms.map(|value|value.to_string()).unwrap_or_default())
-            .arg(capture.as_deref().unwrap_or(""));
+            .arg(capture.as_deref().unwrap_or(""))
+            .arg(u8::from(idle_template(next)));
         if let Some(write) = &mut inventory_write {
             write.begin_write();
         }
@@ -185,7 +197,10 @@ impl Session {
                 let snapshot = binding.map(|(_, snapshot)| snapshot);
                 write
                     .finish(*applied == 1, |inventory| {
-                        snapshot.and_then(|snapshot| inventory.put_snapshot(snapshot))
+                        // Binding changes only the template ID and revision.
+                        snapshot.and_then(|snapshot| {
+                            inventory.replace_snapshot(snapshot, Default::default())
+                        })
                     })
                     .await;
             }
@@ -496,23 +511,8 @@ impl Session {
         if !template.deleted && template.is_agent_managed() && !template.preparation.cleanup_pending
         {
             let retired = match template.preparation.state {
-                PreparationState::Ready => {
-                    let id = template
-                        .preparation
-                        .snapshot_id
-                        .as_deref()
-                        .ok_or(Error::Conflict)?;
-                    match self.get_snapshot(id).await {
-                        Ok(snapshot) => {
-                            snapshot.state == adx_core::snapshots::SnapshotState::Deleted
-                                && snapshot.preparation_template_id.as_deref()
-                                    == Some(template.id.as_str())
-                                && snapshot.template.tenant_id == template.tenant_id
-                        }
-                        Err(Error::NotFound) => false,
-                        Err(error) => return Err(error),
-                    }
-                }
+                // Ready Agent templates are marked in the snapshot retirement
+                // transaction, including conversion of old Deleted records.
                 PreparationState::Failed => template
                     .registration_deadline_unix_ms
                     .is_some_and(|deadline| now >= deadline),
@@ -562,17 +562,17 @@ impl Session {
             }
             let mut command = redis::cmd("EVAL");
             command
-                .arg(
+                .arg(maintenance::script(
                     r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return -1 end
                 if (redis.call('HGET',KEYS[2],ARGV[2]) or '') ~= ARGV[3] then return 0 end
-                redis.call('HDEL',KEYS[2],ARGV[2])
+                maintenance_remove(KEYS[2],ARGV[2])
                 if redis.call('HGET',KEYS[3],ARGV[4]) == ARGV[2] then
                     redis.call('HDEL',KEYS[3],ARGV[4])
                 end
                 return 1
             "#,
-                )
+                ))
                 .arg(3)
                 .arg(&self.store.key)
                 .arg(self.snapshot_templates_key())

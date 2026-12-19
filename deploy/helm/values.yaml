@@ -1,6 +1,14 @@
 # Supply the Control and Node images, the matching EROFS payload, and the SFS server for your environment.
 deployment_component: all
 
+# Direct loopback HTTP listener for the external autoscaler and node rollout.
+coordinator:
+  autoscaling_listen: 127.0.0.1:19092
+  # Opt in only when monitoring readers may see Environment labels.
+  metrics:
+    export_environment_labels: false
+    environment_labels_max_bytes: 512
+
 kubernetes_scheduling:
   node_names: []
 
@@ -63,10 +71,15 @@ auth:
   unauthenticated_tenant: ''
 
 node:
+  mode: embedded
+  update_strategy: RollingUpdate
+  artifacts: {}
   shutdown_mode: preserve
   max_sandboxes: 4
   sandbox_rootfs_size: 1G
   filestore_size: 8G
+  # Omit to use the sandboxd default (30m). Set "0s" to disable time-based OCI cache eviction.
+  # oci_zero_ref_ttl: "2h"
   data_storage: emptyDir
   pvc_size: 16Gi
   dns_options:

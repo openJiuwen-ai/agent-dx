@@ -16,6 +16,7 @@ dependencies = [
  "adx-agent-store",
  "adx-core",
  "adx-error",
+ "adx-observability",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -116,6 +117,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+ "tracing",
  "uuid",
 ]
 
@@ -139,7 +141,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "lru-slab",
  "percent-encoding",
  "prost 0.13.5",
  "reqwest 0.13.5",
@@ -921,6 +922,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "libc",
+ "lru-slab",
  "mime_guess",
  "percent-encoding",
  "prost 0.13.5",

@@ -625,6 +625,7 @@ impl Rig {
             channel(&source.report.node_address, Principal::ApiServer).await,
         );
         node.pause_environment(pb::PauseEnvironmentRequest {
+            disconnect_streams_after_seconds: None,
             assignment: record.assignment,
             caller: caller(),
             operation_id: "pause-original".into(),
@@ -2862,7 +2863,12 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         volumes::{AccessMode, StorageDomain, VolumeRef, VolumeSource, VolumeSpec},
     };
     let redis = common::Redis::new().await;
-    let session = redis.store().await.begin(1).await.unwrap();
+    let proxy = redis_proxy::Proxy::new(&redis.url).await;
+    let store =
+        adx_coordinator::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(2))
+            .await
+            .unwrap();
+    let session = store.begin(1).await.unwrap();
     let directory = tempfile::tempdir().unwrap();
     let relative = directory
         .path()
@@ -2964,6 +2970,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
     );
     let paused = node
         .pause_environment(pb::PauseEnvironmentRequest {
+            disconnect_streams_after_seconds: None,
             node_session_id: String::new(),
             assignment: created.assignment,
             caller: caller(),
@@ -2997,6 +3004,9 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         .into_inner()
         .record
         .unwrap();
+    // The volume lookup for sleep follows the initial resume admission reads.
+    // Start observing retries only once Redis has answered that lookup.
+    proxy.hold_matching_response(br#"["environment:sleep"]"#);
     let mut waking_client = client.clone();
     let mut waking = tokio::spawn(async move {
         waking_client
@@ -3009,10 +3019,25 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
             })
             .await
     });
+    tokio::time::timeout(Duration::from_secs(5), proxy.gate.reached.notified())
+        .await
+        .expect("resume must reach the volume lookup");
+    proxy.gate.commands.lock().unwrap().clear();
+    proxy.release();
     assert!(
         tokio::time::timeout(Duration::from_millis(100), &mut waking)
             .await
             .is_err()
+    );
+    assert!(
+        !proxy
+            .gate
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| command.as_slice() == b"HMGET"),
+        "volume wait reread Redis"
     );
     let waiting = session.get("sleep").await.unwrap();
     assert!(!waiting.resume.as_ref().unwrap().local_rejected);
@@ -3212,4 +3237,50 @@ async fn background_recovery_keeps_the_durable_resume_duration_after_restart() {
         "b"
     );
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn expired_dormant_pending_resume_after_node_failure() {
+    let mut rig = Rig::with_ttl(Duration::from_secs(2), 2).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pending = rig.session.request_resume("sleep", now).await.unwrap();
+    assert!(pending.resume.is_some());
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    rig.restart_coordinator(false).await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let old = rig.session.get("sleep").await.unwrap();
+    assert!(old.invalidated && old.resume.is_some());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(old
+        .result
+        .as_ref()
+        .unwrap()
+        .checkpoint
+        .as_ref()
+        .unwrap()
+        .expired(now));
+    let retry = rig.session.request_resume("sleep", now).await.unwrap_err();
+    let mut resumed = 0;
+    let mut expired = 0;
+    for _ in 0..6 {
+        resumed += rig.rpc.resume_pending().await.unwrap();
+        expired += rig.rpc.expire_dormant().await.unwrap();
+        if expired > 0 {
+            break;
+        }
+    }
+    let remains = rig.session.get("sleep").await.is_ok();
+    println!("maintenance_expired_resume invalidated=true pending=true foreground={retry:?} resumed={resumed} retired={expired} retained={remains}");
+    assert_eq!(expired, 1);
+    assert!(!remains);
 }

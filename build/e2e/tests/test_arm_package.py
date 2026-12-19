@@ -65,7 +65,8 @@ class ArmPackageTests(unittest.TestCase):
         publisher = steps["publish-arm64"]
         self.assertEqual(publisher["depends_on"], "platform-build-arm64")
         self.assertEqual(publisher["agents"]["arch"], "amd64")
-        self.assertIn("out/buildkite/arm64/obs/*", publisher["artifact_paths"])
+        self.assertIn("out/buildkite/arm64/obs/*.json", publisher["artifact_paths"])
+        self.assertNotIn("out/buildkite/arm64/obs/*", publisher["artifact_paths"])
         publish = (ROOT / ".buildkite/publish-arm-package.sh").read_text()
         self.assertIn("--step platform-build-arm64", publish)
         self.assertIn("ADX_BUILD_ARCH=arm64", publish)

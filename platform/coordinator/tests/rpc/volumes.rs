@@ -141,10 +141,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
         .delete_snapshot(&snapshot.id, "tenant")
         .await
         .unwrap();
-    session
-        .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-        .await
-        .unwrap();
+    session.finish_snapshot_deletion(&deleting).await.unwrap();
     api.delete_volume(query).await.unwrap();
     assert!(session.list_volumes("tenant").await.unwrap().is_empty());
     task.abort();

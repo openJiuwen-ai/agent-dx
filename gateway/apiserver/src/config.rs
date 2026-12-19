@@ -31,6 +31,9 @@ pub enum IngressMode {
     Embedded,
     Standalone,
 }
+const fn default_true() -> bool {
+    true
+}
 fn workspace_affinity_timeout() -> u64 {
     3
 }
@@ -48,6 +51,8 @@ pub enum WorkspaceAffinityErrorPolicy {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceAffinity {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Directory prefix that contains one child directory per Workspace owner.
     pub root: PathBuf,
     /// Workspace directory endpoints, tried in order. Empty selects the local node.
@@ -222,8 +227,17 @@ impl Config {
             if affinity.timeout_seconds == 0 {
                 return Err("Workspace affinity requires a positive timeout".into());
             }
+            let mut https = None;
             for endpoint in &affinity.endpoints {
                 let url = url::Url::parse(endpoint)?;
+                let secure = url.scheme() == "https";
+                if affinity.enabled
+                    && https
+                        .replace(secure)
+                        .is_some_and(|previous| previous != secure)
+                {
+                    return Err("Workspace endpoints must use the same scheme".into());
+                }
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host().is_none()
                     || !url.username().is_empty()

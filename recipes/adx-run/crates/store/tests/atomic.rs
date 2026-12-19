@@ -174,33 +174,7 @@ fn writes_require_unique_checks_and_fresh_revisions() {
 
 #[tokio::test]
 #[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable real Redis"]
-async fn conflicting_schema_marker_is_preserved() {
-    let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
-    let ns = format!("tagged-{}", uuid::Uuid::new_v4());
-    let client = redis::Client::open(url.clone()).unwrap();
-    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
-    let key = format!("adx:v2:{ns}:schema");
-    redis::cmd("SET")
-        .arg(&key)
-        .arg("unrelated-state-format")
-        .query_async::<()>(&mut connection)
-        .await
-        .unwrap();
-    assert!(matches!(
-        RedisRepository::connect(&url, &ns, std::time::Duration::from_secs(3)).await,
-        Err(Error::Invalid(_))
-    ));
-    let preserved: String = redis::cmd("GET")
-        .arg(key)
-        .query_async(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(preserved, "unrelated-state-format");
-}
-
-#[tokio::test]
-#[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable real Redis"]
-async fn concurrent_namespace_initialization_preserves_current_state() {
+async fn concurrent_connections_preserve_namespace_data() {
     let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
     let ns = format!("initialize-{}", uuid::Uuid::new_v4());
     let client = redis::Client::open(url.clone()).unwrap();
@@ -224,10 +198,4 @@ async fn concurrent_namespace_initialization_preserves_current_state() {
         .await
         .unwrap();
     assert_eq!(value, "preserved");
-    let marker: String = redis::cmd("GET")
-        .arg(format!("adx:v2:{ns}:schema"))
-        .query_async(&mut connection)
-        .await
-        .unwrap();
-    assert_eq!(marker, "binding-numbered-versions-v3");
 }

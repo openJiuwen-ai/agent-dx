@@ -47,6 +47,7 @@ async fn request(ingress: Arc<Ingress>, headers: &str) -> String {
     send_request(ingress, &format!("POST /direct/environment/invoke HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\nX-ADX-Request-ID: stable-request\r\n{headers}\r\n{{}}")).await
 }
 
+#[cfg(feature = "mock-e2e")]
 async fn download_request(ingress: Arc<Ingress>, query: &str, headers: &str) -> String {
     send_request(ingress, &format!("GET /direct/environment/download?path=/fixture.bin{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nRange: bytes=5-\r\nX-ADX-Request-ID: stable-request\r\n{headers}\r\n")).await
 }
@@ -72,6 +73,89 @@ async fn send_request(ingress: Arc<Ingress>, request: &str) -> String {
     read.expect("Ingress must return within the processing deadline")
         .unwrap();
     String::from_utf8(bytes).unwrap()
+}
+
+#[tokio::test]
+async fn disconnected_http_client_settles_after_upstream_closes() {
+    for (streaming, disconnect) in [(false, true), (true, true), (false, false)] {
+        let (frontend, mut client) = tokio::io::duplex(4096);
+        let (backend, mut peer) = tokio::io::duplex(4096);
+        let backend = std::sync::Mutex::new(Some(backend));
+        let (_cancel, cancelled) =
+            watch::channel(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        let (finish, completed) = tokio::sync::oneshot::channel();
+        let finish = std::sync::Mutex::new(Some(finish));
+        let service = service_fn(move |request| {
+            let backend = backend.lock().unwrap().take().unwrap();
+            let finish = finish.lock().unwrap().take().unwrap();
+            let observer = ForwardObserver::new(cancelled.clone(), move |end| {
+                let _ = finish.send(end);
+            });
+            async move {
+                let response = proxy_http_observed(
+                    request,
+                    backend,
+                    "test",
+                    None,
+                    Arc::new(FrontendWork::default()),
+                    Some(observer),
+                    || true,
+                )
+                .await;
+                if !disconnect {
+                    assert_eq!(
+                        response.extensions().get::<ForwardEnd>(),
+                        Some(&ForwardEnd::Uncertain)
+                    );
+                }
+                Ok::<_, Infallible>(response)
+            }
+        });
+        let server = tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(frontend), service)
+                .await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            async fn read_through(stream: &mut tokio::io::DuplexStream, end: &[u8]) {
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(end) {
+                    bytes.push(stream.read_u8().await.unwrap());
+                }
+            }
+            client
+                .write_all(b"GET /chat HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            read_through(&mut peer, b"\r\n\r\n").await;
+            if streaming {
+                peer.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                )
+                .await
+                .unwrap();
+                read_through(&mut client, b"hello\r\n").await;
+            }
+            if disconnect {
+                drop(client);
+                assert_eq!(completed.await.unwrap(), ForwardEnd::DownstreamClosed);
+                let mut byte = [0u8; 1];
+                assert_eq!(
+                    futures_util::FutureExt::now_or_never(peer.read(&mut byte))
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+            } else {
+                drop(peer);
+                assert_eq!(completed.await.unwrap(), ForwardEnd::Uncertain);
+                drop(client);
+            }
+            server.await.unwrap();
+        })
+        .await
+        .expect("disconnect did not settle");
+    }
 }
 
 #[cfg(feature = "mock-e2e")]
@@ -189,6 +273,9 @@ async fn running_backend(
 }
 
 #[cfg(feature = "mock-e2e")]
+const DISCONNECT_AFTER_POST: u8 = 10;
+
+#[cfg(feature = "mock-e2e")]
 async fn running_backend_with_connect_timeout(
     mode: u8,
     connect_timeout: std::time::Duration,
@@ -238,6 +325,18 @@ async fn running_backend_with_connect_timeout(
             assert_eq!(&body, b"{}");
         }
         executions.fetch_add(1, Ordering::SeqCst);
+        if mode == DISCONNECT_AFTER_POST {
+            // Lose the response after consuming the POST body. Leave the listener
+            // alive long enough to detect an unsafe second business attempt.
+            drop(stream);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(300), backend.accept())
+                    .await
+                    .is_err(),
+                "Ingress replayed a POST after its body was consumed"
+            );
+            return;
+        }
         if mode == 1 {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
@@ -260,8 +359,6 @@ async fn running_backend_with_connect_timeout(
                 body.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();
-            return;
-        } else if mode == 10 {
             return;
         }
         if (3..=5).contains(&mode) {
@@ -392,7 +489,7 @@ async fn relay_connect_timeout_proves_only_native_direct_invoke_was_not_forwarde
 #[cfg(feature = "mock-e2e")]
 #[tokio::test]
 async fn direct_invoke_never_attests_a_guest_504_or_a_disconnect_after_forwarding() {
-    for (mode, status) in [(9, "HTTP/1.1 504"), (10, "HTTP/1.1 502")] {
+    for (mode, status) in [(9, "HTTP/1.1 504"), (DISCONNECT_AFTER_POST, "HTTP/1.1 502")] {
         let (ingress, tasks, count) = running_backend(mode).await;
         let response = request(ingress, "").await;
         assert!(response.starts_with(status), "{response}");
@@ -414,6 +511,20 @@ async fn processing_timeout_after_forwarding_is_never_reported_as_resuming() {
     assert!(response.contains("\"retry\":\"never\""), "{response}");
     assert!(!response.contains("ENV_RESUMING"), "{response}");
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[cfg(feature = "mock-e2e")]
+#[tokio::test]
+async fn lost_post_response_after_connect_admission_is_never_replayed() {
+    let (ingress, mut tasks, count) = running_backend(DISCONNECT_AFTER_POST).await;
+    let response = request(ingress, "").await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let backend = tasks.remove(0);
+    backend.await.unwrap();
     for task in tasks {
         task.abort();
     }

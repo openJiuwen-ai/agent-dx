@@ -11,6 +11,7 @@
 
 mod batch;
 mod lane_sessions;
+mod links;
 use lane_sessions::LaneSessions;
 
 mod read_session;
@@ -102,7 +103,7 @@ enum LeaseUse<'a> {
 /// Process-wide reader state: lane sessions by Home, engine bindings and window budget.
 pub struct OwnerHixlReader {
     // Most nodes never see an indeterminate write; keep their read hot path lock-free here.
-    uncertain_files: std::sync::OnceLock<StdMutex<UncertainFiles>>,
+    pub(super) uncertain_files: Arc<UncertainWrites>,
     native: Arc<dyn TransferRuntime>,
     node_id: String,
     policy: OwnerHixlPolicy,
@@ -112,6 +113,7 @@ pub struct OwnerHixlReader {
     /// Homes with a background warm in flight; a second warm of one is skipped.
     warming: StdMutex<HashSet<String>>,
     engines: StdMutex<HashMap<SocketAddr, (String, u64)>>,
+    links: links::Outbound,
     next_read: AtomicU64,
     release_park: Duration,
     metrics: Option<HixlMetrics>,
@@ -123,22 +125,50 @@ pub struct OwnerHixlReader {
 const MAX_UNCERTAIN_FILES: usize = 4096;
 
 #[derive(Default)]
+pub(super) struct UncertainWrites(std::sync::OnceLock<StdMutex<UncertainFiles>>);
+
+impl UncertainWrites {
+    pub(super) fn contains(&self, home: &str, session: &str, identity: &[u8]) -> bool {
+        self.0.get().is_some_and(|files| {
+            files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(home, session, identity)
+        })
+    }
+
+    pub(super) fn mark(&self, file: &super::RemoteFile) {
+        self.0
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark(
+                &file.owner_node_id,
+                &file.owner_session_id,
+                &file.identity.0,
+            );
+    }
+}
+
+#[derive(Default)]
 struct UncertainFiles {
-    by_home: HashMap<String, HashSet<Vec<u8>>>,
+    by_home: HashMap<String, HashMap<String, HashSet<Vec<u8>>>>,
     count: usize,
     all: bool,
 }
 
 impl UncertainFiles {
-    fn mark(&mut self, home: &str, identity: &[u8]) {
-        if self.all {
-            return;
-        }
-        if self
-            .by_home
-            .get(home)
-            .is_some_and(|ids| ids.contains(identity))
-        {
+    fn contains(&self, home: &str, session: &str, identity: &[u8]) -> bool {
+        self.all
+            || self
+                .by_home
+                .get(home)
+                .and_then(|sessions| sessions.get(session))
+                .is_some_and(|ids| ids.contains(identity))
+    }
+
+    fn mark(&mut self, home: &str, session: &str, identity: &[u8]) {
+        if self.contains(home, session, identity) {
             return;
         }
         if self.count == MAX_UNCERTAIN_FILES || identity.is_empty() {
@@ -147,6 +177,8 @@ impl UncertainFiles {
         } else {
             self.by_home
                 .entry(home.to_owned())
+                .or_default()
+                .entry(session.to_owned())
                 .or_default()
                 .insert(identity.to_vec());
             self.count += 1;
@@ -197,6 +229,7 @@ impl OwnerHixlReader {
             homes: StdMutex::new(HashMap::new()),
             warming: StdMutex::new(HashSet::new()),
             engines: StdMutex::new(HashMap::new()),
+            links: links::Outbound::default(),
             next_read: AtomicU64::new(1),
             release_park: RELEASE_PARK,
             metrics: None,
@@ -444,7 +477,14 @@ impl OwnerHixlReader {
             retired: AtomicBool::new(false),
         };
         if let Err(error) = self
-            .admit_negotiated(home, &session.reply, access, deadline, lane)
+            .admit_negotiated(
+                home,
+                &session.reply,
+                access,
+                deadline,
+                lane,
+                Some(&session.client),
+            )
             .await
         {
             session.poisoned.store(true, Ordering::Release);
@@ -462,6 +502,7 @@ impl OwnerHixlReader {
         access: &RootAccess,
         deadline: Instant,
         lane: usize,
+        client: Option<&OwnerFilesClient<Channel>>,
     ) -> afs_error::Result<()> {
         self.validate_negotiation(reply, access)?;
         let remote = reply
@@ -478,13 +519,21 @@ impl OwnerHixlReader {
             MAX_OWNER_HIXL_ENGINES,
         )?;
         let started = Instant::now();
-        let connected = connect_lane(
-            self.native.clone(),
-            lane,
-            remote.engine_id.clone(),
-            deadline,
-        )
-        .await;
+        let connected = if self.native.info().transport == afs_transport::hixl::ReadTransport::UbCtp
+        {
+            let client = client.ok_or_else(|| protocol_error("missing UB CTP link control"))?;
+            self.links
+                .connect(self.native.clone(), client.clone(), reply, lane, deadline)
+                .await
+        } else {
+            connect_lane(
+                self.native.clone(),
+                lane,
+                remote.engine_id.clone(),
+                deadline,
+            )
+            .await
+        };
         self.observe(Operation::Connect, started.elapsed(), connected.is_ok());
         connected
     }
@@ -517,7 +566,8 @@ impl OwnerHixlReader {
         let mut endpoints = HashSet::new();
         for (index, lane) in reply.lanes.iter().enumerate() {
             let windows = self.windows_per_lane(index, reply.lanes.len());
-            if !lane_is_valid(lane, index, &mut endpoints)
+            if engine_transport_parameters(&local[index])? != parameters
+                || !lane_is_valid(lane, index, &mut endpoints)
                 || u64::from(lane.export_slots) < windows as u64
             {
                 return Err(protocol_error(

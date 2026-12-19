@@ -26,30 +26,57 @@ pub(super) struct Record {
     pub ip: Option<IpAddr>,
 }
 
+#[derive(Default)]
+struct Records {
+    by_runtime: BTreeMap<String, Record>,
+    by_sandbox: BTreeMap<String, String>,
+    native_cleanup: im::OrdMap<String, String>,
+}
 #[derive(Clone, Default)]
-pub(super) struct State(Arc<Mutex<BTreeMap<String, Record>>>);
+pub(super) struct State(Arc<Mutex<Records>>);
 
 impl State {
     pub async fn get(&self, id: &str) -> Result<Option<Record>> {
-        Ok(self.0.lock().await.get(id).cloned())
+        Ok(self.0.lock().await.by_runtime.get(id).cloned())
     }
     pub async fn insert(&self, record: Record) -> Result<()> {
         let mut records = self.0.lock().await;
-        if records.contains_key(&record.runtime_id)
-            || records.values().any(|r| r.sandbox_id == record.sandbox_id)
+        if records.by_runtime.contains_key(&record.runtime_id)
+            || records.by_sandbox.contains_key(&record.sandbox_id)
         {
             return Err(Error::Conflict);
         }
-        records.insert(record.runtime_id.clone(), record);
+        records
+            .by_sandbox
+            .insert(record.sandbox_id.clone(), record.runtime_id.clone());
+        records.by_runtime.insert(record.runtime_id.clone(), record);
         Ok(())
     }
+    // Runtime and sandbox identities remain immutable; updates change lifecycle fields.
     pub async fn update(&self, id: &str, change: impl FnOnce(&mut Record)) -> Result<Record> {
         let mut records = self.0.lock().await;
-        let record = records.get_mut(id).ok_or(Error::NotFound)?;
+        let record = records.by_runtime.get_mut(id).ok_or(Error::NotFound)?;
         change(record);
         Ok(record.clone())
     }
+    pub async fn sandbox_owner(&self, id: &str) -> Result<Option<Record>> {
+        let records = self.0.lock().await;
+        Ok(records
+            .by_sandbox
+            .get(id)
+            .and_then(|runtime| records.by_runtime.get(runtime))
+            .cloned())
+    }
+    pub async fn pending_native_cleanup(&self) -> im::OrdMap<String, String> {
+        self.0.lock().await.native_cleanup.clone()
+    }
+    pub async fn begin_native_cleanup(&self, id: String, backend: String) {
+        self.0.lock().await.native_cleanup.insert(id, backend);
+    }
+    pub async fn complete_native_cleanup(&self, id: &str) {
+        self.0.lock().await.native_cleanup.remove(id);
+    }
     pub async fn all(&self) -> Result<BTreeMap<String, Record>> {
-        Ok(self.0.lock().await.clone())
+        Ok(self.0.lock().await.by_runtime.clone())
     }
 }

@@ -103,6 +103,66 @@ async fn dual_lane_fixture() -> (Fixture, Arc<MemoryReader>) {
     dual_lane_fixture_with_park(RELEASE_PARK).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ub_ctp_warm_rejects_mixed_domains_and_drains_both_native_links() {
+    let ub = |id, domain| EngineInfo {
+        transport: afs_transport::hixl::ReadTransport::UbCtp,
+        hccs_domain_id: Some(domain),
+        ..engine(id, 7, SLOT)
+    };
+    for other in [8, 7] {
+        let primary = Arc::new(MemoryExports::with_info(ub(HOME_ENGINE, 7), 8));
+        let secondary = Arc::new(MemoryExports::with_info(ub(SECOND_HOME_ENGINE, other), 8));
+        let first = memory_reader(primary.clone(), ub("127.0.0.1:7940", 7), HOME_ENGINE);
+        let second = memory_reader(
+            secondary.clone(),
+            ub("127.0.0.1:7941", 7),
+            SECOND_HOME_ENGINE,
+        );
+        let f = fixture_with_runtime(
+            lane_policy(),
+            true,
+            MemorySource::new(content(), 3000),
+            (primary.clone(), first.clone()),
+            (
+                Arc::new(MemoryExportLanes { primary, secondary }),
+                Arc::new(MemoryReadLanes([first.clone(), second.clone()])),
+            ),
+            RELEASE_PARK,
+            None,
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let result = f
+            .reader
+            .warm_lanes(
+                "node-a",
+                &f.client.cloned_client().unwrap(),
+                &root_access(&grant()),
+                deadline,
+            )
+            .await;
+        if other == 7 {
+            assert!(result.unwrap());
+        } else {
+            assert!(result.is_err());
+        }
+        f.home.drain_until(deadline).await.unwrap();
+        f.reader.drain_links(deadline).await.unwrap();
+        for lane in [first, second] {
+            assert_eq!(
+                lane.connects.load(Ordering::SeqCst),
+                usize::from(other == 7)
+            );
+            assert_eq!(
+                lane.disconnects.load(Ordering::SeqCst),
+                usize::from(other == 7)
+            );
+            assert_eq!(lane.quarantines.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
 pub(super) async fn dual_lane_fixture_with_park(park: Duration) -> (Fixture, Arc<MemoryReader>) {
     let primary = Arc::new(MemoryExports::new(SLOT, 8));
     let secondary = Arc::new(MemoryExports::new(SLOT, 8));

@@ -84,7 +84,6 @@ async fn all_env_operations_and_bypass_use_same_instance_across_gateways() {
     // A static endpoint list has no discovery step to wait for: the client
     // is ready for admission as soon as it is constructed. Discovery-based
     // clients stay not-ready until the first successful membership read.
-    use adx_agent_api::activator::Control as _;
     assert!(client.ready());
     let other = ActivatorClient::new(
         vec![b.url, a.url],
@@ -230,7 +229,6 @@ async fn discovery_updates_routes_retains_snapshot_on_error_and_accepts_empty_sn
     registry.unregister("b", "b").await.unwrap();
     wait_for(&client, &selected, Some("a")).await;
     // Admission readiness latched with the first successful membership read.
-    use adx_agent_api::activator::Control as _;
     assert!(client.ready());
     // Corrupt only this test's lease index to make refresh fail; cached routing must survive.
     let mut admin = redis::Client::open(url)

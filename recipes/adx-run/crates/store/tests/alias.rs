@@ -20,6 +20,7 @@ async fn fixture() -> (AgentState, Scope, AliasConfig) {
             .unwrap();
     }
     let config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "agent".into(),
         alias: "production".into(),
@@ -183,4 +184,238 @@ async fn creation_cancellation_cas_advances_once_and_backoff_is_bounded() {
         .defer_creation(&saved, candidate, &previous, true, 1000)
         .await
         .is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis"]
+async fn lazy_indexes_share_a_shard_and_follow_final_delete() {
+    use adx_agent_store::RedisRepository;
+    let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
+    let ns = format!("lazy-{}", uuid::Uuid::new_v4());
+    let repo = RedisRepository::connect(&url, &ns, std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
+    let mut redis = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let state = AgentState::new(Arc::new(repo.clone()));
+    let template=serde_json::from_value(serde_json::json!({"name":"agent","version":"1","image":"app:1","isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":512}})).unwrap();
+    state
+        .publish("tenant", &TemplateDraft::from(&template))
+        .await
+        .unwrap();
+    let (_, a, policy) = fixture().await;
+    state.put_alias(&policy, None).await.unwrap();
+    let mut b = a.clone();
+    let bucket = policy.bucket(&a.binding_id);
+    b.binding_id = (0..50000)
+        .map(|i| i.to_string())
+        .find(|id| policy.bucket(id) == (bucket + 250) % 1000)
+        .unwrap();
+    let query = activator::BindingList {
+        tenant: a.tenant.clone(),
+        template: a.template.clone(),
+        template_ref: a.template_ref.clone(),
+        page_size: 10,
+        page_token: None,
+    };
+    assert!(state
+        .list_bindings(&query)
+        .await
+        .unwrap()
+        .bindings
+        .is_empty());
+    let alias_key = encode_key(&[&policy.tenant, &policy.template, &policy.alias]);
+    let bucket_key = format!("adx:v2:{ns}:binding-bucket:{alias_key}:{bucket}");
+    assert!(repo
+        .scan_bucket(&policy, bucket, 0)
+        .await
+        .unwrap()
+        .1
+        .is_empty());
+    assert!(repo
+        .scan_bindings(bucket % alias::SHARDS, None, None)
+        .await
+        .unwrap()
+        .records
+        .is_empty());
+    assert_eq!(repo.verify_indexes().await.unwrap().bindings, 0);
+    // Failure must happen before any record or other index is written.
+    redis::cmd("SET")
+        .arg(&bucket_key)
+        .arg("wrong type")
+        .query_async::<()>(&mut redis)
+        .await
+        .unwrap();
+    assert!(matches!(
+        state.create_binding(a.clone()).await,
+        Err(adx_agent_store::Error::Corrupt(_))
+    ));
+    assert!(state.binding(&a).await.unwrap().is_none());
+    redis::cmd("DEL")
+        .arg(&bucket_key)
+        .query_async::<()>(&mut redis)
+        .await
+        .unwrap();
+    assert_eq!(repo.verify_indexes().await.unwrap().bindings, 0);
+    let count = |kind: &str| {
+        let mut cmd = redis::cmd("KEYS");
+        cmd.arg(format!("adx:v2:{ns}:binding-{kind}:*"));
+        cmd
+    };
+    for (i, (shards, buckets)) in [(0, 0), (1, 1), (1, 2), (1, 1), (0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        match i {
+            1 | 2 => {
+                state
+                    .create_binding(if i == 1 { a.clone() } else { b.clone() })
+                    .await
+                    .unwrap();
+            }
+            3 | 4 => {
+                let deleting = state
+                    .begin_delete(if i == 3 { &a } else { &b })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    state.list_bindings(&query).await.unwrap().bindings.len(),
+                    buckets + 1
+                );
+                if i == 3 {
+                    use adx_agent_store::IndexSet;
+                    assert!(repo.rebuild_indexes(IndexSet::Current).await.is_err());
+                    repo.clear_indexes(IndexSet::Current).await.unwrap();
+                    assert!(repo.verify_indexes().await.is_err());
+                    let stats = repo.rebuild_indexes(IndexSet::Current).await.unwrap();
+                    assert_eq!((stats.bindings, stats.alias_bindings), (2, 2));
+                    assert_eq!(state.binding(&a).await.unwrap().unwrap(), deleting);
+                    redis::cmd("ZADD")
+                        .arg(format!("adx:v2:{ns}:binding-index:7"))
+                        .arg(0)
+                        .arg("orphan")
+                        .query_async::<()>(&mut redis)
+                        .await
+                        .unwrap();
+                    assert!(repo.verify_indexes().await.is_err());
+                    repo.clear_indexes(IndexSet::Shards).await.unwrap();
+                    repo.rebuild_indexes(IndexSet::Shards).await.unwrap();
+                }
+                state.finish_delete(&deleting).await.unwrap();
+            }
+            _ => {}
+        }
+        assert_eq!(
+            state.list_bindings(&query).await.unwrap().bindings.len(),
+            buckets
+        );
+        assert_eq!(
+            count("index")
+                .query_async::<Vec<String>>(&mut redis)
+                .await
+                .unwrap()
+                .len(),
+            shards
+        );
+        assert_eq!(
+            count("bucket")
+                .query_async::<Vec<String>>(&mut redis)
+                .await
+                .unwrap()
+                .len(),
+            buckets
+        );
+    }
+}
+
+#[tokio::test]
+async fn omitted_rules_cannot_silently_clear_a_target() {
+    let (state, scope, mut config) = fixture().await;
+    let (rev, _) = state
+        .alias("tenant", "agent", "production")
+        .await
+        .unwrap()
+        .unwrap();
+    config.versions.push(VersionWeight {
+        version: "2".into(),
+        weight: 0,
+    });
+    config.rules.push(alias::Rule {
+        pattern: "^workspace$".into(),
+        version: "2".into(),
+    });
+    let next = state.put_alias(&config, Some(&rev)).await.unwrap();
+    let (_, previous, _) = state
+        .alias_history("tenant", "agent", "production")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(previous, Some(rev));
+    assert_eq!(
+        state
+            .create_binding(scope.clone())
+            .await
+            .unwrap()
+            .current
+            .version,
+        "2"
+    );
+    config.rules.clear();
+    let mut update = activator::AliasUpdate {
+        config,
+        expected_revision: Some(next.as_str().into()),
+        rules_omitted: true,
+        service_pool: None,
+        operation_id: None,
+    };
+    assert!(state.update_alias(&update).await.is_err());
+    update.rules_omitted = false;
+    state.update_alias(&update).await.unwrap();
+    assert_eq!(state.selected_version(&scope).await.unwrap(), "1");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis"]
+async fn dangling_member_is_corrupt_and_does_not_disappear_from_a_page() {
+    let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
+    let ns = format!("orphan-{}", uuid::Uuid::new_v4());
+    let repo =
+        adx_agent_store::RedisRepository::connect(&url, &ns, std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+    let mut db = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    redis::cmd("ZADD")
+        .arg(format!("adx:v2:{ns}:binding-index:0"))
+        .arg(0)
+        .arg(format!(
+            "adx:v2:{ns}:binding:{}",
+            encode_key(&["tenant", "app", "alias", "prod", "missing"])
+        ))
+        .query_async::<()>(&mut db)
+        .await
+        .unwrap();
+    let page = repo.scan_bindings(0, None, None).await.unwrap();
+    assert!(matches!(
+        page.records.as_slice(),
+        [(_, Err(adx_agent_store::Error::Corrupt(_)))]
+    ));
+    let state = AgentState::new(Arc::new(repo));
+    let query = activator::BindingList {
+        tenant: "tenant".into(),
+        template: "app".into(),
+        template_ref: TemplateRef::Alias("prod".into()),
+        page_size: 10,
+        page_token: None,
+    };
+    assert!(matches!(
+        state.list_bindings(&query).await,
+        Err(adx_agent_store::Error::Corrupt(_))
+    ));
 }

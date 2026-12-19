@@ -20,6 +20,8 @@
   "proxy_mode": "standalone",
   "proxy_socket": "/opt/adx/run/route.sock",
   "report_interval_seconds": 5,
+  "reconciliation_full_interval_seconds": 60,
+  "reconciliation_batch_size": 128,
   "sandboxd_health_failure_threshold": 3,
   "sandboxd_health_failure_seconds": 30,
   "rpc_timeout_seconds": 30,

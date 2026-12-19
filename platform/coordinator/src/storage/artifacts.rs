@@ -2,7 +2,7 @@
 use super::*;
 use adx_core::CheckpointArtifact;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionHold {
     pub assignment: Assignment,
     pub artifacts: Vec<CheckpointArtifact>,
@@ -126,28 +126,136 @@ impl Session {
             .await
     }
 
+    pub(super) async fn guard_snapshot_input(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> Result<ArtifactDeletionGuard> {
+        // Queue duplicate DELETEs on this artifact only. Writers of new
+        // Environment inputs and holds use the read side through publication.
+        let lock = self.store.artifact_lock(artifact_key(artifact))?;
+        Ok(ArtifactDeletionGuard {
+            _lock: lock.write_owned().await,
+        })
+    }
+
+    pub(crate) async fn snapshot_input_users(
+        &self,
+        artifact: &CheckpointArtifact,
+    ) -> Result<BTreeSet<String>> {
+        let mut users = BTreeSet::new();
+        // One reference belongs to the Ready snapshot itself.
+        if self
+            .inspection
+            .read(|v| Ok(v.references.count(artifact) > 1))
+            .await?
+        {
+            let mut after = String::new();
+            loop {
+                let (last, page) = self
+                    .inspection
+                    .read(|v| Ok(inspection::object_page(&v.holds, &after)))
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                after = last;
+                users.extend(
+                    page.iter()
+                        .filter(|h| h.artifacts.iter().any(|a| same_artifact(a, artifact)))
+                        .map(|h| h.assignment.environment_id.clone()),
+                );
+            }
+        }
+        #[cfg(test)]
+        super::pause_snapshot_read().await;
+        if self.environment_reference_count(artifact)?.1 != 0 {
+            let mut after = String::new();
+            loop {
+                let (last, page) = self.environment_page(&after)?;
+                if page.is_empty() {
+                    break;
+                }
+                after = last;
+                users.extend(page.iter().filter_map(|e| {
+                    let record = e.result.as_ref()?;
+                    record
+                        .execution_artifacts
+                        .iter()
+                        .chain(record.snapshot_source.iter().map(|p| &p.artifact))
+                        .any(|a| same_artifact(a, artifact))
+                        .then(|| e.spec.id.clone())
+                }));
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(users)
+    }
     pub async fn execution_holds(&self) -> Result<Vec<ExecutionHold>> {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
-        let mut cmd = redis::cmd("HVALS");
-        cmd.arg(format!("{}:input-holds", self.store.key));
-        let values: Vec<String> = self.store.query(cmd).await?;
-        values.into_iter().map(|v| decode(&v)).collect()
+        let holds = if self.inspection_ready().await {
+            self.inspection
+                .read(|v| Ok(v.holds.values().cloned().collect::<Vec<_>>()))
+                .await?
+        } else {
+            let inventory = self.scan_inventory(Default::default(), false).await?;
+            inventory.holds.into_values().collect()
+        };
+        Ok(holds.into_iter().map(Arc::unwrap_or_clone).collect())
     }
     /// The node has reconciled and stopped every execution outside its current assignments.
     pub async fn release_execution_holds(&self, node: &str, session: &str) -> Result<()> {
-        if self
+        // Standalone storage callers do not construct a Coordinator.
+        if !self.inspection_ready().await {
+            self.refresh_inspection_inventory().await?;
+        }
+        loop {
+            let writer = self.inspection.begin(format!("holds:{node}")).await;
+            if !self.release_hold_page_locked(node, session, writer).await? {
+                return Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    pub(crate) async fn release_execution_hold_page(
+        &self,
+        node: &str,
+        session: &str,
+    ) -> Result<bool> {
+        if !self.has_execution_holds(node) {
+            return Ok(false);
+        }
+        // Another heartbeat may still be waiting for the previous Redis
+        // reply. Never queue a second copy of its page behind that writer.
+        let Some(writer) = self.inspection.try_begin(format!("holds:{node}")) else {
+            return Ok(false);
+        };
+        self.release_hold_page_locked(node, session, writer).await
+    }
+
+    async fn release_hold_page_locked(
+        &self,
+        node: &str,
+        session: &str,
+        mut inventory_write: inspection::InspectionWrite<'_>,
+    ) -> Result<bool> {
+        const PAGE: usize = 128;
+        let ids = self
             .inspection
             .read(|inventory| {
                 Ok(inventory
                     .holds_by_node
                     .get(node)
-                    .is_none_or(BTreeSet::is_empty))
+                    .into_iter()
+                    .flatten()
+                    .take(PAGE)
+                    .cloned()
+                    .collect::<Vec<_>>())
             })
-            .await
-            .unwrap_or(false)
-        {
-            return Ok(());
+            .await?;
+        if ids.is_empty() {
+            return Ok(false);
         }
         let [header, raw_node] = self
             .store
@@ -165,22 +273,22 @@ impl Session {
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] or redis.call('HGET',KEYS[1],ARGV[2]) ~= ARGV[3] then return 0 end
-            local values = redis.call('HGETALL',KEYS[2])
-            for i=1,#values,2 do
-                if cjson.decode(values[i+1]).assignment.node_id == ARGV[4] then redis.call('HDEL',KEYS[2],values[i]) end
+            for i=5,#ARGV do
+                local value=redis.call('HGET',KEYS[2],ARGV[i])
+                if value and cjson.decode(value).assignment.node_id ~= ARGV[4] then return 0 end
             end
+            redis.call('HDEL',KEYS[2],unpack(ARGV,5))
             return 1
         "#).arg(2).arg(&self.store.key).arg(format!("{}:input-holds",self.store.key))
             .arg(self.epoch.to_string()).arg(format!("node:{node}"))
-            .arg(raw_node.as_deref().ok_or(Error::Conflict)?).arg(node);
-        let mut inventory_write = self.inspection.begin(format!("holds:{node}")).await;
+            .arg(raw_node.as_deref().ok_or(Error::Conflict)?).arg(node).arg(&ids);
         inventory_write.begin_write();
         match self.store.query::<u64>(cmd).await {
             Ok(1) => {
                 inventory_write
-                    .finish(true, |inventory| inventory.release_holds(node))
+                    .finish_holds(node, |inventory| inventory.release_hold_ids(node, &ids))
                     .await;
-                Ok(())
+                Ok(ids.len() == PAGE)
             }
             Ok(_) => {
                 inventory_write.finish(false, |_| {}).await;
@@ -204,6 +312,25 @@ impl Session {
         artifact: &CheckpointArtifact,
         deleting_snapshot: Option<&str>,
     ) -> Result<ArtifactDeletionGuard> {
+        self.claim_artifact_deletion_checked(artifact, deleting_snapshot, false)
+            .await
+    }
+
+    pub(crate) async fn claim_maintenance_artifact_deletion(
+        &self,
+        artifact: &CheckpointArtifact,
+        deleting_snapshot: Option<&str>,
+    ) -> Result<ArtifactDeletionGuard> {
+        self.claim_artifact_deletion_checked(artifact, deleting_snapshot, true)
+            .await
+    }
+
+    async fn claim_artifact_deletion_checked(
+        &self,
+        artifact: &CheckpointArtifact,
+        deleting_snapshot: Option<&str>,
+        require_inventory: bool,
+    ) -> Result<ArtifactDeletionGuard> {
         let guard = ArtifactDeletionGuard {
             _lock: self
                 .store
@@ -218,7 +345,7 @@ impl Session {
         if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
             return Err(Error::Conflict);
         }
-        let referenced = if self.inspection_ready().await {
+        let referenced = if require_inventory || self.inspection_ready().await {
             self.artifact_reference_status_locked(artifact, deleting_snapshot)
                 .await?
                 .referenced
@@ -242,10 +369,14 @@ impl Session {
         if referenced {
             return Err(Error::Conflict);
         }
-        let mut cmd = redis::cmd("HGET");
-        cmd.arg(&self.store.key).arg("epoch");
-        if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
-            return Err(Error::Conflict);
+        if deleting_snapshot.is_some() && self.lease.is_some() {
+            self.verify_snapshot_authority().await?;
+        } else {
+            let mut cmd = redis::cmd("HGET");
+            cmd.arg(&self.store.key).arg("epoch");
+            if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
+                return Err(Error::Conflict);
+            }
         }
         if !self.publication_ready() {
             return Err(Error::Unavailable(
@@ -258,7 +389,7 @@ impl Session {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg("if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end; redis.call('HDEL',KEYS[2],ARGV[2]); return 1")
+        cmd.arg(maintenance::script("if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end; maintenance_remove(KEYS[2],ARGV[2]); return 1"))
             .arg(2).arg(&self.store.key).arg(format!("{}:artifacts",self.store.key))
             .arg(self.epoch.to_string()).arg(artifact_key(artifact));
         if self.store.query::<u64>(cmd).await? != 1 {

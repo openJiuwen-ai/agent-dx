@@ -195,6 +195,7 @@ enum HixlTransport {
   HIXL_TRANSPORT_UNSPECIFIED = 0;
   HIXL_TRANSPORT_ROCE = 1;
   HIXL_TRANSPORT_HCCS = 2;
+  HIXL_TRANSPORT_UB_CTP = 3;
 }
 
 message HixlLane {
@@ -338,6 +339,7 @@ service OwnerFiles {
   rpc Readlink(OwnerReadlinkRequest) returns (OwnerReadlinkReply);
   rpc Read(OwnerReadRequest) returns (OwnerReadReply);
   rpc Write(OwnerWriteRequest) returns (OwnerWriteReply);
+  rpc CopyFileRange(OwnerCopyFileRangeRequest) returns (OwnerCopyFileRangeReply);
   rpc Flush(OwnerFlushRequest) returns (OwnerFlushReply);
   rpc Fsync(OwnerFsyncRequest) returns (OwnerFsyncReply);
   rpc Release(OwnerReleaseRequest) returns (OwnerReleaseReply);
@@ -349,6 +351,7 @@ service OwnerFiles {
   rpc Link(OwnerLinkRequest) returns (OwnerLinkReply);
   // Optional HIXL read-ahead windows for read-only remote opens.
   rpc NegotiateHixl(OwnerNegotiateHixlRequest) returns (OwnerNegotiateHixlReply);
+  rpc ControlHixlLink(OwnerHixlLinkRequest) returns (OwnerHixlLinkReply);
   rpc PrepareReadHixl(OwnerPrepareReadHixlRequest) returns (OwnerPrepareReadHixlReply);
   rpc ReleaseHixlRead(OwnerReleaseHixlReadRequest) returns (OwnerReleaseHixlReadReply);
   rpc CloseHixl(OwnerCloseHixlRequest) returns (OwnerCloseHixlReply);
@@ -727,6 +730,22 @@ message OwnerWriteReply {
   uint32 written = 1;
 }
 
+// Each open is bound to its own root grant, even on the same Home.
+message OwnerCopyFileRangeRequest {
+  RootAccess source_access = 1;
+  OwnerHandle source_handle = 2;
+  uint64 source_offset = 3;
+  RootAccess destination_access = 4;
+  OwnerHandle destination_handle = 5;
+  uint64 destination_offset = 6;
+  uint32 length = 7; // At most 16 MiB per call. No file payload on the wire.
+}
+
+message OwnerCopyFileRangeReply {
+  // Must be present, including zero at EOF. A missing count is not EOF.
+  optional uint32 copied = 1;
+}
+
 message OwnerFlushRequest {
   RootAccess access = 1;
   OwnerHandle handle = 2;
@@ -777,6 +796,7 @@ message OwnerNegotiateHixlRequest {
   // Both pool dimensions are zero for direct transfer, positive for relay.
   uint32 buffer_pool_count = 6;
   uint32 buffer_pool_size_mib = 7;
+  // Hardware super-pod ID for HCCS or Device UB CTP; absent for RoCE.
   optional uint64 hccs_domain_id = 8;
   uint32 lane_count = 9;
   // Slot digests the reader can verify. Home picks CRC32C when offered and
@@ -796,6 +816,7 @@ message OwnerNegotiateHixlReply {
   // Both pool dimensions are zero for direct transfer, positive for relay.
   uint32 buffer_pool_count = 5;
   uint32 buffer_pool_size_mib = 6;
+  // Must match the reader's verified super-pod ID for HCCS and UB CTP.
   optional uint64 hccs_domain_id = 7;
   repeated HixlLane lanes = 8;
   // Algorithm of every slot checksum on this session: BLAKE3 or CRC32C.
@@ -980,6 +1001,25 @@ message OwnerWriteHixlFailure {
   string message = 2;
   // The original structured gRPC status details, if present.
   bytes details = 3;
+}
+
+// The original grant identifies a native link even after its file session expires.
+message OwnerHixlLinkRequest {
+  enum Action {
+    UNSPECIFIED = 0;
+    PIN = 1;
+    WATCH = 2;
+    DISCONNECTED = 3;
+  }
+  Action action = 1;
+  uint64 session_id = 2;
+  uint32 lane_id = 3;
+  uint64 engine_generation = 4;
+  string home_session_id = 5;
+}
+
+message OwnerHixlLinkReply {
+  bool disconnect = 1;
 }
 
 message OwnerCloseHixlRequest {

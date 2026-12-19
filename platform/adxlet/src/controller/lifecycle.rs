@@ -43,7 +43,8 @@ impl Controller {
         demand: u64,
         origin: super::PauseOrigin,
     ) -> Result<()> {
-        let admission = self.checkpoint_admission(request.timeout_seconds).await?;
+        let deadline = Self::checkpoint_deadline(request.timeout_seconds, 0)?;
+        let admission = (deadline, self.checkpoint_admission(deadline).await?);
         if !self
             .services
             .routes
@@ -342,7 +343,16 @@ impl Controller {
         request: PauseRequest,
         admission: Option<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)>,
     ) -> Result<OperationResult> {
-        if request.operation_id.starts_with("task:") {
+        let planned = request.operation_id.starts_with("task:");
+        if request
+            .disconnect_streams_after_seconds
+            .is_some_and(|seconds| !planned || seconds > 3600)
+        {
+            return Err(Error::Invalid(
+                "disconnect grace requires an upgrade task and at most 3600 seconds".into(),
+            ));
+        }
+        if planned {
             self.services.upgrade.management_grant(
                 &self.record.spec.id,
                 self.record.assignment.generation,
@@ -363,58 +373,154 @@ impl Controller {
         let execution = self.services.execution(&self.record, "pause").await?;
         request.retention.validate()?;
         let (deadline, permit) = match admission {
-            Some(admission) => admission,
-            None => self.checkpoint_admission(request.timeout_seconds).await?,
+            Some((deadline, permit)) => (deadline, Some(permit)),
+            None => (
+                Self::checkpoint_deadline(
+                    request.timeout_seconds,
+                    request.disconnect_streams_after_seconds.unwrap_or(0),
+                )?,
+                None,
+            ),
         };
-        let planned = request.operation_id.starts_with("task:");
+        let mut suspended = false;
         let idle_revision = if planned {
-            match self.wait_upgrade_idle(deadline).await {
-                Ok(revision) => Some(revision),
+            let idle = async {
+                let grace = request.disconnect_streams_after_seconds;
+                let grace_deadline = grace.map_or(deadline, |seconds| {
+                    (tokio::time::Instant::now() + Duration::from_secs(seconds)).min(deadline)
+                });
+                if grace != Some(0) {
+                    match self
+                        .wait_upgrade_idle(grace_deadline, &request.operation_id)
+                        .await
+                    {
+                        Ok(revision) => return Ok(Some(revision)),
+                        Err(error)
+                            if grace.is_some()
+                                && error
+                                    == Error::Unavailable(
+                                        "upgrade execution did not become idle before deadline"
+                                            .into(),
+                                    ) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                self.services.upgrade.management_grant(
+                    &self.record.spec.id,
+                    self.record.assignment.generation,
+                    "pause",
+                    &request.operation_id,
+                )?;
+                // Suspension preserves ownership while closing admission and
+                // cancelling CONNECT streams. A lost reply may still apply it.
+                suspended = true;
+                tokio::time::timeout_at(deadline, async {
+                    self.services.routes.suspend(&self.record).await?;
+                    loop {
+                        self.services.upgrade.management_grant(
+                            &self.record.spec.id,
+                            self.record.assignment.generation,
+                            "pause",
+                            &request.operation_id,
+                        )?;
+                        let (_, _, streams) = self.services.routes.activity(&self.record).await?;
+                        if streams == 0 {
+                            return Ok(None);
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    Error::Unavailable("upgrade streams did not disconnect before deadline".into())
+                })?
+            }
+            .await;
+            match idle {
+                Ok(revision) => revision,
                 Err(error) => {
-                    self.services.reopen_route(&self.record).await?;
+                    self.restore_planned_pause_route(suspended).await;
                     return Err(error);
                 }
             }
         } else {
             None
         };
-        let result =
-            Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await;
-        drop(permit);
+        let result = async {
+            // Passive grace waits must not occupy another Environment's capture slot.
+            let _permit = match permit {
+                Some(permit) => permit,
+                None => self.checkpoint_admission(deadline).await?,
+            };
+            if planned {
+                self.services.upgrade.management_grant(
+                    &self.record.spec.id,
+                    self.record.assignment.generation,
+                    "pause",
+                    &request.operation_id,
+                )?;
+            }
+            Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await
+        }
+        .await;
         let result = match result {
             Ok(Some(result)) => Ok(result),
             Ok(None) => Box::pin(self.publish_paused_checkpoint()).await,
             Err(error) => Err(error),
         };
         if planned && self.record.state == EnvironmentState::Running {
-            self.services.reopen_route(&self.record).await?;
+            self.restore_planned_pause_route(suspended).await;
         }
         result
     }
 
-    async fn checkpoint_admission(
-        &self,
+    async fn restore_planned_pause_route(&mut self, suspended: bool) {
+        // A revoked pause can also revoke route admission. Retain the
+        // rollback until both the binding and its admission can be restored.
+        self.events.reopen_idle = true;
+        self.events.reactivate_route |= suspended;
+        let result = self.recover_idle_admission().await;
+        self.trace_observation_error("upgrade.pause.reopen", &result);
+    }
+
+    fn checkpoint_deadline(
         timeout_seconds: u64,
-    ) -> Result<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)> {
+        grace_seconds: u64,
+    ) -> Result<tokio::time::Instant> {
         if !(1..=3600).contains(&timeout_seconds) {
             return Err(Error::Invalid(
                 "positive checkpoint TTL and timeout (at most 3600 seconds) required".into(),
             ));
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
-        let permit = tokio::time::timeout_at(
+        Ok(tokio::time::Instant::now() + Duration::from_secs(timeout_seconds + grace_seconds))
+    }
+
+    async fn checkpoint_admission(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        tokio::time::timeout_at(
             deadline,
             self.services.checkpoint_slots.clone().acquire_owned(),
         )
         .await
         .map_err(|_| Error::Unavailable("pause timed out waiting for a checkpoint slot".into()))?
-        .map_err(|_| Error::Unavailable("checkpoint admission is closed".into()))?;
-        Ok((deadline, permit))
+        .map_err(|_| Error::Unavailable("checkpoint admission is closed".into()))
     }
 
-    async fn wait_upgrade_idle(&mut self, deadline: tokio::time::Instant) -> Result<u64> {
+    async fn wait_upgrade_idle(
+        &mut self,
+        deadline: tokio::time::Instant,
+        operation_id: &str,
+    ) -> Result<u64> {
         tokio::time::timeout_at(deadline, async {
             loop {
+                self.services.upgrade.management_grant(
+                    &self.record.spec.id,
+                    self.record.assignment.generation,
+                    "pause",
+                    operation_id,
+                )?;
                 let (runtime_revision, requests) =
                     self.services.readiness.activity(&self.record).await?;
                 let (session, revision, streams) =

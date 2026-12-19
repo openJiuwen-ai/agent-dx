@@ -1,8 +1,23 @@
 # 发布模板并启动第一个 Agent
 
-先完成 [Core Helm 快速部署](../../../docs/deployment/helm-quickstart.md)，确认 `adx-node-0` 可调度。下面在同一个 `adx-demo` 命名空间安装 `adx-run`，为固定租户 `demo` 发布一个 HTTP 服务模板。首次访问一个 Binding 时，ADX 会启动模板指定的 Environment，等待应用就绪，再转发请求。
+本快速开始默认使用 **无 TLS、单租户**模式。Core 和 `adx-run` 使用 `network` 通信模式，客户端通过 HTTP 访问 `adx-run-ingress`，所有请求都使用固定租户 `demo`，无需租户 Key。此配置适合可信内网中的体验环境。
+
+## 选择部署方式
+
+在安装 Core 前选择部署方式。多租户鉴权和 TLS 可以分别启用，两份 Helm values 中的对应设置需要匹配。
+
+| 部署方式 | 操作 |
+| --- | --- |
+| 无 TLS、单租户 | 按本页安装并访问。 |
+| 无 TLS、多租户 | 保留 `network`，启用租户 Key 鉴权。[多租户部署](README.md#多租户部署) |
+| TLS、单租户 | 保留固定租户 `demo`，使用 `mtls` 安装。[TLS 部署](README.md#tls-部署) |
+| TLS、多租户 | 启用租户 Key 鉴权，使用 `mtls` 安装后再签发 Key。[多租户部署](README.md#多租户部署) · [TLS 部署](README.md#tls-部署) |
+
+按所选方式安装并配置客户端连接后，从「构建一个 HTTP 服务镜像」开始发布模板。首次访问一个 Binding 时，ADX 会启动模板指定的 Environment，等待应用就绪，再转发请求。[构建一个 HTTP 服务镜像](#构建一个-http-服务镜像)
 
 ## 安装 adx-run
+
+按本页部署无 TLS、单租户时，先在 `adx-demo` 命名空间部署 Core，确认 `adx-node-0` 可调度。[Core Helm 快速部署](../../../docs/deployment/helm-quickstart.md)
 
 准备在 `/opt/adx/bin` 包含 `adx-activator` 和 `adx-run-ingress` 的镜像。[构建与打包](README.md#构建与打包)
 
@@ -27,6 +42,13 @@ kubectl -n adx-demo get deployment activator run-ingress
 
 ```bash
 kubectl -n adx-demo port-forward --address 127.0.0.1 service/run-ingress 18081:8080
+```
+
+在后续执行 `curl` 的 Bash 终端中设置连接参数。
+
+```bash
+run_url=http://127.0.0.1:18081
+curl_args=()
 ```
 
 ## 构建一个 HTTP 服务镜像
@@ -67,10 +89,10 @@ cat > out/helm-quickstart/template.json <<JSON
 JSON
 
 template_version=$(
-  curl --fail-with-body --silent --show-error \
+  curl "${curl_args[@]}" --fail-with-body --silent --show-error \
     -H 'Content-Type: application/json' \
     --data-binary @out/helm-quickstart/template.json \
-    http://127.0.0.1:18081/api/agent/v2/templates |
+    "$run_url/api/agent/v2/templates" |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["template"]["version"])'
 )
 printf 'Template version: %s\n' "$template_version"
@@ -79,8 +101,8 @@ printf 'Template version: %s\n' "$template_version"
 首次调用可能需要等待镜像拉取和沙箱启动。预期正文为 `hello from ADX`，响应头 `X-ADX-Binding-Id` 为 `first-demo`。再次发送同一个目标和 Binding ID 会复用该 Binding。模板只声明了一个 HTTP 端口，调用时可省略 `port`。
 
 ```bash
-curl --fail-with-body --silent --show-error --max-time 130 \
-  --get http://127.0.0.1:18081/agent/http/hello.txt \
+curl "${curl_args[@]}" --fail-with-body --silent --show-error --max-time 130 \
+  --get "$run_url/agent/http/hello.txt" \
   --data-urlencode "target=urn:adx:template:hello-http:$template_version" \
   -H 'X-ADX-Binding-Id: first-demo' \
   --dump-header out/helm-quickstart/response.headers
@@ -92,15 +114,15 @@ grep -i '^x-adx-binding-id:' out/helm-quickstart/response.headers
 查询 Binding 对应的 Environment ID。在两次调用后分别查询，可对比返回的 `.current.environment_id`。
 
 ```bash
-curl --fail-with-body --silent --show-error \
-  "http://127.0.0.1:18081/api/agent/v2/templates/hello-http/versions/$template_version/bindings/first-demo"
+curl "${curl_args[@]}" --fail-with-body --silent --show-error \
+  "$run_url/api/agent/v2/templates/hello-http/versions/$template_version/bindings/first-demo"
 ```
 
 练习结束后，删除这条 Binding 及对应的 Environment，再关闭端口转发。已发布的模板版本可继续使用。
 
 ```bash
-curl --fail-with-body --silent --show-error -X DELETE \
-  "http://127.0.0.1:18081/api/agent/v2/templates/hello-http/versions/$template_version/bindings/first-demo"
+curl "${curl_args[@]}" --fail-with-body --silent --show-error -X DELETE \
+  "$run_url/api/agent/v2/templates/hello-http/versions/$template_version/bindings/first-demo"
 ```
 
 更多模板、别名和转发参数见 [接口与配置参考](../reference.md)。

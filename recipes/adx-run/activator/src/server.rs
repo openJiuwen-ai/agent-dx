@@ -11,7 +11,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -36,12 +36,6 @@ struct Service {
     draining: Arc<AtomicBool>,
 }
 impl Service {
-    fn activator(&self) -> Result<Arc<Activator>> {
-        self.activator
-            .get()
-            .cloned()
-            .ok_or_else(|| Error::Unavailable("Activator initialization in progress".into()))
-    }
     fn ready(&self) -> bool {
         self.activator.get().is_some() && !self.draining.load(Ordering::Acquire)
     }
@@ -51,6 +45,7 @@ pub(crate) fn failure(error: Error) -> Response {
         Error::Invalid(_) => StatusCode::BAD_REQUEST,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Conflict(_) => StatusCode::CONFLICT,
+        Error::AdmissionWaitTimeout | Error::AdmissionQueueFull => StatusCode::TOO_MANY_REQUESTS,
         Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -99,6 +94,12 @@ async fn authorize(State(s): State<Service>, request: Request, next: Next) -> Re
     }
     let progress = Arc::new(RequestProgress::default());
     let mut request = request;
+    let Some(activator) = s.activator.get() else {
+        return failure(Error::Unavailable(
+            "Activator initialization in progress".into(),
+        ));
+    };
+    request.extensions_mut().insert(activator.clone());
     request.extensions_mut().insert(progress.clone());
     request.extensions_mut().insert(deadline);
     match tokio::time::timeout(remaining, next.run(request)).await {
@@ -143,6 +144,7 @@ pub fn router_with_readiness(
         .route("/internal/adx/v1/aliases/get", post(alias))
         .route("/internal/adx/v1/aliases/put", post(update_alias))
         .route("/internal/adx/v1/prewarm/retire", post(retire_golden))
+        .route("/internal/adx/v1/pools/query", post(query_service_pool))
         .route("/internal/adx/v1/bindings/get", post(binding))
         .route("/internal/adx/v1/bindings/list", post(bindings))
         .route("/internal/adx/v1/bindings/delete", post(delete))
@@ -163,172 +165,120 @@ async fn ready(State(s): State<Service>) -> StatusCode {
         StatusCode::SERVICE_UNAVAILABLE
     }
 }
+fn reply<T: serde::Serialize>(result: Result<T>) -> Response {
+    result.map(Json).map_err(failure).into_response()
+}
+
 async fn publish(
-    State(s): State<Service>,
-    axum::Extension(p): axum::Extension<Arc<RequestProgress>>,
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
     Json(r): Json<PublishRequest>,
 ) -> Response {
     p.start_write();
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator
-        .publish_with_id(&r.tenant, &r.template, r.publication_id.as_deref())
-        .await
-    {
-        Ok(template) => Json(template).into_response(),
-        Err(e) => failure(e),
-    }
+    reply(
+        activator
+            .publish_with_id(&r.tenant, &r.template, r.publication_id.as_deref())
+            .await,
+    )
 }
-async fn template(State(s): State<Service>, Json(r): Json<TemplateRequest>) -> Response {
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator.template(&r.tenant, &r.name, &r.version).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => failure(e),
-    }
+async fn template(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<TemplateRequest>,
+) -> Response {
+    reply(activator.template(&r.tenant, &r.name, &r.version).await)
 }
-async fn alias(State(s): State<Service>, Json(r): Json<AliasRequest>) -> Response {
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator.alias_config(&r).await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => failure(error),
-    }
+async fn alias(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<AliasRequest>,
+) -> Response {
+    reply(activator.alias_config(&r).await)
 }
 async fn update_alias(
-    State(s): State<Service>,
-    axum::Extension(p): axum::Extension<Arc<RequestProgress>>,
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
     Json(r): Json<AliasUpdate>,
 ) -> Response {
     p.start_write();
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator.update_alias(&r).await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => failure(error),
-    }
+    reply(activator.update_alias(&r).await)
 }
-async fn binding(State(s): State<Service>, Json(r): Json<ScopeRequest>) -> Response {
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator.binding(&r.scope).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => failure(e),
-    }
+async fn query_service_pool(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(query): Json<AliasRequest>,
+) -> Response {
+    reply(
+        activator
+            .state
+            .query_service_pool(&query)
+            .await
+            .map_err(Error::from)
+            .and_then(|value| value.ok_or(Error::NotFound)),
+    )
+}
+
+async fn binding(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<ScopeRequest>,
+) -> Response {
+    reply(activator.binding(&r.scope).await)
 }
 async fn retire_golden(
-    State(s): State<Service>,
-    axum::Extension(p): axum::Extension<Arc<RequestProgress>>,
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
     Json(request): Json<adx_agent_core::prewarm::GoldenRetirement>,
 ) -> Response {
     p.start_write();
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator
-        .retire_golden(&request.tenant, &request.snapshot_id)
-        .await
-    {
-        Ok(()) => Json(()).into_response(),
-        Err(error) => failure(error),
-    }
+    reply(
+        activator
+            .retire_golden(&request.tenant, &request.snapshot_id)
+            .await,
+    )
 }
-async fn bindings(State(s): State<Service>, Json(r): Json<BindingList>) -> Response {
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator.list_bindings(&r).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => failure(e),
-    }
+async fn bindings(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<BindingList>,
+) -> Response {
+    reply(activator.list_bindings(&r).await)
 }
 async fn delete(
-    State(s): State<Service>,
-    axum::Extension(p): axum::Extension<Arc<RequestProgress>>,
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
     Json(r): Json<ScopeRequest>,
 ) -> Response {
     p.start_write();
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator.delete_binding(&r.scope).await {
-        Ok(()) => Json(()).into_response(),
-        Err(e) => failure(e),
-    }
+    reply(activator.delete_binding(&r.scope).await)
 }
 async fn activate(
-    State(s): State<Service>,
-    axum::Extension(p): axum::Extension<Arc<RequestProgress>>,
-    axum::Extension(deadline): axum::Extension<u64>,
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
+    Extension(deadline): Extension<u64>,
     Json(r): Json<ActivationRequest>,
 ) -> Response {
     p.start_write();
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator
-        .activate_with_parameters(
-            &r.scope,
-            r.expected_generation.as_deref(),
-            deadline,
-            r.bypass_cache,
-            r.parameters.as_deref(),
-        )
-        .await
-    {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => failure(e),
-    }
+    reply(
+        activator
+            .activate_with_parameters(
+                &r.scope,
+                r.expected_generation.as_deref(),
+                deadline,
+                r.bypass_cache,
+                r.parameters.as_deref(),
+            )
+            .await,
+    )
 }
 
 async fn resolve(
-    State(s): State<Service>,
-    axum::Extension(p): axum::Extension<Arc<RequestProgress>>,
-    axum::Extension(deadline): axum::Extension<u64>,
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
+    Extension(deadline): Extension<u64>,
     Json(request): Json<ResolveRequest>,
 ) -> Response {
     p.start_write();
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator.resolve(&request, deadline).await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => failure(error),
-    }
+    reply(activator.resolve(&request, deadline).await)
 }
-async fn binding_view(State(s): State<Service>, Json(request): Json<ScopeRequest>) -> Response {
-    let Ok(activator) = s.activator() else {
-        return failure(Error::Unavailable(
-            "Activator initialization in progress".into(),
-        ));
-    };
-    match activator.binding_view(&request.scope).await {
-        Ok(value) => Json(value).into_response(),
-        Err(error) => failure(error),
-    }
+async fn binding_view(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(request): Json<ScopeRequest>,
+) -> Response {
+    reply(activator.binding_view(&request.scope).await)
 }

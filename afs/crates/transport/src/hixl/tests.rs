@@ -14,8 +14,11 @@ static RECEIVED: [u8; 4] = *b"read";
 
 #[derive(Default)]
 struct FakeBackend {
+    missing_domain: bool,
     connect_delay: Option<Duration>,
     connect_error: Option<NativeCallError>,
+    disconnect_error: Option<NativeCallError>,
+    disconnected: Vec<String>,
     sync_timeout_ms: u32,
     sync_sdk_transfer: Option<Duration>,
     zero_receive_address: bool,
@@ -50,7 +53,7 @@ impl NativeBackend for FakeBackend {
     }
 
     fn hccs_domain_id(&self) -> Option<u64> {
-        Some(7)
+        (!self.missing_domain).then_some(7)
     }
 
     fn connect(&mut self, _: &str, _: u32) -> Result<(), NativeCallError> {
@@ -58,6 +61,12 @@ impl NativeBackend for FakeBackend {
             std::thread::sleep(delay);
         }
         self.connect_error.take().map_or(Ok(()), Err)
+    }
+
+    fn disconnect(&mut self, peer: &str, timeout_ms: u32) -> Result<(), NativeCallError> {
+        assert!(timeout_ms > 0);
+        self.disconnected.push(peer.to_owned());
+        self.disconnect_error.take().map_or(Ok(()), Err)
     }
 
     fn reserve_export(&mut self, _: u64, _: u64, _: usize) -> Result<u64, NativeCallError> {
@@ -126,6 +135,106 @@ fn options() -> RuntimeOptions {
         receive_slots: 1,
         export_slots: 1,
         ..RuntimeOptions::default()
+    }
+}
+
+#[test]
+fn disconnect_only_forgets_the_successfully_closed_ub_peer() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut opts = options();
+    opts.transport = super::ReadTransport::UbCtp;
+    let mut core = RuntimeCore::new(FakeBackend::default(), opts).unwrap();
+    core.connect("peer", deadline).unwrap();
+    core.connect("other", deadline).unwrap();
+    core.disconnect("peer", deadline).unwrap();
+    core.disconnect("peer", deadline).unwrap();
+    assert_eq!(core.backend.disconnected, ["peer"]);
+    assert!(!core.connected_peers.contains("peer"));
+    assert!(core.connected_peers.contains("other"));
+    core.connect("peer", deadline).unwrap();
+    assert!(core.connected_peers.contains("peer"));
+
+    let mut core = RuntimeCore::new(FakeBackend::default(), options()).unwrap();
+    assert_eq!(
+        core.disconnect("peer", deadline).unwrap_err().kind,
+        HixlErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn failed_ub_disconnect_retains_peer_and_blocks_teardown() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut opts = options();
+    opts.transport = super::ReadTransport::UbCtp;
+    let mut core = RuntimeCore::new(FakeBackend::default(), opts).unwrap();
+    core.connect("peer", deadline).unwrap();
+    core.backend.disconnect_error = Some(NativeCallError::new(None, "disconnect failed"));
+    let error = core.disconnect("peer", deadline).unwrap_err();
+    assert_eq!(error.kind, HixlErrorKind::EnginePoisoned);
+    assert!(core.connected_peers.contains("peer"));
+    assert_eq!(core.status().state, RuntimeState::Quarantined);
+    assert!(core.disconnect("missing", deadline).is_err());
+    assert!(core.shutdown().is_err());
+    assert_eq!(core.backend.shutdown_calls, 0);
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn expired_ub_disconnect_fences_following_owner_commands() {
+    let mut opts = options();
+    opts.transport = super::ReadTransport::UbCtp;
+    let runtime = runtime_with_fake_backend(FakeBackend::default(), opts);
+    let err = runtime.disconnect("peer", Instant::now()).unwrap_err();
+    assert_eq!(err.kind, HixlErrorKind::DeadlineExceeded);
+    assert_eq!(runtime.status().state, RuntimeState::Quarantined);
+    assert_eq!(
+        read_one_slot(&runtime).unwrap_err().kind,
+        HixlErrorKind::EnginePoisoned
+    );
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn queued_writes_observe_the_preceding_ub_disconnect_result() {
+    for fail in [false, true] {
+        let mut opts = options();
+        opts.transport = super::ReadTransport::UbCtp;
+        let backend = FakeBackend {
+            disconnect_error: fail.then(|| NativeCallError::new(None, "disconnect failed")),
+            ..FakeBackend::default()
+        };
+        let mut core = RuntimeCore::new(backend, opts).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        core.connect("peer", deadline).unwrap();
+        let status = Arc::new(RwLock::new(core.status()));
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let (close, closed) = mpsc::sync_channel(1);
+        let (write, written) = mpsc::sync_channel(1);
+        sender
+            .send(Command::Disconnect {
+                peer: "peer".into(),
+                deadline,
+                reply: close,
+            })
+            .unwrap();
+        sender
+            .send(Command::WriteBatch {
+                peer: "peer".into(),
+                windows: vec![(0xfeed, 4)],
+                bytes: vec![0; 4],
+                deadline,
+                reply: write,
+            })
+            .unwrap();
+        drop(sender);
+        super::owner_loop(core, receiver, status);
+        assert_eq!(closed.recv().unwrap().is_err(), fail);
+        let expected = if fail {
+            HixlErrorKind::EnginePoisoned
+        } else {
+            HixlErrorKind::InvalidState
+        };
+        assert_eq!(written.recv().unwrap().unwrap_err().kind, expected);
     }
 }
 
@@ -271,21 +380,24 @@ fn runtime_pool_limits_distinguish_slot_counts_from_registration_counts() {
             );
         }
     }
-    let direct = RuntimeOptions {
-        receive_slots: 2000,
-        export_slots: 2000,
-        ..options()
-    };
-    assert!(validate_options(&direct).is_ok());
-    assert_eq!(
-        validate_options(&RuntimeOptions {
-            receive_slots: 2001,
-            ..direct
-        })
-        .unwrap_err()
-        .kind,
-        HixlErrorKind::ResourceExhausted
-    );
+    for transport in [super::ReadTransport::Roce, super::ReadTransport::UbCtp] {
+        let direct = RuntimeOptions {
+            transport,
+            receive_slots: 2000,
+            export_slots: 2000,
+            ..options()
+        };
+        assert!(validate_options(&direct).is_ok());
+        assert_eq!(
+            validate_options(&RuntimeOptions {
+                receive_slots: 2001,
+                ..direct
+            })
+            .unwrap_err()
+            .kind,
+            HixlErrorKind::ResourceExhausted
+        );
+    }
 }
 
 #[test]
@@ -400,6 +512,26 @@ fn direct_roce_ignores_unused_pool_dimensions() {
     assert_eq!(core.info().buffer_pool_count, 0);
     assert_eq!(core.info().buffer_pool_size_mib, 0);
     assert_eq!(core.info().hccs_domain_id, None);
+}
+
+#[test]
+fn ub_ctp_requires_and_publishes_verified_domain() {
+    let opts = RuntimeOptions {
+        transport: super::ReadTransport::UbCtp,
+        ..options()
+    };
+    let core = RuntimeCore::new(FakeBackend::default(), opts.clone()).unwrap();
+    assert_eq!(core.info().hccs_domain_id, Some(7));
+    assert_eq!(core.status().hccs_domain_id, Some(7));
+
+    let backend = FakeBackend {
+        missing_domain: true,
+        ..FakeBackend::default()
+    };
+    let Err(error) = RuntimeCore::new(backend, opts) else {
+        panic!("UB CTP started without a verified domain");
+    };
+    assert_eq!(error.kind, HixlErrorKind::Unsupported);
 }
 
 #[test]
@@ -800,6 +932,7 @@ fn a_rejected_reservation_frees_its_slot() {
 fn runtime_status_matches_host_admission_after_shutdown() {
     for (transport, host_bytes) in [
         (super::ReadTransport::Roce, 8),
+        (super::ReadTransport::UbCtp, 8),
         (super::ReadTransport::HccsFabric, 4 * MIB),
     ] {
         let opts = RuntimeOptions {
@@ -827,6 +960,7 @@ fn runtime_status_matches_host_admission_after_shutdown() {
 fn single_slot_quarantine_does_not_bill_generation_padding() {
     for (transport, host_bytes) in [
         (super::ReadTransport::Roce, 8),
+        (super::ReadTransport::UbCtp, 8),
         (super::ReadTransport::HccsFabric, 4 * MIB),
     ] {
         let opts = RuntimeOptions {
@@ -1045,6 +1179,7 @@ fn both_planes_use_one_sync_read_call_and_report_timing() {
     for (transport, buffer_pool) in [
         (super::ReadTransport::Roce, false),
         (super::ReadTransport::Roce, true),
+        (super::ReadTransport::UbCtp, false),
         (super::ReadTransport::Hccs, true),
     ] {
         let mut opts = batch_options(2);
@@ -1082,6 +1217,7 @@ fn expired_read_deadline_leaves_slots_available_without_native_dispatch() {
     for (transport, buffer_pool) in [
         (super::ReadTransport::Roce, false),
         (super::ReadTransport::Roce, true),
+        (super::ReadTransport::UbCtp, false),
         (super::ReadTransport::Hccs, true),
     ] {
         let mut opts = batch_options(2);
@@ -1116,6 +1252,7 @@ fn uncertain_sync_read_quarantines_every_slot_on_both_planes() {
     for (transport, buffer_pool) in [
         (super::ReadTransport::Roce, false),
         (super::ReadTransport::Roce, true),
+        (super::ReadTransport::UbCtp, false),
         (super::ReadTransport::Hccs, true),
     ] {
         for (status, kind) in [
@@ -1219,6 +1356,8 @@ fn retained_native_generation_never_reenters_cleanup() {
     for (transport, during_connect, host_bytes) in [
         (super::ReadTransport::Roce, true, 8),
         (super::ReadTransport::Roce, false, 8),
+        (super::ReadTransport::UbCtp, true, 8),
+        (super::ReadTransport::UbCtp, false, 8),
         (super::ReadTransport::HccsFabric, true, 4 * MIB),
         (super::ReadTransport::HccsFabric, false, 4 * MIB),
     ] {
@@ -1260,6 +1399,7 @@ fn sync_read_rejection_before_dispatch_rolls_back_all_slots() {
     for (transport, buffer_pool) in [
         (super::ReadTransport::Roce, false),
         (super::ReadTransport::Roce, true),
+        (super::ReadTransport::UbCtp, false),
         (super::ReadTransport::Hccs, true),
     ] {
         let mut opts = batch_options(2);

@@ -35,4 +35,7 @@ nydus_suffix = "_nydus_v3"
 oss_auths_path = "/work/sandboxd/oss_auths.json"
 registry_auths_path = "/registry/.dockerconfigjson"
 cgroup_memory_limit = "0"
+{{- with .node.oci_zero_ref_ttl }}
+oci_zero_ref_ttl = {{ . | toJson }}
+{{- end }}
 {{- end }}

@@ -9,6 +9,7 @@ Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use t
 | Find the source owner, request path, interface contract, or nearest test | [ADX source navigation](.agent/skill/adx-source-navigation/SKILL.md) |
 | Choose build, lint, or developer test commands for a change | [ADX build and test](.agent/skill/adx-build-test/SKILL.md) |
 | Validate OwnerFs or DFS with real mounts, multiple roles, or a release candidate | [AFS acceptance](.agent/skill/afs-acceptance/SKILL.md) |
+| Review a change for module boundaries, cross-layer contracts, state machines, or regression evidence | [ADX review checklist](.agent/skill/adx-review/SKILL.md) |
 
 ## Boundaries
 
@@ -35,6 +36,12 @@ Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use t
 - Run focused checks for changed components; report runtime/cluster validation separately.
 - Before committing Python changes, run `make python-check PYTHON_CHECK_BASE=<target-branch-ref>` against the PR's updated target branch, then the affected tests. See [Python precheck](docs/development/python-checks.md) for coverage and remote CodeCheck verification.
 - Delegate long builds/tests/packaging to a narrow-context subagent when available: exact repo, commands, concurrency, success criteria and log path. The worker does not edit source. Keep complete logs, poll every 60–180 seconds and return compact results.
+
+## Asynchronous tests and review
+
+- Synchronize setup and assertions with observable events. Register the waiter before triggering work, release blocked operations explicitly, and signal completion after the expected state change. Distinguish a request starting from its completion.
+- Avoid sleeps, fixed retry counts and busy polling to guess when work has finished. Use bounded timeouts to diagnose hangs. When testing a deadline or retry policy, control the clock or inject the triggering event and assert the specific outcome.
+- During review, check that a slow worker or an early notification cannot change the verdict. Flag ignored errors, unrelated timeouts that can satisfy an assertion, and fixes that only increase a timeout. For a timing regression, verify the same scenario before and after the fix with the relevant operation delayed or blocked.
 
 ## Programming standards
 

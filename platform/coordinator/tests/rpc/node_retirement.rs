@@ -210,6 +210,48 @@ async fn ready(rpc: &CoordinatorRpc, boot: &str) {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py control-rpc"]
+async fn failed_probe_cannot_revoke_a_session_registered_while_it_was_in_flight() {
+    let redis = common::Redis::new().await;
+    let store = redis.store().await;
+    let seed = service(store.begin(1).await.unwrap()).await;
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut old = report("before");
+    old.node_address = slow.local_addr().unwrap().to_string();
+    seed.register_node(request(old, "old")).await.unwrap();
+    drop(seed);
+
+    let session = store.begin(1).await.unwrap();
+    let grace = Duration::from_millis(100);
+    let rpc = CoordinatorRpc::with_node_recovery_limits(
+        session.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(5),
+        grace,
+        1,
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(grace).await;
+    let checking = rpc.clone();
+    let expiry = tokio::spawn(async move { checking.expire_nodes().await });
+    let (probe, _) = tokio::time::timeout(Duration::from_secs(2), slow.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    ready(&rpc, "after").await;
+    drop(probe);
+    assert_eq!(expiry.await.unwrap().unwrap(), 0);
+    let snapshot = session.snapshot().await.unwrap();
+    let current = snapshot.nodes["old"].session.as_ref().unwrap();
+    assert_eq!(current.id, "after");
+    assert!(current.routable);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py control-rpc"]
 async fn node_expiry_retirement_removes_metrics_without_reaping_healthy_nodes() {
     let rig = common::Redis::new().await;
     let store = rig.store().await;
@@ -281,6 +323,8 @@ async fn unregister_node_is_authenticated_idempotent_and_cannot_remove_replaceme
     rpc.unregister_node(request(payload.clone(), "old"))
         .await
         .unwrap();
+    // The fixture has a fresh heartbeat and no background maintenance task.
+    assert!(!metrics(&rpc).await.contains("node_id=\"old\""));
     rpc.unregister_node(request(payload.clone(), "old"))
         .await
         .unwrap();

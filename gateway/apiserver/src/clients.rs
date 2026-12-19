@@ -91,20 +91,20 @@ impl Clients {
             })
             .transpose()?;
         let limit = config.cache_entries;
-        // Affinity is optional: a node without the Workspace service must still
-        // start. An unreadable token keeps the resolver so every affected create
-        // still follows the configured error policy instead of silently
-        // scheduling without affinity.
-        let workspace = config.workspace_affinity.clone().map(|affinity| {
-            let resolver = WorkspaceAffinityResolver::new(affinity);
-            if let Some(error) = resolver.init_error() {
-                adx_observability::warn!(
-                    error = %error,
-                    "Workspace affinity is unavailable; creates follow the configured error policy"
-                );
-            }
-            resolver
-        });
+        let workspace = WorkspaceAffinityResolver::from_config(&config);
+        if let Some(error) = workspace
+            .as_ref()
+            .and_then(WorkspaceAffinityResolver::init_error)
+        {
+            adx_observability::warn!(
+                error = %error,
+                "Workspace affinity is unavailable; creates follow the configured error policy"
+            );
+        }
+        adx_observability::info!(
+            enabled = workspace.is_some(),
+            "Workspace owner affinity configured"
+        );
         let clients = Arc::new(Self {
             config,
             workspace,

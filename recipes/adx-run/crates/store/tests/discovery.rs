@@ -168,6 +168,30 @@ async fn registry_records_carry_condition_and_tolerate_legacy_records() {
         .query_async(&mut admin)
         .await
         .unwrap();
+    redis::pipe()
+        .cmd("HSET")
+        .arg(format!("adx:v2:{namespace}:activators:records"))
+        .arg("malformed")
+        .arg(vec![255_u8])
+        .ignore()
+        .cmd("HSET")
+        .arg(format!("adx:v2:{namespace}:activators:records"))
+        .arg("wrong-id")
+        .arg(legacy_record)
+        .ignore()
+        .cmd("ZADD")
+        .arg(format!("adx:v2:{namespace}:activators:leases"))
+        .arg("99999999999999")
+        .arg("malformed")
+        .arg("99999999999999")
+        .arg("missing")
+        .arg("99999999999999")
+        .arg("wrong-id")
+        .ignore()
+        .query_async::<()>(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(registry.members().await.unwrap().len(), 4);
     let legacy = registry
         .members()
         .await

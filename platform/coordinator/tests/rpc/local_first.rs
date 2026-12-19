@@ -2202,7 +2202,8 @@ async fn cancelled_local_rpc_finishes_once_and_retry_reuses_the_owner() {
 #[tokio::test]
 #[ignore = "requires real Redis and generated mTLS certificates"]
 async fn existing_terminal_claim_reconciles_a_late_commit_into_scheduler_accounting() {
-    let mut rig = Rig::new().await;
+    // Keep the injected write pause longer than both Redis command budgets.
+    let mut rig = Rig::with_redis_timeout(1, Duration::from_millis(300)).await;
     let running = rig.nodes[0]
         .create_local_environment(Rig::request("late-delete", 0))
         .await
@@ -3480,6 +3481,10 @@ async fn local_first_replay_uses_native_published_spec_with_labels() {
     assert_eq!(stored.spec.scheduling.labels["note"], "line one\nline two");
     assert!(!stored.spec.env.contains_key("note"));
     assert!(stored.spec.scheduling.labels.contains_key("note"));
+    let inventory = rig.rpc.environment_metrics().await.unwrap();
+    assert!(inventory.contains(r#",tenant_id="tenant"} 1"#));
+    assert!(!inventory.contains("label_note"));
+    assert!(!inventory.contains("adx_environment_labels_dropped"));
     request
         .create
         .as_mut()

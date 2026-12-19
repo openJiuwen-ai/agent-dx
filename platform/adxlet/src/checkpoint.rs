@@ -5,9 +5,14 @@ use async_trait::async_trait;
 use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PauseRequest {
+    /// Planned upgrades may disconnect streams after this explicit grace period.
+    /// `None` waits for idle without disconnecting; `Some(0)` disconnects immediately.
+    /// A value requires a `task:` operation and must be at most 3600 seconds.
+    pub disconnect_streams_after_seconds: Option<u64>,
     pub operation_id: String,
     pub expected_revision: u64,
     pub retention: adx_core::lifecycle::RetentionPolicy,
+    /// Base Pause budget; an explicit upgrade disconnect grace is added separately.
     pub timeout_seconds: u64,
     /// Single-shot storage override. `None` keeps the Spec's pause policy
     /// storage; only `Shared` may override, because an automatic pause must
@@ -191,6 +196,7 @@ mod pause_request_storage_tests {
 
     fn request(storage: Option<CheckpointStorage>) -> PauseRequest {
         PauseRequest {
+            disconnect_streams_after_seconds: None,
             operation_id: "pause-1".into(),
             expected_revision: 1,
             retention: RetentionPolicy::Ttl { ttl_seconds: 60 },

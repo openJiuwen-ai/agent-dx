@@ -1,4 +1,5 @@
 use adx_core::{
+    scheduling::{Device, DeviceAllocation, DeviceKind, DeviceRequest},
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Resources, Result,
 };
 use adxlet::{Adxlet, Durability, Readiness, Routes, RuntimeDriver, StateSink};
@@ -722,34 +723,40 @@ async fn failed_create_releases_reservation_even_when_cleanup_and_commit_fail() 
     assert_eq!(node.used(), Resources::default());
 }
 
+fn single_card_node(
+    deps: &Arc<Dependencies>,
+    kind: DeviceKind,
+    ttl: Duration,
+) -> (Adxlet, EnvironmentSpec, Assignment) {
+    let node = node(deps);
+    let card = Device {
+        id: 0,
+        kind,
+        model: "x".into(),
+        healthy: true,
+    };
+    let mut request = spec("a");
+    request.scheduling.devices.push(DeviceRequest {
+        kind,
+        model: None,
+        count: 1,
+    });
+    let mut assigned = assignment(&request.id);
+    assigned.devices.push(DeviceAllocation {
+        id: card.id,
+        kind,
+        model: card.model.clone(),
+    });
+    node.update_devices(vec![card], ttl).unwrap();
+    (node, request, assigned)
+}
+
 #[tokio::test]
 async fn failed_create_releases_scalar_and_devices_before_cleanup_succeeds() {
-    use adx_core::scheduling::*;
     for kind in [DeviceKind::Gpu, DeviceKind::Npu] {
         let deps = Dependencies::new(false);
-        let node = node(&deps);
-        node.update_devices(
-            vec![Device {
-                id: 0,
-                kind,
-                model: "x".into(),
-                healthy: true,
-            }],
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        let mut first_spec = spec("a");
-        first_spec.scheduling.devices = vec![DeviceRequest {
-            kind,
-            model: None,
-            count: 1,
-        }];
-        let mut assigned = assignment("a");
-        assigned.devices = vec![DeviceAllocation {
-            id: 0,
-            kind,
-            model: "x".into(),
-        }];
+        let (node, mut first_spec, mut assigned) =
+            single_card_node(&deps, kind, Duration::from_secs(30));
         let first = node
             .environment(first_spec.clone(), assigned.clone())
             .unwrap();
@@ -1265,31 +1272,9 @@ async fn local_device_admission_is_atomic_and_failed_cleanup_keeps_cards_reserve
 
 #[tokio::test(start_paused = true)]
 async fn stale_device_inventory_preserves_capacity_and_existing_card_reservations() {
-    use adx_core::scheduling::*;
     let deps = Dependencies::new(false);
-    let node = node(&deps);
-    node.update_devices(
-        vec![Device {
-            id: 0,
-            kind: DeviceKind::Gpu,
-            model: "a".into(),
-            healthy: true,
-        }],
-        Duration::from_secs(1),
-    )
-    .unwrap();
-    let mut a = spec("a");
-    a.scheduling.devices = vec![DeviceRequest {
-        kind: DeviceKind::Gpu,
-        model: None,
-        count: 1,
-    }];
-    let mut assigned = assignment("a");
-    assigned.devices = vec![DeviceAllocation {
-        id: 0,
-        kind: DeviceKind::Gpu,
-        model: "a".into(),
-    }];
+    let (node, mut a, mut assigned) =
+        single_card_node(&deps, DeviceKind::Gpu, Duration::from_secs(1));
     let handle = node.environment(a.clone(), assigned.clone()).unwrap();
     tokio::time::advance(Duration::from_secs(2)).await;
     handle.create().await.unwrap();
@@ -2047,4 +2032,25 @@ async fn quota_termination_never_schedules_a_restart() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn failed_local_create_returns_the_card_and_late_release_cannot_take_it_back() {
+    let deps = Dependencies::new(false);
+    let (manager, mut request, owner) =
+        single_card_node(&deps, DeviceKind::Gpu, Duration::from_secs(30));
+    let hold = manager.reserve_local(&request).unwrap();
+    assert_eq!(hold.devices, owner.devices);
+    let failed_id = request.id.clone();
+    let handle = manager.environment(request.clone(), owner).unwrap();
+    *deps.fail_at.lock().unwrap() = Some("ready".into());
+    assert!(handle.create().await.is_err());
+    assert_eq!(manager.used(), Resources::default());
+    request.id = "replacement".into();
+    let next = manager.reserve_local(&request).unwrap();
+    assert_eq!(next.devices, hold.devices);
+    manager.release_local(&failed_id, &hold).unwrap();
+    assert_eq!(manager.used(), resources());
+    manager.release_local(&request.id, &next).unwrap();
+    assert_eq!(manager.used(), Resources::default());
 }

@@ -19,6 +19,7 @@ name = "adx-run-ingress"
 path = "src/bin/run_ingress.rs"
 
 [dependencies]
+adx-agent-store = { path = "../crates/store" }
 adx-agent-api = { path = "../api" }
 adx-agent-core = { path = "../crates/core" }
 adx-observability = { path = "../../../crates/observability" }

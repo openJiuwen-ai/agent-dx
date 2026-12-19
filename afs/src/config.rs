@@ -33,7 +33,9 @@ mod tls;
 
 pub use outlet::{DEFAULT_MOUNT_OPTIONS, OutletConfig};
 
-pub use hixl::{HixlConfig, HixlDeviceConfig, HixlFabricMemUnfold, HixlTransport};
+pub use hixl::{
+    HixlConfig, HixlDeviceConfig, HixlFabricMemUnfold, HixlLinkPriority, HixlTransport,
+};
 #[cfg(feature = "ownerfs")]
 pub(crate) use hixl::{MAX_OWNERFS_HIXL_SESSIONS_PER_HOME, MAX_OWNERFS_HIXL_SLOTS_PER_POOL};
 pub use tls::node_id_for_ipv4;
@@ -411,6 +413,9 @@ pub struct Cli {
     /// Adopt pre-existing first-level directories as OwnerFs workspaces at startup.
     #[arg(long)]
     pub ownerfs_adopt_on_startup: Option<bool>,
+    /// Preserve read-only peer opens' O_DIRECT on Home (default: false).
+    #[arg(long)]
+    pub ownerfs_peer_forward_o_direct: Option<bool>,
     /// Diagnostics only: the peer that the Node REST `diagnose` route probes.
     #[arg(long, hide = true)]
     pub peer_endpoint: Option<String>,
@@ -462,6 +467,11 @@ pub struct Cli {
     /// quota enabled for enforcement to work.
     #[arg(long)]
     pub ownerfs_quota_default_limit_bytes: Option<u64>,
+    /// OwnerFiles connections to each Home node (default 5, range 1..=16).
+    /// Each connection carries one HTTP/2 channel; more connections let
+    /// concurrent reads run in parallel instead of queueing behind one.
+    #[arg(long)]
+    pub ownerfs_peer_connections: Option<u8>,
     #[arg(long)]
     pub uds_path: Option<PathBuf>,
     #[arg(long)]
@@ -709,6 +719,7 @@ struct FileConfig {
     allow_volatile_meta: Option<bool>,
     ownerfs_mkdir_load_balance: Option<bool>,
     ownerfs_adopt_on_startup: Option<bool>,
+    ownerfs_peer_forward_o_direct: Option<bool>,
     peer_endpoint: Option<String>,
     advertise_endpoint: Option<String>,
     tls_encryption_enabled: Option<bool>,
@@ -725,6 +736,7 @@ struct FileConfig {
     ownerfs_data_dir: Option<PathBuf>,
     ownerfs_quota_enforced: Option<bool>,
     ownerfs_quota_default_limit_bytes: Option<u64>,
+    ownerfs_peer_connections: Option<u8>,
     uds_path: Option<PathBuf>,
     ownerfs_mount: Option<PathBuf>,
     experimental_ownerfs_workspace_bind: Option<bool>,
@@ -873,6 +885,7 @@ pub struct Config {
     pub allow_volatile_meta: bool,
     pub ownerfs_mkdir_load_balance: bool,
     pub ownerfs_adopt_on_startup: bool,
+    pub ownerfs_peer_forward_o_direct: bool,
     pub peer_endpoint: Option<String>,
     pub advertise_endpoint: Option<String>,
     pub auth_mode: AuthMode,
@@ -893,6 +906,8 @@ pub struct Config {
     pub ownerfs_quota_enforced: bool,
     /// Default workspace disk hard quota bytes (default 20 GiB).
     pub ownerfs_quota_default_limit_bytes: u64,
+    /// OwnerFiles connections to each Home node (default 5, range 1..=16).
+    pub ownerfs_peer_connections: u8,
     pub uds_path: PathBuf,
     pub ownerfs_mount: Option<PathBuf>,
     pub experimental_ownerfs_workspace_bind: bool,
@@ -973,7 +988,21 @@ impl Cli {
     }
 }
 
+/// Default number of OwnerFiles connections to each Home node.
+pub const DEFAULT_OWNER_FILES_CONNECTIONS: u8 = 5;
+/// Upper bound accepted for `ownerfs_peer_connections`.
+pub const MAX_OWNER_FILES_CONNECTIONS: u8 = 16;
+
 impl Config {
+    fn validate_ownerfs_peer_connections(&self) -> Result<()> {
+        if !(1..=MAX_OWNER_FILES_CONNECTIONS).contains(&self.ownerfs_peer_connections) {
+            return Err(invalid(format!(
+                "ownerfs_peer_connections must be 1..={MAX_OWNER_FILES_CONNECTIONS}"
+            )));
+        }
+        Ok(())
+    }
+
     /// 按默认值 < TOML < 显式 CLI 合并；所有可发现的配置错误在监听服务之前返回。
     /// Meta 可以没有文件后端；Node 至少启用一个。未指定 fs 时使用当前编译进去的集合。
     ///
@@ -1024,6 +1053,7 @@ impl Config {
         };
         let meta_store_named = cli.meta_store.is_some() || file.meta_store.is_some();
         let mut cfg = Self::merge(role, cli, file, resolved);
+        cfg.validate_ownerfs_peer_connections()?;
         let hixl_enabled = cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs);
         cfg.hixl.resolve_endpoints(
             cfg.advertise_endpoint.as_deref(),
@@ -1084,6 +1114,10 @@ impl Config {
             .ownerfs_quota_default_limit_bytes
             .or(file.ownerfs_quota_default_limit_bytes)
             .unwrap_or(20 * 1024 * 1024 * 1024);
+        let ownerfs_peer_connections = cli
+            .ownerfs_peer_connections
+            .or(file.ownerfs_peer_connections)
+            .unwrap_or(DEFAULT_OWNER_FILES_CONNECTIONS);
         Self {
             hixl: file.hixl.unwrap_or_default(),
             grpc_listen,
@@ -1125,6 +1159,10 @@ impl Config {
                 .ownerfs_adopt_on_startup
                 .or(file.ownerfs_adopt_on_startup)
                 .unwrap_or(false),
+            ownerfs_peer_forward_o_direct: cli
+                .ownerfs_peer_forward_o_direct
+                .or(file.ownerfs_peer_forward_o_direct)
+                .unwrap_or(false),
             peer_endpoint: cli.peer_endpoint.or(file.peer_endpoint),
             advertise_endpoint: cli.advertise_endpoint.or(file.advertise_endpoint),
             auth_mode,
@@ -1144,6 +1182,7 @@ impl Config {
             ownerfs_data_dir,
             ownerfs_quota_enforced,
             ownerfs_quota_default_limit_bytes,
+            ownerfs_peer_connections,
             uds_path: cli
                 .uds_path
                 .or(file.uds_path)
@@ -1686,6 +1725,53 @@ mod ownerfs_quota_default_tests {
         )
         .unwrap();
         assert!(cfg.ownerfs_quota_enforced);
+    }
+}
+
+#[cfg(all(test, feature = "ownerfs"))]
+mod ownerfs_peer_o_direct_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_o_direct_is_not_forwarded_by_default() {
+        let cfg =
+            Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--fs", "ownerfs"])).unwrap();
+        assert!(!cfg.ownerfs_peer_forward_o_direct);
+    }
+
+    #[test]
+    fn read_only_o_direct_can_be_forwarded_explicitly() {
+        let cfg = Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--ownerfs-peer-forward-o-direct",
+                "true",
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.ownerfs_peer_forward_o_direct);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "auth_mode='plain'\nownerfs_peer_forward_o_direct = true\n",
+        )
+        .unwrap();
+        let cfg = Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--config",
+                file.path().to_str().unwrap(),
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.ownerfs_peer_forward_o_direct);
     }
 }
 

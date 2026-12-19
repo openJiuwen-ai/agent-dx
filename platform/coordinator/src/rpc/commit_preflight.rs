@@ -116,9 +116,8 @@ async fn prepare(
     state.healthy()?;
     let id = &record.assignment.node_id;
     if state.heartbeat_expired(id, owner.heartbeat_timeout) {
-        let result = state.invalidate_node(id).await;
-        owner.changed.notify_waiters();
-        result?;
+        state.lifecycle.revoke(id);
+        return Err(Error::Conflict);
     }
     if state.live.get(id).is_none_or(|live| live.expired)
         || state

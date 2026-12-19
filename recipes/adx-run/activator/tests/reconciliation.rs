@@ -6,14 +6,11 @@ use adx_activator::{
 };
 use adx_agent_core::{
     alias::{AliasConfig, VersionWeight},
-    discovery::{ranked_endpoints, ActivatorEndpoint, MemberCondition},
+    discovery::{shard_owner, ActivatorEndpoint, MemberCondition},
     environment::*,
     *,
 };
-use adx_agent_store::{
-    discovery::RedisRegistry, AgentState, Check, Key, Put, Record, RedisRepository, Repository,
-    Transaction,
-};
+use adx_agent_store::{discovery::RedisRegistry, AgentState, RedisRepository};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
@@ -23,8 +20,9 @@ use std::{
 #[derive(Default)]
 struct Platform(
     Mutex<BTreeMap<String, EnvironmentObservation>>,
-    Mutex<Vec<u8>>,
-    Mutex<VecDeque<EnvironmentError>>,
+    Mutex<Vec<String>>,
+    Mutex<VecDeque<(EnvironmentError, Option<EnvironmentPhase>)>>,
+    Mutex<Option<String>>,
 );
 #[async_trait::async_trait]
 impl Environment for Platform {
@@ -40,6 +38,8 @@ impl Environment for Platform {
                 tenant: request.tenant.clone(),
                 phase: EnvironmentPhase::Running,
                 ready: true,
+                assignment_generation: None,
+                creation_generation: None,
                 runtime_id: Some(request.id.clone()),
                 message: None,
             })
@@ -57,6 +57,9 @@ impl Environment for Platform {
         _tenant: &str,
         id: &str,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
+        if self.3.lock().unwrap().as_deref() == Some(id) {
+            return Err(EnvironmentError::Unavailable("deletion unavailable".into()));
+        }
         let mut records = self.0.lock().unwrap();
         let record = records.get_mut(id).ok_or(EnvironmentError::NotFound)?;
         record.phase = EnvironmentPhase::Deleted;
@@ -75,15 +78,20 @@ impl Environment for Platform {
         record.ready = false;
         Ok(record.clone())
     }
-    async fn pause_attempt(
+    async fn pause_candidate(
         &self,
         tenant: &str,
         id: &str,
         timeout_seconds: u64,
-        attempt: u8,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
-        self.1.lock().unwrap().push(attempt);
-        if let Some(error) = self.2.lock().unwrap().pop_front() {
+        self.1.lock().unwrap().push(id.to_owned());
+        if let Some((error, phase)) = self.2.lock().unwrap().pop_front() {
+            if let Some(phase) = phase {
+                let mut records = self.0.lock().unwrap();
+                let record = records.get_mut(id).unwrap();
+                record.phase = phase;
+                record.ready = false;
+            }
             return Err(error);
         }
         self.pause(tenant, id, timeout_seconds).await
@@ -152,6 +160,7 @@ async fn fixture() -> (
             .unwrap();
     }
     let config = AliasConfig {
+        rules: Vec::new(),
         tenant: "tenant".into(),
         template: "agent".into(),
         alias: "production".into(),
@@ -239,7 +248,7 @@ async fn short_round_leaves_a_ready_candidate_running_for_the_next_round() {
 
 #[tokio::test]
 #[ignore = "requires disposable Redis with notify-keyspace-events K$g"]
-async fn candidate_pause_reuses_unknown_attempt_then_rotates_after_conflict() {
+async fn candidate_pause_preserves_running_candidate_and_retires_failed_one() {
     let (_, _, state, activator, platform, mut config) = fixture().await;
     let scope = scope("pause-retry");
     activator
@@ -249,21 +258,47 @@ async fn candidate_pause_reuses_unknown_attempt_then_rotates_after_conflict() {
     pause_current(&platform, &state, &scope).await;
     select(&state, &mut config, "2").await;
     platform.2.lock().unwrap().extend([
-        EnvironmentError::OutcomeUnknown("reply lost".into()),
-        EnvironmentError::Conflict("operation definitively rejected".into()),
+        (EnvironmentError::OutcomeUnknown("reply lost".into()), None),
+        (EnvironmentError::Conflict("busy".into()), None),
+        (
+            EnvironmentError::Invalid("operation definitively rejected".into()),
+            Some(EnvironmentPhase::Failed),
+        ),
     ]);
-    for _ in 0..2 {
-        assert!(activator
+    assert!(matches!(
+        activator
             .reconcile_binding(&scope, unix_time_millis() + 120_000)
-            .await
-            .is_err());
-    }
+            .await,
+        Err(adx_activator::Error::OutcomeUnknown(_))
+    ));
+    let binding = state.binding(&scope).await.unwrap().unwrap();
+    let failed = binding.secondary.unwrap().environment.environment_id;
+    assert!(matches!(
+        activator
+            .reconcile_binding(&scope, unix_time_millis() + 120_000)
+            .await,
+        Err(adx_activator::Error::Conflict(_))
+    ));
+    assert!(!activator
+        .reconcile_binding(&scope, unix_time_millis() + 120_000)
+        .await
+        .unwrap());
+    let binding = state.binding(&scope).await.unwrap().unwrap();
+    assert!(binding.secondary.is_none());
+    assert_eq!(binding.current.version, "1");
+    assert_eq!(
+        platform.0.lock().unwrap()[&failed].phase,
+        EnvironmentPhase::Deleted
+    );
     let replacement = Activator::new(state.clone(), platform.clone());
     replacement
         .reconcile_binding(&scope, unix_time_millis() + 120_000)
         .await
         .unwrap();
-    assert_eq!(*platform.1.lock().unwrap(), vec![0, 0, 1]);
+    let pauses = platform.1.lock().unwrap().clone();
+    assert_eq!(pauses.len(), 4);
+    assert!(pauses[..3].iter().all(|id| id == &failed));
+    assert_ne!(pauses[3], failed);
     assert_eq!(
         state
             .binding(&scope)
@@ -278,116 +313,76 @@ async fn candidate_pause_reuses_unknown_attempt_then_rotates_after_conflict() {
 
 #[tokio::test]
 #[ignore = "requires disposable Redis with notify-keyspace-events K$g"]
-async fn failed_candidate_rebuilds_wait_through_long_cooldowns_and_recover() {
+async fn failed_candidate_cleanup_retries_without_delaying_other_bindings() {
     let (store, registry, state, activator, platform, mut config) = fixture().await;
-    let scope = scope("candidate-rebuild");
-    let original = activator
-        .activate(&scope, None, unix_time_millis() + 5_000)
+    let failed = scope("candidate-rebuild");
+    let healthy = scope("healthy");
+    for scope in [&failed, &healthy] {
+        activator
+            .activate(scope, None, unix_time_millis() + 5_000)
+            .await
+            .unwrap();
+        pause_current(&platform, &state, scope).await;
+    }
+    let old = state.binding(&failed).await.unwrap().unwrap().current;
+    select(&state, &mut config, "2").await;
+    // Set up a known failed candidate through the same durable Binding metadata as a restart.
+    let candidate = state
+        .prepare_binding(&failed)
         .await
         .unwrap()
-        .binding;
-    pause_current(&platform, &state, &scope).await;
-    select(&state, &mut config, "2").await;
-    let key = Key::new(
-        "binding-rollout",
-        &["tenant", "agent", "alias", "production", &scope.binding_id],
-    )
-    .unwrap();
-    let deadline = unix_time_millis() + 120_000;
-    for (failed, delay) in [5_u64, 15, 45, 120, 300, 300].into_iter().enumerate() {
-        let short = activator
-            .reconcile_binding(&scope, unix_time_millis() + 15_000)
-            .await;
-        assert!(matches!(
-            short,
-            Err(adx_activator::Error::OutcomeUnknown(_))
-        ));
-        let candidate = state
-            .binding(&scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .secondary
-            .unwrap()
-            .environment;
-        platform
-            .0
-            .lock()
-            .unwrap()
-            .get_mut(&candidate.environment_id)
-            .unwrap()
-            .phase = EnvironmentPhase::Failed;
-        let before = unix_time_millis();
-        assert!(!activator.reconcile_binding(&scope, deadline).await.unwrap());
-        assert!(!activator.reconcile_binding(&scope, deadline).await.unwrap());
-        assert_eq!(
-            platform.0.lock().unwrap()[&candidate.environment_id].phase,
-            EnvironmentPhase::Deleted
-        );
-
-        let progress = store.get(&key).await.unwrap().unwrap();
-        let retry_at = progress.value["retry_after_unix_ms"].as_u64().unwrap();
-        assert_eq!(progress.value["failed_candidates"], failed + 1);
-        assert!(retry_at >= before + delay * 1_000);
-        assert!(retry_at <= unix_time_millis() + delay * 1_000);
-
-        let restarted = Activator::new(state.clone(), platform.clone());
-        for _ in 0..2 {
-            assert!(matches!(
-                restarted.reconcile_binding(&scope, deadline).await,
-                Err(adx_activator::Error::CreationDeferred { retry_after_unix_ms }) if retry_after_unix_ms == retry_at
-            ));
-        }
-        let binding = state.binding(&scope).await.unwrap().unwrap();
-        assert_eq!(binding.current, original.current);
-        assert!(binding.secondary.is_none());
-        assert_eq!(platform.0.lock().unwrap().len(), failed + 2);
-
-        // Age only the persisted deadline, without waiting five minutes per test.
-        let mut due = progress.value;
-        let next_retry = if failed == 5 {
-            unix_time_millis() + 500
-        } else {
-            0
-        };
-        due["retry_after_unix_ms"] = next_retry.into();
-        assert!(store
-            .commit(
-                &Transaction::new(
-                    vec![Check {
-                        key: key.clone(),
-                        expected: Some(progress.revision)
-                    }],
-                    vec![Put {
-                        key: key.clone(),
-                        record: Record::new(&due).unwrap()
-                    }],
-                )
-                .unwrap()
-            )
-            .await
-            .unwrap());
-    }
-    let restarted = Arc::new(Activator::new(state.clone(), platform));
+        .secondary
+        .unwrap()
+        .environment;
+    platform.0.lock().unwrap().insert(
+        candidate.environment_id.clone(),
+        EnvironmentObservation {
+            id: candidate.environment_id.clone(),
+            tenant: failed.tenant.clone(),
+            phase: EnvironmentPhase::Failed,
+            ready: false,
+            assignment_generation: None,
+            creation_generation: None,
+            runtime_id: None,
+            message: None,
+        },
+    );
+    *platform.3.lock().unwrap() = Some(candidate.environment_id.clone());
     let worker = Reconciliation::start(
-        restarted,
-        store.clone(),
+        activator,
+        store,
         registry,
-        registration("cooldown-restart"),
+        registration("candidate-cleanup"),
         settings(),
         true,
         ready_condition(),
     )
     .await
     .unwrap();
-    converged(&state, &scope, "2").await;
-    let binding = state.binding(&scope).await.unwrap().unwrap();
-    assert_ne!(
-        binding.current.environment_id,
-        original.current.environment_id
-    );
-    assert_eq!(binding.current.version, "2");
-    assert!(store.get(&key).await.unwrap().is_none());
+    tokio::time::timeout(Duration::from_secs(3), converged(&state, &healthy, "2"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let binding = state.binding(&failed).await.unwrap().unwrap();
+            let secondary = binding.secondary.unwrap();
+            if secondary.intent == SecondaryIntent::Retiring {
+                assert_eq!(binding.current, old);
+                assert_eq!(secondary.environment, candidate);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    *platform.3.lock().unwrap() = None;
+    converged(&state, &failed, "1").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let binding = state.binding(&failed).await.unwrap().unwrap();
+    assert_eq!(binding.current, old);
+    assert!(binding.secondary.is_none());
+    converged(&state, &failed, "2").await;
     worker.shutdown(Duration::from_secs(5)).await.unwrap();
 }
 
@@ -404,7 +399,14 @@ async fn member_removal_transfers_unfinished_bindings_without_an_alias_update() 
         .collect();
     let scope = (0..100)
         .map(|i| scope(&i.to_string()))
-        .find(|scope| ranked_endpoints(scope, &members)[0].id == "departing")
+        .find(|scope| {
+            shard_owner(
+                config.bucket(&scope.binding_id) % adx_agent_core::alias::SHARDS,
+                &members,
+            )
+            .unwrap()
+            .id == "departing"
+        })
         .unwrap();
     let original = activator
         .activate(&scope, None, unix_time_millis() + 5000)
@@ -775,5 +777,74 @@ async fn unpaused_current_defers_candidate_without_holding_a_worker() {
     assert!(!platform.0.lock().unwrap().contains_key(candidate));
     pause_current(&platform, &state, &waiting).await;
     converged(&state, &waiting, "2").await;
+    worker.shutdown(Duration::from_secs(5)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis with keyspace notifications"]
+async fn zero_weight_prefix_and_exact_exception_converge_without_creating_absent_ids() {
+    let (store, registry, state, activator, platform, mut config) = fixture().await;
+    let selected = scope("team-用户");
+    let excluded = scope("team-admin");
+    for s in [&selected, &excluded] {
+        activator
+            .activate(s, None, unix_time_millis() + 5000)
+            .await
+            .unwrap();
+        pause_current(&platform, &state, s).await;
+    }
+    let worker = Reconciliation::start(
+        activator.clone(),
+        store,
+        registry,
+        registration("targeted"),
+        settings(),
+        true,
+        ready_condition(),
+    )
+    .await
+    .unwrap();
+    let (revision, _) = state
+        .alias("tenant", "agent", "production")
+        .await
+        .unwrap()
+        .unwrap();
+    config.versions.push(VersionWeight {
+        version: "2".into(),
+        weight: 0,
+    });
+    let rule = |pattern: &str, version: &str| adx_agent_core::alias::Rule {
+        pattern: pattern.into(),
+        version: version.into(),
+    };
+    config.rules = vec![
+        rule("^team-admin$", "1"),
+        rule("^team-.*$", "2"),
+        rule("^missing$", "2"),
+    ];
+    let revision = state.put_alias(&config, Some(&revision)).await.unwrap();
+    converged(&state, &selected, "2").await;
+    assert_eq!(
+        state
+            .binding(&excluded)
+            .await
+            .unwrap()
+            .unwrap()
+            .current
+            .version,
+        "1"
+    );
+    config.rules.remove(0);
+    let revision = state.put_alias(&config, Some(&revision)).await.unwrap();
+    converged(&state, &excluded, "2").await;
+    for s in [&selected, &excluded] {
+        pause_current(&platform, &state, s).await;
+    }
+    config.rules.clear();
+    state.put_alias(&config, Some(&revision)).await.unwrap();
+    for s in [&selected, &excluded] {
+        converged(&state, s, "1").await;
+    }
+    assert!(state.binding(&scope("missing")).await.unwrap().is_none());
     worker.shutdown(Duration::from_secs(5)).await.unwrap();
 }
