@@ -31,7 +31,12 @@ fn settings_are_validated_after_merging() {
         .contains("0"));
     assert!(defaults
         .patch(&serde_json::json!({"reserved_replicas":1}))
-        .is_err());
+        .unwrap_err()
+        .contains("unknown"));
+    assert!(defaults
+        .patch(&serde_json::json!({"unknown": "not-a-number"}))
+        .unwrap_err()
+        .contains("unknown"));
     assert_eq!(
         defaults
             .patch(&serde_json::json!({"scale_in_window_seconds":120}))

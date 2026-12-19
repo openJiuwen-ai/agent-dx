@@ -86,17 +86,17 @@ impl PoolSettings {
             .ok_or("changes must be a nonempty object")?;
         let mut next = self.clone();
         for (k, v) in fields {
-            let n = v
+            let field = match k.as_str() {
+                "scale_in_window_seconds" => &mut next.scale_in_window_seconds,
+                "scale_out_cooldown_seconds" => &mut next.scale_out_cooldown_seconds,
+                "scale_in_cooldown_seconds" => &mut next.scale_in_cooldown_seconds,
+                "drain_alert_seconds" => &mut next.drain_alert_seconds,
+                _ => return Err(format!("unknown changes.{k}, remove this field")),
+            };
+            *field = v
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| format!("changes.{k}={v} must be an unsigned 32-bit integer"))?;
-            match k.as_str() {
-                "scale_in_window_seconds" => next.scale_in_window_seconds = n,
-                "scale_out_cooldown_seconds" => next.scale_out_cooldown_seconds = n,
-                "scale_in_cooldown_seconds" => next.scale_in_cooldown_seconds = n,
-                "drain_alert_seconds" => next.drain_alert_seconds = n,
-                _ => return Err(format!("unknown changes.{k}, remove this field")),
-            }
         }
         if next.scale_in_window_seconds == 0 {
             return Err("scale_in_window_seconds=0 must be positive".into());
