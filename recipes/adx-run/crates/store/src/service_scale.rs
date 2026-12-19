@@ -38,10 +38,25 @@ impl AgentState {
         let base = pool.policy.reserved_replicas;
         let mut cap = Capacity::default();
         let mut groups = BTreeSet::new();
+        let mut eligible = BTreeSet::new();
+        let cutoff = pool
+            .control
+            .startup_ms
+            .get(version)
+            .filter(|samples| samples.len() >= 5)
+            .map_or(now, |samples| {
+                let mut sorted = samples.clone();
+                sorted.sort_unstable();
+                let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
+                now.saturating_add(p95).saturating_add(100)
+            });
         let mut earliest = None::<u64>;
         for w in &queue.items {
             if w.pinned.is_some() {
                 continue;
+            }
+            if w.until > cutoff {
+                eligible.insert(&w.session);
             }
             if groups.insert(&w.session) {
                 cap.queued += 1;
@@ -73,7 +88,12 @@ impl AgentState {
         let budget = u32::try_from(u64::from(pool.policy.max_replicas).saturating_sub(allocated))
             .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
         let active = pool.active_members(version);
-        let added = cap.additional(base, concurrency).min(budget);
+        // Permit one cold start after scale-to-zero, even with a short budget.
+        let minimum = u32::from(cap.queued > 0 && cap.ready == 0 && cap.pending == 0);
+        let queued = task_count(eligible.len())?.max(minimum);
+        let added = Capacity { queued, ..cap }
+            .additional(base, concurrency)
+            .min(budget);
         let mut target = active.saturating_add(added).max(base);
         let elastic = added.saturating_sub(base.saturating_sub(active));
         let tasks = &mut pool.control.pending_creates;
