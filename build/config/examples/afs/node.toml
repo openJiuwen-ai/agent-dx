@@ -180,6 +180,11 @@ dfs_write_buffer_idle_bytes = 134217728
 # trusted_peers = ["node-192-0-2-11"] # Add its IP to cluster_nodes first.
 # Enable only when opened data is immutable and read authorization stays valid.
 # ownerfs_snapshot_reads = false
+# Optional per-lane SDK READ depth (0 = sync, 1..4 = direct async).
+# reader_async_depth = 0
+# Retain verified, registered Host slots for immutable snapshots. Requires
+# direct RoCE or UB CTP and receive capacity beyond one native read group.
+# reader_shared_slots = false
 # Buffered HIXL writes require opt-in on both sides.
 # ownerfs_buffered_writes = false
 # Shared defaults for all HIXL modes: 2 GiB of window memory per lane,

@@ -42,6 +42,8 @@ pub const MAX_DIRECT_REGISTRATIONS: usize = 4000;
 const ERR_BYTES: usize = 512;
 /// Maximum descriptors in one native transfer batch. Mirrors `AFS_HIXL_MAX_BATCH_WINDOWS`.
 pub const MAX_BATCH_WINDOWS: usize = 64;
+/// Upper bound on outstanding native READs per lane. Zero keeps TransferSync.
+pub const MAX_READER_ASYNC_DEPTH: usize = 4;
 
 /// Default fixed Host-window size.
 pub const DEFAULT_WINDOW_BYTES: usize = 4 * 1024 * 1024;
@@ -177,6 +179,10 @@ pub struct RuntimeOptions {
     pub export_slots: usize,
     pub transport: ReadTransport,
     pub link_priority: Option<LinkPriority>,
+    /// Maximum outstanding READ batches on this lane; zero selects synchronous READ.
+    pub reader_async_depth: usize,
+    /// Use registered ordinary Host receive pages for shared snapshot replies.
+    pub reader_shared_slots: bool,
     pub fabric_mem_options: FabricMemOptions,
     /// Enable the native Device buffer pool. Required for HCCS relay; forbidden for FabricMem and UB CTP.
     pub buffer_pool: bool,
@@ -195,6 +201,8 @@ impl Default for RuntimeOptions {
             export_slots: DEFAULT_EXPORT_SLOTS,
             transport: ReadTransport::Roce,
             link_priority: None,
+            reader_async_depth: 0,
+            reader_shared_slots: false,
             fabric_mem_options: FabricMemOptions::default(),
             buffer_pool: false,
             buffer_pool_count: 4,
@@ -319,6 +327,10 @@ pub struct HixlReadTiming {
     pub owner_queue: Duration,
     /// Native HIXL transfer duration, absent if the transport cannot report it.
     pub sdk_transfer: Option<Duration>,
+    /// Time spent in the async submission call, not its completion latency.
+    pub async_submit: Option<Duration>,
+    /// Submitted but not yet reaped batches including this one, on the same lane.
+    pub async_inflight: Option<usize>,
     /// Copy from the pinned Host windows into the returned buffer, off the
     /// ACL owner thread; the windows are copied concurrently.
     pub output_copy: Option<Duration>,
@@ -528,6 +540,74 @@ struct NativeReadTiming {
     sdk_transfer: Option<Duration>,
 }
 
+/// A read-only view of one completed direct READ window. Keeping any view
+/// alive pins the entire batch. The final drop waits for queue space, not
+/// for the ACL owner to finish recycling the slots.
+#[derive(Clone)]
+pub struct HixlPinnedSlot {
+    #[cfg(feature = "hixl")]
+    _batch: Arc<ReceiveBatch>,
+    #[cfg(feature = "hixl")]
+    slot: PinnedSlot,
+    #[cfg(not(feature = "hixl"))]
+    unavailable: std::convert::Infallible,
+}
+
+impl fmt::Debug for HixlPinnedSlot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HixlPinnedSlot")
+            .field("length", &self.as_ref().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsRef<[u8]> for HixlPinnedSlot {
+    fn as_ref(&self) -> &[u8] {
+        #[cfg(not(feature = "hixl"))]
+        {
+            match self.unavailable {}
+        }
+        #[cfg(feature = "hixl")]
+        {
+            // SAFETY: A successful SDK READ initialized this checked range in one Host
+            // allocation. The shared batch excludes reuse and shutdown while
+            // borrowed. Disconnect preserves the pool; quarantine retains it.
+            unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::with_exposed_provenance(self.slot.address),
+                    self.slot.length,
+                )
+            }
+        }
+    }
+}
+
+#[cfg(feature = "hixl")]
+struct ReceiveBatch {
+    runtime: Arc<HixlRuntime>,
+    slots: Vec<usize>,
+}
+
+#[cfg(feature = "hixl")]
+impl Drop for ReceiveBatch {
+    fn drop(&mut self) {
+        // Enqueue before returning the caller's permit: a subsequent READ
+        // must follow this batch on the same bounded owner FIFO.
+        let slots = std::mem::take(&mut self.slots);
+        let command = Command::RecycleReceives { slots };
+        if self.runtime.sender.send(command).is_err() {
+            self.runtime.fence_lost_owner();
+        }
+    }
+}
+
+#[cfg(any(feature = "hixl", test))]
+enum ReadTarget {
+    Copy(Vec<u8>),
+    Pinned,
+}
+
 /// One receive slot a completed READ left pinned for its caller to copy.
 #[cfg(any(feature = "hixl", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -561,6 +641,34 @@ struct NativeTransferWindow {
     len: usize,
 }
 
+/// Slot IDs, native descriptors and caller-owned output must stay associated until completion.
+#[cfg(any(feature = "hixl", test))]
+struct ReadPlan {
+    slots: Vec<usize>,
+    windows: Vec<NativeTransferWindow>,
+    addresses: Vec<u64>,
+    output: Vec<u8>,
+    owner_queue: Duration,
+}
+
+#[cfg(any(feature = "hixl", test))]
+impl ReadPlan {
+    fn finish<B: NativeBackend>(
+        self,
+        core: &mut RuntimeCore<B>,
+        timing: NativeReadTiming,
+    ) -> Result<PinnedRead, HixlError> {
+        core.pin_completed(
+            &self.slots,
+            &self.windows,
+            &self.addresses,
+            self.output,
+            self.owner_queue,
+            timing.sdk_transfer,
+        )
+    }
+}
+
 /// The only fakeable boundary in unit tests: every implementation below this
 /// trait represents the external CANN/HIXL/ACL side of the transport.
 #[cfg(any(feature = "hixl", test))]
@@ -588,6 +696,19 @@ trait NativeBackend: Send + 'static {
         addresses: &mut [u64],
         timeout_ms: u32,
     ) -> Result<NativeReadTiming, NativeCallError>;
+    #[cfg(feature = "hixl")]
+    fn submit_read(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        peer: &str,
+        timeout_ms: u32,
+    ) -> Result<u64, NativeCallError>;
+    #[cfg(feature = "hixl")]
+    fn poll_read(
+        &mut self,
+        id: u64,
+        addresses: &mut [u64],
+    ) -> Result<Option<NativeReadTiming>, NativeCallError>;
     fn write_batch(
         &mut self,
         windows: &[NativeTransferWindow],
@@ -1144,42 +1265,69 @@ impl<B: NativeBackend> RuntimeCore<B> {
         HixlError::new(phase, kind, error.status, error.message).with_read_in_flight()
     }
 
-    /// One native READ call carrying every window in `windows`.  Each tuple is
-    /// `(remote_addr, length)`. The slots stay pinned on success so the caller
-    /// can copy them into `output` off this thread, then release them.
+    fn prepare_read(
+        &mut self,
+        peer: &str,
+        windows: &[(u64, usize)],
+        target: ReadTarget,
+        owner_queue: Duration,
+    ) -> Result<ReadPlan, HixlError> {
+        let phase = HixlPhase::SubmitRead;
+        let total = self.validate_transfer(peer, windows, phase)?;
+        let output = match target {
+            ReadTarget::Copy(output) => {
+                if !output.is_empty() || output.capacity() < total {
+                    return Err(HixlError::new(
+                        phase,
+                        HixlErrorKind::InvalidArgument,
+                        None,
+                        "batch READ output cannot hold the submitted windows",
+                    ));
+                }
+                output
+            }
+            ReadTarget::Pinned => {
+                if !self.options.reader_shared_slots
+                    || self.options.buffer_pool
+                    || windows.len() > MAX_BATCH_WINDOWS
+                {
+                    return Err(HixlError::new(
+                        phase,
+                        HixlErrorKind::InvalidArgument,
+                        None,
+                        "pinned READ requires one bounded batch of registered direct windows",
+                    ));
+                }
+                Vec::new()
+            }
+        };
+        let (slots, native_windows) = self.reserve_transfer_slots(windows, phase)?;
+        Ok(ReadPlan {
+            addresses: vec![0; slots.len()],
+            slots,
+            windows: native_windows,
+            output,
+            owner_queue,
+        })
+    }
+
+    /// Reads every window in one blocking SDK call; leave completed slots pinned for the caller.
     fn read_batch(
         &mut self,
         peer: &str,
         windows: &[(u64, usize)],
-        output: Vec<u8>,
+        target: ReadTarget,
         deadline: Instant,
         owner_queue: Duration,
     ) -> Result<PinnedRead, HixlError> {
         let phase = HixlPhase::SubmitRead;
-        let total = self.validate_transfer(peer, windows, phase)?;
-        if !output.is_empty() || output.capacity() < total {
-            return Err(HixlError::new(
-                HixlPhase::SubmitRead,
-                HixlErrorKind::InvalidArgument,
-                None,
-                "batch READ output cannot hold the submitted windows",
-            ));
-        }
-        let (slots, native_windows) = self.reserve_transfer_slots(windows, phase)?;
-        let mut addresses = vec![0_u64; native_windows.len()];
-        let timeout_ms = self.transfer_timeout(deadline, phase, &slots)?;
+        let mut plan = self.prepare_read(peer, windows, target, owner_queue)?;
+        let timeout_ms = self.transfer_timeout(deadline, phase, &plan.slots)?;
         let timing = self
             .backend
-            .read_sync_batch(&native_windows, peer, &mut addresses, timeout_ms)
-            .map_err(|error| self.transfer_failure(&slots, phase, error))?;
-        self.pin_completed(
-            &slots,
-            &native_windows,
-            &addresses,
-            output,
-            owner_queue,
-            timing.sdk_transfer,
-        )
+            .read_sync_batch(&plan.windows, peer, &mut plan.addresses, timeout_ms)
+            .map_err(|error| self.transfer_failure(&plan.slots, phase, error))?;
+        plan.finish(self, timing)
     }
 
     fn pin_completed(
@@ -1191,17 +1339,28 @@ impl<B: NativeBackend> RuntimeCore<B> {
         owner_queue: Duration,
         sdk_transfer: Option<Duration>,
     ) -> Result<PinnedRead, HixlError> {
+        let invalid = |core: &mut Self| {
+            core.quarantine_receives(slots);
+            HixlError::new(
+                HixlPhase::CompleteRead,
+                HixlErrorKind::EnginePoisoned,
+                None,
+                "native READ returned incomplete or invalid slot addresses",
+            )
+        };
+        if slots.is_empty() || slots.len() != windows.len() || slots.len() != addresses.len() {
+            return Err(invalid(self));
+        }
         let mut pinned = Vec::with_capacity(slots.len());
         for ((&slot_id, window), address) in slots.iter().zip(windows).zip(addresses) {
-            let Some(address) = usize::try_from(*address).ok().filter(|value| *value != 0) else {
-                self.quarantine_receives(slots);
-                return Err(HixlError::new(
-                    HixlPhase::CompleteRead,
-                    HixlErrorKind::EnginePoisoned,
-                    None,
-                    "native READ completed without a usable slot address",
-                ));
-            };
+            let address = usize::try_from(*address).map_err(|_| invalid(self))?;
+            if address == 0
+                || address.checked_add(window.len).is_none()
+                || window.slot_id != slot_id as u64
+                || !(1..=self.options.window_bytes).contains(&window.len)
+            {
+                return Err(invalid(self));
+            }
             pinned.push(PinnedSlot {
                 slot_id,
                 address,
@@ -1215,6 +1374,8 @@ impl<B: NativeBackend> RuntimeCore<B> {
                 owner_queue,
                 sdk_transfer,
                 output_copy: None,
+                async_submit: None,
+                async_inflight: None,
             },
         })
     }
@@ -1385,6 +1546,30 @@ fn validate_options(options: &RuntimeOptions) -> Result<usize, HixlError> {
                 message,
             )
         })?;
+    if options.reader_shared_slots
+        && (options.buffer_pool
+            || !matches!(
+                options.transport,
+                ReadTransport::Roce | ReadTransport::UbCtp
+            ))
+    {
+        return Err(HixlError::new(
+            HixlPhase::Initialize,
+            HixlErrorKind::InvalidArgument,
+            None,
+            "reader_shared_slots requires direct RoCE or UB CTP Host windows",
+        ));
+    }
+    if options.reader_async_depth > MAX_READER_ASYNC_DEPTH.min(options.receive_slots)
+        || (options.reader_async_depth != 0 && options.buffer_pool)
+    {
+        return Err(HixlError::new(
+            HixlPhase::Initialize,
+            HixlErrorKind::InvalidArgument,
+            None,
+            "reader_async_depth requires direct transfer and cannot exceed four or the receive slot count",
+        ));
+    }
     if options.transport != ReadTransport::UbCtp && options.link_priority.is_some() {
         return Err(HixlError::new(
             HixlPhase::Initialize,
@@ -1570,7 +1755,7 @@ enum Command {
     ReadBatch {
         peer: String,
         windows: Vec<(u64, usize)>,
-        output: Vec<u8>,
+        target: ReadTarget,
         queued_at: Instant,
         deadline: Instant,
         reply: SyncSender<Result<PinnedRead, HixlError>>,
@@ -1581,6 +1766,9 @@ enum Command {
         bytes: Vec<u8>,
         deadline: Instant,
         reply: SyncSender<Result<(), HixlError>>,
+    },
+    RecycleReceives {
+        slots: Vec<usize>,
     },
     ReleaseReceives {
         slots: Vec<usize>,
@@ -1902,20 +2090,7 @@ impl HixlRuntime {
         }
         #[cfg(feature = "hixl")]
         {
-            let (reply, receiver) = mpsc::sync_channel(1);
-            let queued_at = Instant::now();
-            self.send(
-                Command::ReadBatch {
-                    peer: peer.to_owned(),
-                    windows: windows.to_vec(),
-                    output,
-                    queued_at,
-                    deadline,
-                    reply,
-                },
-                HixlPhase::SubmitRead,
-            )?;
-            let mut pinned = recv_reply(receiver, HixlPhase::CompleteRead)?;
+            let mut pinned = self.submit_read(peer, windows, ReadTarget::Copy(output), deadline)?;
             let copy_started = Instant::now();
             let length = pinned.slots.iter().map(|slot| slot.length).sum();
             let copied = copy_pinned(&pinned.slots, &mut pinned.output, length);
@@ -1930,6 +2105,73 @@ impl HixlRuntime {
                 },
             })
         }
+    }
+
+    /// Reads `(remote_address, length)` windows in order without an output
+    /// copy. The last view or clone queues all receive slots for release together.
+    /// Keep remote exports reserved through completion, as for copied reads.
+    ///
+    /// # Errors
+    /// Rejects relay pools, empty or oversized batches and invalid windows.
+    /// Admission, deadline and transfer errors follow `read_batch_timed_into`;
+    /// an uncertain transfer requires quarantining the remote exports.
+    pub fn read_pinned_batch(
+        self: &Arc<Self>,
+        peer: &str,
+        windows: &[(u64, usize)],
+        deadline: Instant,
+    ) -> Result<(Vec<HixlPinnedSlot>, HixlReadTiming), HixlError> {
+        #[cfg(not(feature = "hixl"))]
+        {
+            let _ = (peer, windows, deadline);
+            Err(HixlError::unsupported(
+                HixlPhase::SubmitRead,
+                "afs-transport was built without the hixl feature",
+            ))
+        }
+        #[cfg(feature = "hixl")]
+        {
+            let pinned = self.submit_read(peer, windows, ReadTarget::Pinned, deadline)?;
+            // Construct the queueing guard only on the caller, never in a
+            // reply the owner might itself have to destroy on send failure.
+            let batch = Arc::new(ReceiveBatch {
+                runtime: Arc::clone(self),
+                slots: pinned.slot_ids(),
+            });
+            let views = pinned
+                .slots
+                .into_iter()
+                .map(|slot| HixlPinnedSlot {
+                    _batch: Arc::clone(&batch),
+                    slot,
+                })
+                .collect();
+            Ok((views, pinned.timing))
+        }
+    }
+
+    #[cfg(feature = "hixl")]
+    fn submit_read(
+        &self,
+        peer: &str,
+        windows: &[(u64, usize)],
+        target: ReadTarget,
+        deadline: Instant,
+    ) -> Result<PinnedRead, HixlError> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        let queued_at = Instant::now();
+        self.send(
+            Command::ReadBatch {
+                peer: peer.to_owned(),
+                windows: windows.to_vec(),
+                target,
+                queued_at,
+                deadline,
+                reply,
+            },
+            HixlPhase::SubmitRead,
+        )?;
+        recv_reply(receiver, HixlPhase::CompleteRead)
     }
 
     /// Writes `bytes` into `windows` on an already connected peer using one HIXL WRITE.
@@ -1999,6 +2241,17 @@ impl HixlRuntime {
             Err(_) => "HIXL ACL owner queue closed before slot release",
         };
 
+        self.fence_lost_owner();
+        Err(HixlError::new(
+            phase,
+            HixlErrorKind::EnginePoisoned,
+            None,
+            message,
+        ))
+    }
+
+    #[cfg(feature = "hixl")]
+    fn fence_lost_owner(&self) {
         // A disconnected owner cannot prove native cleanup. RealNative
         // retains the engine and entire Host pool on owner loss.
         let mut status = match self.status.write() {
@@ -2009,12 +2262,6 @@ impl HixlRuntime {
             status.state = RuntimeState::Quarantined;
             status.quarantined_bytes = status.allocated_bytes;
         }
-        Err(HixlError::new(
-            phase,
-            HixlErrorKind::EnginePoisoned,
-            None,
-            message,
-        ))
     }
 
     pub fn shutdown(&self) -> Result<(), HixlError> {
@@ -2123,7 +2370,8 @@ fn owner_loop<B: NativeBackend>(
     receiver: Receiver<Command>,
     status: Arc<RwLock<RuntimeStatus>>,
 ) {
-    while let Ok(command) = receiver.recv() {
+    let mut pipeline = async_reads::ReadPipeline::new(core.options.reader_async_depth);
+    while let Some(command) = pipeline.next(&mut core, &receiver, &status) {
         let should_stop = match command {
             Command::Connect {
                 peer,
@@ -2164,11 +2412,26 @@ fn owner_loop<B: NativeBackend>(
             Command::ReadBatch {
                 peer,
                 windows,
-                output,
+                target,
                 queued_at,
                 deadline,
                 reply,
             } => {
+                if core.options.reader_async_depth != 0 {
+                    pipeline.submit(
+                        &mut core,
+                        async_reads::QueuedRead {
+                            peer,
+                            windows,
+                            target,
+                            queued_at,
+                            deadline,
+                            reply,
+                        },
+                    );
+                    update_status(&status, core.status());
+                    continue;
+                }
                 let owner_queue = Instant::now().saturating_duration_since(queued_at);
                 let mut admitted = core.status();
                 if admitted.state == RuntimeState::Running {
@@ -2178,9 +2441,12 @@ fn owner_loop<B: NativeBackend>(
                         .min(core.options.receive_slots);
                     update_status(&status, admitted);
                 }
-                let result = core.read_batch(&peer, &windows, output, deadline, owner_queue);
+                let result = core.read_batch(&peer, &windows, target, deadline, owner_queue);
                 update_status(&status, core.status());
-                let _ = reply.send(result);
+                if let Err(mpsc::SendError(Ok(pinned))) = reply.send(result) {
+                    let _ = core.release_receives(&pinned.slot_ids());
+                    update_status(&status, core.status());
+                }
                 false
             }
             Command::WriteBatch {
@@ -2193,6 +2459,15 @@ fn owner_loop<B: NativeBackend>(
                 let result = core.write_batch(&peer, &windows, &bytes, deadline);
                 update_status(&status, core.status());
                 let _ = reply.send(result);
+                false
+            }
+            Command::RecycleReceives { mut slots } => {
+                pipeline.collect_recycles(&receiver, &mut slots);
+                if core.release_receives(&slots).is_err() && core.state == RuntimeState::Running {
+                    // No caller can retry an invalid return. Fence rather than reuse it.
+                    core.quarantine_generation();
+                }
+                update_status(&status, core.status());
                 false
             }
             Command::ReleaseReceives { slots, reply } => {
@@ -2227,6 +2502,10 @@ fn owner_loop<B: NativeBackend>(
     }
 }
 
+#[cfg(feature = "hixl")]
+mod async_ffi;
+#[cfg(feature = "hixl")]
+mod async_reads;
 #[cfg(feature = "hixl")]
 mod ffi;
 
@@ -2333,6 +2612,27 @@ impl NativeBackend for RealNative {
             }
         })?;
         let api = ffi::api()?;
+        if options.reader_async_depth != 0 && !api.supports_async_read() {
+            return Err(NativeCallError {
+                status: None,
+                accepted: false,
+                message:
+                    "reader_async_depth requires a module with async READ submission and polling"
+                        .into(),
+            });
+        }
+        let start = if options.reader_shared_slots {
+            api.reply_receives
+                .as_ref()
+                .ok_or_else(|| NativeCallError {
+                    status: Some(HIXL_UNSUPPORTED),
+                    accepted: false,
+                    message: "reader_shared_slots requires afs_hixl_start_reply_receives".into(),
+                })?
+                .afs_hixl_start_reply_receives
+        } else {
+            api.afs_hixl_start
+        };
         let (buffer_pool_count, buffer_pool_size_mib) = options.buffer_pool_dims();
         let mut handle = std::ptr::null_mut();
         let mut hccs_domain_id = 0;
@@ -2342,7 +2642,7 @@ impl NativeBackend for RealNative {
         // SAFETY: engine_id, fabric_options, and error remain live for the synchronous native call;
         // options were validated before the owner thread was spawned.
         let status = unsafe {
-            (api.afs_hixl_start)(
+            start(
                 options.device_id,
                 engine_id.as_ptr(),
                 options.device_listen_port.map(u32::from).unwrap_or(0),
@@ -2481,6 +2781,23 @@ impl NativeBackend for RealNative {
             )
         };
         error.check_status(status, false)
+    }
+
+    fn submit_read(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        peer: &str,
+        timeout_ms: u32,
+    ) -> Result<u64, NativeCallError> {
+        self.submit_async_read(windows, peer, timeout_ms)
+    }
+
+    fn poll_read(
+        &mut self,
+        id: u64,
+        addresses: &mut [u64],
+    ) -> Result<Option<NativeReadTiming>, NativeCallError> {
+        self.poll_async_read(id, addresses)
     }
 
     fn read_sync_batch(
@@ -2625,6 +2942,12 @@ fn copy_slot(address: usize, out: &mut [std::mem::MaybeUninit<u8>]) {
     }
 }
 
+// Match reverse reads: a full 4 MiB slot can use all eight copy workers.
+#[cfg(feature = "hixl")]
+fn pinned_copy_chunk(slot_count: usize, length: usize) -> Option<usize> {
+    (slot_count == 1 && length >= 2 * 1024 * 1024).then_some(512 * 1024)
+}
+
 /// Fills the reserved output and publishes its length only after every slot
 /// has been copied. The slots must tile the requested length in order.
 #[cfg(feature = "hixl")]
@@ -2637,33 +2960,39 @@ fn copy_pinned(slots: &[PinnedSlot], output: &mut Vec<u8>, length: usize) -> Res
             "pinned receive slots do not tile the output",
         )
     };
-    let mut copies = Vec::with_capacity(slots.len());
+    let tiled = slots
+        .iter()
+        .try_fold(0_usize, |total, slot| total.checked_add(slot.length));
+    if tiled != Some(length) {
+        return Err(untiled());
+    }
     let mut remaining = output
         .spare_capacity_mut()
         .get_mut(..length)
         .ok_or_else(untiled)?;
-    for slot in slots {
-        let (head, tail) = std::mem::take(&mut remaining)
-            .split_at_mut_checked(slot.length)
-            .ok_or_else(untiled)?;
-        copies.push((slot.address, head));
-        remaining = tail;
-    }
-    if !remaining.is_empty() {
-        return Err(untiled());
-    }
-    match copy_pool() {
-        Some(pool) if copies.len() > 1 => pool.install(|| {
-            rayon_core::scope(|scope| {
-                for (address, out) in copies {
+    let chunk = pinned_copy_chunk(slots.len(), length);
+    let parallel = slots.len() > 1 || chunk.is_some();
+    if let Some(pool) = parallel.then(copy_pool).flatten() {
+        pool.scope(move |scope| {
+            if let Some(width) = chunk {
+                let base = slots[0].address;
+                for (index, out) in remaining.chunks_mut(width).enumerate() {
+                    let address = base + index * width;
                     scope.spawn(move |_| copy_slot(address, out));
                 }
-            });
-        }),
-        _ => {
-            for (address, out) in copies {
-                copy_slot(address, out);
+            } else {
+                for slot in slots {
+                    let (out, tail) = std::mem::take(&mut remaining).split_at_mut(slot.length);
+                    remaining = tail;
+                    scope.spawn(move |_| copy_slot(slot.address, out));
+                }
             }
+        });
+    } else {
+        for slot in slots {
+            let (out, tail) = std::mem::take(&mut remaining).split_at_mut(slot.length);
+            remaining = tail;
+            copy_slot(slot.address, out);
         }
     }
     // SAFETY: the spare-capacity split above assigned every byte of the

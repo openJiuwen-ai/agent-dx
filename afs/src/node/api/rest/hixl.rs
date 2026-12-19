@@ -138,6 +138,8 @@ fn hixl_check(
     let mut body = json!({
         "configured": configured, "ready": ready, "data_mode": data_mode,
         "configured_link_priority": config.link_priority,
+        "configured_reader_async_depth": config.reader_async_depth,
+        "configured_reader_shared_slots": config.reader_shared_slots,
         "transport": config.transport, "buffer_pool": config.buffer_pool,
         "relay_hbm_budget_bytes": status.map_or(0, |status| status.relay_hbm_budget_bytes),
         "lane_count": lane_count,
@@ -395,6 +397,7 @@ mod hixl_health_tests {
         };
         let config = HixlConfig {
             transport: HixlTransport::UbCtp,
+            reader_async_depth: 2,
             link_priority: Some(crate::config::HixlLinkPriority::Peer2Peer),
             ..Default::default()
         };
@@ -408,6 +411,9 @@ mod hixl_health_tests {
             std::slice::from_ref(&status),
         );
         assert_eq!(check.body["transport"], "ub-ctp");
+        assert_eq!(check.body["configured_reader_async_depth"], 2);
+        assert_eq!(check.body["configured_reader_shared_slots"], false);
+        assert!(check.body.get("reader_async_depth").is_none());
         assert_eq!(check.body["configured_link_priority"], "PEER2PEER");
         assert!(check.body.get("link_priority").is_none());
         assert_eq!(check.body["actual_mode"], "ub_ctp_direct");

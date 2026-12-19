@@ -5,7 +5,7 @@ use super::batch::{
     batch_reservation,
 };
 use super::{
-    FetchRequest, Fetched, OwnerHixlReader, ReadOutcome, protocol_error, remaining,
+    FetchRequest, Fetched, OwnerHixlReader, ReadOutcome, WindowBytes, protocol_error, remaining,
     unsupported_read,
 };
 use crate::config::DataMode;
@@ -27,7 +27,7 @@ struct CachedWindow {
     offset: u64,
     /// Shared so a FUSE reply can slice a hit; a reply still in flight keeps
     /// its bytes after the window is replaced.
-    bytes: prost::bytes::Bytes,
+    bytes: WindowBytes,
     eof: bool,
     epoch: u64,
 }
@@ -41,32 +41,43 @@ impl CachedWindow {
     /// tail of a window that ends at EOF.
     fn slice_at(&self, cursor: u64, size: usize) -> Option<prost::bytes::Bytes> {
         let start = usize::try_from(cursor.checked_sub(self.offset)?).ok()?;
-        if start >= self.bytes.len() {
+        let (part, local) = self.bytes.part_at(start)?;
+        let count = size.min(self.bytes.len() - start);
+        if count < size && !self.eof {
             return None;
         }
-        let end = start.checked_add(size)?;
-        if end <= self.bytes.len() {
-            Some(self.bytes.slice(start..end))
-        } else {
-            self.eof.then(|| self.bytes.slice(start..))
-        }
+        (count <= part.len() - local).then(|| part.slice(local..local + count))
     }
 
     /// Copies from `cursor` when it falls inside the window.
-    fn copy_at(&self, cursor: u64, out: &mut [u8]) -> usize {
+    fn copy_at(&self, cursor: u64, out: &mut ReadTarget<'_>, served: usize) -> usize {
         if cursor < self.offset || cursor >= self.end() {
             return 0;
         }
         let Ok(start) = usize::try_from(cursor - self.offset) else {
             return 0;
         };
-        let count = (self.bytes.len() - start).min(out.len());
-        out[..count].copy_from_slice(&self.bytes[start..start + count]);
-        count
+        let mut copied = 0;
+        while served + copied < out.len() {
+            let Some((part, local)) = self.bytes.part_at(start + copied) else {
+                break;
+            };
+            let count = (part.len() - local).min(out.len() - served - copied);
+            out.put(
+                served + copied,
+                part,
+                local,
+                count,
+                self.eof && start + copied + count == self.bytes.len(),
+            );
+            copied += count;
+        }
+        copied
     }
 }
 
 struct PendingWindow {
+    requested: usize,
     offset: u64,
     epoch: u64,
     receiver: oneshot::Receiver<afs_error::Result<Fetched>>,
@@ -96,12 +107,64 @@ struct WindowState {
 const SEQUENTIAL_STREAK: u32 = 2;
 
 struct OpenEntry {
+    size_at_open: u64,
     identity: Vec<u8>,
     epoch: AtomicU64,
     cacheable: bool,
     state: StdMutex<WindowState>,
     /// Set when a directory batch may serve this open.
     batch: Option<BatchRoute>,
+}
+
+/// A borrowed POSIX buffer must be filled. FUSE can instead keep the backing
+/// window alive and only needs a private buffer for a split or fallback read.
+pub(in crate::node::rpc::peer) enum ReadTarget<'a> {
+    Borrowed(&'a mut [u8]),
+    Reply {
+        size: usize,
+        bytes: &'a mut prost::bytes::Bytes,
+    },
+}
+
+impl ReadTarget<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(out) => out.len(),
+            Self::Reply { size, .. } => *size,
+        }
+    }
+
+    fn put(
+        &mut self,
+        served: usize,
+        bytes: &prost::bytes::Bytes,
+        start: usize,
+        count: usize,
+        eof: bool,
+    ) {
+        let end = start + count;
+        match self {
+            Self::Borrowed(out) => out[served..served + count].copy_from_slice(&bytes[start..end]),
+            Self::Reply {
+                size,
+                bytes: result,
+            } if served == 0 && (count == *size || eof) => {
+                **result = bytes.slice(start..end);
+            }
+            Self::Reply {
+                size,
+                bytes: result,
+            } => {
+                let mut joined = if served == 0 {
+                    prost::bytes::BytesMut::with_capacity(*size)
+                } else {
+                    std::mem::take(*result).into()
+                };
+                joined.extend_from_slice(&bytes[start..end]);
+                **result = joined.freeze();
+            }
+        }
+    }
 }
 
 /// Result of a window read for one caller buffer.
@@ -219,6 +282,7 @@ impl OwnerReadSession {
             self.opens().insert(
                 handle.to_vec(),
                 Arc::new(OpenEntry {
+                    size_at_open: size,
                     identity: identity.to_vec(),
                     epoch: AtomicU64::new(0),
                     cacheable,
@@ -335,7 +399,7 @@ impl OwnerReadSession {
         grant: &RootGrant,
         file: &RemoteFile,
         offset: u64,
-        out: &mut [u8],
+        out: &mut ReadTarget<'_>,
     ) -> afs_error::Result<WindowRead> {
         let Some(entry) = self.opens().get(&file.handle).cloned() else {
             return Ok(WindowRead::Fallback { served: 0 });
@@ -398,7 +462,7 @@ impl OwnerReadSession {
                     .unwrap_or(usize::MAX)
                     .min(bytes.len());
                 let count = (bytes.len() - start).min(out.len());
-                out[..count].copy_from_slice(&bytes[start..start + count]);
+                out.put(0, &bytes, start, count, true);
                 state.next_offset = offset.saturating_add(count as u64);
                 self.served_batch(count);
                 return Ok(WindowRead::Done(count));
@@ -419,12 +483,13 @@ impl OwnerReadSession {
             offset == state.next_offset && (offset == 0 || state.streak >= SEQUENTIAL_STREAK);
         let reader = &self.reader;
         let policy = reader.policy;
+        let snapshot_size = (cacheable && epoch == 0).then_some(entry.size_at_open);
         let mut served = 0_usize;
         let mut cursor = offset;
         let mut fetched = false;
         while served < out.len() {
             if let Some(window) = &state.window {
-                let copied = window.copy_at(cursor, &mut out[served..]);
+                let copied = window.copy_at(cursor, out, served);
                 if copied > 0 {
                     served += copied;
                     cursor += copied as u64;
@@ -436,22 +501,71 @@ impl OwnerReadSession {
             }
             let wanted = out.len() - served;
             let sequential = served > 0 || stream;
-            if let Some(pending) = state.pending.take()
+            if let Some(mut pending) = state.pending.take()
                 && pending.offset == cursor
             {
-                let waited = handle.block_on(async {
-                    match remaining(deadline) {
-                        Ok(wait) => tokio::time::timeout(wait, pending.receiver).await.ok(),
-                        Err(_) => None,
+                // Retire the consumed window before admitting a successor. A
+                // reply still holding its bytes keeps its own budget charge.
+                state.window = None;
+                let mut successor = None;
+                let wait_started = Instant::now();
+                let waited = match pending.receiver.try_recv() {
+                    Ok(result) => Some(Ok(result)),
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        return Err(afs_error::Error::coded(
+                            afs_error::CLIENT_WORKER_FAILED,
+                            "OwnerFs HIXL prefetch worker dropped its result",
+                        ));
                     }
-                });
+                    Err(oneshot::error::TryRecvError::Empty) => {
+                        // The actual window may be shorter (EOF or negotiated
+                        // capacity). Never publish the prediction until validated.
+                        if sequential
+                            && policy.sessions_per_home > 1
+                            && let Some(end) = cursor.checked_add(pending.requested as u64)
+                            && snapshot_size.is_some_and(|len| end < len)
+                        {
+                            successor = self.queue_prefetch(
+                                &handle,
+                                &entry,
+                                grant,
+                                file,
+                                client,
+                                epoch,
+                                end,
+                                pending.requested,
+                            );
+                        }
+                        handle.block_on(async {
+                            match remaining(deadline) {
+                                Ok(wait) => tokio::time::timeout(wait, pending.receiver).await.ok(),
+                                Err(_) => None,
+                            }
+                        })
+                    }
+                };
+                reader.observe(
+                    super::Operation::ReaderPrefetchWait,
+                    wait_started.elapsed(),
+                    matches!(waited, Some(Ok(Ok(_)))),
+                );
                 match waited {
                     Some(Ok(Ok(Fetched::Window(window)))) => {
                         if entry.epoch.load(Ordering::Acquire) == epoch {
+                            if !window.eof
+                                && window.bytes.len() == pending.requested
+                                && let Some(next) = successor
+                            {
+                                state.ramp = next.requested;
+                                state.pending = Some(next);
+                            }
+                            let complete = snapshot_size.is_some_and(|size| {
+                                window.offset.checked_add(window.bytes.len() as u64) == Some(size)
+                            });
                             state.window = Some(CachedWindow {
                                 offset: window.offset,
                                 bytes: window.bytes,
-                                eof: window.eof,
+                                eof: window.eof || complete,
                                 epoch,
                             });
                             reader.count(ReadOutcome::PrefetchHit);
@@ -487,11 +601,27 @@ impl OwnerReadSession {
             // Drop the replaced window before reserving budget. Without
             // cache budget the verified window only serves this read.
             state.window = None;
-            let (size, budget) = match reader.budget.reserve(size) {
+            // Only promote an initial full-sized read of a bounded, immutable
+            // snapshot. Small probes, seeks and uncacheable opens keep the ramp.
+            let whole = snapshot_size
+                .and_then(|len| usize::try_from(len).ok())
+                .filter(|&len| {
+                    sequential
+                        && cursor == 0
+                        && entry.batch.is_none()
+                        && wanted
+                            >= reader
+                                .slot_bytes()
+                                .min(crate::node::storage::MAX_TRANSFER_BYTES)
+                        && len > size
+                        && len <= policy.max_group_bytes
+                })
+                .and_then(|len| reader.budget.reserve(len).map(|budget| (len, Some(budget))));
+            let (size, budget) = whole.unwrap_or_else(|| match reader.budget.reserve(size) {
                 Some(budget) => (size, Some(budget)),
                 None if size > wanted => (wanted, reader.budget.reserve(wanted)),
                 None => (size, None),
-            };
+            });
             let request = FetchRequest {
                 home: self.home.clone(),
                 client: client.clone(),
@@ -503,7 +633,39 @@ impl OwnerReadSession {
             };
             let deadline = request.deadline;
             let keep_window = cacheable && budget.is_some();
-            let task = handle.spawn(reader.clone().fetch(request, budget));
+            let task = handle.spawn(reader.clone().fetch_with_retention(
+                request,
+                budget,
+                keep_window,
+            ));
+            // Start the second window without waiting for the first one. It stays
+            // private until the first read confirms the predicted boundary.
+            let successor = if policy.reader_shared_slots
+                && keep_window
+                && policy.max_inflight == 2
+                && policy.sessions_per_home > 1
+                && sequential
+                && cursor == 0
+                && entry.batch.is_none()
+                && wanted
+                    >= reader
+                        .slot_bytes()
+                        .min(crate::node::storage::MAX_TRANSFER_BYTES)
+                && snapshot_size.is_some_and(|len| len > size as u64)
+            {
+                self.queue_prefetch(
+                    &handle,
+                    &entry,
+                    grant,
+                    file,
+                    client,
+                    epoch,
+                    size as u64,
+                    size,
+                )
+            } else {
+                None
+            };
             let result = handle.block_on(async move {
                 tokio::time::timeout(remaining(deadline)?, task)
                     .await
@@ -527,7 +689,7 @@ impl OwnerReadSession {
                         eof: window.eof,
                         epoch,
                     };
-                    let copied = transient.copy_at(cursor, &mut out[served..]);
+                    let copied = transient.copy_at(cursor, out, served);
                     served += copied;
                     cursor += copied as u64;
                     if copied == 0 || transient.eof {
@@ -536,10 +698,22 @@ impl OwnerReadSession {
                 }
                 Fetched::Window(window) => {
                     fetched = true;
+                    let complete = snapshot_size.is_some_and(|len| {
+                        window.offset.checked_add(window.bytes.len() as u64) == Some(len)
+                    });
+                    if !window.eof
+                        && !complete
+                        && window.bytes.len() == size
+                        && entry.epoch.load(Ordering::Acquire) == epoch
+                        && let Some(next) = successor
+                    {
+                        state.ramp = next.requested;
+                        state.pending = Some(next);
+                    }
                     state.window = Some(CachedWindow {
                         offset: window.offset,
                         bytes: window.bytes,
-                        eof: window.eof,
+                        eof: window.eof || complete,
                         epoch,
                     });
                 }
@@ -559,7 +733,7 @@ impl OwnerReadSession {
             metrics.record_payload("client", "read", "hixl", served as u64);
         }
         if cacheable && policy.max_inflight > 1 {
-            self.start_prefetch(&handle, &mut state, grant, file, client, epoch);
+            self.start_prefetch(&handle, &entry, &mut state, grant, file, client, epoch);
         }
         Ok(WindowRead::Done(served))
     }
@@ -740,9 +914,11 @@ impl OwnerReadSession {
     /// is installed, so the Home prepare of the next window overlaps the whole
     /// consumption of this one. The task owns its lease and releases its slots
     /// itself.
+    #[allow(clippy::too_many_arguments)]
     fn start_prefetch(
         &self,
         handle: &tokio::runtime::Handle,
+        entry: &Arc<OpenEntry>,
         state: &mut WindowState,
         grant: &RootGrant,
         file: &RemoteFile,
@@ -755,20 +931,47 @@ impl OwnerReadSession {
         if state.pending.is_some() || window.eof || state.next_offset >= window.end() {
             return;
         }
-        let offset = window.end();
-        let reader = &self.reader;
-        let size = next_ramp(
+        if let Some(next) = self.queue_prefetch(
+            handle,
+            entry,
+            grant,
+            file,
+            client,
+            epoch,
+            window.end(),
             state.ramp,
-            reader.slot_bytes(),
-            reader.policy.max_group_bytes,
-        );
-        let Some(budget) = reader.budget.reserve(size) else {
-            return;
+        ) {
+            state.ramp = next.requested;
+            state.pending = Some(next);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_prefetch(
+        &self,
+        handle: &tokio::runtime::Handle,
+        entry: &Arc<OpenEntry>,
+        grant: &RootGrant,
+        file: &RemoteFile,
+        client: &OwnerFilesClient<Channel>,
+        epoch: u64,
+        offset: u64,
+        previous: usize,
+    ) -> Option<PendingWindow> {
+        let reader = &self.reader;
+        let size = next_ramp(previous, reader.slot_bytes(), reader.policy.max_group_bytes);
+        // The OPEN size bounds speculation only until the first invalidation.
+        let size = if epoch == 0 {
+            let left = entry.size_at_open.checked_sub(offset)?;
+            usize::try_from(left.min(size as u64)).ok()?
+        } else {
+            size
         };
-        let Some(deadline) = Instant::now().checked_add(reader.timeout) else {
-            return;
-        };
-        state.ramp = size;
+        if size == 0 || entry.epoch.load(Ordering::Acquire) != epoch {
+            return None;
+        }
+        let budget = reader.budget.reserve(size)?;
+        let deadline = Instant::now().checked_add(reader.timeout)?;
         let request = FetchRequest {
             home: self.home.clone(),
             client: client.clone(),
@@ -780,14 +983,22 @@ impl OwnerReadSession {
         };
         let (sender, receiver) = oneshot::channel();
         let fetch = reader.clone().fetch(request, Some(budget));
+        let open = Arc::downgrade(entry);
         handle.spawn(async move {
-            let _ = sender.send(fetch.await);
+            if !sender.is_closed()
+                && open
+                    .upgrade()
+                    .is_some_and(|e| e.epoch.load(Ordering::Acquire) == epoch)
+            {
+                let _ = sender.send(fetch.await);
+            }
         });
-        state.pending = Some(PendingWindow {
+        Some(PendingWindow {
+            requested: size,
             offset,
             epoch,
             receiver,
-        });
+        })
     }
 }
 

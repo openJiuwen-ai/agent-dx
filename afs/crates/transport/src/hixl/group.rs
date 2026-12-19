@@ -288,10 +288,12 @@ pub fn validate_group_options(
             || lane.export_slots != first.export_slots
             || lane.transport != first.transport
             || lane.link_priority != first.link_priority
+            || lane.reader_async_depth != first.reader_async_depth
+            || lane.reader_shared_slots != first.reader_shared_slots
             || lane.buffer_pool_dims() != first.buffer_pool_dims()
         {
             return Err(group_option_error(
-                "HIXL lanes must share window, slots, transport, link priority and BufferPool dimensions",
+                "HIXL lanes must share window, slots, transport, link priority, reader depth, shared slots and BufferPool dimensions",
             ));
         }
     }

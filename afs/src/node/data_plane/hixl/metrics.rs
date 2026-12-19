@@ -29,6 +29,8 @@ pub enum Operation {
     Read,
     Validate,
     WindowPermitWait,
+    ReceiveSlotWait,
+    ReaderPrefetchWait,
     Release,
     Close,
     Fallback,
@@ -47,6 +49,8 @@ impl Operation {
             Self::Read => "read",
             Self::Validate => "validate",
             Self::WindowPermitWait => "window_permit_wait",
+            Self::ReceiveSlotWait => "receive_slot_wait",
+            Self::ReaderPrefetchWait => "reader_prefetch_wait",
             Self::Release => "release",
             Self::Close => "close",
             Self::Fallback => "fallback",
@@ -64,6 +68,8 @@ pub struct HixlMetrics {
     reader_owner_queue: Histogram,
     shared_read_permits_in_use: Histogram,
     reader_sdk_transfer: Histogram,
+    reader_async_submit: Histogram,
+    reader_async_inflight: Histogram,
     reader_output_copy: Histogram,
     reader_native_batch_calls: IntCounter,
     reader_native_batch_bytes: IntCounter,
@@ -120,6 +126,12 @@ impl HixlMetrics {
                 "afs_hixl_reader_sdk_transfer_seconds",
                 "Native HIXL SDK transfer duration when the transport reports it.",
             ))?;
+            let reader_async_submit = Histogram::with_opts(HistogramOpts::new(
+                "afs_hixl_reader_async_submit_seconds", "Submit call duration for successful async READs; excludes polling.",
+            ).buckets(vec![0.00001,0.000025,0.00005,0.0001,0.00025,0.0005,0.001,0.005]))?;
+            let reader_async_inflight = Histogram::with_opts(HistogramOpts::new(
+                "afs_hixl_reader_async_inflight", "Outstanding READ batches after each successful async submission on a lane.",
+            ).buckets(vec![1.0,2.0,3.0,4.0]))?;
             let reader_output_copy = Histogram::with_opts(HistogramOpts::new(
                 "afs_hixl_reader_output_copy_seconds",
                 "Native copy from the HIXL ACL Host window into the reader output buffer.",
@@ -189,6 +201,8 @@ impl HixlMetrics {
             register_collector(registry, &reader_owner_queue)?;
             register_collector(registry, &shared_read_permits_in_use)?;
             register_collector(registry, &reader_sdk_transfer)?;
+            register_collector(registry, &reader_async_submit)?;
+            register_collector(registry, &reader_async_inflight)?;
             register_collector(registry, &reader_output_copy)?;
             register_collector(registry, &reader_native_batch_calls)?;
             register_collector(registry, &reader_native_batch_bytes)?;
@@ -212,6 +226,8 @@ impl HixlMetrics {
                 reader_owner_queue,
                 shared_read_permits_in_use,
                 reader_sdk_transfer,
+                reader_async_submit,
+                reader_async_inflight,
                 reader_output_copy,
                 reader_native_batch_calls,
                 reader_native_batch_bytes,
@@ -266,6 +282,12 @@ impl HixlMetrics {
             .observe(timing.owner_queue.as_secs_f64());
         if let Some(elapsed) = timing.sdk_transfer {
             self.reader_sdk_transfer.observe(elapsed.as_secs_f64());
+        }
+        if let Some(elapsed) = timing.async_submit {
+            self.reader_async_submit.observe(elapsed.as_secs_f64());
+        }
+        if let Some(count) = timing.async_inflight {
+            self.reader_async_inflight.observe(count as f64);
         }
         if let Some(elapsed) = timing.output_copy {
             self.reader_output_copy.observe(elapsed.as_secs_f64());

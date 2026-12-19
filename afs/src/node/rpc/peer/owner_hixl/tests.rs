@@ -59,6 +59,8 @@ struct MemoryReader {
     fail_disconnect: AtomicBool,
     hold_read: AtomicBool,
     hold_read_at: AtomicUsize,
+    read_started: tokio::sync::Notify,
+    read_gate: (StdMutex<()>, std::sync::Condvar),
     reads_started: AtomicUsize,
     read_deadlines: StdMutex<Vec<Instant>>,
     unknown_read: AtomicBool,
@@ -67,6 +69,23 @@ struct MemoryReader {
     corrupt_next_write: AtomicBool,
     writes: AtomicUsize,
     quarantines: AtomicUsize,
+}
+
+impl MemoryReader {
+    async fn wait_started(&self, count: usize) -> Result<(), tokio::time::error::Elapsed> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while self.reads_started.load(Ordering::SeqCst) < count {
+                self.read_started.notified().await;
+            }
+        })
+        .await
+    }
+
+    fn resume_read(&self) {
+        let _guard = self.read_gate.0.lock().unwrap();
+        self.hold_read_at.store(0, Ordering::SeqCst);
+        self.read_gate.1.notify_all();
+    }
 }
 
 impl TransferLane for MemoryReader {
@@ -106,9 +125,19 @@ impl TransferLane for MemoryReader {
         assert_eq!(peer, self.peer_engine);
         self.read_deadlines.lock().unwrap().push(deadline);
         let ordinal = self.reads_started.fetch_add(1, Ordering::SeqCst) + 1;
-        while self.hold_read.load(Ordering::SeqCst)
-            || self.hold_read_at.load(Ordering::SeqCst) == ordinal
-        {
+        self.read_started.notify_one();
+        if self.hold_read_at.load(Ordering::SeqCst) == ordinal {
+            let guard = self.read_gate.0.lock().unwrap();
+            let (_guard, timeout) = self
+                .read_gate
+                .1
+                .wait_timeout_while(guard, Duration::from_secs(8), |_| {
+                    self.hold_read_at.load(Ordering::SeqCst) == ordinal
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "test must release the blocked READ");
+        }
+        while self.hold_read.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(1));
         }
         if self.unknown_read.load(Ordering::SeqCst) {
@@ -147,6 +176,21 @@ impl TransferLane for MemoryReader {
             bytes: output,
             timing: HixlReadTiming::default(),
         })
+    }
+
+    fn read_pinned(
+        self: Arc<Self>,
+        peer: &str,
+        windows: &[(u64, usize)],
+        deadline: Instant,
+    ) -> Result<(Vec<Bytes>, HixlReadTiming), HixlError> {
+        let outcome = self.read_batch_timed_into(peer, windows, Vec::new(), deadline)?;
+        let mut bytes = Bytes::from(outcome.bytes);
+        let parts = windows
+            .iter()
+            .map(|(_, len)| bytes.split_to(*len))
+            .collect();
+        Ok((parts, outcome.timing))
     }
 
     fn write_batch(
@@ -474,6 +518,7 @@ fn policy(mode: DataMode) -> OwnerHixlPolicy {
     OwnerHixlPolicy {
         mode,
         snapshot_reads: true,
+        reader_shared_slots: false,
         buffered_writes: true,
         max_group_bytes: 4 * SLOT,
         max_inflight: 1,
@@ -550,6 +595,8 @@ fn memory_reader(
         fail_disconnect: AtomicBool::new(false),
         hold_read: AtomicBool::new(false),
         hold_read_at: AtomicUsize::new(0),
+        read_started: tokio::sync::Notify::new(),
+        read_gate: Default::default(),
         reads_started: AtomicUsize::new(0),
         read_deadlines: StdMutex::default(),
         unknown_read: AtomicBool::new(false),
@@ -961,6 +1008,171 @@ fn scan(client: &OwnerPeerClient, file: &RemoteFile) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_snapshot_batches_a_bounded_file_without_prefetching_past_eof() {
+    for len in [4 * SLOT - 7, 4 * SLOT] {
+        let mut config = policy(DataMode::Hixl);
+        config.max_inflight = 2;
+        let bytes = content()[..len].to_vec();
+        let fixture = fixture_with(config, true, MemorySource::new(bytes.clone(), SLOT)).await;
+        let all = fixture
+            .with_open(libc::O_RDONLY, |client, file| {
+                let mut data = read(&client, &file, 0, SLOT).unwrap();
+                data.extend(read(&client, &file, SLOT as u64, 4 * SLOT).unwrap());
+                data
+            })
+            .await;
+        assert_eq!(all, bytes);
+        assert_eq!(fixture.native_read_batches(), 1);
+        assert_eq!(fixture.exports.exports.load(Ordering::SeqCst), 4);
+        assert_eq!(fixture.grpc_reads(), 0);
+        fixture.wait_released().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_snapshot_budget_and_random_access_do_not_expand_to_whole_file() {
+    for (budget, offset) in [(SLOT, 0), (4 * SLOT, 23)] {
+        let mut config = policy(DataMode::Hixl);
+        config.host_budget_bytes = budget as u64;
+        let fixture = fixture_with(
+            config,
+            true,
+            MemorySource::new(content()[..4 * SLOT].to_vec(), SLOT),
+        )
+        .await;
+        let data = fixture
+            .with_open(libc::O_RDONLY, move |client, file| {
+                read(&client, &file, offset, SLOT).unwrap()
+            })
+            .await;
+        assert_eq!(data, content()[offset as usize..offset as usize + SLOT]);
+        assert_eq!(fixture.exports.exports.load(Ordering::SeqCst), 1);
+        assert!(fixture.reader.budget.used.load(Ordering::SeqCst) <= budget as u64);
+        fixture.wait_released().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_snapshot_limits_prefetch_to_the_remaining_file() {
+    let mut config = policy(DataMode::Hixl);
+    config.max_inflight = 2;
+    let bytes = content()[..4 * SLOT + 17].to_vec();
+    let fixture = fixture_with(config, true, MemorySource::new(bytes.clone(), SLOT)).await;
+    let all = fixture
+        .with_open(libc::O_RDONLY, move |client, file| {
+            // Stop inside each window to exercise actual lookahead, not a
+            // foreground read beginning exactly at a consumed boundary.
+            let mut out = read(&client, &file, 0, SLOT - 1)?;
+            out.extend(read(&client, &file, (SLOT - 1) as u64, 2 * SLOT)?);
+            out.extend(read(&client, &file, (3 * SLOT - 1) as u64, 2 * SLOT + 1)?);
+            assert!(read(&client, &file, (4 * SLOT + 17) as u64, 1)?.is_empty());
+            Ok::<_, afs_error::Error>(out)
+        })
+        .await
+        .unwrap();
+    assert_eq!(all, bytes);
+    assert_eq!(fixture.exports.exports.load(Ordering::SeqCst), 5);
+    assert_eq!(fixture.native_read_batches(), 3);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_slots_reserve_only_the_configured_read_pipeline() {
+    let mut config = policy(DataMode::Hixl);
+    config.reader_shared_slots = true;
+    config.receive_slots = 128;
+    config.max_group_bytes = 8 * SLOT;
+    config.max_inflight = 2;
+    let fixture = fixture(config, true).await;
+    assert_eq!(fixture.reader.retained_slots[0].available_permits(), 112);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_snapshot_overlaps_first_two_windows_before_the_first_reply() {
+    let mut config = policy(DataMode::Hixl);
+    config.reader_shared_slots = true;
+    config.sessions_per_home = 2;
+    config.max_inflight = 2;
+    let fixture = fixture(config, true).await;
+    fixture.native.hold_read_at.store(1, Ordering::SeqCst);
+    let client = fixture.client.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let file = open(&client, libc::O_RDONLY);
+        let bytes = client.read_reply(&grant(), &file, 0, SLOT).unwrap();
+        let next = client
+            .read_reply(&grant(), &file, SLOT as u64, SLOT)
+            .unwrap();
+        (bytes, next)
+    });
+    let overlap = fixture.native.wait_started(2).await;
+    fixture.native.resume_read();
+    let (bytes, next) = task.await.unwrap();
+    assert_eq!(&bytes[..], &content()[..SLOT]);
+    assert_eq!(&next[..], &content()[SLOT..2 * SLOT]);
+    overlap.expect("the successor must enter before releasing the first batch");
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_snapshot_overlaps_successor_while_waiting_for_the_next_window() {
+    let mut config = policy(DataMode::Hixl);
+    config.max_inflight = 2;
+    config.sessions_per_home = 2;
+    let fixture = fixture(config, true).await;
+    fixture.native.hold_read_at.store(2, Ordering::SeqCst);
+    let client = fixture.client.clone();
+    let scan_task = tokio::task::spawn_blocking(move || {
+        let file = open(&client, libc::O_RDONLY);
+        scan(&client, &file)
+    });
+    let started = fixture.native.wait_started(3).await;
+    fixture.native.resume_read();
+    assert_eq!(scan_task.await.unwrap(), content());
+    started.expect("the consumed first window frees capacity for a third READ");
+    assert_eq!(fixture.native_read_batches(), 5);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_snapshot_waits_for_local_receive_slots_across_opens() {
+    let mut config = policy(DataMode::Hixl);
+    config.receive_slots = 2;
+    config.sessions_per_home = 2;
+    let fixture = fixture(config, true).await;
+    let reader = fixture.reader.clone();
+    let start = || {
+        let client = fixture.client.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = open(&client, libc::O_RDONLY);
+            read(&client, &file, 0, 2 * SLOT).unwrap()
+        })
+    };
+    fixture.native.hold_read_at.store(1, Ordering::SeqCst);
+    let first = start();
+    let second = start();
+    let prepared = tokio::time::timeout(Duration::from_secs(3), async {
+        // Home can finish both prepares before Reader has received either
+        // reply. Wait for the first held READ to own its permits as well.
+        while fixture.exports.exports.load(Ordering::SeqCst) < 4 {
+            fixture.exports.export_started.notified().await;
+        }
+        fixture.native.wait_started(1).await
+    })
+    .await;
+    let available = reader.receive_permits[0].available_permits();
+    let started = fixture.native.reads_started.load(Ordering::SeqCst);
+    fixture.native.resume_read();
+    prepared.unwrap().unwrap();
+    assert_eq!(available, 0);
+    assert_eq!(started, 1);
+    for task in [first, second] {
+        assert_eq!(task.await.unwrap(), content()[..2 * SLOT]);
+    }
+    assert_eq!(reader.receive_permits[0].available_permits(), 2);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sequential_reads_fill_growing_windows_and_stop_at_eof() {
     let fixture = fixture(policy(DataMode::Hixl), true).await;
     let (all, tail) = fixture
@@ -1110,7 +1322,7 @@ async fn eight_windows_on_one_wire_split_a_128_slot_export_pool() {
             panic!("the negotiated HIXL fetch should return a window");
         };
         assert!(!window.eof);
-        assert_eq!(window.bytes.as_ref(), &content[..GROUP]);
+        assert_eq!(window.bytes.to_vec(), &content[..GROUP]);
     }
     assert_eq!(fixture.native_read_batches(), WINDOWS);
     assert_eq!(fixture.exports.exports.load(Ordering::SeqCst), EXPORT_SLOTS);
@@ -1325,7 +1537,7 @@ async fn one_wire_with_eight_admissions_can_prepare_a_128_mib_group() {
     let Fetched::Window(window) = result else {
         panic!("the negotiated HIXL fetch should return a window");
     };
-    assert_eq!(window.bytes.as_ref(), content());
+    assert_eq!(window.bytes.to_vec(), content());
     // Home reserves the complete Prepare range before it discovers EOF.
     assert_eq!(fixture.exports.exports.load(Ordering::SeqCst), 32);
     fixture.wait_released().await;
@@ -1986,6 +2198,113 @@ async fn prefetch_starts_as_soon_as_a_window_is_installed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_reply_only_charges_retention_after_dma_completes() {
+    let mut config = policy(DataMode::Hixl);
+    config.reader_shared_slots = true;
+    config.receive_slots = 8;
+    let data = content()[..4 * SLOT].to_vec();
+    let fixture = fixture_with(config, true, MemorySource::new(data.clone(), SLOT)).await;
+    let reader = fixture.reader.clone();
+    let client = fixture.client.clone();
+    fixture.native.hold_read_at.store(1, Ordering::SeqCst);
+    let task = tokio::task::spawn_blocking(move || {
+        let file = open(&client, libc::O_RDONLY);
+        let reply = client.read_reply(&grant(), &file, 0, SLOT).unwrap();
+        client.hixl_read_session().unwrap().released(&file.handle);
+        reply
+    });
+    let started = fixture.native.wait_started(1).await;
+    let retention = reader.retained_slots[0].available_permits();
+    let receive = reader.receive_permits[0].available_permits();
+    fixture.native.resume_read();
+    started.unwrap();
+    let reply = task.await.unwrap();
+    assert_eq!(reply.as_ref(), &data[..SLOT]);
+    assert_eq!(receive, 4);
+    assert_eq!(retention, 4);
+    assert_eq!(reader.retained_slots[0].available_permits(), 0);
+    drop(reply);
+    assert_eq!(reader.retained_slots[0].available_permits(), 4);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_reply_holds_the_whole_batch_and_preserves_a_copy_reserve() {
+    let mut config = policy(DataMode::Hixl);
+    config.reader_shared_slots = true;
+    config.receive_slots = 8;
+    let data = content()[..4 * SLOT].to_vec();
+    let fixture = fixture_with(config, true, MemorySource::new(data.clone(), SLOT)).await;
+    let reader = fixture.reader.clone();
+    let pool = reader.receive_permits[0].clone();
+    let reply = fixture
+        .with_open(libc::O_RDONLY, move |client, file| {
+            let first = client.read_reply(&grant(), &file, 0, SLOT).unwrap();
+            assert_eq!(pool.available_permits(), 4);
+            let cross = client
+                .read_reply(&grant(), &file, (SLOT - 7) as u64, SLOT + 11)
+                .unwrap();
+            assert_eq!(cross.as_ref(), &data[SLOT - 7..2 * SLOT + 4]);
+            let tail = client
+                .read_reply(&grant(), &file, (4 * SLOT - 10) as u64, 100)
+                .unwrap();
+            assert_eq!(tail.as_ref(), &data[4 * SLOT - 10..]);
+            client.hixl_read_session().unwrap().released(&file.handle);
+            drop(first);
+            let other = open(&client, libc::O_RDONLY);
+            let copied = client.read_reply(&grant(), &other, 0, SLOT).unwrap();
+            assert_eq!(copied.as_ref(), &data[..SLOT]);
+            client.hixl_read_session().unwrap().released(&other.handle);
+            assert_eq!(pool.available_permits(), 4);
+            tail
+        })
+        .await;
+    assert_eq!(reader.budget.used.load(Ordering::SeqCst), (4 * SLOT) as u64);
+    assert_eq!(reader.receive_permits[0].available_permits(), 4);
+    drop(reply);
+    assert_eq!(reader.receive_permits[0].available_permits(), 8);
+    assert_eq!(reader.budget.used.load(Ordering::SeqCst), 0);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_pinned_reply_returns_the_entire_short_eof_without_retaining_slots() {
+    let mut config = policy(DataMode::Hixl);
+    config.reader_shared_slots = true;
+    config.receive_slots = 8;
+    let data = content()[..2 * SLOT + 7].to_vec();
+    let fixture = fixture_with(config, true, MemorySource::new(data.clone(), SLOT)).await;
+    let reply = fixture
+        .with_open(libc::O_RDWR, move |client, file| {
+            client.read_reply(&grant(), &file, 0, 3 * SLOT).unwrap()
+        })
+        .await;
+    assert_eq!(reply.len(), data.len());
+    assert_eq!(reply.as_ref(), data);
+    assert_eq!(fixture.native_read_batches(), 1);
+    assert_eq!(fixture.reader.receive_permits[0].available_permits(), 8);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_pinned_reply_releases_its_slots_without_retrying() {
+    let mut config = policy(DataMode::Hixl);
+    config.reader_shared_slots = true;
+    config.receive_slots = 8;
+    let fixture = fixture(config, true).await;
+    fixture.native.corrupt.store(true, Ordering::SeqCst);
+    let error = fixture
+        .with_open(libc::O_RDONLY, |client, file| {
+            client.read_reply(&grant(), &file, 0, 1000).unwrap_err()
+        })
+        .await;
+    assert_eq!(error.code(), afs_error::NODE_TRANSFER_CORRUPT_DATA);
+    assert_eq!(fixture.native_read_batches(), 1);
+    assert_eq!(fixture.reader.receive_permits[0].available_permits(), 8);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_reply_serves_a_window_hit_without_copying() {
     // A reply that lies in the cached window shares the window's bytes, so
     // a hit costs no allocation or copy before it reaches the kernel.
@@ -2002,6 +2321,11 @@ async fn read_reply_serves_a_window_hit_without_copying() {
     assert_eq!(&first[..], &content()[..100]);
     assert_eq!(&second[..], &content()[100..200]);
     assert_eq!(&third[..], &content()[200..300]);
+    assert_eq!(
+        first.as_ptr().wrapping_add(100),
+        second.as_ptr(),
+        "the first verified reply must share its cached window"
+    );
     assert_eq!(
         third.as_ptr() as usize,
         second.as_ptr() as usize + 100,
@@ -2043,19 +2367,14 @@ async fn dropping_a_prefetch_waiter_keeps_the_budget_until_the_fetch_finishes() 
             file
         })
         .await;
-    let started = tokio::time::timeout(Duration::from_secs(3), async {
-        while fixture.native.reads_started.load(Ordering::SeqCst) < 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    let started = fixture.native.wait_started(2).await;
     fixture
         .client
         .hixl_read_session()
         .unwrap()
         .released(&file.handle);
     let held = fixture.reader.budget.used.load(Ordering::SeqCst);
-    fixture.native.hold_read_at.store(0, Ordering::SeqCst);
+    fixture.native.resume_read();
     started.expect("the native prefetch entered");
     assert_eq!(held, (2 * SLOT) as u64);
     fixture
@@ -2421,7 +2740,7 @@ async fn lost_read_prepare_replies_release_window_and_batch_without_native_reads
     let Fetched::Window(window) = fetched else {
         panic!("recovered session should serve a window");
     };
-    assert_eq!(window.bytes.as_ref(), &content()[..SLOT]);
+    assert_eq!(window.bytes.to_vec(), &content()[..SLOT]);
     assert_eq!(fixture.negotiations(), 1);
 }
 
@@ -2472,7 +2791,7 @@ async fn unsupported_batch_leaves_the_session_available_for_a_window() {
     let Fetched::Window(window) = result else {
         panic!("the existing session should still serve a window");
     };
-    assert_eq!(window.bytes.as_ref(), &content()[..SLOT]);
+    assert_eq!(window.bytes.to_vec(), &content()[..SLOT]);
     assert_eq!(fixture.negotiations(), 1);
 }
 

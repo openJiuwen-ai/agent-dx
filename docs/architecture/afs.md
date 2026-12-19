@@ -465,7 +465,11 @@ OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客�
 尚未退役的槽。提交前超时会关掉 Commit 入口。Close 校验 peer、会话编号和 Home 代际，
 重启前的 Close 无法关闭同号新会话。
 
-HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传。Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程对每批 READ 或 WRITE 调用一次 `TransferSync`。
+HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传。Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程默认对每批 READ 或 WRITE 调用一次 `TransferSync`。
+
+直传 Reader 可在每条 lane 上独立限制异步 READ 的在途批数。`reader_async_depth` 为 0 时保持同步；非零时 ACL owner 线程调用 `TransferAsync`，随后在同一线程通过 `GetTransferStatus` 轮询。每一批都保留自己的描述符、接收槽和截止时间，可乱序完成。只有 SDK 确认完成后，才将接收槽交给调用方复制与校验。等待方离开时，由 owner 回收已完成但无人接收的槽。提交结果不确定、轮询失败或到期仍在途时隔离该代资源，不复用可能仍有 DMA 的窗口。写入与断链须等待在途 READ 收尾。异步深度不改变预读窗口策略、对端协商或线协议。
+
+`reader_shared_slots` 与 SDK 异步深度独立。默认由 Reader 将已完成的接收槽复制到普通缓冲区再校验。显式开启共享后，RoCE 或 UB CTP 直传的接收池改用 64 KiB 对齐、首次触页并逐槽注册的普通 Host 页，避免把 ACL 驱动映射直接交给 FUSE。导出池保持原分配方式。只读快照的各段按描述符长度原地校验，全部通过后才能发布。单段回复保留槽视图；跨段或跨窗回复按需拼接。远端票据仍按原协议释放，本地任一回复切片都持有整批接收槽、保留额度及窗口预算，最后一个引用释放时先将整批槽送入有界设备队列，再交还额度；设备线程仅合并相邻归还命令，不能越过后续读写或关停。在途传输只占用接收槽，确认完成后才尝试申请保留额度。每条 lane 按读组大小和预读深度预留工作槽，至少保证一批可继续读取。若对端槽更小则分窗读取；保留额度不足时不等待共享名额，复制本批再归还接收槽。目录批读、可写打开和中转不保留接收槽。
 
 Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。版本条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。主模块 `libafs_hixl.so` 从自身所在目录加载 `libafs_hixl_fabric.so`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。`NegotiateHixl` 请求和应答均须显式携带有类型的 `memory_kind`，并在两端匹配；缺省、`unspecified`（`0`）和未知值均会被拒绝。Fabric 协商还须确认 HCCS、无中转池、相同 super-pod、lane 数及引擎代际。运行时健康状态报告实际窗口内存模式。
 
@@ -505,6 +509,12 @@ OwnerFs 每条设备 lane 对同一 Home 按需建立并复用一条控制会话
 各 lane 的总导出槽数。每条 lane 的导出池按 `export_slots_per_session × ownerfs_sessions_per_home` 配置，
 默认 `32 × 8 = 256`。每条 lane 的接收池和导出池各最多 4,096 槽。多个 Home 可共享同一 lane 的池，会话按需建立，不独占导出槽。reader 还受本地接收槽数
 和单次 64 个描述符的限制，读组最多 128 MiB。
+
+HIXL Reader 按每批实际描述符数，在所选 lane 的接收槽预算内等待准入。不同 Home 的读取共享这一预算，等待占用原请求的截止时间。Home 处理多槽本地文件读取时，在一次 Prepare 内校验访问权限、克隆一次文件描述符并保持根访问许可，直到各槽的定位读取结束。重放仍校验当前授权。
+
+默认复制路径在设备读取完成后将接收槽数据复制到普通内存，归还接收槽，再按槽验证。首次读取和缓存命中都可将已验证窗口的连续切片交给 FUSE。跨窗口回复按需拼接。缓存窗口被替换后，仍在使用的切片保持相应的内存预算，直到最后一个引用释放。单个接收槽的有效数据达到 2 MiB 时可按 512 KiB 分片复制，多槽仍按槽并行。校验复用现有算法及每槽摘要格式。
+
+对未失效、非目录批量的只读快照，首次从头顺序读取达到单槽与单次读取上限的较小值时，若整文件能放入读组并取得缓存预算，则以文件大小请求首窗，仍受对端实际容量限制。开启共享槽和双窗口时，若大文件首读达到上述阈值、快照大小已知且有多个会话名额，可在首窗返回前发起第二窗。预读不超过未失效快照的剩余长度，失效或等待者离开后不再派发尚未启动的预读。双窗口换窗时，若下一窗尚未返回且 Home 有多个并发名额，Reader 可用已消费窗口释放的预算提前请求后继窗口；前一窗校验通过、长度与预测相符且未到 EOF 时才接续使用。
 实际槽大小取两端窗口大小的较小值。同一打开认领窗口后，可复用其切片，本节点写入、setattr 或 `O_TRUNC` 打开使窗口失效。FUSE READ 完全落在窗口内时
 直接共享窗口内存，不再分配和拷贝。小文件另按目录批量取回：Home 用一次 `PrepareBatchHixl` 把
 同一目录下锚点之后的一串整文件装入导出槽（文件不跨槽），reader 按 file identity 与版本认领切片，

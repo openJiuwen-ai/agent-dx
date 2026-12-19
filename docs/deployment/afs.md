@@ -1532,7 +1532,13 @@ device_id = 1
   各 lane 的池相互独立，同一 lane 上的多个 Home 和会话共享槽位。
 - `ownerfs_snapshot_reads` 默认关闭。只有数据在打开期间保持不可变、授权持续有效的部署可开启。默认按需读，即使另一个节点更新文件，同一个 fd 也会再次从 Home 取数。窗口预读和目录批量仅在该选项开启时生效。
 - `ownerfs_buffered_writes` 默认关闭。两端确认该能力后，才启用窗口写和下一窗口复用。
-- `ownerfs_read_group_max_inflight` 为 1 或 2，默认 2。启用快照读时，2 在消费当前窗口时预取下一个。
+- `[hixl]` 的 `reader_async_depth` 默认 `0`（同步 READ）。非零时允许单条 lane 同时在途的 SDK READ 批数为 `1..=min(4, receive_slots)`，仅用于 RoCE 直传、UB CTP 直传或 HCCS FabricMem；不适用于 Buffer Pool。此项在本机生效，不需要两端取值相同。深度 1 使用异步 API 但不重叠多批。需配套导出 `afs_hixl_submit_read` 和 `afs_hixl_poll_read` 的 ABI 1 原生模块，以及支持异步直传的 SDK；显式启用时缺少扩展符号会拒绝启动。原模块仍可在深度 0 下使用。该选项与上层预读深度独立，不增加接收槽容量。启用前须在目标硬件验证吞吐、CPU 开销和关停。
+- `[hixl]` 的 `reader_shared_slots` 默认 `false`。仅在只读快照场景使用：开启 `ownerfs_snapshot_reads`，选择 RoCE 或 UB CTP 直传，关闭 `buffer_pool` 和 `fabric_mem`，`receive_slots` 需大于 `min(64, ownerfs_read_group_bytes / window_bytes)`。可只在 Reader 上开启，重启生效，不要求对端同步设置。需 ABI 1 模块导出 `afs_hixl_start_reply_receives`，缺失时不能启动此共享模式。健康检查 `configured_reader_shared_slots` 表示配置，不表示每个窗口均可共享。
+- 示例：现有直传快照 Reader 在 `[hixl]` 中设置 `receive_slots = 128` 和 `reader_shared_slots = true`。每个读组按本机槽大小换算，单批最多 64 槽。若容量足够容纳预读深度再加一个读组，预留对应深度的工作槽，否则预留一组。以 4 MiB 槽、32 MiB 读组、双窗口为例，每 lane 预留 16 槽，最多共享 112 槽。对端槽较小时按可用描述符数分窗，不让保留的旧回复阻塞后续读取。保留额度不足、非缓存读或目录批读走复制路径。对同一时间段的成功快照读，比较 `afs_hixl_reader_native_batch_calls_total` 与 `afs_hixl_reader_output_copy_seconds_count` 的增量可检查省去的整窗复制数；这不包括跨槽拼接和内核复制。
+- 健康检查的 `configured_reader_async_depth` 仅表示配置。对成功完成的异步 READ，`afs_hixl_reader_async_inflight` 记录提交后本 lane 尚未回收的请求数（含本批），不代表物理链路并行度；`afs_hixl_reader_async_submit_seconds` 只计提交调用，`afs_hixl_reader_sdk_transfer_seconds` 计 SDK 提交开始至查询确认完成的时间。不同请求可重叠，不能将这些时长相加作为墙钟时间。
+- `ownerfs_read_group_max_inflight` 为 1 或 2，默认 2。启用快照读时，2 在消费当前窗口时预取下一个。双窗口模式可在换窗等待期间提前请求后继窗口。共享槽模式下，已知长度的大文件顺序首读还可在首窗完成前发起第二窗；短窗、EOF 或失效时不采用预测结果。未失效且未走目录批读的只读快照，若从头顺序读的请求达到单槽大小与 1 MiB 的较小值，且文件符合读组与缓存预算，可请求整文件首窗。容量不足时按实际窗口读取。
+- `afs_hixl_operation_duration_seconds` 的 `receive_slot_wait` 记录 Reader 等待本地接收槽的时间，`reader_prefetch_wait` 记录换窗时领取预读结果的时间。前者按实际描述符数准入，遵守原请求截止时间。
+- Reader 向 FUSE 返回单个已校验窗口的切片时，首读和缓存命中都可共享普通内存或已保留的单槽切片；跨槽或跨窗口回复按需拼接。`afs_hixl_reader_output_copy_seconds_count` 统计从接收槽到普通内存的复制批次，不包含 FUSE 回复拼接或内核复制。
 - `ownerfs_read_group_host_budget_bytes`：缓存窗口、在途预取和目录批量共用的进程级预算，默认
   1 GiB。预算必须覆盖所有配置的在途窗口，不再设固定 4 GiB 上限；此预算与 Host 槽池分开计量。
   共享切片和 FUSE 回复持有的分配计费到最后一个引用释放。批量索引另受
@@ -1563,7 +1569,7 @@ device_id = 1
 
 普通 Host 模式不自动绑核。在此模式下，每条 lane 在启动时把 ACL 可见设备号转换成驱动逻辑号，通过 Host 驱动的 DSMI 查询 PCI 总线、设备和功能号，优先从 sysfs 中唯一匹配的 PCI 设备读取 `numa_node`。
 
-如果无法确定 PCI NUMA 节点（例如驱动未提供拓扑、PCI 地址跨域重名或 `numa_node` 未知），就在实际分配接收槽和导出槽的 owner 线程上调用 `sched_getaffinity`。只有 CPU 掩码非空，且其中所有允许 CPU 都能确认属于同一个 NUMA 节点时，才用该节点作为回退。若没有可信节点、线程已有非默认内存策略或内核拒绝设置优先策略，则沿用原策略；否则仅在 `aclrtMallocHost` 和首次触页期间使用 Linux `MPOL_PREFERRED`，随后恢复原策略。优先节点内存不足时 Linux 可从其他节点分配，因此不保证页落点。
+如果无法确定 PCI NUMA 节点（例如驱动未提供拓扑、PCI 地址跨域重名或 `numa_node` 未知），就在实际分配接收槽和导出槽的 owner 线程上调用 `sched_getaffinity`。只有 CPU 掩码非空，且其中所有允许 CPU 都能确认属于同一个 NUMA 节点时，才用该节点作为回退。若没有可信节点、线程已有非默认内存策略或内核拒绝设置优先策略，则沿用原策略；否则仅在 Host 内存分配（默认 `aclrtMallocHost`，共享接收槽使用 `posix_memalign`）和首次触页期间使用 Linux `MPOL_PREFERRED`，随后恢复原策略。优先节点内存不足时 Linux 可从其他节点分配，因此不保证页落点。
 
 启动日志 `AFS_HIXL_NUMA` 的 `device` 是 ACL 可见设备号。`source=pci` 表示选用 PCI 节点，`source=worker_cpu` 表示选用 owner 线程允许 CPU 共同所属的节点，`source=unknown` 和 `node=-1` 表示未选出节点。独立的 `policy=preferred|inherited` 记录首个接收槽分配时是采用临时优先策略还是沿用原策略；节点来源不代表策略已应用，也不代表实际页落点。
 

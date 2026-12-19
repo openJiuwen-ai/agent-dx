@@ -313,6 +313,8 @@ mod tests {
         metrics.observe_read_timing(&HixlReadTiming {
             owner_queue: Duration::from_millis(2),
             sdk_transfer: Some(Duration::from_millis(3)),
+            async_submit: Some(Duration::from_micros(10)),
+            async_inflight: Some(2),
             output_copy: None,
         });
         let families: std::collections::HashMap<_, _> = registry
@@ -343,6 +345,8 @@ mod tests {
         for (name, samples) in [
             ("afs_hixl_reader_owner_queue_seconds", 1),
             ("afs_hixl_reader_sdk_transfer_seconds", 1),
+            ("afs_hixl_reader_async_submit_seconds", 1),
+            ("afs_hixl_reader_async_inflight", 1),
             ("afs_hixl_reader_output_copy_seconds", 0),
         ] {
             let observed = families[name]
