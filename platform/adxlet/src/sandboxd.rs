@@ -1781,7 +1781,8 @@ impl RuntimeDriver for Sandboxd {
         tree: &crate::execd_history::VerifiedTree,
         deadline: tokio::time::Instant,
     ) -> Result<std::net::IpAddr> {
-        tree.recheck(spec.execd_bind().ok_or(Error::Conflict)?)?;
+        tree.recheck_restart(spec.execd_bind().ok_or(Error::Conflict)?)
+            .await?;
         let id = &record.runtime.id;
         let owner = &record.assignment;
         let request = self

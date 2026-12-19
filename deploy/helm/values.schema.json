@@ -199,7 +199,7 @@
         },
         "execd_cache_bytes": {
           "type": "integer",
-          "minimum": 0
+          "anyOf": [{"const": 0}, {"minimum": 134217728}]
         },
         "max_concurrent_checkpoints": {
           "type": "integer",

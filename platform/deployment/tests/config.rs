@@ -74,6 +74,20 @@ fn test_deployment(root: &std::path::Path) -> Deployment {
 }
 
 #[test]
+fn execd_cache_budget_must_fit_one_archive_when_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    let mut deployment = test_deployment(root.path());
+    for size in [-1, 0, 1, 134_217_727, 134_217_728, 536_870_912] {
+        deployment.services[0].config["execd_cache_bytes"] = json!(size);
+        assert_eq!(
+            deployment.validate().is_ok(),
+            size == 0 || size >= 134_217_728,
+            "{size}"
+        );
+    }
+}
+
+#[test]
 fn load_accepts_yaml_and_rejects_json_deployment_files() {
     let root = tempfile::tempdir().unwrap();
     let yaml_path = root.path().join("deployment.yaml");

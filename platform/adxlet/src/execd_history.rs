@@ -37,6 +37,11 @@ impl VerifiedTree {
         }
     }
 
+    pub(crate) async fn recheck_restart(&self, bind: &Bootstrap) -> Result<()> {
+        let (tree, bind) = (self.clone(), bind.clone());
+        blocking(move || tree.recheck(&bind).map(drop)).await
+    }
+
     pub(crate) fn recheck(&self, bind: &Bootstrap) -> Result<String> {
         let (_, info) = recovery::execd_file(bind)?;
         if Some(self.digest.as_str()) != bind.execd_digest() || file_id(&info) != self.identity {
@@ -375,8 +380,7 @@ impl History {
         let key = (scope.to_owned(), digest.to_owned(), restore);
         let flight = {
             let mut tasks = self.flights.lock().map_err(io)?;
-            // All waiters own the same future. Dropping the first caller does
-            // not restart the transfer, and the last cancellation releases it.
+            // Waiters share admission. The last cancellation drops queued work.
             tasks.retain(|_, f| f.upgrade().is_some());
             if let Some(f) = tasks.get(&key).and_then(WeakShared::upgrade) {
                 f
@@ -401,19 +405,33 @@ impl History {
     ) -> Result<Option<VerifiedTree>> {
         let digest = bind.execd_digest().ok_or_else(invalid)?;
         let (pin, evicting) = self.pin_digest(digest);
-        if evicting {
-            // The new pin survives quarantine. Wait for that rename before
-            // deciding whether to fetch this digest again.
-            let history = self.clone();
-            blocking(move || history.maintenance.lock().map(drop).map_err(io)).await?;
-        }
-        // A cancelled last waiter drops its shared future, but an installer
-        // already on a blocking thread still owns this digest until publication.
-        let install = match pin {
-            Some(lock) if restore => Some(lock.lock_owned().await),
+        let install = match pin.as_ref() {
+            Some(lock) if restore => Some(lock.clone().lock_owned().await),
             _ => None,
         };
         let permit = self.slots.clone().acquire_owned().await.map_err(io)?;
+        // A blocking filesystem operation outlives a cancelled waiter. Keep the
+        // slot and digest protected until the admitted work actually finishes.
+        tokio::spawn(async move {
+            let _guards = (permit, install, pin);
+            if evicting {
+                // The pin follows the digest across quarantine and reinstallation.
+                let history = self.clone();
+                blocking(move || history.maintenance.lock().map(drop).map_err(io)).await?;
+            }
+            self.transfer(store, bind, restore).await
+        })
+        .await
+        .map_err(io)?
+    }
+
+    async fn transfer(
+        self: Arc<Self>,
+        store: Arc<dyn CheckpointAccess>,
+        bind: Bootstrap,
+        restore: bool,
+    ) -> Result<Option<VerifiedTree>> {
+        let digest = bind.execd_digest().ok_or_else(invalid)?;
         #[cfg(test)]
         self.operations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -435,13 +453,9 @@ impl History {
         }
         let data = archive.await?.read(digest).await?;
         let key = digest.to_owned();
-        let history = self.clone();
-        blocking(move || {
-            let _guards = (permit, install);
-            history.cache_install(&key, &data)
-        })
-        .await
-        .map(Some)
+        blocking(move || self.cache_install(&key, &data))
+            .await
+            .map(Some)
     }
 
     async fn ensure_archived(store: Store, bind: Bootstrap) -> Result<Option<VerifiedTree>> {
@@ -606,6 +620,13 @@ mod tests {
         };
         let store = backend("scope");
         assert!(target.prepare(&store, &cold, true).await.is_err());
+        // Cancel the only caller while the storage check is still in flight.
+        let other_store = backend("cancel");
+        let mut pending = Box::pin(source.prepare(&other_store, &a, false));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert_eq!(source.slots.available_permits(), 1);
+        drop(source.slots.acquire_many(2).await.unwrap());
         let upload = source.prepare(&store, &a, false).await.unwrap().unwrap();
         assert_eq!(upload.recheck(&a).unwrap(), digest);
         assert!(source.prepare(&store, &a, false).await.unwrap().is_none());
@@ -657,7 +678,7 @@ mod tests {
         fs::copy(&elf, &replacement).unwrap();
         fs::rename(replacement, &elf).unwrap();
         assert!(
-            proof.recheck(&cold).is_err(),
+            proof.recheck_restart(&cold).await.is_err(),
             "replaced inode cannot reuse a measurement"
         );
         assert!(History::measure(&cold).await.is_ok());

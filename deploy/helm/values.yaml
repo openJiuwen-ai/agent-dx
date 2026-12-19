@@ -99,7 +99,7 @@ node:
     mount_path: /mnt/sfs
     enabled: true
   # With runsc bind, distributed_fs and fixed-endpoint S3 default to 512 MiB per node.
-  # execd_cache_bytes: 0  # Disable Execd history or set a positive budget in bytes.
+  # execd_cache_bytes: 0  # Disable Execd history or set at least 134217728 bytes (128 MiB).
   checkpoint_storage:
     enabled: false
 

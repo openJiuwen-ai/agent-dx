@@ -838,6 +838,17 @@ impl Deployment {
                 return Err("invalid environment entry".into());
             }
             let proxy_is_embedded = if service.role == Role::Adxlet {
+                if let Some(value) = service
+                    .config
+                    .get("execd_cache_bytes")
+                    .filter(|v| !v.is_null())
+                {
+                    adx_core::checkpoint::validate_execd_cache_bytes(
+                        value
+                            .as_u64()
+                            .ok_or("execd_cache_bytes must be an unsigned integer")?,
+                    )?;
+                }
                 match service.config.get("proxy_mode") {
                     None => true,
                     Some(Value::String(mode)) if mode == "standalone" => false,

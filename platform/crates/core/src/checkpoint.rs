@@ -16,6 +16,18 @@ pub const RECOVERY_EXECD_BIND: &str = "ADX_RECOVERY_EXECD_BIND";
 /// Digest of the measured executable inside that tree.
 pub const RECOVERY_EXECD_SHA256: &str = "ADX_RECOVERY_EXECD_SHA256";
 
+/// A node advertising history must fit any single supported Execd archive.
+pub const MAX_EXECD_BYTES: usize = 128 * 1024 * 1024;
+
+pub fn validate_execd_cache_bytes(bytes: u64) -> crate::Result<()> {
+    if bytes != 0 && bytes < MAX_EXECD_BYTES as u64 {
+        return Err(crate::Error::Invalid(format!(
+            "execd_cache_bytes must be 0 or at least {MAX_EXECD_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
 /// Check the ELF architecture before installing or measuring checkpoint dependencies.
 pub fn verify_elf(header: &[u8], arch: &str) -> crate::Result<()> {
     let machine = match arch {

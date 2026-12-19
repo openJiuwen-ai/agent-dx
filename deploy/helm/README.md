@@ -29,7 +29,7 @@ The chart selects bind mounts by default. `adxctl` reads the Execd digest from t
 For runsc bind mounts, adxlet defaults to a 512 MiB history cache per node
 with `distributed_fs` or `s3` checkpoint storage with an explicit endpoint.
 Other configurations default to disabled. Set `node.execd_cache_bytes` to
-override the budget in bytes or to `0` to disable archiving and downloading.
+at least 134217728 bytes (128 MiB) or to `0` to disable archiving and downloading.
 When enabled, both daemons must see the node-private Execd directory at the
 same path and adxlet must be able to write there. An archive failure blocks
 the shared checkpoint.

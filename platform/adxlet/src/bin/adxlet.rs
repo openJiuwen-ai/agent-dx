@@ -323,6 +323,7 @@ fn coordinator_channel(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config: Config = read_config()?;
     let execd_cache_bytes = config.execd_cache_bytes();
+    adx_core::checkpoint::validate_execd_cache_bytes(execd_cache_bytes)?;
     let mut preserve =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     if let Some(baseline) = &config.network_baseline {

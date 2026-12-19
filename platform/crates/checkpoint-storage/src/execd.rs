@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-pub const MAX_ELF: usize = 128 * 1024 * 1024;
+pub use adx_core::checkpoint::MAX_EXECD_BYTES as MAX_ELF;
 
 fn invalid(msg: &str) -> Error {
     Error::Invalid(format!("Execd archive: {msg}"))
