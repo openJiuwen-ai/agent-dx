@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "environment.proto",
         "environment_types.proto",
         "access_control.proto",
+        "egress_monitor.proto",
         "snapshot.proto",
         "snapshot_preparation.proto",
         "volume.proto",
@@ -49,6 +50,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cargo:rerun-if-changed={}",
         proto.join("runtime_control.proto").display()
     );
-    tonic_build::configure().compile_protos(&[proto.join("runtime_control.proto")], &[proto])?;
+    tonic_build::configure().compile_protos(
+        &[proto.join("runtime_control.proto")],
+        std::slice::from_ref(&proto),
+    )?;
+    println!(
+        "cargo:rerun-if-changed={}",
+        proto.join("egress_monitor.proto").display()
+    );
+    tonic_build::configure().compile_protos(
+        &[proto.join("egress_monitor.proto")],
+        std::slice::from_ref(&proto),
+    )?;
+    println!(
+        "cargo:rerun-if-changed={}",
+        proto.join("egress_audit.proto").display()
+    );
+    tonic_build::configure().compile_protos(
+        &[proto.join("egress_audit.proto")],
+        std::slice::from_ref(&proto),
+    )?;
     Ok(())
 }

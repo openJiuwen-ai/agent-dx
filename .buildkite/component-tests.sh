@@ -13,7 +13,7 @@ case "$component" in
     export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/redis-component"
     ;;
   gateway)
-    packages=(adx-apiserver data-plane-gateway)
+    packages=(adx-apiserver data-plane-gateway adx-egress)
     ;;
   execd)
     packages=(adx-execd)
