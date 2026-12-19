@@ -23,6 +23,7 @@ impl AgentState {
         {
             return Ok(false);
         }
+        let (settings_check, settings) = self.settings_snapshot().await?;
         let (qcheck, mut queue) = self
             .queue_snapshot(&c.tenant, &c.template, &c.alias)
             .await?;
@@ -31,7 +32,22 @@ impl AgentState {
         if queue.due.is_some_and(|t| t > now) {
             return Ok(false);
         }
-        let mut checks = vec![check(&key, &record), qcheck.clone()];
+        let revision = settings_check
+            .expected
+            .as_ref()
+            .map(|r| r.as_str().to_owned());
+        let mut checks = vec![check(&key, &record), settings_check, qcheck.clone()];
+        let cooled = |last: Option<u64>, secs: u32| {
+            last.is_none_or(|t| now.saturating_sub(t) >= u64::from(secs) * 1000)
+        };
+        let out = cooled(
+            pool.control.last_scale_out_ms,
+            settings.scale_out_cooldown_seconds,
+        );
+        let inward = cooled(
+            pool.control.last_scale_in_ms,
+            settings.scale_in_cooldown_seconds,
+        );
         let mut writes = Vec::new();
         let members = self.member_snapshot(c, Some(&mut checks)).await?;
         let version = pool.version.as_str();
@@ -73,11 +89,17 @@ impl AgentState {
         let budget = u32::try_from(u64::from(pool.policy.max_replicas).saturating_sub(allocated))
             .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
         let active = pool.active_members(version);
-        let added = cap.additional(base, concurrency).min(budget);
+        let planned = cap.additional(base, concurrency).min(budget);
+        let previous = task_count(pool.control.pending_creates.len())?;
+        let added = if out {
+            planned
+        } else {
+            planned.min(previous.saturating_add(base.saturating_sub(active)))
+        };
         let mut target = active.saturating_add(added).max(base);
         let elastic = added.saturating_sub(base.saturating_sub(active));
         let tasks = &mut pool.control.pending_creates;
-        let previous = task_count(tasks.len())?;
+
         tasks.resize_with(elastic as usize, || {
             format!("pool-{}", uuid::Uuid::new_v4())
         });
@@ -94,9 +116,10 @@ impl AgentState {
                 && cap.queued == 0;
             let before = m.idle_since_ms;
             m.idle_since_ms = idle.then_some(before.unwrap_or(now));
-            let eligible = m
-                .idle_since_ms
-                .is_some_and(|start| now.saturating_sub(start) >= 60_000);
+            let eligible = m.idle_since_ms.is_some_and(|start| {
+                now.saturating_sub(start) >= u64::from(settings.scale_in_window_seconds) * 1000
+                    && inward
+            });
             let cancel = m.phase == Phase::Starting
                 && m.creation_attempt.is_none()
                 && cap.pending > 0
@@ -125,11 +148,18 @@ impl AgentState {
         if queue.due.take().is_some() || queue_dirty {
             writes.push(put(&qcheck.key, &queue)?);
         }
-
         let changed = target != pool.target || previous != elastic;
-        let refresh = pool.control.demand_sequence != queue.sequence;
+        let refresh = pool.control.demand_sequence != queue.sequence
+            || pool.control.settings_revision != revision;
+        pool.control.settings_revision = revision;
         pool.control.demand_sequence = queue.sequence;
         if changed {
+            if elastic > previous {
+                pool.control.last_scale_out_ms = Some(now);
+            }
+            if target < active {
+                pool.control.last_scale_in_ms = Some(now);
+            }
             pool.target = target;
             pool.scale_revision = Revision::new().as_str().into();
         }
