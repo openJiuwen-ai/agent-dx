@@ -354,6 +354,9 @@ impl History {
         let reservation = self.reserve(digest, data.len() as u64, &mut retired);
         // Even a failed reservation may have already quarantined some victims.
         let cleanup = self.cleanup(retired);
+        if let (Err(_), Err(error)) = (&reservation, &cleanup) {
+            adx_observability::warn!(%error, %digest, "cannot remove unused Execd tree");
+        }
         reservation?;
         let result = cleanup.and_then(|()| install(&self.root, digest, data));
         if result.is_err() {
@@ -563,6 +566,7 @@ mod tests {
     use super::*;
     use adx_checkpoint_storage::{execd::MAX_ELF, ObjectCheckpointStore};
     use object_store::memory::InMemory;
+    use tracing_subscriber::util::SubscriberInitExt;
 
     #[test]
     fn eviction_allows_reinstall_before_quarantine_cleanup() {
@@ -876,5 +880,20 @@ mod tests {
         assert!(path.exists());
         assert!(!Path::new(&next.root).exists());
         assert_eq!(recovery::verify_execd(&bind(&c, key)).unwrap(), key);
+
+        // Pin B so retiring the idle entry alone cannot make room for A.
+        let _live = c.pin(&bind(&c, key));
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"not a directory").unwrap(); // cleanup fails even as root
+        let log = root.join("cleanup.log");
+        let _subscriber = tracing_subscriber::fmt()
+            .with_writer(File::create(&log).unwrap())
+            .set_default();
+        let result = c.cache_install(digest, &fs::read(root.join("A.elf")).unwrap());
+        assert!(matches!(result, Err(Error::Unavailable(e)) if e == "cache pinned or full"));
+        assert_eq!(recovery::verify_execd(&bind(&c, key)).unwrap(), key);
+        assert!(fs::read_to_string(log)
+            .unwrap()
+            .contains("cannot remove unused Execd tree"));
     }
 }

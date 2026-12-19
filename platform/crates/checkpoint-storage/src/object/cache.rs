@@ -159,18 +159,19 @@ impl Cache {
         let Some(mut entry) = entry else {
             return Ok(true);
         };
-        if let Err(error) = async {
-            remove_directory(&entry.path).await?;
-            remove_file(&entry.index).await
-        }
-        .await
-        {
+        if let Err(error) = remove_directory(&entry.path).await {
             // Rejoin any execution protected while the entry was out for deletion.
             let mut cache = cache.lock().await;
             if let Some(pin) = cache.references.remove(id).and_then(|pin| pin.upgrade()) {
                 entry.resident.pin = pin;
             }
             cache.entries.insert(id.to_owned(), entry);
+            return Err(error);
+        }
+        // The copy is gone. Keep any concurrent pin for its replacement and
+        // retry only the index unlink, never resurrect the removed entry.
+        if let Err(error) = remove_file(&entry.index).await {
+            cache.lock().await.cleanup.insert(entry.index);
             return Err(error);
         }
         Ok(true)
@@ -405,17 +406,22 @@ impl ObjectCheckpointStore {
         if let Ok(record) =
             read_record(&self.index_root.join(format!("{}.json", artifact.location)))
         {
-            if record.invalid {
-                self.discard_cached(&artifact.location).await?;
-                return Ok(None);
-            }
             let path = if record.staged {
                 &self.staging.root
             } else {
                 &self.cache_root
             }
             .join(&artifact.location);
-            if path.exists() && Self::validate_manifest(&record.manifest, artifact).is_ok() {
+            if record.invalid {
+                // An interrupted eviction may have left only the stale index.
+                if path.try_exists().map_err(io_error)? {
+                    self.discard_cached(&artifact.location).await?;
+                    return Ok(None);
+                }
+                // A crash between download and index publication must not
+                // attach this rejection to a new copy at the same path.
+                self.remove_index(&artifact.location).await?;
+            } else if path.exists() && Self::validate_manifest(&record.manifest, artifact).is_ok() {
                 let files = self.insert(artifact, path, record.clone()).await?;
                 return Ok(Some((files, record)));
             }
@@ -566,23 +572,23 @@ impl ObjectCheckpointStore {
             }
         }
         for path in cleanup {
-            let result = if path.parent() == Some(self.index_root.as_path()) {
-                let id = path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("");
-                let _operation = self.operation(id).await;
+            let index = path.parent() == Some(self.index_root.as_path());
+            let id = if index {
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+            } else {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| invalid("invalid cache cleanup path"))?
+            };
+            // Finish dequeuing before another eviction can queue the same path.
+            let _operation = self.operation(id).await;
+            let result = if index {
                 if self.cache.lock().await.entries.contains_key(id) {
                     Ok(())
                 } else {
                     remove_file(&path).await
                 }
             } else {
-                let id = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| invalid("invalid cache cleanup path"))?;
-                let _operation = self.operation(id).await;
                 match Cache::remove(&self.cache, id).await {
                     Ok(true) => remove_directory(&path).await,
                     Ok(false) => continue,
