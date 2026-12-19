@@ -89,7 +89,9 @@ python3 build/ci/run.py afs
 
 SHM 的 memfd、sealing 与原子 CLOEXEC FD 传递实现及对应运行测试只在 Linux 编译。macOS 上返回 `ShmError::Unsupported`，仅检查该不支持契约；这不代表 AFS/FUSE 在 macOS 可运行。
 
-HIXL 为 OwnerFs 提供可选的远端缓冲读。不可变数据可单独启用预读窗口和小文件目录批量。
+HIXL 为 OwnerFs 提供可选的远端缓冲读。不可变数据可单独启用预读窗口和小文件目录批量。符合条件的只读快照可在首次顺序读取时整窗拉取；跨窗口读取可在等待预读时提前请求再下一窗。首读和缓存命中都可向 FUSE 返回已校验窗口的共享切片，跨窗口回复按需拼接。
+
+只读快照可在 Reader 端显式设置 `[hixl].reader_shared_slots = true`，使用已注册的普通 Host 页原地校验并共享单槽切片，省去接收槽到普通输出缓冲区的复制。默认关闭。仅支持直传 RoCE 或 UB CTP，要求接收槽多于一个读组所需的槽数（单批上限 64）；跨槽回复按需拼接，保留额度不足时使用复制路径。
 `cargo build --locked -p afs --bins --features hixl` 在普通 Linux 构建环境中编译支持加载 HIXL 的进程。
 构建原生模块时，按传输模式选择 HIXL/ACL SDK：FabricMem 需要 CANN ≥ 9.0.0；RoCE 直传（`roce:device`）需要 CANN ≥ 9.1.0。在对应的 SDK 环境运行
 `make afs-hixl-module ADX_CANN_PATH=/opt/ascend/cann AFS_HIXL_MODULE=/absolute/path/libafs_hixl.so`
@@ -104,7 +106,7 @@ Auto 写的 `[hixl].ownerfs_min_write_bytes` 按本次请求的正文长度判�
 默认 `524288` 字节（512 KiB），有效范围 `0..=1048576`；达到阈值才尝试 HIXL，低于阈值沿用普通 RDMA/gRPC 策略。
 `0` 对所有非空缓冲写尝试 HIXL；显式 `data_mode = "hixl"` 不受此写阈值限制。
 写端推送至 Home 槽位后提交原文件句柄，Home 返回实际写入长度。
-OwnerFs 的 HIXL 传输在设备工作线程调用 `TransferSync`，每批 READ 或 WRITE 提交一次。RoCE 直传注册 Host 缓冲区，启用 `buffer_pool` 时使用中转池；应用写仍以 Home 返回的实际写入长度为准。
+OwnerFs 的 HIXL 传输默认在设备工作线程调用 `TransferSync`。直传可通过 `[hixl].reader_async_depth` 显式启用 `TransferAsync` READ；WRITE 仍同步。RoCE 直传注册 Host 缓冲区，启用 `buffer_pool` 时使用中转池；应用写仍以 Home 返回的实际写入长度为准。
 DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 `[hixl].transport` 选择 `"roce"`（默认）、`"hccs"` 或 `"ub-ctp"`；`buffer_pool` 默认 `false`。RoCE 可直传或启用中转池；同一 super-pod 内受支持的 A3 设备可使用 HCCS Buffer Pool 中转或 HCCS FabricMem 直传。A5 使用 UB CTP 直传时，所有设备须位于同一超节点，两端均须显式设置 `data_mode = "hixl"`，并关闭中转池和 FabricMem。两端的链路、内存模式、池开关和启用时的池参数须一致；切换前排空并停止双方 Node，更新配置后再重启。RoCE 启用中转池时，两个 Node 进程都要显式设置 `HCCL_INTRA_ROCE_ENABLE=1`、`HCCL_INTRA_PCIE_ENABLE=0` 和 `HCCL_INTER_HCCS_DISABLE=TRUE`。
 每张卡对每个 Home 复用一条控制会话。开启 `ownerfs_buffered_writes` 时，读和缓冲写共用该会话，各自持有独立票据。`[hixl].ownerfs_sessions_per_home` 限制本节点到同一 Home 跨所有 lane 的在途读写窗口总数，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。后台每个 Home 最多并发预热两条 lane；前台能复用已就绪的 lane，不必等待整组建链。本地命中预热缓存不会延长 Home 会话的有效期。

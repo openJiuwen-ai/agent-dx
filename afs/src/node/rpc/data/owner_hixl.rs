@@ -37,7 +37,8 @@ use crate::node::rpc::OwnerRpcMetrics;
 use crate::node::vfs::ownerfs::files::RemoteFile;
 use crate::node::vfs::ownerfs::root::{PresentedRootAccess, RootId};
 use crate::node::vfs::ownerfs::{
-    OwnerFsPeerExecutor, PeerBatchDirectory, PeerBatchDirectoryVersion, PeerBatchFile,
+    HixlReadWindow, OwnerFsPeerExecutor, PeerBatchDirectory, PeerBatchDirectoryVersion,
+    PeerBatchFile,
 };
 
 mod write;
@@ -94,6 +95,17 @@ pub(crate) trait OwnerWindowSource: Send + Sync {
         offset: u64,
         out: &mut [u8],
     ) -> afs_error::Result<usize>;
+    /// A local multi-slot prepare can authorize and duplicate the handle once.
+    /// Returning `None` leaves both authorization and reads on the ordinary path.
+    fn read_window(
+        &self,
+        _peer: &str,
+        _access: &PresentedRootAccess,
+        _file: &RemoteFile,
+    ) -> afs_error::Result<Option<HixlReadWindow>> {
+        Ok(None)
+    }
+
     /// The same read for a caller that copies concurrently: implementations
     /// should not serialize it behind the open handle.
     fn read_positional(
@@ -189,6 +201,15 @@ impl OwnerWindowSource for OwnerFsPeerExecutor {
         out: &mut [u8],
     ) -> afs_error::Result<usize> {
         OwnerFsPeerExecutor::read(self, peer, access, file, offset, out)
+    }
+
+    fn read_window(
+        &self,
+        peer: &str,
+        access: &PresentedRootAccess,
+        file: &RemoteFile,
+    ) -> afs_error::Result<Option<HixlReadWindow>> {
+        self.hixl_read_window(peer, access, file)
     }
 
     fn read_positional(
@@ -882,7 +903,7 @@ impl OwnerHixlService {
             let replay = session.replay_window(&request)?;
             if let Some(reply) = replay {
                 drop(registry);
-                self.authorize_read(peer, &access, &file)?;
+                self.authorize_read(peer, &access, &file, false)?;
                 return Ok(reply);
             }
             let session = registry.admitting_session(request.session_id, peer)?;
@@ -974,13 +995,14 @@ impl OwnerHixlService {
         rollback_failed: &Cell<bool>,
     ) -> Result<OwnerPrepareReadHixlReply, Status> {
         // A rejected caller never pins slots another read could use.
-        self.authorize_read(peer, access, file)?;
+        let window = self.authorize_read(peer, access, file, length > window_bytes)?;
         let capacities = (0..length.div_ceil(window_bytes))
             .map(|index| (length - index * window_bytes).min(window_bytes));
         let mut pending = self.reserve_exports(lane_id, capacities, rollback_failed)?;
 
         let started = Instant::now();
         let filled = self.read_source(
+            window,
             peer,
             access,
             file,
@@ -1075,11 +1097,23 @@ impl OwnerHixlService {
         peer: &str,
         access: &PresentedRootAccess,
         file: &RemoteFile,
-    ) -> Result<(), Status> {
+        multi_slot: bool,
+    ) -> Result<Option<HixlReadWindow>, Status> {
         let started = Instant::now();
-        let result = self.source.read(peer, access, file, 0, &mut []);
+        let result = if multi_slot {
+            self.source.read_window(peer, access, file)
+        } else {
+            Ok(None)
+        };
+        let result = match result {
+            Ok(None) => self
+                .source
+                .read(peer, access, file, 0, &mut [])
+                .map(|_| None),
+            admitted => admitted,
+        };
         self.observe(Operation::Authorize, started, result.is_ok());
-        result.map(|_| ()).map_err(error_to_status)
+        result.map_err(error_to_status)
     }
 
     /// Packs whole small files of one directory into export slots. The grant
@@ -1393,13 +1427,14 @@ impl OwnerHixlService {
     /// task per slot on the Home source pool, and digests each slot once it is
     /// filled. A single thread copying from the page cache slows to about half
     /// speed when the file's pages sit on another socket, so the slots of a
-    /// window are read concurrently. Each source call revalidates the grant and
-    /// open handle, exactly like a sequence of `OwnerFiles.Read` calls. The
+    /// window are read concurrently. Local multi-slot reads share one admitted
+    /// descriptor until the scoped workers join; fallback reads revalidate. The
     /// window ends at the first short slot (EOF) and later slots are never
     /// exported; the first failing slot in file order decides the error.
     #[allow(clippy::too_many_arguments)]
     fn read_source(
         &self,
+        window: Option<HixlReadWindow>,
         peer: &str,
         access: &PresentedRootAccess,
         file: &RemoteFile,
@@ -1419,10 +1454,17 @@ impl OwnerHixlService {
                 let position = start
                     .checked_add(filled as u64)
                     .ok_or_else(|| Status::internal("OwnerFs HIXL source offset overflow"))?;
-                let read = self
-                    .source
-                    .read_positional(peer, access, file, position, &mut out[filled..])
-                    .map_err(error_to_status)?;
+                let read = match &window {
+                    Some(window) => window.read_at(position, &mut out[filled..]),
+                    None => self.source.read_positional(
+                        peer,
+                        access,
+                        file,
+                        position,
+                        &mut out[filled..],
+                    ),
+                }
+                .map_err(error_to_status)?;
                 if read == 0 {
                     break;
                 }

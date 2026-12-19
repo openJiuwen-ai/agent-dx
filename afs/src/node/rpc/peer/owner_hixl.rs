@@ -15,9 +15,11 @@ mod links;
 use lane_sessions::LaneSessions;
 
 mod read_session;
+mod window_bytes;
+use window_bytes::WindowBytes;
 mod write;
 mod write_budget;
-pub(super) use read_session::{OwnerReadSession, WindowRead};
+pub(super) use read_session::{OwnerReadSession, ReadTarget, WindowRead};
 
 use super::hixl::{
     bind_engine, connect_lane, engine_transport_parameters, lane_is_valid, remaining,
@@ -27,7 +29,7 @@ use crate::config::{
     MAX_OWNERFS_HIXL_WINDOWS_PER_HOME,
 };
 use crate::node::data_plane::hixl::{
-    Completion, HixlMetrics, Operation, ReadWindow, SlotChecksum, TransferRuntime,
+    Completion, HixlMetrics, Operation, ReadBody, ReadWindow, SlotChecksum, TransferRuntime,
     checked_slot_length, observe_optional, read_batch,
 };
 use crate::node::rpc::OwnerRpcMetrics;
@@ -75,6 +77,7 @@ const RELEASE_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(2);
 pub struct OwnerHixlPolicy {
     pub mode: DataMode,
     pub snapshot_reads: bool,
+    pub reader_shared_slots: bool,
     pub buffered_writes: bool,
     pub max_group_bytes: usize,
     pub max_inflight: usize,
@@ -105,6 +108,11 @@ pub struct OwnerHixlReader {
     // Most nodes never see an indeterminate write; keep their read hot path lock-free here.
     pub(super) uncertain_files: Arc<UncertainWrites>,
     native: Arc<dyn TransferRuntime>,
+    // One physical receive pool per lane, shared across Homes and opens.
+    receive_permits: Vec<Arc<tokio::sync::Semaphore>>,
+    // Bound a single read and reserve progress capacity even with smaller peer slots.
+    max_read_slots: usize,
+    retained_slots: Vec<Arc<tokio::sync::Semaphore>>,
     node_id: String,
     policy: OwnerHixlPolicy,
     timeout: Duration,
@@ -219,7 +227,34 @@ impl OwnerHixlReader {
                 "OwnerFs HIXL mode, deadline, policy or runtime is invalid",
             ));
         }
+        // Use the configured group rather than the native ABI ceiling. All
+        // Homes on a lane must be able to make progress, including peers
+        // whose smaller slots require more descriptors per byte.
+        let max_read_slots = if policy.reader_shared_slots {
+            policy
+                .max_group_bytes
+                .div_ceil(native.info().window_bytes.max(1))
+                .min(MAX_BATCH_WINDOWS)
+        } else {
+            MAX_BATCH_WINDOWS
+        };
+        let reserve = if policy.receive_slots >= max_read_slots * (policy.max_inflight + 1) {
+            max_read_slots * policy.max_inflight
+        } else {
+            max_read_slots
+        };
         Ok(Self {
+            max_read_slots,
+            retained_slots: (0..native.lane_count())
+                .map(|_| {
+                    Arc::new(tokio::sync::Semaphore::new(
+                        policy.receive_slots.saturating_sub(reserve),
+                    ))
+                })
+                .collect(),
+            receive_permits: (0..native.lane_count())
+                .map(|_| Arc::new(tokio::sync::Semaphore::new(policy.receive_slots)))
+                .collect(),
             native,
             uncertain_files: Default::default(),
             node_id,
@@ -614,8 +649,18 @@ impl OwnerHixlReader {
         request: FetchRequest,
         budget: Option<BudgetLease>,
     ) -> afs_error::Result<Fetched> {
+        let retain = budget.is_some();
+        self.fetch_with_retention(request, budget, retain).await
+    }
+
+    async fn fetch_with_retention(
+        self: Arc<Self>,
+        request: FetchRequest,
+        budget: Option<BudgetLease>,
+        retain: bool,
+    ) -> afs_error::Result<Fetched> {
         let started = Instant::now();
-        let result = self.fetch_inner(&request, budget).await;
+        let result = self.fetch_inner(&request, budget, retain).await;
         if let Some(metrics) = &self.owner_metrics {
             metrics.observe("client", "read_hixl_window", started.elapsed());
         }
@@ -626,6 +671,7 @@ impl OwnerHixlReader {
         &self,
         request: &FetchRequest,
         budget: Option<BudgetLease>,
+        retain: bool,
     ) -> afs_error::Result<Fetched> {
         let deadline = request.deadline;
         let Some(mut lease) = self
@@ -635,6 +681,7 @@ impl OwnerHixlReader {
             return Ok(Fetched::Fallback);
         };
         let (lane_id, remote, slot_bytes, slots) = self.read_lane(&lease.session)?;
+        let slots = slots.min(self.max_read_slots);
         let capacity = slot_bytes.saturating_mul(slots);
         let length = request.size.min(capacity);
         if length == 0 {
@@ -683,11 +730,16 @@ impl OwnerHixlReader {
         if reply.read == 0 {
             return Ok(Fetched::Window(FetchedWindow {
                 offset: request.offset,
-                bytes: Bytes::new(),
+                bytes: WindowBytes::Flat(Bytes::new()),
                 eof: true,
             }));
         }
         let eof = reply.eof;
+        let retain = self.policy.reader_shared_slots
+            && self.policy.snapshot_reads
+            && retain
+            && budget.is_some()
+            && lease.session.reply.buffer_pool_count == 0;
         let ticket = (&reply).into();
         let bytes = self
             .pull_slots(
@@ -697,15 +749,13 @@ impl OwnerHixlReader {
                 reply.slots,
                 ticket,
                 checksum,
+                retain,
                 deadline,
             )
             .await?;
         Ok(Fetched::Window(FetchedWindow {
             offset: request.offset,
-            bytes: match budget {
-                Some(lease) => lease.into_bytes(bytes),
-                None => bytes.into(),
-            },
+            bytes: WindowBytes::from_read(bytes, budget),
             eof,
         }))
     }
@@ -720,8 +770,10 @@ impl OwnerHixlReader {
         slots: Vec<OwnerHixlSlot>,
         ticket: ReadTicket,
         checksum: SlotChecksum,
+        retain: bool,
         deadline: Instant,
-    ) -> afs_error::Result<Vec<u8>> {
+    ) -> afs_error::Result<ReadBody> {
+        let retention = self.retained_slots.get(lane_id).filter(|_| retain).cloned();
         let windows = slots
             .into_iter()
             .map(|slot| ReadWindow {
@@ -732,6 +784,8 @@ impl OwnerHixlReader {
             .collect();
         match read_batch(
             &self.native,
+            &self.receive_permits,
+            retention,
             self.metrics.as_ref(),
             lane_id,
             engine,
@@ -1233,7 +1287,7 @@ struct FetchRequest {
 
 struct FetchedWindow {
     offset: u64,
-    bytes: Bytes,
+    bytes: WindowBytes,
     eof: bool,
 }
 

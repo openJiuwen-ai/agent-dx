@@ -126,7 +126,7 @@ async fn shared_cleanup_recovers_after_prepare_and_release_reply_loss() {
         else {
             panic!("expected a recovered HIXL window with reaped={reaped}");
         };
-        assert_eq!(window.bytes.as_ref(), &content()[SLOT..2 * SLOT]);
+        assert_eq!(window.bytes.to_vec(), &content()[SLOT..2 * SLOT]);
         assert_eq!(releases(&fixture).get(RELEASE_ATTEMPTS), Some(&initial[0]));
         assert_eq!(fixture.native.reads_started.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.home_quarantines(), 0);
@@ -154,7 +154,7 @@ async fn changing_home_generation_drains_both_windows_before_closing_the_shared_
         let Fetched::Window(window) = fetch(&fixture, &file, offset as u64).await.unwrap() else {
             panic!("expected a parked HIXL window at {offset}");
         };
-        assert_eq!(window.bytes.as_ref(), &content()[offset..offset + SLOT]);
+        assert_eq!(window.bytes.to_vec(), &content()[offset..offset + SLOT]);
     }
     assert_eq!(fixture.exports.active(), 2);
     assert_eq!(fixture.negotiations(), 1);

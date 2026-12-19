@@ -552,7 +552,9 @@ impl OwnerHixlReader {
             return Ok(BatchFetched::Unavailable);
         };
         let (lane_id, remote, slot_bytes, slots) = self.read_lane(&lease.session)?;
-        let slots = slots.min(self.policy.max_group_bytes / slot_bytes.max(1));
+        let slots = slots
+            .min(self.max_read_slots)
+            .min(self.policy.max_group_bytes / slot_bytes.max(1));
         let max_file_bytes = request.max_file_bytes.min(slot_bytes as u64);
         if slots == 0 || max_file_bytes <= OPEN_PREFETCH_LIMIT {
             return Ok(BatchFetched::Unavailable);
@@ -613,9 +615,13 @@ impl OwnerHixlReader {
                 reply.slots,
                 ticket,
                 checksum,
+                false,
                 deadline,
             )
             .await?;
+        let super::ReadBody::Copied(bytes) = bytes else {
+            return Err(protocol_error("directory batch retained native slots"));
+        };
         Ok(BatchFetched::Batch(FetchedBatch {
             bytes,
             files,

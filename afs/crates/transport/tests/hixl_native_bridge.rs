@@ -21,6 +21,7 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
     build
         .arg("-std=c++17")
         .arg("-DAFS_HIXL_TEST_FAULT_INJECTION")
+        .arg("-Wl,--wrap=posix_memalign,--wrap=free")
         .arg(format!("-I{}", sdk.join("include").display()))
         // The fixture supplies Provider member definitions for this executable.
         .arg(root.join("tests/native/hixl_bridge_test.cc"))
@@ -78,6 +79,14 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         }
     }
     for scenario in [
+        "reply-legacy",
+        "reply-invalid",
+        "reply-ub",
+        "reply-roce",
+        "reply-roce-alloc",
+        "reply-export-alloc",
+        "reply-register",
+        "reply-deregister",
         "ub-invalid",
         "ub-unknown-domain",
         "ub-negative-domain",
@@ -89,6 +98,18 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "ub-connect-timeout",
         "ub-roundtrip",
         "ub-read-timeout",
+        "ub-async-read-timeout",
+        "ub-async-completed",
+        "roce-async-read-timeout",
+        "fabric-async",
+        "fabric-async-submit-error",
+        "fabric-async-submit-exception",
+        "fabric-async-submit-timeout",
+        "fabric-async-poll-error",
+        "fabric-async-poll-exception",
+        "fabric-async-transfer-failed",
+        "fabric-async-sdk-timeout",
+        "fabric-async-waiting-timeout",
         "ub-write-timeout",
         "ub-disconnect",
         "ub-disconnect-throw",

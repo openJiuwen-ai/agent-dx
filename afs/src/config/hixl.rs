@@ -12,6 +12,7 @@ use crate::node::storage::MAX_TRANSFER_BYTES;
 use afs_error::Result;
 use afs_transport::hixl::{
     FabricMemOptions, FabricMemUnfold, GroupHostBudget, MAX_DIRECT_REGISTRATIONS,
+    MAX_READER_ASYNC_DEPTH,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -81,6 +82,10 @@ pub struct HixlConfig {
     pub engine_base_port: u16,
     pub window_bytes: usize,
     pub receive_slots: usize,
+    /// Maximum in-flight direct Reader submissions per lane; zero keeps reads synchronous.
+    pub reader_async_depth: usize,
+    /// Use registered ordinary Host receive pages for shared snapshot replies.
+    pub reader_shared_slots: bool,
     /// Export slots per configured session, multiplied per device lane.
     pub export_slots_per_session: usize,
     /// Idle peer control-session reuse limit, 1..=20000 ms. Sources close a
@@ -159,6 +164,8 @@ impl Default for HixlConfig {
             engine_base_port: 20_000,
             window_bytes: afs_transport::hixl::DEFAULT_WINDOW_BYTES,
             receive_slots: afs_transport::hixl::DEFAULT_RECEIVE_SLOTS,
+            reader_async_depth: 0,
+            reader_shared_slots: false,
             export_slots_per_session: 32,
             session_idle_ms: 20_000,
             buffer_pool: false,
@@ -279,6 +286,38 @@ impl HixlConfig {
                 "hixl.receive_slots must be in 1..={MAX_OWNERFS_HIXL_SLOTS_PER_POOL} per lane (got {})",
                 self.receive_slots
             )));
+        }
+        if self.reader_shared_slots
+            && self.receive_slots
+                <= self
+                    .ownerfs_read_group_bytes
+                    .div_ceil(self.window_bytes.max(1))
+                    .min(afs_transport::hixl::MAX_BATCH_WINDOWS)
+        {
+            return Err(invalid(
+                "hixl.reader_shared_slots needs receive_slots beyond one full read group",
+            ));
+        }
+        if self.reader_shared_slots
+            && (!self.ownerfs_snapshot_reads
+                || self.buffer_pool
+                || !matches!(self.transport, HixlTransport::Roce | HixlTransport::UbCtp))
+        {
+            return Err(invalid(
+                "hixl.reader_shared_slots requires ownerfs_snapshot_reads and direct RoCE or UB CTP Host windows",
+            ));
+        }
+        if self.reader_async_depth > MAX_READER_ASYNC_DEPTH.min(self.receive_slots) {
+            return Err(invalid(format!(
+                "hixl.reader_async_depth must be in 0..={MAX_READER_ASYNC_DEPTH} and not exceed receive_slots"
+            )));
+        }
+        if self.reader_async_depth != 0
+            && (self.buffer_pool || (self.transport == HixlTransport::Hccs && !self.fabric_mem))
+        {
+            return Err(invalid(
+                "hixl.reader_async_depth requires direct RoCE, UB CTP or HCCS FabricMem",
+            ));
         }
         let export_slots = self
             .export_slots_per_session
@@ -549,6 +588,8 @@ impl HixlConfig {
             device_listen_port: device.device_listen_port,
             window_bytes: self.window_bytes,
             receive_slots: self.receive_slots,
+            reader_async_depth: self.reader_async_depth,
+            reader_shared_slots: self.reader_shared_slots,
             export_slots,
             transport: match self.transport {
                 HixlTransport::Roce => afs_transport::hixl::ReadTransport::Roce,

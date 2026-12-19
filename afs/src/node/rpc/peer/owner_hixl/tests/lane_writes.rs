@@ -89,7 +89,7 @@ async fn a_writer_uses_the_same_wire_while_another_window_is_reading() {
     let Fetched::Window(window) = read_task.await.unwrap().unwrap() else {
         panic!("the original read must complete through HIXL");
     };
-    assert_eq!(window.bytes.as_ref(), &content()[..1000]);
+    assert_eq!(window.bytes.to_vec(), &content()[..1000]);
     fixture.wait_released().await;
     assert_eq!(fixture.home_quarantines(), 0);
 }

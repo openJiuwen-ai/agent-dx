@@ -85,7 +85,14 @@ impl OwnerPeerClient {
     ) -> afs_error::Result<Option<usize>> {
         if let Some(hixl) = self.hixl_read_session() {
             let client = self.hixl_control_client();
-            match hixl.read(&self.runtime, &client, grant, file, offset, out)? {
+            match hixl.read(
+                &self.runtime,
+                &client,
+                grant,
+                file,
+                offset,
+                &mut owner_hixl::ReadTarget::Borrowed(out),
+            )? {
                 owner_hixl::WindowRead::Done(read) => return Ok(Some(read)),
                 owner_hixl::WindowRead::Fallback { served: 0 } => {}
                 owner_hixl::WindowRead::Fallback { served } => {
@@ -108,21 +115,57 @@ impl OwnerPeerClient {
         file: &RemoteFile,
         offset: u64,
         size: usize,
-    ) -> Option<prost::bytes::Bytes> {
-        if size != 0
-            && let Some(hixl) = self.hixl_read_session()
-            && let Some(hit) = hixl.slice_window(
+    ) -> Option<afs_error::Result<prost::bytes::Bytes>> {
+        let hixl = self.hixl_read_session()?;
+        if size == 0 {
+            return None;
+        }
+        if let Some(hit) = hixl.slice_window(
+            &self.runtime,
+            || Some(self.hixl_control_client()),
+            grant,
+            file,
+            offset,
+            size,
+        ) {
+            return Some(Ok(hit));
+        }
+        Some((|| {
+            // Keep OPEN-prefetch precedence on a miss, including Auto mode.
+            if let Some(data) =
+                self.with_prefetched_read(file, offset, size, prost::bytes::Bytes::copy_from_slice)?
+            {
+                return Ok(data);
+            }
+            let mut bytes = prost::bytes::Bytes::new();
+            let result = hixl.read(
                 &self.runtime,
-                || Some(self.hixl_control_client()),
+                &self.hixl_control_client(),
                 grant,
                 file,
                 offset,
-                size,
-            )
-        {
-            return Some(hit);
-        }
-        None
+                &mut owner_hixl::ReadTarget::Reply {
+                    size,
+                    bytes: &mut bytes,
+                },
+            )?;
+            match result {
+                owner_hixl::WindowRead::Done(_) => Ok(bytes),
+                owner_hixl::WindowRead::Fallback { served } => {
+                    let mut out = Vec::with_capacity(size);
+                    out.extend_from_slice(&bytes);
+                    out.resize(size, 0);
+                    let rest = self.read_uncached(
+                        grant,
+                        file,
+                        offset.saturating_add(served as u64),
+                        &mut out[served..],
+                    )?;
+                    out.truncate(served + rest);
+                    Ok(out.into())
+                }
+            }
+        })())
     }
 
     pub(super) fn try_hixl_write(

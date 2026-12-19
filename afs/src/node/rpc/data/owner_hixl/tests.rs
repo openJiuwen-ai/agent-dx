@@ -657,6 +657,29 @@ fn prepare_rejects_stale_handles_and_foreign_peers_before_reading() {
 }
 
 #[test]
+fn multi_slot_fallback_reauthorizes_before_reservation_and_replay() {
+    let (service, exports, source) = fixture(SLOT * 2, 4);
+    let session_id = session(&service);
+    let prepare = || prepare_window(&service, session_id, "fallback", 0, (SLOT * 2) as u64);
+    source.deny_reads.store(true, Ordering::SeqCst);
+    assert!(prepare().is_err());
+    assert_eq!(exports.exports.load(Ordering::SeqCst), 0);
+    source.deny_reads.store(false, Ordering::SeqCst);
+    let reply = prepare().unwrap();
+    assert_eq!(reply.slots.len(), 2);
+    source.deny_reads.store(true, Ordering::SeqCst);
+    assert!(prepare().is_err());
+    assert_eq!(exports.exports.load(Ordering::SeqCst), 2);
+    service
+        .release_blocking(
+            "node-b",
+            release_request(&reply, HixlReleaseOutcome::Completed),
+        )
+        .unwrap();
+    assert_eq!(exports.active(), 0);
+}
+
+#[test]
 fn identical_replay_reuses_admitted_slots_and_different_replay_is_rejected() {
     let (service, exports, source) = fixture(SLOT * 2, 4);
     let session_id = session(&service);

@@ -681,6 +681,8 @@ fn hixl_defaults_off_with_roce_transport_without_changing_existing_data_mode() {
     let cfg = Config::resolve(Role::Node, Cli::parse_from(["afs-node"])).unwrap();
     assert_eq!(cfg.data_mode, DataMode::Grpc);
     let printed = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(printed["hixl"]["reader_async_depth"], 0);
+    assert_eq!(printed["hixl"]["reader_shared_slots"], false);
     assert_eq!(printed["hixl"]["transport"], "roce");
     assert_eq!(printed["hixl"]["buffer_pool_count"], 4);
     assert_eq!(printed["hixl"]["buffer_pool_size_mib"], 8);
@@ -713,6 +715,53 @@ fn disabled_hixl_table_is_accepted_without_native_dependencies() {
         cfg.hixl.runtime_options_per_device().unwrap()[0].export_slots,
         6
     );
+}
+
+#[test]
+fn hixl_reader_shared_slots_require_direct_host_snapshots() {
+    let cfg = resolve_hixl_table(
+        "data_mode='grpc'",
+        &format!(
+            "transport='roce'\nreader_shared_slots=true\nownerfs_snapshot_reads=true\n{HIXL_DEVICE}"
+        ),
+    )
+    .unwrap();
+    assert!(cfg.hixl.runtime_options_per_device().unwrap()[0].reader_shared_slots);
+    for mode in [
+        "transport='roce'",
+        "transport='roce'\nreceive_slots=8\nownerfs_snapshot_reads=true\nwindow_bytes=4194304\nownerfs_read_group_bytes=33554432",
+        "transport='roce'\nbuffer_pool=true\nownerfs_snapshot_reads=true",
+        "transport='hccs'\nfabric_mem=true\nownerfs_snapshot_reads=true",
+    ] {
+        let error = resolve_hixl_table(
+            "data_mode='grpc'",
+            &format!("{mode}\nreader_shared_slots=true"),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("reader_shared_slots"), "{error}");
+    }
+}
+
+#[test]
+fn hixl_reader_async_depth_is_bounded_by_receive_slots_and_direct_mode() {
+    for mode in ["transport='roce'", "transport='hccs'\nfabric_mem=true"] {
+        for depth in 0..=4 {
+            let table =
+                format!("{mode}\nreceive_slots=4\nreader_async_depth={depth}\n{HIXL_DEVICE}");
+            let cfg = resolve_hixl_table("data_mode='grpc'", &table).unwrap();
+            let lanes = cfg.hixl.runtime_options_per_device().unwrap();
+            assert_eq!(lanes[0].reader_async_depth, depth);
+        }
+    }
+    for table in [
+        "receive_slots=8\nreader_async_depth=5",
+        "receive_slots=2\nreader_async_depth=3",
+        "transport='roce'\nbuffer_pool=true\nreader_async_depth=1",
+        "transport='hccs'\nbuffer_pool=true\nreader_async_depth=1",
+    ] {
+        let error = resolve_hixl_table("data_mode='grpc'", table).unwrap_err();
+        assert!(error.message().contains("reader_async_depth"), "{error}");
+    }
 }
 
 fn resolve_hixl_table(prefix: &str, table: &str) -> afs_error::Result<Config> {
@@ -1388,12 +1437,14 @@ fn ub_ctp_resolves_engine_but_not_device_ports() {
     use afs_transport::hixl::{LinkPriority, ReadTransport};
     let prefix = &OWNERFS_AUTO_PREFIX.replace("data_mode='auto'", "data_mode='hixl'");
     let table = format!(
-        "transport='ub-ctp'\ntrusted_peers=['node-192-0-2-11']\nlink_priority='PEER2PEER'\n{HIXL_DEVICE}\n{HIXL_DEVICE_ID_ONLY}"
+        "transport='ub-ctp'\nreader_async_depth=2\nreader_shared_slots=true\nownerfs_snapshot_reads=true\ntrusted_peers=['node-192-0-2-11']\nlink_priority='PEER2PEER'\n{HIXL_DEVICE}\n{HIXL_DEVICE_ID_ONLY}"
     );
     let cfg = resolve_hixl_table(prefix, &table).unwrap();
     let lanes = cfg.hixl.runtime_options_per_device().unwrap();
     assert_eq!(lanes[1].engine_id, "192.0.2.10:20007");
     for lane in lanes {
+        assert_eq!(lane.reader_async_depth, 2);
+        assert!(lane.reader_shared_slots);
         assert_eq!(lane.transport, ReadTransport::UbCtp);
         assert_eq!(lane.link_priority, Some(LinkPriority::Peer2Peer));
         assert_eq!(lane.device_listen_port, None);

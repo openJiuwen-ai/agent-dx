@@ -205,7 +205,7 @@ impl<'a> PauseFirstRead<'a> {
 
 impl Drop for PauseFirstRead<'_> {
     fn drop(&mut self) {
-        self.0.hold_read_at.store(0, Ordering::SeqCst);
+        self.0.resume_read();
     }
 }
 
@@ -783,7 +783,7 @@ async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_b
     let Fetched::Window(window) = fixture.reader.clone().fetch(request, None).await.unwrap() else {
         panic!("expected native body")
     };
-    assert_eq!(window.bytes.as_ref(), &content()[..READ_BYTES]);
+    assert_eq!(window.bytes.to_vec(), &content()[..READ_BYTES]);
     assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.connects(), 0);
     assert_eq!(fixture.negotiations(), 2);
@@ -933,7 +933,7 @@ async fn stalled_foreground_release_leaves_time_for_secondary_read() {
         panic!("expected native body");
     };
     eprintln!("foreground read completed in {:?}", started.elapsed());
-    assert_eq!(window.bytes.as_ref(), &content()[SLOT..SLOT + READ_BYTES]);
+    assert_eq!(window.bytes.to_vec(), &content()[SLOT..SLOT + READ_BYTES]);
     assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.grpc_reads(), 0);
     assert!(

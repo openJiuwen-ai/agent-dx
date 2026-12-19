@@ -11,6 +11,7 @@
 #include <hixl/hixl_types.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef AFS_HIXL_TEST_FAULT_INJECTION
 #include <thread>
@@ -38,6 +40,7 @@ constexpr uint32_t kNotConnected = hixl::NOT_CONNECTED;
 constexpr uint32_t kFailed = hixl::FAILED;
 constexpr uint32_t kUnsupported = hixl::UNSUPPORTED;
 constexpr uint32_t kResourceExhausted = hixl::RESOURCE_EXHAUSTED;
+constexpr size_t kReplyReceiveAlignment = 64U * 1024U;
 constexpr size_t kMaxWindowBytes = 4U * 1024U * 1024U;
 constexpr size_t kMaxPoolBytes = 512U * 1024U * 1024U;
 // Mirrors MAX_HOST_SLOTS_PER_POOL in the Rust runtime.
@@ -89,17 +92,33 @@ struct FabricSlab {
 };
 
 struct HostSlot {
+    bool posix_allocated = false;
     void *address = nullptr;
     size_t length = 0;
     hixl::MemHandle handle = nullptr;
     bool registered = false;
     bool in_use = false;
+    bool async_pending = false;
     bool quarantined = false;
 };
 
 struct BatchPlan {
     std::vector<size_t> slot_ids;
     std::vector<hixl::TransferOpDesc> descriptors;
+};
+
+using AsyncClock = std::chrono::steady_clock;
+
+struct PendingRead {
+    PendingRead(BatchPlan &&batch, const char *peer, AsyncClock::time_point expires)
+        : plan(std::move(batch)), remote(peer), deadline(expires) {}
+
+    BatchPlan plan;
+    hixl::AscendString remote;
+    hixl::TransferArgs args{};
+    hixl::TransferReq req{};
+    AsyncClock::time_point deadline;
+    AsyncClock::time_point sdk_start;
 };
 
 struct Runtime {
@@ -124,6 +143,9 @@ struct Runtime {
     size_t window_bytes = 0;
     std::vector<HostSlot> receive;
     std::vector<HostSlot> exports;
+    // Map nodes keep SDK inputs and the request handle stable until completion.
+    std::map<uint64_t, PendingRead> pending_reads;
+    uint64_t next_read_id = 1;
     std::set<std::string> peers;
 };
 
@@ -300,6 +322,36 @@ uint32_t cleanup_fabric_slabs(Runtime *runtime, char *error, size_t error_len) {
     return kSuccess;
 }
 
+// Only called after deregistration. Fabric slots borrow their slab and never enter here.
+aclError free_host_slot(HostSlot &slot) {
+    if (slot.address == nullptr) { return ACL_SUCCESS; }
+    if (slot.posix_allocated) {
+        std::free(slot.address);
+    } else {
+        const auto status = aclrtFreeHost(slot.address);
+        if (status != ACL_SUCCESS) { return status; }
+    }
+    slot.address = nullptr;
+    return ACL_SUCCESS;
+}
+
+bool finalize_and_release_ub_storage(Runtime *runtime) {
+    if (runtime->engine_initialized) {
+        runtime->engine.Finalize();
+        runtime->engine_initialized = false;
+    }
+    // UB server channels can still reference either pool until Finalize joins them.
+    // Keep the same ordering during partial startup rollback and normal shutdown.
+    if (runtime->ub_ctp) {
+        for (auto *pool : {&runtime->receive, &runtime->exports}) {
+            for (auto &slot : *pool) {
+                if (free_host_slot(slot) != ACL_SUCCESS) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
 bool startup_cleanup(Runtime *runtime) noexcept try {
     if (runtime == nullptr) {
         return true;
@@ -326,14 +378,8 @@ bool startup_cleanup(Runtime *runtime) noexcept try {
                     slot.registered = false;
                     slot.handle = nullptr;
                 }
-                if (!slot.registered && slot.address != nullptr) {
-                    const aclError status = aclrtFreeHost(slot.address);
-                    if (status != ACL_SUCCESS) {
-                        if (runtime->ub_ctp) { return false; }
-                        clean = false;
-                        continue;
-                    }
-                    slot.address = nullptr;
+                if (!runtime->ub_ctp && !slot.registered && free_host_slot(slot) != ACL_SUCCESS) {
+                    clean = false;
                 }
             }
         }
@@ -341,10 +387,7 @@ bool startup_cleanup(Runtime *runtime) noexcept try {
             return false;
         }
     }
-    if (runtime->engine_initialized) {
-        runtime->engine.Finalize();
-        runtime->engine_initialized = false;
-    }
+    if (!finalize_and_release_ub_storage(runtime)) { return false; }
     if (runtime->context_created) {
         if (aclrtDestroyContext(runtime->context) != ACL_SUCCESS) {
             return false;
@@ -444,20 +487,30 @@ uint32_t register_fabric_slab(Runtime *runtime,
 uint32_t register_pool(Runtime *runtime,
                        std::vector<HostSlot> &pool,
                        bool for_export,
+                       bool reply_receives,
                        afs_hixl_numa::HostNode numa_node,
                        char *error,
                        size_t error_len) {
     for (HostSlot &slot : pool) {
         afs_hixl_numa::ScopedPreference preference(numa_node.id);
-        const aclError status = aclrtMallocHost(&slot.address, runtime->window_bytes);
-        if (runtime->ub_ctp && status != ACL_SUCCESS && slot.address != nullptr) {
-            runtime->poisoned = true;
+        slot.posix_allocated = reply_receives && !for_export;
+        aclError status = ACL_SUCCESS;
+        int posix_result = 0;
+        if (slot.posix_allocated) {
+            posix_result = posix_memalign(&slot.address, kReplyReceiveAlignment, runtime->window_bytes);
+        } else {
+            status = aclrtMallocHost(&slot.address, runtime->window_bytes);
+            if (runtime->ub_ctp && status != ACL_SUCCESS && slot.address != nullptr) {
+                runtime->poisoned = true;
+            }
         }
-        if (status == ACL_SUCCESS) {
+        if (status == ACL_SUCCESS && posix_result == 0) {
             slot.length = runtime->window_bytes;
-            // First-touch receive pages under the preference too. Exports must
-            // always be initialized before Rust borrows them as a byte slice.
-            if (for_export || preference.applied()) { std::memset(slot.address, 0, slot.length); }
+            // Fault ordinary pages in before registration even under inherited policy.
+            // Exports must be initialized before Rust borrows them as a byte slice.
+            if (slot.posix_allocated || for_export || preference.applied()) {
+                std::memset(slot.address, 0, slot.length);
+            }
         }
         if (&slot == &pool.front() && !for_export) {
             std::fprintf(stderr, "AFS_HIXL_NUMA device=%d node=%d policy=%s source=%s\n", runtime->device_id,
@@ -466,6 +519,10 @@ uint32_t register_pool(Runtime *runtime,
         if (!preference.restore()) {
             write_error(error, error_len, "failed to restore HIXL owner thread memory policy");
             return kFailed;
+        }
+        if (posix_result != 0) {
+            write_error(error, error_len, "posix_memalign failed for HIXL reply receive");
+            return posix_result == ENOMEM ? kResourceExhausted : kFailed;
         }
         if (status != ACL_SUCCESS) { return acl_status(status, error, error_len, "aclrtMallocHost"); }
         if (runtime->relay) {
@@ -635,21 +692,22 @@ extern "C" uint32_t afs_hixl_module_abi_version(void) {
     return AFS_HIXL_ABI_VERSION;
 }
 
-extern "C" uint32_t afs_hixl_start(int32_t device_id,
-                                    const char *engine_id,
-                                    uint32_t device_listen_port,
-                                    size_t window_bytes,
-                                    size_t receive_slots,
-                                    size_t export_slots,
-                                    uint32_t transport,
-                                    size_t buffer_pool_count,
-                                    size_t buffer_pool_size_mib,
-                                    const afs_hixl_fabric_options_t *fabric_options,
-                                    uint32_t link_priority,
-                                    uint64_t *out_hccs_domain_id,
-                                    void **out_runtime,
-                                    char *error,
-                                    size_t error_len) {
+static uint32_t start_hixl(bool reply_receives,
+                           int32_t device_id,
+                           const char *engine_id,
+                           uint32_t device_listen_port,
+                           size_t window_bytes,
+                           size_t receive_slots,
+                           size_t export_slots,
+                           uint32_t transport,
+                           size_t buffer_pool_count,
+                           size_t buffer_pool_size_mib,
+                           const afs_hixl_fabric_options_t *fabric_options,
+                           uint32_t link_priority,
+                           uint64_t *out_hccs_domain_id,
+                           void **out_runtime,
+                           char *error,
+                           size_t error_len) {
     if (out_runtime != nullptr) {
         *out_runtime = nullptr;
     }
@@ -672,6 +730,7 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         receive_slots > std::numeric_limits<size_t>::max() - export_slots ||
         (receive_slots + export_slots) > std::numeric_limits<size_t>::max() / window_bytes ||
         (transport != AFS_HIXL_TRANSPORT_ROCE && !hccs && !ub_ctp) ||
+        (reply_receives && (relay || hccs)) ||
         ((buffer_pool_count == 0) != (buffer_pool_size_mib == 0)) ||
         (transport == AFS_HIXL_TRANSPORT_HCCS && !relay) || (fabric && relay) ||
         (relay && (buffer_pool_count > 64 || buffer_pool_size_mib > 64 ||
@@ -875,9 +934,9 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
             }
         } else {
             const auto numa_node = afs_hixl_numa::preferred_node(device_id);
-            status = register_pool(runtime, runtime->receive, false, numa_node, error, error_len);
+            status = register_pool(runtime, runtime->receive, false, reply_receives, numa_node, error, error_len);
             if (status == kSuccess) {
-                status = register_pool(runtime, runtime->exports, true, numa_node, error, error_len);
+                status = register_pool(runtime, runtime->exports, true, reply_receives, numa_node, error, error_len);
             }
         }
         if (status != kSuccess) {
@@ -905,6 +964,46 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         write_error(error, error_len, "unknown exception while starting HIXL");
         return kFailed;
     }
+}
+
+extern "C" uint32_t afs_hixl_start(int32_t device_id,
+                                    const char *engine_id,
+                                    uint32_t device_listen_port,
+                                    size_t window_bytes,
+                                    size_t receive_slots,
+                                    size_t export_slots,
+                                    uint32_t transport,
+                                    size_t buffer_pool_count,
+                                    size_t buffer_pool_size_mib,
+                                    const afs_hixl_fabric_options_t *fabric_options,
+                                    uint32_t link_priority,
+                                    uint64_t *out_hccs_domain_id,
+                                    void **out_runtime,
+                                    char *error,
+                                    size_t error_len) {
+    return start_hixl(false, device_id, engine_id, device_listen_port, window_bytes, receive_slots, export_slots,
+                      transport, buffer_pool_count, buffer_pool_size_mib, fabric_options, link_priority,
+                      out_hccs_domain_id, out_runtime, error, error_len);
+}
+
+extern "C" uint32_t afs_hixl_start_reply_receives(int32_t device_id,
+                                                  const char *engine_id,
+                                                  uint32_t device_listen_port,
+                                                  size_t window_bytes,
+                                                  size_t receive_slots,
+                                                  size_t export_slots,
+                                                  uint32_t transport,
+                                                  size_t buffer_pool_count,
+                                                  size_t buffer_pool_size_mib,
+                                                  const afs_hixl_fabric_options_t *fabric_options,
+                                                  uint32_t link_priority,
+                                                  uint64_t *out_hccs_domain_id,
+                                                  void **out_runtime,
+                                                  char *error,
+                                                  size_t error_len) {
+    return start_hixl(true, device_id, engine_id, device_listen_port, window_bytes, receive_slots, export_slots,
+                      transport, buffer_pool_count, buffer_pool_size_mib, fabric_options, link_priority,
+                      out_hccs_domain_id, out_runtime, error, error_len);
 }
 
 extern "C" uint32_t afs_hixl_connect(void *opaque,
@@ -979,6 +1078,11 @@ extern "C" uint32_t afs_hixl_disconnect(void *opaque,
     try {
         const auto found = runtime->peers.find(peer);
         if (found == runtime->peers.end()) { return kSuccess; }
+        const auto targets_peer = [&](const auto &entry) { return *found == entry.second.remote.GetString(); };
+        if (std::any_of(runtime->pending_reads.begin(), runtime->pending_reads.end(), targets_peer)) {
+            write_error(error, error_len, "UB CTP Disconnect requires drained peer READs");
+            return kResourceExhausted;
+        }
         return disconnect_ub_peer(runtime, found, static_cast<int32_t>(timeout_ms), error, error_len);
     } catch (...) {
         runtime->poisoned = true;
@@ -1162,6 +1266,155 @@ extern "C" uint32_t afs_hixl_read_sync_batch(void *opaque,
     }
 }
 
+extern "C" uint32_t afs_hixl_submit_read(void *opaque,
+                                         const char *peer,
+                                         const afs_hixl_batch_window_t *windows,
+                                         size_t count,
+                                         uint32_t timeout_ms,
+                                         uint64_t *request_id,
+                                         uint32_t *dispatch_started,
+                                         char *error,
+                                         size_t error_len) {
+    const auto deadline = AsyncClock::now() + std::chrono::milliseconds(timeout_ms);
+    auto *runtime = static_cast<Runtime *>(opaque);
+    if (request_id != nullptr) { *request_id = 0; }
+    if (dispatch_started != nullptr) { *dispatch_started = 0; }
+    PendingRead *entered = nullptr;
+    try {
+        const auto checked = check_runtime(runtime, error, error_len);
+        if (checked != kSuccess) { return checked; }
+        if (runtime->relay) {
+            write_error(error, error_len, "HIXL async READ is unsupported with BufferPool relay");
+            return kUnsupported;
+        }
+        if (peer == nullptr || peer[0] == '\0' || request_id == nullptr || dispatch_started == nullptr ||
+            timeout_ms == 0 || timeout_ms > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            write_error(error, error_len, "invalid HIXL async READ submit arguments");
+            return kParamInvalid;
+        }
+        if (runtime->peers.find(peer) == runtime->peers.end()) {
+            write_error(error, error_len, "HIXL READ peer is not connected");
+            return kNotConnected;
+        }
+        const uint64_t id = runtime->next_read_id;
+        if (id == 0) {
+            write_error(error, error_len, "HIXL async READ request IDs exhausted");
+            return kResourceExhausted;
+        }
+        BatchPlan plan;
+        const auto planned = plan_batch(runtime, windows, count, plan, error, error_len);
+        if (planned != kSuccess) { return planned; }
+#ifdef AFS_HIXL_TEST_FAULT_INJECTION
+        inject_before_dispatch_for_test();
+#endif
+        const auto entry = runtime->pending_reads.try_emplace(id, std::move(plan), peer, deadline).first;
+        auto &read = entry->second;
+        const auto prepared = AsyncClock::now();
+        if (prepared >= read.deadline) {
+            runtime->pending_reads.erase(entry);
+            write_error(error, error_len, "HIXL async READ expired before dispatch");
+            return kTimeout;
+        }
+        runtime->next_read_id = id == std::numeric_limits<uint64_t>::max() ? 0 : id + 1;
+        reserve_batch(runtime, read.plan);
+        for (const auto slot_id : read.plan.slot_ids) {
+            runtime->receive[slot_id].async_pending = true;
+        }
+        entered = &read;
+        *dispatch_started = 1;
+        read.sdk_start = AsyncClock::now();
+        const auto status = runtime->engine.TransferAsync(read.remote, hixl::READ, read.plan.descriptors,
+                                                           read.args, read.req);
+        if (status != kSuccess) {
+            quarantine_slots(runtime, read.plan.slot_ids);
+            write_error(error, error_len, "HIXL async READ submission is uncertain; resources retained");
+            return status;
+        }
+        *request_id = id;
+        return kSuccess;
+    } catch (const std::exception &exception) {
+        write_error(error, error_len, exception.what());
+    } catch (...) {
+        write_error(error, error_len, "unknown exception submitting HIXL async READ");
+    }
+    if (entered != nullptr) {
+        quarantine_slots(runtime, entered->plan.slot_ids);
+    }
+    return kFailed;
+}
+
+extern "C" uint32_t afs_hixl_poll_read(void *opaque,
+                                       uint64_t request_id,
+                                       uint64_t *addresses,
+                                       size_t count,
+                                       uint32_t *complete,
+                                       uint64_t *sdk_transfer_ns,
+                                       char *error,
+                                       size_t error_len) {
+    auto *runtime = static_cast<Runtime *>(opaque);
+    if (complete != nullptr) { *complete = 0; }
+    if (sdk_transfer_ns != nullptr) { *sdk_transfer_ns = 0; }
+    PendingRead *entered = nullptr;
+    try {
+        const auto checked = check_runtime(runtime, error, error_len);
+        if (checked != kSuccess) { return checked; }
+        if (runtime->relay) {
+            write_error(error, error_len, "HIXL async READ is unsupported with BufferPool relay");
+            return kUnsupported;
+        }
+        if (request_id == 0 || addresses == nullptr || complete == nullptr || sdk_transfer_ns == nullptr) {
+            write_error(error, error_len, "invalid HIXL async READ poll arguments");
+            return kParamInvalid;
+        }
+        const auto entry = runtime->pending_reads.find(request_id);
+        if (entry == runtime->pending_reads.end() || count != entry->second.plan.slot_ids.size()) {
+            write_error(error, error_len, "unknown HIXL async READ request or incorrect address count");
+            return kParamInvalid;
+        }
+        auto &read = entry->second;
+        entered = &read;
+        // Check the status once even when the deadline has elapsed. Only a
+        // completion proves the slots are safe to read. WAITING after the
+        // deadline, including time spent in submit or this query, is uncertain.
+        hixl::TransferStatus state = hixl::TransferStatus::WAITING;
+        const auto status = runtime->engine.GetTransferStatus(read.req, state);
+        const auto observed = AsyncClock::now();
+        if (status != kSuccess) {
+            quarantine_slots(runtime, read.plan.slot_ids);
+            write_error(error, error_len, "HIXL async READ status query failed; resources retained");
+            return status;
+        }
+        if (state == hixl::TransferStatus::COMPLETED) {
+            pinned_addresses(runtime, read.plan.slot_ids, addresses);
+            for (const auto slot_id : read.plan.slot_ids) {
+                runtime->receive[slot_id].async_pending = false;
+            }
+            *sdk_transfer_ns = elapsed_nanoseconds(read.sdk_start, observed);
+            *complete = 1;
+            runtime->pending_reads.erase(entry);
+            return kSuccess;
+        }
+        if (state == hixl::TransferStatus::WAITING && observed < read.deadline) {
+            return kSuccess;
+        }
+        quarantine_slots(runtime, read.plan.slot_ids);
+        if (state == hixl::TransferStatus::WAITING || state == hixl::TransferStatus::TIMEOUT) {
+            write_error(error, error_len, "HIXL async READ timed out; resources retained");
+            return kTimeout;
+        }
+        write_error(error, error_len, "HIXL async READ failed; resources retained");
+        return kFailed;
+    } catch (const std::exception &exception) {
+        write_error(error, error_len, exception.what());
+    } catch (...) {
+        write_error(error, error_len, "unknown exception polling HIXL async READ");
+    }
+    if (entered != nullptr) {
+        quarantine_slots(runtime, entered->plan.slot_ids);
+    }
+    return kFailed;
+}
+
 extern "C" uint32_t afs_hixl_write_batch(void *opaque,
                                           const char *peer,
                                           const afs_hixl_batch_window_t *windows,
@@ -1276,7 +1529,7 @@ extern "C" uint32_t afs_hixl_release_receives(void *opaque,
             if (slot == nullptr) {
                 return kParamInvalid;
             }
-            if (!slot->in_use || slot->quarantined) {
+            if (!slot->in_use || slot->async_pending || slot->quarantined) {
                 write_error(error, error_len, "HIXL receive slot is not pinned");
                 return kParamInvalid;
             }
@@ -1301,12 +1554,16 @@ extern "C" uint32_t afs_hixl_shutdown(void *opaque, char *error, size_t error_le
             write_error(error, error_len, "invalid HIXL runtime for shutdown");
             return kParamInvalid;
         }
+        if (runtime->poisoned && !runtime->pending_reads.empty()) {
+            write_error(error, error_len, "HIXL pending READ generation quarantined; resources retained");
+            return AFS_HIXL_QUARANTINED;
+        }
         if ((runtime->fabric || runtime->ub_ctp) && runtime->poisoned) {
             write_error(error, error_len, runtime->ub_ctp ? "UB CTP generation quarantined; resources retained" :
                                                            "HIXL FabricMem generation is quarantined; resources retained");
             return AFS_HIXL_QUARANTINED;
         }
-        if (runtime->poisoned ||
+        if (runtime->poisoned || !runtime->pending_reads.empty() ||
             std::any_of(runtime->receive.begin(), runtime->receive.end(), [](const HostSlot &slot) { return slot.in_use; }) ||
             std::any_of(runtime->exports.begin(), runtime->exports.end(), [](const HostSlot &slot) { return slot.in_use; })) {
             write_error(error, error_len, "HIXL shutdown has not proved drain");
@@ -1331,11 +1588,10 @@ extern "C" uint32_t afs_hixl_shutdown(void *opaque, char *error, size_t error_le
                 // UB server channels may still be retiring after the reader's
                 // Disconnect. Keep storage alive through the server join below.
                 if (!runtime->ub_ctp && slot.address != nullptr) {
-                    const aclError status = aclrtFreeHost(slot.address);
+                    const aclError status = free_host_slot(slot);
                     if (status != ACL_SUCCESS) {
                         return acl_status(status, error, error_len, free_operation);
                     }
-                    slot.address = nullptr;
                 }
             }
             return kSuccess;
@@ -1355,22 +1611,10 @@ extern "C" uint32_t afs_hixl_shutdown(void *opaque, char *error, size_t error_le
             }
             return status;
         }
-        if (runtime->engine_initialized) {
-            runtime->engine.Finalize();
-            runtime->engine_initialized = false;
-        }
-        if (runtime->ub_ctp) {
-            for (auto *pool : {&runtime->receive, &runtime->exports}) {
-                for (auto &slot : *pool) {
-                    if (slot.address == nullptr) { continue; }
-                    if (aclrtFreeHost(slot.address) != ACL_SUCCESS) {
-                        runtime->poisoned = true;
-                        write_error(error, error_len, "UB CTP Host release failed after Finalize");
-                        return AFS_HIXL_QUARANTINED;
-                    }
-                    slot.address = nullptr;
-                }
-            }
+        if (!finalize_and_release_ub_storage(runtime)) {
+            runtime->poisoned = true;
+            write_error(error, error_len, "UB CTP Host release failed after Finalize");
+            return AFS_HIXL_QUARANTINED;
         }
         if (runtime->context_created) {
             const aclError acl_result = aclrtDestroyContext(runtime->context);

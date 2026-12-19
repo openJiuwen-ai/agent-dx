@@ -45,6 +45,7 @@ pub(crate) struct MemoryExports {
     slots: usize,
     memory: Mutex<Memory>,
     pub(crate) exports: AtomicUsize,
+    pub(crate) export_started: tokio::sync::Notify,
     pub(crate) releases: AtomicUsize,
     pub(crate) quarantines: AtomicUsize,
     /// Fails the export call with this ordinal (1-based).
@@ -70,6 +71,7 @@ impl MemoryExports {
             slots,
             memory: Mutex::new(Memory::default()),
             exports: AtomicUsize::new(0),
+            export_started: tokio::sync::Notify::new(),
             releases: AtomicUsize::new(0),
             quarantines: AtomicUsize::new(0),
             fail_export_at: AtomicUsize::new(0),
@@ -174,6 +176,7 @@ impl ExportProvider for MemoryExports {
 impl MemoryExports {
     fn reserve_one(&self, length: usize) -> Result<ReservedExport, HixlError> {
         let ordinal = self.exports.fetch_add(1, Ordering::SeqCst) + 1;
+        self.export_started.notify_one();
         if self.fail_export_unsupported_at.load(Ordering::SeqCst) == ordinal {
             return Err(native_error(
                 HixlPhase::PrepareExport,

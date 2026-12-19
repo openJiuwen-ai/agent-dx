@@ -1806,8 +1806,8 @@ impl RemoteFiles for OwnerPeerClient {
         size: usize,
     ) -> afs_error::Result<prost::bytes::Bytes> {
         validate_length(size).map_err(|error| error.0)?;
-        if let Some(bytes) = self.try_hixl_reply(grant, file, offset, size) {
-            return Ok(bytes);
+        if let Some(reply) = self.try_hixl_reply(grant, file, offset, size) {
+            return reply;
         }
         if self.data_mode == DataMode::Grpc {
             if size != 0
