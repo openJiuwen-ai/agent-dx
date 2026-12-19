@@ -115,6 +115,9 @@ fn request(
             port: None,
         },
         ttl_seconds: ttl,
+        member_id: None,
+
+        transient: false,
         metadata_digest: None,
     }
 }
@@ -962,6 +965,15 @@ async fn stopped_with_waiter(
     else {
         panic!("second request should queue")
     };
+    let mut directed = request("tenant", "prod", "s", "directed", None);
+    directed.member_id = Some(old.binding.binding_id.clone());
+    assert!(matches!(
+        ingress
+            .try_admit_service(&directed, deadline)
+            .await
+            .unwrap(),
+        Admission::Full { .. }
+    ));
     controller.fence_service_member(&old).await.unwrap();
     let stopped = controller
         .set_service_member_draining(&old, true)
@@ -976,8 +988,13 @@ async fn stopped_with_waiter(
             .waiting_counts(&read_pool(ingress, "prod").await)
             .await
             .unwrap(),
-        (1, 0)
+        (1, 1)
     );
+    assert!(ingress
+        .try_admit_service(&directed, deadline)
+        .await
+        .is_err());
+    assert!(ingress.cancel_wait(&directed).await.unwrap());
     let member = member_for(controller, &receipt).await;
     assert_eq!((member.running_requests, member.sessions), (0, 0));
     (waiting, member, until)
@@ -1007,6 +1024,56 @@ async fn stopped_member_is_released_on_waiter_cancellation_or_timeout() {
             .is_some());
         assert!(state.session(&waiter.scope).await.unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn directed_request_reuses_existing_session_on_draining_member() {
+    let (state, _) = timed_pool(10_000).await;
+    let first = request("tenant", "prod", "S1", "first", Some(120));
+    let receipt = reserve(&state, &first, 100_000).await;
+    let member = member_for(&state, &receipt).await;
+    state
+        .observe_service_member(&member, ServiceMemberPhase::Draining, Some("runtime"))
+        .await
+        .unwrap();
+    let draining = member_for(&state, &receipt).await;
+    assert_eq!(draining.phase, ServiceMemberPhase::Draining);
+    assert!(draining.draining_ready);
+    let mut directed = request("tenant", "prod", "S1", "directed", Some(120));
+    directed.member_id = Some(draining.binding.binding_id.clone());
+    let directed_receipt = reserve(&state, &directed, 100_000).await;
+    assert_eq!(
+        directed_receipt.mapping.member_id,
+        draining.binding.binding_id
+    );
+    complete(&state, &first, &receipt).await;
+    complete(&state, &directed, &directed_receipt).await;
+}
+
+#[tokio::test]
+async fn directed_request_for_existing_session_waits_when_member_unavailable() {
+    let (state, _) = timed_pool(10_000).await;
+    let first = request("tenant", "prod", "S1", "first", Some(120));
+    let receipt = reserve(&state, &first, 100_000).await;
+    let member = member_for(&state, &receipt).await;
+    state
+        .observe_service_member(&member, ServiceMemberPhase::Draining, Some("runtime"))
+        .await
+        .unwrap();
+    let draining = member_for(&state, &receipt).await;
+    state
+        .observe_service_member(&draining, ServiceMemberPhase::Unknown, Some("runtime"))
+        .await
+        .unwrap();
+    let unavailable = member_for(&state, &receipt).await;
+    assert_eq!(unavailable.phase, ServiceMemberPhase::Draining);
+    assert!(!unavailable.draining_ready);
+    let mut directed = request("tenant", "prod", "S1", "directed", Some(120));
+    directed.member_id = Some(unavailable.binding.binding_id.clone());
+    assert!(matches!(
+        state.try_admit_service(&directed, 100_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
 }
 
 #[tokio::test]
