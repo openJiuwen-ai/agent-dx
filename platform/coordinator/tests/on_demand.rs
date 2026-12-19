@@ -110,7 +110,11 @@ impl RuntimeDriver for Backend {
             sha256: "c".repeat(64),
         })
     }
-    fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+    fn recovery_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        _: Option<&adxlet::execd_history::VerifiedTree>,
+    ) -> Result<BTreeMap<String, String>> {
         if self.missing_recovery_profile.load(Ordering::SeqCst) {
             return Ok(BTreeMap::new());
         }
@@ -623,7 +627,7 @@ impl Rig {
                 worker
                     .report
                     .labels
-                    .extend(worker.backend.recovery_profile(&node).unwrap());
+                    .extend(worker.backend.recovery_profile(&node, None).unwrap());
             }
         }
         register(&address, &mut source).await;

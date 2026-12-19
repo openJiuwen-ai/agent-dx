@@ -1,12 +1,11 @@
 //! Execd archives share a checkpoint backend, never a checkpoint's UUID or GC.
 use super::io_error;
 use adx_core::{Error, Result};
-use futures_util::TryStreamExt;
 use object_store::{path::Path as Key, ObjectStore, ObjectStoreExt, PutMode};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -33,56 +32,46 @@ pub enum Store {
     Filesystem(PathBuf),
 }
 
-fn target(root: &Path, key: &str, create: bool) -> Result<PathBuf> {
-    let path = root.join(key);
+async fn with_file<T: Send + 'static>(
+    root: &Path,
+    key: String,
+    create: bool,
+    access: impl FnOnce(&Path) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let mut parent = root.to_owned();
-    for part in key
-        .rsplit_once('/')
-        .ok_or_else(|| invalid("path"))?
-        .0
-        .split('/')
-    {
-        parent.push(part);
-        if create {
-            match fs::create_dir(&parent) {
-                Ok(()) => File::open(parent.parent().ok_or_else(|| invalid("parent"))?)
-                    .and_then(|d| d.sync_all())
-                    .map_err(io_error)?,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+    tokio::task::spawn_blocking(move || {
+        let path = parent.join(&key);
+        let (dir, _) = key.rsplit_once('/').ok_or_else(|| invalid("path"))?;
+        for part in dir.split('/') {
+            parent.push(part);
+            if create {
+                match fs::create_dir(&parent) {
+                    Ok(()) => File::open(parent.parent().ok_or_else(|| invalid("parent"))?)
+                        .and_then(|d| d.sync_all())
+                        .map_err(io_error)?,
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(io_error(e)),
+                }
+            }
+            match parent.symlink_metadata() {
+                Ok(m) if m.is_dir() => (),
+                Ok(_) => return Err(invalid("non-directory archive component")),
+                Err(e) if !create && e.kind() == ErrorKind::NotFound => break,
                 Err(e) => return Err(io_error(e)),
             }
         }
-        match parent.symlink_metadata() {
-            Ok(m) if m.is_dir() => (),
-            Ok(_) => return Err(invalid("non-directory archive component")),
-            Err(e) if !create && e.kind() == ErrorKind::NotFound => break,
-            Err(e) => return Err(io_error(e)),
-        }
-    }
-    Ok(path)
+        access(&path)
+    })
+    .await
+    .map_err(io_error)?
 }
 
-fn publish_file(path: &Path, data: &[u8]) -> Result<bool> {
-    let parent = path.parent().ok_or_else(|| invalid("parent"))?;
-    let temp = parent.join(format!(".upload-{}", uuid::Uuid::new_v4()));
-    let mut file = File::create_new(&temp).map_err(io_error)?;
-    let result = (|| {
-        file.write_all(data)?;
-        file.sync_all()?;
-        let created = match fs::hard_link(&temp, path) {
-            Ok(()) => true,
-            // AFS can report EBUSY when another publisher wins the metadata
-            // commit. Store::create still verifies the winner after directory sync.
-            Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::ResourceBusy) => {
-                false
-            }
-            Err(e) => return Err(e),
-        };
-        File::open(parent)?.sync_all()?;
-        Ok(created)
-    })();
-    let _ = fs::remove_file(temp);
-    result.map_err(io_error)
+pub fn read_file(file: File, size: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(size.min(MAX_ELF as u64) as usize);
+    file.take(MAX_ELF as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(io_error)?;
+    Ok(data)
 }
 
 // The expected digest comes from the deployment or captured runtime profile.
@@ -117,18 +106,13 @@ impl Store {
                 }
             }
             Self::Filesystem(root) => {
-                let root = root.clone();
-                tokio::task::spawn_blocking(move || {
-                    let path = target(&root, &key, false)?;
-                    match path.symlink_metadata() {
-                        Ok(m) if m.is_file() => Ok(Some(m.len())),
-                        Ok(_) => Err(invalid("not a regular file")),
-                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                        Err(e) => Err(io_error(e)),
-                    }
+                with_file(root, key, false, |path| match path.symlink_metadata() {
+                    Ok(m) if m.is_file() => Ok(Some(m.len())),
+                    Ok(_) => Err(invalid("not a regular file")),
+                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(io_error(e)),
                 })
-                .await
-                .map_err(io_error)??
+                .await?
             }
         };
         match size {
@@ -142,37 +126,21 @@ impl Store {
         let key = archive_key(digest)?;
         let data = match self {
             Self::Object(remote, prefix) => {
-                let mut stream = remote
+                let object = remote
                     .get(&Key::from(format!("{prefix}/{key}")))
                     .await
-                    .map_err(io_error)?
-                    .into_stream();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = stream.try_next().await.map_err(io_error)? {
-                    if bytes.len() + chunk.len() > MAX_ELF {
-                        return Err(invalid("oversized object"));
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                bytes
+                    .map_err(io_error)?;
+                super::object::read_limited(object, MAX_ELF, || invalid("oversized object")).await?
             }
             Self::Filesystem(root) => {
-                let root = root.clone();
-                tokio::task::spawn_blocking(move || {
-                    let path = target(&root, &key, false)?;
-                    if !path.symlink_metadata().map_err(io_error)?.is_file() {
+                with_file(root, key, false, |path| {
+                    let info = path.symlink_metadata().map_err(io_error)?;
+                    if !info.is_file() {
                         return Err(invalid("not a regular file"));
                     }
-                    let mut bytes = Vec::new();
-                    File::open(path)
-                        .map_err(io_error)?
-                        .take(MAX_ELF as u64 + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(io_error)?;
-                    Ok(bytes)
+                    read_file(File::open(path).map_err(io_error)?, info.len())
                 })
-                .await
-                .map_err(io_error)??
+                .await?
             }
         };
         verified(digest, data).await
@@ -184,12 +152,9 @@ impl Store {
         let data = verified(digest, data).await?;
         match self {
             Self::Object(remote, prefix) => {
+                let path = Key::from(format!("{prefix}/{key}"));
                 if let Err(error) = remote
-                    .put_opts(
-                        &Key::from(format!("{prefix}/{key}")),
-                        data.into(),
-                        PutMode::Create.into(),
-                    )
+                    .put_opts(&path, data.into(), PutMode::Create.into())
                     .await
                 {
                     // A concurrent publisher or a lost PUT reply may have left a valid object.
@@ -197,12 +162,11 @@ impl Store {
                 }
             }
             Self::Filesystem(root) => {
-                let root = root.clone();
-                let created = tokio::task::spawn_blocking(move || {
-                    publish_file(&target(&root, &key, true)?, &data)
+                let created = with_file(root, key, true, move |path| {
+                    let temp = path.with_file_name(format!(".upload-{}", uuid::Uuid::new_v4()));
+                    super::filesystem::publish_new(path, &temp, &data, true).map_err(io_error)
                 })
-                .await
-                .map_err(io_error)??;
+                .await?;
                 if !created {
                     self.read(digest).await?;
                 }

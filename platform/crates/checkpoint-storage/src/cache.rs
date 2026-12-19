@@ -4,12 +4,12 @@ use adx_core::{Error, Result};
 use std::sync::Arc;
 
 #[derive(Default)]
-pub struct Resident {
+pub struct Resident<P = ()> {
     pub bytes: u64,
-    pub(crate) pin: Arc<()>,
+    pub(crate) pin: Arc<P>,
 }
 
-impl Resident {
+impl<P: Default> Resident<P> {
     pub fn new(bytes: u64) -> Self {
         Self {
             bytes,
@@ -17,7 +17,7 @@ impl Resident {
         }
     }
 
-    pub fn pin(&self) -> Arc<()> {
+    pub fn pin(&self) -> Arc<P> {
         self.pin.clone()
     }
 
@@ -30,15 +30,15 @@ pub enum Budget {
     /// Only unpinned, committed checkpoint copies count towards either limit.
     Reusable { bytes: u64, entries: usize },
     /// Execd downloads reserve space before installation, including pinned bytes.
-    Total { limit: u64, target: u64 },
+    Total(u64),
 }
 
 impl Budget {
     /// None for the access time excludes an entry from eviction. A hard
     /// reservation fails when the remaining entries cannot be reclaimed.
-    pub fn victim<'a, T: Ord>(
+    pub fn victim<'a, T: Ord, P: Default + 'a>(
         self,
-        entries: impl Iterator<Item = (&'a str, &'a Resident, Option<T>)>,
+        entries: impl Iterator<Item = (&'a str, &'a Resident<P>, Option<T>)>,
     ) -> Result<Option<(&'a str, T)>> {
         let (mut bytes, mut count) = (0u64, 0usize);
         let mut oldest = None;
@@ -58,8 +58,8 @@ impl Budget {
                 bytes: max,
                 entries,
             } if bytes <= max && count <= entries => Ok(None),
-            Self::Total { target, .. } if bytes <= target => Ok(None),
-            Self::Total { limit, .. } if bytes > limit && oldest.is_none() => {
+            Self::Total(limit) if bytes <= limit => Ok(None),
+            Self::Total(_) if oldest.is_none() => {
                 Err(Error::Unavailable("cache pinned or full".into()))
             }
             _ => Ok(oldest),

@@ -101,7 +101,11 @@ impl Backend {
 }
 #[async_trait]
 impl RuntimeDriver for Backend {
-    fn recovery_profile(&self, _: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+    fn recovery_profile(
+        &self,
+        _: &EnvironmentSpec,
+        _: Option<&adxlet::execd_history::VerifiedTree>,
+    ) -> Result<BTreeMap<String, String>> {
         if let Some(error) = self.measurement_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -1604,7 +1608,9 @@ async fn reusable_snapshot_survives_source_deletion_and_retries_without_checkpoi
     let saved = h.snapshot(request.clone()).await.unwrap();
     assert_eq!(
         saved.snapshot.recovery_profile,
-        backend.recovery_profile(&saved.snapshot.template).unwrap()
+        backend
+            .recovery_profile(&saved.snapshot.template, None)
+            .unwrap()
     );
     assert_eq!(saved.environment.record.state, EnvironmentState::Running);
     assert_eq!(saved.environment.durability, Durability::Published);
@@ -2457,7 +2463,7 @@ async fn transferred_snapshot_source_recovers_with_verified_checkpoint_evidence(
 async fn recovery_with_unusable_checkpoint_settles_failed_without_image_start() {
     let (_temp, backend, node, spec, mut assignment) = fixture();
     assignment.generation = 2;
-    let recovery_profile = backend.recovery_profile(&spec).unwrap();
+    let recovery_profile = backend.recovery_profile(&spec, None).unwrap();
     let record = EnvironmentRecord {
         observation: None,
         execution_artifacts: vec![],
@@ -2559,7 +2565,7 @@ async fn shared_recovery_fixture() -> (
     node.update_capacity(spec.resources, Duration::from_secs(60))
         .unwrap();
     assignment.generation = 2;
-    let recovery_profile = backend.recovery_profile(&spec).unwrap();
+    let recovery_profile = backend.recovery_profile(&spec, None).unwrap();
     let seed = EnvironmentRecord {
         observation: None,
         execution_artifacts: vec![],
@@ -2811,7 +2817,7 @@ async fn recovery_retries_publication_without_repeating_backend_restore() {
         node.update_capacity(spec.resources, Duration::from_secs(60))
             .unwrap();
         assignment.generation = 2;
-        let recovery_profile = backend.recovery_profile(&spec).unwrap();
+        let recovery_profile = backend.recovery_profile(&spec, None).unwrap();
         let seed = EnvironmentRecord {
             observation: None,
             execution_artifacts: vec![],

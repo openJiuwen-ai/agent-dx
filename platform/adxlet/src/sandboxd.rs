@@ -239,7 +239,7 @@ impl Sandboxd {
         if let Some(history) = &self.history {
             labels.insert(
                 adx_core::checkpoint::RECOVERY_EXECD_HISTORY.into(),
-                history.root().display().to_string(),
+                history.root.display().to_string(),
             );
         }
         if !labels.is_empty() {
@@ -1513,8 +1513,12 @@ fn runtime_control_peer(config: &Config) -> Result<Option<proto::NetworkEndpoint
     }))
 }
 
-impl Sandboxd {
-    fn measured_profile(
+#[async_trait]
+impl RuntimeDriver for Sandboxd {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        self.history.as_ref()
+    }
+    fn recovery_profile(
         &self,
         spec: &EnvironmentSpec,
         tree: Option<&crate::execd_history::VerifiedTree>,
@@ -1582,23 +1586,6 @@ impl Sandboxd {
             );
         }
         Ok(profile)
-    }
-}
-#[async_trait]
-impl RuntimeDriver for Sandboxd {
-    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
-        self.history.as_ref()
-    }
-    fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
-        self.measured_profile(spec, None)
-    }
-
-    fn verified_profile(
-        &self,
-        spec: &EnvironmentSpec,
-        tree: &crate::execd_history::VerifiedTree,
-    ) -> Result<BTreeMap<String, String>> {
-        self.measured_profile(spec, Some(tree))
     }
 
     async fn sandbox_id(&self, runtime_id: &str) -> Option<String> {

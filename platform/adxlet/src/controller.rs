@@ -1,7 +1,8 @@
-use super::{Durability, OperationResult, Services};
+use super::{execd_history::History, Durability, OperationResult, Services};
 use adx_core::{
-    checkpoint::RECOVERY_EXECD_HISTORY, Assignment, EnvironmentRecord, EnvironmentSpec,
-    EnvironmentState, Error, Event, LifecycleKind, Result,
+    checkpoint::RECOVERY_EXECD_HISTORY, lifecycle::CheckpointStorage, runtime_profile::Bootstrap,
+    Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Event, LifecycleKind,
+    Result,
 };
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -1195,7 +1196,7 @@ struct ExecutionReference {
 }
 
 struct Controller {
-    execd_pin: Option<Arc<()>>,
+    execd_pin: Option<crate::execd_history::Pin>,
     submissions: Arc<Submissions>,
     run_timer: Option<run_timer::RunTimer>,
     timer_sequence: u64,
@@ -1236,12 +1237,7 @@ impl Drop for Controller {
         // A controller can disappear before a fenced execution is known to
         // have stopped. Keep that tree out of this session's eviction set.
         if self.held && self.execd_pin.is_some() {
-            if let Some((history, bind)) = self
-                .services
-                .runtime
-                .execd_history()
-                .zip(self.record.spec.execd_bind())
-            {
+            if let Some((history, bind)) = self.execd_history() {
                 let _ = history.retain_uncertain(bind);
             }
         }
@@ -1250,48 +1246,44 @@ impl Drop for Controller {
 }
 
 impl Controller {
+    fn execd_history(&self) -> Option<(&Arc<History>, &Bootstrap)> {
+        self.services
+            .runtime
+            .execd_history()
+            .zip(self.record.spec.execd_bind())
+    }
+
     async fn recovery_profile(
         &self,
         tree: Option<crate::execd_history::VerifiedTree>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         let runtime = self.services.runtime.clone();
         let spec = self.record.spec.clone();
-        tokio::task::spawn_blocking(move || match tree {
-            Some(proof) => runtime.verified_profile(&spec, &proof),
-            None => runtime.recovery_profile(&spec),
-        })
-        .await
-        .map_err(|e| Error::Unavailable(format!("measure checkpoint dependencies: {e}")))?
+        tokio::task::spawn_blocking(move || runtime.recovery_profile(&spec, tree.as_ref()))
+            .await
+            .map_err(|e| Error::Unavailable(format!("measure checkpoint dependencies: {e}")))?
     }
 
     async fn capture_profile(
         &self,
-        policy: adx_core::lifecycle::CheckpointStorage,
+        policy: CheckpointStorage,
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        let store = &self
-            .services
-            .checkpoint
-            .as_ref()
-            .ok_or(Error::Conflict)?
-            .store;
+        let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
+        let store = &checkpoint.store;
         store.validate_policy(policy)?;
-        if policy != adx_core::lifecycle::CheckpointStorage::Local
-            && store.storage_alias() != "local"
-        {
-            if let (Some(history), Some(bind)) = (
-                self.services.runtime.execd_history(),
-                self.record.spec.execd_bind(),
-            ) {
-                let tree = history.prepare(store, bind, false).await?;
-                let mut profile = self.recovery_profile(tree).await?;
-                profile.insert(
-                    RECOVERY_EXECD_HISTORY.into(),
-                    history.root().display().to_string(),
-                );
-                return Ok(profile);
-            }
-        }
-        self.recovery_profile(None).await
+        let Some((history, bind)) = self
+            .execd_history()
+            .filter(|_| policy != CheckpointStorage::Local && store.storage_alias() != "local")
+        else {
+            return self.recovery_profile(None).await;
+        };
+        let tree = history.prepare(store, bind, false).await?;
+        let mut profile = self.recovery_profile(tree).await?;
+        profile.insert(
+            RECOVERY_EXECD_HISTORY.into(),
+            history.root.display().to_string(),
+        );
+        Ok(profile)
     }
 
     async fn verify_restore(&self, cp: &adx_core::RestorePoint) -> Result<()> {

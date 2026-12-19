@@ -2,7 +2,7 @@
 //! deployment-owned declarations; their actual ELF bytes are measured here.
 //! runsc validates checkpoint CPU requirements when restoring; host release strings
 //! and CPU model equality cannot establish runtime compatibility.
-use crate::RuntimeRootfsIdentity;
+use crate::{execd_history::VerifiedTree, RuntimeRootfsIdentity};
 use adx_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -60,18 +60,18 @@ pub(super) fn verify_init(bootstrap: &adx_core::runtime_profile::Bootstrap) -> R
 
 /// Called at node preparation and at capture/restore, never on ordinary Create.
 pub(crate) fn verify_execd(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<String> {
-    measure_execd(bootstrap).map(|(digest, _)| digest)
+    measure_execd(bootstrap).map(|tree| tree.digest)
 }
 
 pub(crate) fn measure_execd(
     bootstrap: &adx_core::runtime_profile::Bootstrap,
-) -> Result<(String, std::fs::Metadata)> {
+) -> Result<VerifiedTree> {
     let (path, _) = execd_file(bootstrap)?;
     let (digest, info) = measure_binary(&path, std::env::consts::ARCH)?;
     if Some(digest.as_str()) != bootstrap.execd_digest() {
         return Err(Error::Invalid("Execd digest mismatch".into()));
     }
-    Ok((digest, info))
+    Ok(VerifiedTree::new(digest, &info))
 }
 
 pub(crate) fn execd_file(
@@ -223,10 +223,10 @@ mod tests {
             "resources":{"cpu_millis":1000, "memory_bytes":1024, "disk_bytes":0}
         }))
         .unwrap();
-        assert_eq!(driver.recovery_profile(&spec).unwrap(), expected);
+        assert_eq!(driver.recovery_profile(&spec, None).unwrap(), expected);
         std::fs::write(&root, b"other-rootfs").unwrap();
         assert!(matches!(
-            driver.recovery_profile(&spec),
+            driver.recovery_profile(&spec, None),
             Err(Error::Unavailable(_))
         ));
     }

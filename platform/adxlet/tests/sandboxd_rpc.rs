@@ -2528,7 +2528,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
     assert!(!labels.contains_key("ADX_RECOVERY_EXECD_HISTORY"));
     assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
     assert!(labels.contains_key("ADX_RECOVERY_ROOTFS_SHA256"));
-    let profile = adapter.recovery_profile(&environment).unwrap();
+    let profile = adapter.recovery_profile(&environment, None).unwrap();
     assert_eq!(profile["ADX_RECOVERY_OCI_ROOTFS"], environment.image);
     assert!(!profile.contains_key("ADX_RECOVERY_ROOTFS_PATH"));
     adapter
@@ -2561,20 +2561,23 @@ async fn execd_bind_create_restore_and_session_measurements() {
     }
     let mut default = environment.clone();
     default.image.clear();
-    let root = adapter.recovery_profile(&default).unwrap();
+    let root = adapter.recovery_profile(&default, None).unwrap();
     assert_eq!(root["ADX_RECOVERY_EXECD_SHA256"], digest);
     fs::write(&rootfs, b"different root").unwrap();
-    assert_eq!(adapter.recovery_profile(&environment).unwrap(), profile);
-    assert!(adapter.recovery_profile(&default).is_err());
+    assert_eq!(
+        adapter.recovery_profile(&environment, None).unwrap(),
+        profile
+    );
+    assert!(adapter.recovery_profile(&default, None).is_err());
     fs::write(&rootfs, image).unwrap();
     fs::write(tree.join("extra"), b"").unwrap();
-    assert!(adapter.recovery_profile(&environment).is_err());
+    assert!(adapter.recovery_profile(&environment, None).is_err());
     fs::remove_file(tree.join("extra")).unwrap();
     fs::write(&binary, [&elf[..], b"drift"].concat()).unwrap();
-    assert!(adapter.recovery_profile(&environment).is_err());
+    assert!(adapter.recovery_profile(&environment, None).is_err());
     fs::remove_file(&binary).unwrap();
-    assert!(adapter.recovery_profile(&environment).is_err());
-    assert!(adapter.recovery_profile(&default).is_err());
+    assert!(adapter.recovery_profile(&environment, None).is_err());
+    assert!(adapter.recovery_profile(&default, None).is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -2628,14 +2631,14 @@ async fn historical_execd_is_restore_only_and_recapture_measures_a() {
         .restore(&old, "restore", 2, &[], &root)
         .await
         .unwrap();
-    let measured = adapter.recovery_profile(&old).unwrap();
+    let measured = adapter.recovery_profile(&old, None).unwrap();
     assert_eq!(measured["ADX_RECOVERY_EXECD_SHA256"], a);
     assert_eq!(
         measured["ADX_RECOVERY_ROOTFS_PATH"],
         rootfs.to_str().unwrap()
     );
     assert_eq!(
-        adapter.recovery_profile(&current).unwrap()["ADX_RECOVERY_EXECD_SHA256"],
+        adapter.recovery_profile(&current, None).unwrap()["ADX_RECOVERY_EXECD_SHA256"],
         b
     );
     adapter.remove("restore").await.unwrap();

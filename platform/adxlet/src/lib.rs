@@ -224,19 +224,12 @@ pub trait RuntimeDriver: Send + Sync {
             "runtime does not support checkpoint/restore".into(),
         ))
     }
-    /// Reuse the Execd measurement for this capture or restore.
-    fn verified_profile(
-        &self,
-        spec: &EnvironmentSpec,
-        _tree: &execd_history::VerifiedTree,
-    ) -> Result<std::collections::BTreeMap<String, String>> {
-        self.recovery_profile(spec)
-    }
     /// Immutable execution requirements captured before checkpointing. An empty
     /// profile is unknown, not evidence of cross-node restore compatibility.
     fn recovery_profile(
         &self,
         _spec: &EnvironmentSpec,
+        _verified: Option<&execd_history::VerifiedTree>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         Ok(Default::default())
     }
