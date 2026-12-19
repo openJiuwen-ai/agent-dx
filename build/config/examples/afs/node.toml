@@ -80,8 +80,8 @@ trace_sample_ratio = 0.01
 trace_endpoint = "http://127.0.0.1:4317"
 
 # Optional Workspace HTTP API: requires ownerfs_mount and the complete outlet
-# configuration; independent of the per-workspace bind below. Plain HTTP with
-# no authentication: restrict network access. Uses the existing OwnerFs data root.
+# configuration. auth_mode="mtls" requires client certificates on all routes,
+# including /healthz. auth_mode="plain" serves unauthenticated HTTP.
 # outlet_public_root = "/opt/adx/workspaces" # pre-mounted independent tmpfs
 # outlet_import_root = "/opt/adx/imports"
 # outlet_users_root = "/opt/adx/data/afs/node-a/ownerfs" # actual data path; same on every Node
