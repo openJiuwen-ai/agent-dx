@@ -2290,15 +2290,18 @@ async fn shared_alias_uses_session_only_when_requested() {
         let mut request = builder.body(()).unwrap();
         let result =
             prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls).await;
-        if id == Some(member.binding.binding_id.as_str()) {
+        if reference == "1" {
             assert!(result.is_err());
-        } else {
-            result.unwrap();
-            assert!(request
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(
+            request
                 .extensions()
                 .get::<crate::session_access::PreparedSession>()
-                .is_none());
-        }
+                .is_some(),
+            id == Some(member.binding.binding_id.as_str())
+        );
     }
 }
 
