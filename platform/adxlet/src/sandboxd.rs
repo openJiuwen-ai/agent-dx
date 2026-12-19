@@ -422,9 +422,9 @@ impl Sandboxd {
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
-        restoring: bool,
+        reuse_binding: bool,
     ) -> Result<Request<proto::StartRequest>> {
-        let mut config = if restoring {
+        let mut config = if reuse_binding {
             self.recovery_config(spec)?
         } else {
             self.config.clone()
@@ -1772,6 +1772,22 @@ impl RuntimeDriver for Sandboxd {
             .execution_request(spec, runtime_id, ownership_generation, devices, false)
             .await?;
         self.execute_start(runtime_id, request, None).await
+    }
+
+    async fn restart_with_execd(
+        &self,
+        spec: &EnvironmentSpec,
+        record: &adx_core::EnvironmentRecord,
+        tree: &crate::execd_history::VerifiedTree,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        tree.recheck(spec.execd_bind().ok_or(Error::Conflict)?)?;
+        let id = &record.runtime.id;
+        let owner = &record.assignment;
+        let request = self
+            .execution_request(spec, id, owner.generation, &owner.devices, true)
+            .await?;
+        self.execute_start(id, request, Some(deadline)).await
     }
 
     async fn start_with_deadline(

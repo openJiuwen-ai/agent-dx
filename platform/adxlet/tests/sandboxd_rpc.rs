@@ -2583,7 +2583,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires root and ADX_EXECD_FIXTURE"]
-async fn historical_execd_is_restore_only_and_recapture_measures_a() {
+async fn historical_execd_survives_restore_recapture_and_restart() {
     use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
     let fixture = PathBuf::from(std::env::var("ADX_EXECD_FIXTURE").unwrap());
     let root = fixture.join("B");
@@ -2627,10 +2627,12 @@ async fn historical_execd_is_restore_only_and_recapture_measures_a() {
     adapter.start(&current, "new", 1, &[]).await.unwrap();
     adapter.remove("new").await.unwrap();
     server.release.add_permits(1);
-    adapter
-        .restore(&old, "restore", 2, &[], &root)
-        .await
-        .unwrap();
+    old.lifecycle.restart = Some(adx_core::lifecycle::RestartPolicy {
+        max_attempts: 1,
+        initial_backoff_seconds: 1,
+        max_backoff_seconds: 1,
+    });
+    let ip = adapter.restore(&old, "i-2", 2, &[], &root).await.unwrap();
     let measured = adapter.recovery_profile(&old, None).unwrap();
     assert_eq!(measured["ADX_RECOVERY_EXECD_SHA256"], a);
     assert_eq!(
@@ -2641,10 +2643,51 @@ async fn historical_execd_is_restore_only_and_recapture_measures_a() {
         adapter.recovery_profile(&current, None).unwrap()["ADX_RECOVERY_EXECD_SHA256"],
         b
     );
-    adapter.remove("restore").await.unwrap();
+    // Lose the restored execution before reconciliation. The policy must
+    // start a fresh runtime with A, without replaying the checkpoint.
+    *server.running.lock().unwrap() = false;
+    let node = lifecycle_node(adapter, &Arc::new(LifecycleHooks::default()));
+    let assignment = Assignment {
+        generation: 2,
+        ..lifecycle_assignment()
+    };
+    node.reconcile(vec![EnvironmentRecord {
+        spec: old.clone(),
+        assignment: assignment.clone(),
+        runtime: adx_core::Runtime {
+            id: "i-2".into(),
+            ip: Some(ip),
+        },
+        state: EnvironmentState::Running,
+        revision: 2,
+        resources_held: true,
+        restart_attempts: 0,
+        restart_pending: false,
+        observation: None,
+        execution_artifacts: vec![],
+        checkpoint: None,
+        snapshot_source: None,
+        failure: None,
+        last_operation: None,
+    }])
+    .await
+    .unwrap();
+    let handle = node.environment(old, assignment).unwrap();
+    assert!(handle.sync().await.unwrap().record.restart_pending);
+    server.release.add_permits(1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    handle.tick().await.unwrap();
+    let restarted = handle.sync().await.unwrap().record;
+    assert_eq!(restarted.state, EnvironmentState::Running);
+    assert_eq!(restarted.restart_attempts, 1);
+    assert_ne!(restarted.runtime.id, "i-2");
     let starts = server.starts.lock().unwrap();
-    assert_eq!(starts.len(), 2);
-    for (request, path) in starts.iter().zip([tree, history]) {
+    assert_eq!(starts.len(), 3);
+    assert!(starts[1].checkpoint_info.is_some());
+    assert!(starts[2].checkpoint_info.is_none());
+    for (request, path) in starts.iter().zip([&tree, &history, &history]) {
         assert_eq!(request.mounts.len(), 2);
         assert_eq!(
             request.mounts[0].source,

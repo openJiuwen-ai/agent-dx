@@ -54,11 +54,12 @@ pub struct History {
     current: String,
     cache_bytes: u64,
     flights: Flights,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
+    maintenance: Mutex<()>,
     #[cfg(test)]
     operations: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    before_install: Mutex<
+    before_retire: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
             tokio::sync::oneshot::Receiver<()>,
@@ -189,11 +190,12 @@ impl History {
             current: digest.to_owned(),
             cache_bytes,
             flights: Mutex::default(),
-            slots: Semaphore::new(2),
+            slots: Arc::new(Semaphore::new(2)),
+            maintenance: Mutex::default(),
             #[cfg(test)]
             operations: Default::default(),
             #[cfg(test)]
-            before_install: Default::default(),
+            before_retire: Default::default(),
             cache: inventory(root, digest)?,
             snapshots: Mutex::default(),
         })))
@@ -211,8 +213,7 @@ impl History {
         self.pin_digest(bind.execd_digest()?).0
     }
 
-    // Preserve a controller's pin across a concurrent eviction. Preparation
-    // must retry after the old tree has been retired.
+    // Preserve a controller's pin until an in-flight eviction completes.
     fn pin_digest(&self, digest: &str) -> (Option<Pin>, bool) {
         if digest == self.current {
             return (None, false);
@@ -248,6 +249,7 @@ impl History {
     // Only after the complete controller and local snapshot inventory can we
     // retire old releases. New downloads are managed by the normal budget.
     pub(crate) fn inventory_ready(&self) {
+        let _maintenance = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         let mut victims = Vec::new();
         let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|id, entry| {
@@ -279,7 +281,10 @@ impl History {
         let limit = self
             .cache_bytes
             .checked_sub(size)
-            .ok_or_else(|| io("artifact exceeds cache budget"))?;
+            .ok_or_else(|| Error::Invalid("Execd artifact exceeds cache budget".into()))?;
+        // Like Checkpoint trim, finish accounting for a victim before another
+        // reservation can charge its bytes again. Downloads and writes overlap.
+        let maintenance = self.maintenance.lock().map_err(io)?;
         loop {
             let victim = {
                 let mut entries = self.cache.lock().map_err(io)?;
@@ -298,8 +303,14 @@ impl History {
                 entries.get_mut(&key).ok_or_else(invalid)?.evicting = true;
                 key
             };
+            #[cfg(test)]
+            if let Some((ready, resume)) = self.before_retire.lock().unwrap().take() {
+                ready.send(()).unwrap();
+                resume.blocking_recv().unwrap();
+            }
             retire(&self.root, &self.cache, &victim)?;
         }
+        drop(maintenance);
         let result = install(&self.root, digest, data);
         if result.is_err() {
             // The rename may already have committed before a directory sync failed.
@@ -314,6 +325,25 @@ impl History {
     async fn measure(bind: &Bootstrap) -> Result<VerifiedTree> {
         let bind = bind.clone();
         blocking(move || recovery::measure_execd(&bind)).await
+    }
+
+    // A cold restart may outlive the checkpoint. Its controller still pins
+    // the captured digest, even if the local tree needs to be fetched again.
+    pub(crate) async fn prepare_restart(
+        self: &Arc<Self>,
+        services: &crate::Services,
+        bind: &Bootstrap,
+    ) -> Result<VerifiedTree> {
+        match &services.checkpoint {
+            Some(cp) if cp.store.shared_scope().is_some() => self
+                .prepare(&cp.store, bind, true)
+                .await?
+                .ok_or(Error::Conflict),
+            _ => {
+                self.validate(bind)?;
+                Self::measure(bind).await
+            }
+        }
     }
 
     pub(crate) async fn prepare_restore(
@@ -372,7 +402,10 @@ impl History {
         let digest = bind.execd_digest().ok_or_else(invalid)?;
         let (pin, evicting) = self.pin_digest(digest);
         if evicting {
-            return Err(io("Execd cache entry being removed"));
+            // The new pin survives quarantine. Wait for that rename before
+            // deciding whether to fetch this digest again.
+            let history = self.clone();
+            blocking(move || history.maintenance.lock().map(drop).map_err(io)).await?;
         }
         // A cancelled last waiter drops its shared future, but an installer
         // already on a blocking thread still owns this digest until publication.
@@ -380,7 +413,7 @@ impl History {
             Some(lock) if restore => Some(lock.lock_owned().await),
             _ => None,
         };
-        let _permit = self.slots.acquire().await.map_err(io)?;
+        let permit = self.slots.clone().acquire_owned().await.map_err(io)?;
         #[cfg(test)]
         self.operations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -404,12 +437,7 @@ impl History {
         let key = digest.to_owned();
         let history = self.clone();
         blocking(move || {
-            let _guard = install;
-            #[cfg(test)]
-            if let Some((ready, resume)) = history.before_install.lock().unwrap().take() {
-                ready.send(()).unwrap();
-                resume.blocking_recv().unwrap();
-            }
+            let _guards = (permit, install);
             history.cache_install(&key, &data)
         })
         .await
@@ -582,7 +610,10 @@ mod tests {
         assert_eq!(upload.recheck(&a).unwrap(), digest);
         assert!(source.prepare(&store, &a, false).await.unwrap().is_none());
         let small = History::open(&b, 1).unwrap().unwrap();
-        assert!(small.prepare(&store, &cold, true).await.is_err());
+        assert!(matches!(
+            small.prepare(&store, &cold, true).await,
+            Err(Error::Invalid(_))
+        ));
         assert!(!Path::new(&cold.root).join("usr").exists());
         let results =
             futures_util::future::join_all((0..100).map(|_| target.prepare(&store, &cold, true)))
@@ -653,15 +684,30 @@ mod tests {
         clean.inventory_ready();
         assert!(!Path::new(&cold.root).exists());
         assert!(Path::new(&b.root).exists());
-        let retry_node = History::open(&b, size).unwrap().unwrap();
+        // A and C fit together once the one idle version is retired.
+        let other = fixture("C");
+        let third = fs::read(root.join("C.elf")).unwrap();
+        let capacity = size + third.len() as u64;
+        let retry_node = History::open(&b, capacity).unwrap().unwrap();
+        let victim = "e".repeat(64);
+        fs::create_dir(retry_node.root.join("execd").join(&victim)).unwrap();
+        retry_node.cache.lock().unwrap().insert(
+            victim,
+            Entry {
+                resident: Resident::new(capacity),
+                last_use: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
         let (ready, started) = tokio::sync::oneshot::channel();
         let (resume, blocked) = tokio::sync::oneshot::channel();
-        *retry_node.before_install.lock().unwrap() = Some((ready, blocked));
+        *retry_node.before_retire.lock().unwrap() = Some((ready, blocked));
         let mut first = Box::pin(retry_node.prepare(&store, &cold, true));
         tokio::select! {
             _ = started => drop(first),
             _ = &mut first => panic!("install did not block"),
         }
+        assert_eq!(retry_node.slots.available_permits(), 1);
         let mut retry = Box::pin(retry_node.prepare(&store, &cold, true));
         assert!(futures_util::poll!(&mut retry).is_pending());
         assert_eq!(
@@ -670,8 +716,19 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
+        let concurrent = retry_node.clone();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let installer = tokio::task::spawn_blocking(move || {
+            entered
+                .send(concurrent.maintenance.try_lock().is_err())
+                .unwrap();
+            concurrent.cache_install(other.execd_digest().unwrap(), &third)
+        });
+        assert!(waiting.await.unwrap());
         resume.send(()).unwrap();
+        installer.await.unwrap().unwrap();
         retry.await.unwrap();
+        assert_eq!(retry_node.slots.available_permits(), 2);
         assert_eq!(
             retry_node.cache.lock().unwrap()[digest].resident.bytes,
             size

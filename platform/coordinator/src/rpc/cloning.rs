@@ -226,18 +226,12 @@ fn inherit_template(
             && adx_core::checkpoint::immutable_oci_rootfs(template).is_none())
             || !evidence.contains_key("ADX_RECOVERY_RUNTIME_runsc")
             || snapshot.artifact.scope.is_empty());
-    if snapshot.artifact.storage == "local" || local_only {
+    let local = snapshot.artifact.storage == "local";
+    if local || local_only {
         require_label(policy, "NODE_ID", &snapshot.source_node_id);
     }
-    let required = if snapshot.artifact.storage == "local" {
-        bind.map(|_| {
-            use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
-            [RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256]
-                .into_iter()
-                .map(|key| (key.to_string(), evidence[key].clone()))
-                .collect()
-        })
-    } else {
+    let scoped = !snapshot.artifact.scope.is_empty() && !evidence.is_empty();
+    if !local {
         let shared_pause = request
             .lifecycle
             .as_ref()
@@ -257,21 +251,32 @@ fn inherit_template(
             });
         }
         require_shared_storage(policy, &snapshot.artifact.storage);
-        if !snapshot.artifact.scope.is_empty() && !evidence.is_empty() {
+        if scoped {
             require_label(policy, "ADX_CHECKPOINT_SCOPE", &snapshot.artifact.scope);
-            (!local_only)
-                .then(|| crate::storage::checkpoint_requirements(template, evidence, false))
-                .transpose()?
-        } else {
-            None
         }
+    }
+    // Pinning the source node does not pin its deployed Execd across upgrades.
+    let required = if local || local_only {
+        bind.map(|_| {
+            use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
+            [RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256]
+                .into_iter()
+                .map(|key| (key.to_string(), evidence[key].clone()))
+                .collect()
+        })
+    } else if scoped {
+        Some(crate::storage::checkpoint_requirements(
+            template, evidence, false,
+        )?)
+    } else {
+        None
     };
     let mut spec: EnvironmentSpec = request.try_into()?;
     if let Some(required) = required {
         super::recovery::require_checkpoint(
             &mut spec.scheduling,
             required,
-            bind.filter(|b| snapshot.artifact.storage == "local" || b.history_compatible(evidence))
+            bind.filter(|b| local || (scoped && b.history_compatible(evidence)))
                 .and_then(|b| b.runtime_dir()),
         );
         spec.scheduling.validate()?;
@@ -436,6 +441,19 @@ mod tests {
             ("ADX_RECOVERY_OCI".into(), "1".into()),
         ]);
         assert!(!clone(&snapshot).unwrap().scheduling.matches_node(&labels));
+        // Same node ID after upgrade, but no runtime measurement or archive at capture.
+        let mut upgraded = labels.clone();
+        upgraded.insert("NODE_ID".into(), snapshot.source_node_id.clone());
+        upgraded.insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        upgraded.insert(
+            "ADX_RECOVERY_EXECD_BIND".into(),
+            format!("/runtime/execd/{}", "f".repeat(64)),
+        );
+        upgraded.insert("ADX_RECOVERY_EXECD_SHA256".into(), "f".repeat(64));
+        let unmeasured = clone(&snapshot).unwrap();
+        assert!(!unmeasured.scheduling.matches_node(&upgraded));
+        upgraded.extend(snapshot.recovery_profile.clone());
+        assert!(unmeasured.scheduling.matches_node(&upgraded));
         snapshot
             .recovery_profile
             .insert("ADX_RECOVERY_RUNTIME_runsc".into(), "d".repeat(64));

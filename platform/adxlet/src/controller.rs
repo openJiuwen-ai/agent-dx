@@ -1988,6 +1988,13 @@ impl Controller {
                                 self.recovery_files = None;
                             }
                             result
+                        } else if restart && self.execd_pin.is_some() {
+                            let (history, bind) = self.execd_history().ok_or(Error::Conflict)?;
+                            let tree = history.prepare_restart(&self.services, bind).await?;
+                            self.services.runtime.restart_with_execd(
+                                &execution, &self.record, &tree,
+                                tokio::time::Instant::now() + initialization_timeout,
+                            ).await
                         } else {
                             self.services
                                 .runtime

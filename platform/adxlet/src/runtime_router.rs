@@ -124,6 +124,18 @@ impl RuntimeDriver for RuntimeRouter {
             .start(spec, id, generation, devices)
             .await
     }
+    async fn restart_with_execd(
+        &self,
+        spec: &EnvironmentSpec,
+        record: &adx_core::EnvironmentRecord,
+        tree: &crate::execd_history::VerifiedTree,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        self.class(&spec.runtime_class)?
+            .restart_with_execd(spec, record, tree, deadline)
+            .await
+    }
+
     async fn start_with_deadline(
         &self,
         spec: &EnvironmentSpec,

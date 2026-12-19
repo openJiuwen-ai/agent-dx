@@ -25,6 +25,6 @@ for id in A B C; do
 done
 )
 cargo test --locked --offline -j "${JOBS:-2}" -p adxlet --lib execd_history::tests::cold_restore_and_recapture -- --ignored --exact
-cargo test --locked --offline -j "${JOBS:-2}" -p adxlet --test sandboxd_rpc historical_execd_is_restore_only_and_recapture_measures_a -- --ignored --exact
+cargo test --locked --offline -j "${JOBS:-2}" -p adxlet --test sandboxd_rpc historical_execd_survives_restore_recapture_and_restart -- --ignored --exact
 cargo test --locked --offline -j "${JOBS:-2}" -p adxlet --test sandboxd_rpc execd_bind_create_restore_and_session_measurements -- --ignored --exact
 cargo test --locked --offline -j "${JOBS:-2}" -p adxlet --test jiuwenbox_runtime jiuwenbox_bind_mounts_the_deployed_tree_without_erofs_or_init -- --ignored --exact

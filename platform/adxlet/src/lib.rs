@@ -177,6 +177,17 @@ pub trait RuntimeDriver: Send + Sync {
         None
     }
 
+    /// Cold restart of an existing execution bound to a verified historical tree.
+    async fn restart_with_execd(
+        &self,
+        _spec: &EnvironmentSpec,
+        _record: &adx_core::EnvironmentRecord,
+        _tree: &crate::execd_history::VerifiedTree,
+        _deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        Err(Error::Conflict)
+    }
+
     /// Prepare and start within the create deadline rather than the node RPC cap.
     async fn start_with_deadline(
         &self,
