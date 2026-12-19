@@ -476,7 +476,7 @@ impl WorkspaceApi {
         deadline: Instant,
     ) -> Result<(u32, u32), ApiError> {
         if home == self.node.config.id {
-            return Ok(self.owner.workspace_defaults());
+            return self.owner.workspace_defaults().map_err(ApiError::home);
         }
         let mut client = OwnerControlClient::new(self.channel(home, info, deadline)?);
         let reply = bridge::block_on(&self.runtime, async {
