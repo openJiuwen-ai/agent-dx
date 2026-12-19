@@ -787,14 +787,6 @@ extern "C" uint32_t afs_hixl_start_v1(int32_t device_id,
             }
             runtime->hccs_domain_id = static_cast<uint64_t>(domain);
         }
-        // Only direct Device RoCE needs this capability. An unavailable query
-        // is not a negative result; let the installed SDK initialize normally.
-        if (transport == AFS_HIXL_TRANSPORT_ROCE && !relay &&
-            caps.client_server_comm == AFS_HIXL_CAP_UNSUPPORTED) {
-            write_error(error, error_len, "roce:device requires HIXL CLIENT_SERVER_COMM; SDK reports unsupported");
-            cleanup_failed_start(holder, out_runtime);
-            return kUnsupported;
-        }
         std::map<hixl::AscendString, hixl::AscendString> options;
         options.emplace(hixl::AscendString(hixl::OPTION_AUTO_CONNECT), hixl::AscendString("0"));
         if (fabric) {

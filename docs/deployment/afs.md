@@ -1402,7 +1402,7 @@ uid/gid/mode。
 
 Node 在每条 lane 的 ACL 上下文就绪后、初始化 HIXL 引擎前检查本机能力。`grpc`、`rdma` 和未配置设备的 `auto` 不加载模块，也不触发探测。
 
-Linux、HDK、CANN 和 HIXL 版本仅用于诊断。只有 RoCE 直传在 SDK `GetCapability` 查询成功且明确报告不支持 `CLIENT_SERVER_COMM` 时，才因探测结果提前返回 `Unsupported`。查询失败或结果未知时仍调用 SDK 初始化。RoCE / HCCS 中转、UB CTP 和 FabricMem 不受此限制。
+版本和能力探测只用于诊断，不触发启动拒绝或 `auto` 回退。即使 `client_server_comm` 为 `false` 或 `null`，RoCE 直传仍按配置调用 `Initialize`。是否可用以实际初始化、分配、注册及建链结果为准。
 
 实际初始化、内存分配和注册的错误处理及资源清理规则不变。`auto` 仅在明确不支持且清理完成时跳过 HIXL；显式 `hixl` 启动失败。资源不足、模块 ABI 错误和清理不完整均不会触发回退。
 
@@ -1412,7 +1412,7 @@ Linux、HDK、CANN 和 HIXL 版本仅用于诊断。只有 RoCE 直传在 SDK `G
 | --- | --- |
 | `linux_kernel`、`hdk`、`soc` | 内核 release、`/usr/local/Ascend/driver/version.info` 的 `Version`、ACL 报告的 SoC 名称。非默认安装路径或容器未挂载驱动版本文件时须人工核对 HDK。 |
 | `cann_runtime`、`hixl` | `aclsysGetVersionStr` 分别报告的 `runtime` 和 `hixl` 包版本。查不到时对应字段为 `null`，不用 Runtime 版本代替 HIXL。包版本不能证明进程加载了哪份动态库；混装时按上文核对实际路径。 |
-| `auto_connect`、`client_server_comm` | `GetCapability` 报告的支持状态，非启用状态或链路证明。AFS 仍显式关闭 AutoConnect。 |
+| `auto_connect`、`client_server_comm` | `true` 表示 SDK 报告支持；`false` 表示查询成功且返回 0，可能是不支持，也可能是 SDK 不认识该特性；`null` 表示未取得有效结果。该值不代表启用状态或实际链路。AFS 仍显式关闭 AutoConnect。 |
 | `allocator` | FabricMem 实际选择的 `adxl` 或 `acl_vmm`；普通 Host 窗口为 `null`。 |
 
 `checks.hixl.startup_fallback=true` 时没有运行中的 lane。`fallback_reason` 给出 `reason`、`phase` 和 `native_status`，详细原因见 `ownerfs.hixl_startup_fallback` 日志。未回退时 `fallback_reason` 为 `null`。

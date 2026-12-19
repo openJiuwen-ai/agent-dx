@@ -100,9 +100,9 @@ uint32_t capability(GetCapability get, int32_t feature) noexcept {
     } catch (...) {
         return AFS_HIXL_CAP_UNKNOWN;
     }
-    // FEATURE_SUPPORTED = 1, FEATURE_NOT_SUPPORTED = 0. Other values are unknown.
+    // A zero includes unrecognized feature IDs. Never use it to skip Initialize.
     if (value == 1) { return AFS_HIXL_CAP_SUPPORTED; }
-    if (value == 0) { return AFS_HIXL_CAP_UNSUPPORTED; }
+    if (value == 0) { return AFS_HIXL_CAP_REPORTED_ZERO; }
     return AFS_HIXL_CAP_UNKNOWN;
 }
 } // namespace

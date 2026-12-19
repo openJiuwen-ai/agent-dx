@@ -45,6 +45,7 @@ bool retain_failed_start = false;
 bool relay_mode = false;
 bool fabric_mode = false;
 bool fail_host_initialize = false;
+bool reject_device_roce = false;
 bool fail_host_connect = false;
 const char *expected_fabric_options = nullptr;
 uint32_t fabric_open_status = hixl::SUCCESS;
@@ -347,6 +348,7 @@ Status Hixl::Initialize(const AscendString &, const std::map<AscendString, Ascen
         assert(global != options.end());
         assert(std::string(global->second.GetString()) == expected);
         device_roce = true;
+        if (reject_device_roce) { return UNSUPPORTED; }
     }
     return fail_host_initialize ? FAILED : SUCCESS;
 }
@@ -531,14 +533,15 @@ int main(int argc, char **argv) {
     }
     if (scenario == "fabric-unknown-versions" || scenario == "roce-unknown-cs") { injected = {}; }
     if (scenario == "hccs-completed" || scenario == "roce-pool-completed" ||
-        scenario == "fabric-backport" || scenario == "roce-no-cs") {
-        injected.client_server_comm = AFS_HIXL_CAP_UNSUPPORTED;
+        scenario == "fabric-backport" || scenario == "roce-cs-zero" ||
+        scenario == "roce-cs-zero-init-unsupported" || scenario == "roce-initialize-failure") {
+        injected.client_server_comm = AFS_HIXL_CAP_REPORTED_ZERO;
     }
     if (scenario == "fabric-vmm-backport") { std::strcpy(injected.hdk, "25.5.1"); }
 
     if (scenario.rfind("ub-", 0) == 0) {
         ub_ctp_mode = true;
-        injected.client_server_comm = AFS_HIXL_CAP_UNSUPPORTED; // Never apply the RoCE CS gate to UB CTP.
+        injected.client_server_comm = AFS_HIXL_CAP_REPORTED_ZERO;
         std::strcpy(injected.linux_kernel, "4.19.0");
         soc_name = scenario == "ub-net" ? "Ascend950PR" : "Ascend950DT_9574";
         auto start_ub = [&](uint32_t priority, uint32_t port, size_t pool) {
@@ -1025,15 +1028,27 @@ int main(int argc, char **argv) {
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
             relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
     };
-    if (scenario == "roce-no-cs") {
-        assert(start() == hixl::UNSUPPORTED);
-        assert(!device_roce && runtime == nullptr && registrations == 0 && acl_finalize_calls == 1);
-        assert(std::strstr(error, "CLIENT_SERVER_COMM"));
+    if (scenario == "roce-cs-zero" || scenario == "roce-cs-zero-init-unsupported") {
+        // SUCCESS + 0 also means the SDK did not recognize the feature ID.
+        // The same probe result must allow both outcomes of Initialize.
+        reject_device_roce = scenario == "roce-cs-zero-init-unsupported";
+        const auto result = start();
+        assert(device_roce && caps.client_server_comm == AFS_HIXL_CAP_REPORTED_ZERO);
+        if (reject_device_roce) {
+            assert(result == hixl::UNSUPPORTED && runtime == nullptr && registrations == 0);
+            assert(std::strstr(error, "roce:device Initialize failed"));
+        } else {
+            assert(result == hixl::SUCCESS && runtime != nullptr && registrations == 2);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+            afs_hixl_destroy(runtime);
+        }
+        assert(allocations == 0 && acl_finalize_calls == 1);
         return 0;
     }
     if (scenario == "roce-initialize-failure" || scenario == "roce-pool-initialize-failure") {
         fail_host_initialize = true;
         assert(start() == hixl::FAILED);
+        assert(device_roce == !relay_mode);
         assert(runtime == nullptr && registrations == 0 && acl_finalize_calls == 1);
         assert(std::string(error) == (relay_mode ? "HIXL Initialize failed" :
             "HIXL roce:device Initialize failed; check CANN/HIXL CS kernel package and deployment"));

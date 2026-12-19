@@ -51,7 +51,8 @@ uint32_t afs_hixl_module_abi_version(void);
 
 #define AFS_HIXL_CAP_UNKNOWN 0U
 #define AFS_HIXL_CAP_SUPPORTED 1U
-#define AFS_HIXL_CAP_UNSUPPORTED 2U
+/* A successful zero also covers feature IDs unknown to this SDK. Diagnostic only. */
+#define AFS_HIXL_CAP_REPORTED_ZERO 2U
 
 /* Per-lane startup snapshot. Empty string / 0 means unknown.
  * Allocator: 1 = ADXL, 2 = external ACL VMM, 0 = not a Fabric lane. */

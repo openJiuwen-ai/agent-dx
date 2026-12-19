@@ -1595,7 +1595,8 @@ enum Command {
 }
 
 /// What the local SDK reported when this lane started, not proof of peer connectivity.
-/// Unavailable values remain `None`; support does not imply enablement.
+/// Feature bits are diagnostic only: `Some(false)` includes unrecognized IDs,
+/// and `None` means there was no usable response. Support does not imply enablement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HixlCapabilities {
     pub linux_kernel: Option<String>,

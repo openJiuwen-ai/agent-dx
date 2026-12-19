@@ -87,7 +87,7 @@ impl From<&Capabilities> for super::HixlCapabilities {
         }
         let reported = |code| match code {
             1 => Some(true),
-            2 => Some(false),
+            2 => Some(false), // SDK reported zero, including unrecognized feature IDs.
             _ => None,
         };
         Self {
@@ -318,9 +318,12 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn probe_reports_unknown_separately_from_unsupported() {
+    fn probe_distinguishes_a_zero_report_from_a_failed_query() {
         let mut raw = Capabilities::default();
-        assert_eq!(super::super::HixlCapabilities::from(&raw), Default::default());
+        assert_eq!(
+            super::super::HixlCapabilities::from(&raw),
+            Default::default()
+        );
         raw.hixl[..5].copy_from_slice(b"9.2.0");
         raw.soc.fill(b'x'); // No terminator: never read past the field.
         raw.hdk[..4].copy_from_slice(b"25\n5");

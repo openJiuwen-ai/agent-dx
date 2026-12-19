@@ -1396,7 +1396,7 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 有 SDK 且已准备 CANN 运行库时，运行
 `make afs-test ADX_WITH_AFS=1 AFS_WITH_HIXL=1 ADX_CANN_PATH=/opt/ascend/cann`
 构建模块并运行 native bridge 和停机夹具，无需设备。
-用 `hixl_native_bridge` 核对[启动探测](../deployment/afs.md#hixl-启动探测与诊断)：低版本或版本缺失均不应拦截启动。分别检查 ACL 报告的 `runtime` 和 `hixl` 包版本；其中一项查询失败时，另一项仍应独立展示。仅 RoCE 直传在 `GetCapability` 成功且明确报告不支持 `CLIENT_SERVER_COMM` 时应提前返回 `Unsupported`；查询失败或结果未知时应继续调用 SDK。两种中转、UB CTP 和 FabricMem 不应受此能力限制。
+用 `hixl_native_bridge` 核对[启动探测](../deployment/afs.md#hixl-启动探测与诊断)：低版本或版本缺失均不应拦截启动。分别检查 ACL 报告的 `runtime` 和 `hixl` 包版本；其中一项查询失败时，另一项仍应独立展示。用相同的 `CLIENT_SERVER_COMM` 查询成功返回 0 的场景，分别模拟 RoCE 直传 `Initialize` 成功、返回 `UNSUPPORTED` 和返回 `FAILED`，核对三者都进入 SDK、保留实际结果并正确清理。查询失败或结果未知时也应继续初始化。两种中转、UB CTP 和 FabricMem 同样不以能力位决定启动。
 
 另核对 FabricMem 显式调优仍校验取值和组合，不按版本拒绝；检查初始化、分配和注册失败时的错误及 ACL 清理。用 `node_health_contract` 检查回退信息不暴露原始错误。夹具不能证明真机可用或调优生效。A5 UB CTP 仍须验证设备型号和超节点 ID，`configured_link_priority` 不能证明实际选路。
 
