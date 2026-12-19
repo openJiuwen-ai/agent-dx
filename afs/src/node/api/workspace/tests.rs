@@ -423,16 +423,13 @@ impl Fixture {
             fail_lookup: fail_lookup.clone(),
         });
         let data = directory.path().join("ownerfs");
-        config.ownerfs_workspace_default_user = "root".into();
-        let defaults = crate::config::WorkspaceDefaults::from_config(&config);
         let (owner, roots) = bridge::spawn_blocking(move || {
             let disk = Arc::new(LocalFs::open(data).unwrap());
             let roots = Arc::new(
                 RootManager::open("entry".into(), "session".into(), root_meta, disk.clone())
                     .unwrap(),
             );
-            let owner = OwnerFs::new_local(roots.clone(), disk).with_workspace_defaults(defaults);
-            (Arc::new(owner), roots)
+            (Arc::new(OwnerFs::new_local(roots.clone(), disk)), roots)
         })
         .await
         .unwrap();
