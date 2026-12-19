@@ -129,17 +129,22 @@ class BackendObsTests(unittest.TestCase):
             fetch.assert_not_called()
 
     def test_obs_path_still_uses_ci_pin_for_both_architectures(self):
-        for target, machine in [(TARGET, 62), (ARM, 183)]:
+        amd64_url = "https://example.obs.cn-southwest-2.myhuaweicloud.com/backend-amd64.tar.gz"
+        arm64_url = "https://example.obs.cn-southwest-2.myhuaweicloud.com/backend-arm64.tar.gz"
+        for target, machine, expected_url in [
+            (TARGET, 62, amd64_url),
+            (ARM, 183, arm64_url),
+        ]:
             with self.subTest(target=target):
                 self.prepare(target, machine)
                 pins = {
                     TARGET: {
-                        "url": "https://example.obs.cn-southwest-2.myhuaweicloud.com/backend-amd64.tar.gz",
+                        "url": amd64_url,
                         "bytes": self.archive.stat().st_size,
                         "sha256": backend.sha(self.archive),
                     },
                     ARM: {
-                        "url": "https://example.obs.cn-southwest-2.myhuaweicloud.com/backend-arm64.tar.gz",
+                        "url": arm64_url,
                         "bytes": self.archive.stat().st_size,
                         "sha256": backend.sha(self.archive),
                     },
@@ -151,7 +156,7 @@ class BackendObsTests(unittest.TestCase):
                 }))
                 output = self.root / f"obs-{machine}"
                 backend.install(output, target, self.pin)
-                self.assertEqual(self.download.call_args.args[0], pins[target]["url"])
+                self.assertEqual(self.download.call_args.args[0], expected_url)
                 self.assertTrue((output / "sandboxd").is_file())
 
     def test_release_pin_cannot_redirect_the_obs_downloader(self):

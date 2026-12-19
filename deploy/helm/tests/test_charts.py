@@ -288,8 +288,10 @@ class CoreHelmChartTests(unittest.TestCase):
                     namespace = {"__name__": "node_start"}
                     with patch.object(Path, "read_text", return_value=files["config.json"]):
                         exec(compile(files["start.py"], "node-start.py", "exec"), namespace)
+                    verify_runsc = namespace.get("verify_runsc")
+                    self.assertTrue(callable(verify_runsc))
                     with patch.object(subprocess, "run") as run:
-                        namespace["verify_runsc"]()
+                        verify_runsc()
                         runtime = tomllib.loads(files["config.toml"])["plugin"]["runtime"]
                         self.assertEqual(expected, runtime["runtime_binary"]["runsc"])
                         run.assert_called_once_with(
@@ -303,7 +305,7 @@ class CoreHelmChartTests(unittest.TestCase):
                         ):
                             run.side_effect = failure
                             with self.assertRaisesRegex(RuntimeError, f"{expected}.*compatible Node image"):
-                                namespace["verify_runsc"]()
+                                verify_runsc()
 
     def test_node_workload_is_independent_of_control_image_updates(self):
         original = _by_kind_name(_render_core())
