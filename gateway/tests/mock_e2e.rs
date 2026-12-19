@@ -209,8 +209,13 @@ async fn mock_full_data_plane_protocol_matrix() {
     assert_port_forward_http(ingress_http_address, http_target.port()).await;
     let seen = seen_paths.recv().await.unwrap();
     assert_eq!(seen.path, "/hello?x=1");
+    assert_eq!(seen.host.as_deref(), Some("ingress"));
     assert!(!seen.has_authorization);
     assert!(!seen.has_x_auth);
+    assert_port_forward_http2(ingress_http_address, http_target.port()).await;
+    let h2 = seen_paths.recv().await.unwrap();
+    assert_eq!(h2.path, "/mcp?x=a%2Fb&x=2");
+    assert_eq!(h2.host.as_deref(), Some("public.test:8443"));
     assert_port_host_forward(ingress_http_address, http_target.port()).await;
     assert_eq!(seen_paths.recv().await.unwrap().path, "/api/host?x=1");
     assert_http_keepalive_reuse(
@@ -416,6 +421,26 @@ async fn assert_port_forward_http(ingress: std::net::SocketAddr, port: u16) {
     .await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.ends_with("pong"), "{response}");
+}
+
+async fn assert_port_forward_http2(ingress: std::net::SocketAddr, port: u16) {
+    let (mut client, connection) =
+        h2::client::handshake(TcpStream::connect(ingress).await.unwrap())
+            .await
+            .unwrap();
+    let connection = tokio::spawn(connection);
+    let request = http::Request::post(format!(
+        "http://public.test:8443/instance-a/{port}/mcp?x=a%2Fb&x=2"
+    ))
+    .body(())
+    .unwrap();
+    let (response, _) = client.send_request(request, true).unwrap();
+    let response = timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    connection.abort();
 }
 
 async fn assert_port_host_forward(ingress: std::net::SocketAddr, port: u16) {
@@ -726,9 +751,22 @@ async fn spawn_mock_http() -> (
                     let first_line = request.lines().next().unwrap_or_default();
                     let path = first_line.split_whitespace().nth(1).unwrap_or_default();
                     let lower = request.to_ascii_lowercase();
+                    let host = request.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("host")
+                            .then(|| value.trim().to_owned())
+                    });
+                    if host.is_none() && first_line.ends_with(" HTTP/1.1") {
+                        stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                        return;
+                    }
                     if paths_tx
                         .send(SeenRequest {
                             path: path.to_owned(),
+                            host,
                             has_authorization: lower.contains("\r\nauthorization:"),
                             has_x_auth: lower.contains("\r\nx-auth:"),
                         })
@@ -763,6 +801,7 @@ async fn spawn_mock_http() -> (
 
 #[derive(Debug)]
 struct SeenRequest {
+    host: Option<String>,
     path: String,
     has_authorization: bool,
     has_x_auth: bool,

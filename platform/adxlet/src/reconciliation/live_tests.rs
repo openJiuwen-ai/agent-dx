@@ -158,16 +158,16 @@ async fn compare(n: &Adxlet, records: &[EnvironmentRecord], version: u64) -> Rec
     .await
     .unwrap()
 }
-#[tokio::test]
-async fn unchanged_directory_skips_conversion_and_comparison_after_bounded_drain() {
-    let (n, _) = node();
-    let records: Vec<_> = (0..1000).map(|i| record(i, false)).collect();
+
+async fn drain_initial_authority(n: &Adxlet, records: &[EnvironmentRecord]) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let outcome = compare(&n, &records, 1).await;
+            let outcome = compare(n, records, 1).await;
             let state = n.live_reconciliation.lock().await;
             let drained = matches!(outcome, ReconciliationOutcome::Complete)
                 && state.pending.ids.is_empty()
+                && state.inventory.is_empty()
+                && !state.auditing
                 && state.received == state.applied;
             drop(state);
             if drained {
@@ -177,8 +177,15 @@ async fn unchanged_directory_skips_conversion_and_comparison_after_bounded_drain
         }
     })
     .await
-    .expect("initial authority work did not drain before steady measurement");
+    .expect("initial authority work did not drain");
     assert!(n.authority_tasks.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unchanged_directory_skips_conversion_and_comparison_after_bounded_drain() {
+    let (n, _) = node();
+    let records: Vec<_> = (0..1000).map(|i| record(i, false)).collect();
+    drain_initial_authority(&n, &records).await;
     let before = n.reconciliation_stats();
     for _ in 0..20 {
         compare(&n, &records, 1).await;
@@ -336,9 +343,7 @@ async fn full_audit_bounds_orphan_work_and_does_not_restart_member_cursor() {
     .await
     .unwrap();
     assert!(n.live_reconciliation.lock().await.audit_cursor > cursor);
-    for _ in 0..6 {
-        compare(&n, &records, 1).await;
-    }
+    drain_initial_authority(&n, &records).await;
     assert!(h.actual.lock().unwrap().is_empty());
     assert_eq!(n.environments.lock().unwrap().len(), 400);
     assert!(n.accepting_allocations());
