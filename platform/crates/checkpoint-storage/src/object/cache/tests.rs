@@ -225,11 +225,18 @@ async fn failed_removal_keeps_execution_pin_acquired_during_io() {
     store.committed(&artifact).await.unwrap();
     let id = &artifact.location;
     let op = store.operation(id).await;
-    let mut cache = store.cache.lock().await;
-    let entry = cache.entries.get_mut(id).unwrap();
-    let path = entry.path.clone();
-    // Force remove_dir_all to fail without changing the actual directory.
-    entry.path = path.join("memory");
+    // Hold invalidation behind eviction after the idle hash has detected damage.
+    std::fs::write(capture.join("memory"), b"junk").unwrap();
+    let invalidating = store.cache.lock().await.invalidating.clone();
+    store.verify_idle(vec![id.clone()]).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), invalidating.notified())
+        .await
+        .expect("idle verification did not detect corruption");
+    // Force ENOTDIR even as root, keeping the original directory for rollback.
+    let saved = root.path().join("saved");
+    std::fs::rename(&capture, &saved).unwrap();
+    std::fs::write(&capture, b"").unwrap();
+    let cache = store.cache.lock().await;
     // Queue protection on the FIFO mutex ahead of the rollback.
     let mut removal = Box::pin(Cache::remove(&store.cache, id));
     let mut protection = store.protect_execution(&artifact);
@@ -239,11 +246,23 @@ async fn failed_removal_keeps_execution_pin_acquired_during_io() {
     let (result, pin) = tokio::join!(removal, protection);
     assert!(result.is_err());
     let pin = pin.unwrap();
-    store.cache.lock().await.entries.get_mut(id).unwrap().path = path.clone();
+    std::fs::remove_file(&capture).unwrap();
+    std::fs::rename(saved, &capture).unwrap();
     drop(op);
+    verification_finished(&store).await;
     store.evict_unreferenced(0).await.unwrap();
-    assert!(path.join("memory").is_file());
+    assert_eq!(std::fs::read(capture.join("memory")).unwrap(), b"junk");
     drop(pin);
+    // A same-length corrupt copy must be replaced, even after the pin changed.
+    let restored = store.prepare_restore(&artifact).await.unwrap();
+    assert_eq!(std::fs::read(restored.join("memory")).unwrap(), b"data");
+    let checked = store.cache.lock().await.entries[id].path.clone();
+    drop(restored);
     store.evict_unreferenced(0).await.unwrap();
-    assert!(!path.exists());
+    assert!(!checked.exists());
+    // A late result for a removed copy must not invalidate its replacement.
+    let replacement = store.prepare_restore(&artifact).await.unwrap();
+    assert_eq!(&*replacement, &*checked);
+    Cache::invalidate(&store.cache, id, &checked).await.unwrap();
+    assert!(!store.cache.lock().await.entries[id].record.invalid);
 }

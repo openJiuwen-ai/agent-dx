@@ -55,6 +55,23 @@ type Flight = WeakShared<BoxFuture<'static, Result<Option<VerifiedTree>>>>;
 type FlightKey = (String, String, bool);
 type Flights = Mutex<BTreeMap<FlightKey, Flight>>;
 
+#[cfg(test)]
+type Pause = Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+>;
+
+#[cfg(test)]
+fn pause(hook: &Pause) {
+    let pending = hook.lock().unwrap().take();
+    if let Some((ready, resume)) = pending {
+        ready.send(()).unwrap();
+        resume.blocking_recv().unwrap();
+    }
+}
+
 pub struct History {
     pub(crate) root: PathBuf,
     current: String,
@@ -65,12 +82,9 @@ pub struct History {
     #[cfg(test)]
     operations: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    before_retire: Mutex<
-        Option<(
-            tokio::sync::oneshot::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-    >,
+    before_retire: Pause,
+    #[cfg(test)]
+    before_cleanup: Pause,
     cache: Cache,
     // A reusable local snapshot can outlive its creating controller.
     snapshots: Mutex<BTreeMap<String, Pin>>,
@@ -115,13 +129,6 @@ fn quarantine(root: &Path, cache: &Cache, victim: &str) -> Result<Option<PathBuf
         entries.remove(victim);
     }
     Ok(path)
-}
-
-fn retire(root: &Path, cache: &Cache, victim: &str) -> Result<()> {
-    if let Some(old) = quarantine(root, cache, victim)? {
-        fs::remove_dir_all(old).map_err(io)?;
-    }
-    Ok(())
 }
 
 fn file_id(info: &fs::Metadata) -> (u64, u64, i64, i64) {
@@ -205,6 +212,8 @@ impl History {
             operations: Default::default(),
             #[cfg(test)]
             before_retire: Default::default(),
+            #[cfg(test)]
+            before_cleanup: Default::default(),
             cache: inventory(root, digest)?,
             snapshots: Mutex::default(),
         })))
@@ -260,7 +269,7 @@ impl History {
     // Only after the complete controller and local snapshot inventory can we
     // retire old releases. New downloads are managed by the normal budget.
     pub(crate) fn inventory_ready(&self) {
-        let _maintenance = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+        let maintenance = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
         let mut victims = Vec::new();
         let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|id, entry| {
@@ -278,24 +287,42 @@ impl History {
                 || !entry.resident.idle()
         });
         drop(entries);
+        let mut retired = Vec::new();
         for id in victims {
-            if let Err(error) = retire(&self.root, &self.cache, &id) {
-                adx_observability::warn!(%error, %id, "cannot remove unused Execd tree");
+            match quarantine(&self.root, &self.cache, &id) {
+                Ok(path) => retired.extend(path),
+                Err(error) => {
+                    adx_observability::warn!(%error, %id, "cannot quarantine unused Execd tree")
+                }
             }
+        }
+        drop(maintenance);
+        if let Err(error) = self.cleanup(retired) {
+            adx_observability::warn!(%error, "cannot remove unused Execd tree");
         }
     }
 
-    // Reserve space and quarantine victims on a blocking thread. No filesystem
-    // operation runs under the shared metadata lock.
-    fn cache_install(&self, digest: &str, data: &[u8]) -> Result<VerifiedTree> {
-        let size = data.len() as u64;
+    // Only unique quarantine paths are removed, so a reinstall can proceed.
+    fn cleanup(&self, retired: Vec<PathBuf>) -> Result<()> {
+        let mut result = Ok(());
+        for old in retired {
+            #[cfg(test)]
+            pause(&self.before_cleanup);
+            if let Err(error) = fs::remove_dir_all(old) {
+                result = Err(io(error));
+            }
+        }
+        result
+    }
+
+    fn reserve(&self, digest: &str, size: u64, retired: &mut Vec<PathBuf>) -> Result<()> {
         let limit = self
             .cache_bytes
             .checked_sub(size)
             .ok_or_else(|| Error::Invalid("Execd artifact exceeds cache budget".into()))?;
         // Like Checkpoint trim, finish accounting for a victim before another
         // reservation can charge its bytes again. Downloads and writes overlap.
-        let maintenance = self.maintenance.lock().map_err(io)?;
+        let _maintenance = self.maintenance.lock().map_err(io)?;
         loop {
             let victim = {
                 let mut entries = self.cache.lock().map_err(io)?;
@@ -310,21 +337,25 @@ impl History {
                     }))?;
                 let Some((id, _)) = candidate else {
                     entries.entry(digest.into()).or_default().resident.bytes = size;
-                    break;
+                    return Ok(());
                 };
                 let key = id.to_owned();
                 entries.get_mut(&key).ok_or_else(invalid)?.evicting = Some(Arc::default());
                 key
             };
             #[cfg(test)]
-            if let Some((ready, resume)) = self.before_retire.lock().unwrap().take() {
-                ready.send(()).unwrap();
-                resume.blocking_recv().unwrap();
-            }
-            retire(&self.root, &self.cache, &victim)?;
+            pause(&self.before_retire);
+            retired.extend(quarantine(&self.root, &self.cache, &victim)?);
         }
-        drop(maintenance);
-        let result = install(&self.root, digest, data);
+    }
+
+    fn cache_install(&self, digest: &str, data: &[u8]) -> Result<VerifiedTree> {
+        let mut retired = Vec::new();
+        let reservation = self.reserve(digest, data.len() as u64, &mut retired);
+        // Even a failed reservation may have already quarantined some victims.
+        let cleanup = self.cleanup(retired);
+        reservation?;
+        let result = cleanup.and_then(|()| install(&self.root, digest, data));
         if result.is_err() {
             // The rename may already have committed before a directory sync failed.
             let tree = self.root.join("execd").join(digest);
@@ -729,7 +760,13 @@ mod tests {
         let third = fs::read(root.join("C.elf")).unwrap();
         let capacity = size + third.len() as u64;
         let retry_node = History::open(&b, capacity).unwrap().unwrap();
-        let victim = "e".repeat(64);
+        let victim = other.execd_digest().unwrap().to_owned();
+        store
+            .execd_store()
+            .unwrap()
+            .create(&victim, third)
+            .await
+            .unwrap();
         fs::create_dir(retry_node.root.join("execd").join(&victim)).unwrap();
         retry_node.cache.lock().unwrap().insert(
             victim.clone(),
@@ -766,19 +803,36 @@ mod tests {
             .await
             .unwrap()
             .is_some());
-        let concurrent = retry_node.clone();
-        let (entered, waiting) = tokio::sync::oneshot::channel();
-        let installer = tokio::task::spawn_blocking(move || {
-            entered
-                .send(concurrent.maintenance.try_lock().is_err())
-                .unwrap();
-            concurrent.cache_install(other.execd_digest().unwrap(), &third)
-        });
-        assert!(waiting.await.unwrap());
+        assert!(retry_node.maintenance.try_lock().is_err());
+        let (renamed, cleaning) = tokio::sync::oneshot::channel();
+        let (finish, blocked) = tokio::sync::oneshot::channel();
+        *retry_node.before_cleanup.lock().unwrap() = Some((renamed, blocked));
         resume.send(()).unwrap();
-        installer.await.unwrap().unwrap();
+        let deadline = std::time::Duration::from_secs(10);
+        tokio::time::timeout(deadline, cleaning)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            retry_node.cache.lock().unwrap()[digest].resident.bytes,
+            size
+        );
+        // C has an archive. It must finish reinstalling and free the second slot
+        // for B while A is still cleaning up the old C directory.
+        let progress = tokio::time::timeout(deadline, async {
+            assert!(waiting_victim.await.unwrap().is_some());
+            assert_eq!(retry_node.slots.available_permits(), 1);
+            assert!(retry_node
+                .prepare(&store, &b, true)
+                .await
+                .unwrap()
+                .is_some());
+        })
+        .await;
+        finish.send(()).unwrap();
         retry.await.unwrap();
-        assert!(waiting_victim.await.is_err()); // No archive for the synthetic victim.
+        progress.expect("slow cleanup blocked unrelated restores");
+        assert_eq!(recovery::verify_execd(&retiring).unwrap(), victim);
         assert_eq!(retry_node.slots.available_permits(), 2);
         assert_eq!(
             retry_node.cache.lock().unwrap()[digest].resident.bytes,

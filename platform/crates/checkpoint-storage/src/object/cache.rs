@@ -26,7 +26,9 @@ pub(super) struct CacheRecord {
     pub(super) used: u64,
 }
 pub(crate) struct CacheEntry {
-    pub(crate) path: PathBuf,
+    // Each materialization gets a fresh allocation, even at the same pathname.
+    // Unlike execution pins, this identity survives a failed eviction unchanged.
+    pub(crate) path: Arc<Path>,
     resident: Resident,
     pub(super) record: CacheRecord,
     index: PathBuf,
@@ -40,6 +42,8 @@ pub(crate) struct Cache {
     recovering: bool,
     maintenance: Arc<Mutex<()>>,
     verification: Arc<Mutex<()>>,
+    #[cfg(test)]
+    invalidating: Arc<tokio::sync::Notify>,
     garbage: BTreeSet<String>,
     cleanup: BTreeSet<PathBuf>,
     unverified: BTreeSet<String>,
@@ -79,7 +83,7 @@ impl Cache {
             cache.entries.insert(
                 id.to_owned(),
                 CacheEntry {
-                    path: directory,
+                    path: directory.into(),
                     resident: Resident::new(disk_bytes),
                     record,
                     index: path,
@@ -171,14 +175,14 @@ impl Cache {
         }
         Ok(true)
     }
-    async fn invalidate(cache: &Arc<Mutex<Self>>, id: &str, checked: &Weak<()>) -> Result<()> {
+    async fn invalidate(cache: &Arc<Mutex<Self>>, id: &str, checked: &Arc<Path>) -> Result<()> {
         let _operation = Self::operation(cache, id).await;
         let marked = {
             let mut cache = cache.lock().await;
             cache
                 .entries
                 .get_mut(id)
-                .filter(|entry| Weak::ptr_eq(checked, &Arc::downgrade(&entry.resident.pin)))
+                .filter(|entry| Arc::ptr_eq(checked, &entry.path))
                 .map(|entry| {
                     entry.record.invalid = true;
                     (entry.index.clone(), entry.record.clone())
@@ -341,7 +345,7 @@ impl ObjectCheckpointStore {
         }
     }
     fn files(&self, entry: &CacheEntry) -> RestoreAccess {
-        RestoreAccess::pinned(entry.path.clone(), self.lease(entry.resident.pin()))
+        RestoreAccess::pinned(entry.path.to_path_buf(), self.lease(entry.resident.pin()))
     }
     pub(super) async fn insert(
         &self,
@@ -359,7 +363,7 @@ impl ObjectCheckpointStore {
         let disk_bytes = disk_bytes.saturating_add(allocated(&index).unwrap_or(0));
         let mut cache = self.cache.lock().await;
         let entry = CacheEntry {
-            path,
+            path: path.into(),
             record,
             index,
             resident: Resident {
@@ -641,7 +645,9 @@ impl ObjectCheckpointStore {
                         Ok(Some(false)) => {
                             adx_observability::warn!(checkpoint_id=%id, "idle checkpoint cache failed validation");
                             if let Some(cache) = cache.upgrade() {
-                                if let Err(error) = Cache::invalidate(&cache, &id, &pin).await {
+                                #[cfg(test)]
+                                cache.lock().await.invalidating.notify_one();
+                                if let Err(error) = Cache::invalidate(&cache, &id, &path).await {
                                     adx_observability::warn!(checkpoint_id=%id, %error, "checkpoint cache invalidation unavailable");
                                     return;
                                 }
