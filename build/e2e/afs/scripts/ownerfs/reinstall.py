@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 LOGGER = logging.getLogger(__name__)
 MAX_HOME_PLACEMENT_ATTEMPTS = 16
@@ -29,6 +30,19 @@ def read_config(path):
             raise ValueError(f"{phase} requires a full commit and an absolute guest package path")
         if not re.fullmatch("[0-9a-f]{64}", spec["manifest_sha256"]) or "-linux-" not in spec["target"]:
             raise ValueError(f"{phase} requires a frozen manifest SHA-256 and a Linux target")
+        spec.setdefault("api", config.get("api", "http://127.0.0.1:18889"))
+        endpoint = urlsplit(spec["api"])
+        tls = spec.get("api_tls")
+        if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
+            raise ValueError(f"{phase}.api must be an HTTP or HTTPS URL")
+        if endpoint.scheme == "https":
+            if not isinstance(tls, dict) or not all(
+                isinstance(tls.get(key), str) and Path(tls[key]).is_absolute()
+                for key in ("cafile", "certfile", "keyfile")
+            ):
+                raise ValueError(f"{phase}.api_tls requires absolute cafile, certfile and keyfile paths")
+        elif tls is not None:
+            raise ValueError(f"{phase}.api_tls requires an HTTPS endpoint")
     if config["old"]["target"] != config["new"]["target"]:
         raise ValueError("old and new packages must have the same Linux target")
     storage = config["storage"]
@@ -44,6 +58,7 @@ def read_config(path):
 class Reinstall:
     def __init__(self, config_path, output):
         self.config = read_config(config_path)
+        self.version = self.config["old"]
         self.cwd = config_path.resolve().parent
         self.output = output
         self.worker = Path(__file__).with_name("reinstall_probe.py").read_bytes()
@@ -85,7 +100,7 @@ class Reinstall:
 
     def probe(self, phase, role, action, **values):
         params = dict(values, owner=self.owner, role=role, storage=self.config["storage"],
-                      api=self.config.get("api", "http://127.0.0.1:18889"))
+                      api=self.version["api"], api_tls=self.version.get("api_tls"))
         encoded = base64.urlsafe_b64encode(json.dumps(params).encode()).decode()
         command = list(self.config["roles"][role])
         if action == "negative":
@@ -133,6 +148,7 @@ class Reinstall:
                 if name == "uninstall":
                     for role in ("A", "B"):
                         self.probe(name, role, "uninstalled", services=old[role]["services"])
+            self.version = self.config["new"]
             new = self.identities("new")
             for role in ("A", "B"):
                 if new[role]["node_id"] != old[role]["node_id"]:

@@ -368,13 +368,15 @@ fn resolver_with(
     endpoints: Vec<String>,
 ) -> WorkspaceAffinityResolver {
     adx_transport::install_crypto_provider();
-    WorkspaceAffinityResolver::new(WorkspaceAffinity {
+    let mut config = api_config(None);
+    config.workspace_affinity = Some(WorkspaceAffinity {
         enabled: true,
         root: ROOT.into(),
         endpoints,
         timeout_seconds: 2,
         on_error,
-    })
+    });
+    WorkspaceAffinityResolver::from_config(&config).unwrap()
 }
 
 fn response(status: &str, body: &str) -> Vec<u8> {
@@ -406,7 +408,7 @@ fn unreachable() -> String {
     format!("http://{address}")
 }
 
-fn create_service(affinity: Option<Value>) -> std::sync::Arc<EnvironmentService> {
+fn api_config(affinity: Option<Value>) -> adx_apiserver::config::Config {
     adx_transport::install_crypto_provider();
     let mut settings = json!({
         "listen": "127.0.0.1:0",
@@ -421,8 +423,11 @@ fn create_service(affinity: Option<Value>) -> std::sync::Arc<EnvironmentService>
     if let Some(affinity) = affinity {
         settings["workspace_affinity"] = affinity;
     }
-    let config = serde_json::from_value(settings).unwrap();
-    EnvironmentService::new(Clients::new(config).unwrap())
+    serde_json::from_value(settings).unwrap()
+}
+
+fn create_service(affinity: Option<Value>) -> std::sync::Arc<EnvironmentService> {
+    EnvironmentService::new(Clients::new(api_config(affinity)).unwrap())
 }
 
 fn caller() -> pb::CallerContext {
