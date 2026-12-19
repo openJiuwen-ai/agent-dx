@@ -1,6 +1,9 @@
 //! Atomic ownership transfer after the source execution has been invalidated.
 use super::*;
-use adx_core::checkpoint::{immutable_oci_rootfs, RECOVERY_OCI_NODE, RECOVERY_OCI_ROOTFS};
+use adx_core::checkpoint::{
+    immutable_oci_rootfs, RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256, RECOVERY_OCI_NODE,
+    RECOVERY_OCI_ROOTFS,
+};
 use std::borrow::Cow;
 
 /// Operator-audited capture facts for one immutable shared artifact.
@@ -56,35 +59,35 @@ pub(crate) fn recovery_profile_requirements(
     runtime_class: &str,
     profile: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
-    let keys = [
-        format!("ADX_RECOVERY_RUNTIME_{runtime_class}"),
-        "ADX_RECOVERY_ROOTFS_SHA256".to_string(),
-        "ADX_RECOVERY_ROOTFS_PATH".to_string(),
-    ];
-    let mut required = BTreeMap::new();
-    for key in keys {
-        let value = profile
-            .get(&key)
-            .filter(|value| !value.is_empty())
+    measured_requirements(runtime_class, profile, true)
+}
+
+fn measured_requirements(
+    runtime_class: &str,
+    profile: &BTreeMap<String, String>,
+    include_root: bool,
+) -> Result<BTreeMap<String, String>> {
+    let fingerprint = |key: &str| {
+        profile
+            .get(key)
+            .filter(|v| adx_core::checkpoint::is_sha256(v))
+            .cloned()
             .ok_or_else(|| {
-                Error::Invalid("checkpoint recovery compatibility evidence is missing".into())
-            })?;
-        if key != "ADX_RECOVERY_ROOTFS_PATH"
-            && (value.len() != 64
-                || !value
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        {
-            return Err(Error::Invalid(
-                "invalid checkpoint recovery fingerprint".into(),
-            ));
-        }
-        required.insert(key, value.clone());
-    }
-    if !std::path::Path::new(&required["ADX_RECOVERY_ROOTFS_PATH"]).is_absolute() {
-        return Err(Error::Invalid(
-            "invalid checkpoint recovery rootfs path".into(),
-        ));
+                Error::Invalid(format!("missing or invalid checkpoint fingerprint: {key}"))
+            })
+    };
+    let runtime = format!("ADX_RECOVERY_RUNTIME_{runtime_class}");
+    let mut required = BTreeMap::from([(runtime.clone(), fingerprint(&runtime)?)]);
+    if include_root {
+        let path = profile
+            .get("ADX_RECOVERY_ROOTFS_PATH")
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .ok_or_else(|| Error::Invalid("invalid checkpoint recovery rootfs path".into()))?;
+        required.insert("ADX_RECOVERY_ROOTFS_PATH".into(), path.clone());
+        required.insert(
+            "ADX_RECOVERY_ROOTFS_SHA256".into(),
+            fingerprint("ADX_RECOVERY_ROOTFS_SHA256")?,
+        );
     }
     Ok(required)
 }
@@ -92,24 +95,41 @@ pub(crate) fn recovery_profile_requirements(
 pub(crate) fn checkpoint_requirements(
     spec: &EnvironmentSpec,
     profile: &BTreeMap<String, String>,
+    before_pause: bool,
 ) -> Result<BTreeMap<String, String>> {
-    let mut required = recovery_profile_requirements(&spec.runtime_class, profile)?;
-    let path = &required["ADX_RECOVERY_ROOTFS_PATH"];
-    if spec.runtime_profile.as_ref().is_some_and(|runtime| {
-        runtime.rootfs.runtime_class != spec.runtime_class
-            || runtime.rootfs.r#type != "local"
-            || runtime.rootfs.path != *path
-            || runtime.bootstrap.r#type != "erofs"
-            || runtime.bootstrap.root != *path
-    }) {
-        return Err(Error::Invalid(
-            "checkpoint recovery requires a verified execution rootfs".into(),
-        ));
+    let invalid =
+        || Error::Invalid("checkpoint recovery requires a verified execution rootfs".into());
+    if let Some(runtime) = &spec.runtime_profile {
+        runtime.validate()?;
+        if runtime.rootfs.runtime_class != spec.runtime_class || runtime.rootfs.r#type != "local" {
+            return Err(invalid());
+        }
     }
-    if !spec.image.is_empty() || spec.execution.rootfs.is_some() {
-        let image = immutable_oci_rootfs(spec).ok_or_else(|| {
-            Error::Invalid("checkpoint recovery requires a verified execution rootfs".into())
-        })?;
+    let bind = spec.execd_bind();
+    let include_root = bind.is_none() || !spec.custom_rootfs();
+    let mut required = measured_requirements(&spec.runtime_class, profile, include_root)?;
+    if include_root
+        && spec
+            .runtime_profile
+            .as_ref()
+            .is_some_and(|p| p.rootfs.path != required["ADX_RECOVERY_ROOTFS_PATH"])
+    {
+        return Err(invalid());
+    }
+    if let Some(bind) = bind {
+        // A restored instance can run A on a B node. Before Pause only,
+        // use the actual binding if this source can archive it.
+        if !(bind.matches_execd(profile) || before_pause && bind.history_compatible(profile)) {
+            return Err(invalid());
+        }
+        required.insert(RECOVERY_EXECD_BIND.into(), bind.root.clone());
+        required.insert(
+            RECOVERY_EXECD_SHA256.into(),
+            bind.execd_digest().ok_or_else(invalid)?.into(),
+        );
+    }
+    if spec.custom_rootfs() {
+        let image = immutable_oci_rootfs(spec).ok_or_else(invalid)?;
         if profile.get(RECOVERY_OCI_ROOTFS).map(String::as_str) != Some(image) {
             return Err(Error::Invalid(
                 "checkpoint OCI rootfs evidence does not match the execution image".into(),
@@ -125,8 +145,18 @@ pub(crate) fn validate_checkpoint_target(
     checkpoint: &adx_core::RestorePoint,
     target: &StoredNode,
 ) -> Result<()> {
-    let required = checkpoint_requirements(spec, &checkpoint.recovery_profile)?;
-    if checkpoint.artifact.storage == "local"
+    let mut required = checkpoint_requirements(spec, &checkpoint.recovery_profile, false)?;
+    if spec.execd_bind().is_some_and(|bind| {
+        bind.history_compatible(&checkpoint.recovery_profile)
+            && bind.history_compatible(&target.node.labels)
+    }) {
+        required.remove(RECOVERY_EXECD_BIND);
+        required.remove(RECOVERY_EXECD_SHA256);
+    }
+    if (spec.runtime_class == "runsc"
+        && spec.execd_bind().is_none()
+        && target.node.labels.contains_key(RECOVERY_EXECD_BIND))
+        || checkpoint.artifact.storage == "local"
         || checkpoint.artifact.scope.is_empty()
         || target.checkpoint_gc_fenced
         || !target
@@ -215,7 +245,9 @@ impl Session {
         point: &'a adx_core::RestorePoint,
     ) -> Cow<'a, adx_core::RestorePoint> {
         let artifact = &point.artifact;
-        if !artifact.scope.is_empty() && !point.recovery_profile.is_empty() {
+        if spec.execd_bind().is_some()
+            || (!artifact.scope.is_empty() && !point.recovery_profile.is_empty())
+        {
             return Cow::Borrowed(point);
         }
         let Some(proof) = self

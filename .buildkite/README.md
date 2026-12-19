@@ -42,9 +42,10 @@ Set these variables on a Buildkite build or in that pipeline's environment setti
 Both architecture Execd components use the checksum-pinned openEuler 24.03 LTS
 base in `third_party/runtime-rootfs/source.json`. The builder downloads its base
 filesystem archive from OBS, or reads `ADX_RUNTIME_ROOTFS_ARCHIVE` for an offline
-copy with the same checksum. The generated rootfs provenance is embedded in the Execd component manifest,
-keeping its existing payload file set. Unified packaging restores
-`adx-runtime-rootfs.json` and verifies its bindings to Execd and EROFS. Deployment uses
+copy with the same checksum. The component records the RootFS provenance.
+Unified packaging verifies the base and RootFS digests in `adx-runtime-rootfs.json`.
+The release ships Execd separately with a static init and an independent
+`adx-bootstrap.img` for backends that require an EROFS drive. Deployment uses
 the packaged Local rootfs and does not pull the openEuler image.
 
 Both architecture Execd components include the pinned upstream envd in
@@ -74,9 +75,9 @@ On the default bucket, the first AMD64 lookup with no record tries the pinned
 `4104c42e7783` archive. It predates reuse fingerprints, so the build creates a
 fresh image. Unavailable or incompatible candidates also trigger a fresh build.
 Downloading a previous archive has a separate two-minute total budget.
-The Execd build verifies the archive, the binaries inside the disk and their
-executable permissions, then copies the image byte-for-byte when Execd, envd,
-base filesystem and recipe match.
+The Execd build verifies the archive, the embedded envd and its permissions.
+It reuses the root filesystem when the layout, envd, base and recipe match.
+An Execd-only change does not invalidate the root filesystem.
 Both release archives are packaged and verified against the current ADX commit.
 Set `ADX_ROOTFS_REUSE_URL_AMD64` and `ADX_ROOTFS_REUSE_SHA256_AMD64` together to
 override the automatic lookup, or use the corresponding `_ARM64` variables.
@@ -240,7 +241,7 @@ the index then links to the Buildkite artifact list.
 The base pipeline retains all these downloadable outputs:
 
 - `adx-release.tar.gz`: installable package, including the tested SDK wheel.
-- `adx-execd.tar.gz`: independent Execd binary, runtime EROFS filesystem and component manifest; a separate SHA256 file is provided.
+- `adx-execd.tar.gz`: Execd, static init, runtime RootFS, bootstrap drive and component manifest; a separate SHA256 file is provided.
 - `backend.tar.gz`: pinned sandboxd/runc dependency bundle, distinct from Execd.
 - `sdk/`: Environment SDK wheel, sdist, candidate and test evidence.
 - `admin/`: adxadmin wheel, sdist, candidate and install evidence.

@@ -37,20 +37,21 @@ class ComponentManifestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 component.create_manifest("gateway", root, "a" * 40, "x86_64-unknown-linux-gnu")
 
-    def test_rootfs_provenance_preserves_the_existing_execd_archive_file_set(self):
+    def test_rootfs_provenance_is_independent_of_execd(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             directory = self.write_component(root, "execd")
             for name in component.OPTIONAL_FILE_SETS["execd"]:
                 (directory / name).write_text(name)
             target = "x86_64-unknown-linux-gnu"
-            metadata = {"target": target, "execd_sha256": component.sha256(directory / "adx-execd"),
+            metadata = {"target": target, "layout": "split-v1",
                         "rootfs_sha256": component.sha256(directory / "adx-runtime-rootfs.img")}
             source = root / "rootfs.json"
             source.write_text(json.dumps(metadata))
             manifest = component.create_manifest("execd", directory, "a" * 40, target, source)
             self.assertEqual(set(manifest["files"]),
-                             {"adx-execd", "adx-runtime-rootfs.img", "envd-manifest.json", "envd-LICENSE"})
+                             {"adx-execd", "adx-init", "adx-bootstrap.img", "adx-runtime-rootfs.img",
+                              "envd-manifest.json", "envd-LICENSE"})
             output = root / "restored.json"
             component.write_rootfs_metadata(directory, output)
             self.assertEqual(json.loads(output.read_text()), metadata)

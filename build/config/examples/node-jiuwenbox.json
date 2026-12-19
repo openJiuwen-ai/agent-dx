@@ -61,8 +61,8 @@
       "readonly": false
     },
     "bootstrap": {
-      "type": "erofs",
-      "root": "/opt/adx/current/runtime/adx-runtime-rootfs.img",
+      "type": "bind",
+      "root": "/opt/adx/runtime/execd/0000000000000000000000000000000000000000000000000000000000000000",
       "target": "/__adx",
       "entrypoint": [
         "/__adx/usr/local/bin/adx-execd"
@@ -77,14 +77,6 @@
     "socket": "/run/jiuwenbox/jiuwenbox.sock",
     "conch_socket": "/var/run/conch/conchd.sock",
     "state_dir": "/opt/adx/data/jiuwenbox",
-    "bootstrap": {
-      "image": "/opt/adx/current/runtime/adx-runtime-rootfs.img",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "target": "/__adx",
-      "command": [
-        "/__adx/usr/local/bin/adx-execd"
-      ]
-    },
     "classes": {
       "supervisor": {
         "images": {

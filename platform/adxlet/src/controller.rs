@@ -1,5 +1,6 @@
-use super::{Durability, OperationResult, Services};
+use super::{execd_history::History, Durability, OperationResult, Services};
 use adx_core::{
+    checkpoint::RECOVERY_EXECD_HISTORY, lifecycle::CheckpointStorage, runtime_profile::Bootstrap,
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Event, LifecycleKind,
     Result,
 };
@@ -529,6 +530,11 @@ fn spawn_controller(
     let cleanup_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metrics_registration = services.metrics.register(&record.spec.id);
     let mut controller = Controller {
+        execd_pin: services
+            .runtime
+            .execd_history()
+            .zip(record.spec.execd_bind())
+            .and_then(|(history, bind)| history.pin(bind)),
         submissions: submissions.clone(),
         run_timer: None,
         timer_sequence: 0,
@@ -1190,6 +1196,7 @@ struct ExecutionReference {
 }
 
 struct Controller {
+    execd_pin: Option<crate::execd_history::Pin>,
     submissions: Arc<Submissions>,
     run_timer: Option<run_timer::RunTimer>,
     timer_sequence: u64,
@@ -1227,11 +1234,101 @@ struct Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
+        // A controller can disappear before a fenced execution is known to
+        // have stopped. Keep that tree out of this session's eviction set.
+        if self.held && self.execd_pin.is_some() {
+            if let Some((history, bind)) = self.execd_history() {
+                let _ = history.retain_uncertain(bind);
+            }
+        }
         self.services.metrics.unregister(&self.metrics_registration);
     }
 }
 
 impl Controller {
+    fn execd_history(&self) -> Option<(&Arc<History>, &Bootstrap)> {
+        self.services
+            .runtime
+            .execd_history()
+            .zip(self.record.spec.execd_bind())
+    }
+
+    async fn recovery_profile(
+        &self,
+        tree: Option<crate::execd_history::VerifiedTree>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let runtime = self.services.runtime.clone();
+        let spec = self.record.spec.clone();
+        tokio::task::spawn_blocking(move || runtime.recovery_profile(&spec, tree.as_ref()))
+            .await
+            .map_err(|e| Error::Unavailable(format!("measure checkpoint dependencies: {e}")))?
+    }
+
+    async fn capture_profile(
+        &self,
+        policy: CheckpointStorage,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
+        let store = &checkpoint.store;
+        store.validate_policy(policy)?;
+        let Some((history, bind)) = self
+            .execd_history()
+            .filter(|_| policy != CheckpointStorage::Local && store.storage_alias() != "local")
+        else {
+            return self.recovery_profile(None).await;
+        };
+        let tree = history.prepare(store, bind, false).await?;
+        let mut profile = self.recovery_profile(tree).await?;
+        profile.insert(
+            RECOVERY_EXECD_HISTORY.into(),
+            history.root.display().to_string(),
+        );
+        Ok(profile)
+    }
+
+    async fn verify_restore(&self, cp: &adx_core::RestorePoint) -> Result<()> {
+        let bind = self.record.spec.execd_bind();
+        let incompatible =
+            || Error::Invalid("checkpoint recovery profile is unavailable or incompatible".into());
+        if cp.recovery_profile.is_empty() {
+            let transferred = cp.origin.as_ref().is_some_and(|origin| {
+                origin.environment_id == self.record.spec.id
+                    && origin.ownership_generation != self.record.assignment.generation
+            });
+            return if !transferred && bind.is_none() {
+                Ok(())
+            } else {
+                Err(incompatible())
+            };
+        }
+        let expected = &cp.recovery_profile;
+        // Check identity before fetching a shared archive. All other restores
+        // use the driver's normal measurement and retry semantics.
+        let archived = bind.filter(|b| b.history_compatible(expected));
+        let mut tree = None;
+        if let (Some(history), Some(bind)) = (self.services.runtime.execd_history(), archived) {
+            if !bind.matches_execd(expected) {
+                return Err(Error::Invalid("Execd capture identity mismatch".into()));
+            }
+            tree = Some(
+                history
+                    .prepare_restore(&self.services, bind, &cp.artifact)
+                    .await?,
+            );
+        }
+        let mut measured = self.recovery_profile(tree).await?;
+        if archived.is_some() {
+            measured.insert(
+                RECOVERY_EXECD_HISTORY.into(),
+                expected[RECOVERY_EXECD_HISTORY].clone(),
+            );
+        }
+        if &measured != expected {
+            return Err(incompatible());
+        }
+        Ok(())
+    }
+
     fn publish_view(&self) {
         let eligible = self.record.state == EnvironmentState::Running
             && !self.retired
@@ -1848,13 +1945,16 @@ impl Controller {
                                 .as_ref()
                                 .ok_or(Error::Conflict)?
                                 .store;
+                            let verify_started = Instant::now();
+                            self.verify_restore(&cp).await?;
+                            let verify_restore_ms = verify_started.elapsed().as_secs_f64() * 1_000.0;
                             let artifact_started = Instant::now();
                             let path = store.prepare_restore(&cp.artifact).await?;
                             adx_observability::info!(
                                 event = "environment_restore_artifact",
                                 environment_id = %self.record.spec.id, runtime_id = %self.record.runtime.id,
                                 snapshot_id = %cp.id, storage = %cp.artifact.storage,
-                                artifact_ms = artifact_started.elapsed().as_secs_f64() * 1_000.0,
+                                verify_restore_ms, artifact_ms = artifact_started.elapsed().as_secs_f64() * 1_000.0,
                                 "checkpoint artifact ready for restore"
                             );
                             // Retain through the RPC, including ambiguous failure.
@@ -1888,6 +1988,13 @@ impl Controller {
                                 self.recovery_files = None;
                             }
                             result
+                        } else if restart && self.execd_pin.is_some() {
+                            let (history, bind) = self.execd_history().ok_or(Error::Conflict)?;
+                            let tree = history.prepare_restart(&self.services, bind).await?;
+                            self.services.runtime.restart_with_execd(
+                                &execution, &self.record, &tree,
+                                tokio::time::Instant::now() + initialization_timeout,
+                            ).await
                         } else {
                             self.services
                                 .runtime

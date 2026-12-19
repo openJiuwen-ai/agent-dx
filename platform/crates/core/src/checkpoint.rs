@@ -7,14 +7,60 @@ pub const RECOVERY_OCI_ROOTFS: &str = "ADX_RECOVERY_OCI_ROOTFS";
 /// Node advertises support for verifying OCI rootfs evidence before restoring.
 pub const RECOVERY_OCI_NODE: &str = "ADX_RECOVERY_OCI";
 
+/// Node label: supported history root. Checkpoint: archive confirmed for this
+/// root in the artifact's shared storage scope.
+pub const RECOVERY_EXECD_HISTORY: &str = "ADX_RECOVERY_EXECD_HISTORY";
+
+/// Verified host tree for the fixed read-only bind at /__adx.
+pub const RECOVERY_EXECD_BIND: &str = "ADX_RECOVERY_EXECD_BIND";
+/// Digest of the measured executable inside that tree.
+pub const RECOVERY_EXECD_SHA256: &str = "ADX_RECOVERY_EXECD_SHA256";
+
+/// A node advertising history must fit any single supported Execd archive.
+pub const MAX_EXECD_BYTES: usize = 128 * 1024 * 1024;
+
+pub fn validate_execd_cache_bytes(bytes: u64) -> crate::Result<()> {
+    if bytes != 0 && bytes < MAX_EXECD_BYTES as u64 {
+        return Err(crate::Error::Invalid(format!(
+            "execd_cache_bytes must be 0 or at least {MAX_EXECD_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+/// Check the ELF architecture before installing or measuring checkpoint dependencies.
+pub fn verify_elf(header: &[u8], arch: &str) -> crate::Result<()> {
+    let machine = match arch {
+        "x86_64" => 62,
+        "aarch64" => 183,
+        _ => {
+            return Err(crate::Error::Invalid(
+                "unsupported checkpoint runtime architecture".into(),
+            ))
+        }
+    };
+    if header.len() < 20
+        || &header[..6] != b"\x7fELF\x02\x01"
+        || u16::from_le_bytes([header[18], header[19]]) != machine
+    {
+        return Err(crate::Error::Invalid(
+            "checkpoint runtime ELF architecture mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Canonical lower-case SHA-256 without a scheme prefix.
+pub fn is_sha256(hex: &str) -> bool {
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Validate the SHA-256 digest spelling used in immutable OCI references.
 pub fn is_oci_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    value.strip_prefix("sha256:").is_some_and(is_sha256)
 }
 
 /// Effective OCI image supplied to the runtime, if content-addressed.

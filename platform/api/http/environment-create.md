@@ -1,6 +1,11 @@
 # Environment create ownership
 
 Omit the image and rootfs source to use the deployment-owned default rootfs.
+The runsc bind profile reserves `/__adx` and `/__adx_init` for read-only
+Execd and init mounts on default and custom roots. It rejects overlapping
+mounts and managed runtime profiles. Custom roots requiring additional
+guest services use the separate EROFS bootstrap. New creates use the deployed Execd.
+Authorized restores use the captured version.
 On sandboxd, an explicitly selected rootfs skips the built-in profile's
 `PATH`. An explicit `env.PATH` sets the request value, subject to a node
 override. For an OCI image with no request or node override, sandboxd uses

@@ -62,6 +62,9 @@ class JiuwenboxSafetyTests(unittest.TestCase):
             acceptance.root = Path(directory)
             acceptance.drivers = []
             acceptance.driver_configs = {}
+            acceptance.backends = ["conch"]
+            acceptance.package = acceptance.root / "package"
+            acceptance.sha = "a" * 64
             opened = []
 
             async def ready():

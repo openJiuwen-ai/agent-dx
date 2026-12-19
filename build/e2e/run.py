@@ -51,6 +51,7 @@ OPTIONAL_CASES = (
     'apiserver-restart',
     'ingress-restart',
     'runtime-affinity',
+    'execd-bind',
     'idle-active',
     'relay-standalone',
     'runtime-exit',
@@ -104,6 +105,9 @@ def selected_checks(profile, case=None):
     return (case,)
 
 
+RUNSC_NODES = {'execd-bind': 'node1', 'runtime-affinity': 'node2'}
+
+
 def setup_environment(selected_case):
     if selected_case == 'ingress-restart':
         return ('ADX_E2E_INGRESS_MODE=standalone',)
@@ -111,8 +115,8 @@ def setup_environment(selected_case):
         return ('ADX_E2E_RELAY_MODE=standalone',)
     if selected_case in ('sqlite-fallback', 'sqlite-node-restart'):
         return ('ADX_E2E_SQLITE_FALLBACK=1',)
-    if selected_case == 'runtime-affinity':
-        return ('ADX_E2E_RUNSC_NODE=node2',)
+    if selected_case in RUNSC_NODES:
+        return ('ADX_E2E_RUNSC_NODE=' + RUNSC_NODES[selected_case],)
     if selected_case == 'command-registry-capacity':
         return ('ADX_E2E_COMMAND_REGISTRY_MAX_RECORDS=1',)
     if selected_case == 'command-expiry':
@@ -406,6 +410,10 @@ class Run:
                 '-v',
                 f'{self.output}:/evidence',
             ]
+            # sandboxd stages a private overlay for runsc. Docker's writable
+            # layer cannot be used as its upper/work filesystem on all hosts.
+            if RUNSC_NODES.get(self.selected_case) == node:
+                args += ['--tmpfs', '/tmp/adx-e2e/sandboxd/root:size=512m']
             args += ['-v', f'{bundle / "execd.tar"}:/execd.tar:ro']
             if 'workload_probes_archive_sha256' in m:
                 args += ['-v', f'{bundle / "workload-probes.tar"}:/workload-probes.tar:ro']
@@ -500,6 +508,7 @@ class Run:
                 'data-plane',
                 ('Exercise resource discovery, reattach, commands, files, PTY, forwarded ports and reverse tunnel'),
             ),
+            ('execd-bind', 'Verify runsc default and custom roots, read-only Execd and checkpoint restore'),
             ('lifecycle', 'Exercise detached reattach/delete and idle-timeout reclamation'),
         ):
             if scenario in selected:

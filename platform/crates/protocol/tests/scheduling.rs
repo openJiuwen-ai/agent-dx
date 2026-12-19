@@ -94,6 +94,7 @@ fn protobuf_round_trip_preserves_every_placement_constraint_and_card_identity() 
             disk_bytes: 0,
         },
         scheduling: SchedulingPolicy {
+            recovering: false,
             placement_groups: vec![PlacementGroup {
                 target: PlacementTarget::Environment,
                 terms: vec![WeightedSelector {

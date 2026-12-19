@@ -8,6 +8,7 @@ pub mod admin;
 pub mod checkpoint;
 pub mod control_stream;
 mod controller;
+pub mod execd_history;
 mod local;
 pub use local::LocalReservation;
 pub mod jiuwenbox;
@@ -150,6 +151,10 @@ pub struct RuntimeRootfsIdentity {
 
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        None
+    }
+
     /// Unknown or non-local defaults cannot establish cross-node rootfs compatibility.
     fn runtime_rootfs_identity(&self) -> Option<RuntimeRootfsIdentity> {
         None
@@ -170,6 +175,17 @@ pub trait RuntimeDriver: Send + Sync {
     /// Backend sandbox identifier for the runtime, when the backend exposes one.
     async fn sandbox_id(&self, _runtime_id: &str) -> Option<String> {
         None
+    }
+
+    /// Cold restart of an existing execution bound to a verified historical tree.
+    async fn restart_with_execd(
+        &self,
+        _spec: &EnvironmentSpec,
+        _record: &adx_core::EnvironmentRecord,
+        _tree: &crate::execd_history::VerifiedTree,
+        _deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        Err(Error::Conflict)
     }
 
     /// Prepare and start within the create deadline rather than the node RPC cap.
@@ -224,6 +240,7 @@ pub trait RuntimeDriver: Send + Sync {
     fn recovery_profile(
         &self,
         _spec: &EnvironmentSpec,
+        _verified: Option<&execd_history::VerifiedTree>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         Ok(Default::default())
     }

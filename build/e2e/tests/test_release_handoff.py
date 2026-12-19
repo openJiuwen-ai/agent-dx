@@ -44,7 +44,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             root = Path(temp)
             bins = root / 'bins'
             bins.mkdir()
-            for name in (*package.BINARIES, 'adx-execd', 'adx-runtime-rootfs.img'):
+            for name in (*package.BINARIES, 'adx-execd', 'adx-init', 'adx-bootstrap.img', 'adx-runtime-rootfs.img'):
                 path = bins / name
                 path.write_bytes(b'fixture binary')
                 path.chmod(0o755)
@@ -52,7 +52,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             base = json.loads((ROOT / 'third_party/runtime-rootfs/source.json').read_text())['artifacts'][target]
             (bins / 'adx-runtime-rootfs.json').write_text(json.dumps({
                 'target': target, 'base_sha256': base['sha256'], 'manifest_digest': base['manifest_digest'],
-                'execd_sha256': package.sha(bins / 'adx-execd'),
+                'layout': 'split-v1',
                 'rootfs_sha256': package.sha(bins / 'adx-runtime-rootfs.img'),
             }))
             redis = root / 'redis-server'

@@ -320,10 +320,10 @@ impl CoordinatorRpc {
         self.0.state.lock().await.session.clone()
     }
 
-    async fn upgrade_node_client(
+    pub(super) async fn node_rpc_client(
         &self,
         node: &StoredNode,
-        timeout_seconds: u64,
+        timeout: Duration,
     ) -> Result<pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>> {
         let channel = self
             .0
@@ -331,7 +331,7 @@ impl CoordinatorRpc {
             .endpoint(&node.address)
             .map_err(|_| Error::Conflict)?
             .connect_timeout(self.0.timeout)
-            .timeout(Duration::from_secs(timeout_seconds))
+            .timeout(timeout)
             .connect()
             .await
             .map_err(|_| {
@@ -351,7 +351,9 @@ impl CoordinatorRpc {
         pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
         pb::NodeUpgradeInspection,
     )> {
-        let mut client = self.upgrade_node_client(node, timeout_seconds).await?;
+        let mut client = self
+            .node_rpc_client(node, Duration::from_secs(timeout_seconds))
+            .await?;
         let session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
         let view = client
             .inspect_node_upgrade(pb::NodeUpgradeInspectRequest {
@@ -382,7 +384,7 @@ impl CoordinatorRpc {
             .get(&operation.target_node_id)
             .ok_or(Error::Conflict)?;
         tokio::time::timeout(self.0.timeout, async {
-            let mut client = match self.upgrade_node_client(target, 600).await {
+            let mut client = match self.node_rpc_client(target, Duration::from_secs(600)).await {
                 Ok(client) => client,
                 Err(Error::Unavailable(_)) => return Ok(false),
                 Err(error) => return Err(error),
@@ -3897,8 +3899,7 @@ fn matching_rootfs(
             || spec.runtime_profile.as_ref().is_some_and(|profile| {
                 profile.rootfs.r#type != "local"
                     || profile.rootfs.path != source.runtime_rootfs_path
-                    || profile.bootstrap.r#type != "erofs"
-                    || profile.bootstrap.root != source.runtime_rootfs_path
+                    || profile.validate().is_err()
             })
     }) {
         return Err(Error::Invalid(
@@ -3937,6 +3938,31 @@ pub(super) fn registration_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_default_migration_checks_root_identity_and_excludes_custom_images() {
+        let mut spec: EnvironmentSpec = serde_json::from_value(json!({
+            "id":"default", "tenant_id":"t","image":"","runtime_class":"runsc","priority":0,
+            "resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0},
+            "runtime_profile":{
+                "rootfs":{"type":"local","runtime_class":"runsc","path":"/root.img"},
+                "bootstrap":{"type":"bind","root":format!("/runtime/execd/{}", "a".repeat(64)),
+                    "target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
+            }
+        }))
+        .unwrap();
+        let source = pb::NodeUpgradeInspection {
+            runtime_rootfs_path: "/root.img".into(),
+            runtime_rootfs_sha256: "b".repeat(64),
+            ..Default::default()
+        };
+        matching_rootfs(&source, &source, Some(&spec)).unwrap();
+        let mut target = source.clone();
+        target.runtime_rootfs_sha256 = "c".repeat(64);
+        assert!(matching_rootfs(&source, &target, Some(&spec)).is_err());
+        spec.image = format!("app@sha256:{}", "c".repeat(64));
+        assert!(matching_rootfs(&source, &source, Some(&spec)).is_err());
+    }
 
     #[tokio::test]
     async fn dropped_source_pause_cleans_registration_and_notifies_late_waiters() {

@@ -206,6 +206,10 @@ impl PlacementGroup {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SchedulingPolicy {
+    /// Coordinator-only placement for an existing restore point. A client
+    /// selector is never authority to replace the deployment's Execd.
+    #[serde(skip)]
+    pub recovering: bool,
     pub labels: BTreeMap<String, String>,
     pub devices: Vec<DeviceRequest>,
     /// Required node selectors are OR terms; each selector's expressions are AND.

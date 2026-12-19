@@ -3934,6 +3934,7 @@ impl RuntimeDriver for RecoveryBackend {
     fn recovery_profile(
         &self,
         spec: &EnvironmentSpec,
+        _: Option<&adxlet::execd_history::VerifiedTree>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         Ok(recovery_profile::qualify(&mut spec.clone()))
     }

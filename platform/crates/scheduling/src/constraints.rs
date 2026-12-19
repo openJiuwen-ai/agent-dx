@@ -35,7 +35,21 @@ impl Filter for RuntimeFit {
         "runtime-fit"
     }
     fn filter(&self, r: &EnvironmentSpec, c: &Candidate<'_>) -> Result<bool> {
-        Ok(c.node.runtime_classes.contains(&r.runtime_class))
+        if !c.node.runtime_classes.contains(&r.runtime_class) {
+            return Ok(false);
+        }
+        let labels = &c.node.labels;
+        Ok(match r.execd_bind() {
+            Some(bind) => {
+                bind.matches_execd(labels)
+                    || ((r.scheduling.recovering || r.snapshot_id.is_some())
+                        && bind.history_compatible(labels))
+            }
+            None => {
+                (r.runtime_class != "runsc" && !r.custom_rootfs())
+                    || !labels.contains_key(adx_core::checkpoint::RECOVERY_EXECD_BIND)
+            }
+        })
     }
 }
 pub struct NodeAffinity;

@@ -7,6 +7,11 @@ import sys
 import hashlib
 import json
 import platform
+import re
+import os
+import shutil
+import stat
+import tempfile
 from pathlib import Path
 
 BINARIES = (
@@ -83,7 +88,8 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
     }
     target = manifest.get("target", "")
     if manifest.get("profile") == "release" and "linux" in target:
-        required.update({"runtime/adx-runtime-rootfs.img", "runtime/adx-runtime-rootfs.json",
+        required.update({"runtime/adx-init", "runtime/adx-bootstrap.img",
+                         "runtime/adx-runtime-rootfs.img", "runtime/adx-runtime-rootfs.json",
                          "third_party/runtime-rootfs/source.json", "third_party/runtime-rootfs/NOTICE"})
     with_sandboxd = manifest.get("with_sandboxd", False)
     if not isinstance(with_sandboxd, bool):
@@ -144,10 +150,12 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
             "target": target,
             "base_sha256": base.get("sha256"),
             "manifest_digest": base.get("manifest_digest"),
-            "execd_sha256": files["runtime/adx-execd"],
+            "layout": "split-v1",
             "rootfs_sha256": files["runtime/adx-runtime-rootfs.img"],
         }
-        if not base or any(provenance.get(key) != value for key, value in expected_provenance.items()):
+        if not base or "execd_sha256" in provenance or any(
+            provenance.get(key) != value for key, value in expected_provenance.items()
+        ):
             raise ValueError("runtime rootfs provenance mismatch")
 
     if with_sandboxd:
@@ -174,16 +182,98 @@ def verify(directory: Path, *, enforce_host_architecture: bool = False) -> dict:
     return manifest
 
 
+def _verify_execd_tree(root: Path, digest: str) -> None:
+    current = root
+    for child in ("usr", "local", "bin", "adx-execd", None):
+        info = current.lstat()
+        expected = stat.S_IFDIR if child else stat.S_IFREG
+        if (info.st_uid, info.st_gid, info.st_mode) != (0, 0, expected | 0o555):
+            raise ValueError(f"invalid Execd tree ownership, mode or type: {current}")
+        if child:
+            if list(current.iterdir()) != [current / child]:
+                raise ValueError(f"unexpected Execd tree contents: {current}")
+            current = current / child
+    if sha256(current) != digest:
+        raise ValueError("Execd SHA256 mismatch")
+
+
+def install_execd(prefix: Path, source: Path, digest: str) -> Path:
+    """Publish a private copy outside the verified package, never update a live tree."""
+    if not prefix.is_absolute() or prefix.resolve() != prefix:
+        raise ValueError("Execd prefix must be an absolute physical path")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest) or not stat.S_ISREG(source.lstat().st_mode):
+        raise ValueError("invalid Execd package file or digest")
+    parent = prefix
+    for part in ("runtime", "execd"):
+        parent = parent / part
+        parent.mkdir(exist_ok=True)
+        if parent.is_symlink():
+            raise ValueError(f"unexpected symlink: {parent}")
+    root = parent / digest
+    if not os.path.lexists(root):
+        with tempfile.TemporaryDirectory(dir=parent) as staging:
+            tree = Path(staging) / "tree"
+            binary = tree / "usr/local/bin/adx-execd"
+            binary.parent.mkdir(parents=True)
+            shutil.copyfile(source, binary)
+            for path in [tree, *tree.rglob("*")]:
+                os.chown(path, 0, 0)
+                path.chmod(0o555)
+            _verify_execd_tree(tree, digest)
+            try:
+                return tree.rename(root)
+            except OSError:
+                if not root.exists():
+                    raise
+    _verify_execd_tree(root, digest)
+    return root
+
+
+def install_runtime(prefix: Path, package: Path, files: dict) -> None:
+    """Keep the init mount separate from the content-addressed Execd trees."""
+    runtime = prefix / "runtime"
+    init = runtime / "init"
+    if runtime.resolve() != runtime or init.is_symlink():
+        raise ValueError("invalid runtime or init directory")
+    init.mkdir(exist_ok=True)
+    if any(p.name != "adx-init" for p in init.iterdir()):
+        raise ValueError("unexpected init directory contents")
+    init.chmod(0o555)
+    image = files["runtime/adx-runtime-rootfs.img"]
+    for name, path in (("runtime/adx-init", init / "adx-init"),
+                       ("runtime/adx-runtime-rootfs.img", runtime / (image + ".erofs"))):
+        if path.is_symlink():
+            raise ValueError("invalid split runtime destination")
+        if path.exists() and sha256(path) == files[name]:
+            continue
+        if path.exists() and path.parent != init:
+            raise ValueError("unexpected split image digest")
+        with tempfile.TemporaryDirectory(dir=runtime) as stage:
+            tmp = Path(stage) / "payload"
+            shutil.copyfile(package / name, tmp)
+            if sha256(tmp) != files[name]:
+                raise ValueError("split runtime digest mismatch")
+            os.chown(tmp, 0, 0)
+            tmp.chmod(0o555 if path.parent == init else 0o444)
+            tmp.replace(path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host-architecture", action="store_true")
+    parser.add_argument("--install-prefix", type=Path)
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
     try:
         manifest = verify(args.directory, enforce_host_architecture=args.host_architecture)
+        if args.install_prefix and "runtime/adx-init" in manifest["files"]:
+            name = "runtime/adx-execd"
+            root = install_execd(args.install_prefix, args.directory / name, manifest["files"][name])
+            install_runtime(args.install_prefix, args.directory, manifest["files"])
+            logging.info("Execd bind root: %s", root)
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error
-    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
     logging.info("package verified: %s (%s)", manifest["commit"], manifest.get("target", ""))
 
 

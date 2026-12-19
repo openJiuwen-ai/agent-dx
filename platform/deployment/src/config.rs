@@ -473,6 +473,16 @@ fn ingress_process_mode(service: &Service, ingress_declared: bool) -> Result<Ing
     }
 }
 
+// install.sh links <prefix>/current to a release. Container images use the
+// prefix directly. Keep the configured path so upgrades cannot move the cache.
+fn runtime_dir(package: &Path) -> PathBuf {
+    package
+        .parent()
+        .filter(|_| package.ends_with("current"))
+        .unwrap_or(package)
+        .join("runtime")
+}
+
 impl Deployment {
     pub fn load(path: &Path) -> Result<Self> {
         if !matches!(
@@ -485,11 +495,29 @@ impl Deployment {
         let mut value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
         map_string_values(&mut value, expand_environment_string)?;
+        // Preserve the distinction between an inherited profile default and an explicit bind.
+        let root_only = value.get("profile").is_some()
+            && value
+                .pointer("/runtime_profile/bootstrap")
+                .and_then(Value::as_object)
+                .is_some_and(|fields| fields.len() == 1 && fields.contains_key("root"));
         let mut deployment = if value.get("profile").is_some() {
             let profile: ProfileDeployment = serde_json::from_value(value)
                 .map_err(|error| format!("invalid profile configuration: {error}"))?;
             resolve_profile(profile)?
         } else {
+            let runtime = &value["runtime_profile"];
+            if runtime.get("bootstrap").is_none() && runtime["rootfs"]["type"] == "local" {
+                let package = value["package_dir"].as_str().ok_or("missing package_dir")?;
+                let entry = runtime["rootfs"]["runtime_class"]
+                    .as_str()
+                    .and_then(adx_core::runtime_profile::bind_entry)
+                    .ok_or("unsupported runtime class for local bootstrap")?;
+                value["runtime_profile"]["bootstrap"] = serde_json::json!({
+                    "type": "bind", "root": runtime_dir(Path::new(package)).join("execd"),
+                    "target": "/__adx", "entrypoint": [entry]
+                });
+            }
             serde_json::from_value(value)
                 .map_err(|error| format!("invalid deployment configuration: {error}"))?
         };
@@ -540,8 +568,77 @@ impl Deployment {
                 }
             }
         }
+        deployment.upgrade_packaged_bootstrap(root_only)?;
         deployment.validate()?;
         Ok(deployment)
+    }
+
+    // Old deployments mounted the same EROFS twice. Only a split package can
+    // supply the replacement launcher. Leave independent boot images alone.
+    fn upgrade_packaged_bootstrap(&mut self, root_only: bool) -> Result<()> {
+        use adx_core::runtime_profile::{DEFAULT_IMAGE_PROCESS_CONFIG, EXECD_ENTRY, INIT_ENTRY};
+        let Some(runtime) = &mut self.runtime_profile else {
+            return Ok(());
+        };
+        let boot = &mut runtime.bootstrap;
+        let image = &runtime.rootfs.path;
+        let packaged = boot.r#type == "erofs"
+            && Path::new(image) == self.package_dir.join("runtime/adx-runtime-rootfs.img")
+            && boot.entrypoint == [EXECD_ENTRY];
+        if runtime.rootfs.r#type != "local"
+            || runtime.rootfs.runtime_class != "runsc"
+            || boot.root != *image
+            || boot.target != "/__adx"
+            || boot.image_process_config != DEFAULT_IMAGE_PROCESS_CONFIG
+            || !(packaged || (root_only && image.ends_with(".img")))
+        {
+            return Ok(());
+        }
+        let metadata = self.package_dir.join("runtime/adx-runtime-rootfs.json");
+        let root = match fs::read(metadata) {
+            Ok(bytes) if serde_json::from_slice::<Value>(&bytes)?["layout"] == "split-v1" => {
+                runtime_dir(&self.package_dir).join("execd")
+            }
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Some node images copy only bin/ and the manifest from the installation.
+                let bundled = self.package_dir.join("bin/runtime");
+                if !root_only || !bundled.join("init/adx-init").is_file() {
+                    return Ok(());
+                }
+                bundled.join("execd")
+            }
+            Err(error) => return Err(error.into()),
+        };
+        boot.r#type = "bind".into();
+        boot.root = root.display().to_string();
+        boot.entrypoint = vec![INIT_ENTRY.into()];
+
+        // Jiuwenbox now inherits the same bootstrap. The old checksum belongs
+        // to the previous RootFS, so it cannot identify the new Execd.
+        for node in self.services.iter_mut().filter(|s| s.role == Role::Adxlet) {
+            let Some(config) = node
+                .config
+                .get_mut("jiuwenbox")
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            let Some(old) = config.get("bootstrap") else {
+                continue;
+            };
+            if old["image"] == *image
+                && old["target"] == "/__adx"
+                && old["command"] == serde_json::json!([EXECD_ENTRY])
+                && old["sha256"]
+                    .as_str()
+                    .is_some_and(adx_core::checkpoint::is_sha256)
+                && old.as_object().is_some_and(|fields| fields.len() == 4)
+            {
+                config.remove("bootstrap");
+            }
+        }
+        Ok(())
     }
 
     /// Serialize resolved configuration with literal dollar signs preserved on reload.
@@ -621,7 +718,7 @@ impl Deployment {
         self.logging.validate()?;
         self.tracing.validate()?;
         if let Some(environment) = &self.runtime_profile {
-            environment.validate()?;
+            environment.validate_deployment()?;
         }
         if self.schema_version != 1
             || !self.package_dir.is_absolute()
@@ -755,6 +852,17 @@ impl Deployment {
                 return Err("invalid environment entry".into());
             }
             let proxy_is_embedded = if service.role == Role::Adxlet {
+                if let Some(value) = service
+                    .config
+                    .get("execd_cache_bytes")
+                    .filter(|v| !v.is_null())
+                {
+                    adx_core::checkpoint::validate_execd_cache_bytes(
+                        value
+                            .as_u64()
+                            .ok_or("execd_cache_bytes must be an unsigned integer")?,
+                    )?;
+                }
                 match service.config.get("proxy_mode") {
                     None => true,
                     Some(Value::String(mode)) if mode == "standalone" => false,
@@ -887,6 +995,41 @@ impl Deployment {
     pub fn render(&self, output_directory: &Path) -> Result<Vec<Process>> {
         self.validate()?;
         self.validate_redis_tls_material()?;
+        let mut runtime = self.runtime_profile.clone().filter(|_| {
+            self.services
+                .iter()
+                .any(|service| matches!(service.role, Role::Adxlet | Role::ApiServer))
+        });
+        if let Some(profile) = &mut runtime {
+            let boot = &mut profile.bootstrap;
+            if let Some(root) = boot
+                .root
+                .strip_suffix("/execd")
+                .filter(|_| boot.r#type == "bind")
+            {
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(self.package_dir.join("manifest.json"))?)?;
+                let digest = |key: &str| {
+                    manifest["files"][key]
+                        .as_str()
+                        .filter(|s| adx_core::checkpoint::is_sha256(s))
+                        .ok_or("missing runtime artifact SHA256 in package manifest")
+                };
+                if Path::new(&profile.rootfs.path)
+                    == self.package_dir.join("runtime/adx-runtime-rootfs.img")
+                {
+                    profile.rootfs.path = runtime_dir(&self.package_dir)
+                        .join(format!(
+                            "{}.erofs",
+                            digest("runtime/adx-runtime-rootfs.img")?
+                        ))
+                        .display()
+                        .to_string();
+                }
+                boot.root = format!("{root}/execd/{}", digest("runtime/adx-execd")?);
+                profile.validate()?;
+            }
+        }
         fs::create_dir(output_directory)?;
         fs::set_permissions(output_directory, fs::Permissions::from_mode(0o700))?;
         let mut processes = Vec::new();
@@ -951,7 +1094,7 @@ impl Deployment {
                 }
                 Role::Adxlet | Role::ApiServer => {
                     let fields = config_object_mut(&mut config)?;
-                    if let Some(environment) = &self.runtime_profile {
+                    if let Some(environment) = &runtime {
                         fields.insert(
                             "runtime_profile".to_owned(),
                             serde_json::to_value(environment)?,
@@ -1099,6 +1242,13 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
     deployment.with_afs = input.with_afs;
     deployment.artifacts_file = input.artifacts_file;
     if let Some(value) = input.package_dir {
+        if let Some(runtime) = &mut deployment.runtime_profile {
+            runtime.bootstrap.root = runtime_dir(&value).join("execd").display().to_string();
+            runtime.rootfs.path = value
+                .join("runtime/adx-runtime-rootfs.img")
+                .display()
+                .to_string();
+        }
         deployment.package_dir = value;
     }
     if let Some(value) = input.state_dir {
@@ -1144,6 +1294,12 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             .map_err(|error| format!("invalid tracing override: {error}"))?;
     }
     if let Some(patch) = input.runtime_profile {
+        if let (Some(runtime), Some(class)) = (
+            &mut deployment.runtime_profile,
+            patch["rootfs"]["runtime_class"].as_str(),
+        ) {
+            runtime.select_runtime(class);
+        }
         let mut environment = serde_json::to_value(&deployment.runtime_profile)?;
         merge_value(&mut environment, patch);
         deployment.runtime_profile = serde_json::from_value(environment)

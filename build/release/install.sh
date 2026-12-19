@@ -49,7 +49,7 @@ command -v python3 >/dev/null || { echo 'python3 is required to verify the relea
 
 source_dir=$(cd "$(dirname "$0")" && pwd)
 verify_package() {
-  python3 "$1/lib/package_manifest.py" --host-architecture "$1"
+  python3 "$1/lib/package_manifest.py" --host-architecture "$1" "${@:2}"
 }
 
 verify_package "$source_dir"
@@ -111,7 +111,11 @@ if [[ $with_sandboxd == 1 ]]; then
 fi
 # Apply destination SELinux labels instead of copying labels from extraction.
 cp -aZ "$source_dir"/. "$stage"/
-verify_package "$stage"
+verify_package "$stage" --install-prefix "$prefix"
+if [[ -d "$stage/bin/runtime" ]]; then
+  chown -R 0:0 "$stage/bin/runtime"
+  chmod -R 0555 "$stage/bin/runtime"
+fi
 
 backup=
 if [[ -e $release ]]; then

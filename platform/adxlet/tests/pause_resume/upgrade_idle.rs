@@ -295,18 +295,11 @@ async fn upgrade_pause_waits_for_stream_cancellation_before_preparing() {
     *backend.suspend_keeps_streams.lock().unwrap() = true;
     backend.proxy_activity.lock().unwrap().1 = 1;
     let mut pausing = Box::pin(handle.pause(request));
-    assert_pending(&mut pausing).await;
-    for _ in 0..100 {
-        if backend
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| event == "suspend")
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
+    // With zero grace, the first stream check follows suspension. Capture
+    // preparation runs on a blocking worker, so yielding cannot synchronize it.
+    tokio::select! {
+        () = backend.proxy_activity_observed.notified() => {}
+        _ = &mut pausing => panic!("pause completed before checking active streams"),
     }
     assert!(backend
         .events
@@ -377,6 +370,31 @@ async fn upgrade_pause_naturally_idle_during_grace_never_suspends() {
     let events = backend.events.lock().unwrap();
     assert!(!events.iter().any(|event| event == "suspend"));
     assert!(events.iter().any(|event| event == "prepare-idle"));
+}
+
+#[tokio::test]
+async fn upgrade_pause_dependency_failure_preserves_active_streams() {
+    let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+    request.disconnect_streams_after_seconds = Some(0);
+    backend.proxy_activity.lock().unwrap().1 = 1;
+    let error = Error::Unavailable("Execd dependency unavailable".into());
+    *backend.measurement_error.lock().unwrap() = Some(error.clone());
+    backend.events.lock().unwrap().clear();
+
+    assert_eq!(handle.pause(request).await.unwrap_err(), error);
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    let (_, streams, closed) = *backend.proxy_activity.lock().unwrap();
+    assert_eq!(streams, 1);
+    assert!(!closed);
+    assert!(!backend.events.lock().unwrap().iter().any(|event| {
+        matches!(
+            event.as_str(),
+            "suspend" | "prepare" | "checkpoint" | "abort"
+        )
+    }));
 }
 
 #[tokio::test(start_paused = true)]

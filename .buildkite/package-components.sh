@@ -104,11 +104,15 @@ case "$ADX_BUILD_ARCH" in
   amd64) machine='Advanced Micro Devices X86-64' ;;
   arm64) machine='AArch64' ;;
 esac
-for binary in "$ADX_RELEASE_OUTPUT"/bin/* "$ADX_RELEASE_OUTPUT"/runtime/adx-execd; do
+for binary in "$ADX_RELEASE_OUTPUT"/bin/* "$ADX_RELEASE_OUTPUT"/runtime/{adx-execd,adx-init}; do
+  [[ "$binary" == "$ADX_RELEASE_OUTPUT/bin/runtime" ]] && continue
   readelf -h "$binary" | grep -F "$machine"
 done
-! readelf -l "$ADX_RELEASE_OUTPUT/runtime/adx-execd" | grep -F INTERP
+for binary in "$ADX_RELEASE_OUTPUT"/runtime/{adx-execd,adx-init}; do
+  if readelf -l "$binary" | grep -F INTERP; then exit 1; fi
+done
 fsck.erofs "$ADX_RELEASE_OUTPUT/runtime/adx-runtime-rootfs.img"
+fsck.erofs "$ADX_RELEASE_OUTPUT/runtime/adx-bootstrap.img"
 case "${ADX_PACKAGE_TESTS:-1}" in
   1)
     echo "--- Install release in an isolated prefix"
