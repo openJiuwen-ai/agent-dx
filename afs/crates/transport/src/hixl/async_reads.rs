@@ -7,6 +7,21 @@ use std::sync::RwLock;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
+// Keep the serial path responsive. When several DMA batches overlap, let
+// the owner wait briefly instead of continuously querying every request.
+// This bounds the requested wait, not the OS scheduler's wakeup latency.
+pub(super) fn poll_wait(
+    now: Instant,
+    deadlines: impl ExactSizeIterator<Item = Instant>,
+) -> Duration {
+    if deadlines.len() < 2 {
+        return Duration::ZERO;
+    }
+    deadlines
+        .map(|d| d.saturating_duration_since(now))
+        .fold(Duration::from_micros(20), Duration::min)
+}
+
 pub(super) struct QueuedRead {
     pub(super) peer: String,
     pub(super) windows: Vec<(u64, usize)>,
@@ -77,9 +92,27 @@ impl ReadPipeline {
             if ready {
                 return self.deferred.take();
             }
-            // Yield between status queries, never block the owner indefinitely
-            // on recv while the SDK needs to be polled for completion.
-            std::thread::yield_now();
+            let wait = poll_wait(
+                Instant::now(),
+                self.pending.iter().map(|read| read.deadline),
+            );
+            if wait.is_zero() {
+                std::thread::yield_now();
+            } else if self.deferred.is_some() {
+                // A full pipeline or a barrier blocks the FIFO head. Never
+                // dequeue a second command while the first is deferred.
+                std::thread::sleep(wait);
+            } else {
+                // New commands wake the owner early, including releases. Poll
+                // again before dispatch in case completion changed admission.
+                match receiver.recv_timeout(wait) {
+                    Ok(command) => self.deferred = Some(command),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        std::thread::sleep(wait)
+                    }
+                }
+            }
         }
     }
 

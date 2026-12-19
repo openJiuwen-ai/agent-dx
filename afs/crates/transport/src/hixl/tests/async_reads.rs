@@ -274,3 +274,23 @@ fn async_shared_slots_outlive_the_request_and_block_shutdown_until_last_drop() {
     runtime.shutdown().unwrap();
     assert_eq!(runtime.status().receive_slots_in_use, 0);
 }
+
+#[test]
+fn read_poll_wait_only_backs_off_with_multiple_pending_batches() {
+    use super::super::async_reads::poll_wait;
+    let now = Instant::now();
+    let near = now + Duration::from_micros(7);
+    let far = now + Duration::from_secs(1);
+    assert_eq!(poll_wait(now, [].into_iter()), Duration::ZERO);
+    assert_eq!(poll_wait(now, [far].into_iter()), Duration::ZERO);
+    assert_eq!(
+        poll_wait(now, [far, near].into_iter()),
+        Duration::from_micros(7)
+    );
+    assert_eq!(poll_wait(near, [near, far].into_iter()), Duration::ZERO);
+    assert_eq!(poll_wait(far, [near, far].into_iter()), Duration::ZERO);
+    assert_eq!(
+        poll_wait(now, [far, far, far, far].into_iter()),
+        Duration::from_micros(20)
+    );
+}
