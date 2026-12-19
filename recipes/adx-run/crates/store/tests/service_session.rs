@@ -115,6 +115,9 @@ fn request(
             port: None,
         },
         ttl_seconds: ttl,
+        member_id: None,
+
+        transient: false,
         metadata_digest: None,
     }
 }
@@ -962,6 +965,15 @@ async fn stopped_with_waiter(
     else {
         panic!("second request should queue")
     };
+    let mut directed = request("tenant", "prod", "s", "directed", None);
+    directed.member_id = Some(old.binding.binding_id.clone());
+    assert!(matches!(
+        ingress
+            .try_admit_service(&directed, deadline)
+            .await
+            .unwrap(),
+        Admission::Full { .. }
+    ));
     controller.fence_service_member(&old).await.unwrap();
     let stopped = controller
         .set_service_member_draining(&old, true)
@@ -976,8 +988,13 @@ async fn stopped_with_waiter(
             .waiting_counts(&read_pool(ingress, "prod").await)
             .await
             .unwrap(),
-        (1, 0)
+        (1, 1)
     );
+    assert!(ingress
+        .try_admit_service(&directed, deadline)
+        .await
+        .is_err());
+    assert!(ingress.cancel_wait(&directed).await.unwrap());
     let member = member_for(controller, &receipt).await;
     assert_eq!((member.running_requests, member.sessions), (0, 0));
     (waiting, member, until)

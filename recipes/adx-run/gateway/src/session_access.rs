@@ -106,26 +106,27 @@ impl AgentApi {
         let Target::Template { name, template_ref } = &access.target else {
             return Ok(false);
         };
-        if access
+        let directed = access
             .binding_id
-            .as_deref()
-            .is_some_and(adx_agent_store::is_pool_binding)
-        {
-            return Err(Error::Invalid("pool member IDs are internal".into()));
-        }
-        let Some(session) = session_id(request.headers())? else {
+            .as_ref()
+            .filter(|id| adx_agent_store::is_pool_binding(id));
+        let session = session_id(request.headers())?;
+        if session.is_none() && directed.is_none() {
             return Ok(false);
-        };
+        }
         let TemplateRef::Alias(alias) = template_ref else {
             return Err(Error::Invalid(
                 "shared sessions require a service alias target".into(),
             ));
         };
-        let session = session.to_owned();
+        let transient = session.is_none();
+        let session = session
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let context = Arc::new(RequestContext::new(self.request_timeout));
-        if access.binding_id.is_some() {
+        if access.binding_id.is_some() && directed.is_none() {
             return Err(Error::Invalid(
-                "shared session access does not accept a Binding ID".into(),
+                "shared session access requires a pool member Binding ID when specified".into(),
             ));
         }
         if request
@@ -169,7 +170,13 @@ impl AgentApi {
                 protocol: access.protocol,
                 port: access.port,
             },
-            ttl_seconds: ttl(request.headers())?,
+            ttl_seconds: if transient {
+                Some(0)
+            } else {
+                ttl(request.headers())?
+            },
+            member_id: directed.cloned(),
+            transient,
             metadata_digest: Some(AdmissionRequest::metadata_digest(
                 request.method().as_str(),
                 &uri.to_string(),

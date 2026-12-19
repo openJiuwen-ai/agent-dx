@@ -32,7 +32,7 @@ Activator 负责创建、回收和故障查证。它暂时不可用时，已就�
 
 HTTP、SSE 和 WebSocket 握手通过请求头 `X-ADX-Session` 指定共享池会话，目标须为开启共享池的别名。该头只能出现一次，值为非空的可见 ASCII 字符串，最多 512 字节，不含逗号，按原值使用，不做 URL 解码。入口消费该头及 TTL 头，不转发给 Harness。
 
-URL 查询参数 `sessionId` 由业务使用，保留原始编码、顺序和重复值。它可以与请求头取不同的值。缺少 `X-ADX-Session` 时沿用普通 Binding 路径，即使带有 `sessionId` 也不会触发共享池查询。
+URL 查询参数 `sessionId` 由业务使用，保留原始编码、顺序和重复值。它可以与请求头取不同的值。缺少 `X-ADX-Session` 且未指定池成员时沿用普通 Binding 路径，即使带有 `sessionId` 也不会触发共享池查询。
 
 同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并将会话置为 `closing`。每次成功准入更新有效 TTL。正数 TTL 从最后一项活动确认结束后开始计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
 
@@ -63,8 +63,8 @@ WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求
 | 目标与请求字段 | 调度方式 |
 | --- | --- |
 | 共享别名和 `X-ADX-Session` | 首次按版本选健康成员，绑定有效期间只用原成员。满载在原处等待 |
-| 共享别名、`X-ADX-Session` 和 `X-ADX-Binding-ID` | 返回 400。会话首次准入时由系统分配成员 |
-| 指定内部共享池成员 ID | 拒绝，包含未携带会话的请求 |
+| 共享别名、`X-ADX-Session` 和 `X-ADX-Binding-ID` | 仅可指定池内就绪成员，普通 Binding ID 返回 400，已有会话与指定成员冲突时返回 409 |
+| 共享别名和内部池成员 ID，无会话 | 仅为本次转发占用并发名额，定向请求同样遵循 FIFO。固定版本和跨池请求拒绝 |
 | 无 `X-ADX-Session` 且未指定池成员 | 沿用普通 AgentBinding，业务查询参数 `sessionId` 透传 |
 
 共享成员使用 `pool-<UUID>` 形式的内部 Binding ID。禁止经普通 Binding、实例直达或 SSH 绕过共享池准入。
