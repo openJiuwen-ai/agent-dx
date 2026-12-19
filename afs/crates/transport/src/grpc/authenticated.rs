@@ -32,7 +32,7 @@ pub struct AuthenticatedConnection {
 pub(super) struct AuthenticatedTransport {
     encrypted: bool,
     client: Arc<rustls::ClientConfig>,
-    server: Arc<rustls::ServerConfig>,
+    pub(super) server: Arc<rustls::ServerConfig>,
     server_verifier: Arc<WebPkiServerVerifier>,
     allowed_node_ips: Arc<HashSet<Ipv4Addr>>,
 }

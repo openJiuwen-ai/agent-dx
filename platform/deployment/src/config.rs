@@ -719,6 +719,20 @@ impl Deployment {
                 );
             }
             if service.role == Role::ApiServer {
+                if service
+                    .config
+                    .get("internal_security")
+                    .and_then(Value::as_str)
+                    == Some("network")
+                    && service
+                        .config
+                        .get("workspace_affinity")
+                        .is_some_and(workspace_uses_https)
+                {
+                    return Err(
+                        "network mode does not support HTTPS workspace_affinity endpoints".into(),
+                    );
+                }
                 let mode = ingress_process_mode(service, ingress.is_some())?;
                 if mode == IngressProcessMode::Embedded {
                     let ingress = ingress
@@ -1053,6 +1067,18 @@ impl Deployment {
         processes.sort_by_key(|process| process.role);
         Ok(processes)
     }
+}
+
+fn workspace_uses_https(affinity: &Value) -> bool {
+    affinity.get("enabled") != Some(&Value::Bool(false))
+        && affinity
+            .get("endpoints")
+            .and_then(Value::as_array)
+            .is_some_and(|endpoints| {
+                endpoints.iter().filter_map(Value::as_str).any(|endpoint| {
+                    reqwest::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "https")
+                })
+            })
 }
 
 fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
