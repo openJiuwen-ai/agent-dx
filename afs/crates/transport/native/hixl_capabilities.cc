@@ -102,12 +102,14 @@ bool query(GetVersion get, const char (&package)[N], Version &out) noexcept {
 uint32_t capability(GetCapability get, int32_t feature) noexcept {
     int32_t value = -1;
     try {
-        if (get(static_cast<hixl::FeatureType>(feature), value) != 0) { return 0; }
+        if (get(static_cast<hixl::FeatureType>(feature), value) != 0) { return AFS_HIXL_CAP_UNKNOWN; }
     } catch (...) {
-        return 0;
+        return AFS_HIXL_CAP_UNKNOWN;
     }
     // FEATURE_SUPPORTED = 1, FEATURE_NOT_SUPPORTED = 0. Other values are unknown.
-    return value == 1 ? 1 : value == 0 ? 2 : 0;
+    if (value == 1) { return AFS_HIXL_CAP_SUPPORTED; }
+    if (value == 0) { return AFS_HIXL_CAP_UNSUPPORTED; }
+    return AFS_HIXL_CAP_UNKNOWN;
 }
 } // namespace
 

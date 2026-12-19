@@ -1065,16 +1065,6 @@ fn explicit_quarantine_retains_unresolved_export_generation() {
 }
 
 #[test]
-fn unsupported_tuning_is_a_configuration_error_not_startup_fallback() {
-    let error = map_native_error(
-        HixlPhase::Initialize,
-        NativeCallError::new(Some(103_900), "fabric_mem_unfold requires HIXL >= 9.2.0"),
-        HixlErrorKind::NativeFailure,
-    );
-    assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
-}
-
-#[test]
 fn failed_start_cleanup_cannot_be_a_safe_unsupported_capability() {
     let error = map_native_error(
         HixlPhase::Initialize,

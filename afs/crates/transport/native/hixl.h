@@ -49,9 +49,12 @@ typedef struct afs_hixl_batch_window {
 /* A distinct probe keeps incompatible pre-release modules from matching ABI 1. */
 uint32_t afs_hixl_module_abi_version(void);
 
-/* Per-lane startup snapshot. Empty string / 0 means unknown. Capabilities:
- * 1 = reported supported, 2 = reported unsupported. Allocator: 1 = ADXL,
- * 2 = external ACL VMM, 0 = not a Fabric lane. Not a link test. */
+#define AFS_HIXL_CAP_UNKNOWN 0U
+#define AFS_HIXL_CAP_SUPPORTED 1U
+#define AFS_HIXL_CAP_UNSUPPORTED 2U
+
+/* Per-lane startup snapshot. Empty string / 0 means unknown.
+ * Allocator: 1 = ADXL, 2 = external ACL VMM, 0 = not a Fabric lane. */
 typedef struct afs_hixl_capability_snapshot {
     char linux_kernel[128];
     char hdk[128];

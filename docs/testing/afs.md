@@ -1396,9 +1396,9 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 有 SDK 且已准备 CANN 运行库时，运行
 `make afs-test ADX_WITH_AFS=1 AFS_WITH_HIXL=1 ADX_CANN_PATH=/opt/ascend/cann`
 构建模块并运行 native bridge 和停机夹具，无需设备。
-核对[启动探测](../deployment/afs.md#hixl-启动探测与诊断)时，`hixl_native_bridge` 的独立探针夹具分别提供和移除可选 SDK 符号，检查缺失、查询失败和版本冲突。桥接夹具注入旧版与未知版本，分别检查 RoCE 直传、两种中转和 FabricMem 的启动结果，以及拒绝时的 ACL 清理。`node_health_contract` 检查启动回退信息不暴露原始错误。夹具不能证明真实设备或跨机链路可用。
+用 `hixl_native_bridge` 核对[启动探测](../deployment/afs.md#hixl-启动探测与诊断)：低版本、版本缺失或冲突均不应拦截启动。仅 RoCE 直传在 `GetCapability` 成功且明确报告不支持 `CLIENT_SERVER_COMM` 时应提前返回 `Unsupported`；查询失败或结果未知时应继续调用 SDK。两种中转、UB CTP 和 FabricMem 不应受此能力限制。
 
-A5 UB CTP 需单独核对：探测结果仅用于报告，不能因版本偏低、缺少 HixlCS 或不满足 FabricMem 条件而拒绝启动。仍须验证设备型号和超节点 ID，`configured_link_priority` 不能证明实际选路。
+另核对 FabricMem 显式调优仍校验取值和组合，不按版本拒绝；检查初始化、分配和注册失败时的错误及 ACL 清理。用 `node_health_contract` 检查回退信息不暴露原始错误。夹具不能证明真机可用或调优生效。A5 UB CTP 仍须验证设备型号和超节点 ID，`configured_link_priority` 不能证明实际选路。
 
 真机复测时，分别在 Reader 和 Home 记录 `uname -r`、HDK、CANN Runtime、HIXL、Hcomm、SoC、物理卡号及实际加载库路径。逐 lane 比较启动日志与 `/health` 快照，核对 FabricMem 实际分配器及灵衢版本，缺失项单列。另行验证设备建链、正文校验和清理。
 

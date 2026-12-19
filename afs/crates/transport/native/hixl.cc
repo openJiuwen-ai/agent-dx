@@ -12,7 +12,6 @@
 #include <hixl/hixl_types.h>
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -166,62 +165,6 @@ const void *registration_entry() {
 #else
     return nullptr;
 #endif
-}
-
-// Only reject identifiable releases. All current floors end in .0. An
-// unparseable vendor version must not become an unsupported capability.
-bool older_than(const char *text, unsigned major, unsigned minor, bool kernel = false) {
-    const char *end = text + std::strlen(text);
-    unsigned values[3]{};
-    for (unsigned i = 0; i < 3; ++i) {
-        auto result = std::from_chars(text, end, values[i]);
-        if (result.ec != std::errc{}) { return false; }
-        text = result.ptr;
-        if (i < 2 && (text == end || *text++ != '.')) { return false; }
-    }
-    if (text != end && !(kernel && (*text == '-' || *text == '+'))) { return false; }
-    return values[0] != 0 && (values[0] < major || (values[0] == major && values[1] < minor));
-}
-
-uint32_t check_requirements(const afs_hixl_capabilities_t &caps, uint32_t transport, bool relay,
-                            const afs_hixl_fabric_options_t *options, char *error, size_t len) {
-    if (relay || transport == AFS_HIXL_TRANSPORT_UB_CTP) { return kSuccess; }
-    const auto reject = [&](const char *reason, const char *actual, uint32_t code = kUnsupported) {
-        if (error && len) { std::snprintf(error, len, "%s; found %s", reason, actual); }
-        return code;
-    };
-    if (transport == AFS_HIXL_TRANSPORT_ROCE) {
-        if (caps.client_server_comm == 2) {
-            write_error(error, len, "roce:device requires HIXL CLIENT_SERVER_COMM; SDK reports unsupported");
-            return kUnsupported;
-        }
-        if (older_than(caps.hixl, 9, 1)) {
-            return reject("roce:device requires HIXL >= 9.1.0", caps.hixl);
-        }
-        return kSuccess;
-    }
-    // The physical A3 HCCS Host P2P allocation path needs OBMM even for
-    // the 2 MiB fallback. Do not apply this floor to ordinary Host pools.
-    if (older_than(caps.linux_kernel, 5, 10, true)) {
-        return reject("A3 FabricMem Host P2P requires Linux >= 5.10.0 (OBMM)", caps.linux_kernel);
-    }
-    if (older_than(caps.hdk, 25, 5)) {
-        return reject("A3 FabricMem requires HDK >= 25.5.0", caps.hdk);
-    }
-    if (older_than(caps.hixl, 9, 0)) {
-        return reject("A3 FabricMem requires HIXL >= 9.0.0", caps.hixl);
-    }
-    if (options && older_than(caps.hixl, 9, 2)) {
-        // An explicit setting that this SDK ignores is a configuration error,
-        // not permission to silently fall back to a different data plane.
-        if (options->enable_aicpu_unfold != kUnset) {
-            return reject("fabric_mem_unfold requires HIXL >= 9.2.0", caps.hixl, kParamInvalid);
-        }
-        if (options->max_transfer_count_per_batch != kUnset) {
-            return reject("fabric_mem_max_transfer_count_per_batch requires HIXL >= 9.2.0", caps.hixl, kParamInvalid);
-        }
-    }
-    return kSuccess;
 }
 
 uint32_t acl_status(aclError status, char *error, size_t error_len, const char *operation) {
@@ -862,10 +805,13 @@ extern "C" uint32_t afs_hixl_start_v1(int32_t device_id,
             }
             runtime->hccs_domain_id = static_cast<uint64_t>(domain);
         }
-        status = check_requirements(caps, transport, relay, fabric_options, error, error_len);
-        if (status != kSuccess) {
+        // Only direct Device RoCE needs this capability. An unavailable query
+        // is not a negative result; let the installed SDK initialize normally.
+        if (transport == AFS_HIXL_TRANSPORT_ROCE && !relay &&
+            caps.client_server_comm == AFS_HIXL_CAP_UNSUPPORTED) {
+            write_error(error, error_len, "roce:device requires HIXL CLIENT_SERVER_COMM; SDK reports unsupported");
             cleanup_failed_start(holder, out_runtime);
-            return status;
+            return kUnsupported;
         }
         std::map<hixl::AscendString, hixl::AscendString> options;
         options.emplace(hixl::AscendString(hixl::OPTION_AUTO_CONNECT), hixl::AscendString("0"));
@@ -876,14 +822,6 @@ extern "C" uint32_t afs_hixl_start_v1(int32_t device_id,
                 return status;
             }
             caps.allocator = runtime->fabric_provider.uses_adxl() ? 1U : 2U;
-            if (!runtime->fabric_provider.uses_adxl() && older_than(caps.hdk, 26, 0)) {
-                if (error && error_len) {
-                    std::snprintf(error, error_len,
-                        "External Host FabricMem requires HDK >= 26.0.0; found %s; install ADXL MallocMem/FreeMem", caps.hdk);
-                }
-                cleanup_failed_start(holder, out_runtime);
-                return kUnsupported;
-            }
             options.emplace(hixl::AscendString(hixl::OPTION_ENABLE_USE_FABRIC_MEM), hixl::AscendString("1"));
             if (fabric_options != nullptr) {
                 const auto json = fabric_config_json(*fabric_options);

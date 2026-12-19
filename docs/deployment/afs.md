@@ -1379,7 +1379,7 @@ uid/gid/mode。
 
 ### HIXL 版本与配套要求
 
-`[hixl]` 下有以下五种有效组合。先按传输路径选包，再核对两端宿主机的 Linux 内核和 HDK 驱动。启动探测按所选路径判断兼容性，实际验收范围见[测试说明](../testing/afs.md#ownerfs-正文选择与-hixl-契约)。
+`[hixl]` 下有以下五种有效组合。先按传输路径选包，再核对两端宿主机的 Linux 内核和 HDK 驱动。下表版本用于部署选型，不是 AFS 启动门槛。实际验收范围见[测试说明](../testing/afs.md#ownerfs-正文选择与-hixl-契约)。
 
 | 正文路径 | `transport` | `buffer_pool` | `fabric_mem` | CANN 与通信库 | HDK 驱动与其他依赖 | 宿主机 Linux 内核 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1402,15 +1402,9 @@ uid/gid/mode。
 
 Node 在每条 lane 的 ACL 上下文就绪后、初始化 HIXL 引擎前检查本机能力。`grpc`、`rdma` 和未配置设备的 `auto` 不加载模块，也不触发探测。
 
-| 所选路径 | 确认不兼容时的处理 |
-| --- | --- |
-| RoCE 直传 | 已知 HIXL 低于 9.1.0，或 SDK 明确报告不支持 `CLIENT_SERVER_COMM`，返回能力不支持。HDK 部署基线不作为此路径的硬拦截条件。 |
-| RoCE / HCCS 中转 | 不要求 HixlCS，也不套用 FabricMem 的内核和分配器条件。 |
-| A5 UB CTP | 仅报告探测结果，不新增版本门槛，不要求 HixlCS，也不套用 FabricMem 的条件。仍须通过设备型号、超节点和 SDK 初始化检查。 |
-| A3 FabricMem | 已知 Linux 低于 5.10.0、HDK 低于 25.5.0 或 HIXL 低于 9.0.0，返回能力不支持。仅在选中外部 ACL VMM 时额外要求 HDK ≥ 26.0.0。 |
-| FabricMem 显式调优 | 已知 HIXL 低于 9.2.0 时，显式设置 `fabric_mem_unfold` 或 `fabric_mem_max_transfer_count_per_batch` 是配置错误，不能靠 `auto` 回退绕过。 |
+Linux、HDK、CANN 和 HIXL 版本仅用于诊断。只有 RoCE 直传在 SDK `GetCapability` 查询成功且明确报告不支持 `CLIENT_SERVER_COMM` 时，才因探测结果提前返回 `Unsupported`。查询失败或结果未知时仍调用 SDK 初始化。RoCE / HCCS 中转、UB CTP 和 FabricMem 不受此限制。
 
-版本缺失或无法可靠比较时，不按低版本处理，仍需通过实际初始化、分配和注册。版本比较仅使用可识别的数字三段版本，内核允许发行版后缀。`auto` 仅在明确不支持且清理完成时跳过 HIXL；显式 `hixl` 启动失败。资源不足、模块 ABI 错误和清理不完整均不会触发回退。
+实际初始化、内存分配和注册的错误处理及资源清理规则不变。`auto` 仅在明确不支持且清理完成时跳过 HIXL；显式 `hixl` 启动失败。资源不足、模块 ABI 错误和清理不完整均不会触发回退。
 
 启动成功后，查看 `ownerfs.hixl_capabilities` 日志或 `/health` 的 `checks.hixl.lanes[].capabilities`。字段为启动快照，未知值为 `null`，查询健康状态不会调用 SDK。Linux、HDK、Runtime 或 HIXL 版本缺失时，该启动日志以警告级别输出。
 
@@ -1503,7 +1497,7 @@ RoCE 直传出现 `roce:device Initialize failed` 时，先保留 SDK 状态码�
 | `fabric_mem_unfold` | v9.2.0 HIXL FabricMem 引擎支持选择展开方式 | `aicpu` 或 `host`；9.2.0 实测默认 AICPU 和显式 Host。 |
 | `fabric_mem_max_transfer_count_per_batch` | v9.2.0 HIXL FabricMem 引擎支持限制 AICPU 内部分批 | 1–1920；9.2.0 在 AICPU 路径验证了显式 1、4、8。该值不控制 AFS 读组大小。 |
 
-部署时核对实际加载的 HIXL/ADXL 库；旧库可能忽略不识别的键。源码依据：[v9.0.0 ADXL 参数解析](https://gitcode.com/cann/hixl/blob/d454a2a45401e77f2aa8d7da5581f36fe6b99327/src/llm_datadist/adxl/adxl_inner_engine.cc#L191)、[v9.2.0 FabricMem 引擎配置](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/src/hixl/engine/fabric_mem_engine.cc#L174)。
+AFS 校验显式参数的取值和组合，不按版本拒绝。旧库可能忽略不识别的键，启动成功不代表调优生效。源码依据：[v9.0.0 ADXL 参数解析](https://gitcode.com/cann/hixl/blob/d454a2a45401e77f2aa8d7da5581f36fe6b99327/src/llm_datadist/adxl/adxl_inner_engine.cc#L191)、[v9.2.0 FabricMem 引擎配置](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/src/hixl/engine/fabric_mem_engine.cc#L174)。
 
 OwnerFs HIXL v1 要求双方显式提供 `memory_kind`；不要混部未上线的旧协议原型。切换前先排空并停止双方 Node，再同步更新配置和进程环境后重启。回退 Fabric 时按同样顺序操作，恢复原 RoCE 配置，或将两端恢复为 `transport = "hccs"`、`buffer_pool = true`、`fabric_mem = false`，并移除所有显式的 `fabric_mem_*` 调优字段。如同时回退二进制，恢复与该版本配套的模块及配置（旧版本使用 `export_slots`）。
 

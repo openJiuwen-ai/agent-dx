@@ -26,8 +26,6 @@ use std::time::{Duration, Instant};
 const HIXL_SUCCESS: u32 = 0;
 #[cfg(any(feature = "hixl", test))]
 const HIXL_TIMEOUT: u32 = 103_901;
-#[cfg(any(feature = "hixl", test))]
-const HIXL_PARAM_INVALID: u32 = 103_900;
 /// Mirrors AFS_HIXL_QUARANTINED: native ownership is uncertain and teardown is forbidden.
 #[cfg(any(feature = "hixl", test))]
 const HIXL_QUARANTINED: u32 = u32::MAX;
@@ -1539,9 +1537,6 @@ fn map_native_error(
         HixlErrorKind::ShutdownIncomplete
     } else {
         match error.status {
-            Some(HIXL_PARAM_INVALID) if phase == HixlPhase::Initialize => {
-                HixlErrorKind::InvalidArgument
-            }
             Some(HIXL_TIMEOUT) => HixlErrorKind::DeadlineExceeded,
             Some(HIXL_RESOURCE_EXHAUSTED) => HixlErrorKind::ResourceExhausted,
             Some(HIXL_UNSUPPORTED) => HixlErrorKind::Unsupported,

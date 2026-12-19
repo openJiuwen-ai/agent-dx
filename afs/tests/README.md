@@ -15,6 +15,9 @@ feature 组合门禁：在 Linux 上于仓库任意目录运行 `bash afs/tests/
 使用内存槽验证排空时的拒绝准入、释放、在途回滚及超时隔离。
 它不需要 NPU 或 FUSE 挂载，A3 真机停机行为需另行验证。
 
+**新增 HIXL 特性时如何验证兼容性**：先对照 Mooncake [Classic TE 的能力查询](https://github.com/kvcache-ai/Mooncake/blob/5370adc8975ad6971fc1fa35938d3ae5beef39e8/mooncake-transfer-engine/src/transport/ascend_transport/ascend_direct_transport/transfer_executor_base.cpp#L297-L302)和 [TENT 的版本检查](https://github.com/kvcache-ai/Mooncake/blob/5370adc8975ad6971fc1fa35938d3ae5beef39e8/mooncake-transfer-engine/tent/src/transport/ascend/ascend_direct_transport.cpp#L178-L225)，再核对目标 SDK 与 AFS 的实际调用顺序。例如 TENT 要求会话存续期间能注销内存，不能把它的版本下限套给关闭 AutoConnect 的 AFS。
+优先测试接口或能力的“支持、不支持、未知”三种结果。若必须按版本拒绝，需给出同一路径可复现的不兼容行为，并验证其他模式不受影响。部署配套版本见[版本矩阵](../../docs/deployment/afs.md#hixl-版本与配套要求)。
+
 公共E2E已补测试资产交接：AFS ON时，`build/e2e/prepare.py`及K8s
 `stage_harness()`携带本目录的`run.py`、`suites/`、`fixtures/`、`tools/`及`runner_tests/`的Python文件和示例配置，
 放在测试镜像/Pod的`/opt/adx/e2e/afs-tests/`；正式产品包不包含这些测试资产。

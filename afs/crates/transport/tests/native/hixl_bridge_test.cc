@@ -520,30 +520,25 @@ int main(int argc, char **argv) {
     std::strcpy(injected.linux_kernel, "5.10.0-182.aarch64");
     std::strcpy(injected.hdk, "25.5.1");
     std::strcpy(injected.hixl, "9.2.0");
-    injected.auto_connect = 1;
-    injected.client_server_comm = 1;
-    if (scenario == "fabric-old-kernel" || scenario == "roce-default-slot-count") {
+    injected.auto_connect = AFS_HIXL_CAP_SUPPORTED;
+    injected.client_server_comm = AFS_HIXL_CAP_SUPPORTED;
+    // Model backported functionality: package labels must not override working SDK calls.
+    if (scenario == "fabric-backport" || scenario == "fabric-vmm-backport" ||
+        scenario == "roce-default-slot-count" || scenario == "roce-initialize-failure") {
         std::strcpy(injected.linux_kernel, "4.19.0-2");
+        std::strcpy(injected.hdk, "25.3.0");
+        std::strcpy(injected.hixl, "8.5.0");
     }
-    if (scenario == "fabric-old-sdk-option" || scenario == "fabric-old-sdk-batch") {
-        std::strcpy(injected.hixl, "9.1.0");
+    if (scenario == "fabric-unknown-versions" || scenario == "roce-unknown-cs") { injected = {}; }
+    if (scenario == "hccs-completed" || scenario == "roce-pool-completed" ||
+        scenario == "fabric-backport" || scenario == "roce-no-cs") {
+        injected.client_server_comm = AFS_HIXL_CAP_UNSUPPORTED;
     }
-    if (scenario == "fabric-unknown-versions") { injected = {}; }
-    if (scenario == "hccs-completed" || scenario == "roce-pool-completed") {
-        injected.client_server_comm = 2;
-        std::strcpy(injected.hixl, "9.0.0");
-        std::strcpy(injected.linux_kernel, "4.19.0");
-    }
-    if (scenario == "fabric-capacity") {
-        std::strcpy(injected.hixl, "9.1.0");
-        std::strcpy(injected.linux_kernel, "custom");
-    }
-    if (scenario == "fabric-old-hdk") { std::strcpy(injected.hdk, "25.3.0"); }
-    if (scenario == "fabric-register-null-vmm") { std::strcpy(injected.hdk, "26.0.0"); }
+    if (scenario == "fabric-vmm-backport") { std::strcpy(injected.hdk, "25.5.1"); }
 
     if (scenario.rfind("ub-", 0) == 0) {
         ub_ctp_mode = true;
-        injected.client_server_comm = 2; // Never apply the RoCE CS gate to UB CTP.
+        injected.client_server_comm = AFS_HIXL_CAP_UNSUPPORTED; // Never apply the RoCE CS gate to UB CTP.
         std::strcpy(injected.linux_kernel, "4.19.0");
         soc_name = scenario == "ub-net" ? "Ascend950PR" : "Ascend950DT_9574";
         auto start_ub = [&](uint32_t priority, uint32_t port, size_t pool) {
@@ -708,7 +703,7 @@ int main(int argc, char **argv) {
         const bool safe_adxl = scenario == "fabric-register-null-adxl-91";
         const bool direct_vmm = scenario == "fabric-register-null-vmm";
         fabric_legacy_or_unknown_adxl = legacy_adxl || unknown_adxl;
-        fabric_direct_vmm = direct_vmm || scenario == "fabric-vmm-25";
+        fabric_direct_vmm = direct_vmm || scenario == "fabric-vmm-backport";
         fabric_fail_register = scenario == "fabric-partial-register" || scenario == "fabric-start-quarantine" ||
                                legacy_adxl || unknown_adxl || safe_adxl || direct_vmm;
         fabric_fail_deregister = scenario == "fabric-start-quarantine";
@@ -724,13 +719,7 @@ int main(int argc, char **argv) {
         const auto unset = AFS_HIXL_FABRIC_OPTION_UNSET;
         afs_hixl_fabric_options_t tuning{unset, unset, unset, unset, unset};
         const afs_hixl_fabric_options_t *fabric_options = nullptr;
-        if (scenario == "fabric-old-sdk-option") {
-            tuning.enable_aicpu_unfold = 0;
-            fabric_options = &tuning;
-        } else if (scenario == "fabric-old-sdk-batch") {
-            tuning.max_transfer_count_per_batch = 4;
-            fabric_options = &tuning;
-        } else if (scenario == "fabric-sdk-tuning") {
+        if (scenario == "fabric-sdk-tuning" || scenario == "fabric-backport") {
             tuning = {0, 8, 64, 0, 12};
             fabric_options = &tuning;
             expected_fabric_options =
@@ -746,20 +735,12 @@ int main(int argc, char **argv) {
         const int device_id = fabric_affinity_case.empty() ? 0 : numa_user_id;
         const auto status = afs_hixl_start_v1(device_id, "127.0.0.1:7920", port, 4, slots, slots,
             AFS_HIXL_TRANSPORT_HCCS_FABRIC, pool, pool, fabric_options, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
-        if (scenario == "fabric-old-kernel" || scenario == "fabric-old-hdk" || scenario == "fabric-vmm-25" ||
-            scenario == "fabric-old-sdk-option" || scenario == "fabric-old-sdk-batch") {
-            const bool tuning_error = scenario.find("fabric-old-sdk-") == 0;
-            assert(status == (tuning_error ? hixl::PARAM_INVALID : hixl::UNSUPPORTED));
-            assert(runtime == nullptr && actual_domain == 0 && fabric_alloc_attempts == 0);
-            assert(fabric_opens == (scenario == "fabric-vmm-25" ? 1U : 0U));
-            assert(acl_finalize_calls == 1 && registrations == 0);
-            assert(std::strstr(error, tuning_error ? "9.2.0" : scenario == "fabric-old-kernel" ? "5.10.0" : "HDK"));
-            return 0;
-        }
-        if (scenario == "fabric-unknown-versions" || scenario == "fabric-sdk-tuning") {
-            assert(status == hixl::SUCCESS && caps.allocator == 1 && std::strcmp(caps.soc, soc_name) == 0);
+        if (scenario == "fabric-unknown-versions" || scenario == "fabric-backport" ||
+            scenario == "fabric-vmm-backport" || scenario == "fabric-sdk-tuning") {
+            assert(status == hixl::SUCCESS && fabric_alloc_attempts == 2 && registrations == 2);
+            assert(caps.allocator == (fabric_direct_vmm ? 2U : 1U) && std::strcmp(caps.soc, soc_name) == 0);
             assert(caps.auto_connect == injected.auto_connect && caps.client_server_comm == injected.client_server_comm);
-            assert(std::strcmp(caps.hixl, injected.hixl) == 0);
+            assert(std::strcmp(caps.hixl, injected.hixl) == 0 && std::strcmp(caps.hdk, injected.hdk) == 0);
         }
         assert(allocations == 0 && host_alloc_policies.empty());
         if (!fabric_affinity_case.empty()) {
@@ -946,12 +927,13 @@ int main(int argc, char **argv) {
         assert(fabric_allocations.empty() && fabric_registrations.empty() && finalizations == 1);
         return 0;
     }
-    if (scenario == "roce-default-slot-count") {
+    if (scenario == "roce-default-slot-count" || scenario == "roce-unknown-cs") {
         const size_t slots = 256;
         const auto status = afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4, slots, slots,
             AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
         assert(status == hixl::SUCCESS && registrations == 2 * slots);
-        assert(caps.allocator == 0 && std::strcmp(caps.linux_kernel, "4.19.0-2") == 0);
+        assert(device_roce && caps.allocator == 0 && caps.client_server_comm == injected.client_server_comm);
+        assert(std::strcmp(caps.hixl, injected.hixl) == 0);
         assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
         afs_hixl_destroy(runtime);
         assert(allocations == 0);
@@ -1043,12 +1025,10 @@ int main(int argc, char **argv) {
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
             relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
     };
-    if (scenario == "roce-no-cs" || scenario == "roce-old-sdk") {
-        if (scenario == "roce-no-cs") { injected.client_server_comm = 2; }
-        else { std::strcpy(injected.hixl, "9.0.0"); }
+    if (scenario == "roce-no-cs") {
         assert(start() == hixl::UNSUPPORTED);
-        assert(runtime == nullptr && registrations == 0 && acl_finalize_calls == 1);
-        assert(std::strstr(error, "roce:device"));
+        assert(!device_roce && runtime == nullptr && registrations == 0 && acl_finalize_calls == 1);
+        assert(std::strstr(error, "CLIENT_SERVER_COMM"));
         return 0;
     }
     if (scenario == "roce-initialize-failure" || scenario == "roce-pool-initialize-failure") {
