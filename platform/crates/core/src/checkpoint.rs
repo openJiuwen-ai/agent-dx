@@ -7,7 +7,8 @@ pub const RECOVERY_OCI_ROOTFS: &str = "ADX_RECOVERY_OCI_ROOTFS";
 /// Node advertises support for verifying OCI rootfs evidence before restoring.
 pub const RECOVERY_OCI_NODE: &str = "ADX_RECOVERY_OCI";
 
-/// The deployment root for historical Execd trees materialized by this node.
+/// Node label: supported history root. Checkpoint: archive confirmed for this
+/// root in the artifact's shared storage scope.
 pub const RECOVERY_EXECD_HISTORY: &str = "ADX_RECOVERY_EXECD_HISTORY";
 
 /// Verified host tree for the fixed read-only bind at /__adx.

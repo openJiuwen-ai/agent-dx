@@ -1335,7 +1335,17 @@ fn common_environment_is_rendered_to_node_and_api() {
         .services
         .push(serde_json::from_value(json!({"id":"api","role":"apiserver","config":{}})).unwrap());
     deployment = with_package(deployment, root.path());
-    let expected = deployment.runtime_profile.clone();
+    let mut expected = deployment.runtime_profile.clone();
+    expected.as_mut().unwrap().rootfs.path = root
+        .path()
+        .join(format!("runtime/{}.erofs", "c".repeat(64)))
+        .display()
+        .to_string();
+    deployment.runtime_profile.as_mut().unwrap().rootfs.path = root
+        .path()
+        .join("runtime/adx-runtime-rootfs.img")
+        .display()
+        .to_string();
     deployment.runtime_profile.as_mut().unwrap().bootstrap.root = "/opt/adx/runtime/execd".into();
     let output_directory = root.path().join("env-config");
     deployment.render(&output_directory).unwrap();

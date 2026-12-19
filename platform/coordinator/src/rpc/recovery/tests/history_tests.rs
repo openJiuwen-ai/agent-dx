@@ -20,6 +20,7 @@ pub(super) fn bind(stored: &mut StoredEnvironment, cp: &mut adx_core::RestorePoi
     bind.target = "/__adx".into();
     bind.entrypoint = vec![adx_core::runtime_profile::INIT_ENTRY.into()];
     cp.recovery_profile.extend([
+        (RECOVERY_EXECD_HISTORY.into(), ROOT.into()),
         (RECOVERY_EXECD_SHA256.into(), digest),
         (RECOVERY_EXECD_BIND.into(), bind.root.clone()),
     ]);
@@ -105,4 +106,42 @@ async fn recovery_places_history_without_node_rpc_and_rejects_foreign_scope() {
         "source"
     );
     assert!(!rpc.0.state.lock().await.needs_recovery);
+}
+
+#[test]
+fn running_migration_history_requires_archive_at_transfer() {
+    let (mut stored, mut point, mut node) = fixture();
+    bind(&mut stored, &mut point, "a");
+    deploy(&mut node, "b");
+    let mut source: StoredNode = serde_json::from_value(serde_json::json!({
+        "node":node,"shard_id":0,"address":"","proxy_address":"","checkpoint_scopes":["backend"]
+    }))
+    .unwrap();
+    let mut scheduler = Coordinator::new(1, Placement::Pack).unwrap();
+    scheduler.register(node).unwrap();
+    let plan =
+        |source: &StoredNode| checkpoint_spec(&stored, None, Some(source), &BTreeSet::new(), None);
+    for version in ["a", "c"] {
+        deploy(&mut source.node, version);
+        assert_eq!(
+            scheduler
+                .recovery_candidate(&plan(&source).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("target")
+        );
+    }
+    deploy(&mut source.node, "a");
+    source.node.labels.remove(RECOVERY_EXECD_HISTORY);
+    assert!(scheduler
+        .recovery_candidate(&plan(&source).unwrap())
+        .unwrap()
+        .is_none());
+    deploy(&mut source.node, "b");
+    point.recovery_profile.remove(RECOVERY_EXECD_HISTORY);
+    assert!(crate::storage::validate_checkpoint_target(&stored.spec, &point, &source).is_err());
+    point
+        .recovery_profile
+        .insert(RECOVERY_EXECD_HISTORY.into(), ROOT.into());
+    crate::storage::validate_checkpoint_target(&stored.spec, &point, &source).unwrap();
 }

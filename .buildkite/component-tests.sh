@@ -34,6 +34,8 @@ if [[ $component == platform ]]; then
   echo '--- :test_tube: Execd checkpoint history'
   cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --lib -- --ignored --test-threads=1 \
     rpc::recovery::tests::
+  cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --test on_demand \
+    -- --ignored --exact planned_migration_running_bind_to_new_version
   bash build/release/tests/execd_history.sh
   echo '--- :test_tube: Redis snapshot retirement and inventory recovery'
   cargo test --locked --package=adx-coordinator --lib --test snapshots -j "${JOBS:-4}" \

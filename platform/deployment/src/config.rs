@@ -475,12 +475,12 @@ fn ingress_process_mode(service: &Service, ingress_declared: bool) -> Result<Ing
 
 // install.sh links <prefix>/current to a release. Container images use the
 // prefix directly. Keep the configured path so upgrades cannot move the cache.
-fn execd_root(package: &Path) -> PathBuf {
+fn runtime_dir(package: &Path) -> PathBuf {
     package
         .parent()
         .filter(|_| package.ends_with("current"))
         .unwrap_or(package)
-        .join("runtime/execd")
+        .join("runtime")
 }
 
 impl Deployment {
@@ -514,7 +514,7 @@ impl Deployment {
                     .and_then(adx_core::runtime_profile::bind_entry)
                     .ok_or("unsupported runtime class for local bootstrap")?;
                 value["runtime_profile"]["bootstrap"] = serde_json::json!({
-                    "type": "bind", "root": execd_root(Path::new(package)),
+                    "type": "bind", "root": runtime_dir(Path::new(package)).join("execd"),
                     "target": "/__adx", "entrypoint": [entry]
                 });
             }
@@ -597,7 +597,7 @@ impl Deployment {
         let metadata = self.package_dir.join("runtime/adx-runtime-rootfs.json");
         let root = match fs::read(metadata) {
             Ok(bytes) if serde_json::from_slice::<Value>(&bytes)?["layout"] == "split-v1" => {
-                execd_root(&self.package_dir)
+                runtime_dir(&self.package_dir).join("execd")
             }
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -993,8 +993,13 @@ impl Deployment {
                 if Path::new(&profile.rootfs.path)
                     == self.package_dir.join("runtime/adx-runtime-rootfs.img")
                 {
-                    profile.rootfs.path =
-                        format!("{root}/{}.erofs", digest("runtime/adx-runtime-rootfs.img")?);
+                    profile.rootfs.path = runtime_dir(&self.package_dir)
+                        .join(format!(
+                            "{}.erofs",
+                            digest("runtime/adx-runtime-rootfs.img")?
+                        ))
+                        .display()
+                        .to_string();
                 }
                 boot.root = format!("{root}/execd/{}", digest("runtime/adx-execd")?);
                 profile.validate()?;
@@ -1201,7 +1206,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
     deployment.artifacts_file = input.artifacts_file;
     if let Some(value) = input.package_dir {
         if let Some(runtime) = &mut deployment.runtime_profile {
-            runtime.bootstrap.root = execd_root(&value).display().to_string();
+            runtime.bootstrap.root = runtime_dir(&value).join("execd").display().to_string();
             runtime.rootfs.path = value
                 .join("runtime/adx-runtime-rootfs.img")
                 .display()

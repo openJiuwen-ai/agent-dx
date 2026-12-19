@@ -286,21 +286,28 @@ impl Sandboxd {
         if let Some(e) = &config.runtime_profile {
             e.validate()?;
             if e.rootfs.r#type == "local" {
-                let path = &e.rootfs.path;
-                let metadata = std::fs::metadata(path)
-                    .map_err(|error| Error::Invalid(format!("runtime artifact {path}: {error}")))?;
-                if !metadata.is_file() {
-                    return Err(Error::Invalid(
-                        "runtime artifact must be a regular EROFS file".into(),
-                    ));
-                }
-                use std::io::{Read, Seek, SeekFrom};
-                let mut f = std::fs::File::open(path).map_err(unavailable)?;
-                let mut magic = [0; 4];
-                f.seek(SeekFrom::Start(1024)).map_err(unavailable)?;
-                f.read_exact(&mut magic).map_err(unavailable)?;
-                if magic != [0xe2, 0xe1, 0xf5, 0xe0] {
-                    return Err(Error::Invalid("runtime artifact is not EROFS".into()));
+                let bootstrap = &e.bootstrap;
+                let separate = (bootstrap.r#type == "erofs" && bootstrap.root != e.rootfs.path)
+                    .then_some(&bootstrap.root);
+                for path in std::iter::once(&e.rootfs.path).chain(separate) {
+                    let metadata = std::fs::metadata(path).map_err(|error| {
+                        Error::Invalid(format!("runtime artifact {path}: {error}"))
+                    })?;
+                    if !metadata.is_file() {
+                        return Err(Error::Invalid(
+                            "runtime artifact must be a regular EROFS file".into(),
+                        ));
+                    }
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut f = std::fs::File::open(path).map_err(unavailable)?;
+                    let mut magic = [0; 4];
+                    f.seek(SeekFrom::Start(1024)).map_err(unavailable)?;
+                    f.read_exact(&mut magic).map_err(unavailable)?;
+                    if magic != [0xe2, 0xe1, 0xf5, 0xe0] {
+                        return Err(Error::Invalid(format!(
+                            "runtime artifact {path} is not EROFS"
+                        )));
+                    }
                 }
             }
         }
@@ -1530,15 +1537,21 @@ impl Sandboxd {
         // A custom bind uses the execution image instead of the node's default EROFS.
         let mut profile = BTreeMap::new();
         if bind.is_none() || !spec.custom_rootfs() {
-            let root = rootfs_identity(self.config.runtime_profile.as_ref())?;
-            if root != self.rootfs_identity {
+            // Local-only bind profiles use the immutable session root. Portable
+            // recovery remeasures the image against the published fingerprint.
+            if published.is_some()
+                && rootfs_identity(self.config.runtime_profile.as_ref())? != self.rootfs_identity
+            {
                 return Err(Error::Unavailable(
                     "rootfs changed during node session".into(),
                 ));
             }
-            let root = root.ok_or_else(|| Error::Invalid("missing default root".into()))?;
-            profile.insert("ADX_RECOVERY_ROOTFS_PATH".into(), root.path);
-            profile.insert("ADX_RECOVERY_ROOTFS_SHA256".into(), root.sha256);
+            let root = self
+                .rootfs_identity
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("missing default root".into()))?;
+            profile.insert("ADX_RECOVERY_ROOTFS_PATH".into(), root.path.clone());
+            profile.insert("ADX_RECOVERY_ROOTFS_SHA256".into(), root.sha256.clone());
         }
         if let Some(path) = self
             .config

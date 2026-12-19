@@ -95,6 +95,7 @@ fn measured_requirements(
 pub(crate) fn checkpoint_requirements(
     spec: &EnvironmentSpec,
     profile: &BTreeMap<String, String>,
+    before_pause: bool,
 ) -> Result<BTreeMap<String, String>> {
     let invalid =
         || Error::Invalid("checkpoint recovery requires a verified execution rootfs".into());
@@ -116,12 +117,16 @@ pub(crate) fn checkpoint_requirements(
         return Err(invalid());
     }
     if let Some(bind) = bind {
-        if !bind.matches_execd(profile) {
+        // A restored instance can run A on a B node. Before Pause only,
+        // use the actual binding if this source can archive it.
+        if !(bind.matches_execd(profile) || before_pause && bind.history_compatible(profile)) {
             return Err(invalid());
         }
-        for key in [RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256] {
-            required.insert(key.into(), profile[key].clone());
-        }
+        required.insert(RECOVERY_EXECD_BIND.into(), bind.root.clone());
+        required.insert(
+            RECOVERY_EXECD_SHA256.into(),
+            bind.execd_digest().ok_or_else(invalid)?.into(),
+        );
     }
     if spec.custom_rootfs() {
         let image = immutable_oci_rootfs(spec).ok_or_else(invalid)?;
@@ -140,11 +145,11 @@ pub(crate) fn validate_checkpoint_target(
     checkpoint: &adx_core::RestorePoint,
     target: &StoredNode,
 ) -> Result<()> {
-    let mut required = checkpoint_requirements(spec, &checkpoint.recovery_profile)?;
-    if spec
-        .execd_bind()
-        .is_some_and(|bind| bind.history_compatible(&target.node.labels))
-    {
+    let mut required = checkpoint_requirements(spec, &checkpoint.recovery_profile, false)?;
+    if spec.execd_bind().is_some_and(|bind| {
+        bind.history_compatible(&checkpoint.recovery_profile)
+            && bind.history_compatible(&target.node.labels)
+    }) {
         required.remove(RECOVERY_EXECD_BIND);
         required.remove(RECOVERY_EXECD_SHA256);
     }

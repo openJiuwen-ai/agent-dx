@@ -127,11 +127,17 @@ fn checkpoint_placement(
             "planned migration requires a default local rootfs".into(),
         ));
     }
-    let mut required = crate::storage::checkpoint_requirements(&stored.spec, profile)?;
+    let bind = stored.spec.execd_bind();
+    // Before Pause the source advertises archive capability. After Pause only
+    // the captured profile can establish publication in the selected scope.
+    let history = bind
+        .filter(|b| b.history_compatible(profile))
+        .and_then(|b| b.runtime_dir());
+    let mut required =
+        crate::storage::checkpoint_requirements(&stored.spec, profile, checkpoint.is_none())?;
     required.insert("ADX_CHECKPOINT_STORAGE".into(), alias.clone());
     required.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
     let mut spec = stored.spec.clone();
-    let history = checkpoint.and_then(|_| stored.spec.execd_bind()?.runtime_dir());
     spec.scheduling.recovering = history.is_some();
     require_checkpoint(&mut spec.scheduling, required, history);
     let source_id = &stored.assignment.node_id;
@@ -601,6 +607,12 @@ mod tests {
             "ADX_RECOVERY_EXECD_HISTORY".into(),
             "/opt/adx/runtime".into(),
         );
+        assert!(!filter.scheduling.matches_node(&cold));
+        point.recovery_profile.insert(
+            "ADX_RECOVERY_EXECD_HISTORY".into(),
+            "/opt/adx/runtime".into(),
+        );
+        let filter = place(&stored, &point).unwrap();
         assert!(filter.scheduling.matches_node(&cold));
         let mut receiver = target.clone();
         receiver.labels = cold.clone();

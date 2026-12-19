@@ -260,7 +260,7 @@ fn inherit_template(
         if !snapshot.artifact.scope.is_empty() && !evidence.is_empty() {
             require_label(policy, "ADX_CHECKPOINT_SCOPE", &snapshot.artifact.scope);
             (!local_only)
-                .then(|| crate::storage::checkpoint_requirements(template, evidence))
+                .then(|| crate::storage::checkpoint_requirements(template, evidence, false))
                 .transpose()?
         } else {
             None
@@ -271,7 +271,8 @@ fn inherit_template(
         super::recovery::require_checkpoint(
             &mut spec.scheduling,
             required,
-            bind.and_then(|b| b.runtime_dir()),
+            bind.filter(|b| snapshot.artifact.storage == "local" || b.history_compatible(evidence))
+                .and_then(|b| b.runtime_dir()),
         );
         spec.scheduling.validate()?;
     }
@@ -472,6 +473,11 @@ mod tests {
         );
         assert!(!restored.scheduling.matches_node(&labels));
         labels.insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        assert!(!restored.scheduling.matches_node(&labels));
+        snapshot
+            .recovery_profile
+            .insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        let restored = clone(&snapshot).unwrap();
         assert!(restored.scheduling.matches_node(&labels));
         assert_eq!(
             inherit_template(restored.clone().into(), &snapshot, Some(&restored)).unwrap(),

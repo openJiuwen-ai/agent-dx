@@ -1,7 +1,7 @@
 use super::{Durability, OperationResult, Services};
 use adx_core::{
-    Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Event, LifecycleKind,
-    Result,
+    checkpoint::RECOVERY_EXECD_HISTORY, Assignment, EnvironmentRecord, EnvironmentSpec,
+    EnvironmentState, Error, Event, LifecycleKind, Result,
 };
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -1275,55 +1275,67 @@ impl Controller {
             .ok_or(Error::Conflict)?
             .store;
         store.validate_policy(policy)?;
-        let tree = match (
-            self.services.runtime.execd_history(),
-            self.record.spec.execd_bind(),
-        ) {
-            (Some(history), Some(bind))
-                if policy != adx_core::lifecycle::CheckpointStorage::Local
-                    && store.storage_alias() != "local" =>
-            {
-                history.prepare(Some(store), bind, false).await?
+        if policy != adx_core::lifecycle::CheckpointStorage::Local
+            && store.storage_alias() != "local"
+        {
+            if let (Some(history), Some(bind)) = (
+                self.services.runtime.execd_history(),
+                self.record.spec.execd_bind(),
+            ) {
+                let tree = history.prepare(store, bind, false).await?;
+                let mut profile = self.recovery_profile(tree).await?;
+                profile.insert(
+                    RECOVERY_EXECD_HISTORY.into(),
+                    history.root().display().to_string(),
+                );
+                return Ok(profile);
             }
-            _ => None,
-        };
-        self.recovery_profile(tree).await
+        }
+        self.recovery_profile(None).await
     }
 
     async fn verify_restore(&self, cp: &adx_core::RestorePoint) -> Result<()> {
-        let transferred = cp.origin.as_ref().is_some_and(|origin| {
-            origin.environment_id == self.record.spec.id
-                && origin.ownership_generation != self.record.assignment.generation
-        });
+        let bind = self.record.spec.execd_bind();
+        let incompatible =
+            || Error::Invalid("checkpoint recovery profile is unavailable or incompatible".into());
+        if cp.recovery_profile.is_empty() {
+            let transferred = cp.origin.as_ref().is_some_and(|origin| {
+                origin.environment_id == self.record.spec.id
+                    && origin.ownership_generation != self.record.assignment.generation
+            });
+            return if !transferred && bind.is_none() {
+                Ok(())
+            } else {
+                Err(incompatible())
+            };
+        }
+        let expected = &cp.recovery_profile;
+        let mut archived = None;
         let mut tree = None;
-        if let (Some(history), Some(bind)) = (
-            self.services.runtime.execd_history(),
-            self.record.spec.execd_bind(),
-        ) {
-            if !bind.matches_execd(&cp.recovery_profile) {
+        if let Some(bind) = bind {
+            if !bind.matches_execd(expected) {
                 return Err(Error::Invalid("Execd capture identity mismatch".into()));
             }
-            tree = Some(
-                history
-                    .prepare_restore(
-                        &self.services,
-                        bind,
-                        &cp.artifact.storage,
-                        &cp.artifact.scope,
-                    )
-                    .await?,
-            );
-        }
-        if cp.recovery_profile.is_empty() {
-            if !transferred && self.record.spec.execd_bind().is_none() {
-                return Ok(());
+            // A publication record authorizes a download, not a different executable.
+            if bind.history_compatible(expected) {
+                archived = expected.get(RECOVERY_EXECD_HISTORY);
+                if let Some(history) = self.services.runtime.execd_history() {
+                    tree = Some(
+                        history
+                            .prepare_restore(&self.services, bind, &cp.artifact)
+                            .await?,
+                    );
+                }
             }
-        } else if self.recovery_profile(tree).await? == cp.recovery_profile {
-            return Ok(());
         }
-        Err(Error::Invalid(
-            "checkpoint recovery profile is unavailable or incompatible".into(),
-        ))
+        let mut measured = self.recovery_profile(tree).await?;
+        if let Some(root) = archived {
+            measured.insert(RECOVERY_EXECD_HISTORY.into(), root.clone());
+        }
+        if &measured != expected {
+            return Err(incompatible());
+        }
+        Ok(())
     }
 
     fn publish_view(&self) {
@@ -1942,14 +1954,16 @@ impl Controller {
                                 .as_ref()
                                 .ok_or(Error::Conflict)?
                                 .store;
+                            let verify_started = Instant::now();
                             self.verify_restore(&cp).await?;
+                            let verify_restore_ms = verify_started.elapsed().as_secs_f64() * 1_000.0;
                             let artifact_started = Instant::now();
                             let path = store.prepare_restore(&cp.artifact).await?;
                             adx_observability::info!(
                                 event = "environment_restore_artifact",
                                 environment_id = %self.record.spec.id, runtime_id = %self.record.runtime.id,
                                 snapshot_id = %cp.id, storage = %cp.artifact.storage,
-                                artifact_ms = artifact_started.elapsed().as_secs_f64() * 1_000.0,
+                                verify_restore_ms, artifact_ms = artifact_started.elapsed().as_secs_f64() * 1_000.0,
                                 "checkpoint artifact ready for restore"
                             );
                             // Retain through the RPC, including ambiguous failure.

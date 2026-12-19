@@ -427,7 +427,12 @@ impl Adxlet {
         });
         if failure.is_none() && inputs_ready && known_inputs {
             if let Some(history) = self.services.runtime.execd_history() {
-                history.inventory_ready();
+                let history = history.clone();
+                tokio::task::spawn_blocking(move || history.inventory_ready())
+                    .await
+                    .map_err(|e| {
+                        Error::Unavailable(format!("Execd inventory cleanup failed: {e}"))
+                    })?;
             }
             if let Some(checkpoint) = &self.services.checkpoint {
                 let retained = tokio::task::spawn_blocking(move || {

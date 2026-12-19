@@ -1133,30 +1133,39 @@ impl Controller {
         if cp.expired(now()?) {
             return Err(Error::Invalid("checkpoint expired".into()).into());
         }
-        self.verify_restore(&cp).await.map_err(|error| {
-            // Only bind deployments can need a transient Execd fetch. Keep
-            // existing checkpoint and runtime failures on their original path.
-            if self.record.spec.execd_bind().is_some() {
-                ResumeFailure::admission(error)
-            } else {
-                error.into()
-            }
-        })?;
-        let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
         let resume_started = Instant::now();
-        let prepare_started = Instant::now();
         let submissions = self.submissions.clone();
-        let path = tokio::select! {
+        let prepare = async {
+            self.verify_restore(&cp).await.map_err(|error| {
+                // Only bind deployments can need a transient Execd fetch. Keep
+                // existing checkpoint and runtime failures on their original path.
+                if self.record.spec.execd_bind().is_some() {
+                    ResumeFailure::admission(error)
+                } else {
+                    error.into()
+                }
+            })?;
+            let verify_restore_ms = resume_started.elapsed().as_secs_f64() * 1_000.0;
+            let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
+            let prepare_started = Instant::now();
+            let path = services
+                .store
+                .prepare_restore(&cp.artifact)
+                .await
+                .map_err(|error| ResumeFailure {
+                    retry_admission: error == Error::NotFound,
+                    error,
+                })?;
+            Ok::<_, ResumeFailure>((path, verify_restore_ms, prepare_started))
+        };
+        let (path, verify_restore_ms, prepare_started) = tokio::select! {
             biased;
             _ = submissions.cancelled() => {
                 return Err(Error::Unavailable(
                     "restore interrupted by accepted deletion".into(),
                 ).into());
             }
-            path = services.store.prepare_restore(&cp.artifact) => path.map_err(|error| ResumeFailure {
-                retry_admission: error == Error::NotFound,
-                error,
-            })?,
+            result = prepare => result?,
         };
         let prepare_restore_ms = prepare_started.elapsed().as_secs_f64() * 1_000.0;
         let input_started = Instant::now();
@@ -1235,7 +1244,7 @@ impl Controller {
         adx_observability::info!(
             event = "environment_resume_stages",
             environment_id = %self.record.spec.id, runtime_id = %self.record.runtime.id,
-            prepare_restore_ms, input_commit_ms, restore_execution_ms,
+            verify_restore_ms, prepare_restore_ms, input_commit_ms, restore_execution_ms,
             result_commit_ms = commit_started.elapsed().as_secs_f64() * 1_000.0,
             total_ms = resume_started.elapsed().as_secs_f64() * 1_000.0,
             published = result.as_ref().is_ok_and(|result| result.durability == Durability::Published),

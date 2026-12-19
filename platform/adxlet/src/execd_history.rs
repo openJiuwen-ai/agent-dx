@@ -24,7 +24,7 @@ const MIN_IDLE: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct VerifiedTree {
     digest: String,
-    identity: String,
+    identity: (u64, u64, i64, i64),
 }
 
 impl VerifiedTree {
@@ -48,6 +48,13 @@ pub struct History {
     slots: Semaphore,
     #[cfg(test)]
     operations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    before_install: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     cache: Cache,
     // A reusable local snapshot can outlive its creating controller.
     snapshots: Mutex<BTreeMap<String, Arc<()>>>,
@@ -64,6 +71,7 @@ enum Retention {
 #[derive(Default)]
 struct Entry {
     resident: Resident,
+    install: Arc<tokio::sync::Mutex<()>>,
     retention: Retention,
     evicting: bool,
     last_use: Option<Instant>,
@@ -87,10 +95,6 @@ fn quarantine(root: &Path, cache: &Cache, victim: &str) -> Result<PathBuf> {
         .join("execd")
         .join(format!(".remove-{}", uuid::Uuid::new_v4()));
     let moved = fs::rename(root.join("execd").join(victim), &quarantine);
-    // Retire the old marker before another installation can claim this digest.
-    if moved.is_ok() {
-        let _ = fs::remove_file(marker(root, victim));
-    }
     let mut entries = cache.lock().map_err(io)?;
     let entry = entries.get_mut(victim).ok_or_else(invalid)?;
     entry.evicting = false;
@@ -111,7 +115,7 @@ fn cache_install(
     budget: u64,
     digest: &str,
     data: &[u8],
-) -> Result<Option<VerifiedTree>> {
+) -> Result<VerifiedTree> {
     let size = data.len() as u64;
     let limit = budget
         .checked_sub(size)
@@ -128,6 +132,7 @@ fn cache_install(
             .victim(
                 entries
                     .iter()
+                    .filter(|(id, _)| id.as_str() != digest)
                     .map(|(id, e)| (id.as_str(), &e.resident, e.eligible_use(now))),
             )?;
             let Some((id, _)) = candidate else {
@@ -143,26 +148,21 @@ fn cache_install(
     }
     let result = install(root, digest, data);
     if result.is_err() {
+        // The rename may already have committed before a directory sync failed.
+        let bytes = root
+            .join("execd")
+            .join(digest)
+            .join("usr/local/bin/adx-execd")
+            .symlink_metadata()
+            .map_or(0, |m| m.len());
         let mut entries = cache.lock().map_err(io)?;
-        entries.get_mut(digest).ok_or_else(invalid)?.resident.bytes = 0;
+        entries.get_mut(digest).ok_or_else(invalid)?.resident.bytes = bytes;
     }
     result
 }
 
-// The marker lives outside the guest tree. Replacing a downloaded file with a
-// deployment changes its inode, so it can no longer be reclaimed as a download.
-fn marker(root: &Path, digest: &str) -> PathBuf {
-    root.join("execd").join(format!(".{digest}.cached"))
-}
-
-fn file_id(info: &fs::Metadata) -> String {
-    format!(
-        "{}:{}:{}:{}",
-        info.dev(),
-        info.ino(),
-        info.ctime(),
-        info.ctime_nsec()
-    )
+fn file_id(info: &fs::Metadata) -> (u64, u64, i64, i64) {
+    (info.dev(), info.ino(), info.ctime(), info.ctime_nsec())
 }
 
 fn inventory(root: &Path, current: &str) -> Result<Cache> {
@@ -170,29 +170,37 @@ fn inventory(root: &Path, current: &str) -> Result<Cache> {
     for entry in fs::read_dir(root.join("execd")).map_err(io)? {
         let entry = entry.map_err(io)?;
         let name = entry.file_name();
-        let Some(id) = name
-            .to_str()
-            .filter(|s| *s != current && adx_core::checkpoint::is_sha256(s))
-        else {
+        let Some(id) = name.to_str() else { continue };
+        let path = entry.path();
+        if id
+            .strip_prefix(".prepare-")
+            .or_else(|| id.strip_prefix(".remove-"))
+            .is_some_and(|suffix| uuid::Uuid::try_parse(suffix).is_ok())
+        {
+            if trusted(&path, true).is_ok() {
+                if let Err(error) = fs::remove_dir_all(&path) {
+                    adx_observability::warn!(%error, %id, "cannot clean interrupted Execd installation");
+                }
+            }
             continue;
+        }
+        if id == current || !adx_core::checkpoint::is_sha256(id) {
+            continue;
+        }
+        let info = match trusted(&path, true)
+            .and_then(|_| trusted(&path.join("usr/local/bin/adx-execd"), false))
+        {
+            Ok(info) => info,
+            Err(error) => {
+                adx_observability::warn!(%error, %id, "skipping invalid historical Execd tree");
+                continue;
+            }
         };
-        trusted(&entry.path(), true)?;
-        let elf = entry.path().join("usr/local/bin/adx-execd");
-        let info = trusted(&elf, false)?;
-        let path = marker(root, id);
-        let identity = file_id(&info);
-        let owned = trusted(&path, false).is_ok_and(|m| m.len() == identity.len() as u64)
-            && fs::read(path).is_ok_and(|s| s == identity.as_bytes());
         entries.insert(
             id.into(),
             Entry {
                 resident: Resident::new(info.len()),
-                retention: if owned {
-                    Retention::PendingInventory
-                } else {
-                    Retention::Protected
-                },
-                last_use: Some(Instant::now()),
+                retention: Retention::PendingInventory,
                 ..Default::default()
             },
         );
@@ -236,6 +244,8 @@ impl History {
             slots: Semaphore::new(2),
             #[cfg(test)]
             operations: Default::default(),
+            #[cfg(test)]
+            before_install: Default::default(),
             cache: inventory(root, digest)?,
             snapshots: Mutex::default(),
         })))
@@ -258,7 +268,7 @@ impl History {
     }
 
     // Preserve a controller's pin across a concurrent eviction. Preparation
-    // must retry after the old tree and marker have both been retired.
+    // must retry after the old tree has been retired.
     fn pin_digest(&self, digest: &str) -> (Option<Arc<()>>, bool) {
         if digest == self.current {
             return (None, false);
@@ -291,11 +301,26 @@ impl History {
         snapshots.remove(location);
     }
 
+    // Only after the complete controller and local snapshot inventory can we
+    // retire old releases. New downloads are managed by the normal budget.
     pub(crate) fn inventory_ready(&self) {
+        let mut victims = Vec::new();
         let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in entries.values_mut() {
+        for (id, entry) in entries.iter_mut() {
             if entry.retention == Retention::PendingInventory {
                 entry.retention = Retention::Managed;
+                if entry.resident.idle() {
+                    entry.evicting = true;
+                    victims.push(id.clone());
+                }
+            }
+        }
+        drop(entries);
+        for id in victims {
+            if let Err(error) = quarantine(&self.root, &self.cache, &id)
+                .and_then(|path| fs::remove_dir_all(path).map_err(io))
+            {
+                adx_observability::warn!(%error, %id, "cannot remove unused Execd tree");
             }
         }
     }
@@ -318,18 +343,14 @@ impl History {
         self: &Arc<Self>,
         services: &crate::Services,
         bind: &Bootstrap,
-        storage: &str,
-        scope: &str,
+        artifact: &adx_core::CheckpointArtifact,
     ) -> Result<VerifiedTree> {
-        let store = if storage == "local" || scope.is_empty() {
-            None
-        } else {
-            let store = &services.checkpoint.as_ref().ok_or(Error::Conflict)?.store;
-            if store.storage_alias() != storage || store.shared_scope() != Some(scope) {
-                return Err(Error::Conflict);
-            }
-            Some(store)
-        };
+        let store = &services.checkpoint.as_ref().ok_or(Error::Conflict)?.store;
+        if store.storage_alias() != artifact.storage
+            || store.shared_scope() != Some(artifact.scope.as_str())
+        {
+            return Err(Error::Conflict);
+        }
         tokio::time::timeout(services.operation_timeout, self.prepare(store, bind, true))
             .await
             .map_err(|_| Error::Unavailable("Execd preparation timed out".into()))??
@@ -338,18 +359,15 @@ impl History {
 
     pub(crate) async fn prepare(
         self: &Arc<Self>,
-        store: Option<&Arc<dyn CheckpointAccess>>,
+        store: &Arc<dyn CheckpointAccess>,
         bind: &Bootstrap,
         restore: bool,
     ) -> Result<Option<VerifiedTree>> {
         let digest = self.validate(bind)?;
-        let scope = match store {
-            Some(store) => store
-                .shared_scope()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(invalid)?,
-            None => "",
-        };
+        let scope = store
+            .shared_scope()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?;
         let key = (scope.to_string(), digest.to_string(), restore);
         let flight = {
             let mut tasks = self.flights.lock().map_err(io)?;
@@ -361,7 +379,7 @@ impl History {
             } else {
                 let f = self
                     .clone()
-                    .prepare_once(store.cloned(), bind.clone(), restore)
+                    .prepare_once(store.clone(), bind.clone(), restore)
                     .boxed()
                     .shared();
                 tasks.insert(key, f.downgrade().ok_or_else(invalid)?);
@@ -373,7 +391,7 @@ impl History {
 
     async fn prepare_once(
         self: Arc<Self>,
-        store: Option<Arc<dyn CheckpointAccess>>,
+        store: Arc<dyn CheckpointAccess>,
         bind: Bootstrap,
         restore: bool,
     ) -> Result<Option<VerifiedTree>> {
@@ -382,15 +400,35 @@ impl History {
         if evicting {
             return Err(io("Execd cache entry being removed"));
         }
+        // A cancelled last waiter drops its shared future, but an installer
+        // already on a blocking thread still owns this digest until publication.
+        let install = if restore && pin.is_some() {
+            let lock = {
+                let entries = self.cache.lock().map_err(io)?;
+                entries.get(digest).ok_or_else(invalid)?.install.clone()
+            };
+            Some(lock.lock_owned().await)
+        } else {
+            None
+        };
         let _permit = self.slots.acquire().await.map_err(io)?;
         #[cfg(test)]
         self.operations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if restore && (store.is_none() || tokio::fs::try_exists(&bind.root).await.map_err(io)?) {
-            return Self::measure(&bind).await.map(Some);
+        if restore {
+            if digest == self.current {
+                return Self::measure(&bind).await.map(Some);
+            }
+            if tokio::fs::try_exists(&bind.root).await.map_err(io)? {
+                match Self::measure(&bind).await {
+                    Ok(tree) => return Ok(Some(tree)),
+                    Err(error) => {
+                        adx_observability::warn!(%error, %digest, "reloading invalid Execd cache entry")
+                    }
+                }
+            }
         }
         // A filesystem store checks the mount and namespace before use.
-        let store = store.ok_or_else(invalid)?;
         let store = tokio::task::spawn_blocking(move || store.execd_store())
             .await
             .map_err(io)??;
@@ -400,15 +438,17 @@ impl History {
             let key = digest.to_owned();
             let budget = self.cache_bytes;
             let installed = tokio::task::spawn_blocking(move || {
-                let _pin = pin;
+                let _guards = (pin, install);
+                #[cfg(test)]
+                if let Some((ready, resume)) = history.before_install.lock().unwrap().take() {
+                    ready.send(()).unwrap();
+                    resume.blocking_recv().unwrap();
+                }
                 cache_install(&history.root, &history.cache, budget, &key, &data)
             })
             .await
             .map_err(io)??;
-            match installed {
-                Some(proof) => Ok(Some(proof)),
-                None => Self::measure(&bind).await.map(Some),
-            }
+            Ok(Some(installed))
         } else {
             let elf = Path::new(&bind.root).join("usr/local/bin/adx-execd");
             let size = tokio::fs::metadata(&elf).await.map_err(io)?.len() as usize;
@@ -447,7 +487,7 @@ fn write_private(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     file.sync_all().map_err(io)
 }
 
-fn install(root: &Path, digest: &str, data: &[u8]) -> Result<Option<VerifiedTree>> {
+fn install(root: &Path, digest: &str, data: &[u8]) -> Result<VerifiedTree> {
     adx_core::checkpoint::verify_elf(data, std::env::consts::ARCH)?;
     let parent = root.join("execd");
     trusted(&parent, true)?;
@@ -464,27 +504,22 @@ fn install(root: &Path, digest: &str, data: &[u8]) -> Result<Option<VerifiedTree
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).map_err(io)?;
             File::open(&dir).and_then(|d| d.sync_all()).map_err(io)?;
         }
-        // rename cannot replace a populated directory. A concurrent winner
-        // must still pass the same restore-time shape and digest checks.
-        let measurement = match fs::rename(&staged, &tree) {
-            Ok(()) => {
-                let info = tree
-                    .join("usr/local/bin/adx-execd")
-                    .metadata()
-                    .map_err(io)?;
-                // A missing marker makes the next process keep this tree.
-                let identity = file_id(&info);
-                let _ = write_private(&marker(root, digest), identity.as_bytes(), 0o444);
-                Some(VerifiedTree {
-                    digest: digest.to_owned(),
-                    identity,
-                })
-            }
-            Err(_) if tree.is_dir() => None,
-            Err(e) => return Err(io(e)),
-        };
+        // Only a verified replacement can displace a damaged historical tree.
+        // The current deployment never enters this path.
+        if tree.try_exists().map_err(io)? {
+            trusted(&tree, true)?;
+            fs::rename(&tree, tmp.join("broken")).map_err(io)?;
+        }
+        fs::rename(&staged, &tree).map_err(io)?;
         File::open(parent).and_then(|d| d.sync_all()).map_err(io)?;
-        Ok(measurement)
+        let info = tree
+            .join("usr/local/bin/adx-execd")
+            .metadata()
+            .map_err(io)?;
+        Ok(VerifiedTree {
+            digest: digest.into(),
+            identity: file_id(&info),
+        })
     })();
     let _ = fs::remove_dir_all(tmp);
     result
@@ -502,9 +537,7 @@ mod tests {
         let root = dir.path();
         let id = "a".repeat(64);
         let tree = root.join("execd").join(&id);
-        let marker = marker(root, &id);
         fs::create_dir_all(&tree).unwrap();
-        fs::write(&marker, "old").unwrap();
         let cache = Cache::default();
         cache
             .lock()
@@ -516,9 +549,8 @@ mod tests {
         // Interleave a new install as soon as the digest is available again.
         assert!(!cache.lock().unwrap().contains_key(&id));
         fs::create_dir(&tree).unwrap();
-        write_private(&marker, b"new", 0o444).unwrap();
         fs::remove_dir_all(old).unwrap();
-        assert_eq!(fs::read(marker).unwrap(), b"new");
+        assert!(tree.is_dir());
 
         // A pin acquired between victim selection and rename follows the reinstall.
         let entry = Entry {
@@ -556,6 +588,7 @@ mod tests {
         let digest = a.execd_digest().unwrap();
         let source = History::open(&a, 1).unwrap().unwrap();
         let b = fixture("B");
+        fs::create_dir(root.join("B/execd").join(digest)).unwrap();
         let target = History::open(&b, MAX_ELF as u64).unwrap().unwrap();
         let bind = |node: &History, digest: &str| Bootstrap {
             root: node.root.join("execd").join(digest).display().to_string(),
@@ -577,25 +610,16 @@ mod tests {
             )
         };
         let store = backend("scope");
-        assert!(target.prepare(Some(&store), &cold, true).await.is_err());
-        let upload = source
-            .prepare(Some(&store), &a, false)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(target.prepare(&store, &cold, true).await.is_err());
+        let upload = source.prepare(&store, &a, false).await.unwrap().unwrap();
         assert_eq!(upload.recheck(&a).unwrap(), digest);
-        assert!(source
-            .prepare(Some(&store), &a, false)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(source.prepare(&store, &a, false).await.unwrap().is_none());
         let small = History::open(&b, 1).unwrap().unwrap();
-        assert!(small.prepare(Some(&store), &cold, true).await.is_err());
-        assert!(!Path::new(&cold.root).exists());
-        let results = futures_util::future::join_all(
-            (0..100).map(|_| target.prepare(Some(&store), &cold, true)),
-        )
-        .await;
+        assert!(small.prepare(&store, &cold, true).await.is_err());
+        assert!(!Path::new(&cold.root).join("usr").exists());
+        let results =
+            futures_util::future::join_all((0..100).map(|_| target.prepare(&store, &cold, true)))
+                .await;
         // One miss before publication plus one download for all 100 clients.
         assert_eq!(
             target.operations.load(std::sync::atomic::Ordering::Relaxed),
@@ -614,14 +638,14 @@ mod tests {
             b.execd_digest().unwrap()
         );
         let second = backend("other");
-        target.prepare(Some(&second), &cold, false).await.unwrap();
+        target.prepare(&second, &cold, false).await.unwrap();
         let c = History::open(&fixture("C"), MAX_ELF as u64)
             .unwrap()
             .unwrap();
         let next = bind(&c, digest);
         // Cancel the caller that started the download while another is waiting.
-        let mut leader = Box::pin(c.prepare(Some(&second), &next, true));
-        let mut waiter = Box::pin(c.prepare(Some(&second), &next, true));
+        let mut leader = Box::pin(c.prepare(&second, &next, true));
+        let mut waiter = Box::pin(c.prepare(&second, &next, true));
         assert!(futures_util::poll!(&mut leader).is_pending());
         assert!(futures_util::poll!(&mut waiter).is_pending());
         drop(leader);
@@ -636,7 +660,7 @@ mod tests {
             proof.recheck(&cold).is_err(),
             "replaced inode cannot reuse a measurement"
         );
-        assert!(target.prepare(None, &cold, true).await.is_ok());
+        assert!(History::measure(&cold).await.is_ok());
         // Under pressure the active pin and local recovery each independently
         // prohibit eviction. Once neither applies, an idle download is reusable space.
         let key = b.execd_digest().unwrap();
@@ -648,12 +672,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(cache_install(&restarted.root, &restarted.cache, budget, key, &data).is_err());
+        let retained = restarted.pin(&next);
         restarted.inventory_ready();
+        drop(retained);
         {
             let previous = restarted.cache.lock().unwrap();
             assert!(previous[digest].retention == Retention::Managed);
             assert_eq!(previous[digest].resident.bytes, size);
         }
+        // A new node session with no references can discard the old deployment.
+        let stale = root
+            .join("B/execd")
+            .join(format!(".prepare-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&stale).unwrap();
+        let clean = History::open(&b, 1).unwrap().unwrap();
+        assert!(!stale.exists());
+        clean.inventory_ready();
+        assert!(!Path::new(&cold.root).exists());
+        assert!(Path::new(&b.root).exists());
+        let retry_node = History::open(&b, size).unwrap().unwrap();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = tokio::sync::oneshot::channel();
+        *retry_node.before_install.lock().unwrap() = Some((ready, blocked));
+        let mut first = Box::pin(retry_node.prepare(&store, &cold, true));
+        tokio::select! {
+            _ = started => drop(first),
+            _ = &mut first => panic!("install did not block"),
+        }
+        let mut retry = Box::pin(retry_node.prepare(&store, &cold, true));
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        assert_eq!(
+            retry_node
+                .operations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        resume.send(()).unwrap();
+        retry.await.unwrap();
+        assert_eq!(
+            retry_node.cache.lock().unwrap()[digest].resident.bytes,
+            size
+        );
         let pin = c.pin(&next);
         let expire = || {
             let mut entries = c.cache.lock().unwrap();
@@ -678,7 +737,9 @@ mod tests {
         let mut corrupt = data;
         *corrupt.last_mut().unwrap() ^= 1;
         fs::write(cached, corrupt).unwrap();
-        assert!(c.prepare(Some(&second), &next, true).await.is_err());
+        assert!(History::measure(&next).await.is_err());
+        c.prepare(&second, &next, true).await.unwrap();
+        assert_eq!(recovery::verify_execd(&next).unwrap(), digest);
         c.release_snapshot(&snapshot.artifact.location);
         expire();
         let data = fs::read(root.join("B.elf")).unwrap();
