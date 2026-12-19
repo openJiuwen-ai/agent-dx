@@ -103,11 +103,22 @@ impl EnvironmentService {
                     break;
                 };
                 let mut creates = service.creates.lock().await;
-                let expired = creates.expire_pending(Instant::now(), retention);
+                let now = Instant::now();
+                let retired = creates.completed.expire(now);
+                let expired = creates.expire_pending(now, retention);
                 let mut names = service.names.lock().await;
                 for (id, key) in expired {
                     if names.get(&id) == Some(&key) {
                         names.remove(&id);
+                    }
+                }
+                drop(names);
+                drop(creates);
+                for (index, value) in retired.into_iter().enumerate() {
+                    drop(value);
+                    // Let other tasks run between batches of payload destructors.
+                    if index % 64 == 63 {
+                        tokio::task::yield_now().await;
                     }
                 }
             }
@@ -932,6 +943,65 @@ mod tests {
         use tonic::{Request, Response};
 
         include!("../tests/support/create_fixture.rs");
+
+        #[tokio::test]
+        async fn maintenance_releases_expired_completed_creates_without_new_requests() {
+            let fixture = Fixture::with_retention(1).await;
+            let now = Instant::now();
+            let operation = |id| {
+                Arc::new(tokio::sync::Mutex::new(CreateOperation {
+                    spec: spec(id),
+                    result: Some(Ok(json!({"id": id}))),
+                    created_at: now - Duration::from_secs(30),
+                    deadline: Deadline::after(Duration::from_secs(90)).unwrap(),
+                    assignment: None,
+                    unknown_since: None,
+                }))
+            };
+            let expired = operation("expired");
+            let expired_weak = Arc::downgrade(&expired);
+            let live = operation("live");
+            let live_weak = Arc::downgrade(&live);
+            let waiter = operation("waiter");
+            let waiter_weak = Arc::downgrade(&waiter);
+            let waiter_guard = waiter.lock().await;
+            {
+                let mut creates = fixture.service.creates.lock().await;
+                const EXPIRED_COPIES: usize = 128;
+                creates.completed = Cache::new(EXPIRED_COPIES + 3);
+                for index in 0..EXPIRED_COPIES {
+                    creates.completed.insert(
+                        ("tenant".into(), format!("expired-{index}")),
+                        expired.clone(),
+                        Duration::ZERO,
+                    );
+                }
+                for (id, value, ttl) in [
+                    ("expired", expired, Duration::ZERO),
+                    ("live", live, Duration::from_secs(600)),
+                    ("waiter", waiter.clone(), Duration::ZERO),
+                ] {
+                    creates
+                        .completed
+                        .insert(("tenant".into(), id.into()), value, ttl);
+                }
+                assert!(expired_weak.upgrade().is_some());
+            }
+            // Observing Weak does not read or expire the cache; only the real
+            // maintenance task can release its last owning reference.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while expired_weak.upgrade().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(live_weak.upgrade().is_some());
+            assert!(waiter_weak.upgrade().is_some());
+            drop(waiter_guard);
+            drop(waiter);
+            assert!(waiter_weak.upgrade().is_none());
+        }
 
         #[tokio::test]
         async fn confirmed_create_waits_for_cleanup_before_committing_success_latency() {

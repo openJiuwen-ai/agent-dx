@@ -50,6 +50,21 @@ impl<K: Clone + Eq + Hash, V: Clone> Cache<K, V> {
         });
         self.entries.insert(key, slot);
     }
+    /// Remove and return expired values without changing the LRU order of live entries.
+    /// Callers can drop the returned values after releasing external locks.
+    pub fn expire(&mut self, now: Instant) -> Vec<V> {
+        let mut retired = Vec::new();
+        let slots = &mut self.slots;
+        self.entries.retain(|_, slot| {
+            if now >= slots.peek(*slot).expiry {
+                retired.push(slots.remove(*slot).value);
+                false
+            } else {
+                true
+            }
+        });
+        retired
+    }
     pub fn remove(&mut self, key: &K) {
         if let Some(slot) = self.entries.remove(key) {
             self.slots.remove(slot);
@@ -71,6 +86,45 @@ mod tests {
         cache.insert(3, "three", Duration::from_secs(30));
         assert_eq!(cache.get(&2), None);
         assert_eq!(cache.get(&1), Some("one"));
+    }
+
+    #[test]
+    fn expiry_preserves_live_lru_order_and_capacity() {
+        let mut cache = Cache::new(3);
+        let ttl = Duration::from_secs(600);
+        cache.insert(1, "expired", Duration::ZERO);
+        cache.insert(2, "two", ttl);
+        cache.insert(3, "three", ttl);
+        assert_eq!(cache.get(&2), Some("two"));
+        let expiry = cache.slots.peek(cache.entries[&2]).expiry;
+        assert_eq!(cache.expire(Instant::now()), vec!["expired"]);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.slots.len(), 2);
+        assert_eq!(cache.slots.peek(cache.entries[&2]).expiry, expiry);
+        cache.insert(4, "four", ttl);
+        cache.insert(5, "five", ttl);
+        assert_eq!(cache.get(&3), None);
+        assert_eq!(cache.get(&2), Some("two"));
+        assert_eq!(cache.get(&4), Some("four"));
+        assert_eq!(cache.get(&5), Some("five"));
+        assert_eq!(cache.slots.len(), 3);
+    }
+
+    #[test]
+    fn expiry_transfers_value_ownership_until_retired_values_are_dropped() {
+        let mut cache = Cache::new(1);
+        let value = std::sync::Arc::new(vec![0_u8; 1024]);
+        let weak = std::sync::Arc::downgrade(&value);
+        cache.insert(1, value, Duration::ZERO);
+
+        let retired = cache.expire(Instant::now());
+        assert!(cache.entries.is_empty());
+        assert!(cache.slots.is_empty());
+        assert_eq!(retired.len(), 1);
+        assert!(weak.upgrade().is_some());
+
+        drop(retired);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
