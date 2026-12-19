@@ -20,6 +20,7 @@ impl AgentState {
         };
         if pool.alias_revision != saved.alias_revision
             || pool.scale_revision != saved.scale_revision
+            || pool.control.manual_target.is_some()
         {
             return Ok(false);
         }

@@ -294,6 +294,33 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 assert_eq!(response.status(), expected);
                 let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
             }
+            let pool = state.service_pool("tenant", "chat", "prod").await.unwrap().unwrap();
+            for (tenant_key, expected) in [
+                ("Bearer other-user", hyper::StatusCode::BAD_REQUEST),
+                ("Bearer test-user", hyper::StatusCode::ACCEPTED),
+            ] {
+                let scale = hyper::Request::put(format!("{pool_path}/scale"))
+                    .header("Host", "localhost").header("X-ADX-AUTH", tenant_key)
+                    .body(http_body_util::Full::new(bytes::Bytes::from(json!({
+                        "operation_id": "scale-with-tenant-key", "expected_revision": pool.scale_revision,
+                        "mode": "manual", "target": 1
+                    }).to_string()))).unwrap();
+                let response = sender.send_request(scale).await.unwrap();
+                assert_eq!(response.status(), expected);
+                let location = response.headers().get(hyper::header::LOCATION).cloned();
+                let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
+                if expected == hyper::StatusCode::ACCEPTED {
+                    let path = format!("{pool_path}/operations/scale-with-tenant-key");
+                    assert_eq!(location.unwrap().to_str().unwrap(), path);
+                    let get = hyper::Request::get(path).header("Host", "localhost").header("X-ADX-AUTH", tenant_key)
+                        .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
+                    let status = sender.send_request(get).await.unwrap();
+                    assert_eq!(status.status(), hyper::StatusCode::OK);
+                    let data = http_body_util::BodyExt::collect(status.into_body()).await.unwrap().to_bytes();
+                    let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(body["operation"]["status"], "complete");
+                }
+            }
             let bypass = hyper::Request::get(format!("/agent/http/state?target=urn:adx:instance:{}&port={backend_port}", member.environment_id))
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
                 .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();

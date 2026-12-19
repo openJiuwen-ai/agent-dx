@@ -31,10 +31,20 @@ impl ManagedService {
     pub async fn query_service_pool(
         &self,
         ctx: &RequestContext,
-        request: &activator::AliasRequest,
+        request: &service_pool::PoolQuery,
     ) -> Result<serde_json::Value> {
         self.control
             .request(ctx, "pools/query", request, false, None)
+            .await
+    }
+
+    pub async fn command_service_pool(
+        &self,
+        ctx: &RequestContext,
+        request: &service_pool::PoolCommand,
+    ) -> Result<service_pool::PoolOperation> {
+        self.control
+            .request(ctx, "pools/command", request, true, None)
             .await
     }
 

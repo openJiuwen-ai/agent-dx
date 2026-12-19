@@ -131,6 +131,8 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 
 ### 共享池管理
 
+在下表的共享池路径前缀下使用 `PUT /scale`。手动请求示例为 `{"mode":"manual","target":3,"expected_revision":"<scale_revision>","operation_id":"scale-1"}`。目标须位于预留数和最大实例数之间。恢复自动伸缩时使用 `mode=auto`，省略目标，携带最新修订与新的操作 ID。接受返回 202 和 `Location`，修订冲突返回 409。使用 `GET /operations/{operationId}` 查询。别名写入返回 committed。伸缩命令处于 accepted，当前修订的目标全部就绪后显示 complete，修订变化后显示 superseded。
+
 共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池状态查询与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询该租户的池状态。
 
 | 操作 | 路径和参数 |
