@@ -1,4 +1,5 @@
-//! Bounded selection, cursor progress and concurrent retry regressions.
+//! Count Store round trips outside fixture setup. Each Redis get, time, page
+//! and commit below issues one command, including one EVAL per candidate page.
 use super::*;
 use adx_agent_core::alias::VersionWeight;
 use adx_agent_core::limits;
@@ -6,8 +7,13 @@ use adx_agent_store::{Index, Key, Record, Result, Transaction};
 use std::sync::atomic::AtomicBool;
 use tokio::sync::Notify;
 
+tokio::task_local! {
+    static RETRIED: std::cell::Cell<bool>;
+}
+
 #[derive(Default)]
 struct Metrics {
+    calls: AtomicU64,
     pages: AtomicU64,
     rows: AtomicU64,
     commits: AtomicU64,
@@ -69,19 +75,23 @@ impl Meter {
 #[async_trait::async_trait]
 impl Repository for Meter {
     async fn time_ms(&self) -> Result<u64> {
+        self.metrics.calls.fetch_add(1, Ordering::Relaxed);
         self.inner.time_ms().await
     }
 
     async fn get(&self, key: &Key) -> Result<Option<Record>> {
+        self.metrics.calls.fetch_add(1, Ordering::Relaxed);
         self.inner.get(key).await
     }
 
     async fn commit(&self, tx: &Transaction) -> Result<bool> {
+        self.metrics.calls.fetch_add(1, Ordering::Relaxed);
         self.metrics.commits.fetch_add(1, Ordering::Relaxed);
         self.advance_before_commit();
         let ok = !self.conflict.swap(false, Ordering::SeqCst) && self.inner.commit(tx).await?;
         if !ok {
             self.metrics.conflicts.fetch_add(1, Ordering::Relaxed);
+            let _ = RETRIED.try_with(|flag| flag.set(true));
         }
         Ok(ok)
     }
@@ -92,6 +102,7 @@ impl Repository for Meter {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, Record)>> {
+        self.metrics.calls.fetch_add(1, Ordering::Relaxed);
         self.metrics.pages.fetch_add(1, Ordering::Relaxed);
         if self.metrics.conflicts.load(Ordering::Relaxed) > 0
             && self.pause_retry.swap(false, Ordering::SeqCst)
@@ -519,4 +530,68 @@ async fn a_free_slot_found_after_the_wait_expired_cannot_be_taken() {
         .1
         .clone();
     assert_eq!(member.running_requests, 0, "the free slot stays free");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
+async fn admission_load_across_two_ingress_clients() {
+    use futures_util::{stream, StreamExt};
+    use std::time::Instant;
+    const MEMBERS: u32 = 1000;
+    const REQUESTS: usize = 128;
+    const CONCURRENCY: usize = 8;
+    let (a, b) = redis_clients().await;
+    let setup = AgentState::new(a.clone());
+    populate(&setup, MEMBERS).await;
+    let metrics = Arc::new(Metrics::default());
+    let clients = [a, b].map(|repo| AgentState::new(Meter::new(repo, metrics.clone())));
+    let deadline = setup.service_time_ms().await.unwrap() + 120_000;
+    let results = stream::iter(0..REQUESTS)
+        .map(|i| {
+            let state = clients[i % 2].clone();
+            tokio::spawn(RETRIED.scope(std::cell::Cell::new(false), async move {
+                let mut req = input(i);
+                req.owner = format!("ingress-{}", i % 2);
+                let start = Instant::now();
+                let receipt = state
+                    .admit_service(&req, deadline, &Default::default())
+                    .await
+                    .unwrap();
+                (
+                    start.elapsed().as_micros(),
+                    receipt.mapping.member_id,
+                    RETRIED.with(std::cell::Cell::get),
+                )
+            }))
+        })
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut elapsed = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut retries = 0;
+    for result in results {
+        let (us, id, retried) = result.unwrap();
+        retries += usize::from(retried);
+        assert!(ids.insert(id), "oversold member");
+        elapsed.push(us);
+    }
+    elapsed.sort_unstable();
+    let percentile = |p: usize| elapsed[(REQUESTS * p).div_ceil(100) - 1];
+    let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let commits = count(&metrics.commits);
+    let conflicts = count(&metrics.conflicts);
+    println!(
+        "ingress=2 members={MEMBERS} requests={REQUESTS} concurrency={CONCURRENCY} \
+         calls={} pages={} rows={} commits={commits} conflicts={conflicts} retried_requests={retries} p95_us={} p99_us={}",
+        count(&metrics.calls),
+        count(&metrics.pages),
+        count(&metrics.rows),
+        percentile(95),
+        percentile(99)
+    );
+    assert_eq!(ids.len(), REQUESTS);
+    assert_eq!(commits - conflicts, REQUESTS as u64);
+    assert!(count(&metrics.rows) <= commits * 96);
+    assert!(count(&metrics.pages) <= commits * 3);
 }
