@@ -255,7 +255,7 @@ impl AgentState {
                     .await?
             };
             let Some((key, member_record, mut member)) = available else {
-                let wait_ms = pool.policy.admission_wait_ms();
+                let wait_ms = pool.policy.admission_wait_ms(&template);
                 let until = *wait_cutoff
                     .get_or_insert(now.saturating_add(u64::from(wait_ms)).min(deadline));
                 if let Some(w) = queue.items.iter().find(|w| w.matches(request)) {
