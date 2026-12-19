@@ -20,7 +20,8 @@ run:
   redis_host: ''
   redis_db: 1
   timeout_seconds: 120
-  # Set shared_pool: {} to enable Session routing.
+  # Set shared_pool: {} to enable Session routing. Optional resource metrics use
+  # shared_pool.prometheus_url or shared_pool.prometheus_image (see README).
 
 secrets:
   core: runtime-credentials

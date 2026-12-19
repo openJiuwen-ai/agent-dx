@@ -44,6 +44,8 @@ pub struct ServiceMember {
     pub running_requests: u32,
     pub sessions: u32,
     pub idle_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resource_load: Option<crate::service_scale::ResourceLoad>,
     pub created_ms: u64,
     pub ready_ms: Option<u64>,
 }
@@ -73,8 +75,10 @@ impl ServiceMember {
         &self,
         limit: u32,
         pinned: &std::collections::BTreeMap<&str, u32>,
+        pool: &PoolIntent,
+        now: u64,
     ) -> u32 {
-        if !self.ready_for_admission() {
+        if !self.ready_for_admission() || self.overloaded(pool, now) {
             return 0;
         }
         limit.saturating_sub(self.running_requests).saturating_sub(
@@ -570,6 +574,7 @@ impl AgentState {
             running_requests: 0,
             sessions: 0,
             idle_since_ms: None,
+            resource_load: None,
             created_ms: self.store.time_ms().await?,
             ready_ms: None,
         };
@@ -603,6 +608,7 @@ impl AgentState {
                 ));
             }
             let mut checks = vec![check(&pool_key, &record)];
+            let mut expires = None;
             if pool.control.pending_creates.pop() != task {
                 return Ok(None);
             }
@@ -615,9 +621,24 @@ impl AgentState {
                     || queue.sequence != pool.control.demand_sequence
                     || !queue.items.iter().any(|w| w.pinned.is_none())
                 {
-                    self.notify_pool(&alias.tenant, &alias.template, &alias.alias)
-                        .await;
-                    return Ok(None);
+                    // A metrics-only reservation can outlive the queue. Recheck
+                    // its evidence under the same member CAS as the planner.
+                    let mut demand = crate::service_scale::ResourceDemand::default();
+                    let mut ready = 0;
+                    if pool.policy.resource_scaling.is_some() {
+                        for m in self.member_snapshot(alias, Some(&mut checks)).await? {
+                            if m.binding.template_ref.name() == version && m.ready_for_admission() {
+                                ready += 1;
+                                demand.include(&m, &pool, now);
+                            }
+                        }
+                    }
+                    if demand.target(ready) <= pool.active_members(version) {
+                        self.notify_pool(&alias.tenant, &alias.template, &alias.alias)
+                            .await;
+                        return Ok(None);
+                    }
+                    expires = demand.expires;
                 }
                 checks.push(qcheck);
             }
@@ -633,7 +654,7 @@ impl AgentState {
             }));
             let mut writes = vec![put(&pool_key, &pool)?];
             writes.extend(records.iter().cloned());
-            let tx = Transaction::new(checks, writes)?;
+            let tx = Transaction::new(checks, writes)?.with_time_bounds(None, expires);
             match self.store.commit(&tx).await {
                 Ok(true) => return Ok(Some(member)),
                 Ok(false) => {

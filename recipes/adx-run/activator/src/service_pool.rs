@@ -1,4 +1,5 @@
 //! Reconcile persisted alias pool members through the public Environment API.
+pub mod metrics;
 use super::*;
 use adx_agent_store::{PoolIntent, ServiceMember, ServiceMemberPhase};
 use std::collections::{BTreeSet, HashMap};
@@ -40,7 +41,7 @@ impl Activator {
         })
     }
 
-    pub fn start_service_pools(self: &Arc<Self>) {
+    pub fn start_service_pools(self: &Arc<Self>, metrics: Option<metrics::PrometheusSource>) {
         let service = Arc::downgrade(self);
         let mut events = self.state.pool_changes();
         tokio::spawn(async move {
@@ -158,6 +159,27 @@ impl Activator {
                 }
             }
         });
+        let Some(source) = metrics else { return };
+        let service = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut previous = std::collections::BTreeMap::new();
+
+            loop {
+                let Some(service) = service.upgrade() else {
+                    break;
+                };
+                if let Err(error) = service
+                    .sample_service_capacity(&source, &mut previous)
+                    .await
+                {
+                    tracing::warn!(%error,"Service resource sampling failed");
+                }
+                tokio::time::sleep(Duration::from_millis(
+                    adx_agent_core::service_pool::RESOURCE_SAMPLE_MS,
+                ))
+                .await;
+            }
+        });
     }
 
     async fn run_pool(
@@ -184,6 +206,14 @@ impl Activator {
     }
 
     pub async fn reconcile_service_pools(&self) -> Result<()> {
+        self.visit_pools(|pool| async move { self.reconcile_service_pool(&pool, None).await })
+            .await
+    }
+
+    async fn visit_pools<F: std::future::Future<Output = Result<()>>>(
+        &self,
+        visit: impl Fn(PoolIntent) -> F,
+    ) -> Result<()> {
         let mut cursor = None;
         loop {
             let page = self
@@ -193,7 +223,11 @@ impl Activator {
             let more = page.len() == BATCH_SIZE;
             for (key, pool) in page {
                 cursor = Some(key);
-                if let Err(error) = self.reconcile_service_pool(&pool, None).await {
+                let c = &pool.config;
+                if !self.owns_pool(&[c.tenant.clone(), c.template.clone(), c.alias.clone()]) {
+                    continue;
+                }
+                if let Err(error) = visit(pool).await {
                     tracing::warn!(%error, "Service pool scan incomplete");
                 }
             }

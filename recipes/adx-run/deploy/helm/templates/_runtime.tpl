@@ -5,6 +5,23 @@
 {{- if ne $v.core.internal_security "network" -}}
 {{- $_ := set $activator "environment_ca_file" "/secrets/ca.pem" -}}
 {{- end -}}
+{{- $shared := $v.run.shared_pool | default dict -}}
+{{- if $shared.prometheus_image -}}
+{{- if or $shared.prometheus_url $shared.prometheus_token -}}
+{{- fail "prometheus_image cannot be combined with prometheus_url or prometheus_token" -}}
+{{- end -}}
+{{- $_ := set $shared "prometheus_url" "http://adx-run-prometheus:9090" -}}
+{{- end -}}
+{{- if and $shared.prometheus_token (not $shared.prometheus_url) -}}{{- fail "prometheus_token requires prometheus_url" -}}{{- end -}}
+{{- if $shared.prometheus_url -}}
+{{- $prometheusPlain := hasPrefix "http://" $shared.prometheus_url -}}
+{{- if and $prometheusPlain (not $shared.prometheus_allow_plaintext) -}}
+{{- fail "HTTP Prometheus requires run.shared_pool.prometheus_allow_plaintext=true" -}}
+{{- end -}}
+{{- $metrics := dict "url" $shared.prometheus_url "allow_plaintext" ($shared.prometheus_allow_plaintext | default false) -}}
+{{- if $shared.prometheus_token -}}{{- $_ := set $metrics "token_env" "ADX_RUN_PROMETHEUS_TOKEN" -}}{{- end -}}
+{{- $_ := set $activator "service_metrics" $metrics -}}
+{{- end -}}
 {{- $network := $v.sandbox_network -}}
 {{- if dig "enabled" true $network -}}
 {{- $priority := $network.priorities -}}

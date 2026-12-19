@@ -251,7 +251,7 @@ impl AgentState {
                 // An unavailable member keeps its waiters pinned until the mapping is released.
                 None
             } else {
-                self.new_session_candidate(scope, &version, &pool, earlier, scan)
+                self.new_session_candidate(scope, &version, &pool, earlier, scan, now)
                     .await?
             };
             let Some((key, member_record, mut member)) = available else {
@@ -404,6 +404,7 @@ impl AgentState {
         pool: &PoolIntent,
         earlier: &[crate::waiting::Waiter],
         scan: &mut AdmissionScan,
+        now: u64,
     ) -> Result<Option<(Key, Record, ServiceMember)>> {
         let key = (
             Index::service_members(&scope.tenant, &scope.template, &scope.alias),
@@ -455,6 +456,7 @@ impl AgentState {
                     continue;
                 }
                 if !member.ready_for_admission()
+                    || member.overloaded(pool, now)
                     || blocked.contains(member.binding.binding_id.as_str())
                 {
                     continue;
