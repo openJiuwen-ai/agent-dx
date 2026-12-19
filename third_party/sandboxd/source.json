@@ -5,7 +5,8 @@
     {
       "source": "api/runtime/v1/sandbox-api.proto",
       "vendored": "sandbox-api.proto",
-      "sha256": "a016457afd13dc159a5e01dd9098f389af62acb740455679792152ef6db653ba"
+      "upstream_sha256": "a016457afd13dc159a5e01dd9098f389af62acb740455679792152ef6db653ba",
+      "sha256": "61eb1c57a33e0e3176a41498ec6417a3b02c29320e19f7f921df710c5ad8658c"
     },
     {
       "source": "LICENSE",

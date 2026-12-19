@@ -1,0 +1,27 @@
+{
+  "repository": "https://github.com/hky1999/sandboxd.git",
+  "revision": "b8beedcc0eca852a1f288f1857372aa8b23e91fe",
+  "files": [
+    {
+      "source": "LICENSE",
+      "vendored": "LICENSE",
+      "sha256": "0b81e2ea9cf9c447b3317b84e5bbaca9f3cf98a5d08ef8d754a3286f21c3392a"
+    }
+  ],
+  "artifacts": {
+    "x86_64-unknown-linux-gnu": {
+      "url": "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-amd64.1/backend-b8beedcc0eca-linux-amd64.tar.gz",
+      "sha256": "cc2c6330ab304834dc50fc50d46621881059c81f26145765f5ca058137795fd7",
+      "bytes": 32437113
+    },
+    "aarch64-unknown-linux-gnu": {
+      "url": "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-arm64.1/backend-b8beedcc0eca-linux-arm64.tar.gz",
+      "sha256": "f4cc9c0ca9de0f61fcfe4bddb33db94ec92db070351cfaa4248290b93eb60061",
+      "bytes": 37394704
+    }
+  },
+  "source_patch": {
+    "url": "https://gitcode.com/zhouyuhw/agent-dx/releases/download/adx-node-runsc-history-amd64.1/runsc-history.patch",
+    "sha256": "e18ed7b4fa982fbd1fdd47932b9b78e44aaee50a52149dc337bfa190c6acd690"
+  }
+}

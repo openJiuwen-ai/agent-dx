@@ -227,6 +227,13 @@ pub trait RuntimeDriver: Send + Sync {
     ) -> Result<std::collections::BTreeMap<String, String>> {
         Ok(Default::default())
     }
+    async fn execution_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        _target: crate::RecoveryTarget<'_>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.recovery_profile(spec)
+    }
     async fn checkpoint(
         &self,
         _runtime_id: &str,
@@ -335,9 +342,28 @@ pub trait RuntimeDriver: Send + Sync {
     async fn remove(&self, runtime_id: &str) -> Result<()>;
 }
 
+pub enum RecoveryTarget<'a> {
+    Capture(&'a str),
+    Restore(&'a std::collections::BTreeMap<String, String>),
+}
+
 pub struct RestoreSource<'a> {
+    pub runsc_sha256: Option<&'a str>,
     pub path: &'a std::path::Path,
     pub origin: Option<&'a adx_core::runtime::RuntimeIdentity>,
+}
+
+impl<'a> RestoreSource<'a> {
+    fn checkpoint(path: &'a std::path::Path, cp: &'a adx_core::RestorePoint) -> Self {
+        Self {
+            path,
+            origin: cp.origin.as_ref(),
+            runsc_sha256: cp
+                .recovery_profile
+                .get("ADX_RECOVERY_RUNTIME_runsc")
+                .map(String::as_str),
+        }
+    }
 }
 
 #[async_trait]

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Install a checksum-pinned OBS backend bundle, publishing only verified files."""
+"""Install a checksum-pinned backend bundle, publishing only verified files."""
 
 import argparse
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -11,10 +12,14 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from verify_backend import BACKEND_BINARIES, ROOT, sha, verify
+from verify_backend import BACKEND_BINARIES, ROOT, sha, verify_files
 
 PIN = ROOT / "third_party/sandboxd/artifacts.json"
-MACHINES = {"x86_64-unknown-linux-gnu": 62, "aarch64-unknown-linux-gnu": 183}
+RELEASE = ROOT / "third_party/sandboxd/release.json"
+TARGETS = {
+    "x86_64-unknown-linux-gnu": {"machine": 62, "arch": "amd64"},
+    "aarch64-unknown-linux-gnu": {"machine": 183, "arch": "arm64"},
+}
 
 
 def artifact_for(target, pin):
@@ -26,7 +31,7 @@ def artifact_for(target, pin):
     ):
         raise ValueError("backend pin revision or schema mismatch")
     artifact = data.get("artifacts", {}).get(target)
-    if target not in MACHINES or not isinstance(artifact, dict):
+    if target not in TARGETS or not isinstance(artifact, dict):
         raise ValueError("no pinned OBS backend for target: " + target)
     url = artifact.get("url", "")
     parsed = urlsplit(url)
@@ -40,22 +45,52 @@ def artifact_for(target, pin):
         and not parsed.query
         and not parsed.fragment
     )
+    return checked_artifact(artifact, valid_url), source["revision"]
+
+
+def release_artifact_for(target):
+    if target not in TARGETS:
+        raise ValueError("no pinned release backend for target: " + target)
+    data = json.loads(RELEASE.read_text())
+    revision = data.get("revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("invalid sandboxd release revision")
+    artifact = data.get("artifacts", {}).get(target)
+    if not isinstance(artifact, dict):
+        raise ValueError("no pinned release backend for target: " + target)
+    url = artifact.get("url", "")
+    valid_url = (
+        isinstance(url, str)
+        and re.fullmatch(
+            r"https://gitcode\.com/zhouyuhw/agent-dx/releases/download/[A-Za-z0-9._-]+/"
+            rf"backend-{revision[:12]}-linux-{TARGETS[target]['arch']}\.tar\.gz",
+            url,
+        )
+    )
+    return checked_artifact(artifact, valid_url), revision
+
+
+def checked_artifact(artifact, valid_url):
     size = artifact.get("bytes")
     digest = artifact.get("sha256", "")
     if (
         not valid_url
         or type(size) is not int
         or size <= 0
+        or not isinstance(digest, str)
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
     ):
-        raise ValueError("invalid OBS backend artifact pin")
+        raise ValueError("invalid backend artifact pin")
     return artifact
 
 
 def fetch_archive(url, output):
+    curl = shutil.which("curl")
+    if curl is None:
+        raise FileNotFoundError("curl is required to download the sandboxd backend")
     subprocess.run(
         [
-            "curl",
+            curl,
             "--fail",
             "--location",
             "--silent",
@@ -118,23 +153,26 @@ def verify_elf(directory, target):
         if (
             len(header) != 20
             or header[:6] != b"\x7fELF\x02\x01"
-            or int.from_bytes(header[18:20], "little") != MACHINES[target]
+            or int.from_bytes(header[18:20], "little") != TARGETS[target]["machine"]
         ):
             raise ValueError("backend ELF architecture mismatch: " + name)
 
 
-def install(output, target, pin=PIN):
+def install(output, target, pin=PIN, *, platform_release=False):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("backend output already exists")
-    artifact = artifact_for(target, pin)
+    if platform_release:
+        artifact, revision = release_artifact_for(target)
+    else:
+        artifact, revision = artifact_for(target, pin)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix=".backend-", dir=output.parent
     ) as temporary:
         staging = Path(temporary)
         archive = staging / "backend.tar.gz"
-        print("Download pinned OBS backend:", artifact["url"], flush=True)
+        logging.info("Download pinned backend: %s", artifact["url"])
         fetch_archive(artifact["url"], archive)
         if (
             archive.stat().st_size != artifact["bytes"]
@@ -144,16 +182,19 @@ def install(output, target, pin=PIN):
         payload = staging / "payload"
         payload.mkdir()
         unpack(archive, payload)
-        verify(payload, target)
+        verify_files(payload, target, revision)
         verify_elf(payload, target)
         payload.rename(output)
-    print("OBS backend installed:", output, flush=True)
+    logging.info("Backend installed: %s", output)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--pin", type=Path, default=PIN)
+    pins = parser.add_mutually_exclusive_group()
+    pins.add_argument("--pin", type=Path, default=PIN)
+    pins.add_argument("--platform-release", action="store_true")
     args = parser.parse_args()
-    install(args.directory, args.target, args.pin)
+    install(args.directory, args.target, args.pin, platform_release=args.platform_release)

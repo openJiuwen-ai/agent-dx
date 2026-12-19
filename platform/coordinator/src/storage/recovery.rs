@@ -89,6 +89,20 @@ pub(crate) fn recovery_profile_requirements(
     Ok(required)
 }
 
+/// Both placement and ownership transfer must accept the same node labels.
+/// Legacy nodes report their default digest. Upgraded nodes also list installed builds.
+pub(crate) fn recovery_options(
+    required: BTreeMap<String, String>,
+) -> impl Iterator<Item = BTreeMap<String, String>> {
+    let alternate = required.get("ADX_RECOVERY_RUNTIME_runsc").map(|digest| {
+        let mut labels = required.clone();
+        labels.remove("ADX_RECOVERY_RUNTIME_runsc");
+        labels.insert(format!("ADX_RUNSC_{digest}"), "1".into());
+        labels
+    });
+    std::iter::once(required).chain(alternate)
+}
+
 pub(crate) fn checkpoint_requirements(
     spec: &EnvironmentSpec,
     profile: &BTreeMap<String, String>,
@@ -135,9 +149,11 @@ pub(crate) fn validate_checkpoint_target(
         || target.node.labels.get("ADX_CHECKPOINT_STORAGE") != Some(&checkpoint.artifact.storage)
         || target.node.labels.get("ADX_CHECKPOINT_SCOPE") != Some(&checkpoint.artifact.scope)
         || !target.node.runtime_classes.contains(&spec.runtime_class)
-        || required
-            .iter()
-            .any(|(key, value)| target.node.labels.get(key) != Some(value))
+        || !recovery_options(required).any(|option| {
+            option
+                .iter()
+                .all(|(key, value)| target.node.labels.get(key) == Some(value))
+        })
     {
         return Err(Error::Invalid(
             "checkpoint is incompatible with the recovery target".into(),

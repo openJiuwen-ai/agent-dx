@@ -39,7 +39,8 @@ class DownloadTests(unittest.TestCase):
                 bundle.addfile(item, io.BytesIO(data))
         digest = hashlib.sha512(archive.read_bytes()).hexdigest()
         pins = {"fixture": (
-            "amd64", hashlib.sha256(archive.read_bytes()).hexdigest(), "0" * 128 if bad_checksum else digest, 62,
+            "https://example.invalid/gvisor.tar.bz2", hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "0" * 128 if bad_checksum else digest, 62,
         )}
         destination = root / "runtime/runsc"
         destination.parent.mkdir()
@@ -50,6 +51,44 @@ class DownloadTests(unittest.TestCase):
         with patch.object(runsc, "ARTIFACTS", pins), patch.object(runsc.subprocess, "run", side_effect=curl):
             runsc.download("fixture", destination)
         return destination
+
+    def test_downloads_are_pinned_by_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for target, url in (
+                ("x86_64-unknown-linux-gnu",
+                 "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
+                 "release-20261216.0-demand-restore.2/gvisor-amd64.tar.bz2"),
+                ("aarch64-unknown-linux-gnu",
+                 "https://gitcode.com/zhouyuhw/gvisor/releases/download/"
+                 "release-20261216.0-demand-restore.2/gvisor-arm64.tar.bz2"),
+            ):
+                with self.subTest(target=target), patch.object(runsc.subprocess, "run", side_effect=OSError) as curl:
+                    with self.assertRaises(OSError):
+                        runsc.download(target, Path(directory) / "runsc")
+                    self.assertEqual(curl.call_args.args[0][-1], url)
+
+    def test_history_is_installed_per_target(self):
+        output = Path("backend/runsc")
+        with patch.object(runsc, "install_bundle") as install:
+            runsc.download("x86_64-unknown-linux-gnu", output)
+            self.assertEqual([call.args[0] for call in install.call_args_list], [
+                output, Path("backend/history/akernel.3/runsc"), Path("backend/history/akernel.4/runsc"),
+            ])
+            install.reset_mock()
+            runsc.download("aarch64-unknown-linux-gnu", output)
+            self.assertEqual([call.args[0] for call in install.call_args_list], [
+                output, Path("backend/history/akernel.4/runsc"),
+            ])
+
+    def test_history_bundles_match_target_architecture(self):
+        for target, versions in runsc.RUNSC_HISTORY.items():
+            machine = 62 if target == "x86_64-unknown-linux-gnu" else 183
+            marker = "gvisor-amd64" if target == "x86_64-unknown-linux-gnu" else "gvisor-arm64"
+            for version in versions:
+                with self.subTest(target=target, version=version):
+                    url, _, _, entry_machine = runsc.HISTORY[target][version]
+                    self.assertEqual(entry_machine, machine)
+                    self.assertIn(marker, url)
 
     def test_complete_release_is_installed_with_executable_helpers(self):
         with tempfile.TemporaryDirectory() as directory:

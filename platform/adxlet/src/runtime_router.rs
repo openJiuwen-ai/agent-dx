@@ -90,6 +90,16 @@ impl RuntimeDriver for RuntimeRouter {
         self.class(&spec.runtime_class)?.recovery_profile(spec)
     }
 
+    async fn execution_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        target: crate::RecoveryTarget<'_>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        self.class(&spec.runtime_class)?
+            .execution_profile(spec, target)
+            .await
+    }
+
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.sandboxd
             .as_ref()

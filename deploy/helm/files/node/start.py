@@ -85,6 +85,19 @@ def prepare_sandboxd_config():
     (W / 'resolv.conf').write_text(resolver)
 
 
+def verify_runsc():
+    runsc = N.get('checkpoint_runtime_binaries', {}).get('runsc', str(B / 'runsc'))
+    try:
+        subprocess.run(
+            [runsc, '--restore-page-prefetch=none', '--restore-map-unit=65536', 'help'],
+            check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            f'{runsc} failed the runtime check. Use a compatible Node image and check the runsc path.'
+        ) from exc
+
+
 def supervisor_environment():
     pod_ip = ip_address(os.environ['POD_IP'])
     redis_password = (Path('/secrets') / 'redis-key').read_bytes().decode().rstrip('\r\n')
@@ -172,6 +185,7 @@ def main():
     os.environ['RUNSC_AKERNEL'] = '1'
     default_path = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
     os.environ['PATH'] = str(B) + os.pathsep + os.environ.get('PATH', default_path)
+    verify_runsc()
     backend = supervisor = None
     stopping = False
 

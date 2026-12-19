@@ -17,6 +17,7 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 struct Server {
+    runsc_versions: Vec<String>,
     requests: Arc<Mutex<Vec<String>>>,
     starts: Arc<Mutex<Vec<StartRequest>>>,
     network_updates: Arc<Mutex<Vec<SetNetworkPolicyRequest>>>,
@@ -45,6 +46,7 @@ struct Server {
 impl Default for Server {
     fn default() -> Self {
         Self {
+            runsc_versions: vec![],
             requests: Arc::default(),
             starts: Arc::default(),
             network_updates: Arc::default(),
@@ -126,6 +128,7 @@ impl sandbox_service_server::SandboxService for Server {
         Ok(Response::new(StartResponse {
             id: "generated-backend-id".into(),
             sandbox_ip: self.ip.clone(),
+            runsc_sha256: request.runsc_sha256,
             ..Default::default()
         }))
     }
@@ -178,6 +181,14 @@ impl sandbox_service_server::SandboxService for Server {
         Ok(Response::new(ListSandboxesResponse {
             sandboxes: vec![SandboxStatus {
                 id: "generated-backend-id".into(),
+                runsc_sha256: self
+                    .starts
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .map(|s| s.runsc_sha256.clone())
+                    .unwrap_or_default(),
+                runtime: "runsc".into(),
                 labels,
                 state: if *self.running.lock().unwrap() {
                     SandboxState::Running as i32
@@ -260,6 +271,7 @@ impl sandbox_service_server::SandboxService for Server {
                 supports_checkpoint_restore: true,
                 checkpoint_handoff_path: "/run/backend/checkpoint".into(),
                 restore_env_path: "/run/backend/environment".into(),
+                runsc_sha256: self.runsc_versions.clone(),
             }],
         }))
     }
@@ -287,6 +299,16 @@ async fn connect(server: Server) -> (Sandboxd, Harness) {
     connect_with_env(server, HashMap::new()).await
 }
 async fn connect_with_env(server: Server, env: HashMap<String, String>) -> (Sandboxd, Harness) {
+    connect_config(
+        server,
+        Config {
+            env,
+            ..Default::default()
+        },
+    )
+    .await
+}
+async fn connect_config(server: Server, config: Config) -> (Sandboxd, Harness) {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("rpc.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -300,13 +322,12 @@ async fn connect_with_env(server: Server, env: HashMap<String, String>) -> (Sand
     let adapter = Sandboxd::connect(
         socket,
         Config {
-            env,
             rpc_timeout: Duration::from_secs(2),
             runtime_logs: Some(adxlet::runtime_logs::RuntimeLogPolicy {
                 directory: directory.path().join("runtime-logs"),
                 ..Default::default()
             }),
-            ..Default::default()
+            ..config
         },
     )
     .await
@@ -319,6 +340,75 @@ async fn connect_with_env(server: Server, env: HashMap<String, String>) -> (Sand
         },
     )
 }
+#[tokio::test]
+async fn restored_sandbox_keeps_its_runsc_on_the_next_checkpoint() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root.img");
+    let mut image = [0; 1028];
+    image[1024..].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+    std::fs::write(&root, image).unwrap();
+    let binary = std::fs::canonicalize("/bin/true").unwrap();
+    let default = format!("{:x}", Sha256::digest(std::fs::read(&binary).unwrap()));
+    let old = "b".repeat(64);
+    let server = Server {
+        runsc_versions: vec![default.clone(), old.clone()],
+        ..Server::default()
+    };
+    let starts = server.starts.clone();
+    let config = Config {
+        runtime_profile: Some(serde_json::from_value(serde_json::json!({
+          "rootfs":{"runtime_class":"runsc","type":"local","path":root,"readonly":true},
+          "bootstrap":{"type":"erofs","root":root,"target":"/__adx","entrypoint":["/__adx/usr/local/bin/adx-execd"]}
+        })).unwrap()),
+        checkpoint_runtime_binaries: [("runsc".into(), binary)].into(),
+        ..Config::default()
+    };
+    let mut spec = spec();
+    spec.image.clear();
+    spec.runtime_profile = config.runtime_profile.clone();
+    let (mut driver, _harness) = connect_config(server, config).await;
+    assert!(driver
+        .bind_runsc_versions(vec!["c".repeat(64)])
+        .await
+        .is_err());
+    driver.bind_runsc_versions(vec![old.clone()]).await.unwrap();
+    assert_eq!(driver.recovery_labels()[&format!("ADX_RUNSC_{old}")], "1");
+    let mut saved = driver.recovery_profile(&spec).unwrap();
+    assert_eq!(saved["ADX_RECOVERY_RUNTIME_runsc"], default);
+    saved.insert("ADX_RECOVERY_RUNTIME_runsc".into(), old.clone());
+    assert!(driver
+        .restore(&spec, "i-1", 1, &[], dir.path())
+        .await
+        .is_err());
+    assert!(starts.lock().unwrap().is_empty());
+    driver
+        .restore_from_with_deadline(
+            &spec,
+            "i-1",
+            1,
+            &[],
+            adxlet::RestoreSource {
+                path: dir.path(),
+                origin: None,
+                runsc_sha256: Some(&old),
+            },
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(starts.lock().unwrap()[0].runsc_sha256, old);
+    for target in [
+        adxlet::RecoveryTarget::Restore(&saved),
+        adxlet::RecoveryTarget::Capture("i-1"),
+    ] {
+        assert_eq!(
+            driver.execution_profile(&spec, target).await.unwrap(),
+            saved
+        );
+    }
+}
+
 #[tokio::test]
 async fn discovers_runtime_classes_from_sandboxd_uds() {
     let (adapter, _server) = connect(Server::default()).await;

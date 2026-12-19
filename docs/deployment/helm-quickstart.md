@@ -6,7 +6,7 @@
 
 - 操作端需要 Helm、kubectl、curl 和 Python 3。以下命令从主仓根目录执行，使用 kubectl 当前的集群 context。
 - Kubernetes 必须允许 `adx-node` 以 privileged 和 root 运行。能调度 Node 的 Linux Worker 需支持 EROFS、bridge netfilter，以及独立的 mount 和 cgroup 命名空间。使用 cgroup v2 时，需提供 `cpu`、`memory`、`pids` 控制器。
-- 准备与 Chart 和 Worker 架构匹配的 Control、Node 镜像。Control 需要在 `/opt/adx/bin` 提供 `adxctl`、`adx-coordinator`、`adx-apiserver` 和 `adx-ingress`。Node 需要在 `/opt/adx/bin` 提供 `adxctl` 和 `adxlet`，在 `/opt/adx/backend` 提供 `sandboxd` 和 `runsc`，并包含 `/usr/bin/tini`、Python 3、运行时系统工具及配套 Execd EROFS 文件。平台二进制和 EROFS 的构建入口为仓库根目录的 `make platform-release`。 [运行环境](runtime-environment.md) · [sandboxd 来源](../../third_party/sandboxd/source.json)
+- 准备与 Chart 和 Worker 架构匹配的 Control、Node 镜像。Control 需要在 `/opt/adx/bin` 提供 `adxctl`、`adx-coordinator`、`adx-apiserver` 和 `adx-ingress`。Node 需要在 `/opt/adx/bin` 提供 `adxctl` 和 `adxlet`，在 `/opt/adx/backend` 提供 `sandboxd` 和 `runsc`，并包含 `/usr/bin/tini`、Python 3、运行时系统工具及配套 Execd EROFS 文件。平台二进制和 EROFS 的构建入口为仓库根目录的 `make platform-release`。 [运行环境](runtime-environment.md) · [准备 Linux Node 运行时](../../deploy/helm/README.md#preparing-the-linux-node-runtime)
 
 在 Worker 上加载 `br_netfilter`、`erofs` 模块，或确认对应功能已编入内核：
 
@@ -56,6 +56,21 @@ kubectl -n adx-demo get pods,services
 ```
 
 默认的 `ingress.mode: standalone` 创建独立的通用 Ingress。等待 `redis`、`coordinator`、`apiserver`、`ingress` 和 `adx-node-0` 就绪。该示例的 Redis 和 Node 使用 `emptyDir`，Pod 被替换时会丢失各自的本地状态。需要持久存储或 SFS 时，按 [Core Chart 配置](../../deploy/helm/README.md) 配置相应存储后再承载业务。
+
+### 按需加载快照内存
+
+Core Helm 默认开启内存按需加载。Linux amd64 和 arm64 均使用 `ADX_WITH_SANDBOXD=1 make platform-release` 生成的发布包。制作 Node 镜像时，把包中 `runtime/sandboxd/` 的内容完整复制到 `/opt/adx/backend/`，其中已包含配套的 sandboxd、runsc 和辅助程序。对于内存页单独存放的未压缩快照，沙箱可以先恢复运行，后续访问尚未加载的内存页时再读取。沙箱运行期间请保留快照的内存文件。
+
+Linux amd64 和 arm64 的两种恢复方式均使用配套的新版 sandboxd 和 runsc。无论开关是否开启，Node 都会在启动 sandboxd 前检查实际使用的 runsc 能否识别按需参数。检查失败时请更新 Node 镜像，或将自定义的 `node.checkpoint_runtime_binaries.runsc` 路径指向配套版本。
+
+升级前请检查存量快照是否记录了 runsc 文件指纹。若已记录，更换二进制后即使新版能读取快照文件，adxlet 仍会拒绝指纹不匹配的恢复请求，Coordinator 在跨节点接管时也会检查。请为这些快照保留原运行时及匹配的 EROFS，并按架构在 Helm 升级时附带 `deploy/helm/examples/runsc-history-amd64.yaml`（含 akernel.3 和 akernel.4）或 `deploy/helm/examples/runsc-history-arm64.yaml`（含 akernel.4）。关闭开关不会跳过这些检查。
+
+需要全量恢复时，将以下配置合并到原有 values 中。它只改变恢复方式，镜像和快照格式保持不变。
+
+```yaml
+node:
+  demand_restore: false
+```
 
 ## 启动第一个 Environment
 

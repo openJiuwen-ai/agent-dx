@@ -23,6 +23,16 @@ overlay_tmpfs_size = {{ .node.sandbox_rootfs_size | toJson }}
 resolv_conf_path = "/work/resolv.conf"
 [plugin.runtime.runsc]
 platform = "systrap"
+{{- if .node.demand_restore }}
+lazy_demand_only = true
+restore_map_unit = 65536
+{{- end }}
+{{- with .node.runsc_history }}
+[plugin.runtime.runsc.history]
+{{- range $digest, $path := . }}
+{{ $digest | toJson }} = {{ $path | toJson }}
+{{- end }}
+{{- end }}
 [plugin.runtime.basic_spec]
 runsc = "/etc/adx-iac/runsc-base-spec.json"
 [plugin.runtime.runtime_binary]

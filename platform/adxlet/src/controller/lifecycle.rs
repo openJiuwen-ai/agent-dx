@@ -558,7 +558,7 @@ impl Controller {
                 "pause deadline exceeded before capture".into(),
             ));
         }
-        let recovery_profile = self.services.runtime.recovery_profile(&self.record.spec)?;
+        let recovery_profile = self.capture_profile(Some(deadline)).await?;
         let expires_at = request.retention.expires_at(now()?)?;
         let services = self
             .services
@@ -896,6 +896,7 @@ impl Controller {
         } else {
             self.services.operation_timeout
         };
+        let deadline = tokio::time::Instant::now() + initialization_timeout;
         let restore_started = Instant::now();
         let mut execution_admitted = false;
         let submissions = self.submissions.clone();
@@ -912,17 +913,20 @@ impl Controller {
             self.record.runtime.ip = Some(
                 self.services
                     .runtime
-                    .restore_from(
+                    .restore_from_with_deadline(
                         &execution,
                         &self.record.runtime.id,
                         self.record.assignment.generation,
                         &self.record.assignment.devices,
-                        path,
-                        self.record
-                            .checkpoint
-                            .as_ref()
-                            .or(self.record.snapshot_source.as_ref())
-                            .and_then(|cp| cp.origin.as_ref()),
+                        crate::RestoreSource::checkpoint(
+                            path,
+                            self.record
+                                .checkpoint
+                                .as_ref()
+                                .or(self.record.snapshot_source.as_ref())
+                                .ok_or(Error::Conflict)?,
+                        ),
+                        deadline,
                     )
                     .await?,
             );
@@ -947,7 +951,7 @@ impl Controller {
             _ = submissions.cancelled() => Err(ResumeFailure::from(Error::Unavailable(
                 "restore interrupted by accepted deletion".into(),
             ))),
-            result = tokio::time::timeout(initialization_timeout, initialization) => result.unwrap_or_else(|_| {
+            result = tokio::time::timeout_at(deadline, initialization) => result.unwrap_or_else(|_| {
             let error = Error::Unavailable("restore initialization timed out".into());
             Err(if execution_admitted {
                 error.into()
@@ -1119,20 +1123,7 @@ impl Controller {
         if cp.expired(now()?) {
             return Err(Error::Invalid("checkpoint expired".into()).into());
         }
-        let transferred = cp.origin.as_ref().is_some_and(|origin| {
-            origin.environment_id == self.record.spec.id
-                && origin.ownership_generation != self.record.assignment.generation
-        });
-        if (transferred || !cp.recovery_profile.is_empty())
-            && (cp.recovery_profile.is_empty()
-                || self.services.runtime.recovery_profile(&self.record.spec)?
-                    != cp.recovery_profile)
-        {
-            return Err(Error::Invalid(
-                "checkpoint recovery profile is unavailable or incompatible".into(),
-            )
-            .into());
-        }
+        self.validate_restore_profile(&cp).await?;
         let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
         let resume_started = Instant::now();
         let prepare_started = Instant::now();

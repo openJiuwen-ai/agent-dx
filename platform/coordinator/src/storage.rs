@@ -49,7 +49,9 @@ pub use observability::{
 };
 pub(crate) use recovery::scoped_migration_receiver;
 pub(crate) use recovery::validate_checkpoint_target;
-pub(crate) use recovery::{checkpoint_requirements, recovery_profile_requirements};
+pub(crate) use recovery::{
+    checkpoint_requirements, recovery_options, recovery_profile_requirements,
+};
 pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
 mod checkpoint_contention_tests;

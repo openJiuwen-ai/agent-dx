@@ -76,6 +76,7 @@ pub struct Sandboxd {
     config: Config,
     rootfs_identity: Option<crate::RuntimeRootfsIdentity>,
     recovery_profiles: BTreeMap<String, BTreeMap<String, String>>,
+    runsc_versions: Vec<String>,
     starts: Arc<Mutex<BTreeMap<String, Cell>>>,
     backend_ids: Arc<Mutex<BTreeMap<String, String>>>,
     overlaybd_connector: Option<Arc<OverlaybdConnector>>,
@@ -213,6 +214,32 @@ pub async fn connect_when_ready(
 }
 
 impl Sandboxd {
+    /// Verify the installed set against deployment intent before announcing it.
+    pub async fn bind_runsc_versions(&mut self, mut history: Vec<String>) -> Result<()> {
+        let installed = self
+            .capabilities("runsc")
+            .await?
+            .map(|info| info.runsc_sha256)
+            .unwrap_or_default();
+        if history.is_empty() && installed.is_empty() {
+            return Ok(());
+        }
+        let default = self
+            .recovery_profiles
+            .get("runsc")
+            .and_then(|profile| profile.get(recovery::RUNSC))
+            .ok_or_else(|| unavailable("versioned runsc requires a measured backend and rootfs"))?;
+        history.sort();
+        history.insert(0, default.clone());
+        if installed != history {
+            return Err(unavailable(
+                "sandboxd runsc versions differ from node configuration",
+            ));
+        }
+        self.runsc_versions = installed;
+        Ok(())
+    }
+
     /// Measured, immutable node-session evidence for declared recovery backends.
     pub fn recovery_labels(&self) -> BTreeMap<String, String> {
         let mut labels: BTreeMap<_, _> = self
@@ -220,6 +247,9 @@ impl Sandboxd {
             .values()
             .flat_map(|profile| profile.clone())
             .collect();
+        for digest in &self.runsc_versions {
+            labels.insert(format!("ADX_RUNSC_{digest}"), "1".into());
+        }
         if !labels.is_empty() {
             labels.insert(adx_core::checkpoint::RECOVERY_OCI_NODE.into(), "1".into());
         }
@@ -322,6 +352,7 @@ impl Sandboxd {
             config,
             rootfs_identity,
             recovery_profiles,
+            runsc_versions: Vec::new(),
             starts: Arc::default(),
             backend_ids: Arc::default(),
             overlaybd_connector,
@@ -385,7 +416,19 @@ impl Sandboxd {
             .env
             .insert("ADX_CHECKPOINT_HANDOFF_FILE".into(), String::new());
         config.env.insert("ADX_ENV_FILE".into(), String::new());
-        if let Some(info) = self.capabilities(&spec.runtime_class).await? {
+        let info = self.capabilities(&spec.runtime_class).await?;
+        if spec.runtime_class == "runsc"
+            && info
+                .as_ref()
+                .map(|i| i.runsc_sha256.as_slice())
+                .unwrap_or_default()
+                != self.runsc_versions
+        {
+            return Err(unavailable(
+                "runsc versions changed; restart this node session",
+            ));
+        }
+        if let Some(info) = info {
             if info.supports_checkpoint_restore {
                 config.env.insert(
                     "ADX_CHECKPOINT_HANDOFF_FILE".into(),
@@ -397,6 +440,9 @@ impl Sandboxd {
             }
         }
         let mut request = start_request(spec, runtime_id, generation, devices, &config)?;
+        if spec.runtime_class == "runsc" {
+            request.runsc_sha256 = self.runsc_versions.first().cloned().unwrap_or_default();
+        }
         crate::managed_mounts::prepare(spec).await?;
         runsc_mounts::normalize(&mut request).await?;
         Ok(self.request(request))
@@ -419,6 +465,10 @@ impl Sandboxd {
         let mut request = self
             .execution_request(spec, runtime_id, generation, devices)
             .await?;
+        if spec.runtime_class == "runsc" && !self.runsc_versions.is_empty() {
+            request.get_mut().runsc_sha256 =
+                recovery::select(&self.runsc_versions, source.runsc_sha256)?.into();
+        }
         if let Some(origin) = origin {
             let context = adx_core::runtime::RuntimeRestore {
                 target: adx_core::runtime::RuntimeIdentity {
@@ -490,6 +540,7 @@ impl Sandboxd {
                     )?,
                 );
             }
+            let expected = request.get_ref().runsc_sha256.clone();
             let response = match client.start(request).await {
                 Ok(response) => response.into_inner(),
                 Err(error) => {
@@ -541,6 +592,10 @@ impl Sandboxd {
             }
             if response.code != 0 {
                 return Err(unavailable(response.message));
+            }
+            if expected != response.runsc_sha256 {
+                *state = StartState::UncertainStart;
+                return Err(unavailable("sandboxd started an unexpected runsc version"));
             }
             if response.id.is_empty() {
                 return Err(unavailable("Start returned no backend identity"));
@@ -1466,6 +1521,40 @@ impl RuntimeDriver for Sandboxd {
         Ok(profile)
     }
 
+    async fn execution_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        target: crate::RecoveryTarget<'_>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut profile = self.recovery_profile(spec)?;
+        if spec.runtime_class == "runsc" && !self.runsc_versions.is_empty() {
+            if !profile.contains_key(recovery::RUNSC) {
+                return Err(unavailable("runsc recovery evidence is incomplete"));
+            }
+            let digest = match target {
+                crate::RecoveryTarget::Capture(id) => {
+                    let status = self
+                        .list_id(id)
+                        .await?
+                        .into_iter()
+                        .find(|s| {
+                            s.id == id
+                                && s.runtime == "runsc"
+                                && s.labels.get("adx.runtime_id").is_some_and(|v| v == id)
+                        })
+                        .ok_or(Error::NotFound)?;
+                    status.runsc_sha256
+                }
+                crate::RecoveryTarget::Restore(saved) => {
+                    saved.get(recovery::RUNSC).cloned().unwrap_or_default()
+                }
+            };
+            recovery::select(&self.runsc_versions, Some(&digest))?;
+            profile.insert(recovery::RUNSC.into(), digest);
+        }
+        Ok(profile)
+    }
+
     async fn sandbox_id(&self, runtime_id: &str) -> Option<String> {
         self.physical_id(runtime_id).await.ok().flatten()
     }
@@ -1542,7 +1631,11 @@ impl RuntimeDriver for Sandboxd {
                 runtime_id,
                 generation,
                 devices,
-                crate::RestoreSource { path, origin },
+                crate::RestoreSource {
+                    path,
+                    origin,
+                    runsc_sha256: None,
+                },
             )
             .await?;
         let request_ms = started.elapsed().as_secs_f64() * 1_000.0;

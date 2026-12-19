@@ -58,6 +58,15 @@ def _by_kind_name(docs):
     return {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
 
 
+def _node_files(extra=None):
+    core = _by_kind_name(_render_core(extra=extra))
+    pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+    bootstrap = next(
+        volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+    )
+    return core[("ConfigMap", bootstrap)]["data"]
+
+
 def _apiserver_configs(docs):
     configs = []
     for doc in docs:
@@ -202,23 +211,16 @@ class CoreHelmChartTests(unittest.TestCase):
     def test_node_renders_oci_zero_ref_ttl(self):
         for ttl in ("240h", "0s"):
             with self.subTest(ttl=ttl):
-                core = _by_kind_name(_render_core(extra=[f"node.oci_zero_ref_ttl={ttl}"]))
-                pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
-                bootstrap = next(
-                    volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
-                )
-                config = tomllib.loads(core[("ConfigMap", bootstrap)]["data"]["config.toml"])
+                files = _node_files([f"node.oci_zero_ref_ttl={ttl}"])
+                config = tomllib.loads(files["config.toml"])
                 self.assertEqual(config["plugin"]["image"]["oci_zero_ref_ttl"], ttl)
 
     def test_node_renders_checkpoint_recovery_settings(self):
         runsc_path = "/usr/local/bin/runsc"
-        core = _by_kind_name(_render_core(extra=[
+        files = _node_files([
             f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
             "node.max_concurrent_checkpoints=4",
-        ]))
-        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
-        bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
-        files = core[("ConfigMap", bootstrap)]["data"]
+        ])
         deployment = json.loads(files["deployment.yaml"])
         node_config = deployment["services"][0]["config"]
         self.assertEqual(node_config["checkpoint_runtime_binaries"], {"runsc": runsc_path})
@@ -230,6 +232,94 @@ class CoreHelmChartTests(unittest.TestCase):
         for path in ("usr/bin/runsc", "/usr//bin/runsc", "/usr/bin/./runsc", "/usr/bin/../runsc", "/usr/bin/runsc/"):
             with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
                 _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
+
+    def test_node_demand_restore_defaults_to_enabled(self):
+        demand = {"platform": "systrap", "lazy_demand_only": True, "restore_map_unit": 65536}
+        full = {"platform": "systrap"}
+        path = "/usr/local/bin/runsc"
+        custom = [f"node.checkpoint_runtime_binaries.runsc={path}", "node.oci_zero_ref_ttl=240h"]
+
+        for extra, expected in (
+            ([], demand),
+            (["node.demand_restore=true"], demand),
+            (["node.demand_restore=false"], full),
+        ):
+            with self.subTest(extra=extra):
+                config = tomllib.loads(_node_files(extra + custom)["config.toml"])["plugin"]
+                self.assertEqual(config["runtime"]["runsc"], expected)
+                self.assertEqual(config["runtime"]["runtime_binary"]["runsc"], path)
+                self.assertEqual(config["image"]["oci_zero_ref_ttl"], "240h")
+
+        for value in ('"true"', '"false"'):
+            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "demand_restore"):
+                _render_core(extra_json=[f"node.demand_restore={value}"])
+
+    def test_node_renders_runsc_history_after_runsc_in_both_restore_modes(self):
+        history = {"a" * 64: "/opt/adx/backend/runsc-a", "b" * 64: "/usr/local/bin/runsc-b"}
+        for demand in (None, "true", "false"):
+            with self.subTest(demand=demand):
+                extra = [f"node.demand_restore={demand}"] if demand else []
+                files = _node_files(extra + [f"node.runsc_history.{key}={value}" for key, value in history.items()])
+                node = json.loads(files["deployment.yaml"])["services"][0]["config"]
+                self.assertEqual(node["runsc_history"], sorted(history))
+                self.assertEqual(node["checkpoint_runtime_binaries"]["runsc"], "/opt/adx/backend/runsc")
+                raw = files["config.toml"]
+                self.assertLess(
+                    raw.index("[plugin.runtime.runsc.history]"),
+                    raw.index("[plugin.runtime.basic_spec]"),
+                )
+                runsc = tomllib.loads(raw)["plugin"]["runtime"]["runsc"]
+                self.assertEqual(runsc["history"], history)
+
+    def test_node_runsc_history_is_absent_by_default(self):
+        runsc = tomllib.loads(_node_files()["config.toml"])["plugin"]["runtime"]["runsc"]
+        self.assertNotIn("history", runsc)
+
+    def test_node_rejects_invalid_runsc_history_entries(self):
+        for bad in (
+            {"A" * 64: "/opt/adx/backend/runsc"},
+            {"0" * 63: "/opt/adx/backend/runsc"},
+            {"0" * 64: "opt/adx/backend/runsc"},
+            {"0" * 64: "/opt/adx/../backend/runsc"},
+            {"0" * 64: "/opt/adx/backend/runsc/"},
+            {"0" * 64: 65536},
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "runsc_history"):
+                _render_core(extra_json=[f"node.runsc_history={json.dumps(bad)}"])
+
+    def test_node_checks_the_configured_runsc_in_both_restore_modes(self):
+        disabled = ["node.demand_restore=false"]
+        custom = ["node.checkpoint_runtime_binaries.runsc=/custom/runsc"]
+        for machine in ("x86_64", "aarch64"):
+            for extra, expected in (
+                ([], "/opt/adx/backend/runsc"),
+                (disabled, "/opt/adx/backend/runsc"),
+                (custom, "/custom/runsc"),
+                (disabled + custom, "/custom/runsc"),
+            ):
+                with self.subTest(machine=machine, extra=extra), patch("platform.machine", return_value=machine):
+                    files = _node_files(extra)
+                    namespace = {"__name__": "node_start"}
+                    with patch.object(Path, "read_text", return_value=files["config.json"]):
+                        exec(compile(files["start.py"], "node-start.py", "exec"), namespace)
+                    verify_runsc = namespace.get("verify_runsc")
+                    self.assertTrue(callable(verify_runsc))
+                    with patch.object(subprocess, "run") as run:
+                        verify_runsc()
+                        runtime = tomllib.loads(files["config.toml"])["plugin"]["runtime"]
+                        self.assertEqual(expected, runtime["runtime_binary"]["runsc"])
+                        run.assert_called_once_with(
+                            [expected, "--restore-page-prefetch=none", "--restore-map-unit=65536", "help"],
+                            check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        )
+                        for failure in (
+                            subprocess.CalledProcessError(2, expected),
+                            subprocess.TimeoutExpired(expected, 10),
+                            FileNotFoundError(expected),
+                        ):
+                            run.side_effect = failure
+                            with self.assertRaisesRegex(RuntimeError, f"{expected}.*compatible Node image"):
+                                verify_runsc()
 
     def test_node_workload_is_independent_of_control_image_updates(self):
         original = _by_kind_name(_render_core())

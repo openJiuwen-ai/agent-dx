@@ -1,0 +1,4 @@
+# Use with the Linux arm64 Node package that includes the previous legacy runtime.
+node:
+  runsc_history:
+    "9febe438131b7efd0730a9694a54e69efbe113d7c35e6adbded4d44fec6de150": /opt/adx/backend/history/akernel.4/runsc

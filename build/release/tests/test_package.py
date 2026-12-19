@@ -79,7 +79,15 @@ class PackageTests(unittest.TestCase):
                     pkg.BuildIdentity("a" * 40, True, "test-fixture", "debug"),
                 )
 
-    def test_bundled_sandboxd_matches_pinned_revision_and_target(self):
+    def test_bundled_sandboxd_amd64_release(self):
+        self._check_bundled_sandboxd("x86_64-unknown-linux-gnu", 62)
+
+    def test_bundled_sandboxd_arm64_release(self):
+        self._check_bundled_sandboxd("aarch64-unknown-linux-gnu", 183)
+
+    def _check_bundled_sandboxd(self, target, machine):
+        other_target = "aarch64-unknown-linux-gnu" if machine == 62 else "x86_64-unknown-linux-gnu"
+        other_machine = 183 if machine == 62 else 62
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binaries = root / "bin"
@@ -97,14 +105,13 @@ class PackageTests(unittest.TestCase):
             backend = root / "backend"
             backend.mkdir()
             for name in pkg.SANDBOXD_BINARIES:
-                (backend / name).write_bytes(b"\x7fELF\x02\x01" + bytes(12) + (62).to_bytes(2, "little"))
+                (backend / name).write_bytes(b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little"))
             runsc = root / "runsc"
-            runsc.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + (62).to_bytes(2, "little"))
-            for name in pkg.GVISOR_BINARIES:
+            runsc.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little"))
+            for name in pkg.gvisor_binaries(target, "release"):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(runsc.read_bytes())
-            target = "x86_64-unknown-linux-gnu"
             rootfs_source = json.loads((pkg.ROOT / "third_party/runtime-rootfs/source.json").read_text())
             rootfs_pin = rootfs_source["artifacts"][target]
             rootfs_provenance = {
@@ -114,7 +121,8 @@ class PackageTests(unittest.TestCase):
                 "rootfs_sha256": pkg.sha(binaries / "adx-runtime-rootfs.img"),
             }
             (binaries / "adx-runtime-rootfs.json").write_text(json.dumps(rootfs_provenance))
-            pin = json.loads((pkg.ROOT / "third_party/sandboxd/source.json").read_text())
+            pin = json.loads((pkg.ROOT / "third_party/sandboxd/release.json").read_text())
+            self.assertIn(target, pin["artifacts"])
             metadata = {
                 "target": target,
                 "sandboxd_revision": pin["revision"],
@@ -129,8 +137,9 @@ class PackageTests(unittest.TestCase):
             )
             manifest = pkg.verify(output)
             self.assertTrue(manifest["with_sandboxd"])
+            self.assertEqual(json.loads((output / "third_party/sandboxd/source.json").read_text()), pin)
             self.assertIn("lib/sandboxd_preflight.py", manifest["files"])
-            for name in pkg.GVISOR_BINARIES:
+            for name in pkg.gvisor_binaries(target, "release"):
                 self.assertIn(f"runtime/sandboxd/{name}", manifest["files"])
             for name in ("sandboxd.service", "sandboxd.toml", "oss.json", "registry.json",
                          "oss_auths.json", "registry_auths.json"):
@@ -138,7 +147,7 @@ class PackageTests(unittest.TestCase):
 
             provenance_path = output / "runtime/adx-runtime-rootfs.json"
             original_provenance = provenance_path.read_text()
-            rootfs_provenance["target"] = "aarch64-unknown-linux-gnu"
+            rootfs_provenance["target"] = other_target
             provenance_path.write_text(json.dumps(rootfs_provenance))
             manifest["files"]["runtime/adx-runtime-rootfs.json"] = pkg.sha(provenance_path)
             (output / "manifest.json").write_text(json.dumps(manifest))
@@ -150,14 +159,14 @@ class PackageTests(unittest.TestCase):
 
             packaged_runsc = output / "runtime/sandboxd/runsc"
             original_runsc = packaged_runsc.read_bytes()
-            packaged_runsc.write_bytes(original_runsc[:18] + (183).to_bytes(2, "little"))
+            packaged_runsc.write_bytes(original_runsc[:18] + other_machine.to_bytes(2, "little"))
             manifest_path = output / "manifest.json"
             manifest["files"]["runtime/sandboxd/runsc"] = pkg.sha(packaged_runsc)
             manifest_path.write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "architecture mismatch: runsc"):
                 pkg.verify(output)
 
-            metadata["target"] = "aarch64-unknown-linux-gnu"
+            metadata["target"] = other_target
             (backend / "manifest.json").write_text(json.dumps(metadata))
             wrong_target = root / "wrong-target"
             with self.assertRaisesRegex(ValueError, "sandboxd revision or target mismatch"):
@@ -493,7 +502,7 @@ class PackageTests(unittest.TestCase):
             }))
             runsc = root / "runsc"
             runsc.write_bytes(elf)
-            for name in pkg.GVISOR_BINARIES:
+            for name in pkg.gvisor_binaries(target, "debug"):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(elf)

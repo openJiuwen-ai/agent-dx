@@ -19,7 +19,7 @@ from package_manifest import (  # noqa: E402
     AFS_BINARIES,
     AFS_HIXL_MODULES,
     BINARIES,
-    GVISOR_BINARIES,
+    gvisor_binaries,
     SANDBOXD_BINARIES,
     SANDBOXD_DEPLOYMENT_FILES,
 )
@@ -94,13 +94,18 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
     if (backend_dir is None) != (runsc is None):
         raise ValueError("sandboxd and runsc must be packaged together")
     if backend_dir is not None:
-        for name in GVISOR_BINARIES:
+        for name in gvisor_binaries(identity.target, identity.profile):
             inputs[f"runtime/sandboxd/{name}"] = runsc if name == "runsc" else runsc.parent / name
         inputs["lib/sandboxd_preflight.py"] = ROOT / "build/e2e/preflight.py"
         for name in (*SANDBOXD_BINARIES, "manifest.json"):
             inputs[f"runtime/sandboxd/{name}"] = backend_dir / name
         for name in SANDBOXD_DEPLOYMENT_FILES:
             inputs[f"etc/examples/sandboxd/{name}"] = ROOT / "build/release/sandboxd" / name
+    for component in ("redis", "sandboxd"):
+        for name in ("source.json", "LICENSE"):
+            inputs[f"third_party/{component}/{name}"] = ROOT / "third_party" / component / name
+    if backend_dir is not None and identity.profile == "release":
+        inputs["third_party/sandboxd/source.json"] = ROOT / "third_party/sandboxd/release.json"
     for source in inputs.values():
         if source.is_symlink() or not source.is_file():
             raise ValueError("a required artifact is missing or is a symlink")
@@ -122,10 +127,7 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
         for path in (ROOT / "docs/migration/licenses/afs-source").iterdir():
             if path.is_file():
                 inputs[f"third_party/afs-source/{path.name}"] = path
-    for component in ("redis", "sandboxd"):
-        for name in ("source.json", "LICENSE"):
-            inputs[f"third_party/{component}/{name}"] = ROOT / "third_party" / component / name
-    sandboxd_source = json.loads((ROOT / "third_party/sandboxd/source.json").read_text())
+    sandboxd_source = json.loads(inputs["third_party/sandboxd/source.json"].read_text())
     for patch in sandboxd_source.get("patches", []):
         relative = Path(patch["path"])
         if (

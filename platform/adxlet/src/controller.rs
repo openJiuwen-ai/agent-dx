@@ -798,6 +798,46 @@ fn spawn_controller(
 }
 
 impl Controller {
+    async fn capture_profile(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let capture = self.services.runtime.execution_profile(
+            &self.record.spec,
+            crate::RecoveryTarget::Capture(&self.record.runtime.id),
+        );
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, capture)
+                .await
+                .map_err(|_| Error::Unavailable("checkpoint profile timed out".into()))?,
+            None => capture.await,
+        }
+    }
+
+    async fn validate_restore_profile(&self, cp: &adx_core::RestorePoint) -> Result<()> {
+        let transferred = cp.origin.as_ref().is_some_and(|origin| {
+            origin.environment_id == self.record.spec.id
+                && origin.ownership_generation != self.record.assignment.generation
+        });
+        if (transferred || !cp.recovery_profile.is_empty())
+            && (cp.recovery_profile.is_empty()
+                || self
+                    .services
+                    .runtime
+                    .execution_profile(
+                        &self.record.spec,
+                        crate::RecoveryTarget::Restore(&cp.recovery_profile),
+                    )
+                    .await?
+                    != cp.recovery_profile)
+        {
+            return Err(Error::Invalid(
+                "checkpoint recovery profile is unavailable or incompatible".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn dispatch(&mut self, command: Command, reply: Reply) {
         let command = match command {
             Command::RestoreTimer(entry, saved_at, ack) => {
@@ -1848,6 +1888,7 @@ impl Controller {
                                 .as_ref()
                                 .ok_or(Error::Conflict)?
                                 .store;
+                            self.validate_restore_profile(&cp).await?;
                             let artifact_started = Instant::now();
                             let path = store.prepare_restore(&cp.artifact).await?;
                             adx_observability::info!(
@@ -1867,12 +1908,9 @@ impl Controller {
                                     &self.record.runtime.id,
                                     self.record.assignment.generation,
                                     &self.record.assignment.devices,
-                                    crate::RestoreSource {
-                                        path: &self.recovery_files.as_ref().expect(
+                                    crate::RestoreSource::checkpoint(&self.recovery_files.as_ref().expect(
                                             "recovery file is stored immediately before restore",
-                                        ).files,
-                                        origin: cp.origin.as_ref(),
-                                    },
+                                        ).files,&cp),
                                     self.create_deadline.unwrap_or_else(|| {
                                         tokio::time::Instant::now()
                                             + self.services.operation_timeout
