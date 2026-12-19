@@ -113,7 +113,7 @@ impl Cache {
         if let Some(pin) = self.existing_pin(id) {
             return pin;
         }
-        // Only references acquired before materialization need a weak entry.
+        // Only references acquired while the entry is absent need a weak entry.
         let pin = Arc::new(());
         self.references.retain(|_, pin| pin.strong_count() > 0);
         self.references.insert(id.to_owned(), Arc::downgrade(&pin));
@@ -152,14 +152,21 @@ impl Cache {
             }
             cache.entries.remove(id)
         };
-        let Some(entry) = entry else { return Ok(true) };
+        let Some(mut entry) = entry else {
+            return Ok(true);
+        };
         if let Err(error) = async {
             remove_directory(&entry.path).await?;
             remove_file(&entry.index).await
         }
         .await
         {
-            cache.lock().await.entries.insert(id.to_owned(), entry);
+            // Rejoin any execution protected while the entry was out for deletion.
+            let mut cache = cache.lock().await;
+            if let Some(pin) = cache.references.remove(id).and_then(|pin| pin.upgrade()) {
+                entry.resident.pin = pin;
+            }
+            cache.entries.insert(id.to_owned(), entry);
             return Err(error);
         }
         Ok(true)

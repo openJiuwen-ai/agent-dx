@@ -16,7 +16,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{futures::OwnedNotified, Notify, Semaphore};
 
 // Holding the digest's install lock also keeps its cache entry pinned.
 pub(crate) type Pin = Arc<tokio::sync::Mutex<()>>;
@@ -52,7 +52,8 @@ impl VerifiedTree {
 }
 
 type Flight = WeakShared<BoxFuture<'static, Result<Option<VerifiedTree>>>>;
-type Flights = Mutex<BTreeMap<(String, String, bool), Flight>>;
+type FlightKey = (String, String, bool);
+type Flights = Mutex<BTreeMap<FlightKey, Flight>>;
 
 pub struct History {
     pub(crate) root: PathBuf,
@@ -87,7 +88,7 @@ enum Retention {
 struct Entry {
     resident: Resident<tokio::sync::Mutex<()>>,
     retention: Retention,
-    evicting: bool,
+    evicting: Option<Arc<Notify>>,
     last_use: Option<Instant>,
 }
 
@@ -103,7 +104,10 @@ fn quarantine(root: &Path, cache: &Cache, victim: &str) -> Result<Option<PathBuf
     };
     let mut entries = cache.lock().map_err(io)?;
     let entry = entries.get_mut(victim).ok_or_else(invalid)?;
-    entry.evicting = false;
+    // Wake only this victim's waiters, including when the rename failed.
+    if let Some(done) = entry.evicting.take() {
+        done.notify_waiters();
+    }
     let path = moved?;
     entry.resident.bytes = 0;
     // A pin acquired during rename must follow the next installation.
@@ -219,14 +223,16 @@ impl History {
     }
 
     // Preserve a controller's pin until an in-flight eviction completes.
-    fn pin_digest(&self, digest: &str) -> (Option<Pin>, bool) {
+    fn pin_digest(&self, digest: &str) -> (Option<Pin>, Option<OwnedNotified>) {
         if digest == self.current {
-            return (None, false);
+            return (None, None);
         }
         let mut entries = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entries.entry(digest.into()).or_default();
         entry.last_use = Some(Instant::now());
-        (Some(entry.resident.pin()), entry.evicting)
+        // Subscribe under the metadata lock so quarantine cannot race registration.
+        let wait = entry.evicting.clone().map(Notify::notified_owned);
+        (Some(entry.resident.pin()), wait)
     }
 
     pub(crate) fn retain_uncertain(&self, bind: &Bootstrap) -> Result<()> {
@@ -261,12 +267,12 @@ impl History {
             if entry.retention == Retention::PendingInventory {
                 entry.retention = Retention::Managed;
                 if entry.resident.idle() {
-                    entry.evicting = true;
+                    entry.evicting = Some(Arc::default());
                     victims.push(id.clone());
                 }
             }
             // Forget unused pins for failed or cancelled fetches.
-            entry.evicting
+            entry.evicting.is_some()
                 || entry.retention == Retention::Protected
                 || entry.resident.bytes > 0
                 || !entry.resident.idle()
@@ -296,7 +302,9 @@ impl History {
                 let candidate =
                     Budget::Total(limit).victim(entries.iter().filter_map(|(id, e)| {
                         let used = e.last_use.filter(|_| {
-                            e.resident.bytes > 0 && !e.evicting && e.retention == Retention::Managed
+                            e.resident.bytes > 0
+                                && e.evicting.is_none()
+                                && e.retention == Retention::Managed
                         });
                         (id != digest).then_some((id.as_str(), &e.resident, used))
                     }))?;
@@ -305,7 +313,7 @@ impl History {
                     break;
                 };
                 let key = id.to_owned();
-                entries.get_mut(&key).ok_or_else(invalid)?.evicting = true;
+                entries.get_mut(&key).ok_or_else(invalid)?.evicting = Some(Arc::default());
                 key
             };
             #[cfg(test)]
@@ -387,7 +395,7 @@ impl History {
             } else {
                 let f = self
                     .clone()
-                    .prepare_once(store.clone(), bind.clone(), restore)
+                    .prepare_once(store.clone(), bind.clone(), key.clone())
                     .boxed()
                     .shared();
                 tasks.insert(key, f.downgrade().ok_or_else(invalid)?);
@@ -401,24 +409,27 @@ impl History {
         self: Arc<Self>,
         store: Arc<dyn CheckpointAccess>,
         bind: Bootstrap,
-        restore: bool,
+        key: FlightKey,
     ) -> Result<Option<VerifiedTree>> {
-        let digest = bind.execd_digest().ok_or_else(invalid)?;
+        let (_, ref digest, restore) = key;
         let (pin, evicting) = self.pin_digest(digest);
+        if let Some(wait) = evicting {
+            wait.await;
+        }
         let install = match pin.as_ref() {
             Some(lock) if restore => Some(lock.clone().lock_owned().await),
             _ => None,
         };
         let permit = self.slots.clone().acquire_owned().await.map_err(io)?;
-        // A blocking filesystem operation outlives a cancelled waiter. Keep the
-        // slot and digest protected until the admitted work actually finishes.
+        // Once admitted, the worker keeps the flight joinable even if all callers cancel.
+        let flight = self
+            .flights
+            .lock()
+            .map_err(io)?
+            .get(&key)
+            .and_then(WeakShared::upgrade);
         tokio::spawn(async move {
-            let _guards = (permit, install, pin);
-            if evicting {
-                // The pin follows the digest across quarantine and reinstallation.
-                let history = self.clone();
-                blocking(move || history.maintenance.lock().map(drop).map_err(io)).await?;
-            }
+            let _guards = (permit, install, pin, flight);
             self.transfer(store, bind, restore).await
         })
         .await
@@ -535,7 +546,7 @@ mod tests {
             .unwrap()
             .entry(id.clone())
             .or_default()
-            .evicting = true;
+            .evicting = Some(Arc::default());
         let old = quarantine(root, &cache, &id).unwrap().unwrap();
         // Interleave a new install as soon as the digest is available again.
         assert!(!cache.lock().unwrap().contains_key(&id));
@@ -545,7 +556,7 @@ mod tests {
 
         // A pin acquired between victim selection and rename follows the reinstall.
         let entry = Entry {
-            evicting: true,
+            evicting: Some(Arc::default()),
             resident: Resident::new(3),
             ..Default::default()
         };
@@ -554,7 +565,7 @@ mod tests {
         quarantine(root, &cache, &id).unwrap();
         let entries = cache.lock().unwrap();
         assert!(Arc::ptr_eq(&pin, &entries[&id].resident.pin()));
-        assert!(!entries[&id].evicting);
+        assert!(entries[&id].evicting.is_none());
         assert_eq!(entries[&id].resident.bytes, 0);
     }
 
@@ -567,7 +578,7 @@ mod tests {
         let id = "a".repeat(64);
         let entry = Entry {
             resident: Resident::new(42),
-            evicting: true,
+            evicting: Some(Arc::default()),
             ..Default::default()
         };
         let _pin = entry.resident.pin();
@@ -626,7 +637,15 @@ mod tests {
         assert!(futures_util::poll!(&mut pending).is_pending());
         drop(pending);
         assert_eq!(source.slots.available_permits(), 1);
-        drop(source.slots.acquire_many(2).await.unwrap());
+        // On this single-thread runtime the admitted worker has not run yet.
+        let mut repeat = Box::pin(source.prepare(&other_store, &a, false));
+        assert!(futures_util::poll!(&mut repeat).is_pending());
+        assert_eq!(source.slots.available_permits(), 1);
+        assert!(repeat.await.unwrap().is_some());
+        assert_eq!(
+            source.operations.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
         let upload = source.prepare(&store, &a, false).await.unwrap().unwrap();
         assert_eq!(upload.recheck(&a).unwrap(), digest);
         assert!(source.prepare(&store, &a, false).await.unwrap().is_none());
@@ -713,7 +732,7 @@ mod tests {
         let victim = "e".repeat(64);
         fs::create_dir(retry_node.root.join("execd").join(&victim)).unwrap();
         retry_node.cache.lock().unwrap().insert(
-            victim,
+            victim.clone(),
             Entry {
                 resident: Resident::new(capacity),
                 last_use: Some(Instant::now()),
@@ -737,6 +756,16 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
+        // Waiting for the victim must leave the second slot for a local hit.
+        let retiring = bind(&retry_node, &victim);
+        let mut waiting_victim = Box::pin(retry_node.prepare(&store, &retiring, true));
+        assert!(futures_util::poll!(&mut waiting_victim).is_pending());
+        assert_eq!(retry_node.slots.available_permits(), 1);
+        assert!(retry_node
+            .prepare(&store, &b, true)
+            .await
+            .unwrap()
+            .is_some());
         let concurrent = retry_node.clone();
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let installer = tokio::task::spawn_blocking(move || {
@@ -749,6 +778,7 @@ mod tests {
         resume.send(()).unwrap();
         installer.await.unwrap().unwrap();
         retry.await.unwrap();
+        assert!(waiting_victim.await.is_err()); // No archive for the synthetic victim.
         assert_eq!(retry_node.slots.available_permits(), 2);
         assert_eq!(
             retry_node.cache.lock().unwrap()[digest].resident.bytes,

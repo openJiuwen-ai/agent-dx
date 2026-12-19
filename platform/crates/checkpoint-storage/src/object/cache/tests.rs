@@ -207,3 +207,43 @@ async fn lru_excludes_live_inputs_from_both_limits() {
     store.evict_unreferenced(0).await.unwrap();
     assert!(store.cache.lock().await.entries.is_empty());
 }
+
+#[tokio::test]
+async fn failed_removal_keeps_execution_pin_acquired_during_io() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ObjectCheckpointStore::new(
+        "shared".into(),
+        Arc::new(object_store::memory::InMemory::new()),
+        "test".into(),
+        root.path().into(),
+        1024 * 1024,
+    )
+    .unwrap();
+    let capture = store.begin_capture().await.unwrap();
+    std::fs::write(capture.join("memory"), b"data").unwrap();
+    let artifact = store.seal(&capture).await.unwrap();
+    store.committed(&artifact).await.unwrap();
+    let id = &artifact.location;
+    let op = store.operation(id).await;
+    let mut cache = store.cache.lock().await;
+    let entry = cache.entries.get_mut(id).unwrap();
+    let path = entry.path.clone();
+    // Force remove_dir_all to fail without changing the actual directory.
+    entry.path = path.join("memory");
+    // Queue protection on the FIFO mutex ahead of the rollback.
+    let mut removal = Box::pin(Cache::remove(&store.cache, id));
+    let mut protection = store.protect_execution(&artifact);
+    assert!(futures_util::poll!(&mut removal).is_pending());
+    assert!(futures_util::poll!(&mut protection).is_pending());
+    drop(cache);
+    let (result, pin) = tokio::join!(removal, protection);
+    assert!(result.is_err());
+    let pin = pin.unwrap();
+    store.cache.lock().await.entries.get_mut(id).unwrap().path = path.clone();
+    drop(op);
+    store.evict_unreferenced(0).await.unwrap();
+    assert!(path.join("memory").is_file());
+    drop(pin);
+    store.evict_unreferenced(0).await.unwrap();
+    assert!(!path.exists());
+}
