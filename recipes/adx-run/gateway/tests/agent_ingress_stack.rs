@@ -278,9 +278,13 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 else { panic!("expected fixture reservation") };
                 occupied.push((input, receipt));
             }
+            let settings = "/api/agent/v2/ops/service-pool/settings";
             let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
             let details = format!("{pool_path}/members");
             for (path, token, expected) in [
+                (settings, None, hyper::StatusCode::UNAUTHORIZED),
+                (settings, Some("Bearer test-user"), hyper::StatusCode::OK),
+                (settings, Some("Bearer other-user"), hyper::StatusCode::OK),
                 (pool_path, None, hyper::StatusCode::UNAUTHORIZED),
                 (pool_path, Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
                 (pool_path, Some("Bearer test-user"), hyper::StatusCode::OK),
@@ -293,6 +297,65 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 let response = sender.send_request(request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
                 assert_eq!(response.status(), expected);
                 let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
+            }
+            let previous_admin = std::env::var("ADX_RUN_POOL_ADMIN_TENANT").ok();
+            let patch_request = |auth: &str, expected_revision: &str, value: u32| {
+                let body = format!(
+                    r#"{{"expected_revision":"{expected_revision}","changes":{{"scale_out_cooldown_seconds":{value}}}}}"#
+                );
+                hyper::Request::builder()
+                    .method("PATCH")
+                    .uri(settings)
+                    .header("Host", "localhost")
+                    .header("X-ADX-AUTH", auth)
+                    .header("Content-Type", "application/json")
+                    .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                    .unwrap()
+            };
+            for (admin, auth, expected) in [
+                (None, "Bearer test-user", hyper::StatusCode::FORBIDDEN),
+                (Some("other"), "Bearer test-user", hyper::StatusCode::FORBIDDEN),
+                (Some("tenant"), "Bearer other-user", hyper::StatusCode::FORBIDDEN),
+                (Some("tenant"), "Bearer test-user", hyper::StatusCode::OK),
+            ] {
+                match admin {
+                    Some(value) => std::env::set_var("ADX_RUN_POOL_ADMIN_TENANT", value),
+                    None => std::env::remove_var("ADX_RUN_POOL_ADMIN_TENANT"),
+                }
+                let response = sender
+                    .send_request(patch_request(auth, "defaults", 5))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected);
+                let bytes = http_body_util::BodyExt::collect(response.into_body())
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                if expected == hyper::StatusCode::OK {
+                    let updated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(updated["effective"]["scale_out_cooldown_seconds"], 5);
+                    let revision = updated["revision"].as_str().unwrap().to_owned();
+                    let stale = sender
+                        .send_request(patch_request(auth, "defaults", 7))
+                        .await
+                        .unwrap();
+                    assert_eq!(stale.status(), hyper::StatusCode::CONFLICT);
+                    let _ = http_body_util::BodyExt::collect(stale.into_body())
+                        .await
+                        .unwrap();
+                    let restored = sender
+                        .send_request(patch_request(auth, &revision, 0))
+                        .await
+                        .unwrap();
+                    assert_eq!(restored.status(), hyper::StatusCode::OK);
+                    let _ = http_body_util::BodyExt::collect(restored.into_body())
+                        .await
+                        .unwrap();
+                }
+            }
+            match previous_admin {
+                Some(value) => std::env::set_var("ADX_RUN_POOL_ADMIN_TENANT", value),
+                None => std::env::remove_var("ADX_RUN_POOL_ADMIN_TENANT"),
             }
             let bypass = hyper::Request::get(format!("/agent/http/state?target=urn:adx:instance:{}&port={backend_port}", member.environment_id))
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")

@@ -60,8 +60,70 @@ impl Capacity {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolSettings {
+    pub scale_in_window_seconds: u32,
+    pub scale_out_cooldown_seconds: u32,
+    pub scale_in_cooldown_seconds: u32,
+    pub drain_alert_seconds: u32,
+}
+impl Default for PoolSettings {
+    fn default() -> Self {
+        Self {
+            scale_in_window_seconds: 60,
+            scale_out_cooldown_seconds: 0,
+            scale_in_cooldown_seconds: 0,
+            drain_alert_seconds: 60,
+        }
+    }
+}
+impl PoolSettings {
+    pub fn patch(&self, changes: &serde_json::Value) -> Result<Self, String> {
+        let fields = changes
+            .as_object()
+            .filter(|o| !o.is_empty())
+            .ok_or("changes must be a nonempty object")?;
+        let mut next = self.clone();
+        for (k, v) in fields {
+            let field = match k.as_str() {
+                "scale_in_window_seconds" => &mut next.scale_in_window_seconds,
+                "scale_out_cooldown_seconds" => &mut next.scale_out_cooldown_seconds,
+                "scale_in_cooldown_seconds" => &mut next.scale_in_cooldown_seconds,
+                "drain_alert_seconds" => &mut next.drain_alert_seconds,
+                _ => return Err(format!("unknown changes.{k}, remove this field")),
+            };
+            *field = v
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("changes.{k}={v} must be an unsigned 32-bit integer"))?;
+        }
+        if next.scale_in_window_seconds == 0 {
+            return Err("scale_in_window_seconds=0 must be positive".into());
+        }
+        if next.drain_alert_seconds == 0 {
+            return Err("drain_alert_seconds=0 must be positive".into());
+        }
+        Ok(next)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsPatch {
+    pub expected_revision: String,
+    pub changes: serde_json::Value,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsRequest {
+    pub actor: String,
+    pub patch: Option<SettingsPatch>,
+}
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ScaleControl {
+    pub last_scale_out_ms: Option<u64>,
+    pub last_scale_in_ms: Option<u64>,
+    pub settings_revision: Option<String>,
     pub capacity: Capacity,
     /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
     pub pending_creates: Vec<String>,

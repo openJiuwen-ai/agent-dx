@@ -607,6 +607,13 @@ impl AgentState {
                 return Ok(None);
             }
             if task.is_some() {
+                let (settings, _) = self.settings_snapshot().await?;
+                if settings.expected.as_ref().map(|v| v.as_str())
+                    != pool.control.settings_revision.as_deref()
+                {
+                    return Ok(None);
+                }
+                checks.push(settings);
                 let (qcheck, mut queue) = self
                     .queue_snapshot(&alias.tenant, &alias.template, &alias.alias)
                     .await?;
