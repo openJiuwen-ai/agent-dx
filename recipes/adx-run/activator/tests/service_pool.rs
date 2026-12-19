@@ -182,6 +182,9 @@ fn call(id: &str, session: &str, ttl: Option<u32>) -> AdmissionRequest {
             port: None,
         },
         ttl_seconds: ttl,
+        member_id: None,
+
+        transient: false,
         metadata_digest: None,
     }
 }
