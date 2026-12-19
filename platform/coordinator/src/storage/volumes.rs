@@ -1696,9 +1696,7 @@ async fn maintenance_volume_publication_only_queues_overlapping_volumes() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use adx_core::access_control::{
-        EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy,
-    };
+    use adx_core::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
 
     fn spec(secret: &str) -> EnvironmentSpec {
         let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({

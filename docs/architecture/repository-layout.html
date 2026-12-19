@@ -53,6 +53,7 @@
 │   ├── adxlet/                   # Rust 本机生命周期和后端/存储适配
 │   ├── crates/
 │   │   ├── core/                  # Environment、资源、恢复点、调度纯类型
+│   │   ├── credential-provider/   # 访问控制凭据提供方（mock）与租约缓存
 │   │   ├── protocol/              # gRPC 生成、转换与组件身份
 │   │   ├── discovery/             # Redis 服务地址发现
 │   │   └── scheduling/            # Filter / Score、快照与查询索引
@@ -77,7 +78,7 @@
 │   │   ├── src/                   # contract、http、clients、operations
 │   │   ├── tests/                 # HTTP 契约与校验
 │   │   └── docs/                  # Environment HTTP 支持范围
-│   ├── egress/                    # 节点本地 Egress 数据面 adx-egress：节点级引流维护、静态规则裁决、HTTP 转发与控制契约服务端
+│   ├── egress/                    # 节点本地 Egress 数据面 adx-egress：选择性引流接入、静态规则裁决、HTTP 转发与控制契约服务端
 │   └── src/
 │       ├── common/                # Gateway 内部监听、路由与数据面协议
 │       ├── ingress/               # 环境路由订阅、认证、连接池、IngressExtension、反向代理与文件接入

@@ -64,7 +64,7 @@ struct Create {
     data_plane: Value,
     tunnel: Tunnel,
     /// Optional HTTP constraints over an existing network policy.
-    access: Option<adx_core::access_control::EnvironmentAccessConfig>,
+    access: Option<adx_core::inline_access::EnvironmentAccessConfig>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

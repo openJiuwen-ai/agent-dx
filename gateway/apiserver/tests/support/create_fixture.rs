@@ -137,7 +137,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     }
     async fn get_capabilities(&self, _: Request<pb::GetCapabilitiesRequest>) -> Result<Response<pb::GetCapabilitiesResponse>, Status> {
         Ok(Response::new(pb::GetCapabilitiesResponse {
-            capabilities: vec![adx_core::access_control::INLINE_ACCESS_CAPABILITY_V1.into()],
+            capabilities: vec![adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1.into()],
         }))
     }
     async fn get_environment(&self, request: Request<pb::GetEnvironmentRequest>) -> Result<Response<pb::GetEnvironmentResponse>, Status> {

@@ -443,7 +443,7 @@ impl Clients {
         if response
             .capabilities
             .iter()
-            .any(|name| name == adx_core::access_control::INLINE_ACCESS_CAPABILITY_V1)
+            .any(|name| name == adx_core::inline_access::INLINE_ACCESS_CAPABILITY_V1)
         {
             Ok(())
         } else {

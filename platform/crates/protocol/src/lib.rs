@@ -1,12 +1,13 @@
 //! Generated transport contracts and validated conversions, without services.
 /// Validated conversions between the access-control wire types of
-/// [`control`] and the core schema.
+/// [`control`] and the core schema, and the node-side frame conversion.
 pub mod access_control;
 mod admission;
 mod checkpoint_cleanup;
 pub mod directory;
 mod envd;
 mod environment_control;
+mod inline_access;
 pub mod inspection;
 pub use admission::{scheduling_deadline, scheduling_failure};
 mod runtime_profile;
@@ -203,10 +204,10 @@ mod tests {
                 access_token: Some("a".repeat(32)),
                 ingress_sources: Vec::new(),
             }),
-            access: Some(adx_core::access_control::EnvironmentAccessConfig {
-                inline_policy: Some(adx_core::access_control::InlinePolicy {
-                    rules: vec![adx_core::access_control::EgressRule {
-                        r#match: adx_core::access_control::EgressMatch {
+            access: Some(adx_core::inline_access::EnvironmentAccessConfig {
+                inline_policy: Some(adx_core::inline_access::InlinePolicy {
+                    rules: vec![adx_core::inline_access::EgressRule {
+                        r#match: adx_core::inline_access::EgressMatch {
                             scheme: "http".into(),
                             host: "api.example.com".into(),
                             port: 80,

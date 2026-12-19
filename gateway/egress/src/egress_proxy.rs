@@ -24,7 +24,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use adx_core::access_control::{is_exact_domain, validate_request_header, DEFAULT_PORT};
+use adx_core::inline_access::{is_exact_domain, validate_request_header, DEFAULT_PORT};
 use adx_core::{Error, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -1467,9 +1467,7 @@ fn header_line(name: &str, value: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::egress_source::SourceRegistry;
-    use adx_core::access_control::{
-        EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy,
-    };
+    use adx_core::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
     use adx_core::runtime::RuntimeIdentity;
     use std::net::{Ipv4Addr, Ipv6Addr};
 

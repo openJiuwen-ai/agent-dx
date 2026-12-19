@@ -806,11 +806,10 @@ fn existing_running_response(
         "newlyCreated": false,
     });
     if let Some(access) = &confirmed_spec.access {
-        let config: adx_core::access_control::EnvironmentAccessConfig =
-            access
-                .clone()
-                .try_into()
-                .map_err(|_| Status::data_loss("environment access configuration is invalid"))?;
+        let config: adx_core::inline_access::EnvironmentAccessConfig = access
+            .clone()
+            .try_into()
+            .map_err(|_| Status::data_loss("environment access configuration is invalid"))?;
         config
             .validate()
             .map_err(|_| Status::data_loss("environment access configuration is invalid"))?;

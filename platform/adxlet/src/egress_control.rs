@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use adx_core::access_control::EnvironmentAccessConfig;
+use adx_core::inline_access::EnvironmentAccessConfig;
 use adx_core::runtime::RuntimeIdentity;
 use adx_core::{Error, Result};
 use adx_protocol::egress_control as pb;

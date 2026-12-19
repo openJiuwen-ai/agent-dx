@@ -2,6 +2,8 @@
 
 pub mod access_control;
 pub mod checkpoint;
+pub mod egress_ca;
+pub mod inline_access;
 pub mod lifecycle;
 pub mod runtime_profile;
 pub mod snapshot_preparation;
@@ -248,7 +250,7 @@ pub struct EnvironmentSpec {
     /// environment egress-managed for its whole lifetime; it travels with
     /// the spec through checkpoint and resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access: Option<access_control::EnvironmentAccessConfig>,
+    pub access: Option<inline_access::EnvironmentAccessConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_policy: Option<environment_control::RunPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -665,7 +665,7 @@ pub(crate) struct Services {
 struct EgressBinding {
     identity: adx_core::runtime::RuntimeIdentity,
     sandbox_ip: Option<std::net::IpAddr>,
-    config: adx_core::access_control::EnvironmentAccessConfig,
+    config: adx_core::inline_access::EnvironmentAccessConfig,
 }
 
 impl Services {

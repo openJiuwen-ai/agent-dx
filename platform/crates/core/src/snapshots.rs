@@ -395,7 +395,7 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access_control::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
+    use crate::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
 
     fn spec(with_access: bool) -> EnvironmentSpec {
         let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({

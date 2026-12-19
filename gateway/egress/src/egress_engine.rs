@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use adx_core::access_control::{AccessErrorCode, EnvironmentAccessConfig};
+use adx_core::access_control::AccessErrorCode;
+use adx_core::inline_access::EnvironmentAccessConfig;
 
 /// One outbound HTTP request for adjudication. `path` is the request-target
 /// path, possibly carrying a query string; adjudication strips the query
@@ -157,7 +158,7 @@ pub fn adjudicate(config: &EnvironmentAccessConfig, request: &EgressRequest) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use adx_core::access_control::{EgressMatch, EgressRule};
+    use adx_core::inline_access::{EgressMatch, EgressRule};
 
     fn rule(
         host: &str,
@@ -183,7 +184,7 @@ mod tests {
 
     fn config() -> EnvironmentAccessConfig {
         EnvironmentAccessConfig {
-            inline_policy: Some(adx_core::access_control::InlinePolicy {
+            inline_policy: Some(adx_core::inline_access::InlinePolicy {
                 rules: vec![
                     rule(
                         "reports.example.test",

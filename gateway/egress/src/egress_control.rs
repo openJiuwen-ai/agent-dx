@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use adx_core::access_control::EnvironmentAccessConfig;
+use adx_core::inline_access::EnvironmentAccessConfig;
 use adx_core::runtime::RuntimeIdentity;
 use adx_core::{Error, Result};
 use adx_protocol::egress_control as pb;
@@ -182,9 +182,7 @@ pub async fn serve_control_until(
 mod tests {
     use super::*;
     use crate::egress_source::SourceResolver;
-    use adx_core::access_control::{
-        EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy,
-    };
+    use adx_core::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
     use std::net::{IpAddr, Ipv4Addr};
 
     const SANDBOX_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));

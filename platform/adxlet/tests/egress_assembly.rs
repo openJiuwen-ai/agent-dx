@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use adx_core::access_control::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
+use adx_core::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
 use adx_core::runtime::RuntimeIdentity;
 use adx_core::Error;
 use adxlet::egress_config::EgressSection;

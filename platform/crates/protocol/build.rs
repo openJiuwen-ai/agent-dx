@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for file in [
         "environment.proto",
         "environment_types.proto",
+        "access_control.proto",
         "egress_control.proto",
         "snapshot.proto",
         "snapshot_preparation.proto",
@@ -36,20 +37,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compile_protos(
             &[
                 proto.join("environment.proto"),
-                proto.join("egress_control.proto"),
+                proto.join("access_control.proto"),
             ],
             std::slice::from_ref(&proto),
         )?;
-    // `egress_control.proto` is its own package whose messages name the
-    // shared environment types. Point generated references at this crate's
-    // shared module.
-    let generated = std::env::var("OUT_DIR")?.to_owned() + "/adx.egress.control.v1.rs";
-    let code = std::fs::read_to_string(&generated)?;
-    const FLAT: &str = "super::super::super::control::v1::";
-    if !code.contains(FLAT) {
-        return Err("egress_control.proto no longer references shared control types".into());
-    }
-    std::fs::write(&generated, code.replace(FLAT, "crate::control::"))?;
+    tonic_build::configure()
+        .extern_path(".adx.control.v1", "crate::control")
+        .compile_protos(
+            &[proto.join("egress_control.proto")],
+            std::slice::from_ref(&proto),
+        )?;
     println!(
         "cargo:rerun-if-changed={}",
         proto.join("node.proto").display()
@@ -60,9 +57,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cargo:rerun-if-changed={}",
         proto.join("runtime_control.proto").display()
     );
-    tonic_build::configure().compile_protos(
-        &[proto.join("runtime_control.proto")],
-        std::slice::from_ref(&proto),
-    )?;
+    tonic_build::configure().compile_protos(&[proto.join("runtime_control.proto")], &[proto])?;
     Ok(())
 }

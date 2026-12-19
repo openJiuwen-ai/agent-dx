@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use adx_core::access_control::EnvironmentAccessConfig;
+use adx_core::inline_access::EnvironmentAccessConfig;
 use adx_core::runtime::RuntimeIdentity;
 use adx_core::{Error, Result};
 
@@ -134,7 +134,8 @@ impl Default for EgressManager {
 mod tests {
     use super::*;
     use crate::egress_source::SourceResolver;
-    use adx_core::access_control::{AccessErrorCode, EgressMatch, EgressRule, InlinePolicy};
+    use adx_core::access_control::AccessErrorCode;
+    use adx_core::inline_access::{EgressMatch, EgressRule, InlinePolicy};
 
     fn identity() -> RuntimeIdentity {
         RuntimeIdentity {
