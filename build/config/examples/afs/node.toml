@@ -115,6 +115,10 @@ experimental_ownerfs_workspace_bind = false
 # Preserve O_DIRECT for read-only peer opens on Home (default: false).
 # ownerfs_peer_forward_o_direct = true
 
+# Reply to remote gRPC small-file OPEN cache hits on the FUSE receiver (default: true).
+# Set false to use workers while keeping OPEN prefetch.
+# ownerfs_fuse_read_cache_fast_path = false
+
 # OwnerFs storage root (workspace directories plus the private catalog and
 # trash). Defaults to <data_dir>/ownerfs. To adopt existing data in place,
 # point it at the parent of those directories, e.g.:

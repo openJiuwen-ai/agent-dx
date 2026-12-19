@@ -1366,15 +1366,17 @@ impl Filesystem for AfsFuse {
             let _entered = open_span.enter();
             let result = tracing::info_span!("node.fuse.open.backend").in_scope(|| {
                 backend
-                    .open_with_options(&context, inode, flags, options)
+                    .open_with_read_hint(&context, inode, flags, options)
                     .map_err(errno_in(FuseOp::Open))
             });
             match result {
-                Ok(handle) => {
-                    let fh = state
-                        .lock()
-                        .unwrap()
-                        .insert_file_handle_with_policy(handle, inline_local_read);
+                Ok(opened) => {
+                    let handle = opened.handle;
+                    let fh = state.lock().unwrap().insert_file_handle_with_policy(
+                        handle,
+                        inline_local_read,
+                        opened.has_open_body,
+                    );
                     file_handle_inodes.lock().unwrap().insert(fh, ino);
                     if let Some(bridge) = &fd_bridge {
                         bridge.opened(fh, ino, inode, handle, context.clone(), flags, cached_io);
@@ -1487,11 +1489,6 @@ impl Filesystem for AfsFuse {
             && file
                 .as_ref()
                 .is_some_and(|file| self.backend.supports_parallel_reads(file.handle));
-        let backend = self.backend.clone();
-        let state = self.state.clone();
-        let context = Self::context(req, 0);
-        let cached_io = self.cached_io;
-        let cache_gates = self.inode_cache_gates.clone();
         let enqueue_at = std::time::Instant::now();
         let filesystem = self.filesystem_label();
         let fuse_span = tracing::info_span!(
@@ -1507,7 +1504,7 @@ impl Filesystem for AfsFuse {
         );
         if inline_local_read {
             self.read_inline_local(
-                &context,
+                &Self::context(req, 0),
                 ino,
                 fh,
                 offset,
@@ -1520,6 +1517,46 @@ impl Filesystem for AfsFuse {
             );
             return;
         }
+        let key = self.file_dispatch_key(ino, fh);
+        let mut admitted = None;
+        if !self.cached_io
+            && size != 0
+            && file.is_some_and(|file| file.has_open_body)
+            && let Some(cache) = self.policy.inline_read_cache(offset)
+            && let Some(turn) = self.dispatch.try_inline(key)
+        {
+            // Recheck the handle after admission. Drop the table lock before
+            // probing the backend, and keep the turn until after the reply.
+            let file = self
+                .state
+                .try_lock()
+                .ok()
+                .and_then(|state| state.file_handle(fh));
+            if let Some(file) = file
+                && let Some(result) = cache
+                    .try_read_cached(
+                        file.handle,
+                        crate::node::vfs::types::ReadRequest::new(offset, size as usize),
+                    )
+                    .transpose()
+            {
+                fuse_span.record("queue_wait_us", 0_u64);
+                return finish_read_reply(
+                    #[cfg(any(feature = "dfs", test))]
+                    diagnostic,
+                    result.map_err(errno_in(FuseOp::Read)),
+                    &fuse_span,
+                    &request_span,
+                    reply,
+                );
+            }
+            admitted = Some(turn);
+        }
+        let backend = self.backend.clone();
+        let state = self.state.clone();
+        let context = Self::context(req, 0);
+        let cached_io = self.cached_io;
+        let cache_gates = self.inode_cache_gates.clone();
         let run = move || {
             let _front_guard = _front_guard;
             // Page-cache mode holds the inode gate read lease through the reply.
@@ -1573,12 +1610,12 @@ impl Filesystem for AfsFuse {
                 reply,
             );
         };
-        if parallel_read {
-            self.dispatch
-                .submit_read_keyed(self.file_dispatch_key(ino, fh), run);
+        if let Some(turn) = admitted {
+            turn.submit(run);
+        } else if parallel_read {
+            self.dispatch.submit_read_keyed(key, run);
         } else {
-            self.dispatch
-                .submit_keyed(self.file_dispatch_key(ino, fh), run);
+            self.dispatch.submit_keyed(key, run);
         }
     }
 

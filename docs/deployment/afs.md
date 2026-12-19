@@ -351,6 +351,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_peer_connections` | 调优 | Node | `5` | 取值范围 `1..=16`。每个远端 Home 的 OwnerFiles 连接数上限，按需建连。同一 Home 的 workspace 共享连接，只有普通 gRPC 读请求轮询，写入和同步走主连接。CLI 参数为 `--ownerfs-peer-connections` |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
 | `ownerfs_peer_forward_o_direct` | 产品差异 | Home Node | `false` | 在 Home 节点的 `node.toml` 设置。默认只读远端句柄在 Home 以缓冲方式打开；设为 `true`（或启动时传 `--ownerfs-peer-forward-o-direct true`）恢复透传。可写句柄不受影响 |
+| `ownerfs_fuse_read_cache_fast_path` | 调优 | Access Node | `true` | FUSE 接收线程直接回复远端 gRPC 小文件 OPEN 缓存命中。设为 `false` 并重启 Node，或启动时传 `--ownerfs-fuse-read-cache-fast-path false` 可改由工作线程回复，保留 OPEN 预取 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
 | `ownerfs_adopt_on_startup` | 产品差异 | Node | `false` | 启动时把 OwnerFs 数据根下已存在的一级目录纳管为 workspace；隐藏项、`lost+found`、非 ASCII/非 UTF-8 名、挂载点与超长名跳过并告警；Meta tombstone 记录为已删除的 workspace 不纳管，其目录移入 trash 回收；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
 | `dfs_mount` | 产品差异 | Node | 无 | DFS FUSE 挂载点；不设则不挂载 |

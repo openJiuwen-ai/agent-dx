@@ -17,13 +17,23 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// FUSE mount settings as configured: execution settings shared by every
-/// backend plus DFS-only settings. OwnerFs mounts consume and validate only
-/// [`FuseExecOptions`]; their kernel cache policy is owned by OwnerFs.
-#[derive(Clone, Copy, Debug, Default)]
+/// Shared execution settings and per-backend FUSE mount options.
+#[derive(Clone, Copy, Debug)]
 pub struct FuseMountOptions {
     pub exec: FuseExecOptions,
     pub dfs: DfsMountOptions,
+    /// Allow the receiver to reply from the remote OwnerFs read cache.
+    pub ownerfs_read_cache_fast_path: bool,
+}
+
+impl Default for FuseMountOptions {
+    fn default() -> Self {
+        Self {
+            exec: FuseExecOptions::default(),
+            dfs: DfsMountOptions::default(),
+            ownerfs_read_cache_fast_path: crate::config::DEFAULT_OWNERFS_FUSE_READ_CACHE_FAST_PATH,
+        }
+    }
 }
 
 /// Execution settings shared by every FUSE mount.
@@ -80,6 +90,7 @@ impl From<&crate::config::Config> for FuseMountOptions {
                 fuse_max_tasks: Some(config.fuse_max_tasks),
                 fuse_max_readahead_bytes: config.fuse_max_readahead_bytes,
             },
+            ownerfs_read_cache_fast_path: config.ownerfs_fuse_read_cache_fast_path,
             dfs: DfsMountOptions {
                 read_pipeline: config.dfs_read_pipeline,
                 write_queue_bytes: config.dfs_write_queue_bytes,
@@ -97,7 +108,7 @@ pub(super) fn mount_bounds_error() -> Error {
 }
 
 impl FuseMountOptions {
-    /// Validates both parts, as a DFS mount requires.
+    /// Validates the shared and DFS settings for a DFS mount.
     pub(super) fn validate(self) -> Result<Self> {
         self.dfs.read_pipeline.validate()?;
         if !self.exec.in_bounds() || !self.dfs.options_in_bounds() {

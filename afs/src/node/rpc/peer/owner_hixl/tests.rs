@@ -3933,6 +3933,89 @@ async fn auto_open_prefetch_requires_snapshot_reads() {
 }
 
 #[tokio::test]
+async fn inline_cache_eligibility_requires_a_body_for_this_open() {
+    let fixture = fixture(policy(DataMode::Auto), false).await;
+    let peer = fixture.grpc_client();
+    let source = fixture.source.clone();
+    let handler = fixture.handler.clone();
+    tokio::task::spawn_blocking(move || {
+        let open_file = || {
+            peer.open_with_options(
+                &grant(),
+                OsStr::new("file"),
+                libc::O_RDONLY,
+                None,
+                Default::default(),
+            )
+            .unwrap()
+        };
+        source.data.lock().unwrap().truncate(4097);
+        let large = open_file();
+        source.data.lock().unwrap().truncate(4096);
+        let uncached = open_file();
+        handler.provide_open_prefetch.store(true, Ordering::SeqCst);
+        let cached = open_file();
+        assert!(!large.has_open_body);
+        assert!(!uncached.has_open_body);
+        assert!(cached.has_open_body);
+        peer.invalidate_owner_body(&cached.file.identity.0);
+        assert!(
+            peer.try_read_cached(&grant(), &cached.file, 0, 1)
+                .unwrap()
+                .is_none()
+        );
+        for opened in [large, uncached, cached] {
+            peer.release(&grant(), opened.file).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.grpc_reads(), 0);
+}
+
+#[tokio::test]
+async fn inline_cache_slices_open_body_and_preserves_eof() {
+    let fixture = fixture(policy(DataMode::Auto), false).await;
+    fixture.source.data.lock().unwrap().truncate(128);
+    fixture
+        .handler
+        .provide_open_prefetch
+        .store(true, Ordering::SeqCst);
+    let peer = fixture.grpc_client();
+    tokio::task::spawn_blocking(move || {
+        let file = open(&peer, libc::O_RDONLY);
+        let probe = |offset| peer.try_read_cached(&grant(), &file, offset, 8).unwrap();
+        {
+            let _busy = peer.prefetched_reads.lock().unwrap();
+            assert!(probe(0).is_none());
+        }
+        let mut stale = grant();
+        stale.home_session_id.push_str("-changed");
+        assert!(peer.try_read_cached(&stale, &file, 0, 8).unwrap().is_none());
+        assert_eq!(probe(124).unwrap().as_ref(), &content()[124..128]);
+        assert!(probe(128).unwrap().is_empty());
+        peer.invalidate_owner_body(&file.identity.0);
+        assert!(probe(0).is_none());
+        let other = open(&peer, libc::O_RDONLY);
+        assert!(
+            peer.try_read_cached(&grant(), &other, 0, 8)
+                .unwrap()
+                .is_some()
+        );
+        peer.release(&grant(), other.clone()).unwrap();
+        assert!(
+            peer.try_read_cached(&grant(), &other, 0, 8)
+                .unwrap()
+                .is_none()
+        );
+        peer.release(&grant(), file).unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(fixture.grpc_reads(), 0);
+}
+
+#[tokio::test]
 async fn auto_without_a_hixl_adapter_preserves_grpc_open_prefetch() {
     let mut fixture = fixture_with(
         policy(DataMode::Auto),

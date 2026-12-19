@@ -113,7 +113,7 @@ use crate::node::vfs::{
     ownerfs::{
         files::{FileIdentity, OwnerEntry, RemoteDirectory, RemoteFile},
         remote::{
-            CopyEndpoint, RemoteCreatedFile, RemoteDirectoryEntry, RemoteFiles,
+            CopyEndpoint, RemoteCreatedFile, RemoteDirectoryEntry, RemoteFiles, RemoteOpenedFile,
             write_status_requires_execution_evidence, write_was_not_executed,
         },
         root::RootGrant,
@@ -264,6 +264,21 @@ struct PrefetchedOwnerRead {
 struct PrefetchedOwnerReads {
     generation: u64,
     entries: HashMap<Vec<u8>, PrefetchedOwnerRead>,
+}
+
+#[cfg(feature = "ownerfs")]
+impl PrefetchedOwnerReads {
+    fn slice(&self, file: &RemoteFile, offset: u64, length: usize) -> Option<&[u8]> {
+        let entry = self.entries.get(&file.handle)?;
+        if entry.identity != file.identity.0 {
+            return None;
+        }
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(entry.bytes.len());
+        let end = start.saturating_add(length).min(entry.bytes.len());
+        Some(&entry.bytes[start..end])
+    }
 }
 
 /// Shared by all connections created by one Access for a Home process.
@@ -1038,13 +1053,7 @@ impl OwnerPeerClient {
             .prefetched_reads
             .lock()
             .map_err(|_| protocol_error("OwnerFiles prefetch cache lock poisoned"))?;
-        Ok(reads.entries.get(&file.handle).map(|entry| {
-            let start = usize::try_from(offset)
-                .unwrap_or(usize::MAX)
-                .min(entry.bytes.len());
-            let end = start.saturating_add(length).min(entry.bytes.len());
-            read(&entry.bytes[start..end])
-        }))
+        Ok(reads.slice(file, offset, length).map(read))
     }
 }
 
@@ -1631,7 +1640,7 @@ impl RemoteFiles for OwnerPeerClient {
         flags: i32,
         expected_identity: Option<&FileIdentity>,
         options: OpenOptions,
-    ) -> afs_error::Result<(RemoteFile, FileAttributes)> {
+    ) -> afs_error::Result<RemoteOpenedFile> {
         let prefetch_generation = if self.before_body_open(grant, flags)? {
             Some(
                 self.prefetched_reads
@@ -1666,6 +1675,7 @@ impl RemoteFiles for OwnerPeerClient {
                 .attr
                 .ok_or_else(|| protocol_error("OwnerOpenReply missing attr"))?,
         )?;
+        let mut has_open_body = false;
         if let (Some(generation), Some(bytes)) = (prefetch_generation, reply.prefetched_data) {
             let mut reads = self
                 .prefetched_reads
@@ -1687,6 +1697,8 @@ impl RemoteFiles for OwnerPeerClient {
                         bytes,
                     },
                 );
+                has_open_body = self.hixl_read_session().is_none()
+                    && flags & (libc::O_ACCMODE | libc::O_TRUNC) == libc::O_RDONLY;
             }
         }
         if flags & libc::O_TRUNC != 0 {
@@ -1700,15 +1712,16 @@ impl RemoteFiles for OwnerPeerClient {
             flags,
             &attributes,
         );
-        Ok((
-            remote_file(
+        Ok(RemoteOpenedFile {
+            file: remote_file(
                 grant,
                 FileIdentity(identity.opaque),
                 handle.opaque,
                 reply.owner_session_id,
             ),
             attributes,
-        ))
+            has_open_body,
+        })
     }
 
     fn readlink(
@@ -1796,6 +1809,30 @@ impl RemoteFiles for OwnerPeerClient {
             return Ok(read);
         }
         self.read_uncached(grant, file, offset, out)
+    }
+
+    fn try_read_cached(
+        &self,
+        grant: &RootGrant,
+        file: &RemoteFile,
+        offset: u64,
+        size: usize,
+    ) -> afs_error::Result<Option<prost::bytes::Bytes>> {
+        if size == 0
+            || self.ordinary_backend() != Backend::Grpc
+            || self.hixl_read_session().is_some()
+            || file.owner_session_id != grant.home_session_id
+            || self.uncertain.uncertain_or_busy(file)
+        {
+            return Ok(None);
+        }
+        validate_length(size).map_err(|error| error.0)?;
+        let Ok(reads) = self.prefetched_reads.try_lock() else {
+            return Ok(None);
+        };
+        Ok(reads
+            .slice(file, offset, size)
+            .map(prost::bytes::Bytes::copy_from_slice))
     }
 
     fn read_reply(

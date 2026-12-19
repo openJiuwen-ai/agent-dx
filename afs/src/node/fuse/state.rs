@@ -23,6 +23,8 @@ pub struct FuseFileHandle {
     /// This handle was opened read-only on its local Home. Its callbacks can
     /// run on the FUSE receive thread without blocking on a remote RPC.
     pub inline_local_read: bool,
+    /// OPEN installed a body. It may have been invalidated since then.
+    pub has_open_body: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,17 +113,19 @@ impl FuseState {
     }
 
     pub fn insert_file_handle(&mut self, handle: FileHandle) -> u64 {
-        self.insert_file_handle_with_policy(handle, false)
+        self.insert_file_handle_with_policy(handle, false, false)
     }
 
     pub fn insert_file_handle_with_policy(
         &mut self,
         handle: FileHandle,
         inline_local_read: bool,
+        has_open_body: bool,
     ) -> u64 {
         self.insert_handle(FuseHandle::File(FuseFileHandle {
             handle,
             inline_local_read,
+            has_open_body,
         }))
     }
 
@@ -244,6 +248,17 @@ mod tests {
     }
 
     #[test]
+    fn open_body_hint_belongs_only_to_the_opened_handle() {
+        let mut state = FuseState::new(BackendInode { value: 1 });
+        let cached = state.insert_file_handle_with_policy(FileHandle(7), false, true);
+        let ordinary = state.insert_file_handle(FileHandle(8));
+        assert!(state.file_handle(cached).unwrap().has_open_body);
+        assert!(!state.file_handle(ordinary).unwrap().has_open_body);
+        state.remove_file_handle(cached);
+        assert!(state.file_handle(cached).is_none());
+    }
+
+    #[test]
     fn handles_survive_inode_lookup_forget() {
         let mut state = FuseState::new(BackendInode { value: 1 });
         let entry = entry(99);
@@ -256,6 +271,7 @@ mod tests {
             Some(FuseFileHandle {
                 handle: FileHandle(7),
                 inline_local_read: false,
+                has_open_body: false,
             })
         );
     }

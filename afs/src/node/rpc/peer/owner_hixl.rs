@@ -137,6 +137,18 @@ impl UncertainWrites {
         })
     }
 
+    pub(super) fn uncertain_or_busy(&self, file: &super::RemoteFile) -> bool {
+        self.0.get().is_some_and(|files| {
+            files.try_lock().map_or(true, |files| {
+                files.contains(
+                    &file.owner_node_id,
+                    &file.owner_session_id,
+                    &file.identity.0,
+                )
+            })
+        })
+    }
+
     pub(super) fn mark(&self, file: &super::RemoteFile) {
         self.0
             .get_or_init(Default::default)

@@ -194,6 +194,13 @@ pub struct Entry {
     pub attributes: FileAttributes,
 }
 
+/// The OPEN hint only selects a read path. A later read must revalidate the cache.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenedFile {
+    pub handle: FileHandle,
+    pub has_open_body: bool,
+}
+
 /// `create` 必须同时返回新目录项和已打开句柄，供 FUSE 原子回复。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CreatedFile {
