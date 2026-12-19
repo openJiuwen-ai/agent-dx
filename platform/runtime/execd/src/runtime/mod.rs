@@ -124,6 +124,13 @@ struct RuntimeHooks {
 impl control::CheckpointHooks for RuntimeHooks {
     fn prepare_checkpoint(&self) -> control::Cooperation<'_> {
         Box::pin(async {
+            // Set before any freeze can happen: waits whose deadline
+            // expires across the cycle park on the cycle notification
+            // until the restore re-arm (or the cycle's rollback/resume)
+            // wakes them.
+            if let Some(tunnel) = &self.tunnel {
+                tunnel.mark_checkpoint_in_flight();
+            }
             if let Some(manager) = &mut *self.envd.lock().await {
                 match manager.prepare_checkpoint().await {
                     Ok(envd::FreezeOutcome::NotRequested) => {}
@@ -141,6 +148,11 @@ impl control::CheckpointHooks for RuntimeHooks {
     }
     fn rollback_checkpoint_prepare(&self) -> control::Cooperation<'_> {
         Box::pin(async {
+            // The freeze never happened: parkers wake and fail at their
+            // (genuine) deadlines immediately.
+            if let Some(tunnel) = &self.tunnel {
+                tunnel.clear_checkpoint_in_flight();
+            }
             if let Some(manager) = &mut *self.envd.lock().await {
                 manager
                     .rollback_checkpoint_prepare()
@@ -152,6 +164,11 @@ impl control::CheckpointHooks for RuntimeHooks {
     }
     fn resume_after_checkpoint(&self) -> control::Cooperation<'_> {
         Box::pin(async {
+            // Resumed without a restore: the deadlines were never re-armed,
+            // so parkers wake and fail at their genuine deadlines.
+            if let Some(tunnel) = &self.tunnel {
+                tunnel.clear_checkpoint_in_flight();
+            }
             if let Some(manager) = &mut *self.envd.lock().await {
                 manager
                     .resume_after_checkpoint()
@@ -176,83 +193,124 @@ impl control::CheckpointHooks for RuntimeHooks {
     }
     fn restore_context_async<'a>(&'a self, previous: &'a RuntimeIdentity) -> control::Restore<'a> {
         Box::pin(async move {
-            let path = crate::startup::restore_environment_file_path()
-                .ok_or_else(|| std::io::Error::other("restore environment is required"))?;
-            let environment = crate::startup::read_environment_file(&path)?;
-            // The mask is checkpointed process state; reject a restore that
-            // would keep a different mask than the environment now advertises.
-            let saved = std::env::var_os(crate::umask::ENV);
-            crate::umask::validate_restore(
-                saved.as_deref(),
-                environment.get(crate::umask::ENV).map(std::ffi::OsStr::new),
-            )?;
-            let target = identity_from(&environment)?
-                .ok_or_else(|| std::io::Error::other("restored identity is missing"))?;
-            let restored = adx_core::runtime::RuntimeRestore {
-                target,
-                origin: environment
-                    .get("ADX_RESTORE_ORIGIN")
-                    .filter(|value| !value.is_empty())
-                    .map(|value| serde_json::from_str(value).map_err(std::io::Error::other))
-                    .transpose()?,
-            };
-            restored.validate(previous).map_err(std::io::Error::other)?;
-            if let Some(value) = environment.get("EXECD_HTTP_PORT") {
-                if value.parse::<u16>().ok() != Some(self.port) {
+            let outcome = self.restore_environment(previous).await;
+            // The checkpoint cycle has concluded either way (a successful
+            // restore re-armed the tunnel waits inside; a failed one leaves
+            // them to their frozen deadlines): parkers wake here — the
+            // re-armed continue waiting on their fresh budget, the rest
+            // fail at their genuine deadlines immediately.
+            if let Some(tunnel) = &self.tunnel {
+                tunnel.clear_checkpoint_in_flight();
+            }
+            outcome
+        })
+    }
+}
+
+impl RuntimeHooks {
+    async fn restore_environment(
+        &self,
+        previous: &RuntimeIdentity,
+    ) -> std::io::Result<adx_core::runtime::RuntimeRestore> {
+        let path = crate::startup::restore_environment_file_path()
+            .ok_or_else(|| std::io::Error::other("restore environment is required"))?;
+        let environment = crate::startup::read_environment_file(&path)?;
+        // The mask is checkpointed process state; reject a restore that
+        // would keep a different mask than the environment now advertises.
+        let saved = std::env::var_os(crate::umask::ENV);
+        crate::umask::validate_restore(
+            saved.as_deref(),
+            environment.get(crate::umask::ENV).map(std::ffi::OsStr::new),
+        )?;
+        let target = identity_from(&environment)?
+            .ok_or_else(|| std::io::Error::other("restored identity is missing"))?;
+        let restored = adx_core::runtime::RuntimeRestore {
+            target,
+            origin: environment
+                .get("ADX_RESTORE_ORIGIN")
+                .filter(|value| !value.is_empty())
+                .map(|value| serde_json::from_str(value).map_err(std::io::Error::other))
+                .transpose()?,
+        };
+        restored.validate(previous).map_err(std::io::Error::other)?;
+        if let Some(value) = environment.get("EXECD_HTTP_PORT") {
+            if value.parse::<u16>().ok() != Some(self.port) {
+                return Err(std::io::Error::other(
+                    "restore cannot change the inherited HTTP port",
+                ));
+            }
+        }
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.validate_restored_ports(&environment)?;
+            // The inherited tunnel world belongs to the previous
+            // runtime identity.  A same-owner restore (ownership
+            // generation unchanged; the runtime id only gains a
+            // revision suffix) continues the environment — keep the
+            // world so a resumed sandbox finishes its deliveries
+            // without retries.  An ownership refresh retires the
+            // inherited connections instead: they belong to the
+            // previous owner and must not survive the handoff.
+            if restored.target.ownership_generation != previous.ownership_generation
+                || restored.target.environment_id != previous.environment_id
+            {
+                tunnel.retire_inherited_connections()?;
+                if restored.target.environment_id != previous.environment_id {
+                    // Snapshot cloning (legitimate channel: the restore
+                    // file's ADX_RESTORE_ORIGIN names the source): the
+                    // inherited handshake expectation still names the
+                    // SOURCE environment and would 409 the new
+                    // environment's SDK handshake — re-point the gate.
+                    tunnel.refresh_expected_environment_id(&restored.target.environment_id);
+                }
+            }
+            // Re-arm the tunnel before any other restore work: pending
+            // harness connections must have their wait budgets refreshed
+            // before their frozen timers (expired by the clock jump
+            // across the freeze) can settle.
+            tunnel.rearm().map_err(std::io::Error::other)?;
+        }
+        let restored_environment = environment
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let restored_envd = envd::EnvdConfig::from_environment(&restored_environment)
+            .map_err(std::io::Error::other)?;
+        {
+            let managed_envd = self.envd.lock().await;
+            if let (Some(manager), Some(config)) = (&*managed_envd, &restored_envd) {
+                if manager.gateway_auth() != config.gateway_auth() {
                     return Err(std::io::Error::other(
-                        "restore cannot change the inherited HTTP port",
+                        "restore cannot change envd authentication mode",
                     ));
                 }
             }
-            if let Some(tunnel) = &self.tunnel {
-                tunnel.validate_restored_ports(&environment)?;
+        }
+        constructor_cwd::initialize(environment.get(constructor_cwd::ENV).map(String::as_str))?;
+        child_env::refresh_from_map(&environment);
+        for (key, value) in &environment {
+            std::env::set_var(key, value);
+        }
+        if let Some(token) = environment.get("EXECD_HTTP_TOKEN") {
+            self.http.update_token(token.clone())?;
+        }
+        {
+            let mut managed_envd = self.envd.lock().await;
+            match (&mut *managed_envd, restored_envd) {
+                (Some(manager), Some(config)) => manager
+                    .refresh_after_restore(&config, &restored.target.runtime_id)
+                    .await
+                    .map_err(std::io::Error::other),
+                (None, None) => Ok(()),
+                _ => Err(std::io::Error::other(
+                    "restore cannot change required envd service",
+                )),
             }
-            let restored_environment = environment
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            let restored_envd = envd::EnvdConfig::from_environment(&restored_environment)
-                .map_err(std::io::Error::other)?;
-            {
-                let managed_envd = self.envd.lock().await;
-                if let (Some(manager), Some(config)) = (&*managed_envd, &restored_envd) {
-                    if manager.gateway_auth() != config.gateway_auth() {
-                        return Err(std::io::Error::other(
-                            "restore cannot change envd authentication mode",
-                        ));
-                    }
-                }
-            }
-            constructor_cwd::initialize(environment.get(constructor_cwd::ENV).map(String::as_str))?;
-            child_env::refresh_from_map(&environment);
-            for (key, value) in &environment {
-                std::env::set_var(key, value);
-            }
-            if let Some(token) = environment.get("EXECD_HTTP_TOKEN") {
-                self.http.update_token(token.clone())?;
-            }
-            {
-                let mut managed_envd = self.envd.lock().await;
-                match (&mut *managed_envd, restored_envd) {
-                    (Some(manager), Some(config)) => manager
-                        .refresh_after_restore(&config, &restored.target.runtime_id)
-                        .await
-                        .map_err(std::io::Error::other),
-                    (None, None) => Ok(()),
-                    _ => Err(std::io::Error::other(
-                        "restore cannot change required envd service",
-                    )),
-                }
-            }?;
-            self.http.rearm()?;
-            if let Some(checkpoint) = &self.checkpoint {
-                checkpoint.rearm()?;
-            }
-            if let Some(tunnel) = &self.tunnel {
-                tunnel.rearm().map_err(std::io::Error::other)?;
-            }
-            Ok(restored)
-        })
+        }?;
+        self.http.rearm()?;
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint.rearm()?;
+        }
+        Ok(restored)
     }
 }
 async fn boot(

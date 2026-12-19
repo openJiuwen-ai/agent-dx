@@ -4,7 +4,8 @@ import json
 import unittest
 
 import websockets
-from adx_environment.tunnel_client import TunnelClient
+from adx_environment.parking import ParkingRegistry
+from adx_environment.tunnel_client import TunnelClient, _wake_if_already_settled
 
 _STOP = object()
 
@@ -166,6 +167,51 @@ class TunnelClientWebSocketTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(proxy, timeout=2)
             server.close()
             await server.wait_closed()
+
+
+class CoalesceLostWakeGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Lost-wake guard for late-registered coalesce waiters (review).
+
+    A coalesce waiter registers on its task's first step, but the
+    collection may have finished between the scheduling-time state check
+    and that step — the solidify-time wake only resolves futures that
+    were registered by then.  A late waiter must self-wake with the
+    terminal response (None on the oversize flip) instead of hanging on
+    a wake that already happened.
+    """
+
+    def _entry(self):
+        return ParkingRegistry().create(b"fingerprint", "env-1")
+
+    async def test_late_waiter_self_wakes_with_solidified_response(self):
+        entry = self._entry()
+        entry.solidify(200, (("content-type", "text/event-stream"),), b"final")
+        fut = asyncio.get_running_loop().create_future()
+        self.assertTrue(_wake_if_already_settled(entry, fut))
+        self.assertTrue(fut.done())
+        self.assertIs(fut.result(), entry.response)
+
+    async def test_late_waiter_self_wakes_with_none_on_oversize_flip(self):
+        entry = self._entry()
+        entry.over_size = True  # terminal without a cache: retryable error
+        fut = asyncio.get_running_loop().create_future()
+        self.assertTrue(_wake_if_already_settled(entry, fut))
+        self.assertTrue(fut.done())
+        self.assertIsNone(fut.result())
+
+    async def test_in_progress_entry_leaves_waiter_pending(self):
+        entry = self._entry()
+        fut = asyncio.get_running_loop().create_future()
+        self.assertFalse(_wake_if_already_settled(entry, fut))
+        self.assertFalse(fut.done())
+
+    async def test_done_future_is_not_set_twice(self):
+        entry = self._entry()
+        entry.solidify(200, (), b"body")
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result("earlier-wake")
+        self.assertTrue(_wake_if_already_settled(entry, fut))
+        self.assertEqual(fut.result(), "earlier-wake")
 
 
 if __name__ == "__main__":
