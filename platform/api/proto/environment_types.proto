@@ -41,8 +41,7 @@ message ResourceOversubscription {
 }
 
 // Static inline egress access configuration attached to an environment.
-// Absent inline_policy is the managed default-deny configuration (wire JSON
-// `access: {}`); a present inline_policy carries 1..=100 rules.
+// Present only for selected HTTP endpoints. Requires 1..=100 rules.
 message EnvironmentAccessConfig {
   optional InlinePolicy inline_policy = 1;
 }

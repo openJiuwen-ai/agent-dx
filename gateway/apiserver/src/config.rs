@@ -140,13 +140,6 @@ pub struct Config {
     pub workspace_affinity: Option<WorkspaceAffinity>,
 }
 impl Config {
-    /// Inline access header values cross the public API listener and the
-    /// internal Coordinator/node RPCs, so both links must be encrypted.
-    pub fn inline_access_transport_encrypted(&self) -> bool {
-        !self.loopback_http
-            && !self.allow_http_credentials
-            && self.internal_security == adx_transport::rpc::SecurityMode::Mtls
-    }
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(oversubscription) = &self.oversubscription {
             oversubscription.validate()?;

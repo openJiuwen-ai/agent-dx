@@ -233,6 +233,7 @@ impl sandbox_service_server::SandboxService for Server {
             status: 0,
             exit_code: 137,
             message: self.exit_message.clone().unwrap_or_default(),
+            ..Default::default()
         });
         if let Some(reason) = self.exit_reason {
             response
@@ -258,6 +259,7 @@ impl sandbox_service_server::SandboxService for Server {
             runtimes: vec![RuntimeInfo {
                 runtime_class: "runsc".into(),
                 supports_checkpoint_restore: true,
+                selective_egress_v1: false,
                 checkpoint_handoff_path: "/run/backend/checkpoint".into(),
                 restore_env_path: "/run/backend/environment".into(),
             }],

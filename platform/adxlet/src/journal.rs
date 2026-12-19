@@ -56,12 +56,6 @@ fn unavailable(error: impl std::fmt::Display) -> Error {
     Error::Unavailable(format!("degradation journal: {error}"))
 }
 
-fn decode_journal_payload(payload: &str) -> Result<JournaledResult> {
-    let raw = adx_core::secret_storage::unseal_access_headers_json(payload)
-        .map_err(|_| unavailable("stored inline access header cannot be decrypted"))?;
-    serde_json::from_str(&raw).map_err(unavailable)
-}
-
 impl JournalSink {
     /// The path is opened lazily after an unavailable cluster commit. A healthy
     /// node with no pending journal does not require a writable local disk.
@@ -135,7 +129,7 @@ impl JournalSink {
                 .map_err(unavailable)?;
             rows.map(|row| {
                 let (sequence,payload) = row.map_err(unavailable)?;
-                Ok((sequence, decode_journal_payload(&payload)?))
+                Ok((sequence, serde_json::from_str(&payload).map_err(unavailable)?))
             }).collect()
         }).await
     }
@@ -177,16 +171,13 @@ impl JournalSink {
                 rows.next().map_err(unavailable)?.map(|row| row.get::<_,String>(0)).transpose().map_err(unavailable)?
             };
             if let Some(previous) = previous {
-                let old = decode_journal_payload(&previous)?;
+                let old: JournaledResult = serde_json::from_str(&previous).map_err(unavailable)?;
                 if old == record { return Ok(Durability::Journaled); }
                 if old.record != record.record && (old.assignment != record.assignment || !old.spec.matches_immutable_fields(&record.spec) || old.revision >= record.revision) {
                     return Err(Error::Conflict);
                 }
             }
-            let payload = adx_core::secret_storage::seal_access_headers_json(
-                &serde_json::to_string(&record).map_err(unavailable)?,
-            )
-            .map_err(unavailable)?;
+            let payload = serde_json::to_string(&record).map_err(unavailable)?;
             tx.execute("INSERT INTO pending(environment,payload) VALUES (?1,?2)", params![record.spec.id, payload]).map_err(unavailable)?;
             tx.commit().map_err(unavailable)?;
             // SQLite FULL syncs the WAL; also persist initial directory entries.

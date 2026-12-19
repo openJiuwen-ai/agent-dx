@@ -93,10 +93,6 @@ struct Config {
     shutdown_timeout_seconds: u64,
     redis_url: String,
     namespace: String,
-    /// Platform key that seals configured inline access header values inside
-    /// persisted control records. Required whenever such values are stored.
-    #[serde(default)]
-    access_encryption_key_file: Option<PathBuf>,
     scheduler_shards: usize,
     placement: String,
     rpc_timeout_seconds: u64,
@@ -265,10 +261,6 @@ async fn run_configured(
     config
         .tls
         .load_rpc(adx_protocol::auth::Principal::Coordinator)?;
-    if let Some(path) = &config.access_encryption_key_file {
-        let key = adx_core::secret_storage::AccessSecretKey::from_file(path)?;
-        adx_core::secret_storage::install_access_key(key)?;
-    }
     let timeout = Duration::from_secs(config.rpc_timeout_seconds);
     let lease_ttl = Duration::from_secs(config.lease_seconds);
     // Lease operations are bounded well below the lease period, so a

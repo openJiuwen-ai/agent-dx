@@ -156,14 +156,9 @@ CPU 或内存为零的新鲜样本仍可保持这两个标志为真，但不满�
 持续失败期间心跳和已接纳的执行继续，容量、设备与能力快照保持各自的更新规则。
 维护、压力、升级与停机等准入条件独立生效。
 
-配置 `egress` 的节点以同一模式观测其 Egress 引流（SE-02）：检查周期同样为
-`report_interval_seconds`，节点进程周期调用数据面控制契约的 `GetDiversionState`，
-读取数据面维护回路的最新裁决与门槛状态。数据面自身在连续确认失败达到次数与时长
-双条件后关闭门槛；节点侧仅在门槛关闭、或数据面无法应答、或应答不带健康信息
-持续达到 `egress_diversion_failure_threshold`
-（默认 3）次且自首次失败起 `egress_diversion_failure_seconds`（默认 30 秒）后，
-以 `NODE_ADMISSION_BLOCKER_EGRESS_DIVERSION_UNVERIFIED` 关闭新准入并停止上报
-`accepting_allocations`；协调器据此把该节点移出调度候选。任一确认裁决重开节点侧门槛。
+配置 Egress 时，adxlet 周期读取 Relay 监听实例及 sandboxd 的 runsc 选择性引流能力。
+两者就绪且策略重放成功才上报 `ADX_INLINE_ACCESS=v1`。单独的 Egress 故障只影响
+Access 的新调度，不修改节点的通用准入条件。
 
 `pressure` 为可选配置，`memory_enabled` 和 `disk_enabled` 分别控制内存和磁盘，默认均为 `true`。
 内存 pressure 只读取当前 Linux 节点的 `/proc/meminfo`，使用

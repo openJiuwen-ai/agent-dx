@@ -6,7 +6,6 @@
 {{- if hasKey $n "runtime_control_port" -}}
 {{- $_ := set $node "runtime_control" (dict "listen" (printf "0.0.0.0:%v" $n.runtime_control_port) "advertised_address" (printf "http://${ADX_NODE_HOST}:%v" $n.runtime_control_port) "key_file" "/work/runtime-control.key") -}}
 {{- end -}}
-{{- if $v.secrets.access_encryption_key }}{{ $_ := set $node "access_encryption_key_file" "/access-key/access-key" }}{{ end -}}
 {{- if hasKey $n "storage_mounts" }}{{ $_ := set $node "storage_mounts" $n.storage_mounts }}{{ end -}}
 {{- if and (hasKey $n "checkpoint_storage") (dig "checkpoint_storage" "enabled" true $n) }}{{ $_ := set $node "checkpoint_storage" (omit $n.checkpoint_storage "enabled") }}{{ end -}}
 {{- range $key := list "checkpoint_runtime_binaries" "max_concurrent_checkpoints" -}}
@@ -16,9 +15,6 @@
 {{- $eg := deepCopy $n.egress -}}
 {{- if not (dig "endpoint" "" $eg) -}}
 {{- $_ := set $eg "endpoint" "0.0.0.0:19004" -}}
-{{- end -}}
-{{- if not (dig "sandbox_cidr" "" $eg) -}}
-{{- $_ := set $eg "sandbox_cidr" $n.sandbox_target_cidr -}}
 {{- end -}}
 {{- if hasKey $n "runtime_control_port" -}}
 {{- $rc := printf "${ADX_NODE_HOST}:%v" $n.runtime_control_port -}}

@@ -171,12 +171,7 @@ impl Controller {
         crate::sandboxd::validate_protected_ingress(&proposed)?;
         self.services
             .runtime
-            .set_network_policy(
-                &self.record.runtime.id,
-                policy.as_ref(),
-                &self.record.spec.execution.ports,
-                self.record.spec.execution.tunnel_http_port,
-            )
+            .apply_network(&self.record.runtime.id, &proposed)
             .await?;
         self.record.spec.execution.network = policy;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;

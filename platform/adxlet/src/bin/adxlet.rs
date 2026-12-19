@@ -1,4 +1,4 @@
-use adx_core::scheduling::{NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
+use adx_core::scheduling::{NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL};
 use adx_process::{read_config, shutdown};
 use adx_protocol::control as pb;
 use adx_transport::rpc::{RpcChannel, RpcClient};
@@ -73,10 +73,6 @@ struct Config {
     checkpoint_storage: Option<adxlet::checkpoint::StorageConfig>,
     #[serde(default)]
     degradation_journal: Option<PathBuf>,
-    /// Platform key that seals configured inline access header values inside
-    /// persisted local journal entries. Must match the Coordinator key.
-    #[serde(default)]
-    access_encryption_key_file: Option<PathBuf>,
     report_interval_seconds: u64,
     #[serde(default = "reconciliation_full_interval")]
     reconciliation_full_interval_seconds: u64,
@@ -86,10 +82,6 @@ struct Config {
     sandboxd_health_failure_threshold: u32,
     #[serde(default = "sandboxd_health_failure_seconds")]
     sandboxd_health_failure_seconds: u64,
-    #[serde(default = "egress_diversion_failure_threshold")]
-    egress_diversion_failure_threshold: u32,
-    #[serde(default = "egress_diversion_failure_seconds")]
-    egress_diversion_failure_seconds: u64,
     #[serde(default = "metrics_interval")]
     metrics_interval_seconds: u64,
     rpc_timeout_seconds: u64,
@@ -248,12 +240,6 @@ fn sandboxd_health_failure_threshold() -> u32 {
 fn sandboxd_health_failure_seconds() -> u64 {
     30
 }
-fn egress_diversion_failure_threshold() -> u32 {
-    3
-}
-fn egress_diversion_failure_seconds() -> u64 {
-    30
-}
 fn execd_ready_poll_interval() -> Duration {
     Duration::from_millis(10)
 }
@@ -314,10 +300,6 @@ fn coordinator_channel(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config: Config = read_config()?;
-    if let Some(path) = &config.access_encryption_key_file {
-        let key = adx_core::secret_storage::AccessSecretKey::from_file(path)?;
-        adx_core::secret_storage::install_access_key(key)?;
-    }
     let mut preserve =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     if let Some(baseline) = &config.network_baseline {
@@ -343,13 +325,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sandboxd_health = observations::SandboxdHealth::new(
         config.sandboxd_health_failure_threshold,
         Duration::from_secs(config.sandboxd_health_failure_seconds),
-    )?;
-    // A node with an Egress data plane keeps asking whether the data plane
-    // still verifies its diversion (SE-02); this gate turns the answers
-    // into admission.
-    let mut egress_diversion_health = observations::EgressDiversionHealth::new(
-        config.egress_diversion_failure_threshold,
-        Duration::from_secs(config.egress_diversion_failure_seconds),
     )?;
     let runtime_logs = RuntimeLogs::new(config.runtime_logs.clone())?;
     // Embedded Proxy and Adxlet share this process-wide subscriber and
@@ -467,10 +442,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the `adx-relay` process hosts it. Either way the node process drives
     // it through the control socket of the `egress_control` contract, never
     // by an in-process call.
-    let runtime_control_endpoint = stream_setup
-        .as_ref()
-        .map(|(listen, _)| *listen)
-        .filter(|listen| !listen.ip().is_unspecified());
+    let runtime_control_endpoint = env
+        .get("ADX_RUNTIME_CONTROL_ADDRESS")
+        .and_then(|addr| {
+            addr.split_once("://")
+                .map(|(_, socket)| socket.trim_end_matches('/'))
+        })
+        .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+        .filter(|addr| !addr.ip().is_unspecified());
     let node_egress = match config.egress.as_ref() {
         Some(section) => Some(match config.proxy_mode {
             adxlet::proxy::ProxyMode::Embedded => section.embedded(
@@ -626,30 +605,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    // A node with an Egress data plane registers, and so accepts a sandbox
-    // creation, only after the data plane has confirmed its node-level
-    // diversion: every sandbox connection is redirected before the first
-    // sandbox of this process lifetime starts. The data plane of the
-    // embedded form was bound just above; a standalone Relay may still be
-    // starting, so its confirmation is awaited within the runtime
-    // readiness budget.
-    if let Some(control) = &egress_control {
-        let confirmation =
-            control.confirm_diversion(Duration::from_secs(config.runtime_ready_timeout_seconds));
-        tokio::select! {
-            confirmation = confirmation => {
-                let diversion = confirmation?;
-                adx_observability::info!(
-                    sandbox_cidr = %diversion.sandbox_cidr(),
-                    port = diversion.port(),
-                    "Egress data plane confirmed the node diversion"
-                );
-            }
-            _ = shutdown() => return Ok(()),
-        }
-    }
-    let inline_access_transport_encrypted =
-        config.tls.mode == adx_transport::rpc::SecurityMode::Mtls;
+    // Do not gate ordinary node admission on an optional Egress listener.
+    use adxlet::RuntimeDriver as _;
     let mut labels = config.labels;
     labels.retain(|key, _| !key.starts_with("ADX_RECOVERY_") && key != "ADX_CHECKPOINT_SCOPE");
     labels.extend(runtime.recovery_labels());
@@ -658,12 +615,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     labels.remove(NODE_HOST_UUID_LABEL);
     labels.remove(NODE_INLINE_ACCESS_LABEL);
-    if egress_control.is_some() && inline_access_transport_encrypted {
-        labels.insert(
-            NODE_INLINE_ACCESS_LABEL.into(),
-            NODE_INLINE_ACCESS_V1.into(),
-        );
-    }
     match read_host_uuid(Path::new(DMI_HOST_UUID_PATH)) {
         Ok(host_uuid) => {
             labels.insert(NODE_HOST_UUID_LABEL.into(), host_uuid.to_string());
@@ -774,39 +725,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::future::pending::<adx_core::Result<()>>().await
         }
     };
-    let diversion_health_samples = async {
-        if let Some(control) = egress_control.as_ref() {
-            let control = control.clone();
-            let replay_manager = manager.clone();
-            observations::observe(
-                period,
-                move || {
-                    let control = control.clone();
-                    let manager = replay_manager.clone();
-                    async move {
-                        let result = control.diversion_health().await;
-                        if result.as_ref().is_ok_and(|health| health.verified) {
-                            if let Err(error) = manager.replay_egress_adoption().await {
-                                adx_observability::warn!(
-                                    %error,
-                                    "egress bindings replay failed"
-                                );
-                            }
-                        }
-                        result
+    let egress_replay = async {
+        let Some(control) = &egress_control else {
+            return std::future::pending::<adx_core::Result<()>>().await;
+        };
+        let mut previous = None;
+        loop {
+            // sandboxd periodically probes Relay, so readiness may arrive after
+            // the first node report. Only advertise Access after both agree.
+            let ready = match control.listener().await {
+                Ok(state) if runtime.selective_egress_ready().await => {
+                    if previous == Some(state.instance) {
+                        true
+                    } else if let Err(error) = manager.replay_egress_adoption().await {
+                        adx_observability::warn!(%error, "egress binding replay failed");
+                        false
+                    } else {
+                        previous = Some(state.instance);
+                        true
                     }
-                },
-                |result| {
-                    if let Err(error) = &result {
-                        adx_observability::warn!(%error, "egress diversion health check failed");
-                    }
-                    egress_diversion_health
-                        .update(&manager, result.is_ok_and(|health| health.verified))
-                },
-            )
-            .await
-        } else {
-            std::future::pending::<adx_core::Result<()>>().await
+                }
+                _ => false,
+            };
+            observed.send_modify(|snapshot| snapshot.selective_egress = ready);
+            tokio::time::sleep(period).await;
         }
     };
     let pressure_samples = async {
@@ -859,7 +801,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capacity_samples,
             capability_samples,
             sandboxd_health_samples,
-            diversion_health_samples,
+            egress_replay,
             pressure_samples
         )?;
         Ok::<(), Box<dyn std::error::Error>>(())

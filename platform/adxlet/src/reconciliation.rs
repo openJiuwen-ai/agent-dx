@@ -357,9 +357,7 @@ impl Adxlet {
                     && r.spec.tenant_id == runtime.tenant_id
             }) {
                 self.restore_execution(record, &runtime.runtime_id)?;
-                // Executions that survived the node process register again:
-                // access-managed ones with their static configuration from
-                // the record, unmanaged ones as transparent relays. Older
+                // Only Access executions re-register their static config. Older
                 // revisions of the same environment are orphans, reaped by
                 // the controller's authority check instead.
                 if record.runtime.id == runtime.runtime_id {

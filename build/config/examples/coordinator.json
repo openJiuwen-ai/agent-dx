@@ -24,7 +24,6 @@
       "expires_at_unix_seconds": 0
     }
   ],
-  "access_encryption_key_file": "/opt/adx/config/secrets/access-key",
   "advertised_address": "https://coordinator:19000",
   "heartbeat_timeout_seconds": 30,
   "node_retention_seconds": 1800,

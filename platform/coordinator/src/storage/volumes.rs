@@ -461,9 +461,7 @@ fn validate_owner(owner: &str, allow_empty: bool) -> Result<()> {
 fn request_digest(spec: &EnvironmentSpec) -> Result<String> {
     let raw = serde_json::to_string(spec)
         .map_err(|_| Error::Invalid("control record serialization failed".into()))?;
-    let canonical = adx_core::secret_storage::fingerprint_access_headers_json(&raw)
-        .map_err(|_| Error::Unavailable("control record encryption failed".into()))?;
-    Ok(format!("{:x}", Sha256::digest(canonical.as_bytes())))
+    Ok(format!("{:x}", Sha256::digest(raw.as_bytes())))
 }
 
 impl Session {
@@ -1701,7 +1699,6 @@ mod tests {
     use adx_core::access_control::{
         EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy,
     };
-    use adx_core::secret_storage::{install_access_key, AccessSecretKey};
 
     fn spec(secret: &str) -> EnvironmentSpec {
         let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
@@ -1734,7 +1731,6 @@ mod tests {
 
     #[test]
     fn request_digest_is_stable_and_detects_changed_access_headers() {
-        install_access_key(AccessSecretKey::from_bytes(&[7_u8; 32]).unwrap()).unwrap();
         let first = request_digest(&spec("secret-value")).unwrap();
         assert_eq!(first, request_digest(&spec("secret-value")).unwrap());
         assert_ne!(first, request_digest(&spec("other-secret")).unwrap());

@@ -177,10 +177,6 @@ enum NodeAdmissionBlocker {
   NODE_ADMISSION_BLOCKER_STOPPING = 13;
   NODE_ADMISSION_BLOCKER_RUNTIME_UNAVAILABLE = 14;
   NODE_ADMISSION_BLOCKER_RESOURCE_OBSERVATION_MISSING = 15;
-  // The node's Egress diversion is not verifiable (SE-02): managed
-  // sandbox traffic would bypass adjudication, so the node closes
-  // admission until the data plane confirms the rule again.
-  NODE_ADMISSION_BLOCKER_EGRESS_DIVERSION_UNVERIFIED = 20;
   // Coordinator-side blockers are returned by the management API only.
   NODE_ADMISSION_BLOCKER_ADMINISTRATIVE_PAUSE = 16;
   NODE_ADMISSION_BLOCKER_SESSION_UNROUTABLE = 17;

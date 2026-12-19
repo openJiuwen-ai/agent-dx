@@ -48,7 +48,7 @@ fn sanitize(reason: String) -> String {
 #[derive(Clone, PartialEq)]
 pub struct Authorization {
     pub set_request_headers: BTreeMap<String, String>,
-    pub rule_index: usize,
+    pub rule_index: Option<usize>,
 }
 
 impl std::fmt::Debug for Authorization {
@@ -112,7 +112,7 @@ pub fn normalize(request: &EgressRequest) -> Result<EgressRequest, Denial> {
 }
 
 /// Adjudicate a normalized request against one environment's rules. A
-/// default-deny miss is `PERMISSION_DENIED`; matching rules that disagree
+/// method or path miss is `PERMISSION_DENIED`; matching rules that disagree
 /// on request header settings are refused (creation validation rejects such
 /// configurations, and this remains the forward-plane defence).
 pub fn adjudicate(config: &EnvironmentAccessConfig, request: &EgressRequest) -> Decision {
@@ -121,6 +121,19 @@ pub fn adjudicate(config: &EnvironmentAccessConfig, request: &EgressRequest) -> 
         rule.matches(&request.host, request.port, &request.method, &request.path)
     });
     let Some((rule_index, first_rule)) = first else {
+        // TC steers an IP:port, not a Host. A different virtual host on
+        // that endpoint retains ordinary HTTP service after destination checks.
+        // Never apply this case to a method/path miss on a managed target.
+        if rules.iter().any(|r| r.r#match.port == request.port)
+            && !rules.iter().any(|r| {
+                r.r#match.port == request.port && r.r#match.host.eq_ignore_ascii_case(&request.host)
+            })
+        {
+            return Decision::Allow(Authorization {
+                set_request_headers: BTreeMap::new(),
+                rule_index: None,
+            });
+        }
         return Decision::Deny(Denial::new(
             AccessErrorCode::PermissionDenied,
             "no rule authorizes this request",
@@ -137,7 +150,7 @@ pub fn adjudicate(config: &EnvironmentAccessConfig, request: &EgressRequest) -> 
     }
     Decision::Allow(Authorization {
         set_request_headers: first_rule.set_request_headers.clone(),
-        rule_index,
+        rule_index: Some(rule_index),
     })
 }
 
@@ -205,7 +218,7 @@ mod tests {
         let Decision::Allow(authorization) = decision else {
             panic!("expected allow");
         };
-        assert_eq!(authorization.rule_index, 0);
+        assert_eq!(authorization.rule_index, Some(0));
         assert_eq!(
             authorization.set_request_headers.get("X-API-Key"),
             Some(&"secret".to_string())
@@ -261,21 +274,30 @@ mod tests {
                 &config(),
                 &request("sub.docs.example.test", 80, "GET", "/guide")
             ),
-            Decision::Deny(_)
+            Decision::Allow(Authorization {
+                rule_index: None,
+                ..
+            })
         ));
         assert!(matches!(
             adjudicate(
                 &config(),
                 &request("docs.example.test", 80, "GET", "/guide")
             ),
-            Decision::Allow(Authorization { rule_index: 1, .. })
+            Decision::Allow(Authorization {
+                rule_index: Some(1),
+                ..
+            })
         ));
         assert!(matches!(
             adjudicate(
                 &config(),
                 &request("docs.example.test", 80, "GET", "/guide?x=1")
             ),
-            Decision::Allow(Authorization { rule_index: 1, .. })
+            Decision::Allow(Authorization {
+                rule_index: Some(1),
+                ..
+            })
         ));
     }
 

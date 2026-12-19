@@ -1,10 +1,7 @@
 //! A Relay service hosting the Egress data plane of its node.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use adx_core::Result;
-use adx_egress::egress_diversion::{DiversionBackend, DiversionRule};
 use adx_protocol::control;
 use adx_protocol::egress_control as pb;
 use adx_protocol::egress_control::egress_control_service_client::EgressControlServiceClient;
@@ -17,33 +14,6 @@ use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use tonic::transport::Endpoint;
 use tower::service_fn;
-
-/// Stands in for the node's `iptables`: a test process does not manage
-/// the network configuration of the machine it runs on.
-enum Table {
-    Managed,
-    Unmanaged,
-}
-
-#[async_trait::async_trait]
-impl DiversionBackend for Table {
-    async fn installed(&self, _rule: &DiversionRule) -> Result<bool> {
-        Ok(matches!(self, Self::Managed))
-    }
-
-    async fn ensure(&self, _rule: &DiversionRule) -> Result<()> {
-        match self {
-            Self::Managed => Ok(()),
-            Self::Unmanaged => Err(adx_core::Error::Unavailable(
-                "iptables: Permission denied (you must be root)".into(),
-            )),
-        }
-    }
-}
-
-fn managed() -> Arc<dyn DiversionBackend> {
-    Arc::new(Table::Managed)
-}
 
 fn relay_config(directory: &std::path::Path) -> RelayConfig {
     RelayConfig {
@@ -90,7 +60,6 @@ async fn the_relay_hosts_the_data_plane_of_the_node_egress_section() {
     // section and what only it knows.
     let section = serde_json::json!({
         "endpoint": "0.0.0.0:0",
-        "sandbox_cidr": "10.233.16.0/20"
     });
     let config = EgressHost::embedded(
         &section,
@@ -108,14 +77,13 @@ async fn the_relay_hosts_the_data_plane_of_the_node_egress_section() {
             .join("egress-control.sock")
             .to_string_lossy()
     );
-    let egress = EgressHost::bind_with(config, managed()).await.unwrap();
-    let front_door = egress.local_addr().unwrap();
-    // The diversion redirects the sandbox address range to the port the
-    // front door bound.
-    assert_eq!(
-        egress.diversion(),
-        DiversionRule::new("10.233.16.0/20", front_door.port()).unwrap()
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let egress = EgressHost::from_service(
+        adx_egress::egress_service::EgressService::from_listener(config, listener)
+            .await
+            .unwrap(),
     );
+    let front_door = egress.local_addr().unwrap();
     let socket = egress.control_socket().to_path_buf();
     let service = relay.with_egress(egress);
     let (stop, done) = tokio::sync::oneshot::channel();
@@ -131,7 +99,7 @@ async fn the_relay_hosts_the_data_plane_of_the_node_egress_section() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(state.sandbox_cidr, "10.233.16.0/20");
+    assert_ne!(state.instance, 0);
     assert_eq!(state.port, u32::from(front_door.port()));
     client
         .install_egress(pb::InstallEgressRequest {
@@ -162,8 +130,7 @@ async fn an_unusable_egress_section_fails_the_hosting_process_at_startup() {
     let relay = RelayService::bind(relay_config(directory.path()))
         .await
         .unwrap();
-    // Missing sandbox range: the data plane cannot assemble.
-    let section = serde_json::json!({"endpoint": "0.0.0.0:0"});
+    let section = serde_json::json!({"endpoint": "0.0.0.0:0", "sandbox_cidr": "obsolete"});
     let config = EgressHost::embedded(
         &section,
         EmbeddedNode {
@@ -185,32 +152,4 @@ async fn an_unusable_egress_section_fails_the_hosting_process_at_startup() {
     tokio::net::TcpStream::connect(address).await.unwrap();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn a_diversion_the_process_cannot_program_fails_it_at_startup() {
-    let directory = tempfile::tempdir().unwrap();
-    RelayService::bind(relay_config(directory.path()))
-        .await
-        .unwrap();
-    let section = serde_json::json!({
-        "endpoint": "0.0.0.0:0",
-        "sandbox_cidr": "10.233.16.0/20"
-    });
-    let config = EgressHost::embedded(
-        &section,
-        EmbeddedNode {
-            control_socket: None,
-            route_socket: directory.path().join("route.sock"),
-            internal_endpoints: Vec::new(),
-        },
-    )
-    .unwrap();
-    // Nothing the data plane could be reached through exists afterwards.
-    let refused = EgressHost::bind_with(config, Arc::new(Table::Unmanaged)).await;
-    assert!(
-        refused.is_err(),
-        "the relay must not start while sandbox traffic can leave the node unobserved"
-    );
-    assert!(!directory.path().join("egress-control.sock").exists());
 }

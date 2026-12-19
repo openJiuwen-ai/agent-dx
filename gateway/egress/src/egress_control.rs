@@ -15,9 +15,6 @@ use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 
-use crate::egress_diversion::{
-    DiversionHealth, DiversionHealthState, DiversionRule, DiversionVerdict,
-};
 use crate::egress_manager::EgressManager;
 use crate::egress_source::SourceRegistry;
 
@@ -25,11 +22,8 @@ use crate::egress_source::SourceRegistry;
 pub struct EgressControlService {
     manager: Arc<EgressManager>,
     sources: Arc<SourceRegistry>,
-    /// The node-level diversion in place before this server accepted its
-    /// first action.
-    diversion: DiversionRule,
-    /// The health its maintenance observes, reported with the rule.
-    health: Arc<DiversionHealth>,
+    port: u16,
+    instance: u64,
 }
 
 fn sandbox_ip(value: Option<String>) -> Result<Option<IpAddr>> {
@@ -48,39 +42,20 @@ fn required_ip(value: Option<String>, missing: &str) -> Result<IpAddr> {
     sandbox_ip(value)?.ok_or_else(|| Error::Unavailable(missing.into()))
 }
 
-impl From<DiversionHealthState> for pb::DiversionHealth {
-    fn from(state: DiversionHealthState) -> Self {
-        let verdict = match state.verdict {
-            Some(DiversionVerdict::InPlace) => pb::diversion_health::Verdict::InPlace as i32,
-            Some(DiversionVerdict::Missing) => pb::diversion_health::Verdict::Missing as i32,
-            Some(DiversionVerdict::Unknown) => pb::diversion_health::Verdict::Unknown as i32,
-            None => pb::diversion_health::Verdict::Unspecified as i32,
-        };
-        pb::DiversionHealth {
-            verdict,
-            consecutive_failures: state.consecutive_failures,
-            failing_since_unix_ms: state.failing_since_unix_ms.unwrap_or(0),
-            verified: state.verified,
-        }
-    }
-}
-
 fn failure(error: Error) -> Status {
     adx_protocol::status(error)
 }
 
 impl EgressControlService {
-    pub fn new(
-        manager: Arc<EgressManager>,
-        sources: Arc<SourceRegistry>,
-        diversion: DiversionRule,
-        health: Arc<DiversionHealth>,
-    ) -> Self {
+    pub fn new(manager: Arc<EgressManager>, sources: Arc<SourceRegistry>, port: u16) -> Self {
         Self {
             manager,
             sources,
-            diversion,
-            health,
+            port,
+            instance: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
         }
     }
 }
@@ -148,34 +123,13 @@ impl Contract for EgressControlService {
         Ok(Response::new(pb::DropRuntimeResponse {}))
     }
 
-    async fn note_egress_unmanaged(
-        &self,
-        request: Request<pb::NoteEgressUnmanagedRequest>,
-    ) -> std::result::Result<Response<pb::NoteEgressUnmanagedResponse>, Status> {
-        let request = request.into_inner();
-        if request.runtime_id.trim().is_empty() {
-            return Err(failure(Error::Invalid(
-                "unmanaged runtime identity required".into(),
-            )));
-        }
-        let sandbox_ip = required_ip(
-            request.sandbox_ip,
-            "unmanaged execution has no sandbox source IP; cannot attribute egress traffic",
-        )
-        .map_err(failure)?;
-        self.sources
-            .replace_unmanaged_environment(sandbox_ip, request.runtime_id, request.environment_id);
-        Ok(Response::new(pb::NoteEgressUnmanagedResponse {}))
-    }
-
     async fn get_diversion_state(
         &self,
         _request: Request<pb::GetDiversionStateRequest>,
     ) -> std::result::Result<Response<pb::GetDiversionStateResponse>, Status> {
         Ok(Response::new(pb::GetDiversionStateResponse {
-            sandbox_cidr: self.diversion.sandbox_cidr(),
-            port: u32::from(self.diversion.port()),
-            health: Some(self.health.state().into()),
+            port: u32::from(self.port),
+            instance: self.instance,
         }))
     }
 }
@@ -227,24 +181,18 @@ pub async fn serve_control_until(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::egress_diversion::DiversionRule;
     use crate::egress_source::SourceResolver;
     use adx_core::access_control::{
         EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy,
     };
     use std::net::{IpAddr, Ipv4Addr};
-    use std::time::Duration;
 
     const SANDBOX_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
     fn server() -> (EgressControlService, Arc<SourceRegistry>) {
         let sources = Arc::new(SourceRegistry::new());
-        let service = EgressControlService::new(
-            Arc::new(EgressManager::new()),
-            sources.clone(),
-            DiversionRule::new("10.233.16.0/20", 19004).unwrap(),
-            Arc::new(DiversionHealth::new(3, Duration::from_secs(30)).unwrap()),
-        );
+        let service =
+            EgressControlService::new(Arc::new(EgressManager::new()), sources.clone(), 19004);
         (service, sources)
     }
 
@@ -279,16 +227,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_diversion_state_is_the_rule_in_place() {
+    async fn reports_bound_listener_and_instance() {
         let (service, _) = server();
         let answer = service
             .get_diversion_state(Request::new(pb::GetDiversionStateRequest {}))
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(answer.sandbox_cidr, "10.233.16.0/20");
         assert_eq!(answer.port, 19004);
-        assert!(answer.health.unwrap().verified);
+        assert_ne!(answer.instance, 0);
     }
 
     #[tokio::test]
@@ -299,7 +246,6 @@ mod tests {
             .await
             .unwrap();
         let mapping = sources.resolve(SANDBOX_IP).expect("managed mapping");
-        assert!(mapping.managed);
         assert_eq!(mapping.runtime_id, "env-1-5-r1");
 
         service
@@ -365,44 +311,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unmanaged_registrations_hold_and_release_their_mapping() {
-        let (service, sources) = server();
-        service
-            .note_egress_unmanaged(Request::new(pb::NoteEgressUnmanagedRequest {
-                environment_id: "env-1".into(),
-                runtime_id: "env-1-5-r1".into(),
-                ownership_generation: 5,
-                sandbox_ip: Some(SANDBOX_IP.to_string()),
-            }))
-            .await
-            .unwrap();
-        assert!(!sources.resolve(SANDBOX_IP).unwrap().managed);
-        service
-            .drop_runtime(Request::new(pb::DropRuntimeRequest {
-                runtime_id: "env-1-5-r1".into(),
-            }))
-            .await
-            .unwrap();
-        assert!(sources.resolve(SANDBOX_IP).is_none());
-        service
-            .note_egress_unmanaged(Request::new(pb::NoteEgressUnmanagedRequest {
-                environment_id: "env-1".into(),
-                runtime_id: "env-1-5-r1".into(),
-                ownership_generation: 5,
-                sandbox_ip: Some(SANDBOX_IP.to_string()),
-            }))
-            .await
-            .unwrap();
-        service
-            .drop_environment(Request::new(pb::DropEnvironmentRequest {
-                environment_id: "env-1".into(),
-            }))
-            .await
-            .unwrap();
-        assert!(sources.resolve(SANDBOX_IP).is_none());
-    }
-
-    #[tokio::test]
     async fn reinstalling_management_retires_the_previous_sandbox_ip() {
         let (service, sources) = server();
         service
@@ -420,7 +328,10 @@ mod tests {
             .unwrap();
         assert!(sources.resolve(SANDBOX_IP).is_none());
         assert_eq!(
-            sources.resolve("127.0.0.3".parse().unwrap()).unwrap().runtime_id,
+            sources
+                .resolve("127.0.0.3".parse().unwrap())
+                .unwrap()
+                .runtime_id,
             "env-1-6-r1"
         );
     }

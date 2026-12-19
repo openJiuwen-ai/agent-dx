@@ -1,11 +1,8 @@
 //! Static inline egress access configuration attached to an environment.
 //!
-//! Presence of the configuration in the environment spec marks the
-//! environment as access-managed for its whole lifetime: only HTTP/1.1
-//! requests matching a rule in `inlinePolicy.rules` are allowed, and each
-//! matched rule supplies an optional set of request headers written before
-//! forwarding. An explicit `inlinePolicy` carries 1..=100 rules; an empty
-//! configuration (`access: {}`) stays managed and denies all egress.
+//! Only the listed host and port pairs require a matching HTTP/1.1
+//! rule. Each match may set request headers before forwarding.
+//! Unselected destinations keep their network permissions. New Access requests must specify 1..=100 rules.
 //! There is no publication, revision, expiry or runtime update path.
 use crate::{Error, Result};
 use serde::de::{self, MapAccess, Visitor};
@@ -334,9 +331,8 @@ impl InlinePolicy {
 
 /// Complete inline access configuration attached to one environment.
 ///
-/// `inline_policy: None` is the managed default-deny configuration serialized
-/// as `{}`. An explicit `inlinePolicy` must be non-null and carry 1..=100
-/// rules.
+/// None is retained for decoding internal records, never an active selector.
+/// The public API and the runtime require a nonempty inlinePolicy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentAccessConfig {
@@ -451,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_config_is_managed_default_deny() {
+    fn internal_empty_record_round_trips() {
         let config = EnvironmentAccessConfig::default();
         assert!(config.validate().is_ok());
         assert!(config.rules().is_empty());

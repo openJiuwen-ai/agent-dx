@@ -113,7 +113,6 @@ dependencies = [
 name = "adx-core"
 version = "0.1.0"
 dependencies = [
- "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -168,10 +167,10 @@ dependencies = [
  "adx-protocol",
  "async-trait",
  "hyper-util",
- "libc",
  "serde",
  "serde_json",
  "tempfile",
+ "socket2 0.6.5",
  "tokio",
  "tokio-stream",
  "tonic 0.12.3",

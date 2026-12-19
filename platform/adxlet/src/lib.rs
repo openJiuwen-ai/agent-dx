@@ -319,6 +319,25 @@ pub trait RuntimeDriver: Send + Sync {
             failure: None,
         })
     }
+    /// Use the same effective network as create/restore when replacing an ACL.
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        if spec.access.is_some() {
+            return Err(Error::Invalid(
+                "runtime does not support selective egress".into(),
+            ));
+        }
+        let options = &spec.execution;
+        self.set_network_policy(
+            id,
+            options.network.as_ref(),
+            &options.ports,
+            options.tunnel_http_port,
+        )
+        .await
+    }
+    async fn selective_egress_ready(&self) -> bool {
+        false
+    }
     /// Atomically replace the complete runtime network policy. `None` clears it.
     async fn set_network_policy(
         &self,
@@ -516,7 +535,6 @@ pub(crate) struct Admission {
     maintenance: bool,
     pressure_blockers: [Option<NodeAdmissionBlocker>; 2],
     sandboxd_healthy: bool,
-    egress_diversion_healthy: bool,
     runtime_classes: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -531,7 +549,6 @@ impl Admission {
             self.pressure_blockers[0],
             self.pressure_blockers[1],
             (!self.sandboxd_healthy).then_some(Blocker::SandboxdUnhealthy),
-            (!self.egress_diversion_healthy).then_some(Blocker::EgressDiversionUnverified),
             (used.cpu_millis > capacity.cpu_millis).then_some(Blocker::CpuOvercommit),
             (used.memory_bytes > capacity.memory_bytes).then_some(Blocker::MemoryOvercommit),
             (used.disk_bytes > capacity.disk_bytes).then_some(Blocker::DiskOvercommit),
@@ -554,7 +571,6 @@ impl Admission {
         if self.maintenance
             || self.pressure_blockers.iter().any(Option::is_some)
             || !self.sandboxd_healthy
-            || !self.egress_diversion_healthy
             || self
                 .runtime_classes
                 .as_ref()
@@ -649,19 +665,7 @@ pub(crate) struct Services {
 struct EgressBinding {
     identity: adx_core::runtime::RuntimeIdentity,
     sandbox_ip: Option<std::net::IpAddr>,
-    /// The environment's static access configuration, when managed;
-    /// `None` registers the transparent relay instead.
-    config: Option<adx_core::access_control::EnvironmentAccessConfig>,
-}
-
-impl EgressBinding {
-    fn of(record: &EnvironmentRecord) -> Self {
-        Self {
-            identity: execution_identity(record),
-            sandbox_ip: record.runtime.ip,
-            config: record.spec.access.clone(),
-        }
-    }
+    config: adx_core::access_control::EnvironmentAccessConfig,
 }
 
 impl Services {
@@ -685,48 +689,16 @@ impl Services {
         self.routes.reopen(record).await
     }
 
-    /// Install the access configuration of one access-managed runtime
-    /// before it can become ready, or register an unmanaged sandbox's
-    /// transparent relay (SE-04). On a node with the data plane every
-    /// sandbox's traffic is diverted to the front door, so an unmanaged
-    /// sandbox needs its registration as much as a managed one needs its
-    /// install; an access-managed environment on a node without the data
-    /// plane fails closed. An unmanaged start does not depend on the data
-    /// plane answering: the node-level diversion outlives the data plane
-    /// and keeps the sandbox's connections from leaving the node directly,
-    /// so the binding is held and replayed once the data plane answers
-    /// again. An installed or registered runtime is a binding the node
-    /// holds until it releases it.
+    /// Only Access installations depend on Relay. Ordinary sandboxes stay DIRECT.
     async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<()> {
         match (&self.egress, record.spec.access.as_ref()) {
-            (None, None) => Ok(()),
-            (Some(control), None) => {
-                // (SE-04) Unmanaged on a diverted node: register the
-                // transparent relay before the sandbox can become ready —
-                // otherwise its diverted connections answer 451. A data
-                // plane that cannot be reached fails the registration,
-                // not the start: its replay delivers the binding, and the
-                // diversion keeps the traffic from leaving the node
-                // directly in the meantime.
-                let binding = EgressBinding::of(record);
-                // Boxed like the managed gate: the action must not add to
-                // the start chain's stack.
-                let registered =
-                    Box::pin(control.note_unmanaged(&binding.identity, binding.sandbox_ip)).await;
-                if let Err(error @ Error::Unavailable(_)) = &registered {
-                    adx_observability::warn!(
-                        %error,
-                        environment_id = %binding.identity.environment_id,
-                        "unmanaged sandbox started while its Egress registration is pending"
-                    );
-                } else {
-                    registered?;
-                }
-                self.hold_egress_binding(binding);
-                Ok(())
-            }
+            (_, None) => Ok(()),
             (Some(control), Some(config)) => {
-                let binding = EgressBinding::of(record);
+                let binding = EgressBinding {
+                    identity: execution_identity(record),
+                    sandbox_ip: record.runtime.ip,
+                    config: config.clone(),
+                };
                 // Boxed: the start chain's own state already sits near the
                 // debug test-thread stack budget; the action must not add
                 // to it.
@@ -790,36 +762,8 @@ impl Services {
         }
     }
 
-    /// Register a recovered execution with its static access
-    /// configuration — or, for an unmanaged recovery, as the transparent
-    /// relay it was (SE-04). A managed recovery on a node without the
-    /// data plane surfaces as an error instead of running silent.
     async fn note_egress_adoption(&self, record: &EnvironmentRecord) -> Result<()> {
-        match (&self.egress, record.spec.access.as_ref()) {
-            (None, None) => Ok(()),
-            (Some(control), None) => {
-                // (SE-04) The recovered sandbox's diverted connections
-                // transparently relayed again.
-                let binding = EgressBinding::of(record);
-                control
-                    .note_unmanaged(&binding.identity, binding.sandbox_ip)
-                    .await?;
-                self.hold_egress_binding(binding);
-                Ok(())
-            }
-            (Some(control), Some(config)) => {
-                let binding = EgressBinding::of(record);
-                control
-                    .install(&binding.identity, binding.sandbox_ip, config.clone())
-                    .await?;
-                self.hold_egress_binding(binding);
-                Ok(())
-            }
-            (None, Some(_)) => Err(Error::Invalid(
-                "access-managed environment requires the egress data plane; configure egress"
-                    .into(),
-            )),
-        }
+        self.ensure_egress_ready(record).await
     }
 }
 
@@ -932,7 +876,6 @@ impl Adxlet {
                     maintenance: false,
                     pressure_blockers: [None; 2],
                     sandboxd_healthy: true,
-                    egress_diversion_healthy: true,
                     runtime_classes: None,
                 })),
                 pressure: Arc::new(RwLock::new(PressureBoard::default())),
@@ -1021,7 +964,7 @@ impl Adxlet {
     /// Re-register every runtime binding the node holds with the data
     /// plane: the replay a data plane needs after it restarted and holds
     /// no entry. A managed binding installs its static configuration
-    /// again; an unmanaged binding re-registers its transparent relay. A data plane
+    /// again. A data plane
     /// that cannot be reached fails the replay; an execution it refuses
     /// is logged and skipped. A binding the node released is not part of
     /// the replay.
@@ -1041,14 +984,9 @@ impl Adxlet {
         for binding in bindings {
             // Boxed like the start gate: the action must not add to the
             // state the caller already keeps on its stack.
-            let replayed = match binding.config.clone() {
-                Some(config) => {
-                    Box::pin(control.install(&binding.identity, binding.sandbox_ip, config)).await
-                }
-                None => {
-                    Box::pin(control.note_unmanaged(&binding.identity, binding.sandbox_ip)).await
-                }
-            };
+            let replayed =
+                Box::pin(control.install(&binding.identity, binding.sandbox_ip, binding.config))
+                    .await;
             if let Err(error) = replayed {
                 if matches!(error, Error::Unavailable(_)) {
                     return Err(error);
@@ -1182,26 +1120,6 @@ impl Adxlet {
                 .map_err(|_| Error::Unavailable("node admission state unavailable".into()))?;
             let changed = admission.sandboxd_healthy != healthy;
             admission.sandboxd_healthy = healthy;
-            changed
-        };
-        if changed {
-            self.reconciliation_requested.notify_one();
-        }
-        Ok(())
-    }
-
-    /// Apply the observed health of the node's Egress diversion (SE-02)
-    /// without changing maintenance or resource admission. Returns
-    /// Unavailable if the admission state cannot be locked.
-    pub fn set_egress_diversion_healthy(&self, healthy: bool) -> Result<()> {
-        let changed = {
-            let mut admission = self
-                .services
-                .admission
-                .lock()
-                .map_err(|_| Error::Unavailable("node admission state unavailable".into()))?;
-            let changed = admission.egress_diversion_healthy != healthy;
-            admission.egress_diversion_healthy = healthy;
             changed
         };
         if changed {

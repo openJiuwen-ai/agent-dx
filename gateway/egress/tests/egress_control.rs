@@ -1,50 +1,26 @@
 //! The `egress_control` contract of a bound Egress data plane, over its
 //! control socket.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-use adx_core::Result;
-use adx_egress::egress_diversion::{DiversionBackend, DiversionRule};
 use adx_egress::egress_service::{EgressService, EgressServiceConfig};
 use adx_protocol::control;
 use adx_protocol::egress_control as pb;
 use adx_protocol::egress_control::egress_control_service_client::EgressControlServiceClient;
 use hyper_util::rt::TokioIo;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use tokio::net::UnixStream;
 use tonic::{transport::Endpoint, Code};
 use tower::service_fn;
 
-const SANDBOX_CIDR: &str = "10.233.16.0/20";
-
-struct ManagedTable;
-
-#[async_trait::async_trait]
-impl DiversionBackend for ManagedTable {
-    async fn installed(&self, _rule: &DiversionRule) -> Result<bool> {
-        Ok(true)
-    }
-
-    async fn ensure(&self, _rule: &DiversionRule) -> Result<()> {
-        Ok(())
-    }
-}
-
 fn config(directory: &Path) -> EgressServiceConfig {
     EgressServiceConfig {
         endpoint: "0.0.0.0:0".into(),
-        sandbox_cidr: SANDBOX_CIDR.into(),
         control_socket: directory
             .join("egress-control.sock")
             .to_string_lossy()
             .into_owned(),
-        maintenance_interval_seconds: 10,
         head_read_timeout_seconds: 10,
-        diversion_failure_threshold: 3,
-        diversion_failure_seconds: 30,
         internal_endpoints: Vec::new(),
-        verified_credential_upstreams: Vec::new(),
     }
 }
 
@@ -59,7 +35,8 @@ struct Running {
 
 async fn run() -> Running {
     let directory = tempfile::tempdir().unwrap();
-    let service = EgressService::bind_with(config(directory.path()), Arc::new(ManagedTable))
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = EgressService::from_listener(config(directory.path()), listener)
         .await
         .unwrap();
     let socket = service.control_socket().to_path_buf();
@@ -146,7 +123,7 @@ async fn the_control_socket_is_private_to_the_service_account() {
 }
 
 #[tokio::test]
-async fn diversion_state_reports_the_rule_in_place() {
+async fn listener_state_reports_bound_port() {
     let mut running = run().await;
     let state = running
         .client
@@ -154,9 +131,8 @@ async fn diversion_state_reports_the_rule_in_place() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(state.sandbox_cidr, SANDBOX_CIDR);
     assert_eq!(state.port, u32::from(running.front_door.port()));
-    assert!(state.health.unwrap().verified);
+    assert_ne!(state.instance, 0);
     stop(running).await;
 }
 
@@ -224,32 +200,5 @@ async fn errors_keep_their_contract_category() {
         .await
         .unwrap_err();
     assert_eq!(missing.code(), Code::InvalidArgument);
-    stop(running).await;
-}
-
-#[tokio::test]
-async fn unmanaged_registration_is_available_for_fast_startup() {
-    let mut running = run().await;
-    running
-        .client
-        .note_egress_unmanaged(pb::NoteEgressUnmanagedRequest {
-            environment_id: "env-2".into(),
-            runtime_id: "env-2-1-r1".into(),
-            ownership_generation: 1,
-            sandbox_ip: Some("10.233.16.11".into()),
-        })
-        .await
-        .unwrap();
-    let blank = running
-        .client
-        .note_egress_unmanaged(pb::NoteEgressUnmanagedRequest {
-            environment_id: "env-2".into(),
-            runtime_id: " ".into(),
-            ownership_generation: 1,
-            sandbox_ip: Some("10.233.16.11".into()),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(blank.code(), Code::InvalidArgument);
     stop(running).await;
 }

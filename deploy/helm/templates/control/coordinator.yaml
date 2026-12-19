@@ -84,11 +84,6 @@ spec:
         volumeMounts:
         - mountPath: /secrets
           name: credentials
-{{- if .Values.secrets.access_encryption_key }}
-        - mountPath: /access-key
-          name: access-key
-          readOnly: true
-{{- end }}
         - mountPath: /work
           name: work
         - mountPath: /tmp
@@ -128,12 +123,6 @@ spec:
             path: redis-key
           - key: execd-token
             path: execd-token
-{{- if .Values.secrets.access_encryption_key }}
-      - name: access-key
-        secret:
-          defaultMode: 288
-          secretName: {{ .Values.secrets.access_encryption_key | quote }}
-{{- end }}
       - emptyDir: {}
         name: work
       - emptyDir: {}

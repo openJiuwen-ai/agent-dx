@@ -501,17 +501,15 @@ impl Api {
             }
         }
         if method == "GET" && path == "/api/environment/v1/capabilities" {
-            let mut capabilities = vec![
+            let capabilities = vec![
                 "workload-probes-v1",
                 "tunnel-http-timeout-v1",
                 "tunnel-concurrency-v1",
                 "host-path-denylist-v1",
                 "host-path-lookup-v1",
                 "workspace-quota-termination-v1",
+                "inline-access-v1",
             ];
-            if self.clients.config.inline_access_transport_encrypted() {
-                capabilities.push("inline-access-v1");
-            }
             return plain(200, json!({"capabilities": capabilities}));
         }
         if method == "GET" && path == "/api/environment/v1/resources" {

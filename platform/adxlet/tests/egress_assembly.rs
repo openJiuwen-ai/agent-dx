@@ -2,44 +2,28 @@
 //! the Relay-hosted Egress data plane over its node-local Unix socket.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use adx_core::access_control::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
 use adx_core::runtime::RuntimeIdentity;
-use adx_core::{Error, Result};
+use adx_core::Error;
 use adxlet::egress_config::EgressSection;
 use adxlet::egress_control::EgressControl;
-use data_plane_gateway::egress_host::{DiversionBackend, DiversionRule, EgressHost};
-
-const SANDBOX_CIDR: &str = "10.233.16.0/20";
-
-struct ManagedTable;
-
-#[async_trait::async_trait]
-impl DiversionBackend for ManagedTable {
-    async fn installed(&self, _rule: &DiversionRule) -> Result<bool> {
-        Ok(true)
-    }
-
-    async fn ensure(&self, _rule: &DiversionRule) -> Result<()> {
-        Ok(())
-    }
-}
-
+use data_plane_gateway::egress_host::{EgressHost, EgressService};
 async fn start(directory: &Path) -> (EgressControl, tempfile::TempDir) {
     let section: EgressSection = serde_json::from_value(serde_json::json!({
         "endpoint": "0.0.0.0:0",
-        "sandbox_cidr": SANDBOX_CIDR,
-        "maintenance_interval_seconds": 1,
     }))
     .unwrap();
     let node = section
         .embedded(&directory.join("route.sock"), Vec::new())
         .unwrap();
-    let host = EgressHost::bind_with(node.data_plane().cloned().unwrap(), Arc::new(ManagedTable))
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = EgressHost::from_service(
+        EgressService::from_listener(node.data_plane().cloned().unwrap(), listener)
+            .await
+            .unwrap(),
+    );
     assert_eq!(host.control_socket(), node.control_socket());
     let socket = node.control_socket().to_path_buf();
     tokio::spawn(async move {
@@ -77,17 +61,12 @@ fn config() -> EnvironmentAccessConfig {
 }
 
 #[tokio::test]
-async fn a_serving_data_plane_confirms_its_diversion_and_reports_its_health() {
+async fn a_serving_data_plane_confirms_its_listener() {
     let directory = tempfile::tempdir().unwrap();
     let (control, _guard) = start(directory.path()).await;
-    let rule = control
-        .confirm_diversion(Duration::from_secs(2))
-        .await
-        .unwrap();
-    assert_eq!(rule.sandbox_cidr(), SANDBOX_CIDR);
-    assert_ne!(rule.port(), 0);
-    let health = control.diversion_health().await.unwrap();
-    assert!(health.verified);
+    let state = control.listener().await.unwrap();
+    assert_ne!(state.port, 0);
+    assert_eq!(control.listener().await.unwrap().instance, state.instance);
 }
 
 #[tokio::test]
@@ -123,13 +102,9 @@ async fn static_configuration_is_installed_and_released_over_the_contract() {
 }
 
 #[tokio::test]
-async fn unmanaged_registration_and_invalid_configuration_categories_are_preserved() {
+async fn invalid_configuration_categories_are_preserved() {
     let directory = tempfile::tempdir().unwrap();
     let (control, _guard) = start(directory.path()).await;
-    control
-        .note_unmanaged(&identity("env-1"), Some("10.233.16.11".parse().unwrap()))
-        .await
-        .unwrap();
     let invalid = EnvironmentAccessConfig {
         inline_policy: Some(InlinePolicy {
             rules: vec![EgressRule {

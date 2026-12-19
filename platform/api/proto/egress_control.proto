@@ -25,14 +25,7 @@ service EgressControlService {
   // Orphan recovery: release every entry still bound to the runtime.
   rpc DropRuntime(DropRuntimeRequest) returns (DropRuntimeResponse);
 
-  // Register a sandbox that is explicitly not access-managed on this node:
-  // its diverted connections are transparently relayed to their original
-  // destinations. The registration lives until a teardown action releases
-  // it.
-  rpc NoteEgressUnmanaged(NoteEgressUnmanagedRequest)
-      returns (NoteEgressUnmanagedResponse);
-
-  // Read-only: the node-level diversion in place, with its observed health.
+  // Listener identity lets adxlet replay bindings only after Relay restarts.
   rpc GetDiversionState(GetDiversionStateRequest)
       returns (GetDiversionStateResponse);
 }
@@ -40,22 +33,9 @@ service EgressControlService {
 message GetDiversionStateRequest {}
 
 message GetDiversionStateResponse {
-  string sandbox_cidr = 1;
+  reserved 1, 3;
   uint32 port = 2;
-  DiversionHealth health = 3;
-}
-
-message DiversionHealth {
-  enum Verdict {
-    VERDICT_UNSPECIFIED = 0;
-    VERDICT_IN_PLACE = 1;
-    VERDICT_MISSING = 2;
-    VERDICT_UNKNOWN = 3;
-  }
-  Verdict verdict = 1;
-  uint32 consecutive_failures = 2;
-  uint64 failing_since_unix_ms = 3;
-  bool verified = 4;
+  uint64 instance = 4;
 }
 
 message InstallEgressRequest {
@@ -85,12 +65,3 @@ message DropRuntimeRequest {
 }
 
 message DropRuntimeResponse {}
-
-message NoteEgressUnmanagedRequest {
-  string environment_id = 1;
-  string runtime_id = 2;
-  uint64 ownership_generation = 3;
-  optional string sandbox_ip = 4;
-}
-
-message NoteEgressUnmanagedResponse {}

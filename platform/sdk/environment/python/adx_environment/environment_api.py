@@ -533,7 +533,7 @@ class Environment:
                 unrestricted network access.
             access: Optional inline egress access configuration. Omitting it
                 keeps the environment unmanaged (unrestricted egress).
-                ``Access()`` stays managed with default-deny egress. Rules and
+                Only selected HTTP endpoints use Egress. Rules and
                 their ``set_request_headers`` values follow the environment
                 lifecycle and are never returned in responses.
             connection: Explicit frontend and gateway connection settings.

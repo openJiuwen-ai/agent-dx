@@ -17,13 +17,9 @@
 //! and composed independently, and its exact body bytes are framed before the
 //! next request can begin. The upstream leg uses one connection per request
 //! with `Connection: close`; the proxy strips hop-by-hop response headers and
-//! honors response framing before keeping the client connection alive. Rules
-//! that set request headers only forward to a platform-confirmed verified
-//! credential upstream; otherwise the request is refused before any header
-//! value is sent. Unmanaged sources are transparently relayed to their
-//! original destination, and node-internal endpoints are relayed verbatim.
+//! honors response framing before keeping the client connection alive.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,8 +38,7 @@ fn io_error(error: std::io::Error) -> Error {
     Error::Unavailable(error.to_string())
 }
 
-/// Recover the original destination of one redirected connection. Production
-/// reads `SO_ORIGINAL_DST`; tests return a fixed address.
+/// TPROXY preserves the destination. Tests may provide a fixed address.
 pub trait OriginalDst: Send + Sync {
     fn original_dst(&self, stream: &TcpStream) -> Result<SocketAddr>;
 }
@@ -74,82 +69,11 @@ impl HostResolver for SystemHostResolver {
     }
 }
 
-/// Production original-destination recovery via `SO_ORIGINAL_DST`.
 pub struct SocketOriginalDst;
 
-#[cfg(target_os = "linux")]
 impl OriginalDst for SocketOriginalDst {
     fn original_dst(&self, stream: &TcpStream) -> Result<SocketAddr> {
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-        use std::os::fd::AsRawFd;
-        const SOL_IP: i32 = libc::IPPROTO_IP;
-        const SO_ORIGINAL_DST: i32 = 80;
-        let fd = stream.as_raw_fd();
-        // SAFETY: sockaddr_storage is a #[repr(C)] aggregate of integers and
-        // byte arrays with no validity invariant, so an all-zero bit pattern
-        // is a valid value; zeroing it before getsockopt writes into it gives
-        // a determinate ss_family on failure rather than uninitialized memory.
-        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut len: libc::socklen_t =
-            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        // SAFETY: getsockopt reads the kernel-recorded original destination for
-        // a transparently redirected socket into `storage`, bounded by `len`;
-        // the buffer is a zeroed sockaddr_storage sized for any address family
-        // the kernel records for a redirected IPv4/IPv6 connection.
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                SOL_IP,
-                SO_ORIGINAL_DST,
-                &mut storage as *mut _ as *mut libc::c_void,
-                &mut len,
-            )
-        };
-        if rc != 0 {
-            return Err(Error::Unavailable(format!(
-                "SO_ORIGINAL_DST failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: the kernel wrote a valid sockaddr of the family indicated by
-        // ss_family into the storage; sockaddr_storage is aligned for any socket
-        // address family, so reading it as the matching concrete type is sound.
-        let addr = unsafe {
-            match i32::from(storage.ss_family) {
-                libc::AF_INET => {
-                    let inner = &*(&storage as *const _ as *const libc::sockaddr_in);
-                    SocketAddr::new(
-                        IpAddr::V4(Ipv4Addr::from(u32::from_be(inner.sin_addr.s_addr))),
-                        u16::from_be(inner.sin_port),
-                    )
-                }
-                libc::AF_INET6 => {
-                    let inner = &*(&storage as *const _ as *const libc::sockaddr_in6);
-                    SocketAddr::new(
-                        IpAddr::V6(Ipv6Addr::from(inner.sin6_addr.s6_addr)),
-                        u16::from_be(inner.sin6_port),
-                    )
-                }
-                family => {
-                    return Err(Error::Unavailable(format!(
-                        "SO_ORIGINAL_DST returned unexpected address family {family}"
-                    )));
-                }
-            }
-        };
-        Ok(addr)
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-impl OriginalDst for SocketOriginalDst {
-    fn original_dst(&self, _stream: &TcpStream) -> Result<SocketAddr> {
-        // SO_ORIGINAL_DST is a Linux netfilter facility; the node runtime is
-        // Linux. Off Linux the symbol compiles so the binary links for
-        // cross-development, but recovery is unavailable at runtime.
-        Err(Error::Unavailable(
-            "SO_ORIGINAL_DST original-destination recovery is only supported on Linux".into(),
-        ))
+        stream.local_addr().map_err(io_error)
     }
 }
 
@@ -160,7 +84,6 @@ pub struct EgressProxy {
     original_dst: Arc<dyn OriginalDst>,
     resolver: Arc<dyn HostResolver>,
     internal: Arc<Vec<SocketAddr>>,
-    verified_credential_upstreams: Arc<BTreeSet<(String, u16)>>,
     head_read_timeout: Duration,
 }
 
@@ -178,7 +101,6 @@ impl EgressProxy {
             original_dst,
             resolver: Arc::new(SystemHostResolver),
             internal: Arc::new(Vec::new()),
-            verified_credential_upstreams: Arc::new(BTreeSet::new()),
             head_read_timeout: DEFAULT_HEAD_READ_TIMEOUT,
         }
     }
@@ -197,24 +119,6 @@ impl EgressProxy {
     /// connections to them are relayed verbatim.
     pub fn with_internal_endpoints(mut self, internal: Vec<SocketAddr>) -> Self {
         self.internal = Arc::new(internal);
-        self
-    }
-
-    /// Configure the upstreams the platform confirms can verify request
-    /// identity over an encrypted link and do not echo configured header
-    /// values to the caller. A rule that sets request headers only forwards
-    /// when its exact `(host, port)` is listed here; otherwise the request is
-    /// refused before any credential is sent.
-    pub fn with_verified_credential_upstreams(
-        mut self,
-        upstreams: impl IntoIterator<Item = (String, u16)>,
-    ) -> Self {
-        self.verified_credential_upstreams = Arc::new(
-            upstreams
-                .into_iter()
-                .map(|(host, port)| (host.to_ascii_lowercase(), port))
-                .collect(),
-        );
         self
     }
 
@@ -241,9 +145,6 @@ async fn handle(proxy: Arc<EgressProxy>, stream: TcpStream, peer: SocketAddr) ->
         write_simple(&mut stream, 451, "unmapped source").await?;
         return Ok(());
     };
-    if !mapping.managed {
-        return relay_transparent(proxy, stream, peer, mapping, upstream_addr).await;
-    }
     let (client_rd, client_wr) = stream.into_split();
     handle_managed(&proxy, client_rd, client_wr, peer, mapping, upstream_addr).await
 }
@@ -291,10 +192,7 @@ async fn handle_managed(
             .await?;
             return Ok(());
         };
-        if !current.managed
-            || current.runtime_id != mapping.runtime_id
-            || current.environment_id != mapping.environment_id
-        {
+        if current != mapping {
             reject_request(
                 &mut client_rd,
                 &mut client_wr,
@@ -349,22 +247,6 @@ async fn handle_managed(
                 &mut client_wr,
                 &mapping.environment_id,
                 "host_port_mismatch",
-                403,
-                "egress denied",
-            )
-            .await?;
-            return Ok(());
-        }
-        if !authorization.set_request_headers.is_empty()
-            && !proxy
-                .verified_credential_upstreams
-                .contains(&(parsed.host.clone(), host_port))
-        {
-            reject_request(
-                &mut client_rd,
-                &mut client_wr,
-                &mapping.environment_id,
-                "credential_upstream_unverified",
                 403,
                 "egress denied",
             )
@@ -430,7 +312,7 @@ async fn handle_managed(
             event = "egress_access_allowed",
             environment_id = %mapping.environment_id,
             policy_revision = 1u64,
-            rule_index = authorization.rule_index,
+            rule_index = ?authorization.rule_index,
             header_names = ?header_names,
             "egress request allowed"
         );
@@ -525,50 +407,6 @@ async fn relay_internal(mut stream: TcpStream, upstream_addr: SocketAddr) -> Res
         .await
         .map_err(io_error)?;
     Ok(())
-}
-
-/// Relay one unmanaged sandbox connection verbatim. The relay watches the
-/// source registry's transition signal and closes unless its mapping is
-/// still unmanaged and still the same owner.
-async fn relay_transparent(
-    proxy: Arc<EgressProxy>,
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    mapping: SourceMapping,
-    upstream_addr: SocketAddr,
-) -> Result<()> {
-    let mut upstream = TcpStream::connect(upstream_addr).await.map_err(io_error)?;
-    let mut transitions = proxy.source.transitions();
-    let Some(transitions) = transitions.as_mut() else {
-        return tokio::io::copy_bidirectional(&mut stream, &mut upstream)
-            .await
-            .map(|_| ())
-            .map_err(io_error);
-    };
-    let relay = tokio::io::copy_bidirectional(&mut stream, &mut upstream);
-    tokio::pin!(relay);
-    loop {
-        tokio::select! {
-            result = &mut relay => {
-                result.map(|_| ()).map_err(io_error)?;
-                return Ok(());
-            }
-            changed = transitions.changed() => {
-                if changed.is_err() {
-                    return Ok(());
-                }
-                let current = proxy.source.resolve(peer.ip());
-                let still_unmanaged = current.is_some_and(|current| {
-                    !current.managed
-                        && current.runtime_id == mapping.runtime_id
-                        && current.environment_id == mapping.environment_id
-                });
-                if !still_unmanaged {
-                    return Ok(());
-                }
-            }
-        }
-    }
 }
 
 enum RequestHead {
@@ -1851,8 +1689,7 @@ mod tests {
             Arc::new(sources.clone()),
             Arc::new(FixedDst(upstream)),
         )
-        .with_host_resolver(resolver)
-        .with_verified_credential_upstreams([("example.test".to_string(), upstream.port())]);
+        .with_host_resolver(resolver);
         let handle = tokio::spawn(async move {
             let _ = proxy.serve(listener).await;
         });
@@ -1871,7 +1708,6 @@ mod tests {
             Arc::new(FixedDst(upstream)),
         )
         .with_host_resolver(resolver)
-        .with_verified_credential_upstreams([("example.test".to_string(), upstream.port())])
     }
 
     async fn install(
@@ -1984,85 +1820,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn credential_headers_require_a_verified_upstream_and_never_contact_it_otherwise() {
+    async fn shared_address_preserves_ordinary_http_but_never_relaxes_a_managed_target() {
         let manager = Arc::new(EgressManager::new());
         let sources = SourceRegistry::new();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream = listener.local_addr().unwrap();
+        let (upstream, received) =
+            upstream_once("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
         install(
             &manager,
             &sources,
             config(vec![rule(
                 "example.test",
                 upstream.port(),
+                Some("POST"),
                 None,
-                None,
-                &[("X-API-Key", "secret")],
+                &[("X-Source", "managed")],
             )]),
         )
         .await;
-        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = proxy_listener.local_addr().unwrap();
-        let proxy = EgressProxy::new(
-            Arc::clone(&manager),
-            Arc::new(sources.clone()),
-            Arc::new(FixedDst(upstream)),
-        )
-        .with_host_resolver(resolver());
-        let proxy_handle = tokio::spawn(async move {
-            let _ = proxy.serve(proxy_listener).await;
-        });
-        let response = send(
-            proxy_addr,
-            format!(
-                "GET / HTTP/1.1\r\nHost: example.test:{}\r\nX-API-Key: placeholder\r\n\r\n",
+        let (addr, task) = proxy_for(&sources, &manager, upstream, resolver()).await;
+        for (host, expected) in [("example.test", "403"), ("docs.test", "200")] {
+            let request = format!(
+                "GET / HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
                 upstream.port()
-            )
-            .as_bytes(),
-        )
-        .await;
-        assert!(response.starts_with("HTTP/1.1 403 egress denied"));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), listener.accept())
-                .await
-                .is_err()
-        );
-        proxy_handle.abort();
-
-        // A matching rule without configured headers carries no credential
-        // and stays available without a verified-upstream entry.
-        let manager = Arc::new(EgressManager::new());
-        let sources = SourceRegistry::new();
-        let (upstream, upstream_handle) = upstream_once("HTTP/1.1 200 OK\r\n\r\n").await;
-        install(
-            &manager,
-            &sources,
-            config(vec![rule("example.test", upstream.port(), None, None, &[])]),
-        )
-        .await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let proxy = EgressProxy::new(
-            Arc::clone(&manager),
-            Arc::new(sources.clone()),
-            Arc::new(FixedDst(upstream)),
-        )
-        .with_host_resolver(resolver());
-        let handle = tokio::spawn(async move {
-            let _ = proxy.serve(listener).await;
-        });
-        let response = send(
-            addr,
-            format!(
-                "GET / HTTP/1.1\r\nHost: example.test:{}\r\n\r\n",
-                upstream.port()
-            )
-            .as_bytes(),
-        )
-        .await;
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        upstream_handle.await.unwrap();
-        handle.abort();
+            );
+            let response = send(addr, request.as_bytes()).await;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{response}"
+            );
+        }
+        let request = received.await.unwrap();
+        assert!(request.contains("docs.test"));
+        assert!(!request.contains("X-Source"));
+        task.abort();
     }
 
     #[tokio::test]
@@ -2644,20 +2434,6 @@ mod tests {
         let (proxy_addr, proxy_handle) = proxy_for(&sources, &manager, upstream, resolver()).await;
         let response = send(proxy_addr, b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n").await;
         assert!(response.starts_with("HTTP/1.1 451 unmapped source"));
-        proxy_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn unmanaged_source_is_relayed_verbatim() {
-        let manager = Arc::new(EgressManager::new());
-        let sources = SourceRegistry::new();
-        let ip: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
-        sources.register_unmanaged(ip, "rt-1", "env-1");
-        let (upstream, upstream_handle) = upstream_once("raw response").await;
-        let (proxy_addr, proxy_handle) = proxy_for(&sources, &manager, upstream, resolver()).await;
-        let response = send(proxy_addr, b"opaque bytes").await;
-        assert_eq!(response, "raw response");
-        assert_eq!(upstream_handle.await.unwrap(), "opaque bytes");
         proxy_handle.abort();
     }
 

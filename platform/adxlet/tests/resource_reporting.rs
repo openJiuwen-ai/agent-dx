@@ -7,9 +7,7 @@ use adx_core::{volumes::StorageMount, EnvironmentSpec, Resources, Result};
 use adx_protocol::control::NodeAdmissionBlocker;
 use adxlet::{resources::Observation, RuntimeDriver, RuntimeObservation};
 use async_trait::async_trait;
-use observations::{
-    observe, publish_capabilities, EgressDiversionHealth, SandboxdHealth, Snapshot,
-};
+use observations::{observe, publish_capabilities, SandboxdHealth, Snapshot};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -126,46 +124,6 @@ async fn health_recovery_preserves_other_admission_conditions() {
     node.begin_shutdown().unwrap();
     health.update(&node, true).unwrap();
     assert!(!node.accepting_allocations());
-}
-
-/// A node whose Egress diversion stays unverifiable (SE-02) keeps
-/// reporting but accepts no allocation: its managed sandboxes could
-/// leave the node without adjudication. The first verifying report
-/// reopens admission.
-#[tokio::test]
-async fn an_unverifiable_egress_diversion_closes_admission_until_reverified() {
-    let node = authority::manager(Arc::new(Runtime::default()));
-    node.update_runtime_classes(vec!["runc".into()]).unwrap();
-    let mut fixture = authority::Fixture::new().await;
-    fixture.registration.runtime_classes = vec!["runc".into()];
-    fixture.cycle(&node).await.unwrap();
-    assert!(fixture.registration.accepting_allocations);
-    let mut health = EgressDiversionHealth::new(3, Duration::from_secs(30)).unwrap();
-    assert!(EgressDiversionHealth::new(0, Duration::from_secs(30)).is_err());
-    assert!(EgressDiversionHealth::new(3, Duration::ZERO).is_err());
-    tokio::time::pause();
-    health.update(&node, false).unwrap();
-    assert!(
-        node.accepting_allocations(),
-        "one failed poll is within the gate's count and duration"
-    );
-    tokio::time::advance(Duration::from_secs(30)).await;
-    health.update(&node, false).unwrap();
-    health.update(&node, false).unwrap();
-    tokio::time::resume();
-    for _ in 0..3 {
-        fixture.cycle(&node).await.unwrap();
-        assert!(!fixture.registration.accepting_allocations);
-        assert_eq!(
-            fixture.registration.admission_blockers,
-            [NodeAdmissionBlocker::EgressDiversionUnverified as i32]
-        );
-        assert!(!fixture.registration.reconciling);
-        assert_eq!(fixture.registration.runtime_classes, ["runc"]);
-    }
-    health.update(&node, true).unwrap();
-    fixture.cycle(&node).await.unwrap();
-    assert!(fixture.registration.accepting_allocations);
 }
 
 #[tokio::test]

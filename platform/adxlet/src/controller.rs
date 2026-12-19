@@ -2131,14 +2131,16 @@ impl Controller {
             // removal. A crash-pending restart keeps the entry's truth for
             // the local restart; every other teardown deletes the entry
             // and the next start-class directive re-creates it.
-            match egress {
-                EgressTeardown::RestartPending => {
-                    self.services
-                        .drop_egress_binding(&self.record.spec.id)
-                        .await;
-                }
-                EgressTeardown::Terminal => {
-                    self.services.drop_egress(&self.record.spec.id).await;
+            if self.record.spec.access.is_some() {
+                match egress {
+                    EgressTeardown::RestartPending => {
+                        self.services
+                            .drop_egress_binding(&self.record.spec.id)
+                            .await;
+                    }
+                    EgressTeardown::Terminal => {
+                        self.services.drop_egress(&self.record.spec.id).await;
+                    }
                 }
             }
             if let Some(control) = &self.services.runtime_control {

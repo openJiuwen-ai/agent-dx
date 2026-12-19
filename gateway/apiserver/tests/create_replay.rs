@@ -54,7 +54,7 @@ async fn inline_access_rejects_duplicate_exact_header_keys_at_http_boundary() {
 }
 
 #[tokio::test]
-async fn inline_access_is_rejected_on_plaintext_transport_without_submission() {
+async fn empty_access_is_rejected_and_valid_access_uses_existing_transport() {
     let fixture = Fixture::new().await;
     let headers = [
         (
@@ -65,7 +65,7 @@ async fn inline_access_is_rejected_on_plaintext_transport_without_submission() {
     ];
     for access in [
         json!({}),
-        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"secret"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-Test":"sample-value"}}]}}),
     ] {
         let body = json!({"image":"tools:1", "access":access});
         let response = http::request(
@@ -76,11 +76,16 @@ async fn inline_access_is_rejected_on_plaintext_transport_without_submission() {
             &body.to_string(),
         )
         .await;
-        assert_eq!(response.status().as_u16(), 409, "{:?}", response.body());
+        assert_eq!(
+            response.status().as_u16(),
+            if access == json!({}) { 400 } else { 200 },
+            "{:?}",
+            response.body()
+        );
         let error: Value = serde_json::from_slice(response.body()).unwrap();
-        assert!(!error.to_string().contains("secret"));
+        assert!(!error.to_string().contains("sample-value"));
     }
-    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

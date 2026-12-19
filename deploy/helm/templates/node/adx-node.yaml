@@ -80,11 +80,6 @@ spec:
           name: data
         - mountPath: /secrets
           name: credentials
-{{- if .Values.secrets.access_encryption_key }}
-        - mountPath: /access-key
-          name: access-key
-          readOnly: true
-{{- end }}
         - mountPath: /registry
           name: registry
       dnsPolicy: ClusterFirst
@@ -118,12 +113,6 @@ spec:
       - name: registry
         secret:
           defaultMode: 256
-{{- if .Values.secrets.access_encryption_key }}
-      - name: access-key
-        secret:
-          defaultMode: 288
-          secretName: {{ .Values.secrets.access_encryption_key | quote }}
-{{- end }}
   updateStrategy:
     type: {{ .Values.node.update_strategy }}
     {{- if eq .Values.node.update_strategy "RollingUpdate" }}

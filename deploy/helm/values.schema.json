@@ -122,10 +122,6 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9._-]+$"
         },
-        "access_encryption_key": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9._-]+$"
-        },
         "registry": {
           "type": "string"
         },

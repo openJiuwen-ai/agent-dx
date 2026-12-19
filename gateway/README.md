@@ -440,129 +440,11 @@ observation is unknown, never evidence of idleness. Session registration, startu
 
 ### Egress data plane
 
-Relay hosts the node's Egress data plane in both process forms, and the
-node control plane (adxlet) drives it through one node-local contract in
-both: [`egress_control.proto`](../platform/api/proto/egress_control.proto),
-served on a Unix-domain socket reachable by the service account only
-(mode 0600). Through it adxlet installs an Environment's static inline
-access configuration, registers unmanaged Environments, releases an
-Environment or runtime on teardown and restart, and reads the node-level
-diversion state and health (`GetDiversionState`). The data plane holds no
-Coordinator connection and keeps no policy, credential, grant or audit
-state of its own. It is attached to the Relay service with
-`node::RelayService::with_egress`.
-
-* Embedded (`proxy_mode: embedded`): a node process that starts Relay
-  in-process hands the data-plane keys of its `egress` configuration
-  section and the node's runtime-control listener to
-  `egress_host::EgressHost::embedded`, binds the host and attaches it to
-  the Relay service with `node::RelayService::with_egress`. The control
-  socket defaults to `egress-control.sock` next to the relay's
-  `route.sock`.
-* Standalone (`proxy_mode: standalone`): `adx-relay` reads the data-plane
-  configuration from its environment (`egress_host::EgressHost::standalone`)
-  and hosts the data plane next to Relay. A relay without
-  `ADX_EGRESS_ENDPOINT` relays only.
-
-The standalone form takes these settings from the `adx-relay` process:
-
-* `ADX_EGRESS_ENDPOINT`: listener address of the data plane's front door.
-  Together with `ADX_EGRESS_SANDBOX_CIDR`, its presence enables the data
-  plane. The address must be a wildcard address (`0.0.0.0:<port>`): the
-  node-level diversion delivers to the primary address of the sandbox
-  bridge, not to one address of the Node Pod.
-* `ADX_EGRESS_SANDBOX_CIDR`: IPv4 range sandboxd assigns sandbox addresses
-  from on the node. Required with `ADX_EGRESS_ENDPOINT`.
-* `ADX_EGRESS_CONTROL_SOCKET`: path of the control socket. It defaults to
-  `egress-control.sock` inside `ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR`.
-* `ADX_EGRESS_INTERNAL_ENDPOINTS`: comma-separated node-internal socket
-  addresses whose diverted connections are relayed without adjudication.
-  Write them as the sandbox dials them: the diversion is the first rule of
-  the node's address translation, so the data plane sees the destination
-  before any other translation of the node changes it.
-* `ADX_EGRESS_MAINTENANCE_INTERVAL_SECONDS`: interval between two
-  maintenance rounds of the node-level diversion; default 10.
-* `ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS`: upper bound of each request-head
-  read on a managed connection, both the first request and any later request
-  on a reused connection. A first request whose head has not arrived by then
-  is refused with `408 FIRST_PACKET_TIMEOUT`; an idle reused connection with
-  no partial head bytes is closed without a response. Default 10.
-* `ADX_EGRESS_DIVERSION_FAILURE_THRESHOLD`,
-  `ADX_EGRESS_DIVERSION_FAILURE_SECONDS`: consecutive maintenance rounds
-  that did not confirm the node-level diversion, and seconds of continued
-  failure, that close its health gate; defaults 3 and 30.
-
-#### Node-level diversion
-
-The data plane is the only way out of the node for sandbox TCP traffic. When
-it binds, the data plane puts one rule of the node's network configuration in
-place, with the `iptables` binary sandboxd also uses:
-
-```text
-nat PREROUTING, first position:  -j ADX-EGRESS-DIVERSION
-nat ADX-EGRESS-DIVERSION:        -s <sandbox_cidr> -p tcp -j REDIRECT --to-ports <front-door port>
-```
-
-The rule is node state, not sandbox state. It covers every sandbox on the
-node alike: a sandbox start installs nothing and a teardown removes nothing,
-and sandboxd is used unmodified. What a diverted connection may do is the
-data plane's decision. A managed connection is handled one plain HTTP/1.x
-request at a time and may stay open to carry more: every request, including
-each later request on a reused keep-alive connection, is adjudicated again
-against the installed rules and source registration rather than reusing an
-earlier decision or injected header value. A request must match one of the
-Environment's installed rules, the matching credential (when present) is
-injected into its configured header, and only that request is forwarded to
-the upstream over its own upstream connection. Response framing
-(`Content-Length`, chunked, `HEAD`/`204`/`304` without a body, or
-close-delimited) is honored; hop-by-hop response headers are stripped. The
-client connection stays reusable unless the client asked for
-`Connection: close`, the response is close-delimited, or the request is
-refused or fails. Diverted TLS connections (a ClientHello) are refused with
-`502 HTTPS_UNSUPPORTED`: HTTPS through the managed data plane is not
-supported. An unsupported `CONNECT`, protocol upgrade, request
-`Transfer-Encoding`, or malformed/unsupported response framing is
-fail-closed. A malformed non-HTTP request is refused with
-`501 PROTOCOL_UNIDENTIFIED`. A request that matches no rule, or a source
-registered as managed but with no installed configuration, is refused with
-`403 egress denied`; a source whose mapping changed away from the
-connection's managed environment is refused with
-`403 source_mapping_changed`. An unreachable upstream answers
-`502 upstream unreachable`. A connection from a source the data plane has no
-registration for is refused with `451 unmapped source` before its first
-byte. A source registered as unmanaged is relayed transparently
-to its original destination — no HTTP parsing, no credential injection;
-when the source is later registered as managed, its live transparent
-connections close. Connections to the node-internal endpoints are relayed
-without adjudication.
-
-* The rule is in place after the front door listens and before the control
-  socket accepts its first action. The node control plane asks the data
-  plane for the rule in place (`GetDiversionState`) before it registers
-  with the Coordinator, so no sandbox creation is accepted on a node whose
-  diversion is not confirmed.
-* While the data plane serves, every maintenance round re-asserts the rule
-  and then confirms it: a rule another party removed returns, and a rule
-  another party inserted before the jump is placed behind the jump again.
-  The confirmation ends in a verdict — `InPlace`, `Missing` (the rule is
-  gone) or `Unknown` (the check itself did not answer) — and consecutive
-  failures beyond `ADX_EGRESS_DIVERSION_FAILURE_THRESHOLD` within
-  `ADX_EGRESS_DIVERSION_FAILURE_SECONDS` close the health gate. The gate
-  state travels with `GetDiversionState` and closes node admission; the
-  first confirmed probe reopens it.
-* The rule is never removed. A data plane that is not running — a relay
-  process that is restarting — leaves the rule in place, and the sandbox
-  connections it redirects are refused instead of leaving the node directly.
-  A data plane that starts again finds the rule and keeps it, or replaces it
-  when the range or the port changed.
-* Only TCP is diverted. The process that hosts the data plane needs the
-  privilege to change the network configuration of the node.
-
-The host binds the front door, puts the node-level diversion in place and
-binds the control socket before Relay serves. An unusable setting — a
-non-wildcard endpoint, a front-door port another process holds, an `iptables`
-that refuses the rule — fails the hosting process at startup, and the
-process stops when either service stops.
+Relay hosts the transparent IPv4 TCP listener. sandboxd alone owns packet
+steering. Adxlet installs rules only for opted-in runsc environments over
+the private Unix control socket. HTTP/1.1 requests are checked individually;
+Execd's exact internal destination is relayed as a byte stream.
+See [deployment and policy semantics](../docs/testing/relay-process-modes.md#egress-数据面的托管).
 
 The source layout follows the process and responsibility boundary:
 
@@ -572,7 +454,7 @@ src/common/    CONNECT metadata and RouteInfo model
 src/node/      H2 admission, TCP relay, activity tracking/client
 src/ingress/      route store/watcher, resolver, H2 and backend HTTP pools,
                direct H2 L4 connector, HTTP/WebSocket and CONNECT serving
-egress/        Node-local Egress data plane (`adx-egress`): diversion, static
+egress/        Node-local Egress data plane (`adx-egress`): selective delivery, static
                adjudication, HTTP forward plane and control contract server
 src/egress_host.rs  Egress data plane hosted by the Relay service
 ```

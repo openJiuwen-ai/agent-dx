@@ -1060,9 +1060,8 @@ fn create_carries_inline_access_configuration_for_administrators() {
         Some("token-123")
     );
 
-    let managed_default_deny = create_spec(json!({"image":"image","access":{}}), &admin()).unwrap();
-    let access = managed_default_deny.access.expect("managed access");
-    assert!(access.inline_policy.is_none());
+    let empty = create_spec(json!({"image":"image","access":{}}), &admin()).unwrap_err();
+    assert_eq!(empty.code(), tonic::Code::InvalidArgument);
 
     let unmanaged = create_spec(json!({"image":"image"}), &caller()).unwrap();
     assert!(unmanaged.access.is_none());

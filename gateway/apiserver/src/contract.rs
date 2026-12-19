@@ -63,9 +63,7 @@ struct Create {
     #[serde(rename = "dataPlane")]
     data_plane: Value,
     tunnel: Tunnel,
-    /// Static inline egress access configuration. Presence opts the
-    /// environment into managed default-deny; an empty rules list stays
-    /// managed. Absence keeps the environment unmanaged.
+    /// Optional HTTP constraints over an existing network policy.
     access: Option<adx_core::access_control::EnvironmentAccessConfig>,
 }
 #[derive(Deserialize)]
@@ -1221,6 +1219,9 @@ pub fn create_spec_with_oversubscription(
     let access = r
         .access
         .map(|config| -> Result<pb::EnvironmentAccessConfig, Status> {
+            if config.rules().is_empty() {
+                return Err(invalid("access requires 1..=100 HTTP rules"));
+            }
             config
                 .validate()
                 .map_err(|error| invalid(&error.to_string()))?;

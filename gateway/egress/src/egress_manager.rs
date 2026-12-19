@@ -107,14 +107,20 @@ impl EgressManager {
             Ok(normalized) => normalized,
             Err(denial) => return Decision::Deny(denial),
         };
-        let state = self.state.lock().await;
-        let Some(entry) = state.entries.get(environment_id) else {
+        let config = self
+            .state
+            .lock()
+            .await
+            .entries
+            .get(environment_id)
+            .map(|entry| entry.config.clone());
+        let Some(config) = config else {
             return Decision::Deny(Denial::new(
                 adx_core::access_control::AccessErrorCode::PermissionDenied,
                 "environment is not access-managed",
             ));
         };
-        adjudicate(&entry.config, &normalized)
+        adjudicate(&config, &normalized)
     }
 }
 
@@ -166,7 +172,6 @@ mod tests {
             .install(&identity(), ip, config(vec![get_rule()]), &sources)
             .await
             .unwrap();
-        assert!(sources.resolve(ip).unwrap().managed);
         let request = EgressRequest {
             host: "example.test".into(),
             port: 80,
@@ -205,7 +210,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(sources.resolve(ip).unwrap().managed);
         let request = EgressRequest {
             host: "example.test".into(),
             port: 80,

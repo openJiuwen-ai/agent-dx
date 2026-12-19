@@ -153,7 +153,7 @@ opening it after the full Adxlet binding sync. See [route publication and local 
 The Adxlet service configuration may carry an `egress` section, which
 decides whether the node has an Egress data plane. With the embedded Relay
 the section holds the data plane settings themselves (`endpoint`,
-`sandbox_cidr`, `internal_endpoints`, ...). With `proxy_mode: standalone` it
+`internal_endpoints`, ...). With `proxy_mode: standalone` it
 holds only the node process's control socket (`control_socket`, omitted to
 default to `egress-control.sock` next to `proxy_socket`); the `relay`
 service takes the data plane settings from its `ADX_EGRESS_*` environment.
@@ -161,32 +161,9 @@ A node without the section cannot start or resume access-managed
 Environments. See
 [Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管).
 
-Inline access (`Environment.access`) is available only when the public API
-listener and internal control RPCs are encrypted. The API Server must not use
-`loopback_http`, `allow_http_credentials` or `internal_security: network`; the
-Coordinator and nodes use mTLS. A node advertises `ADX_INLINE_ACCESS=v1` when it
-has an Egress data plane and `tls.mode` is `mtls`; environments with an inline
-access configuration are scheduled only onto such nodes.
-
-Rules that set request headers carry credential values. They are sealed with
-AES-256-GCM before the Coordinator writes a control record or an Adxlet writes
-its local journal, and unsealed only inside the platform. Configure the same
-`access_encryption_key_file` on the Coordinator and on every Adxlet that can
-host access-managed environments. The file contains 32 raw bytes or 64
-hexadecimal characters (surrounding ASCII whitespace is ignored) and must not
-be all zero. Keep it readable only by the service. A configured file that
-cannot be read or parsed fails process startup. Without a key, creating an
-environment whose rules set request headers is rejected, and a process cannot
-recover persisted records that contain sealed header values.
-
-For rules that set request headers, the Egress data plane forwards the request
-only to an upstream listed in `verified_credential_upstreams` (embedded Relay:
-`egress.verified_credential_upstreams` in the Adxlet configuration; standalone
-Relay: `ADX_EGRESS_VERIFIED_CREDENTIAL_UPSTREAMS`). Each entry is an exact
-`host:port`; the default empty list rejects requests that carry configured
-headers. Listing an upstream declares that the platform can verify its identity
-and reaches it over an encrypted link that does not echo the configured
-credentials. See
+Only runsc nodes with sandboxd selective delivery and a live transparent
+listener advertise Access. Configure fixed /32 aliases for HTTP services;
+do not store secrets in request headers. See
 [Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管)
 and the [inline access API](../../../gateway/apiserver/docs/environment-lifecycle-api.md#inline-access).
 

@@ -371,6 +371,22 @@ impl Sandboxd {
             Err(e) => Err(unavailable(e)),
         }
     }
+    async fn replace_network(
+        &self,
+        runtime_id: &str,
+        network_policy: Option<proto::NetworkPolicy>,
+    ) -> Result<()> {
+        let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        self.client
+            .clone()
+            .set_network_policy(self.request(proto::SetNetworkPolicyRequest {
+                sandbox_id: id,
+                network_policy,
+            }))
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    }
     async fn execution_request(
         &self,
         spec: &EnvironmentSpec,
@@ -385,7 +401,17 @@ impl Sandboxd {
             .env
             .insert("ADX_CHECKPOINT_HANDOFF_FILE".into(), String::new());
         config.env.insert("ADX_ENV_FILE".into(), String::new());
-        if let Some(info) = self.capabilities(&spec.runtime_class).await? {
+        let capabilities = self.capabilities(&spec.runtime_class).await?;
+        if spec.access.is_some()
+            && !capabilities
+                .as_ref()
+                .is_some_and(|info| info.selective_egress_v1)
+        {
+            return Err(Error::Unavailable(
+                "sandboxd selective egress is unavailable".into(),
+            ));
+        }
+        if let Some(info) = capabilities {
             if info.supports_checkpoint_restore {
                 config.env.insert(
                     "ADX_CHECKPOINT_HANDOFF_FILE".into(),
@@ -1056,12 +1082,7 @@ pub(crate) fn build_start_request(
         ]),
         writable_layer_limit_bytes: disk_limit,
         extra_config: options.extra_config.clone(),
-        network_policy: optional_network_policy(
-            options.network.as_ref(),
-            &options.ports,
-            options.tunnel_http_port,
-            config,
-        )?,
+        network_policy: effective_network(spec, config)?,
         inject_entrypoint: if options.inherit_entrypoint {
             image_process_config.into()
         } else {
@@ -1166,6 +1187,153 @@ fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount>
         options,
         source: Some(source),
     })
+}
+
+/// Access changes delivery only. A node alias denotes the complete, fixed
+/// IPv4 endpoint of an HTTP service. Never turn a DNS observation into a
+/// permanent network grant or use a CIDR as a substitute for one address.
+fn effective_network(
+    spec: &EnvironmentSpec,
+    config: &Config,
+) -> Result<Option<proto::NetworkPolicy>> {
+    use adx_core::execution::{NetworkAction, TrafficMode, TrafficPolicy};
+    use proto::{NetworkDirection, NetworkPolicyAction, NetworkProtocol, TrafficDelivery};
+    let options = &spec.execution;
+    let Some(access) = &spec.access else {
+        return optional_network_policy(
+            options.network.as_ref(),
+            &options.ports,
+            options.tunnel_http_port,
+            config,
+        );
+    };
+    if spec.runtime_class != "runsc" || access.rules().is_empty() {
+        return Err(Error::Invalid(
+            "selective egress requires runsc and nonempty access rules".into(),
+        ));
+    }
+    access.validate()?;
+    let mut value = options.network.clone().unwrap_or_default();
+    if config.network_baseline.is_none() {
+        value.traffic.get_or_insert_with(|| TrafficPolicy {
+            ingress_default_action: NetworkAction::Allow,
+            egress_default_action: NetworkAction::Allow,
+            mode: TrafficMode::Stateful,
+            rules: vec![],
+        });
+    }
+    let mut policy =
+        environment_network_policy(&value, &options.ports, options.tunnel_http_port, config)?;
+    let traffic = policy
+        .traffic
+        .as_mut()
+        .filter(|t| t.mode == proto::TrafficPolicyMode::Stateful as i32)
+        .ok_or_else(|| {
+            Error::Invalid("selective egress requires stateful traffic policy".into())
+        })?;
+    let proxy = Some(TrafficDelivery::Proxy as i32);
+    let control = runtime_control_peer(config)?;
+    if let Some(peer) = &control {
+        // Only the platform-owned outbound control endpoint, not Execd ingress.
+        if let Some(rule) = traffic
+            .rules
+            .iter_mut()
+            .find(|r| r.priority == u32::MAX && r.peer.as_ref() == Some(peer))
+        {
+            rule.direction = NetworkDirection::Egress as i32;
+            rule.delivery = proxy;
+        }
+    }
+    for rule in access.rules() {
+        let target = &rule.r#match;
+        let ip =
+            crate::network_baseline::resolve_peer_alias(&config.network_peer_aliases, &target.host)
+                .filter(|net| net.prefix_len() == 32)
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "selective egress requires a fixed /32 network_peer_alias for {}",
+                        target.host
+                    ))
+                })?;
+        let port = u32::from(target.port);
+        let peer = proto::NetworkEndpoint {
+            cidr: ip.to_string(),
+            port_range: Some(proto::PortRange {
+                first: port,
+                last: port,
+            }),
+            ..Default::default()
+        };
+        if port == 53 || control.as_ref() == Some(&peer) {
+            return Err(Error::Invalid(
+                "access target conflicts with a platform endpoint".into(),
+            ));
+        }
+        let open = traffic.egress_default_action == NetworkPolicyAction::Allow as i32;
+        let mut marked = false;
+        for existing in &mut traffic.rules {
+            if existing.priority == u32::MAX
+                || existing.direction == NetworkDirection::Ingress as i32
+                || !matches!(
+                    existing.protocol(),
+                    NetworkProtocol::Tcp | NetworkProtocol::Any
+                )
+            {
+                continue;
+            }
+            let other = existing.peer.as_ref();
+            if other
+                .and_then(|p| p.port_range.as_ref())
+                .is_some_and(|range| port < range.first || port > range.last)
+            {
+                continue;
+            }
+            if other.is_some_and(|p| !p.domain.is_empty()) {
+                return Err(Error::Invalid(
+                    "dynamic domain ACL overlaps an access port; configure fixed aliases".into(),
+                ));
+            }
+            if existing.action != NetworkPolicyAction::Allow as i32 {
+                continue;
+            }
+            if other == Some(&peer)
+                && existing.direction == NetworkDirection::Egress as i32
+                && existing.protocol == NetworkProtocol::Tcp as i32
+                && existing.sandbox_port_range.is_none()
+            {
+                existing.delivery = proxy;
+                marked = true;
+            } else if !open
+                && other
+                    .and_then(|p| p.cidr.parse::<ipnet::Ipv4Net>().ok())
+                    .is_none_or(|net| net.contains(&ip.addr()))
+            {
+                return Err(Error::Invalid(
+                    "default DENY requires an exact egress TCP permit for the access endpoint"
+                        .into(),
+                ));
+            }
+        }
+        // Priority 1 cannot override a DENY (ties deny); delivery is ORed
+        // across matching permits. Never synthesize a permit under DENY.
+        if open && !marked {
+            traffic.rules.push(proto::TrafficRule {
+                action: NetworkPolicyAction::Allow as i32,
+                direction: NetworkDirection::Egress as i32,
+                protocol: NetworkProtocol::Tcp as i32,
+                peer: Some(peer),
+                priority: 1,
+                delivery: proxy,
+                ..Default::default()
+            });
+        }
+    }
+    if traffic.rules.len() > 256 {
+        return Err(Error::Invalid(
+            "selective egress exceeds the sandboxd traffic rule limit".into(),
+        ));
+    }
+    Ok(Some(policy))
 }
 
 fn optional_network_policy(
@@ -1297,6 +1465,7 @@ pub(crate) fn environment_network_policy(
                     }
                 }),
                 priority: rule.priority,
+                delivery: None,
             })
             .collect();
         // Control traffic and declared public ports remain reachable under a
@@ -1616,6 +1785,22 @@ impl RuntimeDriver for Sandboxd {
     async fn observe(&self, runtime_id: &str) -> Result<crate::RuntimeStatus> {
         Sandboxd::observe(self, runtime_id).await
     }
+    async fn selective_egress_ready(&self) -> bool {
+        self.capabilities("runsc")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.selective_egress_v1)
+    }
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        if spec.access.is_some() && !self.selective_egress_ready().await {
+            return Err(Error::Unavailable(
+                "sandboxd selective egress is unavailable".into(),
+            ));
+        }
+        self.replace_network(id, effective_network(spec, &self.config)?)
+            .await
+    }
     async fn set_network_policy(
         &self,
         runtime_id: &str,
@@ -1623,21 +1808,11 @@ impl RuntimeDriver for Sandboxd {
         ports: &[u16],
         tunnel_http_port: Option<u16>,
     ) -> Result<()> {
-        let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
-        self.client
-            .clone()
-            .set_network_policy(self.request(proto::SetNetworkPolicyRequest {
-                sandbox_id: id,
-                network_policy: optional_network_policy(
-                    policy,
-                    ports,
-                    tunnel_http_port,
-                    &self.config,
-                )?,
-            }))
-            .await
-            .map_err(unavailable)?;
-        Ok(())
+        self.replace_network(
+            runtime_id,
+            optional_network_policy(policy, ports, tunnel_http_port, &self.config)?,
+        )
+        .await
     }
     async fn start(
         &self,
@@ -1824,6 +1999,83 @@ fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn selective_delivery_preserves_network_defaults_and_control_direction() {
+        use adx_core::execution::{NetworkAction, NetworkPolicy, TrafficMode, TrafficPolicy};
+        let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"selective", "tenant_id":"tenant", "runtime_class":"runsc",
+            "image":"image", "priority":0,
+            "resources":{"cpu_millis":1000,"memory_bytes":1024,"disk_bytes":0},
+        }))
+        .unwrap();
+        let mut config = Config::default();
+        assert!(effective_network(&spec, &config).unwrap().is_none());
+        spec.access = Some(
+            serde_json::from_value(serde_json::json!({"inlinePolicy":{"rules":[
+                {"match":{"host":"model.test","method":"GET"}},
+                {"match":{"host":"model.test","method":"POST"}}
+            ]}}))
+            .unwrap(),
+        );
+        assert!(effective_network(&spec, &config).is_err());
+        config
+            .network_peer_aliases
+            .insert("model.test".into(), "192.0.2.9/32".parse().unwrap());
+        config.env.insert(
+            "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+            "http://10.88.0.1:19003".into(),
+        );
+        config
+            .env
+            .insert("ADX_RUNTIME_CONTROL_SECRET".into(), "test".into());
+        let original = effective_network(&spec, &config).unwrap().unwrap();
+        let traffic = original.traffic.as_ref().unwrap();
+        assert_eq!(
+            traffic.egress_default_action,
+            proto::NetworkPolicyAction::Allow as i32
+        );
+        let selected: Vec<_> = traffic
+            .rules
+            .iter()
+            .filter(|r| r.delivery == Some(proto::TrafficDelivery::Proxy as i32))
+            .collect();
+        assert_eq!(selected.len(), 2, "control + one distinct HTTP endpoint");
+        assert!(selected
+            .iter()
+            .all(|r| r.direction == proto::NetworkDirection::Egress as i32));
+        assert!(selected
+            .iter()
+            .any(|r| r.priority == 1 && r.peer.as_ref().unwrap().cidr == "192.0.2.9/32"));
+        assert!(selected
+            .iter()
+            .any(|r| r.priority == u32::MAX && r.peer.as_ref().unwrap().cidr == "10.88.0.1/32"));
+        assert!(spec.execution.network.is_none());
+        config.network_baseline = Some(crate::network_baseline::NetworkBaseline {
+            policy: NetworkPolicy {
+                traffic: Some(TrafficPolicy {
+                    ingress_default_action: NetworkAction::Deny,
+                    egress_default_action: NetworkAction::Deny,
+                    rules: vec![],
+                    mode: TrafficMode::Stateful,
+                }),
+                dns: None,
+            },
+            peer_aliases: Default::default(),
+        });
+        let restricted = effective_network(&spec, &config)
+            .unwrap()
+            .unwrap()
+            .traffic
+            .unwrap();
+        assert_eq!(
+            restricted.egress_default_action,
+            proto::NetworkPolicyAction::Deny as i32
+        );
+        assert!(restricted.rules.iter().all(|r| r.priority == u32::MAX));
+        spec.runtime_class = "runc".into();
+        assert!(effective_network(&spec, &config).is_err());
+    }
 
     #[test]
     fn field_four_is_the_environment_ip() {

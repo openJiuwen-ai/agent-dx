@@ -92,7 +92,7 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1"]}` (authenticated; no envelope); `inline-access-v1` is appended only when the public API listener and internal transport are encrypted |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1","inline-access-v1"]}` (authenticated; no envelope); node readiness is checked separately |
 | Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId`, `failover` and `access` | `{"environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested; access-managed Environments include `access` with the applied state |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
@@ -261,15 +261,14 @@ Public resume and authenticated Ingress demand call Coordinator EnsureRunning. I
 
 ## Inline access
 
-Create accepts an optional `access` object that makes the Environment
-access-managed for its entire lifetime. Omitting `access` leaves egress
-unmanaged. An empty object `{}` is managed default-deny: the Environment may
-start, but no outbound request is authorized. An explicit `inlinePolicy` carries
-1 through 100 rules:
+On runsc, `access` adds HTTP constraints to selected destinations without
+changing the underlying ACL. Omit it to preserve the original network path.
+An empty object is invalid. Provide 1 through 100 rules:
 
 ```json
 {
   "name": "build-agent",
+  "runtime": "runsc",
   "image": "example/builder:latest",
   "access": {
     "inlinePolicy": {
@@ -283,7 +282,7 @@ start, but no outbound request is authorized. An explicit `inlinePolicy` carries
             "pathExact": "/v1/reports"
           },
           "setRequestHeaders": {
-            "X-API-Key": "REPLACE_WITH_TOKEN"
+            "X-Report-Source": "build-agent"
           }
         }
       ]
@@ -304,16 +303,10 @@ Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
 `access: null` is invalid, and duplicate JSON object keys are rejected.
 
 Configuring `access` requires an administrator API key. Callers without that
-permission receive `PERMISSION_DENIED`. The feature is available only when the
-API Server public listener and internal transport are encrypted and every
-participating component supports `inline-access-v1`. A create carrying `access`
-fails with `FAILED_PRECONDITION` when the API Server uses `loopback_http`,
-`allow_http_credentials` or `internal_security: network`, when the Coordinator
-reports no `inline-access-v1` capability (including an older Coordinator
-returning `UNIMPLEMENTED`), when no registered node advertises
-`ADX_INLINE_ACCESS=v1`, or when the Coordinator has no
-`access_encryption_key_file` configured for rules carrying request-header
-values. The field is never silently dropped. The same `access` value is
+permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
+node must advertise `ADX_INLINE_ACCESS=v1`. This release requires a fixed /32
+network peer alias per selected host and a stateful network policy. Header
+values are ordinary configuration, not a secret store. The field is never silently dropped. The same `access` value is
 serialized on ordinary creates and snapshot creates; clients must pass it
 explicitly when they want it.
 
@@ -341,10 +334,9 @@ At request time the Egress data plane enforces the rules independently of the
 network ACL, which still applies first. Each HTTP/1.1 request on a managed
 client connection is parsed, re-checked against the current source mapping and
 rules, and forwarded only when its Host, port and resolved destination agree
-with the actual destination endpoint and, when it carries configured headers,
-the upstream is listed in the platform's verified credential upstreams. Header
-values are written only to the upstream request, with same-name headers
-replaced case-insensitively; they are never echoed to the guest, and no
+with the actual destination endpoint. Other HTTP Hosts on the same endpoint
+receive no injected headers. A method/path miss on a selected Host is denied.
+Same-name headers are replaced case-insensitively. No
 authorization or header value carries over to the next request on a reused
 connection. Any parse, verification or header-setting failure rejects the whole
 request with `403 egress denied` without connecting to the upstream and closes

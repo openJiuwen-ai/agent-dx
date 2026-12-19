@@ -262,8 +262,7 @@ paths:
         "200":
           description: >-
             Authenticated capability document without an envelope.
-            inline-access-v1 is present only when the public API listener and
-            internal transport are encrypted.
+            inline-access-v1 indicates API support. Node readiness is checked separately.
           content:
             application/json:
               schema:
@@ -1307,14 +1306,11 @@ components:
         access:
           $ref: "#/components/schemas/EnvironmentAccessConfig"
           description: >-
-            Inline egress access configuration. Presence makes the Environment
-            access-managed for its entire lifetime with default-deny egress:
-            only HTTP/1.1 requests matching a listed rule are forwarded, and a
-            rule may set request headers before forwarding. An empty object
-            stays managed and denies all egress. Omission keeps the Environment
-            unmanaged with unrestricted egress. Rules and header values follow
-            the Environment through checkpoint, pause/resume and restore and
-            cannot change while the Environment exists. Configuring rules
+            Optional selective HTTP/1.1 constraints for runsc. Access never
+            grants network permission. Only selected hosts and ports are
+            managed. Omission preserves the existing ACL. Empty objects are
+            invalid. Rules and non-secret headers persist on pause/resume
+            and cannot change while the Environment exists. Configuring rules
             requires inline authorization permission. Snapshot creation and
             clones do not inherit source access; a new Environment must pass
             access explicitly.
@@ -1828,12 +1824,10 @@ components:
     EnvironmentAccessConfig:
       type: object
       additionalProperties: false
+      required: [inlinePolicy]
       description: >-
-        Inline access configuration for one Environment. The empty object
-        stays access-managed with default-deny egress. An explicit
-        inlinePolicy must carry 1 through 100 rules. Unknown fields are
-        rejected. Rules that can match the same request must set the same
-        request headers.
+        Selective HTTP rules for fixed node aliases. Rules matching the same
+        request must set the same non-secret request headers.
       properties:
         inlinePolicy: {$ref: "#/components/schemas/InlinePolicy"}
       examples:
@@ -1847,7 +1841,6 @@ components:
                   pathExact: /v1/reports
                 setRequestHeaders:
                   X-Report-Source: build-agent
-                  X-API-Key: REPLACE_WITH_TOKEN
     InlinePolicy:
       type: object
       additionalProperties: false
@@ -1888,7 +1881,6 @@ components:
             pathExact: /v1/reports
           setRequestHeaders:
             X-Report-Source: build-agent
-            X-API-Key: REPLACE_WITH_TOKEN
     EgressMatch:
       type: object
       additionalProperties: false

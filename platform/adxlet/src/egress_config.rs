@@ -10,9 +10,8 @@
 //!   from its environment, so the section carries only the control socket
 //!   ([`EgressSection::standalone`]).
 //!
-//! The node process learns the node-level diversion in place (the sandbox
-//! address range and the front-door port) from the data plane over the
-//! control contract at startup; it carries no address of its own.
+//! Relay reports the listener port over the control socket. Configure
+//! the same selective_egress_port on sandboxd, which owns diversion.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -117,8 +116,6 @@ mod tests {
     fn embedded_section() -> serde_json::Value {
         serde_json::json!({
             "endpoint": "0.0.0.0:19004",
-            "sandbox_cidr": "10.233.16.0/20",
-            "maintenance_interval_seconds": 30,
             "internal_endpoints": ["10.0.0.9:9000"]
         })
     }
@@ -132,9 +129,7 @@ mod tests {
             .data_plane()
             .expect("this process hosts the data plane");
         assert_eq!(data_plane.endpoint, "0.0.0.0:19004");
-        assert_eq!(data_plane.sandbox_cidr, "10.233.16.0/20");
         assert_eq!(data_plane.control_socket, "/run/adx/egress-control.sock");
-        assert_eq!(data_plane.maintenance_interval_seconds, 30);
         assert_eq!(
             data_plane.internal_endpoints,
             vec!["10.0.0.1:9000", "10.0.0.9:9000"]
@@ -165,17 +160,6 @@ mod tests {
             egress.control_socket(),
             Path::new("/srv/relay/egress-control.sock")
         );
-    }
-
-    #[test]
-    fn the_embedded_form_needs_the_sandbox_range_of_the_diversion() {
-        let mut json = embedded_section();
-        json.as_object_mut().unwrap().remove("sandbox_cidr");
-        let error = section(json)
-            .embedded(Path::new(ROUTE), Vec::new())
-            .err()
-            .unwrap();
-        assert!(error.contains("sandbox_cidr"), "{error}");
     }
 
     #[test]

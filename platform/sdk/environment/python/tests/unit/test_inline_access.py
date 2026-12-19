@@ -79,9 +79,11 @@ class InlineAccessSerializationTests(unittest.TestCase):
         self.assertEqual(adx_environment.__all__.count("Rule"), 1)
         self.assertIn("inline-access-v1", adx_environment.SDK_CAPABILITIES)
 
-    def test_empty_access_is_managed_default_deny_and_rules_omit_empty_options(self):
-        self.assertEqual(Access().to_dict(), {})
-        self.assertEqual(Access(rules=[]).to_dict(), {})
+    def test_empty_access_is_invalid_and_rules_omit_empty_options(self):
+        with self.assertRaises(ValueError):
+            Access()
+        with self.assertRaises(ValueError):
+            Access(rules=[])
         rule = Rule.http("docs.example.test", path_exact="/guide")
         self.assertEqual(
             rule.to_dict(),
@@ -111,14 +113,9 @@ class InlineAccessSerializationTests(unittest.TestCase):
                 pass
             snapshot_body = _FakeClient.created[-1]
 
-            with Environment(image="python:3.12-slim", detached=True, access=Access()):
-                pass
-            managed_empty = _FakeClient.created[-1]
-
         self.assertEqual(image_body["access"], access.to_dict())
         self.assertEqual(snapshot_body["access"], access.to_dict())
-        self.assertEqual(managed_empty["access"], {})
-        self.assertEqual(_FakeClient.capability_checks, 3)
+        self.assertEqual(_FakeClient.capability_checks, 2)
 
     def test_validation_rejects_bad_rules_without_echoing_header_values(self):
         secret = "top-secret-value"
@@ -201,7 +198,7 @@ class InlineAccessSerializationTests(unittest.TestCase):
             with self.assertRaises(EnvironmentError) as raised:
                 Environment(
                     image="python:3.12-slim",
-                    access=Access(),
+                    access=Access(rules=[Rule.http("api.example.test")]),
                     connection=ConnectionConfig(server_address="inline.adx.test:7443", token="token"),
                 )
         self.assertEqual(raised.exception.code, "UNSUPPORTED")

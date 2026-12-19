@@ -587,9 +587,9 @@ See the [create contract](../../../api/http/environment-create.md).
 ## Inline egress access
 
 `Access` and `Rule` configure static egress rules for one Environment at creation
-time. Omit `access` to keep egress unmanaged. `Access()` (no rules) keeps the
-Environment access-managed with default-deny egress. Explicit rules match
-plain HTTP requests and may set request headers before forwarding:
+time. Omit `access` to keep the existing ACL. Empty Access is invalid. Only
+the selected HTTP endpoints are constrained; the network must already permit
+them. Use non-secret headers and runsc on nodes with fixed /32 aliases:
 
 ```python
 from adx_environment import Access, Environment, Rule
@@ -599,10 +599,10 @@ access = Access(rules=[
         "reports.example.test",
         method="POST",
         path_exact="/v1/reports",
-        set_request_headers={"X-API-Key": "REPLACE_WITH_TOKEN"},
+        set_request_headers={"X-Report-Source": "build-agent"},
     ),
 ])
-environment = Environment(image="example/builder:latest", access=access)
+environment = Environment(image="example/builder:latest", runtime="runsc", access=access)
 clone = Environment.create(snapshot_id, name="worker-2", access=access)
 ```
 

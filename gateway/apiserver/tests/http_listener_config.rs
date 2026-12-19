@@ -25,22 +25,6 @@ fn explicit_http_supports_separate_ingress_hosts_without_certificates() {
 }
 
 #[test]
-fn inline_access_requires_encrypted_public_and_internal_transport() {
-    let secure = config(json!({"internal_security":"mtls","server_name":"apiserver"}));
-    assert!(secure.inline_access_transport_encrypted());
-    assert!(!config(json!({"internal_security":"network"})).inline_access_transport_encrypted());
-    assert!(!config(json!({
-        "internal_security":"mtls", "server_name":"apiserver", "allow_http_credentials":true
-    }))
-    .inline_access_transport_encrypted());
-    assert!(!config(json!({
-        "internal_security":"mtls", "server_name":"apiserver",
-        "loopback_http":true, "listen":"127.0.0.1:8080"
-    }))
-    .inline_access_transport_encrypted());
-}
-
-#[test]
 fn loopback_listener_requires_loopback_address() {
     assert!(config(json!({"loopback_http":true})).validate().is_err());
 }

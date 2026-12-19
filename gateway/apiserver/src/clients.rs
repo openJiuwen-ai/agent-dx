@@ -416,11 +416,6 @@ impl Clients {
     /// would ignore the field or schedule it onto an old node. Unimplemented
     /// means the peer predates the capability query.
     async fn require_inline_access(&self, budget: Duration) -> Result<(), Status> {
-        if !self.config.inline_access_transport_encrypted() {
-            return Err(Status::failed_precondition(
-                "inline access requires encrypted API and internal transport",
-            ));
-        }
         let response = self
             .with_primary_retry(budget, false, |timeout| async move {
                 let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(

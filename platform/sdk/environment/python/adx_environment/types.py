@@ -1183,9 +1183,8 @@ class Rule:
 class Access:
     """Inline egress access configuration for one Environment.
 
-    ``Access()`` (no rules) stays access-managed with default-deny egress and
-    serializes as ``{}``. Pass ``Access(rules=[...])`` to allow matching HTTP
-    requests and optionally set request headers before forwarding.
+    Configure exact HTTP targets with Access(rules=[...]). Other targets
+    retain their network policy. Set only non-secret request headers.
     """
 
     rules: Sequence[Rule] = field(default_factory=tuple, repr=False)
@@ -1197,7 +1196,7 @@ class Access:
         rules = tuple(raw)
         if not all(isinstance(rule, Rule) for rule in rules):
             raise TypeError("rules must contain only Rule objects")
-        if len(rules) > _MAX_ACCESS_RULES:
+        if not rules or len(rules) > _MAX_ACCESS_RULES:
             raise ValueError("inlinePolicy must carry 1..=100 rules")
         for index, left in enumerate(rules):
             for right in rules[index + 1 :]:
@@ -1211,6 +1210,4 @@ class Access:
         return f"Access(rules={list(self.rules)!r})"
 
     def to_dict(self) -> Dict[str, Any]:
-        if not self.rules:
-            return {}
         return {"inlinePolicy": {"rules": [rule.to_dict() for rule in self.rules]}}

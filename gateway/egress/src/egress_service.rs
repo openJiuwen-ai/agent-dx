@@ -1,12 +1,5 @@
-//! Assembly and service loop of the Egress data plane.
-//!
-//! [`EgressService::bind`] validates the configuration, binds the front-door
-//! listener and the control socket, installs the node-level diversion
-//! ([`crate::egress_diversion`]) before the control socket accepts any
-//! action, and assembles the execution face and the forward plane.
-//! [`EgressService::serve`] runs the control server, the periodic
-//! re-assertion of the diversion and the front door until shutdown. The
-//! diversion outlives the service: nothing removes it at shutdown.
+//! Relay accepts selected connections on a transparent socket.
+//! Only sandboxd owns TC, TPROXY and policy routing.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -14,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use adx_core::access_control::is_exact_domain;
 use adx_core::{Error, Result};
 use serde::Deserialize;
 use tokio::net::{TcpListener, UnixListener};
@@ -22,29 +14,12 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::egress_control::{bind_control, serve_control_until, EgressControlService};
-use crate::egress_diversion::{
-    DiversionBackend, DiversionHealth, DiversionRule, IptablesDiversion, NodeDiversion,
-};
 use crate::egress_manager::EgressManager;
 use crate::egress_proxy::{EgressProxy, OriginalDst, SocketOriginalDst};
 use crate::egress_source::{SourceRegistry, SourceResolver};
 
-fn default_maintenance_interval_seconds() -> u64 {
-    10
-}
-
 fn default_head_read_timeout_seconds() -> u64 {
     10
-}
-
-/// Default consecutive-failure count that closes the diversion health gate.
-fn default_diversion_failure_threshold() -> u32 {
-    3
-}
-
-/// Default duration, in seconds, that closes the diversion health gate.
-fn default_diversion_failure_seconds() -> u64 {
-    30
 }
 
 /// Configuration of one node's Egress data plane.
@@ -54,53 +29,32 @@ pub struct EgressServiceConfig {
     /// Wildcard listener address of the Egress front door: sandbox outbound
     /// traffic is diverted towards it.
     pub endpoint: String,
-    /// IPv4 CIDR of the node's sandbox address range.
-    pub sandbox_cidr: String,
     /// Node-local control socket of the `egress_control` contract.
     #[serde(default)]
     pub control_socket: String,
-    /// Seconds between re-assertions of the node-level diversion.
-    #[serde(default = "default_maintenance_interval_seconds")]
-    pub maintenance_interval_seconds: u64,
     /// Upper bound, in seconds, of the managed first-packet wait.
     #[serde(default = "default_head_read_timeout_seconds")]
     pub head_read_timeout_seconds: u64,
-    /// Consecutive maintenance failures that close the diversion health gate.
-    #[serde(default = "default_diversion_failure_threshold")]
-    pub diversion_failure_threshold: u32,
-    /// Duration, in seconds, of maintenance failures that close the health gate.
-    #[serde(default = "default_diversion_failure_seconds")]
-    pub diversion_failure_seconds: u64,
     /// Node-internal endpoints exempt from egress adjudication: diverted
     /// connections to them are relayed verbatim.
     #[serde(default)]
     pub internal_endpoints: Vec<String>,
-    /// Exact `host:port` upstreams the platform confirms can verify request
-    /// identity over an encrypted link and do not echo configured header
-    /// values to the caller. Rules that set request headers fail closed for
-    /// any upstream not listed here.
-    #[serde(default)]
-    pub verified_credential_upstreams: Vec<String>,
 }
 
 fn unavailable(what: &str, error: std::io::Error) -> Error {
     Error::Unavailable(format!("egress {what}: {error}"))
 }
 
-/// The front door must name the wildcard address: `REDIRECT` delivers a
-/// connection to the address of the interface it comes in through.
 fn front_door(endpoint: &str) -> Result<SocketAddr> {
     let address: SocketAddr = endpoint.parse().map_err(|_| {
         Error::Invalid(format!(
             "egress endpoint {endpoint} is not a socket address"
         ))
     })?;
-    if !address.ip().is_unspecified() {
-        return Err(Error::Invalid(format!(
-            "egress endpoint {endpoint} must be the wildcard address: \
-             the diversion rule delivers sandbox connections to the address \
-             of the interface they come in through"
-        )));
+    if !address.is_ipv4() || !address.ip().is_unspecified() {
+        return Err(Error::Invalid(
+            "egress requires a wildcard IPv4 listener".into(),
+        ));
     }
     Ok(address)
 }
@@ -120,34 +74,24 @@ fn internal_endpoints(entries: &[String]) -> Result<Vec<SocketAddr>> {
     Ok(internal)
 }
 
-fn verified_credential_upstreams(entries: &[String]) -> Result<Vec<(String, u16)>> {
-    let mut verified: Vec<(String, u16)> = Vec::new();
-    for entry in entries {
-        let (host, port) = entry.split_once(':').ok_or_else(|| {
-            Error::Invalid(format!(
-                "egress verified_credential_upstreams entry must be host:port: {entry}"
-            ))
-        })?;
-        if host.contains(':') || !is_exact_domain(host) {
-            return Err(Error::Invalid(format!(
-                "egress verified_credential_upstreams host must be an exact domain: {entry}"
-            )));
-        }
-        let port = port
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port > 0)
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "egress verified_credential_upstreams port must be 1..65535: {entry}"
-                ))
-            })?;
-        let upstream = (host.to_ascii_lowercase(), port);
-        if !verified.contains(&upstream) {
-            verified.push(upstream);
-        }
-    }
-    Ok(verified)
+#[cfg(target_os = "linux")]
+fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_ip_transparent_v4(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listener(_: SocketAddr) -> std::io::Result<TcpListener> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "selective egress requires Linux TPROXY",
+    ))
 }
 
 /// The assembled Egress data plane of one node, ready to serve.
@@ -156,71 +100,34 @@ pub struct EgressService {
     listener: TcpListener,
     control: UnixListener,
     control_service: EgressControlService,
-    diversion: Arc<NodeDiversion>,
     proxy: EgressProxy,
 }
 
 impl EgressService {
-    /// Assemble and bind the data plane, programming the node-level
-    /// diversion with the node's `iptables`.
     pub async fn bind(config: EgressServiceConfig) -> Result<Self> {
-        Self::bind_with(config, Arc::new(IptablesDiversion::default())).await
-    }
-
-    /// Assemble and bind the data plane through `backend`.
-    pub async fn bind_with(
-        config: EgressServiceConfig,
-        backend: Arc<dyn DiversionBackend>,
-    ) -> Result<Self> {
-        if config.maintenance_interval_seconds == 0 {
-            return Err(Error::Invalid(
-                "egress maintenance_interval_seconds must be positive".into(),
-            ));
-        }
         if config.head_read_timeout_seconds == 0 {
             return Err(Error::Invalid(
                 "egress head_read_timeout_seconds must be positive".into(),
             ));
         }
-        if config.diversion_failure_threshold == 0 || config.diversion_failure_seconds == 0 {
-            return Err(Error::Invalid(
-                "egress diversion_failure_threshold and diversion_failure_seconds must be positive"
-                    .into(),
-            ));
-        }
         if config.control_socket.trim().is_empty() {
             return Err(Error::Invalid("egress control_socket is required".into()));
         }
-        front_door(&config.endpoint)?;
-        let range = DiversionRule::new(&config.sandbox_cidr, 0)?;
+        let endpoint = front_door(&config.endpoint)?;
+        let listener = listener(endpoint).map_err(|e| unavailable("IP_TRANSPARENT listener", e))?;
+        Self::from_listener(config, listener).await
+    }
+
+    /// Assemble the control plane around a pre-bound listener.
+    pub async fn from_listener(config: EgressServiceConfig, listener: TcpListener) -> Result<Self> {
         let internal = internal_endpoints(&config.internal_endpoints)?;
-        let verified = verified_credential_upstreams(&config.verified_credential_upstreams)?;
-        let listener = TcpListener::bind(&config.endpoint)
-            .await
-            .map_err(|error| unavailable("endpoint", error))?;
         let port = listener
             .local_addr()
             .map_err(|error| unavailable("endpoint", error))?
             .port();
         let execution = Arc::new(EgressManager::new());
         let sources = Arc::new(SourceRegistry::new());
-        let health = Arc::new(DiversionHealth::new(
-            config.diversion_failure_threshold,
-            Duration::from_secs(config.diversion_failure_seconds),
-        )?);
-        let diversion =
-            Arc::new(NodeDiversion::install(backend, range.with_port(port), health).await?);
-        adx_observability::info!(
-            sandbox_cidr = %diversion.rule().sandbox_cidr(),
-            port,
-            "egress node diversion in place"
-        );
-        let control_service = EgressControlService::new(
-            execution.clone(),
-            sources.clone(),
-            diversion.rule(),
-            diversion.health().clone(),
-        );
+        let control_service = EgressControlService::new(execution.clone(), sources.clone(), port);
         let control = bind_control(&config.control_socket)
             .await
             .map_err(|error| unavailable("control socket", error))?;
@@ -228,14 +135,13 @@ impl EgressService {
         let original_dst: Arc<dyn OriginalDst> = Arc::new(SocketOriginalDst);
         let proxy = EgressProxy::new(execution, resolver, original_dst)
             .with_internal_endpoints(internal)
-            .with_verified_credential_upstreams(verified)
             .with_head_read_timeout(Duration::from_secs(config.head_read_timeout_seconds));
         Ok(Self {
             config,
             listener,
             control,
             control_service,
-            diversion,
+
             proxy,
         })
     }
@@ -244,11 +150,6 @@ impl EgressService {
     /// ephemeral port).
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
-    }
-
-    /// The node-level diversion in place.
-    pub fn diversion(&self) -> DiversionRule {
-        self.diversion.rule()
     }
 
     /// The bound control socket.
@@ -264,7 +165,7 @@ impl EgressService {
             listener,
             control,
             control_service,
-            diversion,
+
             proxy,
         } = self;
         let (stop, stopped) = watch::channel(false);
@@ -278,8 +179,7 @@ impl EgressService {
             .map_err(|error| unavailable("control server", error))
         });
         let mut services = JoinSet::new();
-        let period = Duration::from_secs(config.maintenance_interval_seconds);
-        let maintenance = tokio::spawn(async move { diversion.maintain(period).await });
+
         services.spawn(async move { proxy.serve(listener).await });
         adx_observability::info!(
             control_socket = %control_path.display(),
@@ -300,7 +200,7 @@ impl EgressService {
             },
         };
         drop(services);
-        maintenance.abort();
+
         if outcome.is_err() {
             control.abort();
             return outcome;
@@ -316,144 +216,37 @@ impl EgressService {
 mod tests {
     use super::*;
 
-    const RANGE: &str = "10.233.16.0/20";
-
     fn config(directory: &Path) -> EgressServiceConfig {
         EgressServiceConfig {
             endpoint: "0.0.0.0:0".into(),
-            sandbox_cidr: RANGE.into(),
             control_socket: directory
                 .join("egress-control.sock")
                 .to_string_lossy()
                 .into_owned(),
-            maintenance_interval_seconds: 10,
             head_read_timeout_seconds: 10,
-            diversion_failure_threshold: 3,
-            diversion_failure_seconds: 30,
             internal_endpoints: Vec::new(),
-            verified_credential_upstreams: Vec::new(),
         }
     }
 
-    #[derive(Default)]
-    struct CountingBackend(std::sync::atomic::AtomicUsize);
-
-    #[async_trait::async_trait]
-    impl DiversionBackend for CountingBackend {
-        async fn installed(&self, _rule: &DiversionRule) -> Result<bool> {
-            Ok(false)
-        }
-
-        async fn ensure(&self, _rule: &DiversionRule) -> Result<()> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
-    struct BrokenBackend;
-
-    #[async_trait::async_trait]
-    impl DiversionBackend for BrokenBackend {
-        async fn installed(&self, _rule: &DiversionRule) -> Result<bool> {
-            Ok(false)
-        }
-
-        async fn ensure(&self, _rule: &DiversionRule) -> Result<()> {
-            Err(Error::Unavailable("iptables is not installed".into()))
-        }
+    async fn test_service(dir: &Path) -> Result<EgressService> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        EgressService::from_listener(config(dir), listener).await
     }
 
     #[test]
-    fn configuration_rejects_unknown_fields_and_parses_defaults() {
-        let parsed: std::result::Result<EgressServiceConfig, _> = serde_json::from_str(
-            r#"{"endpoint":"0.0.0.0:18080","sandbox_cidr":"10.233.16.0/20","control_socket":"/run/adx/egress-control.sock"}"#,
-        );
-        let value = parsed.unwrap();
-        assert_eq!(value.maintenance_interval_seconds, 10);
-        assert_eq!(value.head_read_timeout_seconds, 10);
-        assert!(value.internal_endpoints.is_empty());
-        assert!(value.verified_credential_upstreams.is_empty());
-        assert_eq!(
-            verified_credential_upstreams(&[
-                "Reports.Example.Test:443".into(),
-                "reports.example.test:443".into(),
-            ])
-            .unwrap(),
-            vec![("reports.example.test".to_string(), 443)]
-        );
-        for bad in [
-            "reports.example.test",
-            "reports.example.test:0",
-            "reports.example.test:http",
-            "127.0.0.1:443",
-            "*.example.test:443",
-            "bad_host.example.test:443",
-        ] {
-            assert!(
-                verified_credential_upstreams(&[bad.into()]).is_err(),
-                "{bad} should be rejected"
-            );
-        }
-        for unknown in [
-            r#"{"endpoint":"0.0.0.0:18080","sandbox_cidr":"10.233.16.0/20","control_socket":"/x","redirect":"x"}"#,
-            r#"{"endpoint":"0.0.0.0:18080","sandbox_cidr":"10.233.16.0/20","control_socket":"/x","tls":null}"#,
-        ] {
-            assert!(serde_json::from_str::<EgressServiceConfig>(unknown).is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn bind_rejects_bad_settings() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut broken = config(directory.path());
-        broken.maintenance_interval_seconds = 0;
-        assert!(
-            EgressService::bind_with(broken, Arc::new(CountingBackend::default()))
-                .await
-                .is_err()
-        );
-        let mut broken = config(directory.path());
-        broken.endpoint = "127.0.0.1:0".into();
-        assert!(
-            EgressService::bind_with(broken, Arc::new(CountingBackend::default()))
-                .await
-                .is_err()
-        );
-        let mut broken = config(directory.path());
-        broken.internal_endpoints = vec!["not-an-address".into()];
-        assert!(
-            EgressService::bind_with(broken, Arc::new(CountingBackend::default()))
-                .await
-                .is_err()
-        );
-        let mut broken = config(directory.path());
-        broken.sandbox_cidr = "not-a-cidr".into();
-        assert!(
-            EgressService::bind_with(broken, Arc::new(CountingBackend::default()))
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn bind_fails_when_the_diversion_cannot_be_installed() {
-        let directory = tempfile::tempdir().unwrap();
-        let error = EgressService::bind_with(config(directory.path()), Arc::new(BrokenBackend))
-            .await
-            .err()
-            .unwrap();
-        assert!(matches!(error, Error::Unavailable(_)));
-        assert!(!directory.path().join("egress-control.sock").exists());
+    fn reject_obsolete_redirect_config_and_non_ipv4_listeners() {
+        assert!(serde_json::from_str::<EgressServiceConfig>(
+            r#"{"endpoint":"0.0.0.0:1234","sandbox_cidr":"10.0.0.0/8"}"#
+        )
+        .is_err());
+        assert!(front_door("127.0.0.1:1234").is_err());
+        assert!(front_door("[::]:1234").is_err());
     }
 
     #[tokio::test]
     async fn serve_runs_and_shuts_down_cleanly() {
         let directory = tempfile::tempdir().unwrap();
-        let backend = Arc::new(CountingBackend::default());
-        let service = EgressService::bind_with(config(directory.path()), backend.clone())
-            .await
-            .unwrap();
-        assert_eq!(service.diversion().sandbox_cidr(), RANGE);
+        let service = test_service(directory.path()).await.unwrap();
         let endpoint = service.local_addr().unwrap();
         assert_eq!(
             service.control_socket(),
@@ -480,27 +273,14 @@ mod tests {
     #[tokio::test]
     async fn an_active_control_socket_is_never_unlinked() {
         let directory = tempfile::tempdir().unwrap();
-        let first = EgressService::bind_with(
-            config(directory.path()),
-            Arc::new(CountingBackend::default()),
-        )
-        .await
-        .unwrap();
+        let first = test_service(directory.path()).await.unwrap();
         let socket = first.control_socket().to_path_buf();
-        let busy = EgressService::bind_with(
-            config(directory.path()),
-            Arc::new(CountingBackend::default()),
-        )
-        .await;
+        let busy = test_service(directory.path()).await;
         assert!(busy.is_err());
         assert!(tokio::net::UnixStream::connect(&socket).await.is_ok());
         drop(first);
         // Once the socket is stale, a fresh service binds it cleanly.
-        let second = EgressService::bind_with(
-            config(directory.path()),
-            Arc::new(CountingBackend::default()),
-        )
-        .await;
+        let second = test_service(directory.path()).await;
         assert!(second.is_ok());
     }
 }
