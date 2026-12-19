@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import time
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 LOGGER = logging.getLogger(__name__)
 
@@ -89,10 +90,20 @@ def remove_test_files(root, records):
         (root / item["name"]).unlink()
 
 
-def api(url, method="GET", data=None):
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def api(url, method="GET", data=None, *, tls=None):
+    handlers = [ProxyHandler({}), NoRedirect()]
+    if tls:
+        context = ssl.create_default_context(cafile=tls["cafile"])
+        context.load_cert_chain(tls["certfile"], tls["keyfile"])
+        handlers.append(HTTPSHandler(context=context))
     request = Request(url, method=method, data=None if data is None else json.dumps(data).encode(),
                       headers={"Content-Type": "application/json"})
-    with build_opener(ProxyHandler({})).open(request, timeout=35) as response:
+    with build_opener(*handlers).open(request, timeout=35) as response:
         return response.status, json.load(response)
 
 
@@ -223,7 +234,7 @@ def outlet_identity(root, args):
 
 def confirm_absent(url, args):
     try:
-        api(url)
+        api(url, tls=args.get("api_tls"))
     except HTTPError as error:
         if error.code != 404 or json.load(error).get("error") != "not_found":
             raise
@@ -251,11 +262,11 @@ def confirm_absent(url, args):
         time.sleep(0.25)
 
 
-def delete_workspace(url, epoch, *, legacy_owner=None):
+def delete_workspace(url, epoch, *, tls, legacy_owner=None):
     if type(epoch) is not int or epoch <= 0:
         raise ValueError("workspace deletion requires a positive epoch")
     query = urlencode({"epoch": epoch})
-    status, deletion = api(f"{url}?{query}", "DELETE")
+    status, deletion = api(f"{url}?{query}", "DELETE", tls=tls)
     if legacy_owner is not None and status == 200 and deletion == {"owner": legacy_owner}:
         return deletion
     if deletion.get("deleted") is not True:
@@ -300,6 +311,7 @@ def empty_directory_probe(root, file):
 
 
 def run(action, args):
+    tls = args.get("api_tls")
     api_root = f"{args['api'].rstrip('/')}/"
     owner = args["owner"]
     if not re.fullmatch(r"afstest-[0-9a-f]{20}", owner):
@@ -311,7 +323,7 @@ def run(action, args):
             candidate = args["candidate"]
             confirm_candidate(candidate, result["services"])
             result["candidate_manifest_sha256"] = candidate["manifest_sha256"]
-        _, health = api(urljoin(api_root, "healthz"))
+        _, health = api(urljoin(api_root, "healthz"), tls=tls)
         if not health.get("node_id") or health.get("status") != "ok":
             raise ValueError(f"node API is not healthy: {health}")
         executable("pgrep")
@@ -331,11 +343,11 @@ def run(action, args):
         return confirm_absent(url, args)
     created = None
     if action == "create":
-        status, record = api(urljoin(api_root, "v1/workspaces"), "POST", {"owner": owner})
+        status, record = api(urljoin(api_root, "v1/workspaces"), "POST", {"owner": owner}, tls=tls)
         if status != 201 or record.get("created") is not True:
             raise ValueError("fresh test workspace was not created")
         created = record
-    _, record = api(url)
+    _, record = api(url, tls=tls)
     if record.get("owner") != owner:
         raise ValueError("workspace lookup returned a different owner")
     if created is not None and (created.get("owner"), created.get("node_id"), created.get("epoch")) != (
@@ -366,7 +378,7 @@ def run(action, args):
     if action == "discard":
         if any(root.iterdir()):
             raise ValueError("fresh workspace on B contains unexpected entries")
-        deletion = delete_workspace(url, record["epoch"], legacy_owner=owner)
+        deletion = delete_workspace(url, record["epoch"], tls=tls, legacy_owner=owner)
         absence = confirm_absent(url, dict(args, access_path=str(root)))
         return {"discarded_placement": record, "deletion": deletion, "absence": absence}
     directory = outlet_identity(root, args)
@@ -374,7 +386,7 @@ def run(action, args):
         if {entry.name for entry in root.iterdir()} != {item["name"] for item in args["files"]}:
             raise ValueError("workspace contains entries outside the recorded test files")
         remove_test_files(root, args["files"])
-        return delete_workspace(url, record["epoch"])
+        return delete_workspace(url, record["epoch"], tls=tls)
     if action in ("create", "publish"):
         name = "before-reinstall" if action == "create" else "after-reinstall"
         result = publish_file(root, name, os.urandom(65537))
