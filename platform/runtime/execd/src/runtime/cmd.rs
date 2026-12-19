@@ -54,6 +54,7 @@ fn complete_component(exit: &ExitState) {
     // One process and two output streams produce one terminal watch update,
     // regardless of which finishes last. Collectors never take exit locks.
     if exit.pending_completion.fetch_sub(1, Ordering::AcqRel) == 1 {
+        exit.output_retention.start();
         exit.state_version.fetch_add(1, Ordering::AcqRel);
         exit.finish_result();
         notify_state_change(exit);
@@ -68,6 +69,7 @@ struct ExitState {
     signal: Mutex<Option<i32>>,
     finished_at_ms: Mutex<Option<u64>>,
     output_deadline: Arc<OnceLock<Instant>>,
+    output_retention: Arc<super::command_output::Retention>,
     killed: AtomicBool,
     timed_out: AtomicBool,
     spawn_error: Mutex<Option<String>>,
@@ -196,6 +198,9 @@ struct BoundedBuffer {
     total_bytes: u64,
     truncated: bool,
     limit: usize,
+    spill: Option<tempfile::NamedTempFile>,
+    file: Option<super::command_output::OutputFile>,
+    error: Option<String>,
 }
 
 impl BoundedBuffer {
@@ -212,6 +217,31 @@ impl BoundedBuffer {
                     take = stream_take.min(global_limit.saturating_sub(used));
                     (take > 0).then_some(used + take)
                 });
+        }
+        if self.error.is_none() {
+            use std::io::Write;
+            let written = if let Some(file) = &mut self.spill {
+                file.write_all(bytes)
+            } else if take < bytes.len() {
+                (|| {
+                    let mut file = super::command_output::temporary()?;
+                    file.write_all(&self.data)?;
+                    file.write_all(bytes)?;
+                    self.spill = Some(file);
+                    Ok::<_, std::io::Error>(())
+                })()
+            } else {
+                Ok(())
+            };
+            if let Err(error) = written {
+                self.error = Some(format!("command output write failed: {error}"));
+                self.spill = None;
+            }
+        }
+        if let Err(error) = self.data.try_reserve(take) {
+            RETAINED_OUTPUT_BYTES.fetch_sub(take, Ordering::AcqRel);
+            take = 0;
+            self.error = Some(format!("command output allocation failed: {error}"));
         }
         self.data.extend_from_slice(&bytes[..take]);
         self.total_bytes += bytes.len() as u64;
@@ -390,7 +420,7 @@ fn cleanup_expired(records: &mut HashMap<String, CommandRecord>) {
     COMMAND_RECORD_EXPIRED.fetch_add((before - records.len()) as u64, Ordering::Relaxed);
 }
 
-fn output_limit(name: &str) -> usize {
+pub(super) fn output_limit(name: &str) -> usize {
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse().ok())
@@ -410,6 +440,7 @@ fn make_exit_state() -> Arc<ExitState> {
         signal: Mutex::new(None),
         finished_at_ms: Mutex::new(None),
         output_deadline: Arc::new(OnceLock::new()),
+        output_retention: Arc::new(super::command_output::Retention::default()),
         killed: AtomicBool::new(false),
         timed_out: AtomicBool::new(false),
         spawn_error: Mutex::new(None),
@@ -614,6 +645,11 @@ fn record_value_observed(
         record.stdout.is_complete() && record.stderr.is_complete(),
     );
     let terminal = !matches!(status, "PENDING" | "RUNNING");
+    if terminal {
+        // A query can observe both completed streams just before the final
+        // complete_component callback starts retention. Use the same OnceLock.
+        record.exit.output_retention.start();
+    }
     let spawn_error = exit.spawn_error.clone();
     let raw_code = exit.code;
     let code = if !terminal || spawn_error.is_some() || exit.killed || exit.timed_out {
@@ -631,7 +667,30 @@ fn record_value_observed(
         Ok(snapshot) => snapshot,
         Err(message) => return observation_error(record, message, false),
     };
+    let capture_error = stdout.error.as_ref().or(stderr.error.as_ref());
     map_value(vec![
+        (
+            "stdout_file",
+            stdout
+                .file
+                .as_ref()
+                .map(|file| file.value())
+                .unwrap_or(Value::Nil),
+        ),
+        (
+            "stderr_file",
+            stderr
+                .file
+                .as_ref()
+                .map(|file| file.value())
+                .unwrap_or(Value::Nil),
+        ),
+        (
+            "error",
+            capture_error
+                .map(|error| Value::from(error.clone()))
+                .unwrap_or(Value::Nil),
+        ),
         ("command_id", Value::from(record.command_id.clone())),
         ("pid", Value::from(record.pid)),
         ("cmd", Value::from(record.cmd.clone())),
@@ -665,7 +724,11 @@ fn record_value_observed(
         ),
         (
             "output_complete",
-            Value::from(stdout.end == EndReason::Eof && stderr.end == EndReason::Eof),
+            Value::from(
+                stdout.end == EndReason::Eof
+                    && stderr.end == EndReason::Eof
+                    && capture_error.is_none(),
+            ),
         ),
         ("stdout_end_reason", Value::from(stdout.end.as_str())),
         ("stderr_end_reason", Value::from(stderr.end.as_str())),
@@ -678,11 +741,15 @@ fn record_value_observed(
             spawn_error
                 .as_ref()
                 .map(|_| Value::from("SPAWN_FAILED"))
+                .or_else(|| capture_error.map(|_| Value::from("COMMAND_OUTPUT_CAPTURE_FAILED")))
                 .unwrap_or(Value::Nil),
         ),
         (
             "error_message",
-            spawn_error.map(Value::from).unwrap_or(Value::Nil),
+            spawn_error
+                .or_else(|| capture_error.cloned())
+                .map(Value::from)
+                .unwrap_or(Value::Nil),
         ),
     ])
 }
@@ -713,6 +780,9 @@ fn legacy_record_value(record: &CommandSnapshot, include_output: bool) -> Value 
         .any(|(key, value)| key.as_str() == Some("running") && value.as_bool() == Some(true));
     for (key, value) in items.iter_mut() {
         match key.as_str() {
+            Some("error") if value.is_nil() => {
+                *value = exit.spawn_error.clone().map(Value::from).unwrap_or(nil());
+            }
             Some("status") => {
                 *value = Value::from(match value.as_str() {
                     Some("PENDING" | "RUNNING") => "running",
@@ -730,10 +800,7 @@ fn legacy_record_value(record: &CommandSnapshot, include_output: bool) -> Value 
             _ => {}
         }
     }
-    items.push((
-        Value::from("error"),
-        exit.spawn_error.map(Value::from).unwrap_or(nil()),
-    ));
+
     value
 }
 
@@ -1719,6 +1786,9 @@ mod tests {
             total_bytes: 0,
             truncated: false,
             limit: 4,
+            spill: None,
+            file: None,
+            error: None,
         };
         output.append(b"abcdef");
         output.append(b"gh");

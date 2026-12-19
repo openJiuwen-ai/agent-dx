@@ -326,3 +326,22 @@ routes; missing or invalid credentials still produce401, and tenant/service
 policy violations retain403/404. Envd not-ready and unavailable routes retain
 the existing error mapping. Native control and administrator paths continue to
 require TLS. Noncanonical management paths cannot use the plaintext opt-in.
+
+
+### Command output capture and downloads
+
+`process.exec`, `process.get`, and `process.wait` return HTTP 500 with
+`error_code=COMMAND_OUTPUT_CAPTURE_FAILED`, `error` and `error_message` when output
+capture, file reads, spill writes or file retention fails. The original child exit
+code is preserved and does not establish output integrity. Do not replay a command
+in response to this error. An output capture deadline continues to use the explicit
+incomplete-output metadata instead of this error.
+
+Large results return a bounded inline preview and `stdout_file` / `stderr_file`
+references (`path`, raw-byte `size`, `expires_at_ms`). They use existing authenticated
+file downloads and are retained for 30 minutes after the process and both output
+streams finish. File references are published with the terminal result. An expired or missing
+file follows the normal file-not-found response. The SDK automatically downloads
+references for `commands.run()` / command waits unless `download_output=False`;
+transfer failures and length mismatches raise `COMMAND_OUTPUT_DOWNLOAD_FAILED`
+without resubmitting the command.

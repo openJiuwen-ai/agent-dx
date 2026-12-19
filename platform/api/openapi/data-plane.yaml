@@ -881,12 +881,57 @@ components:
       required:
       - session_id
       additionalProperties: false
+    CommandOutputFile:
+      type: object
+      description: >-
+        Immutable raw output bytes. Download using the existing authenticated file
+        download endpoint. Published when the process and both output streams finish,
+        and retained for 30 minutes afterward; expires_at_ms is
+        Unix time in milliseconds. Runtime/storage loss can invalidate a reference.
+      properties:
+        path:
+          type: string
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+        expires_at_ms:
+          type: integer
+          format: int64
+      required: [path, size, expires_at_ms]
+      additionalProperties: false
     ExecResult:
       type: object
       properties:
+        stdout_file:
+          anyOf:
+          - $ref: '#/components/schemas/CommandOutputFile'
+          - type: 'null'
+        stderr_file:
+          anyOf:
+          - $ref: '#/components/schemas/CommandOutputFile'
+          - type: 'null'
         stdout:
           type: string
         stderr:
+          type: string
+        stdout_truncated:
+          type: boolean
+          description: Inline preview is incomplete; stdout_file contains the captured bytes.
+        stderr_truncated:
+          type: boolean
+          description: Inline preview is incomplete; stderr_file contains the captured bytes.
+        stdout_total_bytes:
+          type: integer
+          format: int64
+        stderr_total_bytes:
+          type: integer
+          format: int64
+        error_code:
+          type: string
+        error:
+          type: string
+        error_message:
           type: string
         exit_code:
           type: integer
@@ -901,8 +946,13 @@ components:
       - stderr
       - exit_code
       additionalProperties: false
-      description: Synchronous process.exec result, distinct from stable command records. Spawn/timeout failure
-        uses exit_code=-1 and stderr; a signal alone is not OOM.
+      description: >-
+        Synchronous process.exec result. Each stream returns at most 4MiB inline
+        by default (EXECD_COMMAND_OUTPUT_LIMIT_BYTES, with per-stream overrides).
+        Larger streams include at most 64KiB of preview and a complete file reference.
+        Capture/read/storage errors return HTTP 500 with COMMAND_OUTPUT_CAPTURE_FAILED
+        and a diagnostic error; the exit code still describes the child process.
+        Spawn/timeout failure uses exit_code=-1 and stderr; a signal alone is not OOM.
     CommandStarted:
       type: object
       properties:
@@ -950,11 +1000,24 @@ components:
         Stable command records use uppercase status; PID-only lookup uses
         running/done/error. Spawn failure is FAILED/SPAWN_FAILED with null
         exit_code and an error_message. Terminal output may be truncated; byte
-        counters describe the retained suffix. COMMAND_STATE_UNAVAILABLE is an
+        counters describe the captured bytes and retained inline prefix. Output
+        beyond the inline limit is stored in stdout_file/stderr_file for 30 minutes
+        after the process and both streams finish,
+        with at most 64KiB retained in the inline preview.
+        Capture/read/storage failures return COMMAND_OUTPUT_CAPTURE_FAILED (HTTP 500),
+        independently of the process exit code. COMMAND_STATE_UNAVAILABLE is an
         observation error with status FAILED (error for PID clients), nullable
         exit_code and exit_signal, retry=same_operation and outcome=unknown;
         it does not establish that the child exited.
       properties:
+        stdout_file:
+          anyOf:
+          - $ref: '#/components/schemas/CommandOutputFile'
+          - type: 'null'
+        stderr_file:
+          anyOf:
+          - $ref: '#/components/schemas/CommandOutputFile'
+          - type: 'null'
         command_id:
           type: string
         operation_id:
@@ -1026,7 +1089,7 @@ components:
           type: boolean
         output_complete:
           type: boolean
-          description: Both output streams reached normal EOF; retained prefixes may still be size-limited.
+          description: Both output streams reached normal EOF without capture/storage errors; inline prefixes may still be size-limited.
         stdout_end_reason:
           type: string
           enum: [reading, eof, deadline, read_error]

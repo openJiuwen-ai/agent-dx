@@ -623,6 +623,15 @@ class CommandStatus(str, Enum):
 
 
 @dataclass(frozen=True)
+class CommandOutputFile:
+    """Immutable command bytes available through files.stream_file until expiry."""
+
+    path: str
+    size: int
+    expires_at_ms: int
+
+
+@dataclass(frozen=True)
 class CommandResult:
     stdout: str
     stderr: str
@@ -637,6 +646,8 @@ class CommandResult:
     output_complete: Optional[bool] = None
     stdout_end_reason: Optional[str] = None
     stderr_end_reason: Optional[str] = None
+    stdout_file: Optional[CommandOutputFile] = None
+    stderr_file: Optional[CommandOutputFile] = None
 
 
 @dataclass(frozen=True)

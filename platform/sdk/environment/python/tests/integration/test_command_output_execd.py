@@ -2,10 +2,11 @@
 
 Set ADX_EXECD_BIN to a Linux Execd executable. The fixture supplies Execd's
 X-Auth header and adapts the Gateway HTTP/watch envelopes to Execd. SDK request
-budgets, result decoding and command APIs run unchanged. Also runnable with
-the previous SDK on PYTHONPATH to verify server-first upgrades.
+budgets, result decoding and command APIs run unchanged. The existing wait-budget
+tests also support the previous SDK on PYTHONPATH for compatibility checks.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from pathlib import Path
 import httpx
 import pytest
 import websockets.asyncio.client as ws_client
-from adx_environment._transport import EnvironmentClient
+from adx_environment._transport import EnvironmentClient, EnvironmentError
 from adx_environment.commands import Commands
 from adx_environment.types import CommandStatus, ConnectionConfig
 
@@ -34,8 +35,9 @@ class ExecdTransport(httpx.HTTPTransport):
     """Preserve real HTTP I/O while adapting only the deployment route prefix."""
 
     def handle_request(self, request):
-        assert request.url.path.endswith("/invoke")
-        request.url = request.url.copy_with(path="/invoke")
+        operation = request.url.path.rsplit("/", 1)[-1]
+        assert operation in ("invoke", "download")
+        request.url = request.url.copy_with(path=f"/{operation}")
         return super().handle_request(request)
 
 
@@ -68,6 +70,7 @@ class Runtime:
         self.http = http
         self.groups = []
         self.commands = Commands(client, "output-regression")
+        self.client = client
 
     def start(self, script, timeout=None, **options):
         handle = self.commands.run(script, background=True, timeout=timeout, **options)
@@ -106,11 +109,13 @@ def execd_runtime(tmp_path, monkeypatch, request):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     origin = f"http://127.0.0.1:{port}"
+    output_directory = tmp_path / "output"
+    output_directory.mkdir()
     config = {
         "EXECD_HTTP_ONLY": "1", "EXECD_HTTP_PORT": str(port), "EXECD_HTTP_TOKEN": "output-test",
         "ADX_EXECD_CONTROL_SOCKET_PATH": "",
         "ADX_ENVIRONMENT_ID": "output-regression", "ADX_RUNTIME_ID": "output-regression-1",
-        "ADX_OWNERSHIP_GENERATION": "1",
+        "ADX_OWNERSHIP_GENERATION": "1", "TMPDIR": str(output_directory),
     }
     config.update(getattr(request, "param", {}))
     connect = ws_client.connect
@@ -150,6 +155,8 @@ def execd_runtime(tmp_path, monkeypatch, request):
                     service.stop_groups()
                     process.terminate()
                     process.wait(timeout=5)
+                    for output_file in output_directory.glob("adx-command-output-*"):
+                        output_file.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -303,3 +310,105 @@ def test_eviction_releases_output_with_concurrent_waiters(runtime, action, reque
             assert result.stdout == "accepted" and not result.truncated
         finally:
             runtime.stop_groups()
+
+
+@pytest.mark.parametrize("timeout", [10, 60], ids=["synchronous", "default-start-get"])
+@pytest.mark.parametrize("runtime", [{"EXECD_COMMAND_OUTPUT_LIMIT_BYTES": "1024"}], indirect=True)
+def test_output_files_are_transparent_to_foreground_sdk(runtime, timeout):
+    command = "head -c 4096 /dev/zero; head -c 2048 /dev/zero >&2; exit 7"
+    result = runtime.commands.run(command, timeout=timeout)
+    assert result.exit_code == 7
+    assert result.stdout == "\0" * 4096 and result.stderr == "\0" * 2048
+    assert not result.truncated
+    assert result.stdout_file.size == 4096 and result.stderr_file.size == 2048
+    raw = runtime.commands.run(command, timeout=timeout, download_output=False)
+    assert len(raw.stdout) == 1024 and raw.stdout_truncated
+    from adx_environment.filesystem import Filesystem
+    with Filesystem(runtime.client, "output-regression").stream_file(raw.stdout_file.path) as stream:
+        assert b"".join(stream) == b"\0" * 4096
+
+
+@pytest.mark.skipif(not os.environ.get("ADX_EXECD_LARGE_OUTPUT_TEST"), reason="explicit 300MiB regression")
+@pytest.mark.parametrize("timeout", [30, 60], ids=["synchronous", "default-start-get"])
+def test_300mib_output_is_complete_through_sdk_and_streamed_file(runtime, timeout):
+    size = 314572800
+    result = runtime.commands.run(f"yes | head -c {size}", timeout=timeout)
+    assert result.exit_code == 0 and result.stderr == ""
+    assert len(result.stdout) == size and not result.truncated
+    assert result.stdout_file.size == size
+    expected = "2a12b276aa254f5a20b0ec9dd841dd6ee449bd753bbdb5cfe43cadc44eb02cb7"
+    assert hashlib.sha256(result.stdout.encode()).hexdigest() == expected
+    reference = result.stdout_file
+    del result
+    from adx_environment.filesystem import Filesystem
+    digest = hashlib.sha256()
+    count = 0
+    with Filesystem(runtime.client, "output-regression").stream_file(reference.path) as stream:
+        for chunk in stream:
+            count += len(chunk)
+            digest.update(chunk)
+    assert count == size and digest.hexdigest() == expected
+
+
+@pytest.mark.parametrize("timeout", [10, 60], ids=["synchronous", "default-start-get"])
+@pytest.mark.parametrize("runtime", [{"EXECD_COMMAND_OUTPUT_LIMIT_BYTES": "1024"}], indirect=True)
+def test_missing_output_storage_reports_capture_error(runtime, timeout, tmp_path):
+    marker = tmp_path / "executed"
+    command = f'rmdir "$TMPDIR"; printf once >> {shlex.quote(str(marker))}; head -c 8192 /dev/zero'
+    with pytest.raises(EnvironmentError) as raised:
+        runtime.commands.run(command, timeout=timeout)
+    assert raised.value.code == "COMMAND_OUTPUT_CAPTURE_FAILED"
+    assert raised.value.status_code == 500
+    assert raised.value.payload["exit_code"] == 0
+    assert "No such file" in str(raised.value)
+    assert marker.read_text() == "once"
+
+
+@pytest.mark.parametrize("runtime", [{"EXECD_COMMAND_OUTPUT_LIMIT_BYTES": "1024"}], indirect=True)
+def test_missing_retained_file_does_not_succeed_with_only_preview(runtime):
+    from adx_environment.filesystem import Filesystem
+    handle = runtime.start("head -c 8192 /dev/zero")
+    result = handle.wait(3, download_output=False)
+    Filesystem(runtime.client, "output-regression").remove(result.stdout_file.path)
+    with pytest.raises(EnvironmentError) as raised:
+        handle.wait(3)
+    assert raised.value.code == "COMMAND_OUTPUT_DOWNLOAD_FAILED"
+
+
+def test_stable_spawn_failure_preserves_existing_http_contract(runtime):
+    response = runtime.http.post(f"{runtime.origin}/invoke", json={
+        "action": "process.start", "args": {"command_id": "failed-spawn", "cmd": "true",
+                                              "cwd": "/missing-adx-output-regression-directory"},
+    })
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "FAILED" and result["error_code"] == "SPAWN_FAILED"
+    assert result["error"] is None and result["exit_code"] is None
+
+
+@pytest.mark.parametrize("runtime", [{"EXECD_COMMAND_OUTPUT_LIMIT_BYTES": "1024"}], indirect=True)
+def test_synchronous_timeout_preserves_diagnostic_with_large_stderr(runtime):
+    result = runtime.commands.run("head -c 8192 /dev/zero >&2; sleep 10", timeout=1)
+    assert result.exit_code == -1
+    assert result.stderr == "Command timed out after 1 seconds"
+    assert result.stderr_file is None
+
+
+@pytest.mark.parametrize("runtime", [{"EXECD_COMMAND_OUTPUT_LIMIT_BYTES": "1024"}], indirect=True)
+def test_file_retention_starts_after_command_completion_not_early_eof(runtime):
+    handle = runtime.start(
+        "exec python3 -c 'import os,time; os.write(1,b\"x\"*8192); os.close(1); time.sleep(1)'",
+        timeout=5,
+    )
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        snapshot = handle._raw_snapshot()
+        if snapshot["stdout_end_reason"] == "eof":
+            break
+        time.sleep(0.01)
+    assert snapshot["status"] == "RUNNING"
+    assert snapshot["stdout_file"] is None
+    result = handle.wait(5)
+    assert result.stdout == "x" * 8192
+    finished = handle._raw_snapshot()["finished_at_ms"]
+    assert result.stdout_file.expires_at_ms >= finished + 30 * 60 * 1000
