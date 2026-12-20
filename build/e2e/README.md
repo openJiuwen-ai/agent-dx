@@ -988,6 +988,13 @@ python build/e2e/sdk_smoke.py --endpoint 127.0.0.1:8443 \
   --image registry.example/adx-execd@sha256:DIGEST --output out/e2e/sdk
 ```
 
+For deployments intended to offer inline Access, add `--require-access`. Before
+creating the first instance, the script requires one accepting node with
+`ADX_INLINE_ACCESS=v1` and records `access_node` and `access.ready` in
+`sdk-result.json`. Without the flag no Access lookup is performed. For a
+standalone readiness check or actual HTTP assertions, see the
+[Access P0 procedure](../../docs/testing/relay-process-modes.md#access-p0).
+Readiness is not proof that a specific HTTP request took the proxy path.
 Running this script alone does not establish the full acceptance result.
 
 The formal three-machine inventory and completed-result contract is documented

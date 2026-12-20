@@ -126,3 +126,41 @@ python build/e2e/egress_dns.py verify "$CASE_DIR" --endpoint 127.0.0.1:8443 \
   动作、清空 ACL 和无 Access 对照。每次执行沙箱命令也依赖 Execd 回连正常。
 - 另可手工复核 Keep-Alive：在共享 IP 学习记录有效时，同一连接依次发 model /ok、
   docs /again、model /rejected，应分别得到 200（有标记）、200（无标记）、403（未到上游）。
+
+### Access P0
+
+部署验收：需要提供 Access 的部署在 `build/e2e/sdk_smoke.py` 后加 `--require-access`。
+也可单独执行下方的 `ready`，不创建沙箱。Relay 的 `/readyz` 先成功时，节点可能还未上报。
+通过公开 SDK `resources()` 等待同一节点满足 `status == 0`（接收调度）和
+`ADX_INLINE_ACCESS=v1`。每秒检查，等待注册 60 秒；查询错误直接失败。
+不传该开关的普通部署验收不查 Access。就绪只证明调度能力，业务路径需另测。
+
+测试使用上节隔离网络与已安装的 SDK，不从源码导入。客户端设置
+`ADX_SERVER_ADDRESS`、`ADX_GATEWAY_ADDRESS`（如 `127.0.0.1:8443`）、
+`SSL_CERT_FILE`（测试 CA），安全传入 `ADX_TOKEN`。
+`ADX_TEST_IMAGE` 使用含 Execd、sh 和 Python 3 的 runsc OCI 镜像，暂停用例需支持快照。
+每个用例单独启动接收端，使用新的空目录；不要并发复用同一个接收端。
+
+```bash
+# 上游命名空间：另开 TCP 80，reports.example.test 解析到 192.0.2.2
+python build/e2e/egress_dns.py serve "$CASE_DIR" --reports
+# 客户端：等待共享目录出现 sink.ready；以 doc 为例
+python build/e2e/egress_access.py ready
+python build/e2e/egress_access.py doc "$CASE_DIR"
+```
+
+将 `doc` 替换为下表中的用例名。正向用例要求 Access 就绪；`off` 和 `old` 各使用
+一个独立的单节点部署，保留 Egress 监听，要求可调度但没有 Access 标签，不执行正向 `ready`。
+
+| 用例 | 操作与预期 |
+| --- | --- |
+| `doc` | 直接运行 [SDK 示例](../../platform/sdk/environment/python/examples/access_quickstart.py)，脚本设置测试域名与端口。HTTP 200，上游仅收到一次 POST、正文 `{}` 和单个 `X-Report-Source: build-agent`。 |
+| `headers` | 分别发送无标记、已有标记和大小写混合的两个同名头，最终只有一个注入值。核对中文 JSON 的长度与 SHA-256、重复参数、编码和空值；同路径 GET 返回 403，未到上游。 |
+| `pause` | 同一 Environment 暂停、恢复，校验 ID 不变，首笔 POST 注入成功，GET 仍拒绝。 |
+| `restart` | 追加 `--restart-hook /absolute/path/to/test-hook`，仅在专用隔离环境执行。原 SDK 对象不重新绑定规则，节点重新就绪后直接验证首笔 POST 和拒绝的 GET。 |
+| `off` / `old` | 分别使用关闭网络 ACL 的 iptables 后端、旧版 sandboxd。普通请求不注入，带 Access 的创建因节点不支持而返回 CONFLICT，原环境继续正常请求。 |
+
+重启钩子由测试环境提供，唯一参数是用例目录，仅继承 PATH。钩子必须确认是本次隔离部署的
+embedded adxlet，触发异常退出，验证由监督进程拉起的新 PID 和 Relay 就绪，保存前后 PID；
+任一步失败返回非零，120 秒超时。不得对共享节点执行。各例按顺序核对
+`arrivals.jsonl` 全部记录，禁止用预热或业务重试代替恢复后的首笔请求。

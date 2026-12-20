@@ -1,6 +1,8 @@
 """Live runsc DNS/TC/TPROXY check. See docs/testing/relay-process-modes.md."""
 
 import argparse
+import hashlib
+import json
 import logging
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,7 +14,10 @@ MODEL, DOCS = "model.example.test", "docs.example.test"
 FIRST, SECOND = "192.0.2.2", "192.0.2.3"
 
 
-def serve(directory):
+REPORT = "reports.example.test"
+
+
+def serve(directory, reports=False):
     """Serve authoritative A records and echo actual HTTP arrivals inside the upstream namespace."""
     from dnslib import A, QTYPE, RR, DNSRecord
 
@@ -22,7 +27,7 @@ def serve(directory):
             query = DNSRecord.parse(data)
             reply = query.reply()
             host = str(query.q.qname).rstrip(".")
-            if query.q.qtype == QTYPE.A and host in (MODEL, DOCS):
+            if query.q.qtype == QTYPE.A and (host in (MODEL, DOCS) or (reports and host == REPORT)):
                 ttl, addresses = 60, [FIRST]
                 if host == MODEL:
                     ttl, *addresses = (directory / "answers").read_text(encoding="ascii").split()
@@ -42,20 +47,42 @@ def serve(directory):
             self.end_headers()
             self.wfile.write(row.encode("ascii"))
 
+    class Reports(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            row = dict(
+                method=self.command, target=self.path, host=self.headers.get("Host"),
+                marker=self.headers.get_all("X-Report-Source", []), content_type=self.headers.get("Content-Type"),
+                length=len(body), sha="sha256:" + hashlib.sha256(body).hexdigest(),
+            )
+            with (directory / "arrivals.jsonl").open("a", encoding="utf-8") as log:
+                log.write(json.dumps(row) + "\n")
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST
+
+    if reports:
+        sink = ThreadingHTTPServer((FIRST, 80), Reports)
+        Thread(target=sink.serve_forever, daemon=True).start()
     for port in (18080, 18081):
         http = ThreadingHTTPServer(("0.0.0.0", port), Echo)
         Thread(target=http.serve_forever, daemon=True).start()
     with UDPServer((FIRST, 53), DNS) as dns:
+        (directory / "sink.ready").touch()
         dns.serve_forever()
 
 
 def verify(args):
-    from adx_environment import Access, ConnectionConfig, Environment, LocalRootfs, Rule
+    from adx_environment import Access, ConnectionConfig, Environment, LocalRootfs, Rule, resources
     from adx_environment.types import NetworkPolicy, NetworkRule, TrafficPolicy
+    from egress_ready import wait_for_access
 
     connection = ConnectionConfig(
         server_address=args.endpoint, token=args.token_file.read_text().strip(), use_tls=True, verify_tls=True
     )
+    wait_for_access(lambda: resources(connection=connection))
     rule = Rule.http(
         MODEL, port=18080, method="GET", path_exact="/ok", set_request_headers={"X-ADX-Test": "verified"}
     )
@@ -143,7 +170,9 @@ def main():
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
-    modes.add_parser("serve").add_argument("directory", type=Path)
+    upstream = modes.add_parser("serve")
+    upstream.add_argument("directory", type=Path)
+    upstream.add_argument("--reports", action="store_true", help="Also serve the Access SDK example on port 80")
     check = modes.add_parser("verify")
     check.add_argument("directory", type=Path)
     check.add_argument("--endpoint", required=True)
@@ -151,7 +180,7 @@ def main():
     check.add_argument("--rootfs", type=Path, required=True)
     args = parser.parse_args()
     if args.mode == "serve":
-        serve(args.directory)
+        serve(args.directory, args.reports)
     else:
         verify(args)
 
