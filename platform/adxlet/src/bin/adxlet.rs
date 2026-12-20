@@ -442,20 +442,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the `adx-relay` process hosts it. Either way the node process drives
     // it through the control socket of the `egress_control` contract, never
     // by an in-process call.
-    let runtime_control_endpoint = env
-        .get("ADX_RUNTIME_CONTROL_ADDRESS")
-        .and_then(|addr| {
-            addr.split_once("://")
-                .map(|(_, socket)| socket.trim_end_matches('/'))
-        })
-        .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
-        .filter(|addr| !addr.ip().is_unspecified());
     let node_egress = match config.egress.as_ref() {
         Some(section) => Some(match config.proxy_mode {
-            adxlet::proxy::ProxyMode::Embedded => section.embedded(
-                &config.proxy_socket,
-                runtime_control_endpoint.into_iter().collect(),
-            )?,
+            adxlet::proxy::ProxyMode::Embedded => {
+                section.embedded(&config.proxy_socket, Vec::new())?
+            }
             adxlet::proxy::ProxyMode::Standalone => section.standalone(&config.proxy_socket)?,
         }),
         None => None,

@@ -16,6 +16,9 @@ enable_local_dnat = true
 nat_backend = "bpfnat"
 enable_network_acl = true
 selective_egress_port = {{ last (splitList ":" (include "adx.runtime.egressEndpoint" .node.egress)) }}
+{{- if hasKey .node "runtime_control_port" }}
+trusted_local_endpoints = ["${ADX_NODE_HOST}:{{ .node.runtime_control_port }}"]
+{{- end }}
 {{- else }}
 nat_backend = "iptables"
 enable_network_acl = {{ dig "enabled" true .sandbox_network }}

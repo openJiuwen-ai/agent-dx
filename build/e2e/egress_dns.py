@@ -2,8 +2,11 @@
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import logging
+import shutil
+import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -78,6 +81,23 @@ def serve(directory, reports=False):
         dns.serve_forever()
 
 
+def check_direct_control(args):
+    """In a single-sandbox node namespace, adxlet must see the guest as its TCP peer."""
+    if not args.control_bridge:
+        return
+    bridge = args.control_bridge
+    ss = shutil.which("ss")
+    if not ss:
+        raise RuntimeError("direct control verification requires ss")
+    rows = subprocess.check_output(
+        [ss, "-Hnt4p", "state", "established", "sport", "=", f":{args.control_port}"], text=True,
+    )
+    peers = [line.split()[3].split(":")[0] for line in rows.splitlines() if '"adxlet"' in line]
+    if len(peers) != 1 or ipaddress.ip_address(peers[0]) not in bridge.network or peers[0] == str(bridge.ip):
+        raise AssertionError(f"expected one direct Execd stream from {bridge.network}, adxlet saw {peers}")
+    logging.info("DIRECT control: adxlet port %s, sandbox peer %s", args.control_port, peers[0])
+
+
 def verify(args):
     from adx_environment import Access, ConnectionConfig, Environment, LocalRootfs, Rule, resources
     from adx_environment.types import NetworkPolicy, NetworkRule, TrafficPolicy
@@ -128,6 +148,7 @@ def verify(args):
     image = LocalRootfs(path=str(args.rootfs))
     options = dict(rootfs=image, runtime="runsc", connection=connection, cpu=1000, memory=256)
     with Environment(**options, access=access) as env:
+        check_direct_control(args)
         lookup(DOCS, FIRST)
         request(FIRST, "/before", "direct", DOCS)
         learn(FIRST)
@@ -164,6 +185,7 @@ def verify(args):
         learn(SECOND)
         request(SECOND, "/ok", "inject")
         request(SECOND, "/clear", "direct", port=18081)
+        check_direct_control(args)
 
     with Environment(**options) as env:
         request(SECOND, "/ok", "direct")
@@ -187,6 +209,8 @@ def main():
     check.add_argument("--endpoint", required=True)
     check.add_argument("--token-file", type=Path, required=True)
     check.add_argument("--rootfs", type=Path, required=True)
+    check.add_argument("--control-bridge", type=ipaddress.IPv4Interface, help="Verify direct control on this node")
+    check.add_argument("--control-port", type=int, default=19003)
     args = parser.parse_args()
     if args.mode == "serve":
         serve(args.directory, args.reports)

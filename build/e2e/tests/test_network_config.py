@@ -33,6 +33,7 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
         settings = tomllib.loads(self.network.sandboxd_network("node1", False))
         self.assertEqual(settings["nat_backend"], "iptables")
         self.assertNotIn("selective_egress_port", settings)
+        self.assertNotIn("trusted_local_endpoints", settings)
 
     def test_only_the_relay_host_receives_the_selective_listener(self):
         settings = tomllib.loads(self.network.sandboxd_network("node2", True))
@@ -40,6 +41,7 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
         self.assertTrue(settings["enable_network_acl"])
         endpoint = f"0.0.0.0:{settings['selective_egress_port']}"
         runtime = "10.231.32.1:19003"
+        self.assertEqual(settings["trusted_local_endpoints"], [runtime])
         collector = "10.0.0.2:14317"
         for mode in ("embedded", "standalone"):
             node = {"proxy_mode": mode, "runtime_control": {"advertised_address": f"http://{runtime}"}}
@@ -52,7 +54,7 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
                 self.assertEqual(node.get("egress"), {})
                 self.assertEqual(env, {
                     "ADX_EGRESS_ENDPOINT": endpoint,
-                    "ADX_EGRESS_INTERNAL_ENDPOINTS": f"{runtime},{collector}",
+                    "ADX_EGRESS_INTERNAL_ENDPOINTS": collector,
                 })
 
 

@@ -51,9 +51,12 @@ runtime_control:
 ```
 
 分进程的 adxlet 只配置 `egress: {}` 或指定 `control_socket`。Relay 配置
-`ADX_EGRESS_ENDPOINT=0.0.0.0:19004`，`ADX_EGRESS_INTERNAL_ENDPOINTS=10.88.0.1:19003`；
+`ADX_EGRESS_ENDPOINT=0.0.0.0:19004`；
 `ADX_EGRESS_CONTROL_SOCKET` 默认是 Relay 控制目录下的 `egress-control.sock`。
-控制地址必须与 Execd 看见的 advertised 地址一致。内部端点只登记节点专用地址和端口。
+两种部署都在 sandboxd 的 `[plugin.network]` 配置
+`trusted_local_endpoints = ["10.88.0.1:19003"]`，与 Execd 看到的节点 IPv4 和端口完全一致。
+先排空节点，升级为支持该配置的 sandboxd，再更新 ADX；仅上报 `selective_egress_v1` 的旧实验版本不保证支持。
+不要把控制地址加入 Relay 的内部转发列表，也不要让业务 PROXY 选择同一 IP 和端口。
 
 ### 内联访问规则与请求头
 
@@ -72,8 +75,8 @@ runtime_control:
   精确出站 TCP 域名及单端口许可，不自动授权。只有宽泛许可、同端口 CIDR（含已转换
   的别名）等无法等价表示的组合时明确报错，不扩大授权或把整个网段送往代理。
   创建、恢复、更新或清空 NetworkPolicy 用同一转换；派生规则不写回原始 spec。
-- Execd 回连：节点单独生成精确 TCP 出站 PROXY 规则，Relay 根据原目的 IP 和端口先转发
-  控制流，再由 Runtime Control 认证。入口、公开端口和隧道不按业务目标引流。
+- Execd 回连：保留平台精确 TCP 出站许可，由 sandboxd 在 ACL 通过后直连节点，Runtime Control 负责认证。
+  入口、公开端口和隧道不按业务目标引流。
 - 业务连接：用 TPROXY socket 本地地址取原目的，检查来源、Host 端口和节点解析结果，
   只拨原 IP:端口。共享地址上的其它合法 HTTP Host 不注入；命中目标但方法或路径
   不符则拒绝。Keep-Alive 逐请求裁决。HTTPS、CONNECT、协议升级不支持，不降级。
@@ -118,6 +121,9 @@ python build/e2e/egress_dns.py verify "$CASE_DIR" --endpoint 127.0.0.1:8443 \
   --token-file "$ADMIN_KEY_FILE" --rootfs "$ROOTFS"
 ```
 
+- 单沙箱隔离节点上，给 verify 追加 `--control-bridge 10.88.0.1/16 --control-port 19003`（按实际配置替换）。
+  在节点网络和进程命名空间以可查看 socket 所属进程的权限运行；在 ACL 更新前后检查
+  adxlet 持有的唯一控制连接，对端必须是沙箱网段内非网关地址。
 - 沙箱先查普通域名，再查 model.example.test，核对单地址、多 A、轮换、
   旧地址退出和重新学习。使用解析结果发请求，避免客户端自动续期干扰过期验证。
 - 与 docs.example.test 共享地址和端口时，只有 model 的 GET /ok 带标记；错误路径

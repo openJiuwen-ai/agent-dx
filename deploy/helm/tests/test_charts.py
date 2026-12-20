@@ -656,13 +656,27 @@ class CoreHelmChartTests(unittest.TestCase):
         egress_config = deployment["services"][0]["config"]["egress"]
         self.assertEqual(egress_config["endpoint"], "0.0.0.0:19004")
         self.assertNotIn("sandbox_cidr", egress_config)
-        self.assertIn("10.0.0.5:9000", egress_config["internal_endpoints"])
-        self.assertIn("${ADX_NODE_HOST}:17002", egress_config["internal_endpoints"])
+        self.assertEqual(egress_config["internal_endpoints"], ["10.0.0.5:9000"])
+        self.assertEqual(self._sandboxd_network(core)["trusted_local_endpoints"], ["${ADX_NODE_HOST}:17002"])
+        files = next(d["data"] for d in core.values() if "config.toml" in d.get("data", {}))
+        namespace = {"__name__": "node_start"}
+        source = (CORE_CHART / "files/node/start.py").read_text()
+        with patch.object(Path, "read_text", return_value='{"node":{"dns_address":"10.0.0.53"}}'):
+            exec(compile(source, "node-start.py", "exec"), namespace)
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", POD_IP="10.1.2.3"):
+            root = Path(directory)
+            namespace.update(BOOTSTRAP=root, W=root, R=root / "sandboxd")
+            for name in ("config.toml", "registry.json", "oss.json", "oss_auths.json", "resolv.conf"):
+                (root / name).write_text(files.get(name, ""))
+            namespace["prepare_sandboxd_config"]()
+            network = tomllib.loads((root / "sandboxd/config.toml").read_text())["plugin"]["network"]
+            self.assertEqual(network["trusted_local_endpoints"], ["10.1.2.3:17002"])
 
     def test_default_render_has_no_egress_and_no_ca_secret(self):
         core, pod, deployment = self._node_deployment(_render_core())
         network = self._sandboxd_network(core)
         self.assertEqual(network["nat_backend"], "iptables")
         self.assertNotIn("selective_egress_port", network)
+        self.assertNotIn("trusted_local_endpoints", network)
         self.assertNotIn("egress", deployment["services"][0]["config"])
         self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))

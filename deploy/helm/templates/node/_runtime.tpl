@@ -14,12 +14,6 @@
 {{- if hasKey $n "egress" -}}
 {{- $eg := deepCopy $n.egress -}}
 {{- $_ := set $eg "endpoint" (include "adx.runtime.egressEndpoint" $eg) -}}
-{{- if hasKey $n "runtime_control_port" -}}
-{{- $rc := printf "${ADX_NODE_HOST}:%v" $n.runtime_control_port -}}
-{{- $ie := default (list) (dig "internal_endpoints" (list) $eg) -}}
-{{- if not (has $rc $ie) }}{{ $ie = append $ie $rc }}{{ end -}}
-{{- $_ := set $eg "internal_endpoints" $ie -}}
-{{- end -}}
 {{- $_ := set $node "egress" $eg -}}
 {{- end -}}
 {{- $env := dict "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "mtls" "ADX_DATA_PLANE_RELAY_BIND" "0.0.0.0:18443" "ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS" "${ADX_NODE_HOST}:18443" "ADX_DATA_PLANE_RELAY_HEALTH_BIND" "0.0.0.0:19443" "ADX_DATA_PLANE_ALLOWED_TARGET_CIDRS" $n.sandbox_target_cidr "ADX_DATA_PLANE_ALLOWED_INGRESS_CIDRS" "0.0.0.0/0" "ADX_DATA_PLANE_RELAY_TLS_CERT" "/node-identity/tls.pem" "ADX_DATA_PLANE_RELAY_TLS_KEY" "/node-identity/tls.key" "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA" "/secrets/ca.pem" "ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR" "/work/proxy" -}}

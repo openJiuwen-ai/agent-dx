@@ -48,7 +48,7 @@ pub struct EmbeddedNode {
     /// Route socket of the embedded relay.
     pub route_socket: PathBuf,
     /// Node-internal endpoints exempt from egress adjudication on top of
-    /// the configured ones: the node's runtime control listener.
+    /// the configured ones. Runtime control uses a direct ACL rule.
     pub internal_endpoints: Vec<SocketAddr>,
 }
 

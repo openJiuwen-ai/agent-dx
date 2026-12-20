@@ -1233,14 +1233,14 @@ fn effective_network(
     let proxy = Some(TrafficDelivery::Proxy as i32);
     let control = runtime_control_peer(config)?;
     if let Some(peer) = &control {
-        // Only the platform-owned outbound control endpoint, not Execd ingress.
+        // Keep Execd's platform-owned control stream DIRECT. Stateful
+        // tracking covers replies; only application targets use PROXY.
         if let Some(rule) = traffic
             .rules
             .iter_mut()
             .find(|r| r.priority == u32::MAX && r.peer.as_ref() == Some(peer))
         {
             rule.direction = NetworkDirection::Egress as i32;
-            rule.delivery = proxy;
         }
     }
     let open = traffic.egress_default_action == NetworkPolicyAction::Allow as i32;
@@ -2096,7 +2096,7 @@ mod tests {
             .iter()
             .filter(|r| r.delivery == Some(proto::TrafficDelivery::Proxy as i32))
             .collect();
-        assert_eq!(selected.len(), 2, "control + one distinct HTTP endpoint");
+        assert_eq!(selected.len(), 1, "only the distinct HTTP endpoint");
         assert!(selected
             .iter()
             .all(|r| r.direction == proto::NetworkDirection::Egress as i32));
@@ -2111,9 +2111,13 @@ mod tests {
             effective_network(&spec, &config).unwrap().unwrap(),
             original
         );
-        assert!(selected
+        let control = traffic
+            .rules
             .iter()
-            .any(|r| r.priority == u32::MAX && r.peer.as_ref().unwrap().cidr == "10.88.0.1/32"));
+            .find(|r| r.priority == u32::MAX && r.peer.as_ref().unwrap().cidr == "10.88.0.1/32")
+            .unwrap();
+        assert_eq!(control.direction, proto::NetworkDirection::Egress as i32);
+        assert_eq!(control.delivery, None);
         assert!(spec.execution.network.is_none());
         config.network_baseline = Some(crate::network_baseline::NetworkBaseline {
             policy: NetworkPolicy {
@@ -2137,6 +2141,7 @@ mod tests {
             proto::NetworkPolicyAction::Deny as i32
         );
         assert!(restricted.rules.iter().all(|r| r.priority == u32::MAX));
+        assert!(restricted.rules.iter().all(|r| r.delivery.is_none()));
         spec.runtime_class = "runc".into();
         assert!(effective_network(&spec, &config).is_err());
     }

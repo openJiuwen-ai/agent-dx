@@ -22,6 +22,8 @@ def sandboxd_network(node, egress_enabled):
     ]
     if egress_enabled:
         settings.append(f"selective_egress_port = {EGRESS_PORT}")
+        bridge = sandboxd_gateway_range(node).split("/")[0]
+        settings.append(f'trusted_local_endpoints = ["{bridge}:19003"]')
     return "\n".join(settings)
 
 
@@ -31,8 +33,6 @@ def configure_egress(node_config, relay_env, collector):
     if node_config["proxy_mode"] == "standalone":
         node_config["egress"] = {}
         relay_env["ADX_EGRESS_ENDPOINT"] = endpoint
-        runtime = node_config["runtime_control"]["advertised_address"].removeprefix("http://")
-        relay_env["ADX_EGRESS_INTERNAL_ENDPOINTS"] = f"{runtime},{collector}"
+        relay_env["ADX_EGRESS_INTERNAL_ENDPOINTS"] = collector
     else:
-        # Embedded Relay adds runtime control from the node config.
         node_config["egress"] = {"endpoint": endpoint, "internal_endpoints": [collector]}
