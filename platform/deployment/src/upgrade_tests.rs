@@ -453,21 +453,21 @@ impl Fixture {
     }
 }
 
-async fn wait_for_new_pid(marker: &Path, previous: i32) {
+async fn wait_for_new_pid(marker: &Path, previous: i32) -> i32 {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if fs::read_to_string(marker)
+            if let Some(pid) = fs::read_to_string(marker)
                 .ok()
                 .and_then(|s| s.parse::<i32>().ok())
-                .is_some_and(|pid| pid != previous)
+                .filter(|&pid| pid != previous)
             {
-                break;
+                break pid;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("{} did not change from PID {previous}", marker.display()))
 }
 
 #[tokio::test]
@@ -977,30 +977,24 @@ async fn healthy_rollback_restores_ordinary_supervision_of_pinned_original() {
     let pid = i32::try_from(view["rollback_pid"].as_u64().unwrap()).unwrap();
     // SAFETY: the live rollback fixture process still owns this PID.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    let restarted = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let status = supervisor::request(
-                &fixture.state(),
-                supervisor::Request::Status,
-                Duration::from_secs(1),
-            )
-            .await
-            .unwrap();
-            let node = status["services"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|node| node["id"] == "node")
-                .unwrap();
-            if node["restarts"].as_u64().unwrap() > 0 && node["pid"].as_u64().is_some() {
-                break node["pid"].as_u64().unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+    // The supervisor can report a PID before exec makes the executable observable.
+    // Wait for the pinned script itself to publish its new PID.
+    let restarted = wait_for_new_pid(&fixture.root.path().join("rollback.ready"), pid).await;
+    let status = supervisor::request(
+        &fixture.state(),
+        supervisor::Request::Status,
+        Duration::from_secs(1),
+    )
     .await
     .unwrap();
-    assert_ne!(u64::try_from(pid).unwrap(), restarted);
+    let node = status["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "node")
+        .unwrap();
+    assert!(node["restarts"].as_u64().unwrap() > 0, "{node}");
+    assert_eq!(node["pid"], restarted);
     let current = fixture.query().await;
     assert_eq!(current["status"], "rolled_back");
     assert_eq!(current["running_sha256"], current["old_sha256"]);
