@@ -76,14 +76,13 @@ fn internal_endpoints(entries: &[String]) -> Result<Vec<SocketAddr>> {
 
 #[cfg(target_os = "linux")]
 fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_reuse_address(true)?;
-    socket.set_ip_transparent_v4(true)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&addr.into())?;
-    socket.listen(1024)?;
-    TcpListener::from_std(socket.into())
+    // Tokio owns the nonblocking socket throughout setup. Only the Linux
+    // transparent option needs a borrowed socket2 handle before bind.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket2::SockRef::from(&socket).set_ip_transparent_v4(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -241,6 +240,17 @@ mod tests {
         .is_err());
         assert!(front_door("127.0.0.1:1234").is_err());
         assert!(front_door("[::]:1234").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires CAP_NET_RAW or CAP_NET_ADMIN for IP_TRANSPARENT"]
+    async fn linux_listener_has_transparent_delivery_and_address_reuse() {
+        let bound = listener("0.0.0.0:0".parse().unwrap()).unwrap();
+        let options = socket2::SockRef::from(&bound);
+        assert!(options.ip_transparent_v4().unwrap());
+        assert!(options.reuse_address().unwrap());
+        assert_ne!(bound.local_addr().unwrap().port(), 0);
     }
 
     #[tokio::test]

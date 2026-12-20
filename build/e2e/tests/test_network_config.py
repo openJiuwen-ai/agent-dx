@@ -3,8 +3,9 @@
 import importlib.util
 import ipaddress
 from pathlib import Path
-import tomllib
 import unittest
+
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,12 +46,14 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
             env = {}
             self.network.configure_egress(node, env, collector)
             if mode == "embedded":
-                self.assertEqual(node["egress"], {"endpoint": endpoint, "internal_endpoints": [collector]})
+                self.assertEqual(node.get("egress"), {"endpoint": endpoint, "internal_endpoints": [collector]})
                 self.assertEqual(env, {})
             else:
-                self.assertEqual(node["egress"], {})
-                self.assertEqual(env["ADX_EGRESS_ENDPOINT"], endpoint)
-                self.assertEqual(env["ADX_EGRESS_INTERNAL_ENDPOINTS"], f"{runtime},{collector}")
+                self.assertEqual(node.get("egress"), {})
+                self.assertEqual(env, {
+                    "ADX_EGRESS_ENDPOINT": endpoint,
+                    "ADX_EGRESS_INTERNAL_ENDPOINTS": f"{runtime},{collector}",
+                })
 
 
 if __name__ == "__main__":

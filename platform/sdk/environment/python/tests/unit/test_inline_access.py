@@ -6,7 +6,7 @@ from unittest.mock import patch
 import httpx
 
 import adx_environment
-from adx_environment import Access, ConnectionConfig, Environment, EnvironmentError, Rule
+from adx_environment import Access, ConnectionConfig, Environment, Rule
 
 
 class _FakeClient:
@@ -130,6 +130,9 @@ class InlineAccessSerializationTests(unittest.TestCase):
             ("X-Whitespace", "   "),
             ("X-Control", "a\x7fb"),
             ("X-NonAscii", "café"),
+            ("X-Café", secret),
+            ("A" * 129, secret),
+            ("X-Large", "v" * 8193),
         ]
         for name, value in bad_headers:
             with self.subTest(name=name):
@@ -160,6 +163,9 @@ class InlineAccessSerializationTests(unittest.TestCase):
             {"host": "api.example.test", "method": "get"},
             {"host": "api.example.test", "path_exact": "v1/items"},
             {"host": "api.example.test", "path_exact": "/v1?q=1"},
+            {"host": "api.example.test", "path_exact": "/café"},
+            {"host": "api.example.test", "path_exact": "/has space"},
+            {"host": "api.example.test", "path_exact": "/" + "x" * 1024},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 Rule.http(**kwargs)
@@ -173,6 +179,14 @@ class InlineAccessSerializationTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             Access(rules=[Rule.http(f"h{i}.example.test") for i in range(101)])
+
+    def test_ascii_limits_allow_exact_boundary_values(self):
+        host = ".".join(["a" * 63] * 3 + ["a" * 61])
+        headers = {"X" * 128: "a\t" + "b" * 8190}
+        rule = Rule.http(host, path_exact="/" + "x" * 1023, set_request_headers=headers)
+        self.assertEqual(rule.set_request_headers, headers)
+        with self.assertRaises(ValueError):
+            Rule.http(host + "a")
 
     def test_overlapping_rules_with_same_headers_are_allowed(self):
         access = Access(
@@ -195,7 +209,7 @@ class InlineAccessSerializationTests(unittest.TestCase):
         http = httpx.Client(transport=httpx.MockTransport(answer))
         self.addCleanup(http.close)
         with patch("adx_environment._transport.acquire_shared_http_client", return_value=http):
-            with self.assertRaises(EnvironmentError) as raised:
+            with self.assertRaises(adx_environment.EnvironmentError) as raised:
                 Environment(
                     image="python:3.12-slim",
                     access=Access(rules=[Rule.http("api.example.test")]),

@@ -1,9 +1,14 @@
-# ruff: noqa: T201 - the quickstart prints its HTTP result for the caller.
+import logging
 import os
 import shlex
+import sys
 
 from adx_environment import Access, ConnectionConfig, Environment, Rule
 
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+logger.addHandler(logging.StreamHandler(sys.stdout))
+logger.propagate = False
 host = os.environ["REPORT_HOST"]           # 例：reports.example.test
 port = int(os.getenv("REPORT_PORT", "80"))
 image = os.environ["ADX_TEST_IMAGE"]       # 内含 Execd 和 python3
@@ -22,7 +27,7 @@ access = Access(rules=[
 ])
 
 # 在沙箱内按域名访问；不需要指定代理地址或手工设置 X-Report-Source。
-client = """
+CLIENT = """
 import http.client, sys
 conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=8)
 conn.request("POST", "/v1/reports?source=demo", body=b"{}",
@@ -34,8 +39,8 @@ conn.close()
 with Environment(image=image, runtime="runsc", connection=connection,
                  access=access) as env:
     result = env.commands.run(
-        shlex.join(["python3", "-c", client, host, str(port)]), timeout=15
+        shlex.join(["python3", "-c", CLIENT, host, str(port)]), timeout=15
     )
     if result.exit_code != 0:
         raise RuntimeError(f"沙箱命令失败，退出码：{result.exit_code}")
-    print("Environment:", env.id, "HTTP:", result.stdout.strip())
+    logger.info("Environment: %s HTTP: %s", env.id, result.stdout.strip())

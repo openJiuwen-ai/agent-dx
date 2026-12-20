@@ -10,7 +10,8 @@ import shlex
 import subprocess
 import sys
 
-from adx_environment import Access, ConnectionConfig, Environment, EnvironmentError, Rule, resources
+from adx_environment import Access, ConnectionConfig, Environment, Rule, resources
+from adx_environment import EnvironmentError as AdxEnvironmentError
 from egress_dns import REPORT
 from egress_ready import wait_for_access
 
@@ -84,7 +85,7 @@ def verify(args, connection):
             try:
                 with Environment(**options, access=access):
                     raise AssertionError("Access was silently accepted by an unsupported deployment")
-            except EnvironmentError as exc:
+            except AdxEnvironmentError as exc:
                 if exc.code != "CONFLICT" or "no registered node supports inline access" not in str(exc):
                     raise
                 logging.info("Access creation rejected: %s", exc.code)

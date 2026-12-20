@@ -4,9 +4,10 @@ import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import combinations
 from types import MappingProxyType
 from enum import Enum
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, TypeGuard, Union
 
 import idna
 
@@ -1018,22 +1019,19 @@ _MAX_ACCESS_HEADER_NAME_BYTES = 128
 _MAX_ACCESS_HEADER_VALUE_BYTES = 8192
 
 
+def _bounded_ascii(value: object, limit: int) -> TypeGuard[str]:
+    return isinstance(value, str) and 0 < len(value) <= limit and value.isascii()
+
+
 def _validate_access_header(name: object, value: object) -> None:
-    if (
-        not isinstance(name, str)
-        or not name
-        or len(name) > _MAX_ACCESS_HEADER_NAME_BYTES
-        or not name.isascii()
-        or not all(c.isalnum() or c in _ACCESS_HEADER_TOKEN_CHARS for c in name)
+    if not _bounded_ascii(name, _MAX_ACCESS_HEADER_NAME_BYTES) or not all(
+        c.isalnum() or c in _ACCESS_HEADER_TOKEN_CHARS for c in name
     ):
         raise ValueError("request header name must be a valid HTTP header token")
     if name.lower() in _ACCESS_FORBIDDEN_HEADERS:
         raise ValueError(f"request header {name} is a control header and cannot be overridden")
     if (
-        not isinstance(value, str)
-        or not value
-        or len(value) > _MAX_ACCESS_HEADER_VALUE_BYTES
-        or not value.isascii()
+        not _bounded_ascii(value, _MAX_ACCESS_HEADER_VALUE_BYTES)
         or not value.strip(" \t")
         or any(not (c == "\t" or 0x20 <= ord(c) <= 0x7E) for c in value)
     ):
@@ -1043,13 +1041,7 @@ def _validate_access_header(name: object, value: object) -> None:
 
 
 def _valid_access_host(host: object) -> bool:
-    if (
-        not isinstance(host, str)
-        or not host
-        or len(host) > _MAX_ACCESS_HOST_BYTES
-        or not host.isascii()
-        or host.endswith(".")
-    ):
+    if not _bounded_ascii(host, _MAX_ACCESS_HOST_BYTES):
         return False
     try:
         ipaddress.ip_address(host)
@@ -1059,13 +1051,9 @@ def _valid_access_host(host: object) -> bool:
         return False
     all_numeric = True
     for label in host.split("."):
-        if (
-            not label
-            or len(label) > 63
-            or not (label[0].isascii() and label[0].isalnum())
-            or not (label[-1].isascii() and label[-1].isalnum())
-            or not all(c.isascii() and (c.isalnum() or c == "-") for c in label)
-        ):
+        if not 1 <= len(label) <= 63 or label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(c.isalnum() or c == "-" for c in label):
             return False
         if not label.isdigit():
             all_numeric = False
@@ -1113,13 +1101,9 @@ class Rule:
         ):
             raise ValueError("method must be an uppercase HTTP verb")
         if self.path_exact is not None:
-            if (
-                not isinstance(self.path_exact, str)
-                or not self.path_exact.startswith("/")
-                or len(self.path_exact) > _MAX_ACCESS_PATH_BYTES
-                or not self.path_exact.isascii()
-                or "?" in self.path_exact
-                or any(not (0x21 <= ord(c) <= 0x7E) for c in self.path_exact)
+            path = self.path_exact
+            if not _bounded_ascii(path, _MAX_ACCESS_PATH_BYTES) or not path.startswith("/") or any(
+                c == "?" or not 0x21 <= ord(c) <= 0x7E for c in path
             ):
                 raise ValueError(
                     "path_exact must start with /, exclude query strings, and stay within 1024 printable bytes"
@@ -1168,16 +1152,14 @@ class Rule:
             result["setRequestHeaders"] = dict(self.set_request_headers)
         return result
 
-    def _overlaps(self, other: "Rule") -> bool:
-        return (
-            self.host.lower() == other.host.lower()
-            and self.port == other.port
-            and _access_option_overlaps(self.method, other.method)
-            and _access_option_overlaps(self.path_exact, other.path_exact)
-        )
 
-    def _same_headers(self, other: "Rule") -> bool:
-        return _access_same_headers(self.set_request_headers, other.set_request_headers)
+def _access_rules_overlap(left: Rule, right: Rule) -> bool:
+    return (
+        left.host.lower() == right.host.lower()
+        and left.port == right.port
+        and _access_option_overlaps(left.method, right.method)
+        and _access_option_overlaps(left.path_exact, right.path_exact)
+    )
 
 
 @dataclass(frozen=True)
@@ -1199,12 +1181,13 @@ class Access:
             raise TypeError("rules must contain only Rule objects")
         if not rules or len(rules) > _MAX_ACCESS_RULES:
             raise ValueError("inlinePolicy must carry 1..=100 rules")
-        for index, left in enumerate(rules):
-            for right in rules[index + 1 :]:
-                if left._overlaps(right) and not left._same_headers(right):
-                    raise ValueError(
-                        "rules that can match the same request must set the same request headers"
-                    )
+        for left, right in combinations(rules, 2):
+            if _access_rules_overlap(left, right) and not _access_same_headers(
+                left.set_request_headers, right.set_request_headers
+            ):
+                raise ValueError(
+                    "rules that can match the same request must set the same request headers"
+                )
         object.__setattr__(self, "rules", rules)
 
     def __repr__(self) -> str:

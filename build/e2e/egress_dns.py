@@ -21,13 +21,15 @@ def serve(directory, reports=False):
     """Serve authoritative A records and echo actual HTTP arrivals inside the upstream namespace."""
     from dnslib import A, QTYPE, RR, DNSRecord
 
+    known_hosts = (MODEL, DOCS, REPORT) if reports else (MODEL, DOCS)
+
     class DNS(BaseRequestHandler):
         def handle(self):
             data, sock = self.request
             query = DNSRecord.parse(data)
             reply = query.reply()
             host = str(query.q.qname).rstrip(".")
-            if query.q.qtype == QTYPE.A and (host in (MODEL, DOCS) or (reports and host == REPORT)):
+            if query.q.qtype == QTYPE.A and host in known_hosts:
                 ttl, addresses = 60, [FIRST]
                 if host == MODEL:
                     ttl, *addresses = (directory / "answers").read_text(encoding="ascii").split()
@@ -37,7 +39,7 @@ def serve(directory, reports=False):
             sock.sendto(reply.pack(), self.client_address)
 
     class Echo(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler dispatches by HTTP method.
+        def echo(self):
             marker = self.headers.get("X-ADX-Test", "absent")
             row = f"{self.connection.getsockname()[0]} {self.headers['Host']} {self.path} {marker}\n"
             with (directory / "arrivals").open("a", encoding="ascii") as log:
@@ -47,8 +49,10 @@ def serve(directory, reports=False):
             self.end_headers()
             self.wfile.write(row.encode("ascii"))
 
+        do_GET = echo
+
     class Reports(BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802
+        def record_report(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             row = dict(
                 method=self.command, target=self.path, host=self.headers.get("Host"),
@@ -61,7 +65,7 @@ def serve(directory, reports=False):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        do_GET = do_POST
+        do_GET = do_POST = record_report
 
     if reports:
         sink = ThreadingHTTPServer((FIRST, 80), Reports)
@@ -93,7 +97,8 @@ def verify(args):
         result = env.commands.run(f"nslookup -type=a {host}", timeout=10)
         logging.info("lookup %s: %s %s", host, result.stdout, result.stderr)
         answers = {line.split()[-1] for line in result.stdout.splitlines() if line.startswith("Address: ")}
-        assert result.exit_code == 0 and answers == set(addresses), result
+        if result.exit_code != 0 or answers != set(addresses):
+            raise AssertionError(result)
 
     def learn(*addresses, ttl=60):
         (args.directory / "answers").write_text(f"{ttl} {' '.join(addresses)}\n", encoding="ascii")
@@ -106,15 +111,18 @@ def verify(args):
         result = env.commands.run(f"{cmd} | timeout 3 nc {ip} {port}", timeout=10)
         logging.info("%s %s %s:%s %s: %s %r", route, path, ip, port, host, result.exit_code, result.stdout)
         if route == "blocked":
-            assert result.exit_code != 0 and not result.stdout, result
+            if result.exit_code == 0 or result.stdout:
+                raise AssertionError(result)
         elif route == "denied":
-            assert result.stdout.startswith("HTTP/1.1 403"), result
+            if not result.stdout.startswith("HTTP/1.1 403"):
+                raise AssertionError(result)
         else:
             # Echo speaks HTTP/1.0; the ADX proxy replies to this client with HTTP/1.1.
             version = "1.0" if route == "direct" else "1.1"
             marker = "verified" if route == "inject" else "absent"
             row = f"{ip} {host}:{port} {path} {marker}"
-            assert result.stdout.startswith(f"HTTP/{version} 200") and row in result.stdout, result
+            if not result.stdout.startswith(f"HTTP/{version} 200") or row not in result.stdout:
+                raise AssertionError(result)
             expected.append(row)
 
     image = LocalRootfs(path=str(args.rootfs))
@@ -162,7 +170,8 @@ def verify(args):
         env.update_network_policy(NetworkPolicy(traffic=TrafficPolicy(rules=[deny])))
         request(SECOND, "/ok", "blocked")
     actual = (args.directory / "arrivals").read_text(encoding="ascii").splitlines()
-    assert expected == actual, actual
+    if expected != actual:
+        raise AssertionError(f"Unexpected arrivals: {actual!r}, expected {expected!r}")
     logging.info("PASS: %s exact HTTP arrivals", len(actual))
 
 
