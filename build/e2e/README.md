@@ -1035,3 +1035,13 @@ adxlet thread blocked in `pipe_read` on that file descriptor, then checks a live
 for more than the standard 30-second heartbeat expiry window, the same node session and backend identity, creation through
 the public SDK using expired capacity, observation recovery and physical cleanup.
 It targets sampling isolation; it does not simulate an uninterruptible disk fault.
+
+## Selective egress fixture
+
+Set `ADX_E2E_EGRESS=1` for `configure.py` on Linux workers with runsc and a
+sandboxd build supporting selective delivery. Set `ADX_E2E_RUNSC_NODE=node2`
+to restrict this setup to node2. The fixture enables bpfnat and the network ACL,
+and uses port 19004 for both sandboxd and Relay. With
+`ADX_E2E_RELAY_MODE=standalone`, only Relay receives the listener settings.
+The default backend pin does not support this fixture. See
+[Relay deployment requirements](../../docs/testing/relay-process-modes.md).

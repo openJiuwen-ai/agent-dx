@@ -1506,6 +1506,9 @@ impl Controller {
             None
         };
         if observation.as_ref().is_some_and(|status| status.running) {
+            // A failed install leaves only this controller fenced. Its next
+            // authority check retries recovery before reopening the route.
+            self.services.ensure_egress_ready(&self.record).await?;
             self.services.readiness.expect_runtime(&self.record)?;
             if let Some(control) = &self.services.runtime_control {
                 control.expect_runtime(&self.record)?;

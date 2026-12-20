@@ -13,9 +13,7 @@
 {{- end -}}
 {{- if hasKey $n "egress" -}}
 {{- $eg := deepCopy $n.egress -}}
-{{- if not (dig "endpoint" "" $eg) -}}
-{{- $_ := set $eg "endpoint" "0.0.0.0:19004" -}}
-{{- end -}}
+{{- $_ := set $eg "endpoint" (include "adx.runtime.egressEndpoint" $eg) -}}
 {{- if hasKey $n "runtime_control_port" -}}
 {{- $rc := printf "${ADX_NODE_HOST}:%v" $n.runtime_control_port -}}
 {{- $ie := default (list) (dig "internal_endpoints" (list) $eg) -}}

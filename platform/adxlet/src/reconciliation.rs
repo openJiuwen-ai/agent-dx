@@ -357,14 +357,6 @@ impl Adxlet {
                     && r.spec.tenant_id == runtime.tenant_id
             }) {
                 self.restore_execution(record, &runtime.runtime_id)?;
-                // Only Access executions re-register their static config. Older
-                // revisions of the same environment are orphans, reaped by
-                // the controller's authority check instead.
-                if record.runtime.id == runtime.runtime_id {
-                    if let Err(error) = self.services.note_egress_adoption(record).await {
-                        deferred(&mut failure, &record.spec.id, error);
-                    }
-                }
             }
         }
         let protected = stream::iter(controllers.clone())

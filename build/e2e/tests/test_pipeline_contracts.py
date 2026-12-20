@@ -175,6 +175,14 @@ class PipelineContracts(unittest.TestCase):
                 env=env, capture_output=True, text=True, check=True,
             )
             commands = [json.loads(line) for line in calls.read_text().splitlines()]
+            for test in (
+                "assigned_reservation_carries_the_create_time_access_authority",
+                "first_publication_installs_the_access_authority_of_a_memory_reservation",
+            ):
+                selected = [command for command in commands if test in command]
+                self.assertEqual(len(selected), 1, commands)
+                self.assertIn("--lib", selected[0])
+                self.assertIn("--ignored", selected[0])
             for suite in ("lease::", "standby::"):
                 selected = [command for command in commands if suite in command]
                 self.assertEqual(len(selected), 1, commands)

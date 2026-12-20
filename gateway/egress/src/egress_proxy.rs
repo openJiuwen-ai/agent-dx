@@ -126,7 +126,8 @@ impl EgressProxy {
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
         let proxy = Arc::new(self);
         loop {
-            let (stream, peer) = listener.accept().await.map_err(io_error)?;
+            let (stream, peer) =
+                adx_transport::listener::accept_with_backoff(&listener, "egress").await;
             let proxy = proxy.clone();
             tokio::spawn(async move {
                 let _ = handle(proxy, stream, peer).await;
@@ -2217,8 +2218,7 @@ mod tests {
         client.write(request.as_bytes()).await;
         let first = String::from_utf8(client.read_response().await).unwrap();
         assert!(first.starts_with("HTTP/1.1 200 OK"));
-        manager.drop_entry("env-1").await;
-        sources.forget_environment("env-1");
+        manager.drop_entry("env-1", &sources).await;
         client.write(request.as_bytes()).await;
         let denied = String::from_utf8(client.read_response().await).unwrap();
         assert!(denied.starts_with("HTTP/1.1 451 unmapped source"));

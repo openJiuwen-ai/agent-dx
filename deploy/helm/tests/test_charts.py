@@ -228,7 +228,9 @@ class CoreHelmChartTests(unittest.TestCase):
 
     def test_node_rejects_ambiguous_checkpoint_runtime_binary_paths(self):
         for path in ("usr/bin/runsc", "/usr//bin/runsc", "/usr/bin/./runsc", "/usr/bin/../runsc", "/usr/bin/runsc/"):
-            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
+            with self.subTest(path=path), self.assertRaisesRegex(
+                AssertionError, r"checkpoint_runtime_binaries[./]runsc"
+            ):
                 _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
 
     def test_node_workload_is_independent_of_control_image_updates(self):
@@ -630,11 +632,27 @@ class CoreHelmChartTests(unittest.TestCase):
         deployment = json.loads(core[("ConfigMap", bootstrap)]["data"]["deployment.yaml"])
         return core, pod, deployment
 
+    def _sandboxd_network(self, core):
+        config = next(d["data"]["config.toml"] for d in core.values() if "config.toml" in d.get("data", {}))
+        return tomllib.loads(config)["plugin"]["network"]
+
+    def test_node_egress_matches_sandboxd_delivery_port(self):
+        core, _, deployment = self._node_deployment(_render_core(extra=["node.egress.endpoint=0.0.0.0:23333"]))
+        network = self._sandboxd_network(core)
+        self.assertTrue(network["enable_network_acl"])
+        self.assertEqual(network["nat_backend"], "bpfnat")
+        self.assertEqual(network["selective_egress_port"], 23333)
+        self.assertEqual(deployment["services"][0]["config"]["egress"]["endpoint"], "0.0.0.0:23333")
+        for endpoint in ("127.0.0.1:19004", "0.0.0.0:0", "0.0.0.0:65536"):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(AssertionError, "node.egress.endpoint"):
+                _render_core(extra=[f"node.egress.endpoint={endpoint}"])
+
     def test_node_egress_reaches_adxlet_with_defaults(self):
         core, pod, deployment = self._node_deployment(
             _render_core(extra_json=['node.egress={"internal_endpoints":["10.0.0.5:9000"]}'])
         )
         self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))
+        self.assertEqual(self._sandboxd_network(core)["selective_egress_port"], 19004)
         egress_config = deployment["services"][0]["config"]["egress"]
         self.assertEqual(egress_config["endpoint"], "0.0.0.0:19004")
         self.assertNotIn("sandbox_cidr", egress_config)
@@ -643,5 +661,8 @@ class CoreHelmChartTests(unittest.TestCase):
 
     def test_default_render_has_no_egress_and_no_ca_secret(self):
         core, pod, deployment = self._node_deployment(_render_core())
+        network = self._sandboxd_network(core)
+        self.assertEqual(network["nat_backend"], "iptables")
+        self.assertNotIn("selective_egress_port", network)
         self.assertNotIn("egress", deployment["services"][0]["config"])
         self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))

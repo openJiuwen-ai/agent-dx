@@ -327,13 +327,12 @@ values:
 }
 ```
 
-The same response shape is used for SSE `final` events and for replay of the
-same request ID and content. `requestId` replays return the original result and
-do not create a new Environment or version. Unmanaged Environments omit
-`access`. A replay that requests `access` against an existing Environment whose
-record is unmanaged fails with `FAILED_PRECONDITION` rather than succeeding
-without the requested configuration. Instance and lifecycle views do not expose
-the access rules or header values.
+SSE `final` events use the same response shape. While the tenant and
+`X-Request-Id` association is retained, a valid replay resolves the original
+Environment even if the submitted rules differ. It does not change the rules or
+create another revision. Unmanaged Environments omit `access`. Requesting
+`access` for an existing unmanaged Environment fails with `FAILED_PRECONDITION`.
+Instance and lifecycle views omit rules and header values.
 
 At request time the Egress data plane enforces the rules independently of the
 network ACL, which still applies first. Each HTTP/1.1 request on a managed
@@ -343,8 +342,11 @@ with the actual destination endpoint. Other HTTP Hosts on the same endpoint
 receive no injected headers. A method/path miss on a selected Host is denied.
 Same-name headers are replaced case-insensitively. No
 authorization or header value carries over to the next request on a reused
-connection. Any parse, verification or header-setting failure rejects the whole
-request with `403 egress denied` without connecting to the upstream and closes
+connection. Policy, destination verification and header replacement failures
+return `403 egress denied` before connecting upstream. An unmapped source
+receives `451`. Invalid Host or Content-Length returns `400`, a first-packet
+timeout returns `408`, other unsupported request syntax or protocols return
+`501`, and TLS or an unreachable upstream returns `502`. These failures close
 the connection. Responses are forwarded with their framing (`Content-Length`,
 `chunked`, or no body for HEAD/204/304) and hop-by-hop headers removed; the
 client connection remains reusable unless the client sent `Connection: close`
@@ -356,14 +358,12 @@ Audit records carry `environment_id`, `policy_revision` (`1`), `rule_index`
 (zero-based in submission order) and header names only; header values never
 appear in logs, errors, audit records or read responses.
 
-The access rules persist with the Environment record and its header values are
-encrypted at rest with the platform key. Pause cleans up the node data-plane
-entry but retains the persisted configuration; resume reloads and re-applies the
-same version before the runtime becomes ready, and fails closed if the header
-values cannot be restored safely. Delete removes the persisted configuration and
-any hosted values and stops injection. Snapshot creation and Fork do not
-inherit the source Environment's access rules or credentials; a new Environment
-receives them only when its create request carries `access` explicitly.
+The platform stores rules and header values as plain configuration in the
+Environment record. Use only non-secret request headers. There is no
+field-level encryption or credential lifecycle for these values. Pause
+withdraws the runtime binding and retains the configuration. Resume reinstalls
+it before readiness. Delete stops injection. Snapshot creation and Fork do
+not transfer rules to a new Environment. Supply `access` explicitly on create.
 
 ## Idle pause and auto resume
 

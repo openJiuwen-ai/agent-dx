@@ -98,8 +98,9 @@ impl Contract for EgressControlService {
         request: Request<pb::DropEnvironmentRequest>,
     ) -> std::result::Result<Response<pb::DropEnvironmentResponse>, Status> {
         let environment_id = request.into_inner().environment_id;
-        let _ = self.manager.drop_entry(&environment_id).await;
-        self.sources.forget_environment(&environment_id);
+        self.manager
+            .drop_entry(&environment_id, &self.sources)
+            .await;
         Ok(Response::new(pb::DropEnvironmentResponse {}))
     }
 
@@ -108,8 +109,9 @@ impl Contract for EgressControlService {
         request: Request<pb::DropBindingForRestartRequest>,
     ) -> std::result::Result<Response<pb::DropBindingForRestartResponse>, Status> {
         let environment_id = request.into_inner().environment_id;
-        let _ = self.manager.drop_entry(&environment_id).await;
-        self.sources.forget_environment(&environment_id);
+        self.manager
+            .drop_entry(&environment_id, &self.sources)
+            .await;
         Ok(Response::new(pb::DropBindingForRestartResponse {}))
     }
 
@@ -118,8 +120,7 @@ impl Contract for EgressControlService {
         request: Request<pb::DropRuntimeRequest>,
     ) -> std::result::Result<Response<pb::DropRuntimeResponse>, Status> {
         let runtime_id = request.into_inner().runtime_id;
-        let _ = self.manager.drop_runtime(&runtime_id).await;
-        self.sources.forget_runtime(&runtime_id);
+        self.manager.drop_runtime(&runtime_id, &self.sources).await;
         Ok(Response::new(pb::DropRuntimeResponse {}))
     }
 
@@ -306,6 +307,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(unreadable.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn delayed_install_cannot_replace_a_newer_runtime_in_the_same_generation() {
+        let (service, sources) = server();
+        service
+            .install_egress(Request::new(pb::InstallEgressRequest {
+                runtime_id: "env-1-5-r2".into(),
+                ..install_request("env-1")
+            }))
+            .await
+            .unwrap();
+        let stale = service
+            .install_egress(Request::new(install_request("env-1")))
+            .await;
+        assert!(stale.is_err());
+        assert_eq!(
+            sources.resolve(SANDBOX_IP).unwrap().runtime_id,
+            "env-1-5-r2"
+        );
     }
 
     #[tokio::test]

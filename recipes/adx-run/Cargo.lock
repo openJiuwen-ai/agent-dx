@@ -201,6 +201,7 @@ dependencies = [
  "adx-core",
  "adx-observability",
  "adx-protocol",
+ "adx-transport",
  "async-trait",
  "serde",
  "socket2 0.6.5",

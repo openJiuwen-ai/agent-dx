@@ -1870,9 +1870,10 @@ components:
             request only. Missing headers are added and existing same-name
             headers are replaced case-insensitively. Header names are
             case-insensitively unique; control headers, invalid names, empty
-            values, newlines and non-printable values are rejected. Values
-            are secrets: never returned, logged, audited or placed in error
-            messages. Omission or an empty map leaves request headers
+            values, newlines and non-printable values are rejected. Use only
+            non-secret values. The Environment record stores them as plain
+            configuration. Public read responses omit these values.
+            Omission or an empty map leaves request headers
             unchanged.
       examples:
         - match:

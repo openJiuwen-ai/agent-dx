@@ -650,18 +650,15 @@ pub(crate) struct Services {
     /// configuration carries an `egress` section; access-managed
     /// environments cannot start or resume without it.
     egress: Option<Arc<egress_control::EgressControl>>,
-    /// The runtime bindings the node asked the data plane to hold, by
-    /// environment: every installed or adopted execution it did not
-    /// release. A replay re-registers exactly these.
-    egress_bindings: Mutex<BTreeMap<String, EgressBinding>>,
-    /// Runs the data plane's binding changes one at a time — a release,
-    /// a replay — so a replay never re-registers an execution whose
-    /// release it would race with.
-    egress_serial: tokio::sync::Mutex<()>,
+    /// Only map lookup holds the node lock. Each controller serializes its
+    /// own installs and releases with Relay replay through a separate slot.
+    egress_bindings: Mutex<BTreeMap<String, EgressSlot>>,
 }
 
-/// One runtime binding the node holds on the data plane.
-#[derive(Clone)]
+// A queued replay can outlive removal from the map. Clearing the slot
+// before teardown prevents that replay from reviving an old execution.
+type EgressSlot = Arc<tokio::sync::Mutex<Option<EgressBinding>>>;
+
 struct EgressBinding {
     identity: adx_core::runtime::RuntimeIdentity,
     sandbox_ip: Option<std::net::IpAddr>,
@@ -689,81 +686,87 @@ impl Services {
         self.routes.reopen(record).await
     }
 
-    /// Only Access installations depend on Relay. Ordinary sandboxes stay DIRECT.
+    /// Ordinary sandboxes stay DIRECT. Keep the desired binding on a
+    /// transient failure so both Relay replay and controller recovery can
+    /// retry it. Failed starts withdraw it through normal cleanup.
     async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<()> {
-        match (&self.egress, record.spec.access.as_ref()) {
-            (_, None) => Ok(()),
-            (Some(control), Some(config)) => {
-                let binding = EgressBinding {
-                    identity: execution_identity(record),
-                    sandbox_ip: record.runtime.ip,
-                    config: config.clone(),
-                };
-                // Boxed: the start chain's own state already sits near the
-                // debug test-thread stack budget; the action must not add
-                // to it.
-                Box::pin(control.install(&binding.identity, binding.sandbox_ip, config.clone()))
-                    .await?;
-                self.hold_egress_binding(binding);
-                Ok(())
-            }
-            (None, Some(_)) => Err(Error::Invalid(
+        let Some(config) = &record.spec.access else {
+            return Ok(());
+        };
+        let control = self.egress.as_ref().ok_or_else(|| {
+            Error::Invalid(
                 "access-managed environment requires the egress data plane; configure egress"
                     .into(),
-            )),
+            )
+        })?;
+        let slot = self
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .entry(record.spec.id.clone())
+            .or_default()
+            .clone();
+        let mut current = slot.lock().await;
+        let binding = current.insert(EgressBinding {
+            identity: execution_identity(record),
+            sandbox_ip: record.runtime.ip,
+            config: config.clone(),
+        });
+        Box::pin(binding.install(control)).await
+    }
+
+    async fn forget_egress(&self, environment_id: &str, runtime_id: Option<&str>) {
+        let slot = self
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(environment_id)
+            .cloned();
+        if let Some(slot) = slot {
+            let mut current = slot.lock().await;
+            if runtime_id.is_some_and(|id| {
+                current
+                    .as_ref()
+                    .is_none_or(|binding| binding.identity.runtime_id != id)
+            }) {
+                return;
+            }
+            *current = None;
+            self.egress_bindings
+                .lock()
+                .expect("shared state lock poisoned")
+                .remove(environment_id);
         }
     }
 
-    fn hold_egress_binding(&self, binding: EgressBinding) {
-        self.egress_bindings
-            .lock()
-            .expect("shared state lock poisoned")
-            .insert(binding.identity.environment_id.clone(), binding);
-    }
-
-    /// Forget the bindings `matching` selects. Called under the
-    /// serialization of the data plane's binding changes.
-    fn forget_egress_bindings(&self, matching: impl Fn(&EgressBinding) -> bool) {
-        self.egress_bindings
-            .lock()
-            .expect("shared state lock poisoned")
-            .retain(|_, binding| !matching(binding));
-    }
-
-    /// Release one environment's entry during terminal teardown (pause,
-    /// destroy, reassignment), between route retirement and runtime
-    /// removal. The whole entry goes; a resume re-creates it from the
-    /// directive's configuration.
     async fn drop_egress(&self, environment_id: &str) {
-        let _serial = self.egress_serial.lock().await;
-        self.forget_egress_bindings(|binding| binding.identity.environment_id == environment_id);
         if let Some(control) = &self.egress {
+            self.forget_egress(environment_id, None).await;
             control.drop_environment(environment_id).await;
         }
     }
 
-    /// Clear only the runtime binding while a local crash-restart is
-    /// pending: the entry's truth stays, so the restart re-installs
-    /// without a Coordinator directive.
     async fn drop_egress_binding(&self, environment_id: &str) {
-        let _serial = self.egress_serial.lock().await;
-        self.forget_egress_bindings(|binding| binding.identity.environment_id == environment_id);
         if let Some(control) = &self.egress {
+            self.forget_egress(environment_id, None).await;
             control.drop_binding_for_restart(environment_id).await;
         }
     }
 
-    /// Best-effort release for one orphaned runtime.
-    async fn drop_egress_runtime(&self, runtime_id: &str) {
-        let _serial = self.egress_serial.lock().await;
-        self.forget_egress_bindings(|binding| binding.identity.runtime_id == runtime_id);
+    async fn drop_egress_runtime(&self, runtime: &RuntimeObservation) {
         if let Some(control) = &self.egress {
-            control.drop_runtime(runtime_id).await;
+            self.forget_egress(&runtime.environment_id, Some(&runtime.runtime_id))
+                .await;
+            control.drop_runtime(&runtime.runtime_id).await;
         }
     }
+}
 
-    async fn note_egress_adoption(&self, record: &EnvironmentRecord) -> Result<()> {
-        self.ensure_egress_ready(record).await
+impl EgressBinding {
+    async fn install(&self, control: &egress_control::EgressControl) -> Result<()> {
+        control
+            .install(&self.identity, self.sandbox_ip, self.config.clone())
+            .await
     }
 }
 
@@ -895,7 +898,6 @@ impl Adxlet {
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
                 egress: None,
                 egress_bindings: Mutex::new(BTreeMap::new()),
-                egress_serial: tokio::sync::Mutex::new(()),
             }),
             environments: Arc::default(),
             reconciliation_overflow: Arc::default(),
@@ -961,19 +963,15 @@ impl Adxlet {
         Ok(self)
     }
 
-    /// Re-register every runtime binding the node holds with the data
-    /// plane: the replay a data plane needs after it restarted and holds
-    /// no entry. A managed binding installs its static configuration
-    /// again. A data plane
-    /// that cannot be reached fails the replay; an execution it refuses
-    /// is logged and skipped. A binding the node released is not part of
-    /// the replay.
+    /// Replay every live binding after Relay restarts. Bound concurrent
+    /// connections and finish other environments even if one is refused.
     pub async fn replay_egress_adoption(&self) -> Result<()> {
-        let Some(control) = self.services.egress.clone() else {
+        use futures_util::{stream, StreamExt};
+
+        let Some(control) = &self.services.egress else {
             return Ok(());
         };
-        let _serial = self.services.egress_serial.lock().await;
-        let bindings: Vec<EgressBinding> = self
+        let slots: Vec<_> = self
             .services
             .egress_bindings
             .lock()
@@ -981,24 +979,20 @@ impl Adxlet {
             .values()
             .cloned()
             .collect();
-        for binding in bindings {
-            // Boxed like the start gate: the action must not add to the
-            // state the caller already keeps on its stack.
-            let replayed =
-                Box::pin(control.install(&binding.identity, binding.sandbox_ip, binding.config))
-                    .await;
-            if let Err(error) = replayed {
-                if matches!(error, Error::Unavailable(_)) {
-                    return Err(error);
+        let mut installs = stream::iter(slots)
+            .map(|slot| async move {
+                let current = slot.lock().await;
+                match current.as_ref() {
+                    Some(binding) => binding.install(control).await,
+                    None => Ok(()),
                 }
-                adx_observability::warn!(
-                    environment_id = %binding.identity.environment_id,
-                    %error,
-                    "bound execution was not replayed onto the Egress data plane"
-                );
-            }
+            })
+            .buffer_unordered(8);
+        let mut result = Ok(());
+        while let Some(outcome) = installs.next().await {
+            result = result.and(outcome);
         }
-        Ok(())
+        result
     }
 
     pub fn with_runtime_control(

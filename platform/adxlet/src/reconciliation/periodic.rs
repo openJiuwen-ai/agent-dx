@@ -90,7 +90,7 @@ impl Adxlet {
             if retire_route {
                 self.services.routes.retire_orphan(&runtime).await?;
             }
-            self.services.drop_egress_runtime(&runtime.runtime_id).await;
+            self.services.drop_egress_runtime(&runtime).await;
             self.services.runtime.remove(&runtime.runtime_id).await
         })
         .await

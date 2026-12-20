@@ -1092,8 +1092,9 @@ def _access_option_overlaps(left: Optional[str], right: Optional[str]) -> bool:
 class Rule:
     """One inline egress rule matching an HTTP/1.1 request.
 
-    ``set_request_headers`` values are secrets: they are omitted from the
-    object ``repr`` and never included in validation errors.
+    Use only non-secret ``set_request_headers`` values. The Environment
+    record stores them as plain configuration. The SDK omits them from
+    ``repr`` and validation errors.
     """
 
     host: str

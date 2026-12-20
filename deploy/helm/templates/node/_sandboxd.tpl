@@ -1,11 +1,25 @@
+{{- define "adx.runtime.egressEndpoint" -}}
+{{- $endpoint := default "0.0.0.0:19004" .endpoint -}}
+{{- if or (not (regexMatch "^0[.]0[.]0[.]0:[1-9][0-9]{0,4}$" $endpoint)) (gt (int (last (splitList ":" $endpoint))) 65535) -}}
+{{- fail "node.egress.endpoint must be 0.0.0.0:<port> with port in 1..65535" -}}
+{{- end -}}
+{{- $endpoint -}}
+{{- end -}}
+
 {{- define "adx.runtime.sandboxdConfig" -}}
 rootDir = "/work/sandboxd/root"
 storeDir = "/work/sandboxd/store"
 [plugin.network]
 ip_range = {{ .node.sandbox_gateway_cidr | toJson }}
-nat_backend = "iptables"
 enable_local_dnat = true
+{{- if hasKey .node "egress" }}
+nat_backend = "bpfnat"
+enable_network_acl = true
+selective_egress_port = {{ last (splitList ":" (include "adx.runtime.egressEndpoint" .node.egress)) }}
+{{- else }}
+nat_backend = "iptables"
 enable_network_acl = {{ dig "enabled" true .sandbox_network }}
+{{- end }}
 [plugin.resource]
 disable_cgroup = false
 cpu_limit_mode = "quota"

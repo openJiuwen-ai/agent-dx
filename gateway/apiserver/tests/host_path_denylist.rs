@@ -620,7 +620,7 @@ async fn the_administrator_api_rejects_tenants_bad_paths_and_unknown_fields() {
 }
 
 #[tokio::test]
-async fn capabilities_advertise_the_denylist_contract() {
+async fn capabilities_advertise_the_denylist_and_inline_access_contracts() {
     let fixture = AdminFixture::new().await;
     let (status, body) = fixture
         .call("GET", "/api/environment/v1/capabilities", TENANT_KEY, "")
@@ -630,7 +630,7 @@ async fn capabilities_advertise_the_denylist_contract() {
         .as_array()
         .unwrap()
         .contains(&json!("host-path-denylist-v1")));
-    assert!(!body["capabilities"]
+    assert!(body["capabilities"]
         .as_array()
         .unwrap()
         .contains(&json!("inline-access-v1")));

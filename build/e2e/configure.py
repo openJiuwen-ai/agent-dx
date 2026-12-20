@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from cgroup_limits import v2_directory
-from network_config import sandbox_cidr, sandboxd_gateway_range
+from network_config import configure_egress, sandboxd_gateway_range, sandboxd_network
 
 logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
 
@@ -137,7 +137,11 @@ R.mkdir(exist_ok=True)
 runsc_node = os.getenv('ADX_E2E_RUNSC_NODE', '')
 if runsc_node not in ('', 'node1', 'node2'):
     raise ValueError('invalid E2E runsc node')
-runsc_enabled = runsc_node == node
+egress_flag = os.getenv('ADX_E2E_EGRESS', '0')
+if egress_flag not in ('0', '1'):
+    raise ValueError('invalid E2E egress mode')
+egress_enabled = egress_flag == '1' and runsc_node in ('', node)
+runsc_enabled = runsc_node == node or egress_enabled
 if runsc_enabled and not pathlib.Path('/usr/local/bin/runsc').is_file():
     raise RuntimeError('selected heterogeneous runtime worker has no runsc binary')
 runsc_basic = 'runsc = ""\n' if runsc_enabled else ''
@@ -165,10 +169,7 @@ if registry_auth.exists():
 (R / 'config.toml').write_text(f'''rootDir = "{R}/root"
 storeDir = "{R}/store"
 [plugin.network]
-ip_range = "{sandboxd_gateway_range(node)}"
-nat_backend = "iptables"
-enable_local_dnat = true
-enable_network_acl = true
+{sandboxd_network(node, egress_enabled)}
 [plugin.resource]
 disable_cgroup = false
 cpu_limit_mode = "quota"
@@ -241,10 +242,6 @@ journal_flag = os.getenv('ADX_E2E_SQLITE_FALLBACK', '0')
 if journal_flag not in ('0', '1'):
     raise ValueError('invalid E2E SQLite fallback mode')
 use_journal = journal_flag == '1'
-egress_flag = os.getenv('ADX_E2E_EGRESS', '0')
-if egress_flag not in ('0', '1'):
-    raise ValueError('invalid E2E egress mode')
-egress_enabled = egress_flag == '1'
 if node == 'node1':
     if redis_host == 'coordinator':
         (P / 'redis').mkdir(exist_ok=True)
@@ -332,25 +329,6 @@ node_config = {
         'OTEL_BSP_SCHEDULE_DELAY': '200',
     },
 }
-if egress_enabled:
-    # Sandbox egress E2E: the node's Egress data plane (hosted by the Relay
-    # embedded in the node process). The data plane puts one node-level rule
-    # in place that redirects every TCP connection from the sandbox address
-    # range to its front door, whether or not the sandbox is egress-managed.
-    # 0.0.0.0 binds the front door inside the node container's network
-    # namespace: the rule delivers to the address of the sandbox bridge.
-    #
-    # internal_endpoints lists node-internal listeners that diverted
-    # connections reach verbatim, outside tenant egress adjudication: the
-    # runtime control listener is exempted automatically from its own
-    # `listen` address, so here goes the OTEL collector the sandboxed execd
-    # exports traces to — both are node infrastructure with their own
-    # authentication, not tenant egress targets.
-    node_config['egress'] = {
-        'endpoint': '0.0.0.0:19004',
-        'sandbox_cidr': sandbox_cidr(node),
-        'internal_endpoints': [f'{socket.gethostbyname(host)}:14317'],
-    }
 registry_max_records = os.getenv('ADX_E2E_COMMAND_REGISTRY_MAX_RECORDS', '')
 if registry_max_records:
     if not registry_max_records.isdecimal() or int(registry_max_records) < 1:
@@ -372,9 +350,12 @@ node_config['runtime_control'] = {
     'advertised_address': f'http://{bridge_ip}:19003',
     'key_file': str(P / 'runtime-control-key'),
 }
+relay_env = np.copy()
+if egress_enabled:
+    configure_egress(node_config, relay_env, f'{socket.gethostbyname(host)}:14317')
 add(node, 'adxlet', node_config, np)
 if relay_mode == 'standalone':
-    add('relay', 'relay', {}, np)
+    add('relay', 'relay', {}, relay_env)
 if node == 'node1':
     ingress_mode = os.getenv('ADX_E2E_INGRESS_MODE', 'embedded')
     if ingress_mode not in ('embedded', 'standalone'):

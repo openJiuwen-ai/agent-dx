@@ -242,3 +242,50 @@ fn high_weights_accumulate_without_wrapping_and_zero_disk_is_supported() {
         );
     }
 }
+
+#[test]
+fn inline_access_requires_a_capable_runsc_node_and_cannot_reuse_an_ordinary_placement() {
+    use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
+
+    let framework = Framework::builtin(Placement::Pack);
+    let snapshot = Default::default();
+    let mut spec = request();
+    spec.resources.disk_bytes = 0;
+    let mut node = Node {
+        id: "n".into(),
+        capacity: spec.resources,
+        available: true,
+        labels: Default::default(),
+        devices: vec![],
+        runtime_classes: vec!["runsc".into(), "runc".into()],
+    };
+    let allows = |spec: &EnvironmentSpec, node: &Node| {
+        framework
+            .allows(
+                spec,
+                &Candidate {
+                    node,
+                    available: node.capacity,
+                    devices: &[],
+                    snapshot: &snapshot,
+                    prepared: None,
+                },
+            )
+            .unwrap()
+    };
+    assert!(allows(&spec, &node));
+    assert!(framework.supports_aggregation(&spec, &snapshot));
+    spec.access = Some(Default::default());
+    assert!(!framework.supports_aggregation(&spec, &snapshot));
+    assert!(!allows(&spec, &node));
+    node.labels
+        .insert(NODE_INLINE_ACCESS_LABEL.into(), "v0".into());
+    assert!(!allows(&spec, &node));
+    node.labels.insert(
+        NODE_INLINE_ACCESS_LABEL.into(),
+        NODE_INLINE_ACCESS_V1.into(),
+    );
+    assert!(allows(&spec, &node));
+    spec.runtime_class = "runc".into();
+    assert!(!allows(&spec, &node));
+}

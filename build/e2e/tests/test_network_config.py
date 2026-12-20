@@ -3,6 +3,7 @@
 import importlib.util
 import ipaddress
 from pathlib import Path
+import tomllib
 import unittest
 
 
@@ -10,28 +11,46 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SandboxdNetworkConfigTests(unittest.TestCase):
-    def test_each_node_uses_a_host_address_as_its_default_gateway(self):
+    @classmethod
+    def setUpClass(cls):
         spec = importlib.util.spec_from_file_location(
             "e2e_network_config", ROOT / "network_config.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        cls.network = module
+
+    def test_each_node_uses_a_host_address_as_its_default_gateway(self):
         for node, subnet in (("node1", "10.231.16.0/20"),
                              ("node2", "10.231.32.0/20")):
             with self.subTest(node=node):
-                gateway = ipaddress.ip_interface(module.sandboxd_gateway_range(node))
+                gateway = ipaddress.ip_interface(self.network.sandboxd_gateway_range(node))
                 self.assertEqual(str(gateway.network), subnet)
                 self.assertEqual(gateway.ip, gateway.network.network_address + 1)
                 self.assertNotEqual(gateway.ip, gateway.network.network_address)
 
-    def test_the_diversion_range_is_the_network_of_the_bridge_gateway(self):
-        spec = importlib.util.spec_from_file_location(
-            "e2e_network_config", ROOT / "network_config.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        for node, subnet in (("node1", "10.231.16.0/20"),
-                             ("node2", "10.231.32.0/20")):
-            with self.subTest(node=node):
-                self.assertEqual(module.sandbox_cidr(node), subnet)
+    def test_default_keeps_iptables_without_selective_delivery(self):
+        settings = tomllib.loads(self.network.sandboxd_network("node1", False))
+        self.assertEqual(settings["nat_backend"], "iptables")
+        self.assertNotIn("selective_egress_port", settings)
+
+    def test_only_the_relay_host_receives_the_selective_listener(self):
+        settings = tomllib.loads(self.network.sandboxd_network("node2", True))
+        self.assertEqual(settings["nat_backend"], "bpfnat")
+        self.assertTrue(settings["enable_network_acl"])
+        endpoint = f"0.0.0.0:{settings['selective_egress_port']}"
+        runtime = "10.231.32.1:19003"
+        collector = "10.0.0.2:14317"
+        for mode in ("embedded", "standalone"):
+            node = {"proxy_mode": mode, "runtime_control": {"advertised_address": f"http://{runtime}"}}
+            env = {}
+            self.network.configure_egress(node, env, collector)
+            if mode == "embedded":
+                self.assertEqual(node["egress"], {"endpoint": endpoint, "internal_endpoints": [collector]})
+                self.assertEqual(env, {})
+            else:
+                self.assertEqual(node["egress"], {})
+                self.assertEqual(env["ADX_EGRESS_ENDPOINT"], endpoint)
+                self.assertEqual(env["ADX_EGRESS_INTERNAL_ENDPOINTS"], f"{runtime},{collector}")
 
 
 if __name__ == "__main__":

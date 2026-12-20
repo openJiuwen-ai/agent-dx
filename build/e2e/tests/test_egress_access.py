@@ -1,8 +1,13 @@
+import importlib.util
+from pathlib import Path
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from build.e2e.egress_ready import wait_for_access
+spec = importlib.util.spec_from_file_location("egress_ready", Path(__file__).resolve().parents[1] / "egress_ready.py")
+ready = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ready)
+wait_for_access = ready.wait_for_access
 
 
 def node(name, status=0, version=None):

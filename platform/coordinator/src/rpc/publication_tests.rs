@@ -66,7 +66,11 @@ async fn first_publication_installs_the_access_authority_of_a_memory_reservation
         id: "node".into(),
         capacity: spec.resources,
         available: true,
-        labels: Default::default(),
+        labels: [(
+            adx_core::scheduling::NODE_INLINE_ACCESS_LABEL.into(),
+            adx_core::scheduling::NODE_INLINE_ACCESS_V1.into(),
+        )]
+        .into(),
         devices: vec![],
         runtime_classes: vec!["runsc".into()],
     };

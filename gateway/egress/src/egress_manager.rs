@@ -13,6 +13,8 @@ use crate::egress_engine::{adjudicate, normalize, Decision, Denial, EgressReques
 use crate::egress_source::SourceRegistry;
 
 struct EgressEntry {
+    ownership_generation: u64,
+    runtime_revision: Option<u64>,
     runtime_id: String,
     sandbox_ip: IpAddr,
     config: Arc<EnvironmentAccessConfig>,
@@ -49,7 +51,28 @@ impl EgressManager {
             return Err(Error::Invalid("runtime identity required".into()));
         }
         config.validate()?;
+        // A delayed RPC may arrive after a restart in the same generation.
+        // Compare revisions only for runtime IDs recognized by the platform.
+        let runtime_revision = adx_core::runtime_revision(
+            &identity.environment_id,
+            identity.ownership_generation,
+            &identity.runtime_id,
+        );
         let mut state = self.state.lock().await;
+        if state
+            .entries
+            .get(&identity.environment_id)
+            .is_some_and(|entry| {
+                entry.ownership_generation > identity.ownership_generation
+                    || (entry.ownership_generation == identity.ownership_generation
+                        && entry
+                            .runtime_revision
+                            .zip(runtime_revision)
+                            .is_some_and(|(current, incoming)| current > incoming))
+            })
+        {
+            return Err(Error::Conflict);
+        }
         sources.replace_managed_environment(
             sandbox_ip,
             &identity.runtime_id,
@@ -58,6 +81,8 @@ impl EgressManager {
         state.entries.insert(
             identity.environment_id.clone(),
             EgressEntry {
+                ownership_generation: identity.ownership_generation,
+                runtime_revision,
                 runtime_id: identity.runtime_id.clone(),
                 sandbox_ip,
                 config: Arc::new(config),
@@ -66,29 +91,29 @@ impl EgressManager {
         Ok(())
     }
 
-    /// Delete one environment's entry. Returns the bound runtime, if any.
-    pub async fn drop_entry(&self, environment_id: &str) -> Option<String> {
-        self.state
-            .lock()
-            .await
-            .entries
-            .remove(environment_id)
-            .map(|entry| entry.runtime_id)
+    /// Serialize source removal with installs so a late cleanup cannot
+    /// erase the source of a replacement installed between the two updates.
+    pub async fn drop_entry(
+        &self,
+        environment_id: &str,
+        sources: &SourceRegistry,
+    ) -> Option<String> {
+        let mut state = self.state.lock().await;
+        let entry = state.entries.remove(environment_id)?;
+        sources.forget_environment(environment_id);
+        Some(entry.runtime_id)
     }
 
-    /// Release every entry still bound to one orphaned runtime.
-    pub async fn drop_runtime(&self, runtime_id: &str) -> Vec<String> {
+    /// Release only entries still bound to the orphaned runtime.
+    pub async fn drop_runtime(&self, runtime_id: &str, sources: &SourceRegistry) {
         let mut state = self.state.lock().await;
-        let released: Vec<String> = state
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.runtime_id == runtime_id)
-            .map(|(environment_id, _)| environment_id.clone())
-            .collect();
-        for environment_id in &released {
-            state.entries.remove(environment_id);
-        }
-        released
+        state.entries.retain(|environment_id, entry| {
+            if entry.runtime_id != runtime_id {
+                return true;
+            }
+            sources.forget_environment(environment_id);
+            false
+        });
     }
 
     /// The installed source IP for one environment, for internal checks.
@@ -190,7 +215,10 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(manager.drop_entry("env-1").await.as_deref(), Some("rt-1"));
+        assert_eq!(
+            manager.drop_entry("env-1", &sources).await.as_deref(),
+            Some("rt-1")
+        );
         assert!(matches!(
             manager.authorize("env-1", &request).await,
             Decision::Deny(_)
@@ -250,9 +278,18 @@ mod tests {
             .install(&second, new_ip, config(vec![get_rule()]), &sources)
             .await
             .unwrap();
+        assert!(matches!(
+            manager
+                .install(&first, old_ip, config(vec![get_rule()]), &sources)
+                .await,
+            Err(Error::Conflict)
+        ));
+        manager.drop_runtime(&first.runtime_id, &sources).await;
         assert!(sources.resolve(old_ip).is_none());
         assert_eq!(sources.resolve(new_ip).unwrap().runtime_id, "rt-2");
-        assert_eq!(manager.drop_entry("env-1").await.as_deref(), Some("rt-2"));
+        manager.drop_runtime(&second.runtime_id, &sources).await;
+        assert!(sources.resolve(new_ip).is_none());
+        assert!(manager.installed_ip("env-1").await.is_none());
     }
 
     #[tokio::test]

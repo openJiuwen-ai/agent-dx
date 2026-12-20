@@ -63,6 +63,14 @@ async fn queued(rpc: &CoordinatorRpc, id: &str, expected: bool) {
 }
 
 async fn register(rpc: &CoordinatorRpc, count: u64) {
+    register_with_labels(rpc, count, Default::default()).await;
+}
+
+async fn register_with_labels(
+    rpc: &CoordinatorRpc,
+    count: u64,
+    labels: std::collections::BTreeMap<String, String>,
+) {
     let node = Node {
         id: "node".into(),
         capacity: adx_core::Resources {
@@ -71,7 +79,7 @@ async fn register(rpc: &CoordinatorRpc, count: u64) {
             disk_bytes: 0,
         },
         available: true,
-        labels: Default::default(),
+        labels,
         devices: vec![],
         runtime_classes: vec!["runsc".into()],
     };
@@ -167,7 +175,16 @@ async fn assigned_reservation_carries_the_create_time_access_authority() {
     .unwrap();
     let request = submit(&rpc, spec.clone(), Duration::from_secs(4));
     queued(&rpc, "batch-access", true).await;
-    register(&rpc, 1).await;
+    register_with_labels(
+        &rpc,
+        1,
+        [(
+            adx_core::scheduling::NODE_INLINE_ACCESS_LABEL.into(),
+            adx_core::scheduling::NODE_INLINE_ACCESS_V1.into(),
+        )]
+        .into(),
+    )
+    .await;
     let (_, plan) = request.await.unwrap().unwrap();
     let stored = plan.unwrap().stored;
     assert_eq!(stored.spec.access, spec.access);
