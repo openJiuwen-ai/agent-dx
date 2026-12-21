@@ -240,6 +240,65 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                     break
             self.assertNotIn(request_id, self._resume_state["response_credits"])
 
+    async def test_active_binary_stream_extends_delayed_heartbeat_pong(self):
+        """Slow WAN uploads must not trigger false heartbeat disconnects while binary chunks arrive."""
+        await self.peer.close()
+        await asyncio.wait_for(self.task, 1)
+
+        class DelayedPongPeer(Peer):
+            def __init__(self):
+                super().__init__()
+                self.pings = []
+
+            async def send(self, message):
+                frame = message if isinstance(message, bytes) else json.loads(message)
+                await self.outgoing.put(frame)
+                if not isinstance(frame, bytes) and frame["type"] == "ping":
+                    self.pings.append(frame)
+
+        self.peer = DelayedPongPeer()
+        self._ws = self.peer
+        self._ping_interval = 0.04
+        self._ping_timeout = 0.06
+        self.peer.feed(hello_frame(max_inflight=16))
+        self._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200, text="ok")),
+        )
+        self._resume_state["ws_ready"].set()
+        self.task = asyncio.create_task(self._proxy_loop(self.peer))
+        request_id = str(uuid.uuid4())
+        self.peer.feed({
+            "type": "http_req_begin",
+            "id": request_id,
+            "method": "POST",
+            "path": "/upload",
+            "headers": [],
+            "content_length": 4,
+        })
+        # Wait until the first heartbeat ping is sent without replying pong yet.
+        for _ in range(50):
+            if self.peer.pings:
+                break
+            await asyncio.sleep(0.01)
+        self.assertTrue(self.peer.pings, "expected heartbeat ping")
+        # Stream binary chunks across > 2x ping_timeout while pong is queued behind them.
+        for offset in range(4):
+            self.peer.feed(
+                BinaryEnvelope(
+                    request_id=request_id,
+                    kind=BinaryKind.HTTP_REQUEST_DATA,
+                    payload=b"x",
+                    offset=offset,
+                    end_of_body=(offset == 3),
+                ).encode()
+            )
+            await asyncio.sleep(0.035)
+        self.assertFalse(self.peer.closed.is_set(), "active binary stream should extend delayed pong")
+        # Deliver the delayed pong and verify the loop stays healthy.
+        self.peer.feed({"type": "pong", "id": self.peer.pings[0]["id"]})
+        await asyncio.sleep(0.02)
+        self.assertFalse(self.peer.closed.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

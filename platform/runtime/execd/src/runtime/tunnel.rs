@@ -461,6 +461,7 @@ struct PendingWsChannel {
 
 struct ActiveClient {
     generation: u64,
+    priority_sender: mpsc::Sender<Message>,
     sender: mpsc::Sender<OutboundMessage>,
     data_permits: Arc<Semaphore>,
     shutdown: oneshot::Sender<()>,
@@ -947,6 +948,21 @@ impl State {
         .await
         .map_err(|_| ())?
         .map_err(|_| ())
+    }
+
+    fn send_priority_to_generation(&self, generation: u64, frame: &Frame) -> Result<(), ()> {
+        let message = control_message(
+            frame,
+            self.legacy_generation.load(Ordering::Acquire) == generation,
+        )?;
+        let guard = self.active_client.lock().unwrap();
+        match guard
+            .as_ref()
+            .filter(|client| client.generation == generation)
+        {
+            Some(client) => client.priority_sender.try_send(message).map_err(|_| ()),
+            None => Err(()),
+        }
     }
 
     fn send_to_generation(&self, generation: u64, frame: &Frame) -> Result<(), ()> {
@@ -1781,6 +1797,7 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
     let (mut sink, mut rx_ws) = ws.split();
     let _active = super::activity::try_enter(super::activity::ActivitySource::Tunnel)
         .map_err(|_| "runtime is quiescing")?;
+    let (priority_tx, mut priority_rx) = mpsc::channel::<Message>(OUTBOUND_CONTROL_RESERVE);
     let (tx, mut rx) = mpsc::channel::<OutboundMessage>(OUTBOUND_QUEUE_FRAMES);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let generation = state.active_generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1789,6 +1806,7 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
     // orphaned until the stale socket eventually notices its disconnect.
     let replaced = state.active_client.lock().unwrap().replace(ActiveClient {
         generation,
+        priority_sender: priority_tx,
         sender: tx,
         data_permits: Arc::new(Semaphore::new(
             OUTBOUND_QUEUE_FRAMES - OUTBOUND_CONTROL_RESERVE,
@@ -1837,9 +1855,17 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
     });
 
     // Outbound pump: frames queued by Port B -> client WS.
+    // Priority control frames (Pong heartbeats) preempt queued bulk binary
+    // request chunks so slow WAN uploads cannot starve heartbeat replies.
     let out = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            if sink.send(m.message).await.is_err() {
+        loop {
+            let message = tokio::select! {
+                biased;
+                Some(m) = priority_rx.recv() => m,
+                Some(m) = rx.recv() => m.message,
+                else => break,
+            };
+            if sink.send(message).await.is_err() {
                 break;
             }
         }
@@ -2042,7 +2068,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
             );
         }
         Frame::Ping { id, timestamp } => {
-            let _ = state.send_to_generation(
+            let _ = state.send_priority_to_generation(
                 generation,
                 &Frame::Pong {
                     id: id.clone(),
@@ -3915,6 +3941,7 @@ mod tests {
         let (outbound, mut outbound_rx) = mpsc::channel(OUTBOUND_QUEUE_FRAMES);
         *state.active_client.lock().unwrap() = Some(ActiveClient {
             generation,
+            priority_sender: mpsc::channel(OUTBOUND_CONTROL_RESERVE).0,
             sender: outbound,
             data_permits: Arc::new(Semaphore::new(
                 OUTBOUND_QUEUE_FRAMES - OUTBOUND_CONTROL_RESERVE,
@@ -5379,5 +5406,50 @@ mod tests {
             .unwrap();
         let response = request.await.unwrap();
         assert!(response.contains("200"), "response={response:?}");
+    }
+    #[tokio::test]
+    async fn ping_routes_pong_via_priority_channel_when_bulk_queue_is_full() {
+        let state = Arc::new(State::default());
+        let generation = 1;
+        state.active_generation.store(generation, Ordering::Release);
+        let (priority_tx, mut priority_rx) = mpsc::channel(OUTBOUND_CONTROL_RESERVE);
+        let (bulk_tx, _bulk_rx) = mpsc::channel(1);
+        bulk_tx
+            .try_send(OutboundMessage {
+                message: Message::Binary(vec![0u8; 8]),
+                _data_permit: None,
+            })
+            .unwrap();
+        *state.active_client.lock().unwrap() = Some(ActiveClient {
+            generation,
+            priority_sender: priority_tx,
+            sender: bulk_tx,
+            data_permits: Arc::new(Semaphore::new(1)),
+            shutdown: oneshot::channel().0,
+        });
+
+        dispatch_from_client(
+            Frame::Ping {
+                id: "hb-1".into(),
+                timestamp: 12345.0,
+            },
+            &state,
+            generation,
+        )
+        .await;
+
+        let msg = tokio::time::timeout(Duration::from_secs(1), priority_rx.recv())
+            .await
+            .expect("pong should arrive on priority channel")
+            .expect("priority channel open");
+        match msg {
+            Message::Text(text) => {
+                assert!(
+                    text.contains(r#""type":"pong""#) && text.contains("hb-1"),
+                    "text={text}"
+                );
+            }
+            other => panic!("expected Pong text frame, got {other:?}"),
+        }
     }
 }
