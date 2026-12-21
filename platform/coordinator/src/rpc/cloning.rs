@@ -422,7 +422,8 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
                 "bootstrap":{"type":"bind","root":path,"target":"/__adx",
-                    "entrypoint":["/__adx_init/adx-init"]}
+                    "entrypoint":["/__adx_init/adx-init"]},
+                "env":{"ADX_ENVD_PATH":"/__envd/envd","ADX_ENVD_SHA256":"a".repeat(64)}
             }))
             .unwrap(),
         );
@@ -460,7 +461,12 @@ mod tests {
         let wire = pb::ReusableSnapshot::try_from(snapshot.clone()).unwrap();
         let saved = Snapshot::try_from(wire).unwrap();
         assert_eq!(saved, snapshot);
-        let restored = clone(&saved).unwrap();
+        // A caller's current deployment must not replace the captured envd pin.
+        let mut request = clone_request(&saved);
+        let mut current = saved.template.runtime_profile.clone().unwrap();
+        current.env.insert("ADX_ENVD_SHA256".into(), "b".repeat(64));
+        request.runtime_profile = Some(current.into());
+        let restored = inherit_template(request, &saved, None).unwrap();
         assert_eq!(restored.runtime_profile, snapshot.template.runtime_profile);
         labels.extend(snapshot.recovery_profile.clone());
         assert!(restored.scheduling.matches_node(&labels));

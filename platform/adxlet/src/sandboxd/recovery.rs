@@ -253,12 +253,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires a root-owned bind tree; run build/release/tests/execd_history.sh"]
     fn recovery_requires_the_pinned_envd_binary() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        if root.path().metadata().unwrap().uid() != 0 {
-            return; // Bind trees require root ownership.
-        }
         let dir = root.path().join("envd");
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("envd");
