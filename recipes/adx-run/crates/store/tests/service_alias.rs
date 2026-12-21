@@ -38,8 +38,8 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     });
     let a = AgentState::new(dropped.clone());
     let b = AgentState::new(second);
-    let draft = shared_draft();
-    a.publish("tenant", &draft).await.unwrap();
+    let draft = shared_draft(5000);
+    let version = a.publish("tenant", &draft).await.unwrap();
     assert!(a
         .service_pool("tenant", "chat", "prod")
         .await
@@ -55,7 +55,7 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     assert_eq!(saved["target"], 2);
     assert!(saved["control"]["pending_creates"].is_array());
     assert_eq!(saved["control"]["capacity"]["pending"], 0);
-    assert_eq!(pool.policy.admission_wait_ms(), 1000);
+    assert_eq!(pool.policy.admission_wait_ms(&version), 1000);
     let mut beta = request("beta", "op1");
     beta["service_pool"]["reserved_replicas"] = json!(1);
     update_alias(&b, beta).await.unwrap();
@@ -67,7 +67,11 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     weight_only["config"]["versions"][0]["weight"] = json!(42);
     let updated = update_alias(&b, weight_only).await.unwrap();
     assert_eq!(
-        updated.service_pool.as_ref().unwrap().admission_wait_ms(),
+        updated
+            .service_pool
+            .as_ref()
+            .unwrap()
+            .admission_wait_ms(&version),
         1000
     );
     assert!(a.update_alias(&update).await.is_ok());
@@ -87,7 +91,10 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
         .remove("admission_wait_timeout_ms");
     dropped.armed.store(true, Ordering::SeqCst);
     let cleared = update_alias(&a, clear.clone()).await.unwrap();
-    assert_eq!(cleared.service_pool.unwrap().admission_wait_ms(), 2000);
+    assert_eq!(
+        cleared.service_pool.unwrap().admission_wait_ms(&version),
+        5000
+    );
     clear["service_pool"]["reserved_replicas"] = json!(1);
     assert!(update_alias(&b, clear).await.is_err());
 }
@@ -110,7 +117,7 @@ async fn independent_pools_never_enter_the_ordinary_binding_index() {
     let store = Arc::new(MemoryRepository::default());
     let a = AgentState::new(store.clone());
     let b = AgentState::new(store);
-    let mut draft = shared_draft();
+    let mut draft = shared_draft(0);
     a.publish("tenant", &draft).await.unwrap();
     draft.image = "chat:2".into();
     a.publish("tenant", &draft).await.unwrap();
