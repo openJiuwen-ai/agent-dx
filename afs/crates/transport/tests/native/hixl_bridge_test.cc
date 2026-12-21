@@ -1,6 +1,7 @@
 // Exercises the actual C ABI bridge against a fake external CANN boundary.
 // Official SDK headers remain the ABI contract; no device is initialized.
 #include "../../native/hixl.h"
+#include "../../native/hixl_capabilities.h"
 #include "../../native/hixl_fabric.h"
 #include <acl/acl_rt.h>
 #include <hixl/hixl.h>
@@ -25,6 +26,7 @@ static_assert(sizeof(afs_hixl_batch_window_t) == 3 * sizeof(uint64_t),
               "batch ABI carries only slot, remote address and length");
 
 namespace {
+afs_hixl_capabilities_t injected{};
 size_t allocations = 0;
 bool device_roce = false;
 bool ub_ctp_mode = false;
@@ -43,6 +45,7 @@ bool retain_failed_start = false;
 bool relay_mode = false;
 bool fabric_mode = false;
 bool fail_host_initialize = false;
+bool reject_device_roce = false;
 bool fail_host_connect = false;
 const char *expected_fabric_options = nullptr;
 uint32_t fabric_open_status = hixl::SUCCESS;
@@ -77,6 +80,8 @@ std::vector<uintptr_t> fabric_bases;
 uint32_t sync_status = 0;
 size_t sync_calls = 0;
 size_t finalizations = 0;
+size_t feature_probes = 0;
+size_t engine_init_calls = 0;
 size_t acl_init_calls = 0;
 size_t acl_finalize_calls = 0;
 size_t device_resets[16] = {};
@@ -245,6 +250,17 @@ extern "C" aclError aclrtMallocHost(void **address, size_t length) {
 }
 extern "C" aclError aclrtFreeHost(void *address) { std::free(address); --allocations; return ACL_SUCCESS; }
 
+void afs_hixl_capabilities::probe_versions(afs_hixl_capabilities_t &out) noexcept {
+    out = injected;
+    out.auto_connect = out.client_server_comm = AFS_HIXL_CAP_UNKNOWN;
+}
+
+void afs_hixl_capabilities::probe_features(afs_hixl_capabilities_t &out) noexcept {
+    ++feature_probes;
+    out.auto_connect = injected.auto_connect;
+    out.client_server_comm = injected.client_server_comm;
+}
+
 namespace afs_hixl_fabric {
 Provider::~Provider() = default;
 uint32_t Provider::open(char *, size_t, const void *) {
@@ -291,6 +307,7 @@ class Hixl::HixlImpl {};
 Hixl::Hixl() = default;
 Hixl::~Hixl() = default;
 Status Hixl::Initialize(const AscendString &, const std::map<AscendString, AscendString> &options) {
+    ++engine_init_calls;
     assert(std::string(options.at(AscendString(OPTION_AUTO_CONNECT)).GetString()) == "0");
     const auto fabric_option = AscendString("EnableUseFabricMem");
     if (fabric_mode) {
@@ -341,6 +358,7 @@ Status Hixl::Initialize(const AscendString &, const std::map<AscendString, Ascen
         assert(global != options.end());
         assert(std::string(global->second.GetString()) == expected);
         device_roce = true;
+        if (reject_device_roce) { return UNSUPPORTED; }
     }
     return fail_host_initialize ? FAILED : SUCCESS;
 }
@@ -510,13 +528,85 @@ int main(int argc, char **argv) {
     void *runtime = nullptr;
     uint64_t actual_domain = 0;
     const std::string scenario(argv[1]);
+    afs_hixl_capabilities_t caps{};
+    std::strcpy(injected.linux_kernel, "5.10.0-182.aarch64");
+    std::strcpy(injected.hdk, "25.5.1");
+    std::strcpy(injected.cann_runtime, "9.2.0");
+    std::strcpy(injected.hixl, "9.2.0");
+    injected.auto_connect = AFS_HIXL_CAP_SUPPORTED;
+    injected.client_server_comm = AFS_HIXL_CAP_SUPPORTED;
+    if (scenario == "sdk-floor" || scenario == "sdk-floor-cleanup-failure") {
+        // The common floor applies even when a valid device or a relay would
+        // otherwise work. Neither package may mask an old version of the other.
+        auto start = [&](uint32_t transport, bool relay, const char *runtime_version, const char *hixl_version) {
+            std::strcpy(injected.cann_runtime, runtime_version);
+            std::strcpy(injected.hixl, hixl_version);
+            const bool roce_pool = transport == AFS_HIXL_TRANSPORT_ROCE && relay;
+            assert(setenv("HCCL_INTRA_ROCE_ENABLE", roce_pool ? "1" : "0", 1) == 0);
+            assert(setenv("HCCL_INTRA_PCIE_ENABLE", "0", 1) == 0);
+            assert(setenv("HCCL_INTER_HCCS_DISABLE", roce_pool ? "TRUE" : "FALSE", 1) == 0);
+            soc_name = transport == AFS_HIXL_TRANSPORT_UB_CTP ? "Ascend950PR" : "Ascend910_9391";
+            return afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4, 1, 1, transport,
+                relay ? 4 : 0, relay ? 8 : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
+        };
+        if (scenario == "sdk-floor-cleanup-failure") {
+            fail_device_reset = true;
+            assert(start(AFS_HIXL_TRANSPORT_ROCE, false, "9.1.0", "9.2.0") == hixl::UNSUPPORTED);
+            assert(runtime != nullptr && engine_init_calls == 0 && registrations == 0);
+            // Ordinary RoCE uses FAILED for retained generations, not the
+            // FabricMem / UB CTP quarantine sentinel. Never retry the reset.
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
+            assert(device_resets[0] == 1 && acl_finalize_calls == 0);
+            return 0;
+        }
+        for (const auto mode : {AFS_HIXL_TRANSPORT_ROCE, AFS_HIXL_TRANSPORT_HCCS,
+                                AFS_HIXL_TRANSPORT_HCCS_FABRIC, AFS_HIXL_TRANSPORT_UB_CTP}) {
+            for (bool relay : {false, true}) {
+                if (mode != AFS_HIXL_TRANSPORT_ROCE && relay != (mode == AFS_HIXL_TRANSPORT_HCCS)) { continue; }
+                assert(start(mode, relay, "9.1.99", "9.3.0.P257") == hixl::UNSUPPORTED);
+                assert(std::strstr(error, "CANN Runtime") && std::strstr(error, "9.1.99") && std::strstr(error, "9.2.0"));
+                assert(runtime == nullptr && acl_finalize_calls == acl_init_calls);
+                assert(start(mode, relay, "", "8.5.0") == hixl::UNSUPPORTED);
+                assert(std::strstr(error, "HIXL") && std::strstr(error, "8.5.0") && std::strstr(error, "9.2.0"));
+                assert(runtime == nullptr && acl_finalize_calls == acl_init_calls);
+            }
+        }
+        assert(start(AFS_HIXL_TRANSPORT_ROCE, false, "9.1", "unknown") == hixl::UNSUPPORTED);
+        assert(start(AFS_HIXL_TRANSPORT_ROCE, false, "10.0.0", "9.1.0.P257") == hixl::UNSUPPORTED);
+        assert(acl_init_calls == 12 && acl_finalize_calls == 12 && device_resets[0] == 12);
+        assert(feature_probes == 0 && engine_init_calls == 0 && fabric_opens == 0 && registrations == 0 && allocations == 0);
+        for (const auto version : {"9.2.0", "9.2.1", "9.2.0.P257", "9.10.0", "10.0.0", "custom", "9.x", ""}) {
+            assert(start(AFS_HIXL_TRANSPORT_ROCE, false, version, version) == hixl::SUCCESS);
+            assert(runtime && std::strcmp(caps.hixl, version) == 0);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+            afs_hixl_destroy(runtime);
+        }
+        assert(feature_probes == 8 && engine_init_calls == 8 && finalizations == 8 && allocations == 0);
+        return 0;
+    }
+    // Older kernel/driver labels do not independently override a working SDK.
+    if (scenario == "fabric-backport" || scenario == "fabric-vmm-backport" ||
+        scenario == "roce-default-slot-count" || scenario == "roce-initialize-failure") {
+        std::strcpy(injected.linux_kernel, "4.19.0-2");
+        std::strcpy(injected.hdk, "25.3.0");
+    }
+    if (scenario == "fabric-unknown-versions" || scenario == "roce-unknown-cs") { injected = {}; }
+    if (scenario == "hccs-completed" || scenario == "roce-pool-completed" ||
+        scenario == "fabric-backport" || scenario == "roce-cs-zero" ||
+        scenario == "roce-cs-zero-init-unsupported" || scenario == "roce-initialize-failure") {
+        injected.client_server_comm = AFS_HIXL_CAP_REPORTED_ZERO;
+    }
+    if (scenario == "fabric-vmm-backport") { std::strcpy(injected.hdk, "25.5.1"); }
+
     if (scenario.rfind("ub-", 0) == 0) {
         ub_ctp_mode = true;
+        injected.client_server_comm = AFS_HIXL_CAP_REPORTED_ZERO;
+        std::strcpy(injected.linux_kernel, "4.19.0");
         soc_name = scenario == "ub-net" ? "Ascend950PR" : "Ascend950DT_9574";
         auto start_ub = [&](uint32_t priority, uint32_t port, size_t pool) {
             ub_priority = priority;
-            return afs_hixl_start(0, "127.0.0.1:7920", port, 4096, 1, 1, AFS_HIXL_TRANSPORT_UB_CTP,
-                pool, pool, nullptr, priority, &actual_domain, &runtime, error, sizeof(error));
+            return afs_hixl_start_v1(0, "127.0.0.1:7920", port, 4096, 1, 1, AFS_HIXL_TRANSPORT_UB_CTP,
+                pool, pool, nullptr, priority, &caps, &actual_domain, &runtime, error, sizeof(error));
         };
         if (scenario == "ub-invalid") {
             assert(start_ub(3, 0, 0) == hixl::PARAM_INVALID);
@@ -558,6 +648,7 @@ int main(int argc, char **argv) {
         ub_null_handle = scenario == "ub-null-handle";
         retain_failed_start = scenario == "ub-register";
         const auto status = start_ub(scenario == "ub-p2p" ? 2 : scenario == "ub-net" ? 1 : 0, 0, 0);
+        assert(std::strcmp(caps.soc, soc_name) == 0 && caps.allocator == 0);
         assert(runtime != nullptr && registrations == 2 && allocations == 2);
         if (retain_failed_start || ub_null_handle) {
             assert(actual_domain == 0);
@@ -674,7 +765,7 @@ int main(int argc, char **argv) {
         const bool safe_adxl = scenario == "fabric-register-null-adxl-91";
         const bool direct_vmm = scenario == "fabric-register-null-vmm";
         fabric_legacy_or_unknown_adxl = legacy_adxl || unknown_adxl;
-        fabric_direct_vmm = direct_vmm;
+        fabric_direct_vmm = direct_vmm || scenario == "fabric-vmm-backport";
         fabric_fail_register = scenario == "fabric-partial-register" || scenario == "fabric-start-quarantine" ||
                                legacy_adxl || unknown_adxl || safe_adxl || direct_vmm;
         fabric_fail_deregister = scenario == "fabric-start-quarantine";
@@ -690,7 +781,7 @@ int main(int argc, char **argv) {
         const auto unset = AFS_HIXL_FABRIC_OPTION_UNSET;
         afs_hixl_fabric_options_t tuning{unset, unset, unset, unset, unset};
         const afs_hixl_fabric_options_t *fabric_options = nullptr;
-        if (scenario == "fabric-sdk-tuning") {
+        if (scenario == "fabric-sdk-tuning" || scenario == "fabric-backport") {
             tuning = {0, 8, 64, 0, 12};
             fabric_options = &tuning;
             expected_fabric_options =
@@ -704,8 +795,15 @@ int main(int argc, char **argv) {
             fabric_options = &tuning;
         }
         const int device_id = fabric_affinity_case.empty() ? 0 : numa_user_id;
-        const auto status = afs_hixl_start(device_id, "127.0.0.1:7920", port, 4, slots, slots,
-            AFS_HIXL_TRANSPORT_HCCS_FABRIC, pool, pool, fabric_options, 0, &actual_domain, &runtime, error, sizeof(error));
+        const auto status = afs_hixl_start_v1(device_id, "127.0.0.1:7920", port, 4, slots, slots,
+            AFS_HIXL_TRANSPORT_HCCS_FABRIC, pool, pool, fabric_options, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
+        if (scenario == "fabric-unknown-versions" || scenario == "fabric-backport" ||
+            scenario == "fabric-vmm-backport" || scenario == "fabric-sdk-tuning") {
+            assert(status == hixl::SUCCESS && fabric_alloc_attempts == 2 && registrations == 2);
+            assert(caps.allocator == (fabric_direct_vmm ? 2U : 1U) && std::strcmp(caps.soc, soc_name) == 0);
+            assert(caps.auto_connect == injected.auto_connect && caps.client_server_comm == injected.client_server_comm);
+            assert(std::strcmp(caps.hixl, injected.hixl) == 0 && std::strcmp(caps.hdk, injected.hdk) == 0);
+        }
         assert(allocations == 0 && host_alloc_policies.empty());
         if (!fabric_affinity_case.empty()) {
             assert(fabric_alloc_attempts == 2);
@@ -891,11 +989,13 @@ int main(int argc, char **argv) {
         assert(fabric_allocations.empty() && fabric_registrations.empty() && finalizations == 1);
         return 0;
     }
-    if (scenario == "roce-default-slot-count") {
+    if (scenario == "roce-default-slot-count" || scenario == "roce-unknown-cs") {
         const size_t slots = 256;
-        const auto status = afs_hixl_start(0, "127.0.0.1:7920", 0, 4, slots, slots,
-            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
+        const auto status = afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4, slots, slots,
+            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
         assert(status == hixl::SUCCESS && registrations == 2 * slots);
+        assert(device_roce && caps.allocator == 0 && caps.client_server_comm == injected.client_server_comm);
+        assert(std::strcmp(caps.hixl, injected.hixl) == 0);
         assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
         afs_hixl_destroy(runtime);
         assert(allocations == 0);
@@ -939,9 +1039,9 @@ int main(int argc, char **argv) {
         current_policy = initial_policy;
         if (scenario == "numa-alloc-failure") { fail_host_alloc_at = 2; }
 
-        const auto status = afs_hixl_start(numa_user_id, "127.0.0.1:7920", 0, 4, 1, 1,
+        const auto status = afs_hixl_start_v1(numa_user_id, "127.0.0.1:7920", 0, 4, 1, 1,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
-            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
+            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
         if (fail_host_alloc_at != 0) {
             assert(status != 0 && runtime == nullptr && allocations == 0);
             assert(std::strstr(error, "aclrtMallocHost") != nullptr);
@@ -983,13 +1083,31 @@ int main(int argc, char **argv) {
     if (scenario == "hccs-inter-roce-conflict") { assert(setenv("HCCL_INTER_HCCS_DISABLE", "TRUE", 1) == 0); }
     if (scenario == "hccs-completed") { assert(setenv("HCCL_INTER_HCCS_DISABLE", "FALSE", 1) == 0); }
     auto start = [&](size_t count = 4, size_t size_mib = 8) {
-        return afs_hixl_start(0, "127.0.0.1:7920", expected_listen_port, 4, 1, 1,
+        return afs_hixl_start_v1(0, "127.0.0.1:7920", expected_listen_port, 4, 1, 1,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
-            relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
+            relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
     };
+    if (scenario == "roce-cs-zero" || scenario == "roce-cs-zero-init-unsupported") {
+        // SUCCESS + 0 also means the SDK did not recognize the feature ID.
+        // The same probe result must allow both outcomes of Initialize.
+        reject_device_roce = scenario == "roce-cs-zero-init-unsupported";
+        const auto result = start();
+        assert(device_roce && caps.client_server_comm == AFS_HIXL_CAP_REPORTED_ZERO);
+        if (reject_device_roce) {
+            assert(result == hixl::UNSUPPORTED && runtime == nullptr && registrations == 0);
+            assert(std::strstr(error, "roce:device Initialize failed"));
+        } else {
+            assert(result == hixl::SUCCESS && runtime != nullptr && registrations == 2);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+            afs_hixl_destroy(runtime);
+        }
+        assert(allocations == 0 && acl_finalize_calls == 1);
+        return 0;
+    }
     if (scenario == "roce-initialize-failure" || scenario == "roce-pool-initialize-failure") {
         fail_host_initialize = true;
         assert(start() == hixl::FAILED);
+        assert(device_roce == !relay_mode);
         assert(runtime == nullptr && registrations == 0 && acl_finalize_calls == 1);
         assert(std::string(error) == (relay_mode ? "HIXL Initialize failed" :
             "HIXL roce:device Initialize failed; check CANN/HIXL CS kernel package and deployment"));
@@ -1012,16 +1130,16 @@ int main(int argc, char **argv) {
     if (scenario == "roce-rejects-fabric-sdk-options") {
         const auto unset = AFS_HIXL_FABRIC_OPTION_UNSET;
         const afs_hixl_fabric_options_t tuning{unset, unset, unset, 0, unset};
-        assert(afs_hixl_start(0, "127.0.0.1:7920", 0, 4, 1, 1,
-            AFS_HIXL_TRANSPORT_ROCE, 0, 0, &tuning, 0, &actual_domain, &runtime, error, sizeof(error)) ==
+        assert(afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4, 1, 1,
+            AFS_HIXL_TRANSPORT_ROCE, 0, 0, &tuning, 0, &caps, &actual_domain, &runtime, error, sizeof(error)) ==
             hixl::PARAM_INVALID);
         assert(runtime == nullptr && acl_init_calls == 0);
         return 0;
     }
     auto start_on = [&](int32_t device_id, const char *engine_id, uint32_t listen_port, void **out) {
         expected_listen_port = listen_port;
-        return afs_hixl_start(device_id, engine_id, listen_port, 4, 1, 1,
-            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &actual_domain, out, error, sizeof(error));
+        return afs_hixl_start_v1(device_id, engine_id, listen_port, 4, 1, 1,
+            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &caps, &actual_domain, out, error, sizeof(error));
     };
     if (scenario == "hccs-direct" || scenario == "hccs-partial-pool" || scenario == "roce-pool-partial") {
         assert(start(scenario == "hccs-direct" ? 0 : 4, 0) == hixl::PARAM_INVALID);
@@ -1044,8 +1162,8 @@ int main(int argc, char **argv) {
     }
     if (scenario == "hccs-host-slot-pool-limit") {
         auto start_pool = [&](size_t receive, size_t exports) {
-            return afs_hixl_start(0, "127.0.0.1:7920", 0, 4, receive, exports,
-                AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
+            return afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4, receive, exports,
+                AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
         };
         assert(start_pool(4097, 1) == hixl::PARAM_INVALID);
         assert(runtime == nullptr && allocations == 0 && acl_init_calls == 0);
@@ -1062,8 +1180,8 @@ int main(int argc, char **argv) {
         // Relay does not register Host slots, so it can try a pool beyond
         // the direct SDK limit without allocating the full pool in this test.
         fail_host_alloc_at = 2;
-        assert(afs_hixl_start(0, "127.0.0.1:7920", 0, 4 * 1024 * 1024, 2001, 2000,
-            AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, 0, &actual_domain, &runtime, error, sizeof(error)) != 0);
+        assert(afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4 * 1024 * 1024, 2001, 2000,
+            AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error)) != 0);
         assert(runtime == nullptr && allocations == 0 && acl_init_calls == 1);
         assert(registrations == 0 && acl_finalize_calls == 1);
         assert(std::strstr(error, "aclrtMallocHost") != nullptr);
@@ -1071,8 +1189,8 @@ int main(int argc, char **argv) {
     }
     if (scenario == "roce-host-pool-limit" || scenario == "large-host-pool-alloc-failure") {
         auto start_pool = [&](size_t window_bytes, size_t receive, size_t exports) {
-            return afs_hixl_start(0, "127.0.0.1:7920", 0, window_bytes, receive, exports,
-                AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error));
+            return afs_hixl_start_v1(0, "127.0.0.1:7920", 0, window_bytes, receive, exports,
+                AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
         };
         if (scenario == "large-host-pool-alloc-failure") {
             // The dimensions exceed 1 GiB, but the second allocation fails.
@@ -1220,9 +1338,9 @@ int main(int argc, char **argv) {
         write_mode = true;
         batch_mode = true;
         constexpr char peer[] = "127.0.0.1:7921";
-        assert(afs_hixl_start(0, "127.0.0.1:7920", 0, 4, 2, 2,
+        assert(afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4, 2, 2,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
-            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error)) == 0);
+            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error)) == 0);
         assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == 0);
         afs_hixl_window_t exports[2]{};
         assert(afs_hixl_reserve_export(runtime, 0, 1, 3, &exports[0], error, sizeof(error)) == 0);
@@ -1269,9 +1387,9 @@ int main(int argc, char **argv) {
         constexpr size_t window_bytes = 4u * 1024u * 1024u;
         constexpr size_t window_count = 25;
         constexpr size_t total_bytes = window_count * window_bytes;
-        assert(afs_hixl_start(0, "127.0.0.1:7920", expected_listen_port, window_bytes, window_count, 1,
+        assert(afs_hixl_start_v1(0, "127.0.0.1:7920", expected_listen_port, window_bytes, window_count, 1,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
-            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &actual_domain, &runtime, error, sizeof(error)) == 0);
+            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error)) == 0);
         assert(allocations == window_count + 1);
         assert(afs_hixl_connect(runtime, "127.0.0.1:7921", 1000, error, sizeof(error)) == 0);
 

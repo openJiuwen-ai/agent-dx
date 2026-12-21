@@ -1377,6 +1377,50 @@ uid/gid/mode。
 
 ## OwnerFs HIXL 预读窗口与目录批量
 
+### HIXL 版本与配套要求
+
+`[hixl]` 的五种模式均要求两端的 **CANN Runtime 和 HIXL 各自 ≥ 9.2.0**。构建原生模块须使用与运行环境匹配的 CANN 和 HIXL SDK 头文件（均 ≥ 9.2.0），不支持旧版头文件。宿主机 Linux、HDK 和通信库按下表配套。
+
+| 正文路径 | `transport` | `buffer_pool` | `fabric_mem` | 额外的 SDK 与通信库要求 | HDK 驱动与其他依赖 | 宿主机 Linux 内核 |
+| --- | --- | --- | --- | --- | --- | --- |
+| RoCE 直传（默认） | `"roce"` | `false` | `false` | 配套 HIXL、Hcomm，支持 `roce:device` 和普通 Host 窗口注册 | 按 HDK ≥ 25.5.0 部署，核对设备端 HixlCS 组件 | 按 HDK 配套 |
+| RoCE 中转 | `"roce"` | `true` | `false` | HIXL Buffer Pool、HCCL 通信域 | 按机型和 CANN 发行包配套，未单独确认中转模式的最低 HDK 版本 | 按 HDK 配套 |
+| HCCS 中转 | `"hccs"` | `true` | `false` | HIXL Buffer Pool、HCCL 通信域 | 同上；限同一 super-pod 内受支持的 A3 | 按 HDK 配套 |
+| HCCS FabricMem 直传 | `"hccs"` | `false` | `true` | 需支持 Host FabricMem | HDK ≥ 25.5.0、灵衢计算网络 ≥ 1.5.0；限同一 super-pod 内受支持的 A3 | **≥ 5.10.0**（物理 A3 的 Host P2P 大页路径），且须与 HDK 配套 |
+| A5 UB CTP 直传 | `"ub-ctp"` | `false` | `false` | 支持 `ub_ctp:device` 和普通 Host 窗口注册的配套 HIXL | 限同一超节点内的 `Ascend950` 系列设备，须显式配置 `data_mode = "hixl"` | 按 HDK 配套 |
+
+- **宿主机内核**：容器共用宿主机内核。两端都要按设备型号、发行版和完整内核版本核对 HDK 支持范围，并确认 OwnerFs 能使用 `/dev/fuse` 完成挂载。FUSE 挂载通过不能证明 FabricMem 可用。
+- **FabricMem 的内核下限**：[HIXL v9.2.0 的 ADXL 分配器](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/src/hixl/fabric_mem/fabric_mem_allocator.cc#L158)和 [AFS 外部 VMM 分配器](../../afs/crates/transport/native/hixl_fabric.cc)都通过 `aclrtMallocPhysical` 申请 Host P2P 大页。所核对的 [驱动内核适配层](https://gitcode.com/cann/driver/blob/ef377e950a32b1641c108c59481e39e9643b7d63/src/sdk_driver/kernel_adapt/include/ka_memory_pub.h#L792)仅在编译目标内核 ≥ 5.10.0 时支持 OBMM。[物理 A3 的 HCCS 分配路径](https://gitcode.com/cann/driver/blob/ef377e950a32b1641c108c59481e39e9643b7d63/src/sdk_driver/svm/v2/master/comm/svm_master_phy_allocator.c#L32)申请 1 GiB 和 2 MiB 连续页都依赖 OBMM 初始化，回退到 2 MiB 不能绕过此限制。这是该驱动实现的必要条件，不代表所有 5.10.0 及以上内核都已通过实测。
+- **RoCE 直传**：HDK 25.5.0 是 AFS 沿用的部署基线。上游[接口文档](https://gitcode.com/cann/hixl/blob/cb1fa44a67dbb15526bcb5a3ed2a267e2b65d15a/docs/zh/api/cpp/HIXL-interface.md#L615)明确要求该版本的是 `LocalCommRes` 1.3。[AFS](../../afs/crates/transport/native/hixl.cc) 指定 `protocol_desc = ["roce:device"]`，由 [HIXL 选择引擎](https://gitcode.com/cann/hixl/blob/cb1fa44a67dbb15526bcb5a3ed2a267e2b65d15a/src/hixl/engine/engine_factory.cc#L90)，未显式设置 `LocalCommRes`。更早驱动须单独验收，不能仅凭 CS 组件已打包判定可用。
+- **FabricMem**：按[上游安装与运行依赖](https://gitcode.com/cann/hixl/blob/cb1fa44a67dbb15526bcb5a3ed2a267e2b65d15a/docs/zh/FabricMem.md#L61)，HDK 25.5.x 不支持 `aclrtMemRetainAllocationHandle`，必须用 ADXL `MallocMem` / `FreeMem` 管理 Host 内存。HDK ≥ 26.0.0 才可使用外部 ACL VMM 注册。AFS 仍优先用 ADXL，仅在缺少分配接口时探测 VMM 能力；升级驱动不会自动切换分配器。
+
+**两端分别核对版本**：在宿主机用 `uname -r` 记录完整内核版本，用 `/etc/os-release` 确认发行版，用 `npu-smi info` 和驱动安装目录的 `version.info` 核对设备与 HDK。在 Node 运行环境核对 CANN Toolkit 安装清单和进程 `/proc/<pid>/maps` 中实际加载的库路径，按对应安装树的 `share/info/hixl/version.info` 核对 HIXL 包版本。构建时的 `ADX_CANN_PATH`、镜像标签和 `latest` 软链接都不能证明运行时加载了哪个版本。
+
+### HIXL 启动探测与诊断
+
+`afs-node` 和 `libafs_hixl.so` 必须来自同一次构建（原生模块 ABI v1）。升级或回退时一起替换，FabricMem 还要同步替换 `libafs_hixl_fabric.so`。模块 ABI 与节点间的 OwnerFs HIXL 线协议 v1 相互独立。
+
+Node 在每条 lane 的 ACL 上下文就绪后、初始化 HIXL 引擎前检查本机能力。`grpc`、`rdma` 和未配置设备的 `auto` 不加载模块，也不触发探测。
+
+AFS 分别检查 `runtime` 和 `hixl`。任一已知版本低于 9.2.0 时返回 `Unsupported`，不调用引擎 `Initialize`。版本信息缺失或无法解析时仅告警，仍检查另一包的版本。
+
+Linux 内核版本、HDK 版本和 `GetCapability` 结果仅用于诊断。通过上述检查后，即使 `client_server_comm` 为 `false` 或 `null`，RoCE 直传仍按配置调用 `Initialize`。是否可用以实际初始化、分配、注册及建链结果为准。
+
+实际初始化、内存分配和注册的错误处理及资源清理规则不变。`auto` 仅在明确不支持且清理完成时跳过 HIXL；显式 `hixl` 启动失败。资源不足、模块 ABI 错误和清理不完整均不会触发回退。
+
+启动成功后，查看 `ownerfs.hixl_capabilities` 日志或 `/health` 的 `checks.hixl.lanes[].capabilities`。字段为启动快照，未知值为 `null`，查询健康状态不会调用 SDK。Linux、HDK、Runtime 或 HIXL 版本缺失时，该启动日志以警告级别输出。
+
+| 字段 | 含义 |
+| --- | --- |
+| `linux_kernel`、`hdk`、`soc` | 内核 release、`/usr/local/Ascend/driver/version.info` 的 `Version`、ACL 报告的 SoC 名称。非默认安装路径或容器未挂载驱动版本文件时须人工核对 HDK。 |
+| `cann_runtime`、`hixl` | `aclsysGetVersionStr` 分别报告的 `runtime` 和 `hixl` 包版本。查不到时对应字段为 `null`，不用 Runtime 版本代替 HIXL。包版本不能证明进程加载了哪份动态库；混装时按上文核对实际路径。 |
+| `auto_connect`、`client_server_comm` | `true` 表示 SDK 报告支持；`false` 表示查询成功且返回 0，可能是不支持，也可能是 SDK 不认识该特性；`null` 表示未取得有效结果。该值不代表启用状态或实际链路。AFS 仍显式关闭 AutoConnect。 |
+| `allocator` | FabricMem 实际选择的 `adxl` 或 `acl_vmm`；普通 Host 窗口为 `null`。 |
+
+`checks.hixl.startup_fallback=true` 时没有运行中的 lane。`fallback_reason` 给出 `reason`、`phase` 和 `native_status`，详细原因见 `ownerfs.hixl_startup_fallback` 日志。未回退时 `fallback_reason` 为 `null`。
+
+### HIXL 模块与正文通道
+
 部署 HIXL 需要开启 `hixl` feature 的 `afs-node`、配套的 `libafs_hixl.so` 和 CANN 运行环境。
 模块默认从 `afs-node` 实际二进制所在目录加载，也可用进程环境变量 `AFS_HIXL_MODULE` 指定绝对路径。
 Fabric 和 UB CTP 模式使用每条 lane 唯一的 `engine_id` 监听地址，请勿设置 `device_listen_port`。Fabric 另需 `libafs_hixl_fabric.so`；运行时从 `libafs_hixl.so` 所在目录加载这个 provider，即使主模块是用 `AFS_HIXL_MODULE` 指定的。请将模块和 CANN 库放在受部署方管理的目录。主程序可在普通 Linux 上编译，只有构建模块需要 CANN SDK。
@@ -1433,15 +1477,9 @@ Fabric 建链进入 SDK 后若不能证明连接状态，或解注册、释放�
 `ownerfs.hixl_shutdown_failed`，停机以失败状态结束。HIXL 构建的 15 秒进程停机预算覆盖
 native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出。
 
-`[hixl].transport` 选择链路，`buffer_pool` 控制 HIXL 中转池，`fabric_mem` 选择 Host Fabric 窗口。有效组合如下：
+### HIXL 双端配置与排障
 
-| `transport` | `buffer_pool` | `fabric_mem` | 正文路径 |
-| --- | --- | --- | --- |
-| `"roce"`（默认） | `false`（默认） | `false`（默认） | RoCE 直传，注册普通 Host 窗口 |
-| `"roce"` | `true` | `false` | RoCE，经中转池 |
-| `"hccs"` | `true` | `false` | HCCS，经中转池 |
-| `"hccs"` | `false` | `true` | HCCS FabricMem 直传 |
-| `"ub-ctp"` | `false` | `false` | A5 Device UB CTP，普通 Host 槽 |
+`[hixl].transport` 选择链路，`buffer_pool` 控制 HIXL 中转池，`fabric_mem` 选择 Host Fabric 窗口。默认值依次为 `"roce"`、`false`、`false`。有效组合见[版本与配套要求](#hixl-版本与配套要求)。
 
 UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `data_mode = "hixl"`，使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。使用缓冲写时，两端均须开启 `ownerfs_buffered_writes`。
 
@@ -1449,21 +1487,17 @@ UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设
 
 两种 HCCS 模式均要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。两端须匹配链路、内存模式、中转池开关，以及启用中转池时的 `buffer_pool_count` 和 `buffer_pool_size_mib`。启动后用 Node 健康状态核对实际窗口内存模式。
 
-RoCE 直传启动出现 `roce:device Initialize failed` 时，先保留 SDK 状态码和 CANN 日志，再核对配套的 CS 设备内核及其交付方式。`roce:device Connect failed` 时核对对端 NPU 链路和设备地址族；`engine_ip` 是主机地址，不证明设备使用 IPv6。这些提示不是对 SDK 错误原因的判定，不适用于中转池或 FabricMem。
+RoCE 直传出现 `roce:device Initialize failed` 时，先保留 SDK 状态码和 CANN 日志，再核对设备端 HixlCS 算子库 `libcann_hixl_kernel.so` 的交付和加载情况。这里的 kernel 指 NPU 设备端组件，与宿主机 Linux 内核版本无关。`roce:device Connect failed` 时核对对端 NPU 链路和设备地址族；`engine_ip` 是主机地址，不证明设备使用 IPv6。这些提示不是对 SDK 错误原因的判定，不适用于中转池、FabricMem 或 UB CTP。
 
-FabricMem 的最低条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。HDK 25.5.x 不支持外部 Host 分配所需的 `aclrtMemRetainAllocationHandle`，必须由 ADXL 的 `MallocMem` / `FreeMem` 管理 Host Fabric 内存；缺少这对接口时，该版本无法使用 FabricMem。HDK 26.0 起可继续使用 ADXL，也支持将直接 ACL VMM 分配的 Host 内存交给 HIXL 注册。AFS 优先使用 ADXL，仅在缺少分配接口时探测外部 VMM 能力。A3 双机已在 CANN 9.2.0、HDK 25.5.1 下验证 ADXL 分配、`MEM_HOST` 注册及非零窗口偏移读写；该组合强制直接 VMM 时在地址范围查询阶段返回不支持。HDK 26.0 的直接 VMM 路径待双机验证。参见[上游 FabricMem 说明](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/docs/zh/FabricMem.md)。见 [验收说明](../testing/afs.md#ownerfs-正文选择与-hixl-契约)。
+以下 SDK 参数仅适用于 `fabric_mem = true`，省略时使用 SDK 默认值。
 
-以下 SDK 参数只在 `fabric_mem = true` 时可设置，省略时沿用实际加载库的默认值。表中区分上游源码能识别的参数和已实测的发行包：A3 双机记录使用 CANN 9.2.0、HDK 25.5.1；没有据此认定较早发行包已通过同样的实测。
-
-| AFS 参数 | 上游源码支持 | AFS 限制与发行包验证范围 |
-| --- | --- | --- |
-| `fabric_mem_task_streams` | v9.0.0 ADXL 已解析并用于初始化传输流 | 1–8；大于 1 必须显式选 `host`，因此还需要支持 Host 展开的 SDK。9.2.0 实测 Host 1、2、4、8 流。 |
-| `fabric_mem_max_capacity_tb` | v9.0.0 ADXL 已用于设置虚拟地址池容量 | 1–1024 TB，非物理内存预算。9.2.0 实测使用 SDK 默认容量，未覆盖显式改值。 |
-| `fabric_mem_start_address_tb` | v9.0.0 ADXL 已用于设置虚拟地址池起点 | 0–1024 TB，可显式指定 0。9.2.0 实测使用 SDK 默认起点，未覆盖显式改值。 |
-| `fabric_mem_unfold` | v9.2.0 HIXL FabricMem 引擎支持选择展开方式 | `aicpu` 或 `host`；9.2.0 实测默认 AICPU 和显式 Host。 |
-| `fabric_mem_max_transfer_count_per_batch` | v9.2.0 HIXL FabricMem 引擎支持限制 AICPU 内部分批 | 1–1920；9.2.0 在 AICPU 路径验证了显式 1、4、8。该值不控制 AFS 读组大小。 |
-
-部署时核对实际加载的 HIXL/ADXL 库；旧库可能忽略不识别的键。源码依据：[v9.0.0 ADXL 参数解析](https://gitcode.com/cann/hixl/blob/d454a2a45401e77f2aa8d7da5581f36fe6b99327/src/llm_datadist/adxl/adxl_inner_engine.cc#L191)、[v9.2.0 FabricMem 引擎配置](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/src/hixl/engine/fabric_mem_engine.cc#L174)。
+| AFS 参数 | 取值与限制 |
+| --- | --- |
+| `fabric_mem_task_streams` | 1–8；大于 1 时须显式设置 `fabric_mem_unfold = "host"`。 |
+| `fabric_mem_max_capacity_tb` | 1–1024 TB，指定虚拟地址池容量，不代表物理内存预算。 |
+| `fabric_mem_start_address_tb` | 0–1024 TB，指定虚拟地址池起点，可显式设为 0。 |
+| `fabric_mem_unfold` | `aicpu` 或 `host`。 |
+| `fabric_mem_max_transfer_count_per_batch` | 1–1920，限制 AICPU 内部分批，不控制 AFS 读组大小。 |
 
 OwnerFs HIXL v1 要求双方显式提供 `memory_kind`；不要混部未上线的旧协议原型。切换前先排空并停止双方 Node，再同步更新配置和进程环境后重启。回退 Fabric 时按同样顺序操作，恢复原 RoCE 配置，或将两端恢复为 `transport = "hccs"`、`buffer_pool = true`、`fabric_mem = false`，并移除所有显式的 `fabric_mem_*` 调优字段。如同时回退二进制，恢复与该版本配套的模块及配置（旧版本使用 `export_slots`）。
 

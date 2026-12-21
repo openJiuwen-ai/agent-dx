@@ -467,7 +467,11 @@ OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客�
 
 HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。同一超节点内的 A5 可通过 UB CTP（`transport = "ub-ctp"`）在普通 Host 窗口之间直传。Home 排空窗口后还须等待访问端确认断链；超时则隔离资源。设备工作线程对每批 READ 或 WRITE 调用一次 `TransferSync`。
 
-Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。版本条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。主模块 `libafs_hixl.so` 从自身所在目录加载 `libafs_hixl_fabric.so`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。`NegotiateHixl` 请求和应答均须显式携带有类型的 `memory_kind`，并在两端匹配；缺省、`unspecified`（`0`）和未知值均会被拒绝。Fabric 协商还须确认 HCCS、无中转池、相同 super-pod、lane 数及引擎代际。运行时健康状态报告实际窗口内存模式。
+各 lane 的 ACL owner 在引擎初始化前独立检查 CANN Runtime 和 HIXL 包版本。所有模式共用 AFS 的 9.2.0 下限：任一可识别版本低于下限即返回 `Unsupported`，显式 `hixl` 启动失败，`auto` 仅在清理成功后才可回退。未知或不可解析的版本只告警，不替代另一包的版本，也不跳过对另一包的检查。
+
+Linux、HDK 版本和 `GetCapability` 结果仅供诊断。启动快照不进入协商协议或读写热路径。`GetCapability` 返回 0 时无法区分不支持与未识别的特性，仍由实际 SDK 调用判断传输路径是否可用。见[启动探测与诊断](../deployment/afs.md#hixl-启动探测与诊断)。
+
+Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。主模块 `libafs_hixl.so` 从自身所在目录加载 `libafs_hixl_fabric.so`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。`NegotiateHixl` 请求和应答均须显式携带有类型的 `memory_kind`，并在两端匹配；缺省、`unspecified`（`0`）和未知值均会被拒绝。Fabric 协商还须确认 HCCS、无中转池、相同 super-pod、lane 数及引擎代际。运行时健康状态报告实际窗口内存模式。
 
 所有 HIXL 模式每条 lane 默认使用 4 MiB 窗口、256 个接收槽和 `32 × 8` 个导出槽（`export_slots_per_session × ownerfs_sessions_per_home`），合计 2 GiB 窗口内存。启用中转池时另计默认 64 MiB HBM/lane；Fabric 不使用该中转池。配置校验和运行时启动共用 Host 窗口预算检查：全部 lane 的 Host 窗口总量超限时，在启动第一条 lane 前拒绝。
 
@@ -475,7 +479,7 @@ Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。
 
 选出节点且线程使用默认内存策略时，在 `aclrtMallocHost` 和首次触页期间临时设置 `MPOL_PREFERRED`，随后恢复原策略，再注册内存。未选出节点、线程已有非默认策略或无法设置优先策略时，沿用原策略。该机制不自动绑定 CPU、不新增 TOML 配置，也不保证物理页落在优先节点。启动日志 `AFS_HIXL_NUMA` 中，`source=pci|worker_cpu|unknown` 表示节点来源，`policy=preferred|inherited` 表示首个接收槽分配时的策略。
 
-A3 Fabric 使用 ADXL 分配时，每条 lane 的 owner 线程把接收和导出两块 slab 的分配、首次清零和注册放在同一个临时 CPU 亲和范围内。目标掩码是 owner 线程原允许 CPU 与本卡已知 PCI NUMA 节点 CPU 的交集；无可用拓扑或原掩码、交集为空、或亲和设置失败时，沿用原亲和，不按 owner CPU 推断 PCI 节点。临时设置成功后，无论初始化成功还是失败都要尝试恢复原掩码；恢复失败则启动失败。仅在缺少 ADXL 分配接口且支持外部注册的 HDK 26.0 及以上环境中，才走 ACL VMM 回退；其按 A3 物理设备选择 NUMA 和页型的行为不变，也不应用上述临时 CPU 亲和。
+A3 Fabric 使用 ADXL 分配时，每条 lane 的 owner 线程把接收和导出两块 slab 的分配、首次清零和注册放在同一个临时 CPU 亲和范围内。目标掩码是 owner 线程原允许 CPU 与本卡已知 PCI NUMA 节点 CPU 的交集；无可用拓扑或原掩码、交集为空、或亲和设置失败时，沿用原亲和，不按 owner CPU 推断 PCI 节点。临时设置成功后，无论初始化成功还是失败都要尝试恢复原掩码；恢复失败则启动失败。仅在缺少 ADXL 分配接口时才尝试 ACL VMM 回退；其按 A3 物理设备选择 NUMA 和页型的行为不变，也不应用上述临时 CPU 亲和。
 
 Fabric 启动日志 `AFS_HIXL_NUMA` 保留 `source=sdk-managed|acl-vmm`，增加 `cpu_affinity=local|inherited` 与 `pci_node`（未知 PCI 节点或 ACL VMM 为 `-1`）。`local` 表示初始化期间应用了临时绑核，`inherited` 表示沿用原亲和。这个字段不测量物理页落点。
 

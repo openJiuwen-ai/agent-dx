@@ -216,8 +216,9 @@ dfs_write_buffer_idle_bytes = 134217728
 # Do not set device_listen_port or fabric_mem_*; use the matching libafs_hixl.so.
 # buffer_pool = false # default; required true for non-Fabric HCCS
 # fabric_mem = false # true requires HCCS and buffer_pool = false
-# For Fabric, place libafs_hixl_fabric.so beside libafs_hixl.so. Minimum software baseline:
-# CANN 9.0.0 and HDK 25.5; verify capabilities with the paired runtime.
+# For Fabric, place libafs_hixl_fabric.so beside libafs_hixl.so.
+# All HIXL modes require CANN Runtime >= 9.2.0 and HIXL >= 9.2.0. Build with matching SDK headers.
+# Check Linux and HDK per mode: docs/deployment/afs.md#hixl-版本与配套要求
 # Optional Fabric SDK overrides (omit to use the installed SDK defaults):
 # fabric_mem_unfold = "host" # host or aicpu
 # fabric_mem_task_streams = 1 # 1..8; above 1 requires host

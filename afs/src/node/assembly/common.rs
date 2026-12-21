@@ -572,6 +572,8 @@ pub(super) fn node_state(
         #[cfg(feature = "ownerfs")]
         hixl_runtime: hixl.runtime(),
         #[cfg(feature = "ownerfs")]
+        hixl_startup: hixl.startup.clone(),
+        #[cfg(feature = "ownerfs")]
         hixl_metrics: hixl.metrics(),
     });
     (readiness, state)
