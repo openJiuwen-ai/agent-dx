@@ -318,18 +318,7 @@ async fn handle_managed(
             "egress request allowed"
         );
 
-        let head_end = parsed.head_end;
-        let buffered_after_head = buf.len().saturating_sub(head_end);
-        let wanted_body = usize::try_from(parsed.content_length).unwrap_or(usize::MAX);
-        let body_in_buf = buffered_after_head.min(wanted_body);
-        let initial_body = buf[head_end..head_end + body_in_buf].to_vec();
-        let leftover = if body_in_buf < buffered_after_head {
-            buf[head_end + body_in_buf..].to_vec()
-        } else {
-            Vec::new()
-        };
-        buf = leftover;
-        let remaining_body = parsed.content_length - body_in_buf as u64;
+        buf.drain(..parsed.head_end);
         let head_request = parsed.method == "HEAD";
         let client_request_close = parsed.connection_close;
 
@@ -354,8 +343,8 @@ async fn handle_managed(
             upstream,
             ExchangeInput {
                 outgoing_head,
-                initial_body,
-                remaining_body,
+                body: parsed.body,
+                buffered: &mut buf,
                 head_request,
                 client_request_close,
             },
@@ -568,113 +557,69 @@ async fn write_simple<W: AsyncRead + AsyncWrite + Unpin>(
 
 const BODY_UPLOAD_FINISH_GRACE: Duration = Duration::from_millis(100);
 
-type UploadOutcome = (OwnedReadHalf, std::io::Result<u64>);
+#[derive(Debug)]
+enum RequestBody {
+    Length(u64),
+    Chunked,
+}
 
-struct ExchangeInput {
+struct ExchangeInput<'a> {
     outgoing_head: Vec<u8>,
-    initial_body: Vec<u8>,
-    remaining_body: u64,
+    body: RequestBody,
+    buffered: &'a mut Vec<u8>,
     head_request: bool,
     client_request_close: bool,
 }
 
-/// Forward one allowed request and its exact body on a fresh upstream
-/// connection, relay the framed response to the client, and return whether
-/// the client connection can carry another request. Leftover bytes already
-/// read past the request body stay in the caller's buffer.
+/// Read exactly one body, leaving any pipelined request for fresh authorization.
 async fn forward_exchange(
-    client_rd: OwnedReadHalf,
+    mut client_rd: OwnedReadHalf,
     client_wr: &mut OwnedWriteHalf,
     upstream: TcpStream,
-    input: ExchangeInput,
+    input: ExchangeInput<'_>,
 ) -> Result<(OwnedReadHalf, bool)> {
-    let ExchangeInput {
-        outgoing_head,
-        initial_body,
-        remaining_body,
-        head_request,
-        client_request_close,
-    } = input;
     let (mut up_rd, mut up_wr) = upstream.into_split();
-    up_wr.write_all(&outgoing_head).await.map_err(io_error)?;
-    if !initial_body.is_empty() {
-        up_wr.write_all(&initial_body).await.map_err(io_error)?;
-    }
-    up_wr.flush().await.map_err(io_error)?;
-
-    let mut client_rd_slot = Some(client_rd);
-    let mut upload: Option<tokio::task::JoinHandle<UploadOutcome>> = None;
-    if remaining_body > 0 {
-        if let Some(mut rd) = client_rd_slot.take() {
-            upload = Some(tokio::spawn(async move {
-                let result = {
-                    let mut limited = (&mut rd).take(remaining_body);
-                    tokio::io::copy(&mut limited, &mut up_wr).await
-                };
-                let _ = up_wr.flush().await;
-                let _ = up_wr.shutdown().await;
-                (rd, result)
-            }));
-        }
-    } else {
-        let _ = up_wr.shutdown().await;
-        drop(up_wr);
-    }
-
-    let mut response_buf = Vec::with_capacity(2048);
-    let response = relay_upstream_response(
-        &mut up_rd,
-        &mut response_buf,
-        client_wr,
-        head_request,
-        client_request_close,
-    )
-    .await;
-
-    if let Some(mut task) = upload {
-        if !task.is_finished() {
-            match tokio::time::timeout(BODY_UPLOAD_FINISH_GRACE, &mut task).await {
-                Ok(joined) => {
-                    if let Ok((rd, Ok(copied))) = joined {
-                        if copied == remaining_body {
-                            client_rd_slot = Some(rd);
-                        } else {
-                            return Err(Error::Unavailable(
-                                "client request body ended before Content-Length".into(),
-                            ));
-                        }
-                    } else {
-                        return Err(Error::Unavailable(
-                            "client request body upload failed".into(),
-                        ));
-                    }
+    up_wr
+        .write_all(&input.outgoing_head)
+        .await
+        .map_err(io_error)?;
+    let keep_alive = {
+        let upload = async {
+            match input.body {
+                RequestBody::Length(length) => {
+                    copy_exact_bytes(&mut client_rd, input.buffered, &mut up_wr, length).await?;
                 }
-                Err(_) => {
-                    task.abort();
-                    return Err(Error::Unavailable(
-                        "upstream completed before client request body".into(),
-                    ));
+                RequestBody::Chunked => {
+                    relay_chunked(&mut client_rd, input.buffered, &mut up_wr, true).await?;
                 }
             }
-        } else {
-            match task.await {
-                Ok((rd, Ok(copied))) if copied == remaining_body => {
-                    client_rd_slot = Some(rd);
-                }
-                _ => {
-                    return Err(Error::Unavailable(
-                        "client request body upload failed".into(),
-                    ));
-                }
+            up_wr.shutdown().await.map_err(io_error)
+        };
+        let mut response_buf = Vec::with_capacity(2048);
+        let response = relay_upstream_response(
+            &mut up_rd,
+            &mut response_buf,
+            client_wr,
+            input.head_request,
+            input.client_request_close,
+        );
+        tokio::pin!(upload, response);
+        // An early final response must not leave a detached upload reading
+        // the next request. Informational responses may arrive during upload.
+        tokio::select! {
+            result = &mut upload => {
+                result?;
+                response.await?
+            }
+            result = &mut response => {
+                let keep_alive = result?;
+                tokio::time::timeout(BODY_UPLOAD_FINISH_GRACE, upload).await
+                    .map_err(|_| Error::Unavailable("upstream completed before client request body".into()))??;
+                keep_alive
             }
         }
-    }
-
-    let keep_alive = response?;
-    let rd = client_rd_slot
-        .take()
-        .ok_or_else(|| Error::Unavailable("client connection state lost".into()))?;
-    Ok((rd, keep_alive))
+    };
+    Ok((client_rd, keep_alive))
 }
 
 async fn read_head_into<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>) -> Result<HeadRead> {
@@ -761,7 +706,7 @@ async fn relay_upstream_response(
                 copy_exact_bytes(up_rd, response_buf, client_wr, length).await?;
             }
             ResponseFraming::Chunked => {
-                relay_chunked(up_rd, response_buf, client_wr).await?;
+                relay_chunked(up_rd, response_buf, client_wr, false).await?;
             }
             ResponseFraming::UntilClose => {
                 relay_until_eof(up_rd, response_buf, client_wr).await?;
@@ -1135,6 +1080,7 @@ async fn relay_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     rd: &mut R,
     buf: &mut Vec<u8>,
     wr: &mut W,
+    request: bool,
 ) -> Result<()> {
     loop {
         let line = read_crlf_line(rd, buf, 8192).await?;
@@ -1143,7 +1089,11 @@ async fn relay_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Some(pos) => &content[..pos],
             None => content,
         };
-        let size_part = trim_ascii_bytes(size_part);
+        let size_part = if request {
+            content
+        } else {
+            trim_ascii_bytes(size_part)
+        };
         if size_part.is_empty() || !size_part.iter().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(Error::Invalid("invalid chunk size".into()));
         }
@@ -1151,6 +1101,13 @@ async fn relay_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             .map_err(|_| Error::Invalid("invalid chunk size".into()))?;
         let size = u64::from_str_radix(size_text, 16)
             .map_err(|_| Error::Invalid("invalid chunk size".into()))?;
+        if request && size == 0 {
+            // Do not forward trailers: only the adjudicated head may set headers.
+            if read_crlf_line(rd, buf, 8192).await? != b"\r\n" {
+                return Err(Error::Invalid("request trailers are unsupported".into()));
+            }
+            return wr.write_all(b"0\r\n\r\n").await.map_err(io_error);
+        }
         wr.write_all(&line).await.map_err(io_error)?;
         if size == 0 {
             loop {
@@ -1185,7 +1142,7 @@ struct ParsedRequest {
     method: String,
     path: String,
     head_end: usize,
-    content_length: u64,
+    body: RequestBody,
     connection_close: bool,
 }
 
@@ -1246,7 +1203,7 @@ fn parse_host_header(value: &str) -> std::result::Result<(String, Option<u16>), 
 
 /// Parse and validate the request head. The managed scope speaks HTTP/1.1
 /// only, the seven allowed methods, one Host header, one optional
-/// Content-Length header and no transfer encoding or protocol upgrade.
+/// Content-Length or a single chunked transfer coding, and no upgrade.
 fn parse_request_head(buf: &[u8]) -> std::result::Result<ParsedRequest, ProtocolRejection> {
     let head_end = match find_head_end(buf) {
         Some(end) => end + 4,
@@ -1296,6 +1253,7 @@ fn parse_request_head(buf: &[u8]) -> std::result::Result<ParsedRequest, Protocol
     let mut parsed_host: Option<(String, Option<u16>)> = None;
     let mut content_length: Option<u64> = None;
     let mut connection_close = false;
+    let mut chunked = false;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -1346,11 +1304,22 @@ fn parse_request_head(buf: &[u8]) -> std::result::Result<ParsedRequest, Protocol
                 });
             }
         }
+        if name.eq_ignore_ascii_case("trailer") {
+            return Err(ProtocolRejection::unidentified(
+                "request trailers are unsupported",
+            ));
+        }
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(ProtocolRejection {
-                category: "HTTP_TRANSFER_ENCODING_UNSUPPORTED",
-                reason: "transfer-encoding is not supported for managed egress".into(),
-            });
+            if chunked
+                || !value
+                    .trim_matches([' ', '\t'])
+                    .eq_ignore_ascii_case("chunked")
+            {
+                return Err(ProtocolRejection::unidentified(
+                    "expected a single chunked coding",
+                ));
+            }
+            chunked = true;
         }
         if name.eq_ignore_ascii_case("host") {
             if parsed_host.is_some() {
@@ -1383,13 +1352,23 @@ fn parse_request_head(buf: &[u8]) -> std::result::Result<ParsedRequest, Protocol
             "incomplete http request head: missing Host",
         ));
     };
+    if chunked && content_length.is_some() {
+        return Err(ProtocolRejection {
+            category: "HTTP_CONTENT_LENGTH_INVALID",
+            reason: "conflicting request body framing".into(),
+        });
+    }
     Ok(ParsedRequest {
         host,
         host_port,
         method: method.to_string(),
         path: path.to_string(),
         head_end,
-        content_length: content_length.unwrap_or(0),
+        body: if chunked {
+            RequestBody::Chunked
+        } else {
+            RequestBody::Length(content_length.unwrap_or(0))
+        },
         connection_close,
     })
 }
@@ -2124,6 +2103,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chunked_upload_leaves_pipelined_request_for_independent_adjudication() {
+        let manager = Arc::new(EgressManager::new());
+        let sources = SourceRegistry::new();
+        let (upstream, requests) =
+            upstream_sequence(vec!["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"]).await;
+        let port = upstream.port();
+        install(
+            &manager,
+            &sources,
+            config(vec![rule(
+                "example.test",
+                port,
+                Some("POST"),
+                Some("/ok"),
+                &[("X-Test", "injected")],
+            )]),
+        )
+        .await;
+        let (addr, proxy) = proxy_for(&sources, &manager, upstream, resolver()).await;
+        let mut client = TestClient::connect(addr).await;
+        let body = "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        let data = format!(
+            "POST /ok HTTP/1.1\r\nHost: example.test:{port}\r\nTransfer-Encoding: chunked\r\n\r\n{body}GET /other HTTP/1.1\r\nHost: example.test:{port}\r\n\r\n"
+        );
+        client.write(data.as_bytes()).await;
+        assert!(client.read_response().await.starts_with(b"HTTP/1.1 200"));
+        assert!(client.read_response().await.starts_with(b"HTTP/1.1 403"));
+        let forwarded = requests.await.unwrap();
+        assert!(forwarded[0].ends_with(body));
+        assert!(forwarded[0].contains("X-Test: injected\r\n"));
+        proxy.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_request_chunks_do_not_complete_a_body() {
+        for body in [
+            "1\r\na",
+            "1\r\naXX",
+            "XYZ\r\n",
+            "10000000000000000\r\n",
+            "0\r\nX-Meta: value\r\n\r\n",
+            "1;x=y\r\na\r\n0\r\n\r\n",
+        ] {
+            let mut output = Vec::new();
+            let mut input = body.as_bytes();
+            assert!(
+                relay_chunked(&mut input, &mut Vec::new(), &mut output, true)
+                    .await
+                    .is_err()
+            );
+            assert!(!output.ends_with(b"0\r\n\r\n"));
+        }
+    }
+
+    #[tokio::test]
     async fn keepalive_streaming_request_body_preserves_the_next_request() {
         let manager = Arc::new(EgressManager::new());
         let sources = SourceRegistry::new();
@@ -2409,9 +2443,19 @@ mod tests {
         headers.insert("X-API-Key".to_string(), "bad\r\nInjected: yes".to_string());
         assert!(compose_forward_head(raw, &parsed, &headers).is_err());
         assert!(parse_request_head(
-            b"GET / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"POST / HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n"
         )
-        .is_err());
+        .is_ok());
+        for headers in [
+            "Transfer-Encoding: chunked\r\nContent-Length: 1",
+            "Content-Length: 1\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: gzip, chunked",
+            "Transfer-Encoding: chunked\r\nTrailer: X-Meta",
+        ] {
+            let head = format!("POST / HTTP/1.1\r\nHost: example.test\r\n{headers}\r\n\r\n");
+            assert!(parse_request_head(head.as_bytes()).is_err());
+        }
         let Err(http10) = parse_request_head(b"GET / HTTP/1.0\r\nHost: example.test\r\n\r\n")
         else {
             panic!("HTTP/1.0 must be rejected");

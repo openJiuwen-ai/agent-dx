@@ -68,7 +68,9 @@ runtime_control:
   IPv4 地址。多条 A 记录都参与引流，同一问题的新应答替换旧地址。无需 ADX 主动轮询。
   业务流量只在学习记录有效期间按地址和端口选路。**尚未学习、地址被替换或 TTL 到期时，
   新连接仍按原 ACL 处理，默认 ALLOW 下可能直连**。使用缓存的客户端应及时重新解析；
-  这不是对所有可能地址的强制代理。不承诺已有连接自动切换路径。
+  这不是对所有可能地址的强制代理。选择性引流模式下，DNS 自然过期、续期和换 IP 均不改变
+  已建立 TCP 的路径；新 SYN 按当前记录裁决。主动替换 ACL 时重新裁决，拒绝或路径改变
+  会停止转发。已有 HTTP 连接上的下一次请求仍需通过 Egress 的 Host 和目标校验。
 - 无显式 ACL 且没有基线时，用双向默认 ALLOW 的有状态 V2 策略保留普通 IPv4 出口。
   显式网络规则、DNS 限制和节点基线照常生效。默认 ALLOW 复用精确许可，缺少时才
   加最低优先级的域名 PROXY 规则，同优先级 DENY 优先。默认 DENY 只标注原有的
@@ -132,6 +134,16 @@ python build/e2e/egress_dns.py verify "$CASE_DIR" --endpoint 127.0.0.1:8443 \
   动作、清空 ACL 和无 Access 对照。每次执行沙箱命令也依赖 Execd 回连正常。
 - 另可手工复核 Keep-Alive：在共享 IP 学习记录有效时，同一连接依次发 model /ok、
   docs /again、model /rejected，应分别得到 200（有标记）、200（无标记）、403（未到上游）。
+
+### Access 流式验收
+
+每个用例使用独立空目录，按下方 P0 流程启动 `egress_dns.py serve "$CASE_DIR" --reports`，准备相同的 SDK 环境变量和含 Python 3 的 runsc 镜像。Egress 接受 Content-Length 或单一 chunked 请求编码，不支持请求分块扩展、尾部字段或混合长度。请求头的默认 10 秒限制不是 SSE 响应时限。
+
+| 命令 | 验收条件 |
+|---|---|
+| `python build/e2e/egress_stream.py stream "$CASE_DIR"` | 仅允许目标域名，TTL 4 秒。Guest 在 15 秒内收到首个事件，静默 90 秒后收到第二个事件，300 秒后收到末事件。上游只有一笔请求，不能靠重试通过。 |
+| `python build/e2e/egress_stream.py revoke "$CASE_DIR"` | TTL 600 秒。确认 Guest 已读首事件后替换为 block，确认上游写出下一事件而 Guest 未收到。撤销不会取消上游已执行的工作。 |
+| `python build/e2e/egress_stream.py upload "$CASE_DIR"` | 20、50、100 MiB 二进制负载分别用定长和分块上传，核对 6 次到达顺序、单个替换头、字节数和 SHA-256。仅验传输，不代表真实模型或集群并发容量。 |
 
 ### Access P0
 

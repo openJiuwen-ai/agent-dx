@@ -54,6 +54,13 @@ def serve(directory, reports=False):
 
         do_GET = echo
 
+        def stream(self):
+            from egress_stream import serve_post
+
+            serve_post(self, directory)
+
+        do_POST = stream
+
     class Reports(BaseHTTPRequestHandler):
         def record_report(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))

@@ -310,7 +310,11 @@ the name through sandboxd. New connections follow the IPv4 answers learned for
 that sandbox until replaced or expired. Without a live match the original ACL
 applies; default ALLOW can deliver directly. Under default DENY, only an exact
 outbound TCP domain and port permit can be marked for proxying. Access never
-creates a permit under default DENY. Header values are ordinary configuration,
+creates a permit under default DENY. DNS expiry or address rotation does not
+reroute an established selective TCP flow or interrupt its in-flight response.
+Explicit ACL changes can still stop the flow. A subsequent HTTP request, even
+on a reused connection, must pass the current Host and destination checks.
+Header values are ordinary configuration,
 not a secret store. The field is never silently dropped. The same `access` value is
 serialized on ordinary creates and snapshot creates; clients must pass it
 explicitly when they want it.
@@ -350,8 +354,12 @@ timeout returns `408`, other unsupported request syntax or protocols return
 the connection. Responses are forwarded with their framing (`Content-Length`,
 `chunked`, or no body for HEAD/204/304) and hop-by-hop headers removed; the
 client connection remains reusable unless the client sent `Connection: close`
-or the response is close-delimited. HTTPS, CONNECT, protocol upgrades and
-`Transfer-Encoding` requests are rejected fail-closed, as are unsupported or
+or the response is close-delimited. Requests may use either Content-Length
+or one `Transfer-Encoding: chunked` header. Uploads stream to the upstream;
+ambiguous lengths, request chunk extensions and trailers are unsupported.
+Malformed body framing closes the exchange; an upstream may already have
+received a partial body. HTTPS, CONNECT and protocol upgrades
+are rejected fail-closed, as are unsupported or
 malformed upstream response framings (see
 [Egress data plane hosting](../../../docs/testing/relay-process-modes.md#内联访问规则与请求头)).
 Audit records carry `environment_id`, `policy_revision` (`1`), `rule_index`
