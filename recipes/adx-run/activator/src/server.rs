@@ -145,6 +145,7 @@ pub fn router_with_readiness(
         .route("/internal/adx/v1/aliases/put", post(update_alias))
         .route("/internal/adx/v1/prewarm/retire", post(retire_golden))
         .route("/internal/adx/v1/pools/query", post(query_service_pool))
+        .route("/internal/adx/v1/pools/settings", post(pool_settings))
         .route("/internal/adx/v1/bindings/get", post(binding))
         .route("/internal/adx/v1/bindings/list", post(bindings))
         .route("/internal/adx/v1/bindings/delete", post(delete))
@@ -201,6 +202,23 @@ async fn update_alias(
     p.start_write();
     reply(activator.update_alias(&r).await)
 }
+async fn pool_settings(
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(progress): Extension<Arc<RequestProgress>>,
+    Json(input): Json<adx_agent_core::service_pool::SettingsRequest>,
+) -> Response {
+    if input.patch.is_some() {
+        progress.start_write();
+    }
+    reply(
+        activator
+            .state
+            .pool_settings(&input)
+            .await
+            .map_err(Error::from),
+    )
+}
+
 async fn query_service_pool(
     Extension(activator): Extension<Arc<Activator>>,
     Json(query): Json<AliasRequest>,

@@ -278,9 +278,13 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 else { panic!("expected fixture reservation") };
                 occupied.push((input, receipt));
             }
+            let settings = "/api/agent/v2/ops/service-pool/settings";
             let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
             let details = format!("{pool_path}/members");
             for (path, token, expected) in [
+                (settings, None, hyper::StatusCode::UNAUTHORIZED),
+                (settings, Some("Bearer test-user"), hyper::StatusCode::OK),
+                (settings, Some("Bearer other-user"), hyper::StatusCode::OK),
                 (pool_path, None, hyper::StatusCode::UNAUTHORIZED),
                 (pool_path, Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
                 (pool_path, Some("Bearer test-user"), hyper::StatusCode::OK),
