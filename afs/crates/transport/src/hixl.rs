@@ -1594,8 +1594,25 @@ enum Command {
     },
 }
 
+/// What the local SDK reported when this lane started, not proof of peer connectivity.
+/// Feature bits are diagnostic only: `Some(false)` includes unrecognized IDs,
+/// and `None` means there was no usable response. Support does not imply enablement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HixlCapabilities {
+    pub linux_kernel: Option<String>,
+    pub hdk: Option<String>,
+    pub cann_runtime: Option<String>,
+    pub hixl: Option<String>,
+    pub soc: Option<String>,
+    pub auto_connect: Option<bool>,
+    pub client_server_comm: Option<bool>,
+    /// Selected Host Fabric allocator, absent for ordinary Host windows.
+    pub allocator: Option<&'static str>,
+}
+
 /// A started HIXL runtime and its dedicated ACL owner thread.
 pub struct HixlRuntime {
+    capabilities: HixlCapabilities,
     info: EngineInfo,
     #[cfg(feature = "hixl")]
     sender: SyncSender<Command>,
@@ -1668,10 +1685,11 @@ impl HixlRuntime {
                         generation,
                     );
                     match result {
-                        Ok(core) => {
+                        Ok(mut core) => {
                             let info = core.info();
+                            let capabilities = std::mem::take(&mut core.backend.capabilities);
                             update_status(&owner_status, core.status());
-                            if startup_sender.send(Ok(info)).is_err() {
+                            if startup_sender.send(Ok((info, capabilities))).is_err() {
                                 return;
                             }
                             owner_loop(core, receiver, owner_status);
@@ -1689,7 +1707,7 @@ impl HixlRuntime {
                         format!("failed to spawn HIXL ACL owner: {error}"),
                     )
                 })?;
-            let info = match startup_receiver.recv() {
+            let (info, capabilities) = match startup_receiver.recv() {
                 Ok(Ok(info)) => info,
                 Ok(Err(error)) => {
                     let _ = owner.join();
@@ -1706,12 +1724,19 @@ impl HixlRuntime {
                 }
             };
             Ok(Arc::new(Self {
+                capabilities,
                 info,
                 sender,
                 status,
                 owner: Mutex::new(Some(owner)),
             }))
         }
+    }
+
+    /// Returns the immutable startup probe without entering the SDK again.
+    #[must_use]
+    pub fn capabilities(&self) -> &HixlCapabilities {
+        &self.capabilities
     }
 
     #[must_use]
@@ -2232,6 +2257,7 @@ mod ffi;
 
 #[cfg(feature = "hixl")]
 struct RealNative {
+    capabilities: HixlCapabilities,
     api: &'static ffi::Api,
     handle: Option<std::ptr::NonNull<std::ffi::c_void>>,
     hccs_domain_id: Option<u64>,
@@ -2336,13 +2362,14 @@ impl NativeBackend for RealNative {
         let (buffer_pool_count, buffer_pool_size_mib) = options.buffer_pool_dims();
         let mut handle = std::ptr::null_mut();
         let mut hccs_domain_id = 0;
+        let mut capabilities = ffi::Capabilities::default();
         let fabric_options = (options.fabric_mem_options != FabricMemOptions::default())
             .then(|| ffi::FabricOptions::from(options.fabric_mem_options));
         let mut error = ErrorBuffer::default();
-        // SAFETY: engine_id, fabric_options, and error remain live for the synchronous native call;
+        // SAFETY: inputs and the writable ABI v1 outputs live for the synchronous call;
         // options were validated before the owner thread was spawned.
         let status = unsafe {
-            (api.afs_hixl_start)(
+            (api.afs_hixl_start_v1)(
                 options.device_id,
                 engine_id.as_ptr(),
                 options.device_listen_port.map(u32::from).unwrap_or(0),
@@ -2365,6 +2392,7 @@ impl NativeBackend for RealNative {
                     Some(LinkPriority::Peer2Net) => 1,
                     Some(LinkPriority::Peer2Peer) => 2,
                 },
+                &mut capabilities,
                 &mut hccs_domain_id,
                 &mut handle,
                 error.ptr(),
@@ -2384,6 +2412,7 @@ impl NativeBackend for RealNative {
             accepted: false,
         })?;
         Ok(Self {
+            capabilities: HixlCapabilities::from(&capabilities),
             api,
             handle: Some(handle),
             hccs_domain_id: options

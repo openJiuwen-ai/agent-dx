@@ -3,17 +3,52 @@
 
 use std::{fs, path::PathBuf, process::Command};
 
+fn sdk_path() -> PathBuf {
+    let configured = PathBuf::from(std::env::var_os("ADX_CANN_PATH").expect("set ADX_CANN_PATH"));
+    let target = configured.join(format!("{}-linux", std::env::consts::ARCH));
+    if target.join("include").is_dir() {
+        target
+    } else {
+        configured
+    }
+}
+
+#[test]
+#[ignore = "requires the CANN SDK headers and a Linux C++ compiler"]
+fn probe_reports_package_versions_independently_of_optional_capabilities() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let scratch = tempfile::tempdir().unwrap();
+    let executable = scratch.path().join("hixl-capabilities-test");
+    let include = sdk_path().join("include");
+    for flag in [
+        None,
+        Some("-DAFS_TEST_NO_OPTIONAL_SYMBOLS"),
+        Some("-DAFS_TEST_NO_REGISTER_SYMBOL"),
+        Some("-DAFS_TEST_NO_CAPABILITY_SYMBOL"),
+    ] {
+        let mut build = Command::new(std::env::var_os("CXX").unwrap_or_else(|| "c++".into()));
+        build.args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-rdynamic"]);
+        build.arg("-isystem").arg(&include).args(flag);
+        let output = build
+            .arg(root.join("tests/native/hixl_capabilities_test.cc"))
+            .args(["-ldl", "-o"])
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(Command::new(&executable).status().unwrap().success());
+    }
+}
+
 #[test]
 #[ignore = "requires the CANN SDK headers and C++ compiler"]
 fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let configured = PathBuf::from(std::env::var_os("ADX_CANN_PATH").expect("set ADX_CANN_PATH"));
-    let target = configured.join(format!("{}-linux", std::env::consts::ARCH));
-    let sdk = if target.join("include").is_dir() {
-        target
-    } else {
-        configured
-    };
+    let sdk = sdk_path();
     let scratch = tempfile::tempdir().unwrap();
     let executable = scratch.path().join("hixl-bridge-test");
     let compiler = std::env::var_os("CXX").unwrap_or_else(|| "c++".into());
@@ -55,7 +90,23 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
             "{scenario}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        output.stderr
     };
+    for scenario in [
+        "sdk-missing-init-unsupported",
+        "sdk-missing-init-failed",
+        "sdk-missing-with-old-runtime",
+    ] {
+        let stderr = run(scenario);
+        let log = String::from_utf8_lossy(&stderr);
+        for package in ["runtime", "hixl"] {
+            let expected =
+                usize::from(package == "hixl" || scenario != "sdk-missing-with-old-runtime");
+            let warning =
+                format!("AFS_HIXL_VERSION warning: device=3 package={package} version unavailable");
+            assert_eq!(log.matches(&warning).count(), expected, "{scenario}: {log}");
+        }
+    }
     for case in [
         "listen-port",
         "invalid-listen-port",
@@ -78,6 +129,8 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         }
     }
     for scenario in [
+        "sdk-floor",
+        "sdk-floor-cleanup-failure",
         "ub-invalid",
         "ub-unknown-domain",
         "ub-negative-domain",
@@ -98,6 +151,9 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "ub-null-handle",
         "roce",
         "roce-max-listen-port",
+        "roce-unknown-cs",
+        "roce-cs-zero",
+        "roce-cs-zero-init-unsupported",
         "roce-initialize-failure",
         "roce-connect-failure",
         "roce-pool-initialize-failure",
@@ -134,6 +190,9 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "fabric-invalid-pool",
         "fabric-listen-port",
         "fabric-sdk-tuning",
+        "fabric-backport",
+        "fabric-vmm-backport",
+        "fabric-unknown-versions",
         "fabric-sdk-partial",
         "fabric-sdk-invalid",
         "roce-rejects-fabric-sdk-options",

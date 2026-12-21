@@ -333,6 +333,7 @@ mod lifecycle {
         let owner_status = Arc::clone(&status);
         let owner = std::thread::spawn(move || fake_owner(receiver, owner_status, shutdown));
         Arc::new(HixlRuntime {
+            capabilities: Default::default(),
             info,
             sender,
             status,
