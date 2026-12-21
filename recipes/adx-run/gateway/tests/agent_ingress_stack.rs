@@ -240,7 +240,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let shared: TemplateDraft = serde_json::from_value(json!({
                 "name": "chat", "image": "chat:1", "isolation_runtime": "runc",
                 "resources": {"cpu_millis": 1000, "memory_mib": 512},
-                "shared_service": true,
+                "shared_service": true, "admission_wait_timeout_ms": 120,
                 "service": [{"protocol": "http", "port": backend_port}, {"protocol": "ws", "port": spring_port.unwrap_or(8081)}],
                 "readiness_probe": {"http_get": {"port": backend_port, "path": "/ready"}}
             })).unwrap();
@@ -251,7 +251,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                     "versions":[{"version":"1", "weight":1}]},
                 "operation_id":"enable",
                 "service_pool": {"reserved_replicas":1, "max_replicas":1,
-                    "target_concurrency":8, "admission_wait_timeout_ms":120}
+                    "target_concurrency":8}
             })).unwrap();
             let alias = state.update_alias(&alias).await.unwrap();
             let member = state.reserve_service_member(&alias.config, &alias.revision, "1", None).await.unwrap().unwrap();
