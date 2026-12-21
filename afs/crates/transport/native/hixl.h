@@ -49,6 +49,25 @@ typedef struct afs_hixl_batch_window {
 /* A distinct probe keeps incompatible pre-release modules from matching ABI 1. */
 uint32_t afs_hixl_module_abi_version(void);
 
+#define AFS_HIXL_CAP_UNKNOWN 0U
+#define AFS_HIXL_CAP_SUPPORTED 1U
+/* A successful zero also covers feature IDs unknown to this SDK. Diagnostic only. */
+#define AFS_HIXL_CAP_REPORTED_ZERO 2U
+
+/* Per-lane startup snapshot. Empty string / 0 means unknown.
+ * Allocator: 1 = ADXL, 2 = external ACL VMM, 0 = not a Fabric lane. */
+typedef struct afs_hixl_capability_snapshot {
+    char linux_kernel[128];
+    char hdk[128];
+    char cann_runtime[128];
+    char hixl[128];
+    uint8_t reserved[128]; /* Keep the ABI v1 output size and field offsets stable. */
+    char soc[128];
+    uint32_t auto_connect;
+    uint32_t client_server_comm;
+    uint32_t allocator;
+} afs_hixl_capabilities_t;
+
 /* All fields use UNSET for omission. Unfold is 0 for Host, 1 for AICPU. */
 #define AFS_HIXL_FABRIC_OPTION_UNSET UINT32_MAX
 typedef struct afs_hixl_fabric_options {
@@ -69,7 +88,7 @@ typedef struct afs_hixl_fabric_options {
  * HCCL_INTRA_PCIE_ENABLE=0 and HCCL_INTER_HCCS_DISABLE=TRUE before SDK startup.
  * On failure, a non-null out_runtime marks retained resources after incomplete
  * cleanup. It is quarantined and must never permit an unsupported fallback. */
-uint32_t afs_hixl_start(int32_t device_id,
+uint32_t afs_hixl_start_v1(int32_t device_id,
                         const char *engine_id,
                         uint32_t device_listen_port,
                         size_t window_bytes,
@@ -80,6 +99,7 @@ uint32_t afs_hixl_start(int32_t device_id,
                         size_t buffer_pool_size_mib,
                         const afs_hixl_fabric_options_t *fabric_options,
                         uint32_t link_priority,
+                        afs_hixl_capabilities_t *out_capabilities,
                         uint64_t *out_hccs_domain_id,
                         void **out_runtime,
                         char *error,

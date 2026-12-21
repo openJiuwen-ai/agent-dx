@@ -47,6 +47,66 @@ macro_rules! bridge_api {
     };
 }
 
+// Mirrors afs_hixl_capabilities_t. Read as bounded byte arrays, not unbounded C strings.
+#[repr(C)]
+pub(super) struct Capabilities {
+    linux_kernel: [u8; 128],
+    hdk: [u8; 128],
+    cann_runtime: [u8; 128],
+    hixl: [u8; 128],
+    reserved: [u8; 128],
+    soc: [u8; 128],
+    auto_connect: u32,
+    client_server_comm: u32,
+    allocator: u32,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            linux_kernel: [0; 128],
+            hdk: [0; 128],
+            cann_runtime: [0; 128],
+            hixl: [0; 128],
+            reserved: [0; 128],
+            soc: [0; 128],
+            auto_connect: 0,
+            client_server_comm: 0,
+            allocator: 0,
+        }
+    }
+}
+
+impl From<&Capabilities> for super::HixlCapabilities {
+    fn from(raw: &Capabilities) -> Self {
+        fn text(field: &[u8]) -> Option<String> {
+            let end = field.iter().position(|byte| *byte == 0)?;
+            let value = std::str::from_utf8(&field[..end]).ok()?;
+            (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic()))
+                .then(|| value.to_owned())
+        }
+        let reported = |code| match code {
+            1 => Some(true),
+            2 => Some(false), // SDK reported zero, including unrecognized feature IDs.
+            _ => None,
+        };
+        Self {
+            linux_kernel: text(&raw.linux_kernel),
+            hdk: text(&raw.hdk),
+            cann_runtime: text(&raw.cann_runtime),
+            hixl: text(&raw.hixl),
+            soc: text(&raw.soc),
+            auto_connect: reported(raw.auto_connect),
+            client_server_comm: reported(raw.client_server_comm),
+            allocator: match raw.allocator {
+                1 => Some("adxl"),
+                2 => Some("acl_vmm"),
+                _ => None,
+            },
+        }
+    }
+}
+
 #[repr(C)]
 pub(super) struct FabricOptions {
     enable_aicpu_unfold: u32,
@@ -72,7 +132,7 @@ impl From<super::FabricMemOptions> for FabricOptions {
 }
 
 bridge_api! {
-    fn afs_hixl_start(
+    fn afs_hixl_start_v1(
         device_id: i32,
         engine_id: *const c_char,
         device_listen_port: u32,
@@ -84,6 +144,7 @@ bridge_api! {
         buffer_pool_size_mib: usize,
         fabric_options: *const FabricOptions,
         link_priority: u32,
+        out_capabilities: *mut Capabilities,
         out_hccs_domain_id: *mut u64,
         out: *mut *mut c_void,
         error: *mut c_char,
@@ -257,6 +318,33 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    fn probe_distinguishes_a_zero_report_from_a_failed_query() {
+        let mut raw = Capabilities::default();
+        assert_eq!(
+            super::super::HixlCapabilities::from(&raw),
+            Default::default()
+        );
+        raw.hixl[..5].copy_from_slice(b"9.2.0");
+        raw.soc.fill(b'x'); // No terminator: never read past the field.
+        raw.hdk[..4].copy_from_slice(b"25\n5");
+        raw.auto_connect = 1;
+        raw.client_server_comm = 2;
+        raw.allocator = 2;
+        let snapshot = super::super::HixlCapabilities::from(&raw);
+        assert_eq!(snapshot.hixl.as_deref(), Some("9.2.0"));
+        assert_eq!(snapshot.hdk, None);
+        assert_eq!(snapshot.soc, None);
+        assert_eq!(snapshot.auto_connect, Some(true));
+        assert_eq!(snapshot.client_server_comm, Some(false));
+        assert_eq!(snapshot.allocator, Some("acl_vmm"));
+        raw.allocator = 1;
+        assert_eq!(
+            super::super::HixlCapabilities::from(&raw).allocator,
+            Some("adxl")
+        );
+    }
+
+    #[test]
     fn fabric_wire_options_preserve_explicit_zero_and_omit_unset_fields() {
         let options = FabricOptions::from(super::super::FabricMemOptions {
             unfold: Some(super::super::FabricMemUnfold::Host),
@@ -311,6 +399,21 @@ mod tests {
                 .message
                 .contains("ABI version 0 is incompatible with required version 1")
         );
+
+        // A matching number alone cannot validate the startup function's signature.
+        let stale = temp.path().join("stale-start.so");
+        compile(
+            &stale,
+            concat!(
+                "unsigned afs_hixl_module_abi_version(void) { return 1; }",
+                "unsigned afs_hixl_start(void) { return 0; }",
+            ),
+            &[],
+        );
+        let stale = load(stale).unwrap_or_else(|error| panic!("{}", error.message));
+        let error = stale.api.err().unwrap();
+        assert_eq!(error.status, None);
+        assert!(error.message.contains("afs_hixl_start_v1"));
 
         let library = temp.path().join("libafs_test_hixl_dependency.so");
         compile(&library, "unsigned dependency(void) { return 1; }", &[]);

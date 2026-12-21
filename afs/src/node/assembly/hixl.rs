@@ -6,7 +6,7 @@
 
 use crate::{
     config::{Config, DataMode},
-    node::{data_plane, rpc},
+    node::{HixlStartup, data_plane, rpc},
     runtime::BoxError,
 };
 use std::{sync::Arc, time::Duration};
@@ -14,9 +14,47 @@ use std::{sync::Arc, time::Duration};
 /// The started HIXL runtime plus the OwnerFs reader built on it.
 #[derive(Default)]
 pub(super) struct Hixl {
+    pub(super) startup: HixlStartup,
     runtime: Option<Arc<afs_transport::hixl::HixlRuntimeGroup>>,
     reader: Option<Arc<rpc::peer::owner_hixl::OwnerHixlReader>>,
     metrics: Option<data_plane::hixl::HixlMetrics>,
+}
+
+fn startup_snapshot(runtime: &afs_transport::hixl::HixlRuntimeGroup) -> HixlStartup {
+    let capabilities = (0..runtime.len())
+        .map(|index| {
+            runtime
+                .lane(index)
+                .map(|lane| lane.capabilities().clone())
+                .unwrap_or_default()
+        })
+        .collect();
+    let startup = HixlStartup {
+        capabilities,
+        ..Default::default()
+    };
+    let lanes = (0..runtime.len())
+        .map(|index| {
+            serde_json::json!({
+                "lane_id": index,
+                "capabilities": startup.lane_capabilities(index),
+            })
+        })
+        .collect::<Vec<_>>();
+    // The native probe already warns about missing SDK packages, even on failed starts.
+    let host_versions_missing = startup
+        .capabilities
+        .iter()
+        .any(|caps| caps.linux_kernel.is_none() || caps.hdk.is_none());
+    let lanes = serde_json::Value::Array(lanes);
+    if host_versions_missing {
+        afs_logging::warn!("ownerfs.hixl_capabilities";
+            "reason" => "missing Linux or HDK version; verify the host stack",
+            "lanes" => lanes.to_string());
+    } else {
+        afs_logging::info!("ownerfs.hixl_capabilities"; "lanes" => lanes.to_string());
+    }
+    startup
 }
 
 impl Hixl {
@@ -31,6 +69,7 @@ impl Hixl {
     ) -> Result<(), BoxError> {
         {
             let configured = cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs);
+            self.startup = HixlStartup::default();
             self.runtime = if configured {
                 let options = cfg.hixl.runtime_options_per_device()?;
                 let budget = cfg.hixl.group_host_budget();
@@ -39,12 +78,18 @@ impl Hixl {
                 })
                 .await?
                 {
-                    Ok(runtime) => Some(runtime),
+                    Ok(runtime) => {
+                        self.startup = startup_snapshot(&runtime);
+                        Some(runtime)
+                    }
                     Err(error)
                         if cfg.data_mode == DataMode::Auto
                             && error.kind == afs_transport::hixl::HixlErrorKind::Unsupported =>
                     {
-                        afs_logging::warn!("ownerfs.hixl_startup_fallback"; "reason" => "local capability unsupported");
+                        self.startup = HixlStartup::fallback(&error);
+                        afs_logging::warn!("ownerfs.hixl_startup_fallback";
+                            "reason" => "local capability unsupported",
+                            "error" => error.to_string());
                         None
                     }
                     Err(error) => return Err(data_plane::hixl::runtime_error(error).into()),

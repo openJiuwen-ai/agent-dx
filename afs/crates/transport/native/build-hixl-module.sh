@@ -57,6 +57,7 @@ fi
 "$cxx" -std=c++17 -fPIC -shared -Wl,-z,defs -Wl,-soname,libafs_hixl.so \
   -Wl,--version-script,"$native/hixl-module.map" \
   -Wall -Wextra -O2 -I"$sdk/include" "${fabric_flags[@]}" "$native/hixl.cc" "$native/hixl_numa.cc" "$native/hixl_fabric.cc" \
+  "$native/hixl_capabilities.cc" \
   "${link_paths[@]}" -lcann_hixl -lascendcl -lmetadef -lgraph -ldl \
   -o "$stage/libafs_hixl.so"
 "$cxx" -std=c++17 -fPIC -shared -Wl,-z,defs -Wl,-soname,libafs_hixl_fabric.so \
