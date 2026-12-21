@@ -597,7 +597,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     // Do not gate ordinary node admission on an optional Egress listener.
-    use adxlet::RuntimeDriver as _;
     let mut labels = config.labels;
     labels.retain(|key, _| !key.starts_with("ADX_RECOVERY_") && key != "ADX_CHECKPOINT_SCOPE");
     labels.extend(runtime.recovery_labels());
@@ -724,8 +723,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             // sandboxd periodically probes Relay, so readiness may arrive after
             // the first node report. Only advertise Access after both agree.
+            let classes = runtime.selective_egress_classes().await;
             let ready = match control.listener().await {
-                Ok(state) if runtime.selective_egress_ready().await => {
+                Ok(state) if !classes.is_empty() => {
                     if previous == Some(state.instance) {
                         true
                     } else if let Err(error) = manager.replay_egress_adoption().await {
@@ -738,7 +738,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => false,
             };
-            observed.send_modify(|snapshot| snapshot.selective_egress = ready);
+            observed.send_modify(|snapshot| {
+                snapshot.selective_egress = if ready { classes } else { vec![] }
+            });
             tokio::time::sleep(period).await;
         }
     };

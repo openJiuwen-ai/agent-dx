@@ -46,7 +46,7 @@ try:
         from egress_ready import wait_for_access
 
         start = time.monotonic()
-        result['access_node'] = wait_for_access(lambda: resources(connection=connection))
+        result['access_node'] = wait_for_access(lambda: resources(connection=connection), runtime=args.runtime)
         result['cases'].append({'id': 'access.ready', 'status': 'passed', 'seconds': time.monotonic() - start})
     for i in range(2):
         start = time.monotonic()

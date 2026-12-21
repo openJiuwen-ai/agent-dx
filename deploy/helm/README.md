@@ -125,9 +125,7 @@ For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_bi
 The opt-in `node.egress` section configures Relay's Linux TPROXY listener
 (default `0.0.0.0:19004`). The chart selects bpfnat, enables the sandboxd ACL
 even when `sandbox_network.enabled` is false and sets `selective_egress_port`
-to the listener port. Node startup binds sandboxd `trusted_local_endpoints` to the Pod IPv4 and runtime control port. Execd connects directly, not through Relay. Drain and upgrade sandboxd to a build supporting this setting before updating ADX. Pod NetworkPolicy settings are unchanged. Supply a
-runsc worker with a selective-egress capable sandboxd build and use its DNS
-proxy for sandbox lookups. The default pinned backend lacks this capability. See
+to the listener port. Node startup binds sandboxd `trusted_local_endpoints` to the Pod IPv4 and runtime control port. Execd connects directly, not through Relay. Drain and upgrade sandboxd to a build supporting this setting before updating ADX. Pod NetworkPolicy settings are unchanged. The chart configures runsc. Use a sandboxd build advertising selective delivery for that runtime and use its DNS proxy for sandbox lookups. The default pinned backend lacks this capability. See
 [the deployment requirements](../../docs/testing/relay-process-modes.md#egress-数据面的托管).
 Headers are plain configuration. Do not put secrets in these rules.
 

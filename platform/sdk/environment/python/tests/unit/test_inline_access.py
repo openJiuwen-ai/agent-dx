@@ -105,7 +105,7 @@ class InlineAccessSerializationTests(unittest.TestCase):
             unmanaged = _FakeClient.created[-1]
             self.assertNotIn("access", unmanaged)
 
-            with Environment(image="python:3.12-slim", detached=True, access=access):
+            with Environment(image="python:3.12-slim", runtime="runc", detached=True, access=access):
                 pass
             image_body = _FakeClient.created[-1]
 
@@ -113,6 +113,7 @@ class InlineAccessSerializationTests(unittest.TestCase):
                 pass
             snapshot_body = _FakeClient.created[-1]
 
+        self.assertEqual(image_body["rootfs"]["runtime"], "runc")
         self.assertEqual(image_body["access"], access.to_dict())
         self.assertEqual(snapshot_body["access"], access.to_dict())
         self.assertEqual(_FakeClient.capability_checks, 2)

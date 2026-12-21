@@ -335,9 +335,6 @@ pub trait RuntimeDriver: Send + Sync {
         )
         .await
     }
-    async fn selective_egress_ready(&self) -> bool {
-        false
-    }
     /// Atomically replace the complete runtime network policy. `None` clears it.
     async fn set_network_policy(
         &self,

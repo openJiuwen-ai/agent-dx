@@ -1,4 +1,4 @@
-"""Live runsc DNS/TC/TPROXY check. See docs/testing/relay-process-modes.md."""
+"""Live DNS/ACL/TPROXY check. See docs/testing/relay-process-modes.md."""
 
 import argparse
 import hashlib
@@ -108,7 +108,7 @@ def check_direct_control(args):
 def verify(args):
     from adx_environment import Access, ConnectionConfig, Environment, LocalRootfs, Rule, resources
     from adx_environment.types import NetworkPolicy, NetworkRule, TrafficPolicy
-    from egress_ready import wait_for_access
+    from egress_ready import test_runtime, wait_for_access
 
     connection = ConnectionConfig(
         server_address=args.endpoint, token=args.token_file.read_text().strip(), use_tls=True, verify_tls=True
@@ -152,8 +152,8 @@ def verify(args):
                 raise AssertionError(result)
             expected.append(row)
 
-    image = LocalRootfs(path=str(args.rootfs))
-    options = dict(rootfs=image, runtime="runsc", connection=connection, cpu=1000, memory=256)
+    source = {"rootfs": LocalRootfs(path=str(args.rootfs))} if args.rootfs else {"image": args.image}
+    options = dict(**source, runtime=test_runtime(), connection=connection, cpu=1000, memory=256)
     with Environment(**options, access=access) as env:
         check_direct_control(args)
         lookup(DOCS, FIRST)
@@ -195,9 +195,17 @@ def verify(args):
         check_direct_control(args)
 
     with Environment(**options) as env:
+        lookup(DOCS, FIRST)
         request(SECOND, "/ok", "direct")
         env.update_network_policy(NetworkPolicy(traffic=TrafficPolicy(rules=[deny])))
         request(SECOND, "/ok", "blocked")
+        env.update_network_policy(NetworkPolicy(traffic=TrafficPolicy(egress_default_action="deny", rules=[allow])))
+        learn(SECOND)
+        request(SECOND, "/acl-only", "direct")
+        request(FIRST, "/acl-denied", "blocked")
+        env.update_network_policy(None)
+        lookup(DOCS, FIRST)
+        request(FIRST, "/acl-cleared", "direct", DOCS)
     actual = (args.directory / "arrivals").read_text(encoding="ascii").splitlines()
     if expected != actual:
         raise AssertionError(f"Unexpected arrivals: {actual!r}, expected {expected!r}")
@@ -215,7 +223,9 @@ def main():
     check.add_argument("directory", type=Path)
     check.add_argument("--endpoint", required=True)
     check.add_argument("--token-file", type=Path, required=True)
-    check.add_argument("--rootfs", type=Path, required=True)
+    source = check.add_mutually_exclusive_group(required=True)
+    source.add_argument("--rootfs", type=Path)
+    source.add_argument("--image")
     check.add_argument("--control-bridge", type=ipaddress.IPv4Interface, help="Verify direct control on this node")
     check.add_argument("--control-port", type=int, default=19003)
     args = parser.parse_args()

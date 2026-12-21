@@ -244,7 +244,7 @@ fn high_weights_accumulate_without_wrapping_and_zero_disk_is_supported() {
 }
 
 #[test]
-fn inline_access_requires_a_capable_runsc_node_and_cannot_reuse_an_ordinary_placement() {
+fn inline_access_requires_a_capable_runtime_and_cannot_reuse_an_ordinary_placement() {
     use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
 
     let framework = Framework::builtin(Placement::Pack);
@@ -288,4 +288,18 @@ fn inline_access_requires_a_capable_runsc_node_and_cannot_reuse_an_ordinary_plac
     assert!(allows(&spec, &node));
     spec.runtime_class = "runc".into();
     assert!(!allows(&spec, &node));
+    node.labels
+        .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:runc".into());
+    assert!(allows(&spec, &node));
+    spec.runtime_class = "runsc".into();
+    assert!(!allows(&spec, &node));
+    node.labels
+        .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:runc,runsc".into());
+    assert!(allows(&spec, &node));
+    spec.runtime_class = "future".into();
+    node.runtime_classes.push("future".into());
+    assert!(!allows(&spec, &node));
+    node.labels
+        .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:future".into());
+    assert!(allows(&spec, &node));
 }

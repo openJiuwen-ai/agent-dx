@@ -441,7 +441,7 @@ observation is unknown, never evidence of idleness. Session registration, startu
 ### Egress data plane
 
 Relay hosts the transparent IPv4 TCP listener. sandboxd alone owns packet
-steering. Adxlet installs rules only for opted-in runsc environments over
+steering. Adxlet installs rules only for opted-in environments on capable runtimes over
 the private Unix control socket. HTTP/1.1 requests are checked individually;
 Execd's exact internal destination is relayed as a byte stream.
 See [deployment and policy semantics](../docs/testing/relay-process-modes.md#egress-数据面的托管).

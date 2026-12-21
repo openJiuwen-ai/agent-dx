@@ -161,8 +161,7 @@ A node without the section cannot start or resume access-managed
 Environments. See
 [Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管).
 
-Only runsc nodes with sandboxd selective delivery and a live transparent
-listener advertise Access. Use sandboxd DNS for HTTP destinations. Node peer
+Nodes advertise Access separately for each runtime with sandboxd selective delivery while the transparent listener is live. Use sandboxd DNS for HTTP destinations. Node peer
 aliases still apply to ACLs only. Do not store secrets in request headers. See
 [Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管)
 and the [inline access API](../../../gateway/apiserver/docs/environment-lifecycle-api.md#inline-access).

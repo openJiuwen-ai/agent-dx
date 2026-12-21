@@ -10,6 +10,21 @@ pub const NODE_HOST_UUID_LABEL: &str = "ADX_NODE_HOST_UUID";
 pub const NODE_INLINE_ACCESS_LABEL: &str = "ADX_INLINE_ACCESS";
 pub const NODE_INLINE_ACCESS_V1: &str = "v1";
 
+/// Older adxlets only verified runsc. A scoped report is an exact set,
+/// never a node-wide grant for other runtime classes.
+pub fn supports_inline_access(labels: &BTreeMap<String, String>, runtime: &str) -> bool {
+    match labels.get(NODE_INLINE_ACCESS_LABEL).map(String::as_str) {
+        Some(NODE_INLINE_ACCESS_V1) => runtime == "runsc",
+        Some(value) => {
+            !runtime.is_empty()
+                && value
+                    .strip_prefix("v1:")
+                    .is_some_and(|classes| classes.split(',').any(|class| class == runtime))
+        }
+        None => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {

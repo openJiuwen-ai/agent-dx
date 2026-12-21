@@ -261,7 +261,7 @@ Public resume and authenticated Ingress demand call Coordinator EnsureRunning. I
 
 ## Inline access
 
-On runsc, `access` adds HTTP constraints to selected destinations without
+On runtimes advertising selective delivery, `access` adds HTTP constraints to selected destinations without
 changing the underlying ACL. Omit it to preserve the original network path.
 An empty object is invalid. Provide 1 through 100 rules:
 
@@ -304,7 +304,7 @@ Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
 
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
-node must advertise `ADX_INLINE_ACCESS=v1`. Use a stateful network policy.
+node must advertise the requested runtime in `ADX_INLINE_ACCESS` (for example `v1:runc,runsc`). Legacy `v1` covers runsc only. Use a stateful network policy.
 Access selects a domain and TCP port, not a node alias. The sandbox must resolve
 the name through sandboxd. New connections follow the IPv4 answers learned for
 that sandbox until replaced or expired. Without a live match the original ACL

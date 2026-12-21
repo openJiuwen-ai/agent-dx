@@ -990,7 +990,7 @@ python build/e2e/sdk_smoke.py --endpoint 127.0.0.1:8443 \
 
 For deployments intended to offer inline Access, add `--require-access`. Before
 creating the first instance, the script requires one accepting node with
-`ADX_INLINE_ACCESS=v1` and records `access_node` and `access.ready` in
+`ADX_INLINE_ACCESS` covering `--runtime` (e.g. `v1:runc,runsc`, or legacy `v1` for runsc only) and records `access_node` and `access.ready` in
 `sdk-result.json`. Without the flag no Access lookup is performed. For a
 standalone readiness check or actual HTTP assertions, see the
 [Access P0 procedure](../../docs/testing/relay-process-modes.md#access-p0).

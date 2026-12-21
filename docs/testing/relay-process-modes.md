@@ -34,8 +34,8 @@ CLI 校验共进程的 `proxy_socket` 与控制目录一致，并拒绝同一部
 
 ## Egress 数据面的托管
 
-仅在 Linux runsc 节点开启。sandboxd 配置 `nat_backend = "bpfnat"`、
-`enable_network_acl = true`、`selective_egress_port = 19004`。由 sandboxd 独占 TC、
+在 Linux 上按请求的 runtime 检查 sandboxd 的 `selective_egress_v1`。sandboxd 配置 `nat_backend = "bpfnat"` 或 `"iptables"`、
+`enable_network_acl = true`、`selective_egress_port = 19004`。由 sandboxd 管理相应后端的流量标记、
 nftables TPROXY 和策略路由，Relay 不安装 REDIRECT。先排空旧实验节点并清理旧引流规则。
 Relay 需要能设置 IP_TRANSPARENT；监听端口只允许经 TPROXY 投递，禁止对外发布。
 
@@ -86,7 +86,7 @@ runtime_control:
 - 原网络行为的边界：启用前对照验证宿主机服务、桥内通信、DNS、入站和非 IPv4 路径。
   sandboxd 仍执行其本机和桥内保护，不能假定所有地址等同于未装 ACL 时的路径。
   只在满足上述网络条件且使用配套 sandboxd 版本的节点配置本功能。
-- `GetDiversionState` 报告监听实例和端口。adxlet 结合 runsc 能力上报调度标签，
+- `GetDiversionState` 报告监听实例和端口。adxlet 结合各 runtime 的能力上报调度标签，
   Relay 重启后重放仍在使用的受管绑定。未登记来源拒绝，普通环境不经此监听。
 
 ## 生命周期边界
@@ -112,7 +112,7 @@ runtime_control:
 真实验收使用 [egress_dns.py](../../build/e2e/egress_dns.py)。在隔离的 Linux 测试网络
 启动上述组件，节点和 sandboxd 的上游 DNS 都指向 192.0.2.2，不写 hosts 或目标别名。
 独立上游命名空间配置 192.0.2.2 和 192.0.2.3；两处共享一个本轮新建的空目录。
-上游需 dnslib（验证版本 0.9.26），验证侧需本分支的 SDK、管理权限和可信测试 CA。runsc 本地镜像含
+上游需 dnslib（验证版本 0.9.26），验证侧需本分支的 SDK、管理权限和可信测试 CA。测试镜像含
 Execd、sh、printf、timeout、nc 和支持 `-type=a` 的 nslookup。
 
 ```bash
@@ -123,6 +123,7 @@ python build/e2e/egress_dns.py verify "$CASE_DIR" --endpoint 127.0.0.1:8443 \
   --token-file "$ADMIN_KEY_FILE" --rootfs "$ROOTFS"
 ```
 
+- 默认用 runsc。验证 runc 时设置 `export ADX_TEST_RUNTIME=runc`，将 `--rootfs "$ROOTFS"` 换成 `--image "$ADX_TEST_IMAGE"` 使用可写 OCI 镜像。分别在两种后端执行。无 Access 的环境也验证动态加 ACL、切换为域名许可、清空后恢复直连。
 - 单沙箱隔离节点上，给 verify 追加 `--control-bridge 10.88.0.1/16 --control-port 19003`（按实际配置替换）。
   在节点网络和进程命名空间以可查看 socket 所属进程的权限运行；在 ACL 更新前后检查
   adxlet 持有的唯一控制连接，对端必须是沙箱网段内非网关地址。
@@ -137,7 +138,7 @@ python build/e2e/egress_dns.py verify "$CASE_DIR" --endpoint 127.0.0.1:8443 \
 
 ### Access 流式验收
 
-每个用例使用独立空目录，按下方 P0 流程启动 `egress_dns.py serve "$CASE_DIR" --reports`，准备相同的 SDK 环境变量和含 Python 3 的 runsc 镜像。Egress 接受 Content-Length 或单一 chunked 请求编码，不支持请求分块扩展、尾部字段或混合长度。请求头的默认 10 秒限制不是 SSE 响应时限。
+每个用例使用独立空目录，按下方 P0 流程启动 `egress_dns.py serve "$CASE_DIR" --reports`，准备相同的 SDK 环境变量和含 Python 3 的测试镜像。Egress 接受 Content-Length 或单一 chunked 请求编码，不支持请求分块扩展、尾部字段或混合长度。请求头的默认 10 秒限制不是 SSE 响应时限。
 
 | 命令 | 验收条件 |
 |---|---|
@@ -150,13 +151,13 @@ python build/e2e/egress_dns.py verify "$CASE_DIR" --endpoint 127.0.0.1:8443 \
 部署验收：需要提供 Access 的部署在 `build/e2e/sdk_smoke.py` 后加 `--require-access`。
 也可单独执行下方的 `ready`，不创建沙箱。Relay 的 `/readyz` 先成功时，节点可能还未上报。
 通过公开 SDK `resources()` 等待同一节点满足 `status == 0`（接收调度）和
-`ADX_INLINE_ACCESS=v1`。每秒检查，等待注册 60 秒；查询错误直接失败。
+`ADX_INLINE_ACCESS` 包含目标 runtime（例 `v1:runc,runsc`）。旧值 `v1` 仅适用于 runsc。每秒检查，等待注册 60 秒；查询错误直接失败。
 不传该开关的普通部署验收不查 Access。就绪只证明调度能力，业务路径需另测。
 
 测试使用上节隔离网络与已安装的 SDK，不从源码导入。客户端设置
 `ADX_SERVER_ADDRESS`、`ADX_GATEWAY_ADDRESS`（如 `127.0.0.1:8443`）、
 `SSL_CERT_FILE`（测试 CA），安全传入 `ADX_TOKEN`。
-`ADX_TEST_IMAGE` 使用含 Execd、sh 和 Python 3 的 runsc OCI 镜像，暂停用例需支持快照。
+`ADX_TEST_IMAGE` 使用含 Execd、sh 和 Python 3 的 OCI 镜像，暂停用例需支持快照。
 每个用例单独启动接收端，使用新的空目录；不要并发复用同一个接收端。
 
 ```bash

@@ -355,6 +355,21 @@ impl Sandboxd {
         .await
         .map_err(|_| unavailable("backend readiness timed out"))?
     }
+    pub(crate) async fn selective_egress_classes(&self) -> Result<Vec<String>> {
+        let response = self
+            .client
+            .clone()
+            .list_available_runtimes(self.request(proto::ListAvailableRuntimesRequest {}))
+            .await
+            .map_err(unavailable)?
+            .into_inner();
+        Ok(response
+            .runtimes
+            .into_iter()
+            .filter(|info| info.selective_egress_v1)
+            .map(|info| info.runtime_class)
+            .collect())
+    }
     async fn capabilities(&self, runtime: &str) -> Result<Option<proto::RuntimeInfo>> {
         match self
             .client
@@ -1206,9 +1221,9 @@ fn effective_network(
             config,
         );
     };
-    if spec.runtime_class != "runsc" || access.rules().is_empty() {
+    if access.rules().is_empty() {
         return Err(Error::Invalid(
-            "selective egress requires runsc and nonempty access rules".into(),
+            "selective egress requires nonempty access rules".into(),
         ));
     }
     access.validate()?;
@@ -1781,15 +1796,13 @@ impl RuntimeDriver for Sandboxd {
     async fn observe(&self, runtime_id: &str) -> Result<crate::RuntimeStatus> {
         Sandboxd::observe(self, runtime_id).await
     }
-    async fn selective_egress_ready(&self) -> bool {
-        self.capabilities("runsc")
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.selective_egress_v1)
-    }
     async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
-        if spec.access.is_some() && !self.selective_egress_ready().await {
+        if spec.access.is_some()
+            && !self
+                .capabilities(&spec.runtime_class)
+                .await?
+                .is_some_and(|info| info.selective_egress_v1)
+        {
             return Err(Error::Unavailable(
                 "sandboxd selective egress is unavailable".into(),
             ));
@@ -2143,7 +2156,14 @@ mod tests {
         assert!(restricted.rules.iter().all(|r| r.priority == u32::MAX));
         assert!(restricted.rules.iter().all(|r| r.delivery.is_none()));
         spec.runtime_class = "runc".into();
-        assert!(effective_network(&spec, &config).is_err());
+        assert_eq!(
+            effective_network(&spec, &config)
+                .unwrap()
+                .unwrap()
+                .traffic
+                .unwrap(),
+            restricted
+        );
     }
 
     #[test]

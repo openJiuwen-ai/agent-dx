@@ -11,7 +11,7 @@ pub struct Snapshot {
     pub capacity: Observation,
     pub storage_mounts: BTreeMap<String, StorageMount>,
     pub runtime_classes: Vec<String>,
-    pub selective_egress: bool,
+    pub selective_egress: Vec<String>,
 }
 impl Snapshot {
     pub fn new(capacity: Observation) -> Self {
@@ -19,15 +19,23 @@ impl Snapshot {
             capacity,
             storage_mounts: BTreeMap::new(),
             runtime_classes: vec![],
-            selective_egress: false,
+            selective_egress: vec![],
         }
     }
     pub fn apply(&self, report: &mut pb::RegisterNodeRequest) {
         use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
-        if self.selective_egress {
+        let classes: Vec<_> = self
+            .runtime_classes
+            .iter()
+            .filter(|class| {
+                !class.is_empty() && !class.contains(',') && self.selective_egress.contains(class)
+            })
+            .map(String::as_str)
+            .collect();
+        if !classes.is_empty() {
             report.labels.insert(
                 NODE_INLINE_ACCESS_LABEL.into(),
-                NODE_INLINE_ACCESS_V1.into(),
+                format!("{NODE_INLINE_ACCESS_V1}:{}", classes.join(",")),
             );
         } else {
             report.labels.remove(NODE_INLINE_ACCESS_LABEL);

@@ -13,7 +13,7 @@ import sys
 from adx_environment import Access, ConnectionConfig, Environment, Rule, resources
 from adx_environment import EnvironmentError as AdxEnvironmentError
 from egress_dns import REPORT
-from egress_ready import wait_for_access
+from egress_ready import test_runtime, wait_for_access
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "platform/sdk/environment/python/examples/access_quickstart.py"
 CLIENT = """
@@ -62,7 +62,7 @@ def verify(args, connection):
         REPORT, port=80, method="POST", path_exact="/v1/reports",
         set_request_headers={"X-Report-Source": "build-agent"},
     )
-    options = dict(connection=connection, image=os.environ["ADX_TEST_IMAGE"], runtime="runsc")
+    options = dict(connection=connection, image=os.environ["ADX_TEST_IMAGE"], runtime=test_runtime())
     access = Access(rules=[rule])
     managed = args.case not in ("old", "off")
 

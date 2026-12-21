@@ -589,7 +589,7 @@ See the [create contract](../../../api/http/environment-create.md).
 `Access` and `Rule` configure static egress rules for one Environment at creation
 time. Omit `access` to keep the existing ACL. Empty Access is invalid. Only
 the selected HTTP endpoints are constrained; the network must already permit
-them. Use non-secret headers and runsc with sandboxd DNS. Resolve the domain
+them. Use non-secret headers and a runtime advertising selective delivery with sandboxd DNS. For example, pass `runtime="runc"` on a node reporting `ADX_INLINE_ACCESS=v1:runc,runsc`. The server checks the selected runtime separately from the SDK protocol check. Resolve the domain
 inside the sandbox before connecting and refresh it when its TTL expires.
 Without a live learned IPv4 address, new connections follow the network ACL
 alone, which can mean direct delivery under default ALLOW. No node alias is

@@ -140,8 +140,9 @@ if runsc_node not in ('', 'node1', 'node2'):
 egress_flag = os.getenv('ADX_E2E_EGRESS', '0')
 if egress_flag not in ('0', '1'):
     raise ValueError('invalid E2E egress mode')
-egress_enabled = egress_flag == '1' and runsc_node in ('', node)
-runsc_enabled = runsc_node == node or egress_enabled
+egress_needs_runsc = os.getenv('ADX_TEST_RUNTIME', 'runsc') == 'runsc'
+egress_enabled = egress_flag == '1' and (not egress_needs_runsc or runsc_node in ('', node))
+runsc_enabled = runsc_node == node or (egress_enabled and egress_needs_runsc)
 if runsc_enabled and not pathlib.Path('/usr/local/bin/runsc').is_file():
     raise RuntimeError('selected heterogeneous runtime worker has no runsc binary')
 runsc_basic = 'runsc = ""\n' if runsc_enabled else ''

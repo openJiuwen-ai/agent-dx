@@ -12,7 +12,7 @@ def sandboxd_gateway_range(node):
 
 
 def sandboxd_network(node, egress_enabled):
-    """Keep ordinary fixtures on iptables. Only runsc Access uses bpfnat."""
+    """Keep ordinary fixtures on iptables. Access fixtures use bpfnat by default."""
     backend = "bpfnat" if egress_enabled else "iptables"
     settings = [
         f'ip_range = "{sandboxd_gateway_range(node)}"',

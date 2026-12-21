@@ -151,7 +151,7 @@ def verify_upload(env, host, arrivals):
 def main():
     from adx_environment import Access, ConnectionConfig, Environment, NetworkPolicy, NetworkRule, Rule, TrafficPolicy
     from egress_dns import FIRST, MODEL
-    from egress_ready import wait_for_access
+    from egress_ready import test_runtime, wait_for_access
     from adx_environment import resources
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -173,7 +173,7 @@ def main():
     network = NetworkPolicy(traffic=TrafficPolicy(egress_default_action="deny", rules=[allow]))
     ttl = 4 if args.case == "stream" else 600
     (directory / "answers").write_text(f"{ttl} {FIRST}\n", encoding="ascii")
-    with Environment(connection=connection, image=os.environ["ADX_TEST_IMAGE"], runtime="runsc",
+    with Environment(connection=connection, image=os.environ["ADX_TEST_IMAGE"], runtime=test_runtime(),
                      network=network, access=access) as env:
         if args.case == "upload":
             verify_upload(env, MODEL, arrivals)

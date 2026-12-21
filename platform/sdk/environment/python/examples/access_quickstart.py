@@ -36,7 +36,7 @@ resp = conn.getresponse()
 print(resp.status)
 conn.close()
 """
-with Environment(image=image, runtime="runsc", connection=connection,
+with Environment(image=image, runtime=os.getenv("ADX_TEST_RUNTIME", "runsc"), connection=connection,
                  access=access) as env:
     result = env.commands.run(
         shlex.join(["python3", "-c", CLIENT, host, str(port)]), timeout=15

@@ -40,11 +40,7 @@ impl Filter for InlineAccessFit {
         if r.access.is_none() {
             return Ok(true);
         }
-        Ok(r.runtime_class == "runsc"
-            && c.node
-                .labels
-                .get(adx_core::scheduling::NODE_INLINE_ACCESS_LABEL)
-                .is_some_and(|value| value == adx_core::scheduling::NODE_INLINE_ACCESS_V1))
+        Ok(supports_inline_access(&c.node.labels, &r.runtime_class))
     }
 }
 pub struct RuntimeFit;

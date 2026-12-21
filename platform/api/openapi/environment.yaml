@@ -1306,7 +1306,7 @@ components:
         access:
           $ref: "#/components/schemas/EnvironmentAccessConfig"
           description: >-
-            Optional selective HTTP/1.1 constraints for runsc. Access never
+            Optional selective HTTP/1.1 constraints on capable runtimes. Access never
             grants network permission. Only selected hosts and ports are
             managed. Omission preserves the existing ACL. Empty objects are
             invalid. Rules and non-secret headers persist on pause/resume

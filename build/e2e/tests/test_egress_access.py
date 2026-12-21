@@ -20,6 +20,14 @@ class AccessReadinessTest(unittest.TestCase):
             with self.subTest(nodes=nodes), self.assertRaisesRegex(TimeoutError, "ADX_INLINE_ACCESS=v1"):
                 wait_for_access(Mock(return_value=nodes), timeout=0)
 
+    def test_only_requested_runtime_is_ready(self):
+        nodes = [node("legacy", version="v1"), node("runc", version="v1:runc")]
+        self.assertEqual(wait_for_access(lambda: nodes, runtime="runc", timeout=0), "runc")
+        self.assertEqual(wait_for_access(lambda: nodes, runtime="runsc", timeout=0), "legacy")
+        with self.assertRaises(TimeoutError):
+            wait_for_access(lambda: nodes, runtime="other", timeout=0)
+        self.assertEqual(wait_for_access(lambda: nodes[:1], runtime="runc", unsupported=True), "legacy")
+
     def test_waits_for_registration(self):
         query = Mock(side_effect=[[], [node("plain"), node("enabled", version="v1")]])
         self.assertEqual(wait_for_access(query, interval=0), "enabled")

@@ -12,8 +12,8 @@ Adxlet generates its client from the additive protocol pinned in
 `source.json.client_protocol` (2ced639c3d49).
 The top-level revision and files still verify the existing backend bundle.
 That bundle supports ordinary ACLs, not selective delivery. For Access,
-build sandboxd from the client revision, enable network ACLs, and set
-`selective_egress_port` to the Relay listener port. Only runsc reporting
+use a sandboxd build supporting the requested runtime and backend, enable network ACLs, and set
+`selective_egress_port` to the Relay listener port. Only runtimes reporting
 `selective_egress_v1` can accept Access. Drop the separate client pin when
 the corresponding backend bundles are published.
 

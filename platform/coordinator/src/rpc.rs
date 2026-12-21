@@ -1890,10 +1890,11 @@ impl CoordinatorRpc {
         if missing && spec.access.is_some() {
             let state = self.0.state.lock().await;
             if !state.nodes.values().any(|node| {
-                node.node
-                    .labels
-                    .get(adx_core::scheduling::NODE_INLINE_ACCESS_LABEL)
-                    .is_some_and(|value| value == adx_core::scheduling::NODE_INLINE_ACCESS_V1)
+                node.node.runtime_classes.contains(&spec.runtime_class)
+                    && adx_core::scheduling::supports_inline_access(
+                        &node.node.labels,
+                        &spec.runtime_class,
+                    )
             }) {
                 return Err(Status::failed_precondition(
                     "no registered node supports inline access configuration",
