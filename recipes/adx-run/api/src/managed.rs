@@ -38,6 +38,16 @@ impl ManagedService {
             .await
     }
 
+    pub async fn command_service_pool(
+        &self,
+        ctx: &RequestContext,
+        request: &service_pool::PoolCommand,
+    ) -> Result<service_pool::PoolOperation> {
+        self.control
+            .request(ctx, "pools/command", request, true, None)
+            .await
+    }
+
     pub fn with_sessions(mut self, state: adx_agent_store::AgentState) -> Self {
         self.sessions = Some(state);
         self
