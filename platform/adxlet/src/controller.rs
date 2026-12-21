@@ -838,11 +838,41 @@ impl Controller {
             Command::CheckAuthority(mut check, ack) => {
                 check.recover |= self.recovery_pending;
                 let recovering = check.recover;
+                let was_unclean = self.authority_fenced || self.recovery_pending || self.retired;
+                let reason = self.authority_trace_reason(&check);
+                let before_record = self.record.clone();
+                let before_durability = self.durability;
+                let before_retired = self.retired;
                 let authority = check.record.clone();
                 self.authority_fenced = true;
                 let result = self.check_authority(*check).await;
-                if result.is_err() {
+                let changed_diff = authority::first_record_diff(&before_record, &self.record);
+                let durability_changed = before_durability != self.durability;
+                let retired_changed = before_retired != self.retired;
+                let changed = changed_diff.is_some() || durability_changed || retired_changed;
+                let recovered = result.is_ok() && was_unclean;
+                let (reason_label, reason_diff) = reason.unwrap_or(("stable", None));
+                let changed_field = changed_diff
+                    .or_else(|| durability_changed.then_some("durability"))
+                    .or_else(|| retired_changed.then_some("retired"))
+                    .unwrap_or("");
+                if let Err(error) = &result {
                     adx_observability::trace::error();
+                    adx_observability::warn!(
+                        event = "environment_authority_reconciliation",
+                        environment_id = %self.record.spec.id,
+                        outcome = "error",
+                        reason = reason_label,
+                        diff = reason_diff.unwrap_or(""),
+                        state = ?self.record.state,
+                        revision = self.record.revision,
+                        durability = ?self.durability,
+                        changed,
+                        changed_fields = changed_field,
+                        recovered = false,
+                        error = %adx_core::observation::bounded_detail(&error.to_string()),
+                        "Environment authority reconciliation failed"
+                    );
                     if let Some(authority) = authority {
                         let route = if self.record.assignment == authority.assignment
                             && self.record.revision >= authority.revision
@@ -866,6 +896,21 @@ impl Controller {
                             adx_observability::warn!(environment_id=%route.spec.id, %error, "environment route recovery deferred");
                         }
                     }
+                } else if changed || recovered {
+                    adx_observability::info!(
+                        event = "environment_authority_reconciliation",
+                        environment_id = %self.record.spec.id,
+                        outcome = if recovered { "recovered" } else { "changed" },
+                        reason = reason_label,
+                        diff = changed_diff.or(reason_diff).unwrap_or(""),
+                        state = ?self.record.state,
+                        revision = self.record.revision,
+                        durability = ?self.durability,
+                        changed,
+                        changed_fields = changed_field,
+                        recovered,
+                        "Environment authority reconciliation updated"
+                    );
                 }
                 self.authority_fenced = result.is_err();
                 // Retry suspended Running bindings and preserve takeover recovery.

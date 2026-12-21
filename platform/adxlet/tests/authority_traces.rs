@@ -7,7 +7,6 @@ use adxlet::{
     RuntimeDriver, RuntimeObservation,
 };
 use async_trait::async_trait;
-use opentelemetry::trace::Status;
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -153,18 +152,18 @@ async fn authority_cycles_are_silent_until_cleanup_failure_or_state_change() {
     *authority.authority.records.lock().unwrap() = vec![conflict.try_into().unwrap()];
     assert!(authority.cycle(&node).await.is_err());
     provider.force_flush().unwrap();
-    let after_conflict = exporter.get_finished_spans().unwrap();
-    assert!(after_conflict[before_pending..]
-        .iter()
-        .any(|span| matches!(span.status, Status::Error { .. })));
+    assert_eq!(
+        exporter.get_finished_spans().unwrap().len(),
+        before_pending,
+        "failed reconciliation must not export spans"
+    );
     *authority.authority.records.lock().unwrap() = vec![pending.try_into().unwrap()];
     authority.cycle(&node).await.unwrap();
     provider.force_flush().unwrap();
-    assert!(
-        exporter.get_finished_spans().unwrap()[after_conflict.len()..]
-            .iter()
-            .any(|span| span.name == "environment.authority_reconcile"),
-        "recovery of a fenced pending create must retain its trace"
+    assert_eq!(
+        exporter.get_finished_spans().unwrap().len(),
+        before_pending,
+        "recovery of a fenced pending create must remain telemetry-silent"
     );
     let running = handle.create().await.unwrap().record;
     *authority.authority.records.lock().unwrap() = vec![running.clone().try_into().unwrap()];
@@ -223,44 +222,29 @@ async fn authority_cycles_are_silent_until_cleanup_failure_or_state_change() {
     backend.fail_remove.store(true, Ordering::Relaxed);
     assert!(authority.cycle(&node).await.is_err());
     provider.force_flush().unwrap();
-    let spans = exporter.get_finished_spans().unwrap();
-    let failed = spans[after_pause..]
-        .iter()
-        .find(|s| s.name == "environment.authority_reconcile")
-        .expect("failed cleanup must be traced");
-    assert!(spans[after_pause..].iter().any(|s| {
-        s.span_context.trace_id() == failed.span_context.trace_id()
-            && matches!(s.status, Status::Error { .. })
-    }));
-    assert!(failed
-        .attributes
-        .iter()
-        .any(|kv| kv.key.as_str() == "environment.id" && kv.value.as_str() == "trace-authority"));
-    let after_failure = spans.len();
+    assert_eq!(
+        exporter.get_finished_spans().unwrap().len(),
+        after_pause,
+        "failed cleanup must not export reconciliation spans"
+    );
 
     backend.fail_remove.store(false, Ordering::Relaxed);
     authority.cycle(&node).await.unwrap();
     assert!(backend.actual.lock().unwrap().is_empty());
     provider.force_flush().unwrap();
-    let spans = exporter.get_finished_spans().unwrap();
-    assert!(spans[after_failure..]
-        .iter()
-        .any(|s| s.name == "environment.authority_reconcile"));
-    let after_cleanup = spans.len();
+    assert_eq!(
+        exporter.get_finished_spans().unwrap().len(),
+        after_pause,
+        "successful recovery must not export reconciliation spans"
+    );
     for _ in 0..3 {
         authority.cycle(&node).await.unwrap();
     }
     provider.force_flush().unwrap();
     assert_eq!(
         exporter.get_finished_spans().unwrap().len(),
-        after_cleanup,
-        "normal cycles must become silent again after recovery"
+        after_pause,
+        "normal cycles remain telemetry-silent after recovery"
     );
-    let after_deletion = after_cleanup;
-    for _ in 0..3 {
-        authority.cycle(&node).await.unwrap();
-    }
-    provider.force_flush().unwrap();
-    assert_eq!(exporter.get_finished_spans().unwrap().len(), after_deletion);
     provider.shutdown().unwrap();
 }

@@ -8,7 +8,7 @@
 
 Rust 日志格式化统一关闭 ANSI 颜色和样式，终端、stdout 和组件文件日志采用相同规则，无需设置 `NO_COLOR`。Rust 输出包括时间、级别、target 和 fields；Rust API Server 输出时间、级别、event 和 HTTP 路由模板、方法、状态、耗时。Collector 将日志解析为结构化 body，并附加 `service.name`（Supervisor 服务 ID）、`adx.node.id` 和文件路径。Redis 等纯文本仍可采集，保留原文。
 
-adxlet 的 `environment_operation_completed` 事件记录 environment_id、generation、revision 和操作返回时的状态。API 请求日志只记录路由模板，不记录 URL 查询参数、Authorization、正文和用户文件。开启Trace后，API请求日志包含Trace ID与Span ID，adxlet操作完成日志记录traceparent；接线与采样配置见[跨组件Trace](distributed-traces.md)。
+adxlet 的 `environment_operation_completed` 事件记录 environment_id、generation、revision 和操作返回时的状态。API 请求日志记录路由模板、有界的 `request_id`/`endpoint` 与 `instance_id` 查询值，不记录其他 URL 查询参数、Authorization、正文和用户文件；实例查询失败记录 `instance_request_failed`（含 request_id、instance_id、gRPC code 与有界错误信息）。DELETE 记录 `environment_delete_completed`/`environment_delete_failed` 与 `node_delete_environment_failed`；Controller authority 对账记录 `environment_authority_reconciliation`（含 reason/diff、changed/recovered）。开启 Trace 后，API 请求日志包含 Trace ID 与 Span ID，adxlet 操作完成日志记录 traceparent；`GET /api/instances`、删除指定 Environment 与 authority 对账按零 Span 处理，但保留未采样上下文，日志仍可带 Trace ID 关联；接线与采样配置见[跨组件Trace](distributed-traces.md)。
 
 ## 进程部署
 

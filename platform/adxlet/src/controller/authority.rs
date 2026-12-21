@@ -59,23 +59,67 @@ impl Controller {
             && self.record.runtime == record.runtime
     }
 
+    pub(super) fn authority_trace_reason(
+        &self,
+        check: &AuthorityCheck,
+    ) -> Option<(&'static str, Option<&'static str>)> {
+        if self.authority_fenced {
+            return Some((
+                "fenced",
+                check
+                    .record
+                    .as_ref()
+                    .and_then(|record| first_record_diff(&self.record, record)),
+            ));
+        }
+        if self.retired {
+            return Some((
+                "retired",
+                check
+                    .record
+                    .as_ref()
+                    .and_then(|record| first_record_diff(&self.record, record)),
+            ));
+        }
+        let Some(record) = check.record.as_ref() else {
+            return Some(("missing_record", None));
+        };
+        if self.matches_unstarted(record) && !check.recover {
+            return None;
+        }
+        if check.recover || self.recovery_pending {
+            return Some(("recover", first_record_diff(&self.record, record)));
+        }
+        if self.durability != Some(Durability::Published) {
+            return Some((
+                "not_published",
+                first_record_diff(&self.record, record).or(Some("durability")),
+            ));
+        }
+        if self.record == *record {
+            return None;
+        }
+        if self.record.revision > record.revision && !check.recover {
+            return Some(("stale_catalog", first_record_diff(&self.record, record)));
+        }
+        Some(("record_mismatch", first_record_diff(&self.record, record)))
+    }
+
     pub(super) fn authority_trace(
         &self,
         check: &AuthorityCheck,
     ) -> Option<adx_observability::trace::Trace> {
-        // Classify only telemetry here. Every check still executes the same
-        // ownership, publication and cleanup logic below in the serial queue.
-        if !self.authority_fenced
-            && !self.retired
-            && check.record.as_ref().is_some_and(|record| {
-                self.matches_unstarted(record)
-                    || (self.durability == Some(Durability::Published) && self.record == *record)
-            })
-        {
-            return None;
-        }
-        let trace = adx_observability::trace::Trace::child("environment.authority_reconcile");
+        // Reconciliation is telemetry-silent; keep the context unsampled so
+        // nested spans and downstream RPCs are not exported as orphan roots.
+        let trace =
+            adx_observability::trace::Trace::suppressed_child("environment.authority_reconcile");
         trace.attribute("environment.id", self.record.spec.id.clone());
+        if let Some((reason, diff)) = self.authority_trace_reason(check) {
+            trace.attribute("reconcile.reason", reason.to_owned());
+            if let Some(diff) = diff {
+                trace.attribute("reconcile.diff", diff.to_owned());
+            }
+        }
         Some(trace)
     }
 
@@ -223,6 +267,55 @@ impl Controller {
         }
         Ok(AuthorityResult::Current)
     }
+}
+
+pub(super) fn first_record_diff(
+    local: &EnvironmentRecord,
+    authority: &EnvironmentRecord,
+) -> Option<&'static str> {
+    if local.spec != authority.spec {
+        return Some("spec");
+    }
+    if local.assignment != authority.assignment {
+        return Some("assignment");
+    }
+    if local.state != authority.state {
+        return Some("state");
+    }
+    if local.revision != authority.revision {
+        return Some("revision");
+    }
+    if local.runtime != authority.runtime {
+        return Some("runtime");
+    }
+    if local.resources_held != authority.resources_held {
+        return Some("resources_held");
+    }
+    if local.checkpoint != authority.checkpoint {
+        return Some("checkpoint");
+    }
+    if local.execution_artifacts != authority.execution_artifacts {
+        return Some("execution_artifacts");
+    }
+    if local.snapshot_source != authority.snapshot_source {
+        return Some("snapshot_source");
+    }
+    if local.last_operation != authority.last_operation {
+        return Some("last_operation");
+    }
+    if local.failure != authority.failure {
+        return Some("failure");
+    }
+    if local.restart_attempts != authority.restart_attempts {
+        return Some("restart_attempts");
+    }
+    if local.restart_pending != authority.restart_pending {
+        return Some("restart_pending");
+    }
+    if local.observation != authority.observation {
+        return Some("observation");
+    }
+    None
 }
 
 fn settled(record: &EnvironmentRecord) -> bool {

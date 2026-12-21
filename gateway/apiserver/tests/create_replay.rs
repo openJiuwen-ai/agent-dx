@@ -439,6 +439,94 @@ async fn cancelled_schedule_is_cached_without_resubmission_or_runtime_start() {
 }
 
 #[tokio::test]
+async fn terminal_create_failures_are_rejected_without_redispatching() {
+    let fixture = Fixture::new().await;
+    fixture
+        .state
+        .response_error
+        .store(tonic::Code::FailedPrecondition as usize, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(true, Ordering::SeqCst);
+    let first = fixture.create("terminal", "request-one").await.unwrap_err();
+    assert_eq!(first.code(), tonic::Code::FailedPrecondition);
+    let calls = fixture.state.create_calls.load(Ordering::SeqCst);
+
+    let mut failed = fixture.state.owners.lock().unwrap()["terminal"].clone();
+    {
+        let record = failed.record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Failed as i32;
+        record.revision = 2;
+        record.resources_held = false;
+        record.restart_pending = false;
+    }
+    fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .insert("terminal".into(), failed.clone());
+    fixture.clients.put_owner(failed.clone()).await.unwrap();
+
+    let second = fixture.create("terminal", "request-two").await.unwrap_err();
+    assert_eq!(second.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        fixture.state.create_calls.load(Ordering::SeqCst),
+        calls,
+        "a terminal failure must be rejected before coordinator dispatch"
+    );
+
+    fixture.state.response_error.store(0, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(false, Ordering::SeqCst);
+    let mut running = failed;
+    {
+        let record = running.record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Running as i32;
+        record.revision = 3;
+        record.resources_held = true;
+    }
+    fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .insert("terminal".into(), running.clone());
+    fixture.clients.put_owner(running).await.unwrap();
+    let recreated = fixture
+        .create("terminal", "request-three")
+        .await
+        .expect("an environment no longer failed must leave the terminal cache");
+    assert_eq!(recreated["environmentId"], "terminal");
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), calls + 1);
+}
+
+#[tokio::test]
+async fn retryable_create_failures_are_not_cached_as_terminal() {
+    let fixture = Fixture::new().await;
+    fixture
+        .state
+        .response_error
+        .store(tonic::Code::Unavailable as usize, Ordering::SeqCst);
+    let first = fixture
+        .create("retryable", "request-one")
+        .await
+        .unwrap_err();
+    assert_eq!(first.code(), tonic::Code::Unavailable);
+    let calls = fixture.state.create_calls.load(Ordering::SeqCst);
+    fixture.state.response_error.store(0, Ordering::SeqCst);
+    let second = fixture
+        .create("retryable", "request-two")
+        .await
+        .expect("retryable failure must remain retryable");
+    assert_eq!(second["environmentId"], "retryable");
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), calls + 1);
+}
+
+#[tokio::test]
 async fn create_response_preserves_authoritative_creation_ownership() {
     let fixture = Fixture::new().await;
     let first = fixture.create("owned", "owner-request").await.unwrap();
@@ -2825,6 +2913,96 @@ async fn traced_create(
     let metrics = api.environment_service.metrics();
     http.abort();
     (result, metrics)
+}
+
+#[tokio::test]
+async fn silent_routes_export_no_spans_with_a_sampled_parent() {
+    let _serial = TRACE_TEST_LOCK.lock().await;
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let fixture = Fixture::new().await;
+    let api = adx_apiserver::http::Api::new(fixture.clients.clone()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = api.clone();
+    let requests_done = Arc::new(tokio::sync::Semaphore::new(0));
+    let completions = requests_done.clone();
+    let http = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let api = serving.clone();
+            let completions = completions.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let api = api.clone();
+                    let completions = completions.clone();
+                    async move {
+                        let response = api.serve(request).await;
+                        completions.add_permits(1);
+                        response
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                    .await;
+            });
+        }
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let trace_id = "11111111111111111111111111111111";
+    let traceparent = "00-11111111111111111111111111111111-2222222222222222-01";
+    for (method, path) in [
+        (reqwest::Method::GET, "/api/instances?instance_id=missing"),
+        (
+            reqwest::Method::DELETE,
+            "/api/environment/v1/environments/missing",
+        ),
+    ] {
+        let response = client
+            .request(method, format!("http://{address}{path}"))
+            .header(
+                "authorization",
+                format!("Bearer {}", "trace-test".repeat(4)),
+            )
+            .header("traceparent", traceparent)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "{path} did not reach the silent handler"
+        );
+        assert!(
+            response.headers().get("x-trace-id").is_none(),
+            "{path} must not return x-trace-id for a silent request"
+        );
+        let body = response.bytes().await.unwrap();
+        assert!(!body.is_empty(), "{path} returned an empty body");
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for _ in 0..2 {
+            requests_done.acquire().await.unwrap().forget();
+        }
+    })
+    .await
+    .expect("silent requests did not complete");
+    provider.force_flush().unwrap();
+    let leaked: Vec<_> = exporter
+        .get_finished_spans()
+        .unwrap()
+        .into_iter()
+        .filter(|span| span.span_context.trace_id().to_string() == trace_id)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "silent routes must not export entry or descendant spans: {leaked:?}"
+    );
+    http.abort();
+    provider.shutdown().unwrap();
 }
 
 #[tokio::test]

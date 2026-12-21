@@ -299,8 +299,10 @@ def validate_traces(node):
         trace_ids = complete_create_trace_ids(rows)
         if not trace_ids:
             raise AssertionError('no complete Ingress/API/Coordinator/Node/state-commit creation trace')
-        if not any(s['name'] == 'node.delete_environment' for s in rows):
-            raise AssertionError('delete trace missing')
+        if any(s['name'] == 'node.delete_environment' for s in rows):
+            raise AssertionError('delete spans must not be exported')
+        if any(s['name'] == 'environment.authority_reconcile' for s in rows):
+            raise AssertionError('authority reconciliation spans must not be exported')
     result = {
         'status': 'passed',
         'span_count': len(rows),

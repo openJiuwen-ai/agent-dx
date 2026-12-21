@@ -3,7 +3,11 @@ use adx_observability::trace;
 use adx_protocol::control as pb;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::Mutex;
 use tonic::{Code, Status};
 
@@ -164,9 +168,30 @@ impl Operations {
             None,
         ));
         if kind == Kind::Delete {
-            let trace = trace::Trace::child("apiserver.delete_operation");
+            let trace = trace::Trace::suppressed_child("apiserver.delete_operation");
             trace.attribute("environment.id", id.to_owned());
-            trace.run_result(operation).await
+            let started = Instant::now();
+            let result = trace.run_result(operation).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            match &result {
+                Ok(_) => adx_observability::info!(
+                    event = "environment_delete_completed",
+                    request_id = %request_id,
+                    environment_id = %id,
+                    duration_ms,
+                    "Environment delete completed"
+                ),
+                Err(error) => adx_observability::warn!(
+                    event = "environment_delete_failed",
+                    request_id = %request_id,
+                    environment_id = %id,
+                    grpc_code = ?error.code(),
+                    error = %adx_core::observation::bounded_detail(error.message()),
+                    duration_ms,
+                    "Environment delete failed"
+                ),
+            }
+            result
         } else {
             operation.await
         }

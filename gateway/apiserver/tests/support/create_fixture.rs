@@ -11,6 +11,7 @@ struct State {
     create_calls: AtomicUsize,
     lookups: AtomicUsize,
     response_error: AtomicUsize,
+    response_terminal: AtomicBool,
     auth_error: AtomicUsize,
     control_error: AtomicUsize,
     control_read_calls: AtomicUsize,
@@ -225,7 +226,19 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
         }
         let error = tonic::Code::from_i32(self.0.response_error.load(Ordering::SeqCst) as i32);
         if error != tonic::Code::Ok {
-            return Err(Status::new(error, "injected missing create response"));
+            let mut status = Status::new(error, "injected missing create response");
+            if self.0.response_terminal.load(Ordering::SeqCst) {
+                status
+                    .metadata_mut()
+                    .insert("adx-backend-failure", "true".parse().unwrap());
+                status
+                    .metadata_mut()
+                    .insert("adx-create-terminal", "true".parse().unwrap());
+                status
+                    .metadata_mut()
+                    .insert("adx-create-generation", "1".parse().unwrap());
+            }
+            return Err(status);
         }
         Ok(Response::new(pb::EnvironmentResult { newly_created, record: Some(record), durability: pb::Durability::Published as i32 , ..Default::default()}))
     }
