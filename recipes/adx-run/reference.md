@@ -129,6 +129,25 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 
 Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。HTTP CLI 支持方法、Header、文件/stdin 请求体、逐块响应和 stdout AgentBinding 通知；SSH CLI 使用系统 OpenSSH。
 
+### 可选的 CPU 和内存策略
+
+并发扩缩容不依赖监控服务。在 Activator 接入 [Prometheus](deploy/helm/README.md#prometheus) 后，可给某个别名的完整 `service_pool` 增加 `resource_scaling`。例如以下配置以模板 CPU 配额的 65% 和内存配额的 70% 为目标。两个字段均为 1–100 的整数。省略整个 `service_pool` 会沿用旧策略。提交完整池策略但省略 `resource_scaling` 可关闭资源策略。
+
+```json
+{
+  "reserved_replicas": 1,
+  "max_replicas": 8,
+  "target_concurrency": 4,
+  "resource_scaling": {"target_cpu_percent": 65, "target_memory_percent": 70}
+}
+```
+
+Activator 按 Environment 和 Runtime ID 匹配样本，CPU 使用量取相邻有效样本的累计秒数之差除以时间差，内存取当前字节数。每个成员按模板配额和配置目标换算为千分之一实例的需求。在同一版本内分别累加 CPU 和内存需求，取较大值向上取整。一个成员持续超过任一目标达到观察窗口后，允许据此增加实例。低于观察窗口时，资源需求只保护现有容量。并发缺口与资源缺口取较大值，共用保底、创建预留、全池上限。没有排队请求时也能触发资源扩容。
+
+过载成员暂不承接自动选址的新会话。已有亲和的成员仍遵守转发并发上限。过载成员不进行自动空闲回收，其余成员仍须符合空闲窗口和资源需求下限。所有成员均未就绪时由并发需求和保底触发冷启动。
+
+采样周期为 10 秒，持续过载窗口和样本有效期均为 20 秒。采样失败时已有信号自然过期，过期后仅按并发需求规划。
+
 ### 共享池管理
 
 共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池状态查询与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询该租户的池状态。

@@ -81,6 +81,43 @@ class AdxRunHelmChartTests(unittest.TestCase):
                 self.assertEqual(config["session_store"],
                                  {k: v for k, v in discovery.items() if k != "refresh_seconds"})
 
+    def test_optional_prometheus_scrapes_nodes_and_configures_only_activator(self):
+        image = "registry.example/prometheus:v3.5.0"
+        args = [f"run.shared_pool.prometheus_image={image}",
+                "run.shared_pool.prometheus_allow_plaintext=true"]
+        objects = _by_kind_name(_render_run(args))
+        pod = objects[("Deployment", "adx-run-prometheus")]["spec"]["template"]["spec"]
+        self.assertEqual(pod["containers"][0]["image"], image)
+        self.assertFalse(pod["automountServiceAccountToken"])
+        config = objects[("ConfigMap", "adx-run-prometheus")]["data"]["prometheus.yml"]
+        job = yaml.safe_load(config)["scrape_configs"][0]
+        self.assertEqual(job["metrics_path"], "/metrics/environments")
+        self.assertEqual(job["dns_sd_configs"][0]["port"], 17091)
+        activator = next(json.loads(doc["data"]["activator.json"]) for doc in objects.values()
+                         if "activator.json" in doc.get("data", {}))
+        self.assertEqual(activator["service_metrics"]["url"], "http://adx-run-prometheus:9090")
+        self.assertNotIn(("Deployment", "adx-run-prometheus"), _by_kind_name(_render_run(shared=True)))
+        with self.assertRaisesRegex(AssertionError, "prometheus_allow_plaintext"):
+            _render_run(args[:1])
+        with self.assertRaisesRegex(AssertionError, "prometheus_url"):
+            _render_run([*args, "run.shared_pool.prometheus_url=https://metrics.example"])
+
+    def test_external_prometheus_only_passes_secret_to_activator(self):
+        args = ["run.shared_pool.prometheus_url=https://metrics.example",
+                "run.shared_pool.prometheus_token=true"]
+        with self.assertRaisesRegex(AssertionError, "shared_pool.secret"):
+            _render_run(args)
+        objects = _by_kind_name(_render_run([*args, "run.shared_pool.secret=metrics-reader"]))
+        self.assertNotIn(("Deployment", "adx-run-prometheus"), objects)
+        tokens = {}
+        for (kind, name), doc in objects.items():
+            if kind == "Deployment":
+                for container in doc["spec"]["template"]["spec"]["containers"]:
+                    for env in container.get("env", []):
+                        if env["name"] == "ADX_RUN_PROMETHEUS_TOKEN":
+                            tokens[name] = env["valueFrom"]["secretKeyRef"]
+        self.assertEqual(tokens, {"activator": {"name": "metrics-reader", "key": "prometheus-token"}})
+
     def test_run_ingress_mounts_configured_certificate_keys(self):
         objects = _render_run(extra=[
             "secrets.ingress_cert_key=run-ingress.pem",

@@ -3,6 +3,7 @@ use adx_activator::{
     reconciliation::{ReconcileSettings, Reconciliation},
     registration::ConditionSource,
     server,
+    service_pool::metrics::{PrometheusConfig, PrometheusSource},
     transport::HttpEnvironment,
 };
 use adx_agent_core::discovery::MemberCondition;
@@ -28,6 +29,7 @@ struct Settings {
     environment_api_key_envs: BTreeMap<String, String>,
     allow_plaintext_transport: bool,
     environment_ca_file: Option<String>,
+    service_metrics: Option<PrometheusConfig>,
     /// Budget for the SIGTERM exit: unregister retries plus the wait for
     /// already-accepted requests (each additionally bounded by its request
     /// deadline). Work still running when the budget expires is cut by the
@@ -114,6 +116,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(std::fs::read)
         .transpose()?;
     let service_token = std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN")?;
+    let mut service_metrics = settings
+        .service_metrics
+        .map(PrometheusSource::new)
+        .transpose()?;
     let environment = Arc::new(
         HttpEnvironment::new(
             &settings.environment_url,
@@ -273,7 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 *slot = registered;
-                activator.start_service_pools();
+                activator.start_service_pools(service_metrics.take());
                 drop(slot);
                 let _ = activator_slot.set(activator);
                 tracing::info!("Activator initialized and registered for selection");

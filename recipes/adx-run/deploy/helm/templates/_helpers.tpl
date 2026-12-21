@@ -106,6 +106,15 @@ data: {{ $data | toJson }}
 {{- end -}}
 {{- $_ := set $c "env" (concat $c.env $ingressEnv) -}}
 {{- end -}}
+{{- $shared := $v.run.shared_pool | default dict -}}
+{{- $env := $c.env -}}
+{{- if eq $role "activator" -}}
+{{- if $shared.prometheus_token -}}
+{{- $secret := required "run.shared_pool.secret is required for Prometheus token authentication" $shared.secret -}}
+{{- $env = append $env (dict "name" "ADX_RUN_PROMETHEUS_TOKEN" "valueFrom" (dict "secretKeyRef" (dict "name" $secret "key" "prometheus-token"))) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $c "env" $env -}}
 {{- $boot := "" -}}
 {{- range $vol := $pod.volumes -}}
 {{- if hasKey $vol "configMap" }}{{ $_ := set $vol.configMap "name" $cm }}{{ $boot = $vol.name }}{{ end -}}

@@ -10,7 +10,16 @@ pub struct ServicePoolPolicy {
     pub max_replicas: u32,
     pub target_concurrency: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_scaling: Option<ResourceScaling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_timeout_ms: Option<NonZeroU32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceScaling {
+    pub target_cpu_percent: u8,
+    pub target_memory_percent: u8,
 }
 
 impl ServicePoolPolicy {
@@ -28,6 +37,13 @@ impl ServicePoolPolicy {
             return Err(
                 "service pool requires a positive maximum covering reserved replicas".into(),
             );
+        }
+        if let Some(policy) = self.resource_scaling {
+            if !(1..=100).contains(&policy.target_cpu_percent)
+                || !(1..=100).contains(&policy.target_memory_percent)
+            {
+                return Err("resource utilization targets must be between 1 and 100".into());
+            }
         }
         if self.target_concurrency == 0 {
             return Err("service_pool.target_concurrency must be positive".into());
@@ -67,3 +83,6 @@ pub struct ScaleControl {
     pub pending_creates: Vec<String>,
     pub demand_sequence: u64,
 }
+
+pub const RESOURCE_SAMPLE_MS: u64 = 10_000;
+pub const RESOURCE_WINDOW_MS: u64 = 2 * RESOURCE_SAMPLE_MS;
