@@ -182,8 +182,8 @@ def main():
             )
             checks.append('envd authentication and blocked initialization/control ports')
             for path, payload in [
-                (posixpath.join(detail_path, 'pause'), {'memory': True}),
-                (posixpath.join(detail_path, 'snapshots'), {}),
+                (posixpath.join(detail_path, 'pause'), {'memory': False}),
+                (posixpath.join(detail_path, 'snapshots'), {'memory': False}),
             ]:
                 response = api('POST', path, json=payload)
                 require(response.status_code == 400, "unsupported capability was accepted")

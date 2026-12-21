@@ -249,6 +249,8 @@ Harbor 0.25.0 使用锁定的 E2B SDK 2.25.0。将任务依赖预装入 OCI 镜�
 
 在独立测试部署运行，通过 HTTPS 与已安装 SDK 验证业务行为，完成后核查测试实例、backend 和制品释放。基础驱动固定 SDK 2.52.0、envd 0.9.0；Harbor 验收单独锁定 SDK 2.25.0，不能用新版替代。不要开 debug 直连本地 envd；无通配 DNS 时显式配置 sandbox_url。
 
+运行以下验收脚本的模板需提供 `/bin/busybox`（含 httpd）和 `pidof`。runsc 分离布局运行 `checkpoint.py` 时传入 `--runsc-envd-sha256 <发布包中的摘要>`，在暂停前、恢复后及两个克隆中校验只读挂载和实际摘要。默认仍采集 VM 的 clocksource。
+
 最小 SDK 调用（使用部署 CA 的标准 SSL_CERT_FILE 配置）：
 
 ```python
