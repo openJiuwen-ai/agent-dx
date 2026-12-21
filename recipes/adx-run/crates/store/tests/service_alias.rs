@@ -200,3 +200,54 @@ async fn independent_pools_never_enter_the_ordinary_binding_index() {
     let switched = update_alias(&a, prod).await.unwrap();
     assert!(allocate(&a, &switched, "2").await.is_none());
 }
+
+#[tokio::test]
+async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity() {
+    use adx_agent_core::service_pool::{PoolCommand, PoolQuery};
+    let a = AgentState::new(Arc::new(MemoryRepository::default()));
+    let draft = shared_draft();
+    a.publish("tenant", &draft).await.unwrap();
+    update_alias(&a, request("prod", "op1")).await.unwrap();
+    let scaled = read_pool(&a, "prod").await;
+    let scope = adx_agent_core::activator::AliasRequest {
+        tenant: "tenant".into(),
+        template: "chat".into(),
+        alias: "prod".into(),
+    };
+    let cmd = PoolCommand {
+        scope: scope.clone(),
+        operation_id: "manual".into(),
+        expected_revision: scaled.scale_revision.clone(),
+        target: Some(4),
+    };
+    let op = a.command_service_pool(&cmd).await.unwrap();
+    assert_eq!(
+        a.command_service_pool(&cmd).await.unwrap().revision,
+        op.revision
+    );
+    a.plan_service_capacity(&scaled).await.unwrap();
+    let manual = read_pool(&a, "prod").await;
+    assert_eq!(manual.target, 4);
+    let query = PoolQuery {
+        scope,
+        operation_id: Some("manual".into()),
+    };
+    assert_eq!(
+        a.query_service_pool(&query).await.unwrap().unwrap()["operation"]["status"],
+        "accepted"
+    );
+    let mut stale = cmd.clone();
+    stale.operation_id = "stale".into();
+    stale.target = None;
+    assert!(a.command_service_pool(&stale).await.is_err());
+    stale.expected_revision = manual.scale_revision;
+    stale.target = Some(9);
+    assert!(a.command_service_pool(&stale).await.is_err());
+    stale.target = None;
+    a.command_service_pool(&stale).await.unwrap();
+    assert_eq!(
+        a.query_service_pool(&query).await.unwrap().unwrap()["operation"]["status"],
+        "superseded"
+    );
+    assert_eq!(read_pool(&a, "prod").await.control.manual_target, None);
+}

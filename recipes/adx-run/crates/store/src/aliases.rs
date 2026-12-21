@@ -29,6 +29,26 @@ pub struct PoolIntent {
 }
 
 impl PoolIntent {
+    pub(crate) fn reset_targets(&mut self) -> Result<()> {
+        if self
+            .control
+            .manual_target
+            .is_some_and(|n| n > self.policy.max_replicas || n < self.policy.reserved_replicas)
+        {
+            return Err(Error::Invalid(
+                "manual target must be between reserved_replicas and max_replicas".into(),
+            ));
+        }
+        self.control.capacity = Default::default();
+        self.control.pending_creates.clear();
+        self.target = self.control.manual_target.unwrap_or_else(|| {
+            self.policy
+                .reserved_replicas
+                .max(self.active_members(&self.version))
+        });
+        Ok(())
+    }
+
     pub fn active_members(&self, version: &str) -> u32 {
         self.allocated_by_version
             .get(version)
@@ -208,21 +228,21 @@ impl AgentState {
                     "shared service rule targets an inactive version".into(),
                 ));
             }
-            let current = saved_pool.as_ref().map_or(0, |p| p.active_members(version));
-            let (draining_by_version, allocated_by_version) = saved_pool
-                .map(|p| (p.draining_by_version, p.allocated_by_version))
+            let (control, draining_by_version, allocated_by_version) = saved_pool
+                .map(|p| (p.control, p.draining_by_version, p.allocated_by_version))
                 .unwrap_or_default();
-            let intent = PoolIntent {
+            let mut intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
                 version: version.to_owned(),
-                target: policy.reserved_replicas.max(current),
-                control: Default::default(),
+                target: policy.reserved_replicas,
+                control,
                 config: config.clone(),
                 draining_by_version,
                 allocated_by_version,
                 alias_revision: snapshot.revision.clone(),
                 policy,
             };
+            intent.reset_targets()?;
             writes.push(put(&pool_key, &intent)?);
             checks.push(Check {
                 key: pool_key,

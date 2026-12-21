@@ -62,8 +62,32 @@ impl Capacity {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ScaleControl {
+    pub manual_target: Option<u32>,
     pub capacity: Capacity,
     /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
     pub pending_creates: Vec<String>,
     pub demand_sequence: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolCommand {
+    pub scope: crate::activator::AliasRequest,
+    pub operation_id: String,
+    pub expected_revision: String,
+    pub target: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolOperation {
+    pub operation_id: String,
+    pub revision: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolQuery {
+    pub scope: crate::activator::AliasRequest,
+    pub operation_id: Option<String>,
 }

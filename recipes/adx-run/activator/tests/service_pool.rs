@@ -552,10 +552,13 @@ async fn missing_environment_recovers_service_after_idempotent_delete() {
     ready_member(&platform, &new.environment_id);
     other.reconcile_service_pools().await.unwrap();
     let status = state
-        .query_service_pool(&AliasRequest {
-            tenant: "tenant".into(),
-            template: "chat".into(),
-            alias: "prod".into(),
+        .query_service_pool(&adx_agent_core::service_pool::PoolQuery {
+            operation_id: None,
+            scope: AliasRequest {
+                tenant: "tenant".into(),
+                template: "chat".into(),
+                alias: "prod".into(),
+            },
         })
         .await
         .unwrap()
