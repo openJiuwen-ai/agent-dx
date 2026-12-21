@@ -274,6 +274,7 @@ struct SaturatedPool {
     state: AgentState,
     clock: Arc<AtomicU64>,
     repo: Arc<dyn Repository>,
+    holder: Receipt,
 }
 
 async fn saturated_pool(start_ms: u64, budget_ms: u32) -> SaturatedPool {
@@ -311,6 +312,7 @@ async fn saturated_pool(start_ms: u64, budget_ms: u32) -> SaturatedPool {
         state: setup,
         clock,
         repo,
+        holder,
     }
 }
 
@@ -435,4 +437,86 @@ async fn cutover_to_a_longer_budget_extends_the_queued_cutoff() {
         expected_cutoff(start, next, deadline),
         "the retry must use the budget of the version it re-read"
     );
+}
+
+#[tokio::test]
+async fn an_expired_wait_stops_the_retry_before_it_takes_a_free_slot() {
+    let start = 10_000;
+    let budget = 300;
+    let pool = saturated_pool(start, budget).await;
+    let metrics = Arc::new(Metrics::default());
+    let meter = Meter::with_clock(pool.repo.clone(), metrics.clone(), pool.clock.clone());
+    // The first commit is rejected after the budget already elapsed.
+    meter.conflict.store(true, Ordering::SeqCst);
+    meter
+        .first_commit_delay_ms
+        .store(budget as u64 + 1, Ordering::Relaxed);
+    let state = AgentState::new(meter.clone());
+    let deadline = start + 60_000;
+    let waiting = request("tenant", "prod", "expired", "expired-0", None);
+
+    let outcome = state.try_admit_service(&waiting, deadline).await.unwrap();
+    assert!(
+        matches!(outcome, Admission::DeadlineElapsed { .. }),
+        "an elapsed budget must report a timeout, got {outcome:?}"
+    );
+    assert!(
+        state.session(&waiting.scope).await.unwrap().is_none(),
+        "a timed out request must not keep a session"
+    );
+    // The member stays with its original holder.
+    let member = pool
+        .state
+        .service_members(&read_pool(&pool.state, "prod").await.config, None, 10)
+        .await
+        .unwrap()[0]
+        .1
+        .clone();
+    assert_eq!(member.running_requests, 1, "the holder keeps the only slot");
+    assert_eq!(member.sessions, 1, "the holder keeps the only session");
+}
+
+#[tokio::test]
+async fn a_free_slot_found_after_the_wait_expired_cannot_be_taken() {
+    let start = 10_000;
+    let budget = 300;
+    let pool = saturated_pool(start, budget).await;
+    let metrics = Arc::new(Metrics::default());
+    let meter = Meter::with_clock(pool.repo.clone(), metrics.clone(), pool.clock.clone());
+    // The first commit is rejected while the budget still has room left.
+    meter.conflict.store(true, Ordering::SeqCst);
+    meter.pause_retry.store(true, Ordering::SeqCst);
+    let state = AgentState::new(meter.clone());
+    let deadline = start + 60_000;
+    let waiting = request("tenant", "prod", "late", "late-0", None);
+    let scope = waiting.scope.clone();
+
+    let slow = state.clone();
+    let task = tokio::spawn(async move { slow.try_admit_service(&waiting, deadline).await });
+    tokio::time::timeout(Duration::from_secs(2), meter.paused.notified())
+        .await
+        .unwrap();
+    // Free the only slot and let the budget elapse before the retry runs.
+    let holder = request("tenant", "prod", "holder", "holder-0", None);
+    complete(&pool.state, &holder, &pool.holder).await;
+    pool.clock.fetch_add(budget as u64 + 1, Ordering::SeqCst);
+    meter.resume.notify_one();
+
+    let outcome = task.await.unwrap().unwrap();
+    assert!(
+        matches!(outcome, Admission::DeadlineElapsed { .. }),
+        "an elapsed budget must report a timeout, got {outcome:?}"
+    );
+    assert!(
+        state.session(&scope).await.unwrap().is_none(),
+        "a timed out request must not keep a session"
+    );
+    let member = pool
+        .state
+        .service_members(&read_pool(&pool.state, "prod").await.config, None, 10)
+        .await
+        .unwrap()[0]
+        .1
+        .clone();
+    assert_eq!(member.running_requests, 0, "the free slot stays free");
 }
