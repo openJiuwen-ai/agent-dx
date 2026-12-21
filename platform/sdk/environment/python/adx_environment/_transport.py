@@ -1671,11 +1671,32 @@ class EnvironmentClient:
             raise EnvironmentError(f"direct download {environment_id} failed: {e}") from e
 
     @staticmethod
-    def download_settings(rpc_timeout: Optional[float]) -> tuple[float, float, Optional[float]]:
+    def download_settings(
+        rpc_timeout: Optional[float],
+        *,
+        expected_size: Optional[int] = None,
+    ) -> tuple[float, float, Optional[float]]:
         """Resolve total and idle budgets when file consumption starts."""
         total_timeout = rpc_timeout
         if total_timeout is None:
-            total_timeout = float(os.environ.get("ADX_DIRECT_DOWNLOAD_TIMEOUT", "300"))
+            env_timeout = os.environ.get("ADX_DIRECT_DOWNLOAD_TIMEOUT")
+            if env_timeout is not None:
+                total_timeout = float(env_timeout)
+            else:
+                base_timeout = 300.0
+                if type(expected_size) is int and expected_size > 0:
+                    raw_min_rate = os.environ.get("ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC", "65536")
+                    try:
+                        min_rate = float(raw_min_rate)
+                    except ValueError:
+                        min_rate = 65536.0
+                    if not math.isfinite(min_rate) or min_rate <= 0:
+                        min_rate = 65536.0
+                    base_timeout = min(
+                        3600.0,
+                        max(base_timeout, expected_size / min_rate),
+                    )
+                total_timeout = base_timeout
         idle_timeout = float(os.environ.get("ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT", "30"))
         if isinstance(total_timeout, bool) or not isinstance(total_timeout, (int, float)):
             raise ValueError("direct download timeout must be numeric")
@@ -1697,7 +1718,9 @@ class EnvironmentClient:
     ) -> None:
         if expected_size is not None and (type(expected_size) is not int or expected_size < 0):
             raise ValueError("expected file size must be a non-negative integer")
-        total_timeout, idle_timeout, deadline = self.download_settings(rpc_timeout)
+        total_timeout, idle_timeout, deadline = self.download_settings(
+            rpc_timeout, expected_size=expected_size
+        )
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/download"
         part_path = f"{local_path}.part"
         parent = os.path.dirname(os.path.abspath(local_path))
