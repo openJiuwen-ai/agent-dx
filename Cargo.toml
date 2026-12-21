@@ -4,6 +4,7 @@ exclude = ["recipes/adx-run"]
 default-members = [
     "gateway/apiserver",
     "gateway",
+    "gateway/egress",
     "crates/error",
     "crates/observability",
     "crates/process",
@@ -22,6 +23,7 @@ default-members = [
 members = [
     "gateway/apiserver",
     "gateway",
+    "gateway/egress",
     "crates/error",
     "crates/observability",
     "crates/process",
