@@ -5,8 +5,6 @@ import ipaddress
 from pathlib import Path
 import unittest
 
-import tomllib
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,18 +28,24 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
                 self.assertNotEqual(gateway.ip, gateway.network.network_address)
 
     def test_default_keeps_iptables_without_selective_delivery(self):
-        settings = tomllib.loads(self.network.sandboxd_network("node1", False))
-        self.assertEqual(settings["nat_backend"], "iptables")
-        self.assertNotIn("selective_egress_port", settings)
-        self.assertNotIn("trusted_local_endpoints", settings)
+        self.assertEqual(self.network.sandboxd_network("node1", False).splitlines(), [
+            'ip_range = "10.231.16.1/20"',
+            'nat_backend = "iptables"',
+            "enable_local_dnat = true",
+            "enable_network_acl = true",
+        ])
 
     def test_only_the_relay_host_receives_the_selective_listener(self):
-        settings = tomllib.loads(self.network.sandboxd_network("node2", True))
-        self.assertEqual(settings["nat_backend"], "bpfnat")
-        self.assertTrue(settings["enable_network_acl"])
-        endpoint = f"0.0.0.0:{settings['selective_egress_port']}"
+        endpoint = "0.0.0.0:19004"
         runtime = "10.231.32.1:19003"
-        self.assertEqual(settings["trusted_local_endpoints"], [runtime])
+        self.assertEqual(self.network.sandboxd_network("node2", True).splitlines(), [
+            'ip_range = "10.231.32.1/20"',
+            'nat_backend = "bpfnat"',
+            "enable_local_dnat = true",
+            "enable_network_acl = true",
+            "selective_egress_port = 19004",
+            f'trusted_local_endpoints = ["{runtime}"]',
+        ])
         collector = "10.0.0.2:14317"
         for mode in ("embedded", "standalone"):
             node = {"proxy_mode": mode, "runtime_control": {"advertised_address": f"http://{runtime}"}}
