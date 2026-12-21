@@ -52,7 +52,9 @@ AFS_REQUIRED_FILES = {
     "third_party/afs-source/LICENSE",
     "third_party/afs-source/NOTICE",
 }
+ENVD_BINARY = "bin/runtime/envd/envd"
 ENVD_PROVENANCE_FILES = {
+    ENVD_BINARY,
     "runtime/envd/manifest.json",
     "runtime/envd/LICENSE",
 }
@@ -230,29 +232,35 @@ def install_execd(prefix: Path, source: Path, digest: str) -> Path:
 
 
 def install_runtime(prefix: Path, package: Path, files: dict) -> None:
-    """Keep the init mount separate from the content-addressed Execd trees."""
+    """Keep each executable in its own read-only bind directory."""
     runtime = prefix / "runtime"
-    init = runtime / "init"
-    if runtime.resolve() != runtime or init.is_symlink():
-        raise ValueError("invalid runtime or init directory")
-    init.mkdir(exist_ok=True)
-    if any(p.name != "adx-init" for p in init.iterdir()):
-        raise ValueError("unexpected init directory contents")
-    os.chown(init, 0, 0)
-    init.chmod(0o555)
+    if runtime.resolve() != runtime:
+        raise ValueError("invalid runtime directory")
     image = files["runtime/adx-runtime-rootfs.img"]
-    for name, path in (("runtime/adx-init", init / "adx-init"),
-                       ("runtime/adx-runtime-rootfs.img", runtime / (image + ".erofs"))):
+    artifacts = {"runtime/adx-init": runtime / "init/adx-init",
+                 "runtime/adx-runtime-rootfs.img": runtime / (image + ".erofs")}
+    if ENVD_BINARY in files:
+        artifacts[ENVD_BINARY] = runtime / "envd/envd"
+    for name, path in artifacts.items():
+        executable = path.parent != runtime
+        if executable:
+            directory = path.parent
+            if directory.is_symlink():
+                raise ValueError("invalid runtime bind directory")
+            directory.mkdir(exist_ok=True)
+            if any(p != path for p in directory.iterdir()):
+                raise ValueError("unexpected runtime bind directory contents")
+            os.chown(directory, 0, 0)
+            directory.chmod(0o555)
         if path.is_symlink():
             raise ValueError("invalid split runtime destination")
-        is_init = path.parent == init
         if path.exists():
             info = path.stat()
-            # Replace a drifted init rather than modifying an inode that may be mounted.
-            valid_init = (info.st_uid, info.st_gid, info.st_mode) == (0, 0, stat.S_IFREG | 0o555)
-            if (not is_init or valid_init) and sha256(path) == files[name]:
+            # Replace a drifted executable rather than modifying an inode that may be mounted.
+            valid_mode = (info.st_uid, info.st_gid, info.st_mode) == (0, 0, stat.S_IFREG | 0o555)
+            if (not executable or valid_mode) and sha256(path) == files[name]:
                 continue
-            if not is_init:
+            if not executable:
                 raise ValueError("unexpected split image digest")
         with tempfile.TemporaryDirectory(dir=runtime) as stage:
             tmp = Path(stage) / "payload"
@@ -260,14 +268,14 @@ def install_runtime(prefix: Path, package: Path, files: dict) -> None:
             if sha256(tmp) != files[name]:
                 raise ValueError("split runtime digest mismatch")
             os.chown(tmp, 0, 0)
-            tmp.chmod(0o555 if is_init else 0o444)
-            if is_init:
-                init.chmod(0o755)
+            tmp.chmod(0o555 if executable else 0o444)
+            if executable:
+                path.parent.chmod(0o755)
             try:
                 tmp.replace(path)
             finally:
-                if is_init:
-                    init.chmod(0o555)
+                if executable:
+                    path.parent.chmod(0o555)
 
 
 def main() -> None:

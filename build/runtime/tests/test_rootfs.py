@@ -134,6 +134,7 @@ class RuntimeRootfsTests(unittest.TestCase):
                 shutil.copyfile(binary, component / 'adx-execd')
                 (component / 'adx-init').write_bytes(b'init')
                 (component / 'adx-bootstrap.img').write_bytes(b'bootstrap')
+                shutil.copyfile(envd_binary, component / 'adx-envd')
                 (component / 'envd-LICENSE').write_text('test license')
                 (component / 'envd-manifest.json').write_text(json.dumps({'sha256': ROOTFS.sha256(envd_binary)}))
                 package(previous_commit)

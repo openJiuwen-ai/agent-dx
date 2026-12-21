@@ -58,6 +58,26 @@ pub(super) fn verify_init(bootstrap: &adx_core::runtime_profile::Bootstrap) -> R
     Ok(())
 }
 
+// Execd checks the binary at launch. A restored process may skip launch,
+// so compare the mounted bytes with the digest pinned in the snapshot profile.
+pub(super) fn verify_envd(profile: &adx_core::runtime_profile::RuntimeProfile) -> Result<()> {
+    let dir = profile
+        .bootstrap
+        .runtime_dir()
+        .ok_or(Error::Conflict)?
+        .join("envd");
+    let (binary, _) = tree_binary(dir, &["envd"])?;
+    let digest = binary_digest(&binary, std::env::consts::ARCH)?;
+    if !profile
+        .env
+        .get("ADX_ENVD_SHA256")
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(&digest))
+    {
+        return Err(Error::Invalid("envd digest mismatch".into()));
+    }
+    Ok(())
+}
+
 /// Called at node preparation and at capture/restore, never on ordinary Create.
 pub(crate) fn verify_execd(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<String> {
     measure_execd(bootstrap).map(|tree| tree.digest)
@@ -229,6 +249,40 @@ mod tests {
             driver.recovery_profile(&spec, None),
             Err(Error::Unavailable(_))
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_requires_the_pinned_envd_binary() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        if root.path().metadata().unwrap().uid() != 0 {
+            return; // Bind trees require root ownership.
+        }
+        let dir = root.path().join("envd");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("envd");
+        std::fs::copy("/bin/true", &file).unwrap();
+        for path in [&dir, &file] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let profile = serde_json::from_value(serde_json::json!({
+            "rootfs":{"runtime_class":"runsc", "type":"local", "path":"/root.img"},
+            "bootstrap":{"type":"bind", "root":root.path().join("execd").join("a".repeat(64)),
+                "target":"/__adx", "entrypoint":["/__adx_init/adx-init"]},
+            "env":{"ADX_ENVD_PATH":"/__envd/envd",
+                   "ADX_ENVD_SHA256":binary_digest(&file, std::env::consts::ARCH).unwrap()}
+        }))
+        .unwrap();
+        verify_envd(&profile).unwrap();
+        std::fs::copy("/bin/false", &file).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(verify_envd(&profile)
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        std::fs::remove_file(file).unwrap();
+        assert!(verify_envd(&profile).is_err());
     }
 
     #[test]

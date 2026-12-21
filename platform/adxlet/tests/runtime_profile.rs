@@ -337,6 +337,63 @@ fn bind_profile() -> RuntimeProfile {
 }
 
 #[test]
+fn runsc_envd_bind_is_service_scoped_and_pinned() {
+    for (image, path) in [
+        ("", "/__envd/envd"),
+        ("ubuntu:24.04", "/__adx/usr/local/bin/envd"),
+    ] {
+        let mut profile = bind_profile();
+        profile.env.insert("ADX_ENVD_PATH".into(), path.into());
+        profile.env.insert("ADX_ENVD_SHA256".into(), "a".repeat(64));
+        let config = Config {
+            runtime_profile: Some(profile.clone()),
+            ..Default::default()
+        };
+        let mut wanted = spec(image);
+        wanted.runtime_class = "runsc".into();
+        wanted.runtime_profile = Some(profile);
+        let start = |spec: &EnvironmentSpec| start_request(spec, "i", 1, &[], &config);
+        let native = start(&wanted).unwrap();
+        assert!(!native.mounts.iter().any(|m| m.target == "/__envd"));
+        assert!(!native.envs.contains_key("ADX_ENVD_PATH"));
+        wanted.envd = Some(
+            serde_json::from_value(json!({"version":"1", "access_token":"t".repeat(32)})).unwrap(),
+        );
+        let request = start(&wanted).unwrap();
+        let mount = request
+            .mounts
+            .iter()
+            .find(|m| m.target == "/__envd")
+            .unwrap();
+        assert_eq!(
+            mount.source,
+            Some(proto::mount::Source::HostPath(
+                "/opt/adx/runtime/envd".into()
+            ))
+        );
+        assert_eq!(mount.options, ["ro", "bind"]);
+        assert_eq!(request.envs["ADX_ENVD_PATH"], "/__envd/envd");
+        wanted
+            .runtime_profile
+            .as_mut()
+            .unwrap()
+            .env
+            .insert("ADX_ENVD_SHA256".into(), "b".repeat(64));
+        assert!(start(&wanted).is_err());
+        wanted.runtime_profile = config.runtime_profile.clone();
+        wanted.execution.mounts.push(adx_core::execution::Mount {
+            kind: "bind".into(),
+            target: "/__envd/envd".into(),
+            options: vec!["ro".into()],
+            source: StorageSource::Local("/host/data".into()).into(),
+            create_if_missing: false,
+            create_options: None,
+        });
+        assert!(wanted.validate().is_err());
+    }
+}
+
+#[test]
 fn bind_profile_rejects_backend_source_and_mount_conflicts() {
     let config = Config {
         runtime_profile: Some(bind_profile()),

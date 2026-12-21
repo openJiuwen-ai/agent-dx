@@ -286,6 +286,20 @@ impl EnvironmentSpec {
         (bootstrap.r#type == "bind").then_some(bootstrap)
     }
 
+    /// The old packaged path lives under the now Execd-only bind. Keep
+    /// explicit guest paths and independent bootstrap images unchanged.
+    pub fn envd_bind(&self) -> bool {
+        self.envd.is_some()
+            && self.runtime_class == "runsc"
+            && self.runtime_profile.as_ref().is_some_and(|p| {
+                p.bootstrap.r#type == "bind"
+                    && matches!(
+                        p.env.get("ADX_ENVD_PATH").map(String::as_str),
+                        Some("/__adx/usr/local/bin/envd" | "/__envd/envd")
+                    )
+            })
+    }
+
     /// Required guest services configured for this execution. Service-specific
     /// readiness and version checks belong to the runtime service owner.
     pub fn required_services(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -318,16 +332,21 @@ impl EnvironmentSpec {
                 if self.runtime_class != environment.rootfs.runtime_class {
                     return Err(Error::Invalid("Execd bind runtime mismatch".into()));
                 }
-                if self.custom_rootfs() && self.required_services().next().is_some() {
+                let envd = self.envd_bind();
+                if self.custom_rootfs() && self.required_services().next().is_some() && !envd {
                     return Err(Error::Invalid(
                         "Execd-only bind cannot supply additional guest services".into(),
                     ));
                 }
                 if self.execution.mounts.iter().any(|mount| {
                     let path = std::path::Path::new(&mount.target);
-                    ["/__adx", "/__adx_init"].iter().any(|target| {
-                        path.starts_with(target) || std::path::Path::new(target).starts_with(path)
-                    })
+                    ["/__adx", "/__adx_init"]
+                        .into_iter()
+                        .chain(envd.then_some("/__envd"))
+                        .any(|target| {
+                            path.starts_with(target)
+                                || std::path::Path::new(target).starts_with(path)
+                        })
                 }) {
                     return Err(Error::Invalid(
                         "mount conflicts with a platform bootstrap directory".into(),

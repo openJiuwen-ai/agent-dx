@@ -78,6 +78,15 @@ class PackageTests(unittest.TestCase):
             files = {str(p.relative_to(package)): pkg.sha(p) for p in [init, image]}
             install_runtime(prefix, package, files)
             install_runtime(prefix, package, files)
+            self.assertFalse((prefix / "runtime/envd").exists())
+            envd = package / "bin/runtime/envd/envd"
+            envd.parent.mkdir(parents=True)
+            envd.write_bytes(b"envd")
+            files["bin/runtime/envd/envd"] = pkg.sha(envd)
+            install_runtime(prefix, package, files)
+            service = prefix / "runtime/envd/envd"
+            self.assertEqual(service.read_bytes(), b"envd")
+            self.assertEqual(service.stat().st_mode & 0o7777, 0o555)
             installed = prefix / "runtime/init/adx-init"
             self.assertEqual(installed.read_bytes(), b"init")
             self.assertEqual(installed.stat().st_mode & 0o7777, 0o555)
@@ -521,13 +530,21 @@ class PackageTests(unittest.TestCase):
             envd = binaries / "envd"
             envd.mkdir()
             (envd / "LICENSE").write_text("Apache-2.0\n")
-            (envd / "manifest.json").write_text('{"sha256": "' + "a" * 64 + '"}')
+            binary = envd / "envd"
+            binary.write_bytes(b"envd")
+            (envd / "manifest.json").write_text(json.dumps({"sha256": pkg.sha(binary)}))
             output = root / "package"
             manifest = pkg.assemble(
                 binaries, redis, redis_cli, wheel, output, pkg.BuildIdentity("a" * 40, False, "fixture", "debug")
             )
             self.assertIn("runtime/envd/manifest.json", manifest["files"])
             self.assertIn("runtime/envd/LICENSE", manifest["files"])
+            self.assertEqual(manifest["files"]["bin/runtime/envd/envd"], pkg.sha(binary))
+            binary.write_bytes(b"wrong version")
+            with self.assertRaisesRegex(ValueError, "envd binary"):
+                pkg.assemble(binaries, redis, redis_cli, wheel, root / "bad", pkg.BuildIdentity(
+                    "a" * 40, False, "fixture", "debug"
+                ))
             pkg.verify(output)
             (output / "runtime/envd/manifest.json").write_text("tampered")
             with self.assertRaises(ValueError):

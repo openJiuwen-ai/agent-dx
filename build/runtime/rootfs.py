@@ -61,7 +61,7 @@ def reuse_image(stage, url, digest, expected):
     component = stage / 'previous-execd'
     component.mkdir()
     payload = {'manifest.json', 'adx-execd', 'adx-runtime-rootfs.img', 'envd-manifest.json', 'envd-LICENSE',
-               'adx-init', 'adx-bootstrap.img'}
+               'adx-init', 'adx-bootstrap.img', 'adx-envd'}
     with tarfile.open(archive, 'r:gz') as source:
         for member in source:
             path = PurePosixPath(member.name)
