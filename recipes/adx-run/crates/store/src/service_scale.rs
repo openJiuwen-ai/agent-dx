@@ -38,10 +38,25 @@ impl AgentState {
         let base = pool.policy.reserved_replicas;
         let mut cap = Capacity::default();
         let mut groups = BTreeSet::new();
+        let mut eligible = BTreeSet::new();
+        let cutoff = pool
+            .control
+            .startup_ms
+            .get(version)
+            .filter(|samples| samples.len() >= 5)
+            .map_or(now, |samples| {
+                let mut sorted = samples.clone();
+                sorted.sort_unstable();
+                let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
+                now.saturating_add(p95).saturating_add(100)
+            });
         let mut earliest = None::<u64>;
         for w in &queue.items {
             if w.pinned.is_some() {
                 continue;
+            }
+            if w.until > cutoff {
+                eligible.insert(&w.affinity);
             }
             if groups.insert(&w.affinity) {
                 cap.queued += 1;
@@ -87,7 +102,13 @@ impl AgentState {
             pool.control.last_scale_in_ms,
             pool.policy.scale_in_cooldown_seconds,
         );
-        let planned = cap.additional(base, concurrency).min(budget);
+        // Only waiters that outlived the observed startup P95 count as new demand.
+        // Permit one cold start after scale-to-zero, even with a short budget.
+        let minimum = u32::from(cap.queued > 0 && cap.ready == 0 && cap.pending == 0);
+        let queued = task_count(eligible.len())?.max(minimum);
+        let planned = Capacity { queued, ..cap }
+            .additional(base, concurrency)
+            .min(budget);
         let added = if out {
             planned
         } else {
