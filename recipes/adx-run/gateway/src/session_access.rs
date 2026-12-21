@@ -170,6 +170,7 @@ impl AgentApi {
                 port: access.port,
             },
             ttl_seconds: ttl(request.headers())?,
+            retry_of: None,
             metadata_digest: Some(AdmissionRequest::metadata_digest(
                 request.method().as_str(),
                 &uri.to_string(),
@@ -207,9 +208,10 @@ impl AgentApi {
         request: Request<Incoming>,
         prepared: PreparedSession,
     ) -> Response<ProxyBody> {
-        let receipt = prepared.receipt;
+        let mut receipt = prepared.receipt;
         let tenant = receipt.request.scope.tenant.clone();
         let mut delay = Duration::from_millis(20);
+        let mut refreshed = false;
         // Both timestamps come from Redis. Bound the local wait without assuming
         // synchronized clocks. The Forwarding CAS checks the actual lease again.
         let route_deadline = |receipt: &Receipt| {
@@ -221,13 +223,14 @@ impl AgentApi {
                 .deadline()
                 .min(tokio::time::Instant::now() + Duration::from_millis(lease))
         };
-        let deadline = route_deadline(&receipt);
+        let mut deadline = route_deadline(&receipt);
         let connection = loop {
             use data_plane_gateway::ingress::IngressOpenError;
             let retry_at = tokio::time::Instant::now() + delay;
+            let route_until = retry_at.min(deadline);
             let connect = async {
                 let route = tokio::time::timeout_at(
-                    deadline,
+                    route_until,
                     ingress.resolve_pinned_route(
                         &receipt.mapping.environment_id,
                         &receipt.mapping.runtime_id,
@@ -265,6 +268,33 @@ impl AgentApi {
                 ));
             }
             delay = (delay * 2).min(Duration::from_millis(500));
+            if !refreshed {
+                refreshed = true;
+                continue;
+            }
+            // Only a fenced, never-forwarded receipt on a stopped runtime can
+            // advance to the next attempt. Keep request and deadline intact.
+            {
+                let mut retry = receipt.request.clone();
+                retry.retry_of = Some(receipt.admission_id.clone());
+                match self.managed.admit_service(&prepared.context, &retry).await {
+                    Ok(next) if same_request(&next, &retry) && next.attempt > receipt.attempt => {
+                        deadline = route_deadline(&next);
+                        receipt = next;
+                        refreshed = false;
+                    }
+                    Ok(_) => {
+                        return agent_response::session_error_response(Error::OutcomeUnknown(
+                            "attempt identity mismatch".into(),
+                        ))
+                    }
+                    Err(Error::NotReady(_)) => {}
+                    Err(error) => {
+                        self.finish_session(receipt);
+                        return agent_response::session_error_response(error);
+                    }
+                }
+            }
         };
         let receipt = Arc::new(receipt);
         let scope = &receipt.request.scope;
