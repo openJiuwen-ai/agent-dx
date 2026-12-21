@@ -13,8 +13,8 @@ use crate::elasticity::{
     MemoryConfirmRequest, MemoryConfirmResponse, MemoryReportRequest, MemoryReportResponse,
     MigrationGrantEnvelope, MigrationGrantV2, MigrationRecord, MigrationStage,
     MigrationTransitionRequest, NodeHoldView, ParkReason, ParkUnboundRequest, ParkUnboundResponse,
-    PendingRequestView, PoolElasticitySnapshot, PutDrainRequest, PutGapHintRequest,
-    RebindMigrationTargetRequest, RetireNodeReceipt, RetireNodeRequest,
+    PendingRequestView, PoolElasticitySnapshot, PoolEnvironmentView, PutDrainRequest,
+    PutGapHintRequest, RebindMigrationTargetRequest, RetireNodeReceipt, RetireNodeRequest,
     SelectAndGrantNoCapacityResponse, SelectAndGrantRequest, VerifyMigrationGrantRequest,
     ELASTICITY_SCHEMA_VERSION,
 };
@@ -1053,6 +1053,8 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
             active_drains: Vec::new(),
             gap_hint: None,
             environment_owners: BTreeMap::new(),
+            environments: Vec::new(),
+            active_migrations: Vec::new(),
         })
     }
 
@@ -1282,6 +1284,40 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
         // Single attribution: insert once and add once to logical_active.
         pool.logical_active.add(owner, demand)?;
         pool.environment_owners.insert(env_id.clone(), owner);
+        let phys_owner_id = env.effective_physical_owner().unwrap_or("").to_owned();
+        let phys_owner_session = if phys_owner_id.is_empty() {
+            None
+        } else {
+            frozen
+                .admissions
+                .get(&phys_owner_id)
+                .and_then(|a| a.session_id.clone())
+        };
+        let booked_vec = ElasticityResources::from_demand(env.booked_resources());
+        let state_str = format!("{:?}", record.state).to_ascii_lowercase();
+        let migratable = !env.invalidated
+            && env.detached_storage.is_none()
+            && record.state == EnvironmentState::Running
+            && env.resources_held()
+            && active_mig.is_none()
+            && !crate::storage::has_volumes(&env.spec);
+        pool.environments.push(PoolEnvironmentView {
+            environment_id: env.spec.id.clone(),
+            tenant_id: env.spec.tenant_id.clone(),
+            node_id: phys_owner_id,
+            node_session: phys_owner_session,
+            generation: env.assignment.generation,
+            state: state_str,
+            held: booked_vec,
+            held_resources: booked_vec,
+            migratable,
+            detached: env.detached_storage.is_some(),
+            active_obligation: env
+                .detached_storage
+                .as_ref()
+                .is_some_and(|d| d.active_obligation),
+            park_reason: env.detached_storage.as_ref().and_then(|d| d.park_reason),
+        });
         if owner == LogicalOwner::ParkedActive {
             pool.parked_active = pool.parked_active.checked_add(demand)?;
             pool.parked_count += 1;
@@ -1365,13 +1401,24 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
         });
     }
 
-    // 4) Attach active drains and active (unexpired) gap hints per pool.
+    // 4) Attach active drains, active non-terminal migrations, and active (unexpired) gap hints per pool.
     for pool in pools.values_mut() {
         pool.active_drains = frozen
             .control
             .drains
             .values()
             .filter(|d| d.is_open() && d.pool_id == pool.pool_id)
+            .cloned()
+            .collect();
+        pool.active_migrations = frozen
+            .control
+            .migrations
+            .values()
+            .filter(|m| {
+                !m.stage.is_terminal()
+                    && m.pool_id == pool.pool_id
+                    && (m.runtime_class.is_empty() || m.runtime_class == pool.runtime)
+            })
             .cloned()
             .collect();
         if let Some(hint) = frozen.control.gap_hints.get(&pool.pool_id) {

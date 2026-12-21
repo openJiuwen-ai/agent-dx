@@ -15,8 +15,9 @@ mod recovery_profile;
 use adx_coordinator::{
     autoscaling,
     elasticity::{
-        ElasticityResources, LogicalOwner, MigrationStage, MigrationTransitionRequest, ParkReason,
-        ParkUnboundRequest, PutGapHintRequest, RetireNodeRequest, DEFAULT_EMERGENCY_HEADROOM_BPS,
+        is_sha256_hex, normalize_sha256_hex, ElasticityResources, LogicalOwner, MigrationStage,
+        MigrationTransitionRequest, ParkReason, ParkUnboundRequest, PutGapHintRequest,
+        RetireNodeRequest, DEFAULT_EMERGENCY_HEADROOM_BPS,
     },
     rpc::CoordinatorRpc,
     storage::{MemoryControlPolicy, NodeSession, Session},
@@ -416,6 +417,22 @@ async fn park_unbound_tombstoned_source_select_and_grant_and_bridge_debt_b1_cons
     assert!(b_sel["grant"]["target_generation"].as_u64().unwrap() > assign.generation);
     assert_eq!(b_sel["migration"]["op_id"], "op-early-1");
     assert_eq!(b_sel["grant"]["source_revoked"], true);
+    // Strict W2 adx-response-proxy migration_v2.go contract: both checkpoint_digest and
+    // source_retired_proof MUST be 64-character lowercase hex SHA-256!
+    let ckpt_digest = b_sel["grant"]["checkpoint_digest"].as_str().unwrap();
+    let retired_proof = b_sel["grant"]["source_retired_proof"].as_str().unwrap();
+    assert!(
+        is_sha256_hex(ckpt_digest),
+        "checkpoint_digest must be 64-hex SHA-256, got: {ckpt_digest}"
+    );
+    assert!(
+        is_sha256_hex(retired_proof),
+        "source_retired_proof must be 64-hex SHA-256, got: {retired_proof}"
+    );
+    assert_eq!(
+        retired_proof,
+        normalize_sha256_hex("detached:/shared/env-boot-gap/manifest.json")
+    );
     println!("SAMPLE_SELECT_AND_GRANT={b_sel}");
 
     // Snapshot during SourceRetired/Restoring: B1 conserved, NOT ambiguous despite tombstoned source!
@@ -832,6 +849,16 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
     assert_eq!(b_ok["grant"]["target_identity"]["node_id"], "node-dst-2");
     assert_eq!(b_ok["grant"]["target_revoked"], false);
     assert!(b_ok["grant"]["target_generation"].as_u64().unwrap() > gen1);
+    let rebind_ckpt = b_ok["grant"]["checkpoint_digest"].as_str().unwrap();
+    let rebind_proof = b_ok["grant"]["source_retired_proof"].as_str().unwrap();
+    assert!(
+        is_sha256_hex(rebind_ckpt),
+        "rebind checkpoint_digest must be 64-hex SHA-256, got: {rebind_ckpt}"
+    );
+    assert!(
+        is_sha256_hex(rebind_proof),
+        "rebind source_retired_proof must be 64-hex SHA-256, got: {rebind_proof}"
+    );
 
     // Verify new target reservation is reflected in snapshot
     let snap = rpc.elasticity_snapshot(Some("c1")).await.unwrap();
@@ -1552,4 +1579,173 @@ async fn reject_local_resume_configurable_backoff_and_detached_active_obligation
         0,
         "resume_pending must not hijack orchestrator-managed detached active_obligation env"
     );
+}
+
+/// Test 8: `GET /v2/elasticity/snapshot` exposes `pool.environments` (and `pool.active_migrations`)
+/// aligned with W2 `elastic_orchestrator.py::_extract_candidates_by_node` while keeping full
+/// backward compatibility with W3 `scaling-controller` (`json.Unmarshal`), and preserves exact
+/// 64-hex `checkpoint_digest` + 64-hex `source_retired_proof` end-to-end.
+#[tokio::test]
+async fn snapshot_pool_environments_and_exact_64hex_digest_contract() {
+    let redis = common::Redis::new().await;
+    let store = redis.store().await;
+    let session = store.begin(1).await.unwrap();
+
+    register_active_node(
+        &session,
+        "node-1",
+        "pool-w2",
+        "aaaaaaaa-1111-1111-1111-111111111111",
+        "sess-1",
+        4000,
+        512,
+    )
+    .await;
+    register_active_node(
+        &session,
+        "node-2",
+        "pool-w2",
+        "bbbbbbbb-2222-2222-2222-222222222222",
+        "sess-2",
+        4000,
+        512,
+    )
+    .await;
+
+    // Seed one live running env (migratable candidate) and one paused shared env (for park-unbound).
+    let run_assign =
+        seed_running_env_spec(&session, make_spec("env-live", "tenant-w2", 500, 64), "node-1")
+            .await;
+    seed_paused_shared_env_spec(
+        &session,
+        make_spec("env-park", "tenant-w2", 500, 64),
+        "node-1",
+    )
+    .await;
+
+    let rpc = CoordinatorRpc::new(
+        session.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let addr = spawn_http(rpc.clone()).await;
+
+    // 1) Snapshot exposes `pool.environments` with all W2 `_extract_candidates_by_node` fields
+    let (st, snap_json) = http_call(
+        addr,
+        Method::GET,
+        "/v2/elasticity/snapshot?cluster=c1",
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let pool = snap_json["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pool_id"] == "pool-w2")
+        .expect("pool-w2 missing");
+    let envs = pool["environments"]
+        .as_array()
+        .expect("pool.environments must be present");
+    let live_env = envs
+        .iter()
+        .find(|e| e["environment_id"] == "env-live")
+        .expect("env-live missing in pool.environments");
+    assert_eq!(live_env["tenant_id"], "tenant-w2");
+    assert_eq!(live_env["node_id"], "node-1");
+    assert_eq!(live_env["node_session"], "sess-1");
+    assert_eq!(live_env["generation"], run_assign.generation);
+    assert_eq!(live_env["state"], "running");
+    assert_eq!(live_env["held"]["cpu_milli"], 500);
+    assert_eq!(live_env["held"]["memory_bytes"], 64 * MIB);
+    assert_eq!(live_env["held_resources"]["cpu_milli"], 500);
+    assert_eq!(live_env["held_resources"]["memory_bytes"], 64 * MIB);
+    assert_eq!(live_env["migratable"], true);
+    assert_eq!(live_env["detached"], false);
+    println!("SAMPLE_POOL_ENVIRONMENT={live_env}");
+
+    // 2) Exact 64-hex checkpoint_digest passed to park-unbound is preserved verbatim in select-and-grant
+    let exact_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (s_park, _) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-park/park-unbound",
+        Some(json!({
+            "pool_id": "pool-w2",
+            "source_node_id": "node-1",
+            "source_node_session": "sess-1",
+            "storage_alias": "shared-jfs",
+            "checkpoint_digest": exact_hex,
+            "manifest": "/shared/env-park/manifest.json",
+            "park_reason": "boot_gap",
+            "active_obligation": true,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s_park, 200);
+
+    let (s_sel, b_sel) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/migrations/op-w2-hex/select-and-grant",
+        Some(json!({
+            "environment_id": "env-park",
+            "pool_id": "pool-w2",
+            "preferred_nodes": ["node-2"],
+            "excluded_nodes": ["node-1"],
+            "attempt": 1,
+            "ttl_seconds": 180,
+            "epoch": session.epoch(),
+            "bridge_parking": true,
+            "restore_peak": {"cpu_milli": 0, "memory_bytes": 16 * MIB}
+        })),
+    )
+    .await;
+    assert_eq!(s_sel, 200, "select-and-grant failed: {b_sel}");
+    assert_eq!(b_sel["grant"]["checkpoint_digest"], exact_hex);
+    let proof = b_sel["grant"]["source_retired_proof"].as_str().unwrap();
+    assert!(is_sha256_hex(proof));
+    assert_eq!(
+        proof,
+        normalize_sha256_hex("detached:/shared/env-park/manifest.json")
+    );
+
+    // 3) Snapshot now reflects `env-park` as detached (`node_id == ""`, `migratable == false`)
+    //    AND exposes the non-terminal migration in `pool.active_migrations` for W2 crash recovery!
+    let (st2, snap2) = http_call(
+        addr,
+        Method::GET,
+        "/v2/elasticity/snapshot?cluster=c1",
+        None,
+    )
+    .await;
+    assert_eq!(st2, 200);
+    let pool2 = snap2["pools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pool_id"] == "pool-w2")
+        .unwrap();
+    let parked_env = pool2["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["environment_id"] == "env-park")
+        .unwrap();
+    assert_eq!(parked_env["node_id"], "");
+    assert_eq!(parked_env["migratable"], false);
+    assert_eq!(parked_env["detached"], true);
+    assert_eq!(parked_env["active_obligation"], true);
+    assert_eq!(parked_env["park_reason"], "boot_gap");
+    assert!(pool2["active_migrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["op_id"] == "op-w2-hex"));
 }

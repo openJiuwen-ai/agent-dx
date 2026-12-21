@@ -7,14 +7,14 @@
 //! - Atomic `Marked`-phase `DetachedStorage` unbind on `environment:<id>`
 use super::*;
 use crate::elasticity::{
-    BridgeDebtDelta, CancelDrainRequest, CancelDrainResponse, DetachedStorage, DrainLease,
-    DrainMode, DrainState, ElasticityResources, GapHint, IssueMigrationGrantRequest,
-    MigrationGrantV2, MigrationRecord, MigrationStage, MigrationTransitionRequest, NodeTombstone,
-    NodeWorkloadIdentity, ParkReason, ParkUnboundRequest, ParkUnboundResponse, PutDrainRequest,
-    PutGapHintRequest, RebindMigrationTargetRequest, RetireNodeReceipt, RetireNodeRequest,
-    SelectAndGrantRequest, SourceIdentity, VerifyMigrationGrantRequest,
-    CONTROL_RECORD_SCHEMA_VERSION, MAX_BORROW_RATIO_BPS, MAX_GAP_HINT_TTL_SECONDS,
-    MIGRATION_GRANT_SCHEMA_VERSION,
+    is_sha256_hex, normalize_sha256_hex, BridgeDebtDelta, CancelDrainRequest, CancelDrainResponse,
+    DetachedStorage, DrainLease, DrainMode, DrainState, ElasticityResources, GapHint,
+    IssueMigrationGrantRequest, MigrationGrantV2, MigrationRecord, MigrationStage,
+    MigrationTransitionRequest, NodeTombstone, NodeWorkloadIdentity, ParkReason,
+    ParkUnboundRequest, ParkUnboundResponse, PutDrainRequest, PutGapHintRequest,
+    RebindMigrationTargetRequest, RetireNodeReceipt, RetireNodeRequest, SelectAndGrantRequest,
+    SourceIdentity, VerifyMigrationGrantRequest, CONTROL_RECORD_SCHEMA_VERSION,
+    MAX_BORROW_RATIO_BPS, MAX_GAP_HINT_TTL_SECONDS, MIGRATION_GRANT_SCHEMA_VERSION,
 };
 
 pub(super) const DRAIN_PREFIX: &str = "elasticity-drain:";
@@ -865,11 +865,11 @@ impl Session {
                 checkpoint_digest: stored_env
                     .detached_storage
                     .as_ref()
-                    .map(|d| d.pin.clone()),
+                    .map(|d| normalize_sha256_hex(&d.pin)),
                 source_retired_proof: stored_env
                     .detached_storage
                     .as_ref()
-                    .map(|d| format!("detached:{}", d.manifest)),
+                    .map(|d| normalize_sha256_hex(&format!("detached:{}", d.manifest))),
                 expires_at_unix_seconds: now_unix_seconds.saturating_add(req.ttl_seconds),
                 source_revoked: source_detached,
                 target_revoked: false,
@@ -1270,8 +1270,11 @@ impl Session {
                         },
                         true,
                         None,
-                        Some(detached.pin.clone()),
-                        Some(format!("detached:{}", detached.manifest)),
+                        Some(normalize_sha256_hex(&detached.pin)),
+                        Some(normalize_sha256_hex(&format!(
+                            "detached:{}",
+                            detached.manifest
+                        ))),
                     )
                 } else {
                     let src_key = format!("node:{}", stored_env.assignment.node_id);
@@ -1651,6 +1654,53 @@ impl Session {
             record.grant.target_generation = target_generation;
             record.grant.restore_peak_reservation = peak_res;
             record.grant.reservation_id = format!("res-{op_id}-a{next_attempt}");
+            if record
+                .grant
+                .checkpoint_digest
+                .as_deref()
+                .is_none_or(|d| !is_sha256_hex(d))
+            {
+                let raw_ckpt = record
+                    .grant
+                    .checkpoint_digest
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        stored_env
+                            .detached_storage
+                            .as_ref()
+                            .map(|d| d.pin.clone())
+                    })
+                    .unwrap_or_else(|| format!("ckpt:{}:a{next_attempt}", record.environment_id));
+                record.grant.checkpoint_digest = Some(normalize_sha256_hex(&raw_ckpt));
+            }
+            if record
+                .grant
+                .source_retired_proof
+                .as_deref()
+                .is_none_or(|p| !is_sha256_hex(p))
+            {
+                let raw_proof = record
+                    .grant
+                    .source_retired_proof
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        stored_env
+                            .detached_storage
+                            .as_ref()
+                            .map(|d| format!("detached:{}", d.manifest))
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "retired:{}:{}",
+                            record.environment_id, record.grant.source_identity.generation
+                        )
+                    });
+                record.grant.source_retired_proof = Some(normalize_sha256_hex(&raw_proof));
+            }
             record.grant.target_revoked = false;
             record.grant.source_revoked = true;
             record.grant.expires_at_unix_seconds = now_unix_seconds.saturating_add(ttl);
@@ -1792,10 +1842,10 @@ impl Session {
                 ));
             }
             if let Some(digest) = &req.checkpoint_digest {
-                record.grant.checkpoint_digest = Some(digest.clone());
+                record.grant.checkpoint_digest = Some(normalize_sha256_hex(digest));
             }
             if let Some(proof) = &req.source_retired_proof {
-                record.grant.source_retired_proof = Some(proof.clone());
+                record.grant.source_retired_proof = Some(normalize_sha256_hex(proof));
             }
 
             let previous_stage = record.stage;

@@ -1058,6 +1058,24 @@ pub struct PendingRequestView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolEnvironmentView {
+    pub environment_id: String,
+    pub tenant_id: String,
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_session: Option<String>,
+    pub generation: u64,
+    pub state: String,
+    pub held: ElasticityResources,
+    pub held_resources: ElasticityResources,
+    pub migratable: bool,
+    pub detached: bool,
+    pub active_obligation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub park_reason: Option<ParkReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolElasticitySnapshot {
     pub pool_id: String,
     pub runtime: String,
@@ -1077,6 +1095,10 @@ pub struct PoolElasticitySnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_hint: Option<GapHint>,
     pub environment_owners: BTreeMap<String, LogicalOwner>,
+    #[serde(default)]
+    pub environments: Vec<PoolEnvironmentView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_migrations: Vec<MigrationRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1097,6 +1119,31 @@ pub fn canonical_digest<T: Serialize>(value: &T) -> Result<String> {
     let bytes = serde_json::to_vec(value)
         .map_err(|_| Error::Invalid("elasticity payload digest serialization failed".into()))?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+/// Returns true iff `value` is a strict 64-character lowercase hexadecimal SHA-256 string,
+/// matching `adx-response-proxy`'s `digest()` validator (`migration_v2.go`).
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Normalize any checkpoint digest or source retirement proof into a canonical
+/// 64-character lowercase hexadecimal SHA-256 digest:
+/// - Already 64 hex chars (with optional `sha256:` prefix) -> stripped & lowercased
+/// - Any other text (e.g. `"detached:<manifest>"`, `"pin-..."`) -> `hex(SHA-256(trimmed))`
+pub fn normalize_sha256_hex(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    if stripped.len() == 64 && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return stripped.to_ascii_lowercase();
+    }
+    format!("{:x}", Sha256::digest(trimmed.as_bytes()))
 }
 
 #[cfg(test)]
@@ -1224,5 +1271,20 @@ mod tests {
         assert_eq!(decoded.park_reason, None);
         assert!(decoded.active_obligation);
         assert!(decoded.validate("node-a", 3).is_ok());
+    }
+
+    #[test]
+    fn normalize_sha256_hex_enforces_64_lowercase_hex_contract() {
+        let valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_sha256_hex(valid));
+        assert_eq!(normalize_sha256_hex(valid), valid);
+        assert_eq!(
+            normalize_sha256_hex(&format!("sha256:{}", valid.to_ascii_uppercase())),
+            valid
+        );
+        let detached = normalize_sha256_hex("detached:/shared/env-1/manifest.json");
+        assert!(is_sha256_hex(&detached));
+        assert_eq!(detached.len(), 64);
+        assert!(!detached.starts_with("detached:"));
     }
 }
