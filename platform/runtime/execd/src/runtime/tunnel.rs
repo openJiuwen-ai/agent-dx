@@ -1354,6 +1354,34 @@ impl State {
         response_windows
     }
 
+    /// Acknowledge a replayed `HttpRespBegin` for an active response stream.
+    /// Returns `(credits, ack_offset)` if the stream belongs to this connection
+    /// or active resumable session and its downstream receiver is still open.
+    fn ack_response_stream(&self, id: &str, generation: u64) -> Option<(usize, u64)> {
+        let active_session = self.active_session_id();
+        let mut streams = self.response_streams.lock().unwrap();
+        {
+            let sink = streams.get_mut(id)?;
+            let same_session = active_session.is_some() && sink.session_id == active_session;
+            if sink.generation != generation && !same_session {
+                return None;
+            }
+            if !sink.sender.is_closed() {
+                let rebound = sink.generation != generation;
+                sink.generation = generation;
+                let credits = if rebound {
+                    let queued = sink.queued_frames.load(Ordering::Acquire);
+                    sink.window.saturating_sub(queued)
+                } else {
+                    0
+                };
+                return Some((credits, sink.received as u64));
+            }
+        }
+        streams.remove(id);
+        None
+    }
+
     fn send_response_window(&self, id: &str, credits: usize, ack_offset: u64) {
         let generation = self
             .response_streams
@@ -1493,10 +1521,14 @@ impl Drop for PendingRequestGuard {
             .is_some();
         let canceled = removed_pending || removed_cached || removed_credits || removed_response;
         if canceled {
+            let target_generation = self
+                .state
+                .active_client_generation()
+                .unwrap_or(self.generation);
             self.state
-                .remember_terminated_stream(self.generation, &self.id);
+                .remember_terminated_stream(target_generation, &self.id);
             self.state.send_error_eventually(
-                self.generation,
+                target_generation,
                 self.id.clone(),
                 "downstream request closed",
             );
@@ -1546,10 +1578,14 @@ impl Drop for DownstreamStreamGuard {
             .remove(&self.id)
             .is_some()
         {
+            let target_generation = self
+                .state
+                .active_client_generation()
+                .unwrap_or(self.generation);
             self.state
-                .remember_terminated_stream(self.generation, &self.id);
+                .remember_terminated_stream(target_generation, &self.id);
             self.state.send_error_eventually(
-                self.generation,
+                target_generation,
                 self.id.clone(),
                 "downstream response closed",
             );
@@ -2200,6 +2236,29 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                         },
                     );
                 }
+            } else if let Some((credits, ack)) = state.ack_response_stream(id, generation) {
+                let _ = state.send_to_generation(
+                    generation,
+                    &Frame::Window {
+                        id: id.clone(),
+                        credits,
+                        ack_offset: Some(ack),
+                        complete: false,
+                    },
+                );
+            } else {
+                // The downstream request already timed out or disconnected
+                // before HttpRespBegin arrived. Explicitly cancel the upstream
+                // stream so TunnelClient does not block forever waiting for
+                // response window credits and leak its max_inflight slot.
+                state.remember_terminated_stream(generation, id);
+                let _ = state.send_to_generation(
+                    generation,
+                    &Frame::Error {
+                        id: id.clone(),
+                        message: "downstream request closed".into(),
+                    },
+                );
             }
         }
         Frame::HttpRespEnd { id } => {
@@ -2247,12 +2306,14 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
             }
         }
         Frame::Error { id, message } => {
-            state.remove_stream_credits(id);
+            state.pending_requests.lock().unwrap().remove(id);
             let pending = state.pending_http.lock().unwrap().remove(id);
             if let Some(pending) = pending {
                 let _ = pending.sender.send(Err(message.clone()));
+                state.remove_stream_credits(id);
                 return;
             }
+            state.remove_stream_credits(id);
             let sink = state.response_streams.lock().unwrap().remove(id);
             if let Some(sink) = sink {
                 let _ = sink.sender.try_send(Err(message.clone()));
@@ -2737,6 +2798,21 @@ async fn resume_upload(state: Arc<State>, id: String, credits: Arc<StreamCredits
     }
 }
 
+fn request_stream_lost_response(
+    id: &str,
+    response_rx: &mut oneshot::Receiver<Result<TunnelResponse, String>>,
+) -> Response<TunnelBody> {
+    if let Ok(Err(message)) = response_rx.try_recv() {
+        execd_warn!(
+            "[adx-execd] tunnel upstream_error_frame frame_id={} status=502 message={}",
+            id,
+            message,
+        );
+        return plain_response(StatusCode::BAD_GATEWAY, &message);
+    }
+    plain_response(StatusCode::BAD_GATEWAY, "Tunnel request stream lost")
+}
+
 async fn proxy_streaming_http_request(
     request: StreamingHttpRequest,
     state: Arc<State>,
@@ -2763,7 +2839,7 @@ async fn proxy_streaming_http_request(
         session_id.clone(),
         protocol.stream_window_frames,
     );
-    let (response_tx, response_rx) = oneshot::channel();
+    let (response_tx, mut response_rx) = oneshot::channel();
     state.pending_http.lock().unwrap().insert(
         id.clone(),
         PendingHttpResponse {
@@ -2819,12 +2895,7 @@ async fn proxy_streaming_http_request(
             let stream_generation =
                 match tokio::time::timeout(state.http_timeout, credits.acquire(false)).await {
                     Ok(Ok(generation)) => generation,
-                    _ => {
-                        return plain_response(
-                            StatusCode::BAD_GATEWAY,
-                            "Tunnel request stream lost",
-                        );
-                    }
+                    _ => return request_stream_lost_response(&id, &mut response_rx),
                 };
             if session_id.is_some() {
                 credits.record(chunk_offset, chunk.clone());
@@ -2861,7 +2932,7 @@ async fn proxy_streaming_http_request(
     let end_generation =
         match tokio::time::timeout(state.http_timeout, credits.wait_until_ready()).await {
             Ok(Ok(generation)) => generation,
-            _ => return plain_response(StatusCode::BAD_GATEWAY, "Tunnel request stream lost"),
+            _ => return request_stream_lost_response(&id, &mut response_rx),
         };
     if state
         .send_to_generation(end_generation, &Frame::HttpReqEnd { id: id.clone() })
@@ -5407,6 +5478,69 @@ mod tests {
         let response = request.await.unwrap();
         assert!(response.contains("200"), "response={response:?}");
     }
+
+    #[tokio::test]
+    async fn orphan_http_resp_begin_replies_with_error_frame() {
+        let (ws_port, _http_port) = spawn_test_server().await;
+        let mut ws = connect_v2_client(ws_port).await;
+        let orphan_id = make_id();
+        ws.send(
+            Frame::HttpRespBegin {
+                id: orphan_id.clone(),
+                status: 200,
+                headers: Vec::new(),
+                content_length: None,
+            }
+            .to_msg(),
+        )
+        .await
+        .unwrap();
+        match next_frame(&mut ws).await {
+            Frame::Error { id, message } => {
+                assert_eq!(id, orphan_id);
+                assert!(message.contains("closed"), "message={message:?}");
+            }
+            other => panic!("expected Frame::Error for orphan HttpRespBegin, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_error_during_request_upload_preserves_error_message() {
+        let (ws_port, http_port) = spawn_test_server().await;
+        let mut ws = connect_v2_client(ws_port).await;
+        let payload = vec![b'x'; FAST_PATH_BODY_BYTES as usize + 1024];
+        let mut raw = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&payload);
+        let request = tokio::spawn(async move { raw_http(http_port, &raw).await });
+
+        let id = match next_frame(&mut ws).await {
+            Frame::HttpReqBegin { id, .. } => id,
+            other => panic!("expected HttpReqBegin, got {other:?}"),
+        };
+        ws.send(
+            Frame::Error {
+                id,
+                message: "tunnel max_inflight limit reached".into(),
+            }
+            .to_msg(),
+        )
+        .await
+        .unwrap();
+        let response = request.await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 502"),
+            "response={response:?}"
+        );
+        assert!(
+            response.ends_with("tunnel max_inflight limit reached"),
+            "response={response:?}"
+        );
+    }
+
     #[tokio::test]
     async fn ping_routes_pong_via_priority_channel_when_bulk_queue_is_full() {
         let state = Arc::new(State::default());
@@ -5451,5 +5585,331 @@ mod tests {
             }
             other => panic!("expected Pong text frame, got {other:?}"),
         }
+    }
+
+    fn install_test_client(state: &State, generation: u64) -> mpsc::Receiver<OutboundMessage> {
+        state.active_generation.store(generation, Ordering::Release);
+        let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_QUEUE_FRAMES);
+        *state.active_client.lock().unwrap() = Some(ActiveClient {
+            generation,
+            priority_sender: mpsc::channel(OUTBOUND_CONTROL_RESERVE).0,
+            sender: outbound,
+            data_permits: Arc::new(Semaphore::new(
+                OUTBOUND_QUEUE_FRAMES - OUTBOUND_CONTROL_RESERVE,
+            )),
+            shutdown: oneshot::channel().0,
+        });
+        outbound_rx
+    }
+
+    async fn recv_outbound_frame(rx: &mut mpsc::Receiver<OutboundMessage>) -> Frame {
+        let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("expected outbound frame")
+            .expect("outbound channel open");
+        match msg.message {
+            Message::Text(raw) => serde_json::from_str(&raw).unwrap(),
+            other => panic!("expected text control frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn downstream_cancel_before_late_http_resp_begin_sends_error_without_leak() {
+        let state = Arc::new(State::default());
+        let generation = 1;
+        let mut outbound_rx = install_test_client(&state, generation);
+        let req_id = make_id();
+        let (response_tx, _response_rx) = oneshot::channel();
+        state.pending_http.lock().unwrap().insert(
+            req_id.clone(),
+            PendingHttpResponse {
+                generation: Some(generation),
+                session_id: None,
+                sender: response_tx,
+            },
+        );
+        let guard = PendingRequestGuard::new(state.clone(), generation, req_id.clone());
+
+        // Simulate downstream request disconnect before HttpRespBegin arrives.
+        drop(guard);
+        match recv_outbound_frame(&mut outbound_rx).await {
+            Frame::Error { id, message } => {
+                assert_eq!(id, req_id);
+                assert_eq!(message, "downstream request closed");
+            }
+            other => panic!("expected cancellation Frame::Error, got {other:?}"),
+        }
+
+        // Late HttpRespBegin arriving after downstream drop must also cancel
+        // the upstream stream and leave no leaked state.
+        dispatch_from_client(
+            Frame::HttpRespBegin {
+                id: req_id.clone(),
+                status: 200,
+                headers: Vec::new(),
+                content_length: None,
+            },
+            &state,
+            generation,
+        )
+        .await;
+        match recv_outbound_frame(&mut outbound_rx).await {
+            Frame::Error { id, message } => {
+                assert_eq!(id, req_id);
+                assert_eq!(message, "downstream request closed");
+            }
+            other => panic!("expected late-begin Frame::Error, got {other:?}"),
+        }
+        assert!(state.pending_http.lock().unwrap().is_empty());
+        assert!(state.response_streams.lock().unwrap().is_empty());
+        assert!(state.is_terminated_stream(generation, &req_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_http_resp_begin_for_active_stream_is_idempotent() {
+        let (ws_port, http_port) = spawn_test_server().await;
+        let session_id = "30112233-4455-4677-8899-aabbccddeeff";
+        let mut first = connect_resumable_v2_client(ws_port, session_id).await;
+        let request = tokio::spawn(async move { http_get(http_port, "/replay-hdr").await });
+        let req_id = match next_frame(&mut first).await {
+            Frame::HttpReq { id, .. } => id,
+            other => panic!("expected request, got {other:?}"),
+        };
+        let resp_begin = Frame::HttpRespBegin {
+            id: req_id.clone(),
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            content_length: None,
+        };
+        first.send(resp_begin.to_msg()).await.unwrap();
+        assert!(matches!(next_frame(&mut first).await, Frame::Window { .. }));
+        first
+            .send(
+                BinaryEnvelope {
+                    id: req_id.clone(),
+                    kind: BinaryKind::HttpResponse,
+                    payload: Bytes::from_static(b"first"),
+                    end_of_body: false,
+                    offset: Some(0),
+                }
+                .encode(DEFAULT_STREAM_CHUNK_BYTES)
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Duplicate HttpRespBegin on the same connection must be idempotent.
+        first.send(resp_begin.to_msg()).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), next_frame(&mut first))
+                .await
+                .expect("expected idempotent window on same generation")
+            {
+                Frame::Window {
+                    id,
+                    credits: 0,
+                    ack_offset: Some(5),
+                    complete: false,
+                } if id == req_id => break,
+                Frame::Window { id, .. } if id == req_id => continue,
+                other => panic!("expected idempotent window, got {other:?}"),
+            }
+        }
+        first.close(None).await.unwrap();
+
+        // Reconnect with the same resumable session and replay HttpRespBegin.
+        let mut resumed = connect_resumable_v2_client(ws_port, session_id).await;
+        match next_frame(&mut resumed).await {
+            Frame::Window {
+                id: window_id,
+                ack_offset,
+                ..
+            } => {
+                assert_eq!(window_id, req_id);
+                assert_eq!(ack_offset, Some(5));
+            }
+            other => panic!("expected resumed response window, got {other:?}"),
+        }
+        resumed.send(resp_begin.to_msg()).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), next_frame(&mut resumed))
+                .await
+                .expect("expected idempotent window after reconnect")
+            {
+                Frame::Window {
+                    id,
+                    credits: 0,
+                    ack_offset: Some(5),
+                    complete: false,
+                } if id == req_id => break,
+                Frame::Window { id, .. } if id == req_id => continue,
+                other => panic!("expected idempotent window after reconnect, got {other:?}"),
+            }
+        }
+        resumed
+            .send(
+                BinaryEnvelope {
+                    id: req_id.clone(),
+                    kind: BinaryKind::HttpResponse,
+                    payload: Bytes::from_static(b"second"),
+                    end_of_body: false,
+                    offset: Some(5),
+                }
+                .encode(DEFAULT_STREAM_CHUNK_BYTES)
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        resumed
+            .send(Frame::HttpRespEnd { id: req_id }.to_msg())
+            .await
+            .unwrap();
+        let response = request.await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200")
+                && response.matches("first").count() == 1
+                && response.matches("second").count() == 1,
+            "response={response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_http_resp_begin_rebinds_resumable_stream_and_isolates_foreign_sessions() {
+        let state = Arc::new(State::default());
+        let session_id = "40112233-4455-4677-8899-aabbccddeeff".to_string();
+        let req_id = make_id();
+        let (body_tx, _body_rx) = mpsc::channel(DEFAULT_STREAM_WINDOW_FRAMES);
+        state.response_streams.lock().unwrap().insert(
+            req_id.clone(),
+            ResponseStreamSink {
+                generation: 1,
+                session_id: Some(session_id.clone()),
+                sender: body_tx,
+                received: 12,
+                expected: None,
+                max_body_size: MAX_HTTP_BODY_BYTES,
+                queued_frames: Arc::new(AtomicUsize::new(2)),
+                window: DEFAULT_STREAM_WINDOW_FRAMES,
+            },
+        );
+
+        let mut gen2_rx = install_test_client(&state, 2);
+        *state.negotiated.lock().unwrap() = Some(NegotiatedConnection {
+            generation: 2,
+            protocol: NegotiatedProtocol {
+                max_stream_chunk: DEFAULT_STREAM_CHUNK_BYTES,
+                max_inflight: DEFAULT_MAX_INFLIGHT,
+                stream_window_frames: DEFAULT_STREAM_WINDOW_FRAMES,
+                max_body_size: MAX_HTTP_BODY_BYTES,
+                max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
+                resumable: true,
+            },
+            session_id: Some(session_id),
+            http: Arc::new(Semaphore::new(DEFAULT_MAX_INFLIGHT)),
+            websocket: Arc::new(Semaphore::new(DEFAULT_MAX_INFLIGHT)),
+        });
+
+        let replay = Frame::HttpRespBegin {
+            id: req_id.clone(),
+            status: 200,
+            headers: Vec::new(),
+            content_length: None,
+        };
+        dispatch_from_client(replay.clone(), &state, 2).await;
+        match recv_outbound_frame(&mut gen2_rx).await {
+            Frame::Window {
+                id,
+                credits,
+                ack_offset,
+                complete,
+            } => {
+                assert_eq!(id, req_id);
+                assert_eq!(credits, DEFAULT_STREAM_WINDOW_FRAMES - 2);
+                assert_eq!(ack_offset, Some(12));
+                assert!(!complete);
+            }
+            other => panic!("expected rebound Frame::Window, got {other:?}"),
+        }
+        {
+            let streams = state.response_streams.lock().unwrap();
+            assert_eq!(streams[&req_id].generation, 2);
+        }
+
+        // A non-resumable generation must not hijack or cancel another session's stream.
+        let mut gen3_rx = install_test_client(&state, 3);
+        *state.negotiated.lock().unwrap() = None;
+        dispatch_from_client(replay, &state, 3).await;
+        match recv_outbound_frame(&mut gen3_rx).await {
+            Frame::Error { id, message } => {
+                assert_eq!(id, req_id);
+                assert_eq!(message, "downstream request closed");
+            }
+            other => panic!("expected Frame::Error for foreign generation, got {other:?}"),
+        }
+        let streams = state.response_streams.lock().unwrap();
+        assert!(streams.contains_key(&req_id));
+    }
+
+    #[tokio::test]
+    async fn downstream_guards_send_cancel_error_to_reconnected_generation() {
+        let state = Arc::new(State::default());
+        let mut gen1_rx = install_test_client(&state, 1);
+
+        let pending_id = make_id();
+        let (response_tx, _response_rx) = oneshot::channel();
+        state.pending_http.lock().unwrap().insert(
+            pending_id.clone(),
+            PendingHttpResponse {
+                generation: Some(1),
+                session_id: None,
+                sender: response_tx,
+            },
+        );
+        let pending_guard = PendingRequestGuard::new(state.clone(), 1, pending_id.clone());
+
+        let stream_id = make_id();
+        let (body_tx, _body_rx) = mpsc::channel(1);
+        state.response_streams.lock().unwrap().insert(
+            stream_id.clone(),
+            ResponseStreamSink {
+                generation: 1,
+                session_id: None,
+                sender: body_tx,
+                received: 0,
+                expected: None,
+                max_body_size: MAX_HTTP_BODY_BYTES,
+                queued_frames: Arc::new(AtomicUsize::new(0)),
+                window: DEFAULT_STREAM_WINDOW_FRAMES,
+            },
+        );
+        let stream_guard = DownstreamStreamGuard {
+            state: state.clone(),
+            generation: 1,
+            id: stream_id.clone(),
+        };
+
+        // Reconnect the tunnel client on generation 2 before downstream drops.
+        let mut gen2_rx = install_test_client(&state, 2);
+
+        drop(pending_guard);
+        drop(stream_guard);
+
+        assert!(gen1_rx.try_recv().is_err());
+        match recv_outbound_frame(&mut gen2_rx).await {
+            Frame::Error { id, message } => {
+                assert_eq!(id, pending_id);
+                assert_eq!(message, "downstream request closed");
+            }
+            other => panic!("expected pending cancel Frame::Error, got {other:?}"),
+        }
+        match recv_outbound_frame(&mut gen2_rx).await {
+            Frame::Error { id, message } => {
+                assert_eq!(id, stream_id);
+                assert_eq!(message, "downstream response closed");
+            }
+            other => panic!("expected stream cancel Frame::Error, got {other:?}"),
+        }
+        assert!(state.is_terminated_stream(2, &pending_id));
+        assert!(state.is_terminated_stream(2, &stream_id));
     }
 }

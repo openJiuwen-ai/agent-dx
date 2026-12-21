@@ -4,9 +4,12 @@ import asyncio
 import json
 import unittest
 import uuid
+from types import SimpleNamespace
+from unittest import mock
 
 import httpx
 
+from adx_environment import tunnel_client
 from adx_environment.tunnel_client import TunnelClient
 from adx_environment.tunnel_protocol import BinaryEnvelope, BinaryKind, hello_frame
 
@@ -61,6 +64,39 @@ class GatedUpload(httpx.AsyncBaseTransport):
         await self.release.wait()
         self.body = await request.aread()
         return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+
+class FakeClock:
+    def __init__(self, start=1000.0):
+        self.now = start
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
+
+    def wall(self):
+        return self.now
+
+
+class ChunkedStream(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+
+class StreamingUploadTransport(httpx.AsyncBaseTransport):
+    def __init__(self):
+        self.received = bytearray()
+
+    async def handle_async_request(self, request):
+        async for chunk in request.stream:
+            self.received.extend(chunk)
+        return httpx.Response(200, stream=ChunkedStream([b"ok"]))
 
 
 class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
@@ -298,6 +334,205 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
         self.peer.feed({"type": "pong", "id": self.peer.pings[0]["id"]})
         await asyncio.sleep(0.02)
         self.assertFalse(self.peer.closed.is_set())
+
+    async def test_slow_continuous_upload_beyond_360s_succeeds(self):
+        """Continuous 1 KiB/s uploads lasting >360s must not hit an artificial deadline."""
+        await self.peer.close()
+        await asyncio.wait_for(self.task, 1)
+        await self._close_shared_http_client()
+
+        clock = FakeClock(start=1000.0)
+        fake_time = SimpleNamespace(monotonic=clock.monotonic, time=clock.wall)
+        transport = StreamingUploadTransport()
+        self._http_client = httpx.AsyncClient(transport=transport)
+        self._ping_interval = 1000.0
+        self.peer = Peer()
+        self._ws = self.peer
+        self._resume_state["ws_ready"].set()
+        self.peer.feed(hello_frame(max_inflight=16, stream_window_frames=4))
+
+        chunk_count = 400
+        chunk_bytes = 1024
+        with mock.patch.object(tunnel_client, "time", fake_time):
+            self.task = asyncio.create_task(self._proxy_loop(self.peer))
+            request_id = str(uuid.uuid4())
+            self.peer.feed(
+                {
+                    "type": "http_req_begin",
+                    "id": request_id,
+                    "method": "POST",
+                    "path": "/slow-upload",
+                    "headers": [],
+                    "content_length": chunk_count * chunk_bytes,
+                }
+            )
+            init_win = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+            self.assertEqual(init_win["type"], "window")
+            window_credits = init_win["credits"]
+
+            for index in range(chunk_count):
+                while window_credits <= 0:
+                    frame = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+                    self.assertIsInstance(frame, dict)
+                    self.assertNotEqual(frame.get("type"), "error", f"unexpected error: {frame}")
+                    if frame.get("type") == "window":
+                        window_credits += frame["credits"]
+                clock.advance(1.0)
+                payload = bytes([index % 251]) * chunk_bytes
+                self.peer.feed(
+                    BinaryEnvelope(
+                        request_id=request_id,
+                        kind=BinaryKind.HTTP_REQUEST_DATA,
+                        payload=payload,
+                        offset=index * chunk_bytes,
+                        end_of_body=(index == chunk_count - 1),
+                    ).encode()
+                )
+                window_credits -= 1
+                await asyncio.sleep(0)
+
+            self.assertEqual(clock.now, 1400.0)
+            while True:
+                frame = await asyncio.wait_for(self.peer.outgoing.get(), 2)
+                if isinstance(frame, bytes):
+                    continue
+                self.assertNotEqual(frame.get("type"), "error", f"unexpected error: {frame}")
+                if frame["type"] == "http_resp_begin":
+                    self.assertEqual(frame["status"], 200)
+                    self.peer.feed({"type": "window", "id": request_id, "credits": 4, "ack_offset": 0})
+                elif frame["type"] == "http_resp_end":
+                    self.peer.feed(
+                        {"type": "window", "id": request_id, "credits": 0, "ack_offset": 2, "complete": True}
+                    )
+                    break
+
+            self.assertEqual(len(transport.received), chunk_count * chunk_bytes)
+            self.assertEqual(transport.received[:chunk_bytes], bytes([0]) * chunk_bytes)
+            self.assertEqual(transport.received[-chunk_bytes:], bytes([(chunk_count - 1) % 251]) * chunk_bytes)
+
+    async def test_ended_response_survives_301s_disconnect_and_interleaved_request(self):
+        """Ended responses with unacked tail chunks must survive a 301s gap and interleaved traffic."""
+        await self.peer.close()
+        await asyncio.wait_for(self.task, 1)
+        await self._close_shared_http_client()
+
+        clock = FakeClock(start=1000.0)
+        fake_time = SimpleNamespace(monotonic=clock.monotonic, time=clock.wall)
+        release_tail = asyncio.Event()
+
+        class TwoChunkStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"head-"
+                await release_tail.wait()
+                yield b"tail!"
+
+        def handle_request(request):
+            if request.url.path == "/first":
+                return httpx.Response(200, stream=TwoChunkStream())
+            return httpx.Response(200, stream=ChunkedStream([b"other"]))
+
+        self._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
+        self._ping_interval = 1000.0
+        self.peer = Peer()
+        self._ws = self.peer
+        self._resume_state["ws_ready"].set()
+        self.peer.feed(hello_frame(max_inflight=1))
+
+        with mock.patch.object(tunnel_client, "time", fake_time):
+            self.task = asyncio.create_task(self._proxy_loop(self.peer))
+            rid1 = str(uuid.uuid4())
+            self.peer.feed(
+                {
+                    "type": "http_req",
+                    "id": rid1,
+                    "method": "GET",
+                    "path": "/first",
+                    "headers": [],
+                    "body": "",
+                }
+            )
+            begin1 = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+            self.assertEqual(begin1["type"], "http_resp_begin")
+            self.peer.feed({"type": "window", "id": rid1, "credits": 2, "ack_offset": 0})
+            head_frame = await self.next_data()
+            self.assertEqual((head_frame.offset, head_frame.payload), (0, b"head-"))
+            self.peer.feed({"type": "window", "id": rid1, "credits": 0, "ack_offset": 5})
+            await asyncio.sleep(0)
+
+            # Tail chunk and HttpRespEnd finish before peer acks, then link drops.
+            release_tail.set()
+            tail_sent = await self.next_data()
+            self.assertEqual((tail_sent.offset, tail_sent.payload), (5, b"tail!"))
+            end_sent = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+            self.assertEqual(end_sent, {"type": "http_resp_end", "id": rid1})
+            await self.peer.close()
+            await asyncio.wait_for(self.task, 1)
+
+            state1 = self._resume_state["response_credits"][rid1]
+            self.assertTrue(state1["ended"])
+            self.assertEqual(state1["unacked"], [(5, b"tail!")])
+
+            # Advance past 300s and reconnect; serve an interleaved request first.
+            clock.advance(301.0)
+            self.peer = Peer()
+            self._ws = self.peer
+            self._resume_state["ws_ready"].set()
+            self.peer.feed(hello_frame(max_inflight=1))
+            self.task = asyncio.create_task(self._proxy_loop(self.peer))
+
+            rid2 = str(uuid.uuid4())
+            self.peer.feed(
+                {
+                    "type": "http_req_begin",
+                    "id": rid2,
+                    "method": "GET",
+                    "path": "/other",
+                    "headers": [],
+                    "content_length": 0,
+                }
+            )
+            win2 = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+            self.assertEqual(win2["type"], "window")
+            self.peer.feed({"type": "http_req_end", "id": rid2})
+            begin2 = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+            self.assertEqual(begin2["type"], "http_resp_begin")
+            self.peer.feed({"type": "window", "id": rid2, "credits": 4, "ack_offset": 0})
+            other_data = await self.next_data()
+            self.assertEqual(other_data.payload, b"other")
+            end2 = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+            self.assertEqual(end2, {"type": "http_resp_end", "id": rid2})
+            self.peer.feed(
+                {"type": "window", "id": rid2, "credits": 0, "ack_offset": 5, "complete": True}
+            )
+
+            # Original stream's unacked tail chunk and HttpRespEnd must still replay cleanly.
+            self.assertIn(rid1, self._resume_state["response_credits"])
+            self.peer.feed(
+                {
+                    "type": "http_req",
+                    "id": rid1,
+                    "method": "GET",
+                    "path": "/first",
+                    "headers": [],
+                    "body": "",
+                }
+            )
+            replayed_begin = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+            self.assertEqual(replayed_begin["type"], "http_resp_begin")
+            self.assertEqual(replayed_begin["id"], rid1)
+            self.peer.feed({"type": "window", "id": rid1, "credits": 4, "ack_offset": 5})
+            replayed_tail = await self.next_data()
+            self.assertEqual(
+                (replayed_tail.request_id, replayed_tail.offset, replayed_tail.payload),
+                (rid1, 5, b"tail!"),
+            )
+            replayed_end = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+            self.assertEqual(replayed_end, {"type": "http_resp_end", "id": rid1})
+            self.peer.feed(
+                {"type": "window", "id": rid1, "credits": 0, "ack_offset": 10, "complete": True}
+            )
+            await asyncio.sleep(0)
+            self.assertNotIn(rid1, self._resume_state["response_credits"])
 
 
 if __name__ == "__main__":
