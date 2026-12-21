@@ -1,0 +1,35 @@
+# All secrets are created separately; never put credential plaintext in values.
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+proxyImage: nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+# By default use <release>-config, <release>-credentials and <release>-tls.
+secretPrefix: ""
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+proxyResources:
+  requests:
+    cpu: 20m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+sharedStorage:
+  enabled: false
+  claimName: ""
+  mountPath: /srv/adx-shared
+# Optional, only after verifying actual SAN and Service IPs.
+hostAliases: []

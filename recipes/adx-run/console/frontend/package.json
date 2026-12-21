@@ -1,0 +1,28 @@
+{
+  "name": "adx-agent-console-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "test": "node --test console.test.cjs",
+    "build": "vite build",
+    "format:check": "prettier --check \"*.js\" \"*.css\" \"*.cjs\" index.html",
+    "format": "prettier --write \"*.js\" \"*.css\" \"*.cjs\" index.html",
+    "lint": "eslint \"*.js\" \"*.cjs\" && npm run format:check"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.10.0",
+    "@xterm/xterm": "5.5.0"
+  },
+  "devDependencies": {
+    "eslint": "10.17.0",
+    "globals": "16.5.0",
+    "prettier": "3.5.3",
+    "vite": "6.4.1"
+  },
+  "prettier": {
+    "singleQuote": true,
+    "printWidth": 110
+  }
+}

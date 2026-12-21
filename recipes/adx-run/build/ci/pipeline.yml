@@ -9,7 +9,7 @@ steps:
     key: adx-run-release
     depends_on:
       - adx-run-check
-    command: bash recipes/adx-run/build/release.sh
+    command: bash recipes/adx-run/build/release.sh && bash recipes/adx-run/build/ci/verify-release.sh
     timeout_in_minutes: 30
     env:
       JOBS: "4"

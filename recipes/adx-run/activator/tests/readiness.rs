@@ -80,6 +80,59 @@ async fn post(client: &reqwest::Client, url: &str, path: &str) -> reqwest::Respo
         .unwrap()
 }
 
+#[tokio::test]
+async fn catalog_routes_wait_for_initialization_and_use_the_ready_activator() {
+    let slot: SharedActivator = Arc::new(OnceLock::new());
+    let url = spawn(slot.clone(), Arc::new(AtomicBool::new(false))).await;
+    let client = reqwest::Client::new();
+    for initialized in [false, true] {
+        if initialized {
+            assert!(slot.set(activator()).is_ok());
+        }
+        for (route, body) in [
+            (
+                "templates/list",
+                serde_json::json!({"tenant":"t","page":{}}),
+            ),
+            (
+                "versions/list",
+                serde_json::json!({"tenant":"t","template":"a","page":{}}),
+            ),
+            (
+                "aliases/list",
+                serde_json::json!({"tenant":"t","template":"a","page":{}}),
+            ),
+            (
+                "bindings/catalog",
+                serde_json::json!({"tenant":"t","page":{}}),
+            ),
+        ] {
+            let response = client
+                .post(format!("{url}/internal/adx/v1/{route}"))
+                .bearer_auth(TOKEN)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if initialized {
+                    reqwest::StatusCode::OK
+                } else {
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE
+                },
+                "{route}, initialized={initialized}"
+            );
+            if initialized {
+                assert_eq!(
+                    response.json::<serde_json::Value>().await.unwrap()["total"],
+                    0
+                );
+            }
+        }
+    }
+}
+
 /// AC-1: the readiness probe reports 503 until initialization completes and
 /// 204 after; requests before initialization fail with an explicit
 /// unavailable error; a runtime dependency failure after initialization is a

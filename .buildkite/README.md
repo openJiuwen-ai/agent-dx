@@ -691,7 +691,12 @@ are available through `ADX_REDIS_SERVER` / `ADX_REDIS_CLI` and
 Linux AMD64 build-image digest. Package jobs use the published Guiyang
 `yuanrong-dev/adx-build` image. The maintenance recipe bootstraps Rust, Protobuf,
 Python and the remaining tools from digest-pinned official Ubuntu 20.04 while
-preserving the focal GNU ABI. The recipe includes Clang/libclang, libibverbs
+preserving the focal GNU ABI. The recipe installs Node.js 22.24.0 and its bundled
+npm 10.9.9 for the adx-run Console frontend. It checks the Linux x64 or ARM64
+archive against its architecture-specific SHA256 and verifies both tool versions.
+For offline staging, place the corresponding `node-v22.24.0-linux-x64.tar.xz` or
+`node-v22.24.0-linux-arm64.tar.xz` in `build/images/source-cache/` before building.
+The recipe includes Clang/libclang, libibverbs
 development files and a SHA256-pinned Linux v6.6 zoned-block UAPI header for AFS
 all-feature compilation. The header is selected through
 `BINDGEN_EXTRA_CLANG_ARGS`; image verification checks its ABI before Rust builds.
@@ -701,7 +706,7 @@ their separately pinned image profiles. Regular package jobs run through
 `.buildkite/run-build-container.sh` and never install build dependencies at job
 time. Set `ADX_BUILD_IMAGE_SYNC_ONLY=1` on the base pipeline to dispatch the
 maintenance job that builds the Ubuntu 20.04 recipe, pushes the immutable image,
-verifies it by digest and records `out/buildkite/build-image/result.json`. A
+verifies it by digest and records `out/buildkite/build-image/result.json`. The maintenance job checks the `org.openjiuwen.adx.dockerfile-sha256` image label against the local Dockerfile before pushing and after pulling back by digest. It writes the verified digest and recipe hash together only after both checks pass. A
 mutable `buildcache` tag may seed BuildKit cache only; product jobs always use
 the recorded digest. Set
 `ADX_BUILD_IMAGE_CONFIG=build/images/build-environment-arm64.json` for ARM image

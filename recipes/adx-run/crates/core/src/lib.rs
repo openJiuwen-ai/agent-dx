@@ -58,6 +58,14 @@ pub fn encode_key_prefix(parts: &[&str]) -> String {
     hex_key(bytes)
 }
 
+/// Match the last component of a JSON tuple, including the closing bracket.
+/// Returns an error if the component cannot be serialized.
+pub fn encode_key_suffix(value: &str) -> serde_json::Result<String> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b']');
+    Ok(hex_key(bytes))
+}
+
 fn hex_key(bytes: Vec<u8>) -> String {
     let mut encoded = String::with_capacity(bytes.len() * 2);
     use std::fmt::Write;

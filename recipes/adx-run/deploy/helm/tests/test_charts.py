@@ -69,6 +69,48 @@ def _by_kind_name(docs):
     return {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
 
 
+class ConsoleChartTests(unittest.TestCase):
+    def render(self, release, *values):
+        return _helm([
+            "template", release, str(ROOT / "recipes/adx-run/console/deploy"),
+            "--set", "image.repository=example.invalid/console,image.tag=v1", *values,
+        ])
+
+    def test_isolated_secrets_and_probes(self):
+        for release in ("first", "second"):
+            result = self.render(release)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deployment = next(d for d in yaml.safe_load_all(result.stdout) if d["kind"] == "Deployment")
+            spec = deployment["spec"]["template"]["spec"]
+            secrets = [v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v]
+            self.assertEqual(secrets, [f"{release}-{part}" for part in ("config", "credentials", "tls")])
+            for container in spec["containers"]:
+                for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
+                    self.assertIn(probe, container)
+            proxy = next(d for d in yaml.safe_load_all(result.stdout) if d["kind"] == "ConfigMap")
+            self.assertIn("$binary_remote_addr", proxy["data"]["nginx.conf"])
+            self.assertIn("limit_req_status 429", proxy["data"]["nginx.conf"])
+            self.assertRegex(spec["containers"][1]["image"], r"@sha256:[a-f0-9]{64}$")
+
+    def test_console_pod_security_options(self):
+        for profile in ({"type": "RuntimeDefault"}, {"type": "Localhost", "localhostProfile": "profiles/app.json"}):
+            options = {"supplementalGroups": [1001, 1002], "seccompProfile": profile}
+            result = self.render("first", "--set-json", "securityContext=" + json.dumps(options))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deployment = next(d for d in yaml.safe_load_all(result.stdout) if d["kind"] == "Deployment")
+            context = deployment["spec"]["template"]["spec"]["securityContext"]
+            for key, value in options.items():
+                self.assertEqual(context[key], value)
+            self.assertTrue(context["runAsNonRoot"])
+
+    def test_schema_rejects_invalid_inputs(self):
+        for value in ("image.tag=bad tag", "securityContext.runAsUser=0", "proxyImage=bad image",
+                      "legacyImage=v1", "image.legacyTag=v1", "securityContext.extra=true",
+                      "securityContext.supplementalGroups[0]=-1", "securityContext.seccompProfile.type=invalid",
+                      "securityContext.seccompProfile.type=Localhost"):
+            self.assertNotEqual(self.render("first", "--set", value).returncode, 0)
+
+
 class AdxRunHelmChartTests(unittest.TestCase):
     def test_session_store_requires_explicit_pool_configuration(self):
         for shared in (False, True):

@@ -32,9 +32,18 @@ AgentBinding scope 包含 tenant、template、template_ref、binding_id。templa
 
 - 独立 `adx:v2:<namespace>:` 命名空间，不访问 Platform 私有键。
 - 单一权威写入端点，不承诺 Redis Cluster 跨 slot 事务。
+- 连接建立和命令响应使用 Repository 配置的超时预算；不使用 Redis 客户端隐含的较短默认值。准入、重连和命令执行仍受同一次操作的外层 deadline 约束。
 - 持久化和故障切换配置决定确认写入的可靠性，Lua 原子性不等于异步复制零丢失。
-- 元数据需要 PING、GET、MGET、SET、EVAL、TYPE、DEL。在线索引需要 ZADD、ZREM、ZSCORE、ZRANGEBYLEX、SADD、SREM、SSCAN。离线工具另需 SCAN、SCARD、ZCARD、SISMEMBER，清理使用 UNLINK。
+- 元数据需要 PING、GET、MGET、SET、EVAL、TYPE、DEL。在线索引需要 ZADD、ZREM、ZSCORE、ZRANGEBYLEX、SADD、SREM、SSCAN。管理目录的范围枚举和索引分页使用后台连接和并发预算。目录还需要 SCAN。离线工具另需 SCARD、ZCARD、SISMEMBER，清理使用 UNLINK。
 - 单事务最多 128 个条件、CAS 最多 32 次，具体上限见 core/limits.rs。
+
+完整引用下的 Binding 分页复用分片索引。每次脚本最多访问 32 个分片，达到页面大小加一条后停止，再通过 MGET 读取记录。稀疏或空引用可能需要检查全部 250 个分片。完整 Binding 标识或精确的模板版本可用 GET 直接读取。
+
+模板、别名、非精确版本列表和跨引用或按实际版本筛选的 Binding 列表仍使用 SCAN。跨引用按完整 Binding ID 查询时，MATCH 同时限定可用前缀和编码后的 ID 后缀。这样只读匹配记录的值，SCAN 仍需遍历键空间。键名去重后先按查询条件和游标选页，模板只取本页各模板的最新版本。普通范围查询仅对本页键执行一次 MGET，空页无需读取正文。按实际版本筛选时需检查候选 Binding 的 current 和 secondary，每批最多读取 100 条，只保留本页记录并统计匹配总数。遇到空值时，单批额外执行一次 EVAL，仅对缺失项在 Redis 内部用 GET 区分并发删除与类型错误。并发删除可能使返回条数少于选页时的统计。
+
+每个 AgentState 最多保留最近一次可分页枚举的键名。携带游标、查询范围相同且在 10 秒内命中时，跳过 SCAN，仍从 Redis 读取本页记录。首屏始终重新枚举。超时、跨副本或其他范围替换后重新枚举。
+
+枚举最多保留 100,000 个不同键，去掉命名空间后的键名合计不超过 32 MiB。超限返回参数错误，请缩小查询范围。SCAN 循环的总时限取 10 秒和 Redis 命令超时的较大值，各命令仍有独立超时，上层调用也受请求截止时间约束。
 
 ```sh
 make -C recipes/adx-run test

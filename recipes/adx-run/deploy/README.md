@@ -170,14 +170,17 @@ curl_args=(--cacert out/helm-quickstart/ca.pem)
 
 ## 构建与打包
 
-`adx-run` 有独立的 Cargo 工作区、Makefile、打包脚本和端到端测试，可单独构建和验证。以下命令从仓库根目录执行。
+`adx-run` 有独立的 Cargo 工作区、Makefile、打包脚本和端到端测试，可单独构建和验证。构建机需要 Rust 工具链、GNU Make 4.2.1+、Node.js 22 和 npm。从仓库根目录执行以下命令。
 
 ```bash
 make -C recipes/adx-run check JOBS=4
-# 在独立输出目录打包发布产物
-CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
+make -C recipes/adx-run release JOBS=4
+(cd recipes/adx-run/out/release && sha256sum -c SHA256SUMS)
 ```
 
+`release` 调用 `recipes/adx-run/build/release.sh`，也可以直接执行该脚本。每次发布都会按锁文件安装前端依赖并用 Vite 重新打包，Rust 编译时将静态资源嵌入 Console。运行时无需 Node.js。
+
+默认发布目录为 `recipes/adx-run/out/release/`，包含 `SHA256SUMS` 和 `bin/` 下的 `adx-activator`、`adx-run-ingress`、`adx`、`adx-agent-console`。用 `CARGO_TARGET_DIR` 指定编译缓存目录，用 `ADX_RUN_RELEASE_OUTPUT` 指定发布目录。发布目录允许上述发布文件以及构建中断留下的 `.stage.XXXXXXXX` 暂存目录。脚本跳过仅含合法发布文件的暂存目录，发现无关文件或符号链接会终止。脚本只替换四个二进制和校验文件。执行 `bash recipes/adx-run/build/ci/verify-release.sh` 核对四条校验记录和文件内容。镜像封装和[部署 Console](../console/CLUSTER-DEPLOYMENT.md)是后续独立步骤。
 
 ## 共享别名部署
 
