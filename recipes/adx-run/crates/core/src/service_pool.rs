@@ -69,6 +69,9 @@ pub struct ScaleControl {
     /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
     pub pending_creates: Vec<String>,
     /// Creation to first routable observation, oldest first per version.
+    /// Absent in records written before startup latency was observed; defaults to
+    /// an empty history so mixed versions interoperate.
+    #[serde(default)]
     pub startup_ms: BTreeMap<String, Vec<u64>>,
     pub demand_sequence: u64,
 }
