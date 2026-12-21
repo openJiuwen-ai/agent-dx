@@ -130,24 +130,32 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
         // waking scheduling or acknowledging any item in this batch. Retain
         // each environment's publication guard through that boundary even if
         // the original RPC was cancelled after enqueueing.
-        let freed_node = completed.iter().find_map(|(_, _, result)| {
-            result
-                .as_ref()
-                .ok()
-                .filter(|rec| !rec.resources_held)
-                .map(|rec| rec.assignment.node_id.clone())
-        });
+        let freed_nodes: BTreeSet<String> = completed
+            .iter()
+            .filter_map(|(_, _, result)| {
+                result
+                    .as_ref()
+                    .ok()
+                    .filter(|rec| !rec.resources_held)
+                    .map(|rec| rec.assignment.node_id.clone())
+            })
+            .collect();
         drop(state);
         drop(retired);
-        if let Some(node_id) = freed_node {
-            owner.publish_elasticity_event(
-                crate::elasticity::ElasticityEventType::CapacityFreed,
-                None,
-                None,
-                None,
-                "",
-                node_id,
-            );
+        if !freed_nodes.is_empty() {
+            for node_id in freed_nodes {
+                let unblocked = owner.sync_relieved_node_pressure(&node_id, true).await;
+                if !unblocked {
+                    owner.publish_elasticity_event(
+                        crate::elasticity::ElasticityEventType::CapacityFreed,
+                        None,
+                        None,
+                        None,
+                        "",
+                        node_id,
+                    );
+                }
+            }
         } else if completed.iter().any(|(_, _, result)| result.is_ok()) {
             owner.changed.notify_waiters();
         }

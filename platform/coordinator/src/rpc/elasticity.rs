@@ -78,6 +78,76 @@ fn spec_pool_id(
     "default".into()
 }
 
+impl Inner {
+    /// Synchronize a cleared `memory_pressure_blocked` state from Redis into in-memory
+    /// `State` and `ShardScheduler`, and optionally emit a `CapacityFreed` SSE event.
+    /// Called after capacity-releasing paths (`CommitEnvironment(!resources_held)`,
+    /// `worker_releases`, `commit_apply`, `park-unbound`) so a previously blocked node
+    /// immediately resumes accepting allocations and `select-and-grant` once
+    /// `total_held < schedulable_capacity`.
+    pub(super) async fn sync_relieved_node_pressure(
+        &self,
+        node_id: &str,
+        emit_capacity_freed: bool,
+    ) -> bool {
+        let (was_blocked, epoch) = {
+            let state = self.state.lock().await;
+            let blocked = state
+                .nodes
+                .get(node_id)
+                .is_some_and(|n| n.memory_pressure_blocked);
+            (blocked, state.session.epoch())
+        };
+        if !was_blocked {
+            return false;
+        }
+        let cleared = match self
+            .session
+            .clear_node_memory_pressure_if_relieved(node_id)
+            .await
+        {
+            Ok(Some(node)) => Some(node),
+            Ok(None) => self
+                .session
+                .get_node(node_id)
+                .await
+                .ok()
+                .filter(|node| !node.memory_pressure_blocked),
+            Err(_) => None,
+        };
+        let Some(node) = cleared else {
+            return false;
+        };
+        let pool_id = node_pool_id(&node);
+        let mut live_seq = None;
+        {
+            let mut state = self.state.lock().await;
+            if !state.needs_recovery && state.session.epoch() == epoch {
+                let mut sched_node = node.node.clone();
+                sched_node.available &= !node.scheduling_paused
+                    && !node.memory_pressure_blocked
+                    && node.process_maintenance.is_none();
+                let _ = state.scheduler.register(sched_node);
+                state.nodes.insert(node.node.id.clone(), node.clone());
+                state.observe_metric_node(&node.node.id);
+                state.live_seq = state.live_seq.saturating_add(1);
+                live_seq = Some(state.live_seq);
+            }
+        }
+        if emit_capacity_freed {
+            self.publish_elasticity_event(
+                ElasticityEventType::CapacityFreed,
+                None,
+                None,
+                live_seq,
+                pool_id,
+                node_id.to_owned(),
+            );
+        }
+        true
+    }
+}
+
 struct FrozenNodeAdmission {
     admission: ElasticityNodeAdmission,
     session_id: Option<String>,
@@ -288,14 +358,38 @@ impl CoordinatorRpc {
             .and_then(|d| d.pool_id.clone())
             .unwrap_or_else(|| req.pool_id.clone());
         let mut live_seq = None;
+        let mut needs_pressure_sync = false;
         {
             let mut state = self.0.state.lock().await;
             if !state.needs_recovery && state.session.epoch() == epoch {
                 let _ = state.scheduler.retire_claim(env_id);
+                if let Some(updated_node) = outcome.updated_node {
+                    let mut sched_node = updated_node.node.clone();
+                    sched_node.available &= !updated_node.scheduling_paused
+                        && !updated_node.memory_pressure_blocked
+                        && updated_node.process_maintenance.is_none();
+                    let _ = state.scheduler.register(sched_node);
+                    state
+                        .nodes
+                        .insert(updated_node.node.id.clone(), updated_node.clone());
+                    state.observe_metric_node(&updated_node.node.id);
+                } else if state
+                    .nodes
+                    .get(&req.source_node_id)
+                    .is_some_and(|n| n.memory_pressure_blocked)
+                {
+                    needs_pressure_sync = true;
+                }
                 state.remember_environment(outcome.environment);
                 state.live_seq = state.live_seq.saturating_add(1);
                 live_seq = Some(state.live_seq);
             }
+        }
+        if needs_pressure_sync {
+            let _ = self
+                .0
+                .sync_relieved_node_pressure(&req.source_node_id, false)
+                .await;
         }
         self.0.publish_elasticity_event(
             ElasticityEventType::CapacityFreed,
@@ -490,8 +584,15 @@ impl CoordinatorRpc {
             || outcome.node_pressure_changed
             || outcome.response.action != MemoryAction::None
         {
+            let event_type = if outcome.node_pressure_changed
+                && !outcome.node.memory_pressure_blocked
+            {
+                ElasticityEventType::CapacityFreed
+            } else {
+                ElasticityEventType::StateChanged
+            };
             self.0.publish_elasticity_event(
-                ElasticityEventType::StateChanged,
+                event_type,
                 Some(outcome.response.durable_revision),
                 None,
                 live_seq,
@@ -541,7 +642,9 @@ impl CoordinatorRpc {
                 live_seq = Some(state.live_seq);
             }
         }
-        let event_type = if outcome.freed_bytes > 0 {
+        let event_type = if outcome.freed_bytes > 0
+            || (outcome.node_pressure_changed && !outcome.node.memory_pressure_blocked)
+        {
             ElasticityEventType::CapacityFreed
         } else {
             ElasticityEventType::StateChanged

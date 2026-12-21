@@ -27,7 +27,11 @@ use adx_core::{
     Assignment, CheckpointArtifact, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error,
     Resources, RestorePoint, Runtime,
 };
-use adx_protocol::auth::{Peers, Principal};
+use adx_protocol::{
+    auth::{Peers, Principal},
+    control as pb,
+    control::coordinator_service_server::CoordinatorService,
+};
 use adx_transport::rpc::RpcClient;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -1748,4 +1752,832 @@ async fn snapshot_pool_environments_and_exact_64hex_digest_contract() {
         .unwrap()
         .iter()
         .any(|m| m["op_id"] == "op-w2-hex"));
+}
+
+fn node_grpc_request<T>(node_id: &str, payload: T) -> tonic::Request<T> {
+    let mut req = tonic::Request::new(payload);
+    req.metadata_mut()
+        .insert("adx-component", "node".parse().unwrap());
+    req.metadata_mut().insert_bin(
+        "adx-node-id-bin",
+        tonic::metadata::MetadataValue::from_bytes(node_id.as_bytes()),
+    );
+    req
+}
+
+async fn open_sse_stream(
+    addr: SocketAddr,
+    cluster: &str,
+) -> (
+    hyper::body::Incoming,
+    tokio::task::JoinHandle<()>,
+) {
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = HttpRequest::builder()
+        .method(Method::GET)
+        .uri(format!("/v2/elasticity/events?cluster={cluster}"))
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_text = std::str::from_utf8(first.data_ref().unwrap()).unwrap();
+    assert!(first_text.contains(": connected"), "unexpected prelude: {first_text}");
+    (body, conn_task)
+}
+
+async fn next_sse_event(body: &mut hyper::body::Incoming) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .expect("timed out waiting for SSE event")
+        .unwrap()
+        .unwrap();
+    let text = std::str::from_utf8(frame.data_ref().unwrap()).unwrap();
+    let data_line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .unwrap_or_else(|| panic!("missing SSE data line in: {text}"));
+    serde_json::from_str(data_line).unwrap()
+}
+
+/// Test 10 (Deadlock Fix a): Node hits `memory_pressure_blocked = true` via `POST /memory`,
+/// then releases memory via `park-unbound` (both real two-phase unbind and direct isolated
+/// `park-unbound` on a pressure-blocked node) -> auto-unblocks `memory_pressure_blocked = false`,
+/// restores `accepting_allocations = true` & `ShardScheduler` admission, emits `capacity_freed`,
+/// and immediately accepts `select-and-grant`!
+#[tokio::test]
+async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_admission() {
+    let redis = common::Redis::new().await;
+    let store = redis.store().await;
+    let session = store
+        .begin(1)
+        .await
+        .unwrap()
+        .with_emergency_headroom_bps(DEFAULT_EMERGENCY_HEADROOM_BPS);
+
+    // 1000 MiB physical -> 15% headroom = 150 MiB, net schedulable = 850 MiB.
+    register_active_node(
+        &session,
+        "node-park-unblock",
+        "pool-unblock",
+        "91919191-1111-1111-1111-111111111111",
+        "sess-park-unblock",
+        8000,
+        1000,
+    )
+    .await;
+    register_active_node(
+        &session,
+        "node-donor",
+        "pool-unblock",
+        "92929292-2222-2222-2222-222222222222",
+        "sess-donor",
+        8000,
+        1000,
+    )
+    .await;
+
+    // Seed:
+    // - env-filler (786 MiB) RUNNING on node-park-unblock
+    // - env-elastic (birth 64 MiB -> grow 128 MiB, ceiling 256 MiB) RUNNING on node-park-unblock
+    // - env-waiter (64 MiB) parked unbound from node-donor, waiting to wake on node-park-unblock
+    let filler_spec = make_spec("env-filler", "tenant-a", 1000, 786);
+    let filler_assign = seed_running_env_spec(&session, filler_spec, "node-park-unblock").await;
+
+    let elastic_spec =
+        make_spec("env-elastic", "tenant-a", 1000, 256).with_elastic_memory(64 * MIB, 32 * MIB);
+    seed_running_env_spec(&session, elastic_spec, "node-park-unblock").await;
+
+    let waiter_spec = make_spec("env-waiter", "tenant-a", 500, 64);
+    seed_paused_shared_env_spec(&session, waiter_spec, "node-donor").await;
+
+    let rpc = CoordinatorRpc::new(
+        session.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap()
+    .with_emergency_headroom_bps(DEFAULT_EMERGENCY_HEADROOM_BPS)
+    .await;
+
+    // Park env-waiter unbound so it wants early resume on node-park-unblock.
+    rpc.park_environment_unbound(
+        "env-waiter",
+        ParkUnboundRequest {
+            pool_id: "pool-unblock".into(),
+            source_node_id: "node-donor".into(),
+            source_node_session: "sess-donor".into(),
+            storage_alias: "shared-jfs".into(),
+            checkpoint_digest: "deadbeef".into(),
+            manifest: "/shared/env-waiter/manifest.json".into(),
+            park_reason: ParkReason::BootGap,
+            active_obligation: true,
+            epoch: session.epoch(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Register a fresh heartbeat on node-park-unblock so live admission is healthy before pressure.
+    let mut reg_req = pb::RegisterNodeRequest {
+        node_id: "node-park-unblock".into(),
+        session_id: "sess-park-unblock".into(),
+        heartbeat_sequence: 1,
+        accepting_allocations: true,
+        node_address: "127.0.0.1:19101".into(),
+        proxy_address: "127.0.0.1:19102".into(),
+        capacity: Some(pb::Resources {
+            cpu_millis: 8000,
+            memory_bytes: 1000 * MIB,
+            disk_bytes: 0,
+        }),
+        runtime_classes: vec!["runsc".into()],
+        checkpoint_scopes: vec!["scope-1".into()],
+        labels: shared_labels("pool-unblock", "91919191-1111-1111-1111-111111111111")
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    CoordinatorService::register_node(
+        &rpc,
+        node_grpc_request("node-park-unblock", reg_req.clone()),
+    )
+    .await
+    .unwrap();
+
+    let addr = spawn_http(rpc.clone()).await;
+    let t0 = now_unix_secs();
+
+    // 1) Burst env-elastic 64 -> 128 MiB (786 + 128 = 914 <= 1000 physical), confirm 128 MiB.
+    let (s_g, b_g) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-elastic/memory",
+        Some(json!({
+            "node_id": "node-park-unblock",
+            "node_session": "sess-park-unblock",
+            "usage_bytes": 50 * MIB,
+            "memory_limit_bytes": 64 * MIB,
+            "memory_high_bytes": (64 * MIB * 850) / 1000,
+            "high_event_triggered": false,
+            "oom_events": 0,
+            "observed_at_unix_seconds": t0,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s_g, 200, "grow failed: {b_g}");
+    let (s_c, _) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-elastic/memory/confirm",
+        Some(json!({
+            "node_id": "node-park-unblock",
+            "node_session": "sess-park-unblock",
+            "confirmed_limit_bytes": 128 * MIB,
+            "confirmed_high_bytes": (128 * MIB * 850) / 1000,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s_c, 200);
+
+    // 2) Spike env-elastic 128 -> 256 (786 + 256 = 1042 > 1000) -> triggers memory_pressure_blocked=true!
+    let (s_pp, b_pp) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-elastic/memory",
+        Some(json!({
+            "node_id": "node-park-unblock",
+            "node_session": "sess-park-unblock",
+            "usage_bytes": 100 * MIB,
+            "memory_limit_bytes": 128 * MIB,
+            "memory_high_bytes": (128 * MIB * 850) / 1000,
+            "high_event_triggered": true,
+            "oom_events": 0,
+            "observed_at_unix_seconds": t0 + 1,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s_pp, 200, "pressure report failed: {b_pp}");
+    assert_eq!(b_pp["action"], "pressure_park_needed");
+    assert_eq!(b_pp["node_accepting_allocations"], false);
+
+    // A heartbeat while blocked flips node.available=false; ensure unblock restores it cleanly too.
+    reg_req.heartbeat_sequence = 2;
+    CoordinatorService::register_node(
+        &rpc,
+        node_grpc_request("node-park-unblock", reg_req.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Verify snapshot shows blocked and select-and-grant returns 409 no_capacity (excluding node-donor).
+    let snap_blocked = rpc.elasticity_snapshot(Some("c1")).await.unwrap();
+    let n_blocked = snap_blocked
+        .pools
+        .iter()
+        .flat_map(|p| p.nodes.iter())
+        .find(|n| n.id == "node-park-unblock")
+        .unwrap();
+    assert!(!n_blocked.admission.accepting_allocations);
+    assert!(n_blocked
+        .admission
+        .admission_blockers
+        .iter()
+        .any(|b| b == "memory_pressure"));
+
+    let (s_409, b_409) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/migrations/op-waiter-blocked/select-and-grant",
+        Some(json!({
+            "environment_id": "env-waiter",
+            "pool_id": "pool-unblock",
+            "preferred_nodes": ["node-park-unblock"],
+            "excluded_nodes": ["node-donor"],
+            "attempt": 1,
+            "ttl_seconds": 180,
+            "epoch": session.epoch(),
+            "bridge_parking": true,
+            "restore_peak": {"cpu_milli": 0, "memory_bytes": 16 * MIB}
+        })),
+    )
+    .await;
+    assert_eq!(s_409, 409, "must block select-and-grant while pressure-blocked: {b_409}");
+    assert_eq!(b_409["code"], "no_capacity");
+
+    // 3) Open SSE stream, then pause env-filler and call `park-unbound` (NO /memory/confirm!).
+    let (mut sse_body, _conn) = open_sse_stream(addr, "c1").await;
+    let stored_filler = session.get("env-filler").await.unwrap();
+    let filler_rt = adx_core::runtime_id("env-filler", filler_assign.generation);
+    let mut pause_spec = stored_filler.spec;
+    let profile = recovery_profile::qualify(&mut pause_spec);
+    let pause_rec = EnvironmentRecord {
+        observation: None,
+        execution_artifacts: vec![],
+        snapshot_source: None,
+        failure: None,
+        restart_attempts: 0,
+        restart_pending: false,
+        runtime: Runtime {
+            id: filler_rt.clone(),
+            ip: None,
+        },
+        spec: pause_spec,
+        assignment: filler_assign.clone(),
+        state: EnvironmentState::Paused,
+        revision: 2,
+        resources_held: false,
+        checkpoint: Some(RestorePoint {
+            id: "cp-env-filler".into(),
+            source_runtime_id: filler_rt,
+            origin: None,
+            artifact: CheckpointArtifact {
+                storage: "shared-jfs".into(),
+                scope: "scope-1".into(),
+                location: "/shared/env-filler/manifest.json".into(),
+                size_bytes: 65_536,
+            },
+            expires_at_unix_seconds: Some(now_unix_secs() + 3600),
+            recovery_profile: profile,
+        }),
+        last_operation: None,
+    };
+    CoordinatorService::commit_environment(
+        &rpc,
+        node_grpc_request(
+            "node-park-unblock",
+            pb::CommitEnvironmentRequest {
+                record: Some(pause_rec.try_into().unwrap()),
+                node_session_id: "sess-park-unblock".into(),
+                stopped_runtime_ids: vec![],
+                cleanup_artifacts: vec![],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+
+    let (s_park, b_park) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-filler/park-unbound",
+        Some(json!({
+            "pool_id": "pool-unblock",
+            "source_node_id": "node-park-unblock",
+            "source_node_session": "sess-park-unblock",
+            "storage_alias": "shared-jfs",
+            "checkpoint_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "manifest": "/shared/env-filler/manifest.json",
+            "park_reason": "pressure",
+            "active_obligation": true,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s_park, 200, "park-unbound failed: {b_park}");
+
+    let ev = next_sse_event(&mut sse_body).await;
+    assert_eq!(ev["event_type"], "capacity_freed");
+    assert_eq!(ev["node_id"], "node-park-unblock");
+
+    // 4) Node MUST now be unblocked (total_held = 128 MiB < 850 MiB schedulable) and immediately
+    //    accept `select-and-grant` for `env-waiter`!
+    let snap_after = rpc.elasticity_snapshot(Some("c1")).await.unwrap();
+    let n_after = snap_after
+        .pools
+        .iter()
+        .flat_map(|p| p.nodes.iter())
+        .find(|n| n.id == "node-park-unblock")
+        .unwrap();
+    assert!(
+        n_after.admission.accepting_allocations,
+        "node must unblock after park-unbound: {:?}",
+        n_after.admission
+    );
+    assert!(n_after.admission.admission_blockers.is_empty());
+
+    let (s_ok, b_ok) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/migrations/op-waiter-unblocked/select-and-grant",
+        Some(json!({
+            "environment_id": "env-waiter",
+            "pool_id": "pool-unblock",
+            "preferred_nodes": ["node-park-unblock"],
+            "excluded_nodes": ["node-donor"],
+            "attempt": 1,
+            "ttl_seconds": 180,
+            "epoch": session.epoch(),
+            "bridge_parking": true,
+            "restore_peak": {"cpu_milli": 0, "memory_bytes": 16 * MIB}
+        })),
+    )
+    .await;
+    assert_eq!(s_ok, 200, "select-and-grant must immediately succeed after unblock: {b_ok}");
+    assert_eq!(b_ok["grant"]["target_identity"]["node_id"], "node-park-unblock");
+
+    // 5) Isolated park-unbound verification: trigger pressure block on `node-donor` where `env-donor-paused`
+    //    is already PAUSED (resources_held=false) and after `env-donor-big` is freed, if `memory_pressure_blocked`
+    //    were still true on `node-donor`, calling ONLY `park-unbound` clears it atomically!
+    let donor_paused_spec = make_spec("env-donor-paused", "tenant-a", 500, 64);
+    seed_paused_shared_env_spec(&session, donor_paused_spec, "node-donor").await;
+    // Simulate a pressure-blocked node in Redis while total_held (0) < schedulable (850 MiB).
+    let raw_node_key = "node:node-donor";
+    let mut donor_node = session
+        .snapshot()
+        .await
+        .unwrap()
+        .nodes
+        .remove("node-donor")
+        .unwrap();
+    donor_node.memory_pressure_blocked = true;
+    donor_node.node.available = false;
+    let donor_json = serde_json::to_string(&donor_node).unwrap();
+    let client = redis::Client::open(redis.url.as_str()).unwrap();
+    let mut con = client.get_multiplexed_async_connection().await.unwrap();
+    let _: () = redis::cmd("HSET")
+        .arg("adx:{test}:control:v1")
+        .arg(raw_node_key)
+        .arg(donor_json)
+        .query_async(&mut con)
+        .await
+        .unwrap();
+
+    let outcome = session
+        .park_environment_unbound(
+            "env-donor-paused",
+            &ParkUnboundRequest {
+                pool_id: "pool-unblock".into(),
+                source_node_id: "node-donor".into(),
+                source_node_session: "sess-donor".into(),
+                storage_alias: "shared-jfs".into(),
+                checkpoint_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .into(),
+                manifest: "/shared/env-donor-paused/manifest.json".into(),
+                park_reason: ParkReason::Pressure,
+                active_obligation: true,
+                epoch: session.epoch(),
+            },
+            now_unix_secs(),
+        )
+        .await
+        .unwrap();
+    let unblocked = outcome
+        .updated_node
+        .expect("park_environment_unbound must atomically clear memory_pressure_blocked");
+    assert!(!unblocked.memory_pressure_blocked);
+    assert!(unblocked.node.available);
+}
+
+/// Test 11 (Deadlock Fix b): Node hits `memory_pressure_blocked = true`, then ONLY
+/// `CommitEnvironment(DELETED, resources_held=false)` frees memory (covering BOTH the
+/// `worker_releases` fast path AND the `commit_apply` path) -> auto-unblocks without
+/// `/memory/confirm`, emits `capacity_freed`, and immediately allows `select-and-grant`!
+#[tokio::test]
+async fn memory_pressure_blocked_auto_unblocks_via_commit_environment_deleted() {
+    let redis = common::Redis::new().await;
+    let store = redis.store().await;
+    let session = store
+        .begin(1)
+        .await
+        .unwrap()
+        .with_emergency_headroom_bps(DEFAULT_EMERGENCY_HEADROOM_BPS);
+
+    register_active_node(
+        &session,
+        "node-del-unblock",
+        "pool-del",
+        "93939393-1111-1111-1111-111111111111",
+        "sess-del-unblock",
+        8000,
+        1000,
+    )
+    .await;
+    register_active_node(
+        &session,
+        "node-del-donor",
+        "pool-del",
+        "94949494-2222-2222-2222-222222222222",
+        "sess-del-donor",
+        8000,
+        1000,
+    )
+    .await;
+
+    let filler1_spec = make_spec("env-del-fast", "tenant-a", 1000, 786);
+    let filler1_assign = seed_running_env_spec(&session, filler1_spec, "node-del-unblock").await;
+
+    let elastic_spec =
+        make_spec("env-del-elastic", "tenant-a", 1000, 256).with_elastic_memory(64 * MIB, 32 * MIB);
+    seed_running_env_spec(&session, elastic_spec, "node-del-unblock").await;
+
+    let waiter_spec = make_spec("env-del-waiter", "tenant-a", 500, 64);
+    seed_paused_shared_env_spec(&session, waiter_spec, "node-del-donor").await;
+
+    let rpc = CoordinatorRpc::new(
+        session.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap()
+    .with_emergency_headroom_bps(DEFAULT_EMERGENCY_HEADROOM_BPS)
+    .await;
+
+    rpc.park_environment_unbound(
+        "env-del-waiter",
+        ParkUnboundRequest {
+            pool_id: "pool-del".into(),
+            source_node_id: "node-del-donor".into(),
+            source_node_session: "sess-del-donor".into(),
+            storage_alias: "shared-jfs".into(),
+            checkpoint_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .into(),
+            manifest: "/shared/env-del-waiter/manifest.json".into(),
+            park_reason: ParkReason::BootGap,
+            active_obligation: true,
+            epoch: session.epoch(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Live heartbeat registration so CoordinatorService::commit_environment accepts the node session.
+    CoordinatorService::register_node(
+        &rpc,
+        node_grpc_request(
+            "node-del-unblock",
+            pb::RegisterNodeRequest {
+                node_id: "node-del-unblock".into(),
+                session_id: "sess-del-unblock".into(),
+                heartbeat_sequence: 1,
+                accepting_allocations: true,
+                node_address: "127.0.0.1:19201".into(),
+                proxy_address: "127.0.0.1:19202".into(),
+                capacity: Some(pb::Resources {
+                    cpu_millis: 8000,
+                    memory_bytes: 1000 * MIB,
+                    disk_bytes: 0,
+                }),
+                runtime_classes: vec!["runsc".into()],
+                checkpoint_scopes: vec!["scope-1".into()],
+                labels: shared_labels("pool-del", "93939393-1111-1111-1111-111111111111")
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+
+    let addr = spawn_http(rpc.clone()).await;
+    let t0 = now_unix_secs();
+
+    // Grow env-del-elastic 64 -> 128 MiB, confirm, then spike to trigger `memory_pressure_blocked = true`.
+    let (s1, _) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-del-elastic/memory",
+        Some(json!({
+            "node_id": "node-del-unblock",
+            "node_session": "sess-del-unblock",
+            "usage_bytes": 50 * MIB,
+            "memory_limit_bytes": 64 * MIB,
+            "memory_high_bytes": (64 * MIB * 850) / 1000,
+            "high_event_triggered": false,
+            "oom_events": 0,
+            "observed_at_unix_seconds": t0,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s1, 200);
+    let (s2, _) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-del-elastic/memory/confirm",
+        Some(json!({
+            "node_id": "node-del-unblock",
+            "node_session": "sess-del-unblock",
+            "confirmed_limit_bytes": 128 * MIB,
+            "confirmed_high_bytes": (128 * MIB * 850) / 1000,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s2, 200);
+    let (s3, b3) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-del-elastic/memory",
+        Some(json!({
+            "node_id": "node-del-unblock",
+            "node_session": "sess-del-unblock",
+            "usage_bytes": 100 * MIB,
+            "memory_limit_bytes": 128 * MIB,
+            "memory_high_bytes": (128 * MIB * 850) / 1000,
+            "high_event_triggered": true,
+            "oom_events": 0,
+            "observed_at_unix_seconds": t0 + 1,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s3, 200);
+    assert_eq!(b3["action"], "pressure_park_needed");
+    assert_eq!(b3["node_accepting_allocations"], false);
+
+    // Confirm select-and-grant is blocked while node is under memory_pressure_blocked.
+    let (s_409, _) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/migrations/op-del-blocked/select-and-grant",
+        Some(json!({
+            "environment_id": "env-del-waiter",
+            "pool_id": "pool-del",
+            "preferred_nodes": ["node-del-unblock"],
+            "excluded_nodes": ["node-del-donor"],
+            "attempt": 1,
+            "ttl_seconds": 180,
+            "epoch": session.epoch(),
+            "bridge_parking": true,
+            "restore_peak": {"cpu_milli": 0, "memory_bytes": 16 * MIB}
+        })),
+    )
+    .await;
+    assert_eq!(s_409, 409);
+
+    // Open SSE and commit ONLY `CommitEnvironment(DELETED, resources_held=false)` on `env-del-fast`
+    // (exercises real `worker_releases` fast path + `Session::commit_releasing_with_cleanup_state`).
+    let (mut sse_body, _conn) = open_sse_stream(addr, "c1").await;
+    let filler1_stored = session.get("env-del-fast").await.unwrap();
+    let del_rec = EnvironmentRecord {
+        observation: None,
+        execution_artifacts: vec![],
+        snapshot_source: None,
+        failure: None,
+        restart_attempts: 0,
+        restart_pending: false,
+        runtime: Runtime {
+            id: adx_core::runtime_id("env-del-fast", filler1_assign.generation),
+            ip: None,
+        },
+        spec: filler1_stored.spec,
+        assignment: filler1_assign,
+        state: EnvironmentState::Deleted,
+        revision: 2,
+        resources_held: false,
+        checkpoint: None,
+        last_operation: None,
+    };
+    CoordinatorService::commit_environment(
+        &rpc,
+        node_grpc_request(
+            "node-del-unblock",
+            pb::CommitEnvironmentRequest {
+                record: Some(del_rec.try_into().unwrap()),
+                node_session_id: "sess-del-unblock".into(),
+                stopped_runtime_ids: vec![],
+                cleanup_artifacts: vec![],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+
+    // SSE must emit `capacity_freed`, snapshot must show `accepting_allocations == true`,
+    // and `select-and-grant` must immediately succeed!
+    let ev = next_sse_event(&mut sse_body).await;
+    assert_eq!(ev["event_type"], "capacity_freed");
+    assert_eq!(ev["node_id"], "node-del-unblock");
+
+    let snap_after = rpc.elasticity_snapshot(Some("c1")).await.unwrap();
+    let n_after = snap_after
+        .pools
+        .iter()
+        .flat_map(|p| p.nodes.iter())
+        .find(|n| n.id == "node-del-unblock")
+        .unwrap();
+    assert!(
+        n_after.admission.accepting_allocations,
+        "node must auto-unblock after CommitEnvironment(DELETED): {:?}",
+        n_after.admission
+    );
+    assert!(n_after.admission.admission_blockers.is_empty());
+
+    let (s_ok, b_ok) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/migrations/op-del-unblocked/select-and-grant",
+        Some(json!({
+            "environment_id": "env-del-waiter",
+            "pool_id": "pool-del",
+            "preferred_nodes": ["node-del-unblock"],
+            "excluded_nodes": ["node-del-donor"],
+            "attempt": 1,
+            "ttl_seconds": 180,
+            "epoch": session.epoch(),
+            "bridge_parking": true,
+            "restore_peak": {"cpu_milli": 0, "memory_bytes": 16 * MIB}
+        })),
+    )
+    .await;
+    assert_eq!(s_ok, 200, "select-and-grant must immediately succeed: {b_ok}");
+    assert_eq!(b_ok["grant"]["target_identity"]["node_id"], "node-del-unblock");
+}
+
+/// Test 12 (Deadlock Fix c + Custom Policy): `report_environment_memory` auto-clears
+/// `memory_pressure_blocked` when node memory is relieved below `schedulable_capacity`,
+/// and custom `MemoryControlPolicy` (`low_usage_seconds=3`, `low_usage_samples=2`)
+/// shrinks within a single short wait window!
+#[tokio::test]
+async fn report_memory_auto_unblocks_and_custom_policy_window_takes_effect() {
+    let redis = common::Redis::new().await;
+    let store = redis.store().await;
+    let session = store
+        .begin(1)
+        .await
+        .unwrap()
+        .with_emergency_headroom_bps(DEFAULT_EMERGENCY_HEADROOM_BPS);
+
+    register_active_node(
+        &session,
+        "node-rep-unblock",
+        "pool-rep",
+        "95959595-1111-1111-1111-111111111111",
+        "sess-rep-unblock",
+        8000,
+        1000,
+    )
+    .await;
+
+    let elastic_spec =
+        make_spec("env-rep-elastic", "tenant-a", 1000, 256).with_elastic_memory(128 * MIB, 32 * MIB);
+    seed_running_env_spec(&session, elastic_spec, "node-rep-unblock").await;
+
+    // Simulate node stuck in `memory_pressure_blocked = true` while actual held memory is 128 MiB < 850 MiB.
+    let mut node = session
+        .snapshot()
+        .await
+        .unwrap()
+        .nodes
+        .remove("node-rep-unblock")
+        .unwrap();
+    node.memory_pressure_blocked = true;
+    node.node.available = false;
+    let client = redis::Client::open(redis.url.as_str()).unwrap();
+    let mut con = client.get_multiplexed_async_connection().await.unwrap();
+    let _: () = redis::cmd("HSET")
+        .arg("adx:{test}:control:v1")
+        .arg("node:node-rep-unblock")
+        .arg(serde_json::to_string(&node).unwrap())
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    // Begin a fresh session so in-memory catalog & RPC State observe `memory_pressure_blocked = true`.
+    let session = store
+        .begin(1)
+        .await
+        .unwrap()
+        .with_emergency_headroom_bps(DEFAULT_EMERGENCY_HEADROOM_BPS);
+
+    // Configure custom short shrink window (3s / 2 samples) matching Agent 4-10s wait windows.
+    let custom_policy = MemoryControlPolicy {
+        low_usage_seconds: 3,
+        low_usage_samples: 2,
+        ..Default::default()
+    };
+    custom_policy.validate().unwrap();
+    let rpc = CoordinatorRpc::new(
+        session.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap()
+    .with_emergency_headroom_bps(DEFAULT_EMERGENCY_HEADROOM_BPS)
+    .await
+    .with_memory_control_policy(custom_policy);
+    let addr = spawn_http(rpc.clone()).await;
+
+    let (mut sse_body, _conn) = open_sse_stream(addr, "c1").await;
+    let t0 = now_unix_secs();
+
+    // First low-usage report (sample 1/2 at t0): MUST immediately clear memory_pressure_blocked
+    // because total_held (128 MiB) < schedulable (850 MiB), and emit `capacity_freed`!
+    let (s1, b1) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-rep-elastic/memory",
+        Some(json!({
+            "node_id": "node-rep-unblock",
+            "node_session": "sess-rep-unblock",
+            "usage_bytes": 20 * MIB,
+            "memory_limit_bytes": 128 * MIB,
+            "memory_high_bytes": (128 * MIB * 850) / 1000,
+            "high_event_triggered": false,
+            "oom_events": 0,
+            "observed_at_unix_seconds": t0,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s1, 200, "first report failed: {b1}");
+    assert_eq!(b1["action"], "none");
+    assert_eq!(
+        b1["node_accepting_allocations"], true,
+        "report_environment_memory must auto-clear memory_pressure_blocked when relieved"
+    );
+
+    let ev = next_sse_event(&mut sse_body).await;
+    assert_eq!(ev["event_type"], "capacity_freed");
+    assert_eq!(ev["node_id"], "node-rep-unblock");
+
+    // Second low-usage report at t0 + 3s (sample 2/2): custom policy (3s / 2 samples) MUST trigger shrink!
+    // (Default policy 10s / 5 samples would still return "none".)
+    let (s2, b2) = http_call(
+        addr,
+        Method::POST,
+        "/v2/elasticity/environments/env-rep-elastic/memory",
+        Some(json!({
+            "node_id": "node-rep-unblock",
+            "node_session": "sess-rep-unblock",
+            "usage_bytes": 20 * MIB,
+            "memory_limit_bytes": 128 * MIB,
+            "memory_high_bytes": (128 * MIB * 850) / 1000,
+            "high_event_triggered": false,
+            "oom_events": 0,
+            "observed_at_unix_seconds": t0 + 3,
+            "epoch": session.epoch()
+        })),
+    )
+    .await;
+    assert_eq!(s2, 200, "second report failed: {b2}");
+    assert_eq!(b2["action"], "shrink", "custom 3s/2-sample policy must shrink: {b2}");
+    assert_eq!(b2["target_limit_bytes"], 40 * MIB);
+    assert_eq!(b2["booked_bytes"], 128 * MIB, "pessimistic conservation until confirm");
 }

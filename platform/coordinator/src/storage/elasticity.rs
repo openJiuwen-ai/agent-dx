@@ -78,6 +78,7 @@ pub struct ParkUnboundOutcome {
     pub response: ParkUnboundResponse,
     pub environment: StoredEnvironment,
     pub newly_parked: bool,
+    pub updated_node: Option<StoredNode>,
 }
 
 /// Result of an atomic `select-and-grant` CAS.
@@ -991,10 +992,21 @@ impl Session {
                     && existing.park_reason == Some(req.park_reason)
                     && existing.active_obligation == req.active_obligation
                 {
-                    let occ_seq = raw
-                        .get(&occ_field)
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0);
+                    let updated_node = self
+                        .clear_node_memory_pressure_if_relieved_fast(&req.source_node_id)
+                        .await?;
+                    let occ_seq = if updated_node.is_some() {
+                        self.node_occupancy_seq(&req.source_node_id).await?
+                    } else {
+                        raw.get(&occ_field)
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .unwrap_or(0)
+                    };
+                    let durable_revision = if updated_node.is_some() {
+                        header.revision.saturating_add(1)
+                    } else {
+                        header.revision
+                    };
                     let demand = stored.logical_demand_resources();
                     let bridge_debt_added =
                         if req.park_reason == ParkReason::BootGap && req.active_obligation {
@@ -1011,12 +1023,13 @@ impl Session {
                             environment_id: env_id.to_owned(),
                             park_reason: req.park_reason,
                             occupancy_seq: occ_seq,
-                            durable_revision: header.revision,
+                            durable_revision,
                             generation_floor: existing.generation_floor,
                             bridge_debt_added,
                         },
                         environment: stored,
                         newly_parked: false,
+                        updated_node,
                     });
                 }
                 return Err(Error::Conflict);
@@ -1152,8 +1165,13 @@ impl Session {
             ))
             .await?;
             if applied {
+                let updated_node = self
+                    .clear_node_memory_pressure_if_relieved(&req.source_node_id)
+                    .await?;
                 let occ_seq = self.node_occupancy_seq(&req.source_node_id).await?;
-                let next_rev = header.revision.saturating_add(1);
+                let next_rev = header
+                    .revision
+                    .saturating_add(if updated_node.is_some() { 2 } else { 1 });
                 let demand = stored.logical_demand_resources();
                 let bridge_debt_added =
                     if req.park_reason == ParkReason::BootGap && req.active_obligation {
@@ -1176,6 +1194,7 @@ impl Session {
                     },
                     environment: stored,
                     newly_parked: true,
+                    updated_node,
                 });
             }
         }

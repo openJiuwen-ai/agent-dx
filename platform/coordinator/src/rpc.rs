@@ -2473,7 +2473,25 @@ impl CoordinatorRpc {
                 state.lifecycle.deadlines.remove(&record.spec.id);
                 state.scheduling_deadlines.remove(&record.spec.id);
             }
-            self.0.changed.notify_waiters();
+            drop(state);
+            if !record.resources_held {
+                let unblocked = self
+                    .0
+                    .sync_relieved_node_pressure(&record.assignment.node_id, true)
+                    .await;
+                if !unblocked {
+                    self.0.publish_elasticity_event(
+                        crate::elasticity::ElasticityEventType::CapacityFreed,
+                        None,
+                        None,
+                        None,
+                        "",
+                        record.assignment.node_id.clone(),
+                    );
+                }
+            } else {
+                self.0.changed.notify_waiters();
+            }
             return Ok(record);
         } else {
             // A rejected preflight cannot have retired anything.
@@ -2550,6 +2568,20 @@ impl CoordinatorRpc {
                 .retire(accepted.assignment.clone(), publication)
                 .await?;
             if applied {
+                let unblocked = self
+                    .0
+                    .sync_relieved_node_pressure(&accepted.assignment.node_id, true)
+                    .await;
+                if !unblocked {
+                    self.0.publish_elasticity_event(
+                        crate::elasticity::ElasticityEventType::CapacityFreed,
+                        None,
+                        None,
+                        None,
+                        "",
+                        accepted.assignment.node_id.clone(),
+                    );
+                }
                 return Ok(accepted);
             }
             guard

@@ -1913,7 +1913,11 @@ impl Session {
         node.upgrade_pause = current.upgrade_pause.clone();
         node.process_maintenance = current.process_maintenance.clone();
         node.scheduling_paused = current.scheduling_paused;
-        node.node.available &= !node.scheduling_paused && node.process_maintenance.is_none();
+        node.memory_pressure_blocked = current.memory_pressure_blocked;
+        node.emergency_headroom_bps = current.emergency_headroom_bps;
+        node.node.available &= !node.scheduling_paused
+            && node.process_maintenance.is_none()
+            && !node.memory_pressure_blocked;
         if **current == node {
             return;
         }
@@ -3054,6 +3058,11 @@ impl Session {
             };
             if applied {
                 stored_environment.log_observation_change(previous_observation.as_ref());
+                if !result.resources_held {
+                    let _ = self
+                        .clear_node_memory_pressure_if_relieved_fast(&result.assignment.node_id)
+                        .await?;
+                }
                 let stored =
                     (result.state != EnvironmentState::Deleted).then_some(stored_environment);
                 return Ok((CommittedEnvironment { result, stored }, false));

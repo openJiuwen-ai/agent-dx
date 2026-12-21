@@ -84,6 +84,7 @@ impl StoredMemory {
 
 /// Automatic working-set memory control policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct MemoryControlPolicy {
     pub grow_per_mille: u16,
     pub shrink_per_mille: u16,
@@ -109,6 +110,24 @@ impl Default for MemoryControlPolicy {
 }
 
 impl MemoryControlPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if self.low_usage_samples == 0
+            || self.shrink_per_mille == 0
+            || self.shrink_per_mille >= self.target_per_mille
+            || self.target_per_mille >= self.grow_per_mille
+            || self.grow_per_mille > 1000
+            || self.high_per_mille == 0
+            || self.high_per_mille > 1000
+            || self.emergency_headroom_bps > 10_000
+        {
+            return Err(Error::Invalid(
+                "memory_control_policy requires low_usage_samples >= 1, 0 < shrink_per_mille < target_per_mille < grow_per_mille <= 1000, 0 < high_per_mille <= 1000, and emergency_headroom_bps <= 10000"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn high_bytes(&self, limit_bytes: u64) -> u64 {
         let computed = (u128::from(limit_bytes) * u128::from(self.high_per_mille) / 1000) as u64;
         computed.max(1).min(limit_bytes)
@@ -119,6 +138,50 @@ impl MemoryControlPolicy {
         let aligned = needed.div_ceil(u128::from(MIB)) * u128::from(MIB);
         u64::try_from(aligned).unwrap_or(u64::MAX)
     }
+}
+
+/// Clear `memory_pressure_blocked` and restore `node.available` when no other
+/// administrative fence (scheduling pause, process maintenance, retirement) holds it closed.
+pub(super) fn clear_node_memory_pressure(node: &mut StoredNode) {
+    node.memory_pressure_blocked = false;
+    if !node.scheduling_paused && node.process_maintenance.is_none() && node.retirement.is_none() {
+        node.node.available = true;
+    }
+}
+
+/// Compute total physical memory held on `node_id` across active environments and
+/// target-side migration reservations, populating CAS check entries for all counted keys.
+pub(super) fn node_memory_held_bytes(
+    raw: &BTreeMap<String, String>,
+    node_id: &str,
+    exclude_env_id: Option<&str>,
+    checks: &mut BTreeMap<String, String>,
+) -> Result<u64> {
+    let mut total_held: u64 = 0;
+    for (k, v) in raw {
+        if let Some(other_id) = k.strip_prefix("environment:") {
+            if exclude_env_id == Some(other_id) {
+                continue;
+            }
+            let other: StoredEnvironment = decode(v)?;
+            if other.effective_physical_owner() == Some(node_id) && other.resources_held() {
+                total_held = total_held
+                    .checked_add(other.booked_resources().memory_bytes)
+                    .ok_or(Error::NoCapacity)?;
+                checks.insert(k.clone(), v.clone());
+            }
+        } else if k.starts_with(super::elasticity::MIGRATION_PREFIX) {
+            let mig: crate::elasticity::MigrationRecord = decode(v)?;
+            if mig.grant.target_identity.node_id == node_id && mig.holds_target_ref() {
+                total_held = total_held
+                    .checked_add(mig.target_exec_reserved().memory_bytes)
+                    .and_then(|s| s.checked_add(mig.transient_peak_held().memory_bytes))
+                    .ok_or(Error::NoCapacity)?;
+                checks.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(total_held)
 }
 
 /// Outcome of reporting a working-set memory observation.
@@ -430,6 +493,14 @@ impl Session {
             }
 
             let booked_bytes = mem.booked_bytes();
+            // Auto-unblock a pressure-blocked node as soon as atomic accounting shows
+            // net schedulable free memory (`total_held < schedulable_capacity`).
+            if action != MemoryAction::PressureParkNeeded && node.memory_pressure_blocked {
+                let total_held = other_mem_held.saturating_add(booked_bytes);
+                if total_held < node.schedulable_capacity(default_headroom_bps).memory_bytes {
+                    clear_node_memory_pressure(&mut node);
+                }
+            }
             stored.validate()?;
             header.advance()?;
 
@@ -605,41 +676,20 @@ impl Session {
             let freed_bytes = prev_booked.saturating_sub(next_booked);
             stored.validate()?;
 
-            // If capacity was freed and node is now under schedulable capacity, clear pressure block.
+            // If node is pressure-blocked and now under schedulable capacity, clear pressure block.
             let prev_pressure_blocked = node.memory_pressure_blocked;
-            if node.memory_pressure_blocked && freed_bytes > 0 {
-                let mut total_held: u64 = next_booked;
-                for (k, v) in &raw {
-                    if let Some(other_id) = k.strip_prefix("environment:") {
-                        if other_id == env_id {
-                            continue;
-                        }
-                        let other: StoredEnvironment = decode(v)?;
-                        if other.effective_physical_owner() == Some(req.node_id.as_str())
-                            && other.resources_held()
-                        {
-                            total_held =
-                                total_held.saturating_add(other.booked_resources().memory_bytes);
-                        }
-                    } else if k.starts_with(super::elasticity::MIGRATION_PREFIX) {
-                        let mig: crate::elasticity::MigrationRecord = decode(v)?;
-                        if mig.grant.target_identity.node_id == req.node_id
-                            && mig.holds_target_ref()
-                        {
-                            total_held = total_held
-                                .saturating_add(mig.target_exec_reserved().memory_bytes)
-                                .saturating_add(mig.transient_peak_held().memory_bytes);
-                        }
-                    }
-                }
+            let mut checks: BTreeMap<String, String> = BTreeMap::new();
+            if node.memory_pressure_blocked {
+                let other_held =
+                    node_memory_held_bytes(&raw, &req.node_id, Some(env_id), &mut checks)?;
+                let total_held = other_held.saturating_add(next_booked);
                 if total_held < node.schedulable_capacity(default_headroom_bps).memory_bytes {
-                    node.memory_pressure_blocked = false;
+                    clear_node_memory_pressure(&mut node);
                 }
             }
             let node_changed = node.memory_pressure_blocked != prev_pressure_blocked;
             header.advance()?;
 
-            let mut checks: BTreeMap<String, String> = BTreeMap::new();
             checks.insert(HEADER.into(), raw_header.clone().unwrap_or_default());
             checks.insert(env_field.clone(), env_raw.clone());
             checks.insert(node_field.clone(), node_raw.clone());
@@ -703,6 +753,133 @@ impl Session {
         }
         Err(Error::Unavailable(
             "memory confirm contention; retry".into(),
+        ))
+    }
+
+    /// Cheap in-memory check used by hot commit paths (`!resources_held`) to skip
+    /// Redis overhead completely when the node is cleanly known not to be pressure-blocked.
+    pub(crate) fn node_might_be_memory_pressure_blocked(&self, node_id: &str) -> bool {
+        if node_id.trim().is_empty() {
+            return false;
+        }
+        if let Some(live) = self.observed_node(node_id) {
+            if live.memory_pressure_blocked {
+                return true;
+            }
+        }
+        let catalog = self
+            .store
+            .connection
+            .catalog
+            .lock()
+            .expect("publication catalog invariant");
+        if catalog.epoch != self.epoch
+            || self.store.connection.active_epoch.load(Ordering::Acquire) != self.epoch
+            || catalog.node_is_dirty(node_id)
+        {
+            return true;
+        }
+        match catalog.nodes.get(node_id) {
+            Some(node) => node.memory_pressure_blocked,
+            None => true,
+        }
+    }
+
+    /// Fast wrapper around `clear_node_memory_pressure_if_relieved` for hot commit paths.
+    pub(crate) async fn clear_node_memory_pressure_if_relieved_fast(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<StoredNode>> {
+        if !self.node_might_be_memory_pressure_blocked(node_id) {
+            return Ok(None);
+        }
+        self.clear_node_memory_pressure_if_relieved(node_id).await
+    }
+
+    /// Atomically clear `node.memory_pressure_blocked` in Redis when `total_held < schedulable_capacity`.
+    /// Returns `Ok(Some(updated_node))` if this call cleared the flag, `Ok(None)` if the node
+    /// was not pressure-blocked or still has no net schedulable free memory.
+    pub async fn clear_node_memory_pressure_if_relieved(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<StoredNode>> {
+        if node_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let node_field = format!("node:{node_id}");
+        let [node_raw_check] = self.store.fields([node_field.clone()]).await?;
+        let Some(node_raw_check) = node_raw_check else {
+            return Ok(None);
+        };
+        let node_check: StoredNode = decode(&node_raw_check)?;
+        if !node_check.memory_pressure_blocked {
+            return Ok(None);
+        }
+
+        let default_headroom_bps = self.emergency_headroom_bps();
+        for _ in 0..ATTEMPTS {
+            let raw = self.store.raw().await?;
+            let raw_header = raw.get(HEADER).cloned();
+            let mut header = self.header(&raw_header)?;
+            let Some(node_raw) = raw.get(&node_field) else {
+                return Ok(None);
+            };
+            let mut node: StoredNode = decode(node_raw)?;
+            if !node.memory_pressure_blocked {
+                return Ok(None);
+            }
+
+            let mut checks: BTreeMap<String, String> = BTreeMap::new();
+            let total_held = node_memory_held_bytes(&raw, node_id, None, &mut checks)?;
+            let schedulable = node.schedulable_capacity(default_headroom_bps).memory_bytes;
+            if total_held >= schedulable {
+                return Ok(None);
+            }
+
+            clear_node_memory_pressure(&mut node);
+            header.advance()?;
+            checks.insert(HEADER.into(), raw_header.unwrap_or_default());
+            checks.insert(node_field.clone(), node_raw.clone());
+
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(
+                r#"
+                if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
+                for k,expected in pairs(cjson.decode(ARGV[2])) do
+                    if (redis.call('HGET',KEYS[1],k) or '') ~= expected then return 0 end
+                end
+                redis.call('HSET',KEYS[1],'header',ARGV[3],ARGV[4],ARGV[5])
+                redis.call('HINCRBY',KEYS[1],ARGV[6],1)
+                return 1
+            "#,
+            )
+            .arg(1)
+            .arg(&self.store.key)
+            .arg(self.epoch.to_string())
+            .arg(encode(&checks)?)
+            .arg(encode(&header)?)
+            .arg(&node_field)
+            .arg(encode(&node)?)
+            .arg(super::elasticity::occupancy_seq_field(node_id));
+
+            let write = self
+                .store
+                .publication_write(self.epoch, vec![node_field.clone()])
+                .await;
+            let applied = self.store.query::<u8>(cmd).await? == 1;
+            write.finish(
+                applied,
+                vec![PublicationValue::Node(
+                    node_id.to_owned(),
+                    Some(Arc::new(node.clone())),
+                )],
+            );
+            if applied {
+                return Ok(Some(node));
+            }
+        }
+        Err(Error::Unavailable(
+            "node memory pressure unblock contention; retry".into(),
         ))
     }
 }
