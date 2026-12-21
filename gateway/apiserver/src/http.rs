@@ -145,20 +145,33 @@ impl Api {
             header(&request, "x-trace-id"),
             header(&request, "x-request-id"),
         );
-        let trace = trace::Trace::http_with_correlation(
-            request.method().as_str(),
-            trace::http_route(request.uri().path()),
-            header(&request, "traceparent"),
-            header(&request, "tracestate"),
-            correlation,
-        );
+        let http_route = trace::http_route(request.uri().path());
+        let instance_id = query_instance_id(request.uri());
+        let method = request.method().to_string();
+        let suppressed = trace::suppresses_http_span(&method, http_route);
+        let trace = if suppressed {
+            trace::Trace::http_suppressed(
+                &method,
+                http_route,
+                header(&request, "traceparent"),
+                header(&request, "tracestate"),
+                correlation,
+            )
+        } else {
+            trace::Trace::http_with_correlation(
+                &method,
+                http_route,
+                header(&request, "traceparent"),
+                header(&request, "tracestate"),
+                correlation,
+            )
+        };
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
         } else {
             None
         };
         let started = Instant::now();
-        let method = request.method().to_string();
         let route = route_name(request.uri().path());
         // Request identity is independent from the trace id. Deriving it from
         // the trace id would make idempotent replay keyed by tracing context.
@@ -200,6 +213,9 @@ impl Api {
             event = "http_request",
             trace_id,
             span_id,
+            request_id = %request_id,
+            endpoint = http_route,
+            instance_id = %instance_id,
             method = %method,
             route,
             status = response.status().as_u16(),
@@ -583,19 +599,17 @@ impl Api {
                 query.get("match").map(String::as_str),
             ) {
                 Ok(lookup) => lookup,
-                Err(error) => return error_response(error, &request_id, None, None, false),
+                Err(error) => return instance_request_error(error, &request_id, None),
             };
             if let Some(instance_id) = query
                 .get("instance_id")
                 .filter(|value| !value.trim().is_empty())
             {
                 if lookup.is_some() {
-                    return error_response(
+                    return instance_request_error(
                         Status::invalid_argument("host_path cannot be combined with instance_id"),
                         &request_id,
-                        None,
-                        None,
-                        false,
+                        Some(instance_id),
                     );
                 }
                 let owner = match Box::pin(self.clients.owner(instance_id, &caller, false)).await {
@@ -607,13 +621,9 @@ impl Api {
                 let mut reply = match owner {
                     Ok(owner) => match instance_view(owner, caller.administrator) {
                         Ok(view) => plain(200, json!([view])),
-                        Err(error) => {
-                            error_response(error, &request_id, None, Some(instance_id), false)
-                        }
+                        Err(error) => instance_request_error(error, &request_id, Some(instance_id)),
                     },
-                    Err(error) => {
-                        error_response(error, &request_id, None, Some(instance_id), false)
-                    }
+                    Err(error) => instance_request_error(error, &request_id, Some(instance_id)),
                 };
                 reply.headers_mut().insert(
                     hyper::header::CACHE_CONTROL,
@@ -624,7 +634,7 @@ impl Api {
             let page_size = match instance_page_size(&query) {
                 Ok(page_size) => page_size,
                 Err(error) => {
-                    return error_response(error, &request_id, None, None, false);
+                    return instance_request_error(error, &request_id, None);
                 }
             };
             let after = match instance_page_after(
@@ -634,7 +644,7 @@ impl Api {
             ) {
                 Ok(after) => after,
                 Err(error) => {
-                    return error_response(error, &request_id, None, None, false);
+                    return instance_request_error(error, &request_id, None);
                 }
             };
             return match self
@@ -655,7 +665,7 @@ impl Api {
                             Ok(view) => views.push(view),
                             Err(error) if error.code() == Code::NotFound => (),
                             Err(error) => {
-                                return error_response(error, &request_id, None, None, false);
+                                return instance_request_error(error, &request_id, None);
                             }
                         }
                     }
@@ -664,7 +674,7 @@ impl Api {
                             match instance_page_token(&after, &caller, lookup.as_ref()) {
                                 Ok(token) => token,
                                 Err(error) => {
-                                    return error_response(error, &request_id, None, None, false);
+                                    return instance_request_error(error, &request_id, None);
                                 }
                             }
                         }
@@ -672,7 +682,7 @@ impl Api {
                     };
                     plain(200, json!({"items":views,"nextPageToken":next_page_token}))
                 }
-                Err(error) => error_response(error, &request_id, None, None, false),
+                Err(error) => instance_request_error(error, &request_id, None),
             };
         }
         let mut input = match body(request.into_body(), 1048576).await {
@@ -1410,6 +1420,48 @@ fn response(
             execution_may_have_started,
         ),
     }
+}
+
+fn bounded_log_text(value: &str) -> String {
+    const LIMIT: usize = 512;
+    let mut end = value.len().min(LIMIT);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut text: String = value[..end].chars().filter(|ch| !ch.is_control()).collect();
+    if value.len() > end {
+        text.push_str("...");
+    }
+    text
+}
+
+fn query_instance_id(uri: &hyper::Uri) -> String {
+    let Some(query) = uri.query() else {
+        return String::new();
+    };
+    url::form_urlencoded::parse(query.as_bytes())
+        .find_map(|(key, value)| (key == "instance_id").then(|| bounded_log_text(&value)))
+        .unwrap_or_default()
+}
+
+fn instance_log_id(instance_id: Option<&str>) -> String {
+    instance_id.map(bounded_log_text).unwrap_or_default()
+}
+
+fn instance_request_error(
+    error: Status,
+    request_id: &str,
+    instance_id: Option<&str>,
+) -> Response<Body> {
+    adx_observability::warn!(
+        event = "instance_request_failed",
+        request_id,
+        instance_id = %instance_log_id(instance_id),
+        grpc_code = ?error.code(),
+        error = %bounded_log_text(error.message()),
+        "Instance request failed"
+    );
+    error_response(error, request_id, None, instance_id, false)
 }
 
 fn error_response(
@@ -2676,5 +2728,58 @@ mod error_contract_tests {
             .code(),
             Code::Unauthenticated
         );
+    }
+}
+
+#[cfg(test)]
+mod trace_route_tests {
+    use super::{instance_log_id, query_instance_id, trace};
+
+    #[test]
+    fn silent_routes_use_the_bounded_route_template() {
+        assert!(trace::suppresses_http_span(
+            "GET",
+            trace::http_route("/api/instances")
+        ));
+        assert!(trace::suppresses_http_span(
+            "DELETE",
+            trace::http_route("/api/environment/v1/environments/private-id")
+        ));
+        assert!(trace::suppresses_http_span(
+            "DELETE",
+            trace::http_route("/api/environment/private-id")
+        ));
+        for (method, path) in [
+            ("POST", "/api/environment/v1/environments"),
+            ("GET", "/api/environment/v1/environments/private-id"),
+            (
+                "DELETE",
+                "/api/environment/v1/environments/private-id/network",
+            ),
+            ("POST", "/direct/private-id/invoke"),
+        ] {
+            assert!(
+                !trace::suppresses_http_span(method, trace::http_route(path)),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn logged_instance_id_is_bounded_and_control_free() {
+        let uri: hyper::Uri = "/api/instances?foo=1&instance_id=abc%0Adef"
+            .parse()
+            .unwrap();
+        assert_eq!(query_instance_id(&uri), "abcdef");
+        let long = format!("/api/instances?instance_id={}", "x".repeat(600));
+        let uri: hyper::Uri = long.parse().unwrap();
+        let logged = query_instance_id(&uri);
+        assert!(logged.len() <= 515);
+        assert!(logged.ends_with("..."));
+
+        assert_eq!(instance_log_id(Some("abc\n\tdef")), "abcdef");
+        let bounded = instance_log_id(Some(&"y".repeat(600)));
+        assert!(bounded.len() <= 515);
+        assert!(bounded.ends_with("..."));
     }
 }

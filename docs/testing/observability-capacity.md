@@ -150,7 +150,7 @@ Environment 明细页使用采样年龄过滤当前 CPU/内存，Paused 列表�
 
 ## 巡检 Trace
 
-正常权限核对只比较 Coordinator 缓存与节点记录；一致的 Running、Paused 和已释放终态记录不创建 `environment.queue` / `environment.execute`。记录差异、恢复和清理保留 `environment.authority_reconcile`，失败结果标记错误。
+正常权限核对只比较 Coordinator 缓存与节点记录；一致的 Running、Paused 和已释放终态记录不创建 `environment.queue` / `environment.execute`。Controller authority 对账（`environment.authority_reconcile`、`environment.execute` 及该周期的嵌套/下游 Span）统一使用未采样上下文，不导出 Span；失败、恢复和状态变化通过 `environment_authority_reconciliation` 结构化日志（含 `environment.id`、`reason`、`diff`、state/revision/durability）及周期告警保留。
 生命周期由主动控制流、后端退出通知和实例截止时间推进。退出保留 `environment.unexpected_exit`，自动暂停保留 `environment.auto_pause`，状态提交和运行时启动继续记录原有 Span。CPU、内存采集独立运行，不查询生命周期或触发状态变更。
 Execd 的无入站 Trace 上下文健康检查、指标抓取和 HTTP 状态轮询同样不创建 Span；
 带上下文的诊断请求、业务请求和控制写操作保留 HTTP Trace。

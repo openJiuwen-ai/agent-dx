@@ -15,7 +15,12 @@ use opentelemetry_sdk::{
     Resource,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, future::Future, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Attribute values are bounded so request bodies or user paths cannot inflate spans.
 pub const MAX_ATTRIBUTE_BYTES: usize = 1024;
@@ -58,11 +63,44 @@ pub fn correlation_id<'a>(
         .find(|value| !value.trim().is_empty())
 }
 
+/// OTel Rust 0.31 rejects version 00 traceparents whose flags carry bits
+/// beyond the W3C sampled bit (for example OTel Python's 0x03). Validate the
+/// W3C version 00 shape (four fields, 32/16/2 lowercase hex lengths) before
+/// normalizing flags to bit 0. Malformed version 00 headers are dropped so the
+/// lenient propagator cannot accept them; future versions are left unchanged.
+fn normalize_traceparent(value: &str) -> Option<String> {
+    let mut fields = value.split('-');
+    let version = fields.next()?;
+    if version != "00" {
+        return Some(value.to_owned());
+    }
+    let (Some(trace_id), Some(span_id), Some(flags), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return None;
+    };
+    if !lowercase_hex(trace_id, 32) || !lowercase_hex(span_id, 16) || !lowercase_hex(flags, 2) {
+        return None;
+    }
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    Some(format!("00-{trace_id}-{span_id}-{:02x}", flags & 0x01))
+}
+
+fn lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn extract_context(parent: Option<&str>, state: Option<&str>) -> Context {
     let mut headers = HashMap::new();
     // Only W3C trace fields; never copy baggage, credentials, URLs or request bodies.
-    if let Some(value) = parent.filter(|value| value.len() <= 512) {
-        headers.insert("traceparent".into(), value.into());
+    if let Some(value) = parent
+        .filter(|value| value.len() <= 512)
+        .and_then(normalize_traceparent)
+    {
+        headers.insert("traceparent".into(), value);
     }
     if let Some(value) = state.filter(|value| value.len() <= 512) {
         headers.insert("tracestate".into(), value.into());
@@ -110,6 +148,85 @@ fn derived_context(correlation: &str) -> Context {
 /// Deterministic 32-hex trace id for a caller-supplied correlation id.
 pub fn derived_trace_id(correlation: &str) -> String {
     derived_ids(correlation).0.to_string()
+}
+
+/// Whether an HTTP request belongs to a telemetry-silent flow. The scope is
+/// eventually dropped from exports including every child span, while trace ids
+/// remain available for logs and downstream propagation as unsampled context.
+pub fn suppresses_http_span(method: &str, route: &str) -> bool {
+    matches!(
+        (method, route),
+        ("GET", "/api/instances")
+            | ("DELETE", "/api/environment/v1/environments/{id}")
+            | ("DELETE", "/api/environment/{id}")
+    )
+}
+
+static SUPPRESSED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_unsampled_context() -> Context {
+    let sequence = SUPPRESSED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let seed = format!("{}-{nanos}-{sequence}", std::process::id());
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut trace_bytes = [0u8; 16];
+    trace_bytes.copy_from_slice(&digest[..16]);
+    if trace_bytes.iter().all(|byte| *byte == 0) {
+        trace_bytes[15] = 1;
+    }
+    let mut span_bytes = [0u8; 8];
+    span_bytes.copy_from_slice(&digest[16..24]);
+    if span_bytes.iter().all(|byte| *byte == 0) {
+        span_bytes[7] = 1;
+    }
+    Context::new().with_remote_span_context(SpanContext::new(
+        TraceId::from_bytes(trace_bytes),
+        SpanId::from_bytes(span_bytes),
+        TraceFlags::default(),
+        true,
+        TraceState::default(),
+    ))
+}
+
+fn unsampled_context(parent: &Context) -> Context {
+    if !parent.has_active_span() {
+        return fresh_unsampled_context();
+    }
+    let parent_span = parent.span();
+    let span_context = parent_span.span_context();
+    if !span_context.is_valid() {
+        return fresh_unsampled_context();
+    }
+    Context::new().with_remote_span_context(SpanContext::new(
+        span_context.trace_id(),
+        span_context.span_id(),
+        TraceFlags::default(),
+        true,
+        span_context.trace_state().clone(),
+    ))
+}
+
+fn unsampled_http_context(
+    parent: Option<&str>,
+    state: Option<&str>,
+    correlation: Option<&str>,
+) -> Context {
+    if let Some(context) = valid_extracted_context(parent, state) {
+        return unsampled_context(&context);
+    }
+    if let Some(correlation) = correlation {
+        let (trace_id, span_id) = derived_ids(correlation);
+        return Context::new().with_remote_span_context(SpanContext::new(
+            trace_id,
+            span_id,
+            TraceFlags::default(),
+            true,
+            TraceState::default(),
+        ));
+    }
+    fresh_unsampled_context()
 }
 
 pub struct Trace {
@@ -161,6 +278,21 @@ impl Trace {
         };
         trace.finish_http(method, route)
     }
+    /// HTTP entry span for telemetry-silent routes. It keeps a valid trace id
+    /// for logs and downstream propagation, but starts unsampled so this span
+    /// and every descendant stay non-recording and are never exported.
+    pub fn http_suppressed(
+        method: &str,
+        route: &'static str,
+        parent: Option<&str>,
+        state: Option<&str>,
+        correlation: Option<&str>,
+    ) -> Self {
+        let parent = parent.filter(|value| !value.trim().is_empty());
+        let correlation = correlation.filter(|value| !value.trim().is_empty());
+        let context = unsampled_http_context(parent, state, correlation);
+        Self::start("http.request", context, SpanKind::Server).finish_http(method, route)
+    }
     fn finish_http(self, method: &str, route: &'static str) -> Self {
         let method = match method {
             "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "CONNECT" => method,
@@ -184,8 +316,31 @@ impl Trace {
                 .and_then(|v| v.to_str().ok()),
         )
     }
+    /// RPC entry span for telemetry-silent flows. Continue a valid parent as
+    /// unsampled context so this span and its descendants are not exported.
+    pub fn rpc_suppressed<T>(name: &'static str, request: &tonic::Request<T>) -> Self {
+        let parent = request
+            .metadata()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok());
+        let state = request
+            .metadata()
+            .get("tracestate")
+            .and_then(|v| v.to_str().ok());
+        let context = valid_extracted_context(parent, state)
+            .map_or_else(fresh_unsampled_context, |context| {
+                unsampled_context(&context)
+            });
+        Self::start(name, context, SpanKind::Server)
+    }
     pub fn child(name: &'static str) -> Self {
         Self::start(name, Context::current(), SpanKind::Internal)
+    }
+    /// Root-style span for a telemetry-silent flow. Descendants inherit the
+    /// unsampled parent context and stay non-recording without becoming roots.
+    pub fn suppressed_child(name: &'static str) -> Self {
+        let context = unsampled_context(&Context::current());
+        Self::start(name, context, SpanKind::Internal)
     }
     /// Client-side span that continues the current trace.
     pub fn client(name: &'static str) -> Self {
@@ -678,7 +833,80 @@ pub fn http_route(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::resource_attributes;
+    use super::{normalize_traceparent, resource_attributes, suppresses_http_span};
+
+    #[test]
+    fn traceparent_flags_are_normalized_to_the_sampled_bit() {
+        let trace = "11111111111111111111111111111111";
+        let span = "2222222222222222";
+        for flags in ["00", "01"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(normalize_traceparent(&value), Some(value));
+        }
+        for flags in ["03", "05", "07", "09", "ff"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(format!("00-{trace}-{span}-01"))
+            );
+        }
+        for flags in ["02", "06", "fe"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(format!("00-{trace}-{span}-00"))
+            );
+        }
+        for malformed in [
+            format!("00-{trace}-{span}"),
+            format!("00-{trace}-{span}-1"),
+            format!("00-{trace}-{span}-001"),
+            format!("00-{trace}-{span}-0z"),
+            format!("00-{trace}-{span}-01-extra"),
+            "00-1-2-03".to_owned(),
+            format!("00-{}-{span}-01", "0".repeat(31)),
+            format!("00-{}-{span}-01", "1".repeat(33)),
+            format!("00-{trace}-{}-01", "2".repeat(15)),
+            format!("00-{trace}-{}-01", "2".repeat(17)),
+            format!("00-{}-{span}-01", "A".repeat(32)),
+            format!("00-{trace}-{}-01", "B".repeat(16)),
+            format!("00-{trace}-{span}-0A"),
+        ] {
+            assert_eq!(
+                normalize_traceparent(&malformed),
+                None,
+                "{malformed} must be rejected"
+            );
+        }
+        assert_eq!(
+            normalize_traceparent("not-a-traceparent"),
+            Some("not-a-traceparent".to_owned())
+        );
+        for version in ["0", "01", "02", "ff"] {
+            let value = format!("{version}-{trace}-{span}-03");
+            assert_eq!(normalize_traceparent(&value), Some(value));
+        }
+    }
+
+    #[test]
+    fn silent_http_routes_are_exact() {
+        for (method, route) in [
+            ("GET", "/api/instances"),
+            ("DELETE", "/api/environment/v1/environments/{id}"),
+            ("DELETE", "/api/environment/{id}"),
+        ] {
+            assert!(suppresses_http_span(method, route));
+        }
+        for (method, route) in [
+            ("POST", "/api/instances"),
+            ("GET", "/api/environment/v1/environments/{id}"),
+            ("DELETE", "/api/environment/v1/environments"),
+            ("DELETE", "/api/environment/v1/environments/{id}/pause"),
+            ("DELETE", "/unmatched"),
+        ] {
+            assert!(!suppresses_http_span(method, route), "{method} {route}");
+        }
+    }
 
     #[test]
     fn resource_attributes_carry_service_instance_node_and_environment() {

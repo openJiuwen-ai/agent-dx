@@ -140,6 +140,8 @@ Activator 将完整的确定取消诊断与普通 RPC 超时分开处理：保�
 
 生命周期操作的重试身份表不以 `cache_entries` 为准入限制，不会因为保留的操作记录多而返回 429；实际节点资源或准入拒绝仍按原错误契约处理。
 
+已确认的确定性终态创建失败在 API Server 按 tenant + Environment ID + spec 缓存，有效期取 `create_unknown_retention_seconds` 与 60 秒的较小值；命中时校验权威归属记录（若仍存在则必须为同一 spec 的 Failed 状态与代次），校验通过或失败记录已被自动回收时直接返回原终态错误（带 `adx-create-cache-hit`），不进入 Coordinator 调度；显式删除或归属记录显示其他状态后缓存失效。只有确定性前置失败（本地 rootfs 缺失等 `FailedPrecondition` 且带 `adx-backend-failure`/`adx-create-terminal` 标记，以及既有终态冲突文案）才缓存；可重试失败、结果未知、超时、probe 失败和后端限流保持原有重放/恢复路径，不写入该缓存。
+
 API Server 的已完成创建响应使用 600 秒 TTL 与 `cache_entries` 容量淘汰；缓存满只淘汰旧完成项，不产生 `RESOURCE_EXHAUSTED`。正在执行和结果未知的请求保留同一租户、Request ID、Environment ID 与规格，不受完成缓存容量限制。结果未知的重试在保留窗口内查询权威归属，或以原身份进入原子创建链路；不会仅凭传输超时将 Environment 标为 Failed 或释放节点预留。未知上下文的 `create_unknown_retention_seconds` 默认 600 秒，从首次未知结果计时，不因未决重试续期；到期后周期 GC 直接回收，不查询权威状态，执行中或仍有共享身份等待的请求不回收。GC 不改变 Environment 或资源状态。Coordinator 的成功 Request ID 回执从首次发布起保留 600 秒，重试不续期，Redis／Coordinator 重启不重置期限。在回执有效期内，同租户 Request ID 复用原结果；已删除结果不会复活，回执不会指向同名后续的新执行。回执过期后，仍存在的 Environment ID 继续复用当前结果；原 Environment 已删除时，旧 Request ID 不再保证去重，可以产生新创建。回执到期只回收幂等记录，不删除 Environment 或释放资源。
 
 ### sandboxd Start 失败
@@ -147,6 +149,12 @@ API Server 的已完成创建响应使用 600 秒 TTL 与 `cache_entries` 容量
 sandboxd 应用明确返回的 Start 超时使用 gRPC `DeadlineExceeded`，并携带内部 trailer
 `sandboxd-start-failure: true`。adxlet 保留其阶段和原因，将节点失败结果按既有机制发布；
 发布确认后 HTTP/JSON 与 SSE final 均为 `DEADLINE_EXCEEDED / never / terminal`。
+本地 rootfs 缺失（sandboxd 明确报告 rootfs preparation 失败且本地 rootfs path 不存在，
+非 `Unavailable`/`DeadlineExceeded`/`ResourceExhausted` 等瞬时分类）按确定性 pre-start 失败处理：
+adxlet 以 `FailedPrecondition` 并携带 `adx-backend-failure: true` 返回，在其发布 Failed 记录时
+附加 `adx-create-terminal: true` 与 `adx-create-generation`。API Server 返回 HTTP 409；
+发布确认后为 `UNAVAILABLE / never / terminal`，未发布时为 `CONFLICT / never / not_started`，
+不会作为 `OUTCOME_UNKNOWN` 重试。其他可重试 Start 失败保留原分类与重试语义。
 非超时 Start 失败保留后端 gRPC 分类和原始 message，不统一转换成 `Unavailable`。
 镜像无效请求、认证失败、权限拒绝、不存在和限流分别映射为 `InvalidArgument`、
 `Unauthenticated`、`PermissionDenied`、`NotFound` 和 `ResourceExhausted`，公开错误

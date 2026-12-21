@@ -1361,8 +1361,8 @@ impl Ingress {
         request.headers_mut().remove(TIMEOUT_HEADER);
         request.extensions_mut().insert(processing.clone());
         let request_id = ensure_request_id(&mut request);
-        let instance_id = self.access_fields(&request).1;
-        let route = match self.access_fields(&request).0 {
+        let (access_kind, instance_id, _) = self.access_fields(&request);
+        let route = match access_kind {
             "port-forwarding" => "/{environment}/{port}/*",
             "tunnel" => "/tunnel/*",
             "direct" => self
@@ -1382,19 +1382,37 @@ impl Ingress {
                 .get("x-request-id")
                 .and_then(|v| v.to_str().ok()),
         );
-        let trace = adx_observability::trace::Trace::http_with_correlation(
-            request.method().as_str(),
-            route,
-            request
-                .headers()
-                .get("traceparent")
-                .and_then(|v| v.to_str().ok()),
-            request
-                .headers()
-                .get("tracestate")
-                .and_then(|v| v.to_str().ok()),
-            correlation,
-        );
+        let method = request.method().as_str();
+        let suppressed = suppresses_ingress_http_span(access_kind, method, route);
+        let trace = if suppressed {
+            adx_observability::trace::Trace::http_suppressed(
+                method,
+                route,
+                request
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok()),
+                request
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                correlation,
+            )
+        } else {
+            adx_observability::trace::Trace::http_with_correlation(
+                method,
+                route,
+                request
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok()),
+                request
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok()),
+                correlation,
+            )
+        };
         trace.attribute(adx_observability::semconv::COMPONENT, "ingress".to_owned());
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
@@ -5300,3 +5318,35 @@ mod watch_close_contract_tests {
 #[cfg(test)]
 #[path = "server/e2b_http_tests.rs"]
 mod e2b_http_tests;
+
+fn suppresses_ingress_http_span(access_kind: &str, method: &str, route: &str) -> bool {
+    access_kind == "control-plane" && adx_observability::trace::suppresses_http_span(method, route)
+}
+
+#[cfg(test)]
+mod trace_suppression_tests {
+    use super::suppresses_ingress_http_span;
+
+    #[test]
+    fn only_control_plane_telemetry_silent_routes_are_suppressed() {
+        for (method, route) in [
+            ("GET", "/api/instances"),
+            ("DELETE", "/api/environment/v1/environments/{id}"),
+            ("DELETE", "/api/environment/{id}"),
+        ] {
+            assert!(suppresses_ingress_http_span("control-plane", method, route));
+            assert!(!suppresses_ingress_http_span("direct", method, route));
+        }
+        for (method, route) in [
+            ("POST", "/api/environment/v1/environments"),
+            ("POST", "/direct/{environment}/invoke"),
+            ("GET", "/healthz"),
+        ] {
+            assert!(!suppresses_ingress_http_span(
+                "control-plane",
+                method,
+                route
+            ));
+        }
+    }
+}

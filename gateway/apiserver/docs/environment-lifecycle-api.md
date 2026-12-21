@@ -77,6 +77,12 @@ All ordinary responses use the API Server response envelope:
 result. The response examples below show the decoded JSON value of `data`.
 SSE create responses are an exception and are described below.
 
+The `X-Trace-Id` response header is written only for recording requests.
+Telemetry-silent control-plane requests (`GET /api/instances`,
+`DELETE /api/environment/v1/environments/{id}`, and
+`DELETE /api/environment/{id}`) omit it, including when the caller supplied a
+sampled `traceparent`; telemetry-silent spans are not exported.
+
 Error responses retain the numeric `code` for envelope compatibility and add
 a stable `error` object containing `code`, `retry`, `outcome`, `requestId`, and
 the available operation/instance identities. Clients must follow those fields

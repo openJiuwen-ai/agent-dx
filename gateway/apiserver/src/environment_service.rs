@@ -23,6 +23,14 @@ use tokio::sync::Mutex;
 use tonic::{Code, Status};
 
 type CreateKey = (String, String);
+type TerminalKey = (String, String);
+
+#[derive(Clone)]
+struct TerminalFailure {
+    spec: pb::EnvironmentSpec,
+    status: Status,
+    generation: u64,
+}
 
 struct CreateOperation {
     spec: pb::EnvironmentSpec,
@@ -73,6 +81,7 @@ pub struct EnvironmentService {
     host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
     operations: Operations,
     creates: Mutex<CreateReplays>,
+    terminal_failures: Mutex<Cache<TerminalKey, TerminalFailure>>,
     names: Mutex<HashMap<String, CreateKey>>,
     #[cfg(test)]
     cleanup_started: [tokio::sync::Notify; 2],
@@ -89,6 +98,7 @@ impl EnvironmentService {
                 pending: HashMap::new(),
                 completed: Cache::new(clients.config.cache_entries),
             }),
+            terminal_failures: Mutex::new(Cache::new(clients.config.cache_entries)),
             host_path_policy: clients.host_path_policy.clone(),
             clients,
             names: Mutex::default(),
@@ -123,9 +133,14 @@ impl EnvironmentService {
         body: Value,
         caller: &pb::CallerContext,
     ) -> Result<Value, Status> {
-        self.operations
+        let result = self
+            .operations
             .execute(kind, id, request_id, body, caller)
-            .await
+            .await;
+        if result.is_ok() && matches!(kind, Kind::Delete) {
+            self.forget_terminal_failure(&caller.tenant_id, id).await;
+        }
+        result
     }
 
     /// Resume with the duration of the newly started run, preserving Spec defaults.
@@ -169,6 +184,99 @@ impl EnvironmentService {
     /// The admission policy cache the Coordinator watch fills.
     pub fn host_path_policy(&self) -> &crate::host_path_policy::HostPathPolicy {
         &self.host_path_policy
+    }
+
+    async fn terminal_failure(
+        &self,
+        spec: &pb::EnvironmentSpec,
+        request_id: &str,
+        caller: &pb::CallerContext,
+    ) -> Option<Status> {
+        let key = (caller.tenant_id.clone(), spec.id.clone());
+        let entry = {
+            let mut failures = self.terminal_failures.lock().await;
+            failures.get(&key)
+        }?;
+        if entry.spec != *spec {
+            return None;
+        }
+        let owner = self.clients.owner(&spec.id, caller, false).await;
+        let still_failed = match owner {
+            Ok(owner) => owner.record.as_ref().is_none_or(|record| {
+                record.state == pb::EnvironmentState::Failed as i32
+                    && !record.restart_pending
+                    && record.spec.as_ref() == Some(spec)
+                    && (entry.generation == 0
+                        || record
+                            .assignment
+                            .as_ref()
+                            .is_some_and(|assignment| assignment.generation == entry.generation))
+            }),
+            // Failed creates may retire their controller record immediately;
+            // keep the bounded rejection instead of rerunning the full chain.
+            Err(_) => true,
+        };
+        if !still_failed {
+            self.terminal_failures.lock().await.remove(&key);
+            return None;
+        }
+        adx_observability::info!(
+            event = "environment_create_terminal_cache_hit",
+            tenant_id = %caller.tenant_id,
+            environment_id = %spec.id,
+            request_id = %request_id,
+            "Environment create rejected by cached terminal failure"
+        );
+        let mut status = entry.status.clone();
+        status.metadata_mut().insert(
+            "adx-create-cache-hit",
+            tonic::metadata::MetadataValue::from_static("true"),
+        );
+        trace::attribute("create.terminal_cache", "hit".to_owned());
+        Some(status)
+    }
+
+    async fn remember_terminal_failure(
+        &self,
+        tenant: &str,
+        spec: &pb::EnvironmentSpec,
+        status: &Status,
+    ) {
+        if !should_remember_terminal_failure(status) {
+            return;
+        }
+        let key = (tenant.to_owned(), spec.id.clone());
+        let generation = status
+            .metadata()
+            .get("adx-create-generation")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        // Keep the negative cache brief so a repaired image can be retried.
+        let ttl = Duration::from_secs(self.clients.config.create_unknown_retention_seconds.min(60));
+        let mut failures = self.terminal_failures.lock().await;
+        let generation = if generation != 0 {
+            generation
+        } else {
+            failures
+                .get(&key)
+                .filter(|existing| existing.spec == *spec)
+                .map_or(0, |existing| existing.generation)
+        };
+        failures.insert(
+            key,
+            TerminalFailure {
+                spec: spec.clone(),
+                status: status.clone(),
+                generation,
+            },
+            ttl,
+        );
+    }
+
+    async fn forget_terminal_failure(&self, tenant: &str, id: &str) {
+        let key = (tenant.to_owned(), id.to_owned());
+        self.terminal_failures.lock().await.remove(&key);
     }
 
     /// Inspect the caller-visible Environment through the same versioned
@@ -521,6 +629,15 @@ impl EnvironmentService {
             }
             return Ok(response);
         }
+        if let Some(status) = self
+            .terminal_failure(&operation.spec, request_id, caller)
+            .await
+        {
+            let result = Err(status);
+            self.finish_create(&create_key, &mut operation, &result)
+                .await;
+            return result;
+        }
         let competing_create = {
             let mut names = self.names.lock().await;
             if let Some(existing) = names.get(&operation.spec.id) {
@@ -546,6 +663,15 @@ impl EnvironmentService {
             if let Some(other) = other {
                 let other = other.lock().await;
                 let _ = &other.spec;
+            }
+            if let Some(status) = self
+                .terminal_failure(&operation.spec, request_id, caller)
+                .await
+            {
+                let result = Err(status);
+                self.finish_create(&create_key, &mut operation, &result)
+                    .await;
+                return result;
             }
         }
         // The typed Environment payload includes workload probe configuration.
@@ -589,6 +715,16 @@ impl EnvironmentService {
         if result.as_ref().is_err_and(crate::metrics::unknown) {
             operation.unknown_since.get_or_insert_with(Instant::now);
             return;
+        }
+        match result {
+            Ok(_) => {
+                self.forget_terminal_failure(&key.0, &operation.spec.id)
+                    .await;
+            }
+            Err(error) => {
+                self.remember_terminal_failure(&key.0, &operation.spec, error)
+                    .await;
+            }
         }
         operation.result = Some(result.clone());
         #[cfg(test)]
@@ -907,6 +1043,34 @@ pub(super) fn owner_covers_create(
             && cached.revision >= created.revision
             && cached.state == pb::EnvironmentState::Running as i32,
     )
+}
+
+fn should_remember_terminal_failure(status: &Status) -> bool {
+    status
+        .metadata()
+        .get("adx-create-cache-hit")
+        .is_none_or(|value| value != "true")
+        && terminal_create_failure(status)
+}
+
+fn terminal_create_failure(status: &Status) -> bool {
+    // Only deterministic pre-start/precondition failures are cached across
+    // request IDs. Deadlines, probes and backend rate limits keep their
+    // existing replay/recovery path.
+    if status.code() != Code::FailedPrecondition
+        || serde_json::from_slice::<adx_core::probes::ProbeFailure>(status.details()).is_ok()
+    {
+        return false;
+    }
+    status.message() == adx_error::CREATE_TERMINAL_MESSAGE
+        || status
+            .metadata()
+            .get("adx-backend-failure")
+            .is_some_and(|value| value == "true")
+        || status
+            .metadata()
+            .get("adx-create-terminal")
+            .is_some_and(|value| value == "true")
 }
 
 fn map_create_owner_error(error: Status) -> Status {
@@ -1259,6 +1423,56 @@ mod tests {
         assert_eq!(
             map_create_owner_error(Status::unavailable("directory unavailable")).code(),
             Code::Unavailable
+        );
+    }
+}
+
+#[cfg(test)]
+mod terminal_cache_tests {
+    use super::{should_remember_terminal_failure, terminal_create_failure, Code, Status};
+
+    #[test]
+    fn only_deterministic_precondition_failures_are_cached() {
+        let retryable = Status::unavailable("backend temporarily unavailable");
+        assert!(!terminal_create_failure(&retryable));
+
+        let deadline = Status::deadline_exceeded("create deadline exceeded");
+        assert!(!terminal_create_failure(&deadline));
+
+        let probe = Status::failed_precondition("readiness probe failed");
+        assert!(!terminal_create_failure(&probe));
+
+        let mut rootfs = Status::failed_precondition(
+            "sandboxd: failed to stat local rootfs path /x.img: no such file or directory",
+        );
+        rootfs
+            .metadata_mut()
+            .insert("adx-backend-failure", "true".parse().unwrap());
+        assert!(terminal_create_failure(&rootfs));
+
+        let mut rate_limit = Status::new(Code::ResourceExhausted, "rate limited");
+        rate_limit
+            .metadata_mut()
+            .insert("adx-backend-failure", "true".parse().unwrap());
+        assert!(!terminal_create_failure(&rate_limit));
+
+        let terminal = Status::failed_precondition(adx_error::CREATE_TERMINAL_MESSAGE);
+        assert!(terminal_create_failure(&terminal));
+
+        let mut marked = Status::failed_precondition("rootfs missing");
+        marked
+            .metadata_mut()
+            .insert("adx-create-terminal", "true".parse().unwrap());
+        assert!(terminal_create_failure(&marked));
+        assert!(should_remember_terminal_failure(&marked));
+
+        let mut cached = marked.clone();
+        cached
+            .metadata_mut()
+            .insert("adx-create-cache-hit", "true".parse().unwrap());
+        assert!(
+            !should_remember_terminal_failure(&cached),
+            "a negative-cache hit must not extend its TTL"
         );
     }
 }
