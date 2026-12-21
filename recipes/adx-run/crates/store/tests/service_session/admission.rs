@@ -1,6 +1,7 @@
 //! Bounded selection, cursor progress and concurrent retry regressions.
 use super::*;
 use adx_agent_core::alias::VersionWeight;
+use adx_agent_core::limits;
 use adx_agent_store::{Index, Key, Record, Result, Transaction};
 use std::sync::atomic::AtomicBool;
 use tokio::sync::Notify;
@@ -20,6 +21,9 @@ struct Meter {
     pause_retry: AtomicBool,
     paused: Notify,
     resume: Notify,
+    clock: Option<Arc<AtomicU64>>,
+    /// Milliseconds the clock advances before the first commit.
+    first_commit_delay_ms: AtomicU64,
 }
 
 impl Meter {
@@ -31,7 +35,34 @@ impl Meter {
             pause_retry: AtomicBool::new(false),
             paused: Notify::new(),
             resume: Notify::new(),
+            clock: None,
+            first_commit_delay_ms: AtomicU64::new(0),
         })
+    }
+
+    /// Drive the repository from a controllable clock.
+    fn with_clock(
+        inner: Arc<dyn Repository>,
+        metrics: Arc<Metrics>,
+        clock: Arc<AtomicU64>,
+    ) -> Arc<Self> {
+        let meter = Self::new(inner, metrics);
+        let mut meter = Arc::try_unwrap(meter)
+            .ok()
+            .expect("meter is not shared yet");
+        meter.clock = Some(clock);
+        Arc::new(meter)
+    }
+
+    /// Advance the clock before the first commit only.
+    fn advance_before_commit(&self) {
+        let delay = self.first_commit_delay_ms.swap(0, Ordering::SeqCst);
+        if delay == 0 {
+            return;
+        }
+        if let Some(clock) = &self.clock {
+            clock.fetch_add(delay, Ordering::SeqCst);
+        }
     }
 }
 
@@ -47,6 +78,7 @@ impl Repository for Meter {
 
     async fn commit(&self, tx: &Transaction) -> Result<bool> {
         self.metrics.commits.fetch_add(1, Ordering::Relaxed);
+        self.advance_before_commit();
         let ok = !self.conflict.swap(false, Ordering::SeqCst) && self.inner.commit(tx).await?;
         if !ok {
             self.metrics.conflicts.fetch_add(1, Ordering::Relaxed);
@@ -234,52 +266,126 @@ async fn retarget_alias(state: &AgentState, alias: &str, version: &str) {
     apply_pool(state, pool, "retarget").await;
 }
 
-/// Reproduce a cutover between the pool read and the first queued commit.
+/// A pool whose single member is saturated, driven by a controllable clock.
 ///
-/// The pool is saturated so the request takes the queueing path. The first commit
-/// is rejected, and the retry then reads the alias as it points at `next_version`.
-/// The cutoff must follow the version the retry actually selects, not the one the
-/// first attempt happened to read.
-async fn cutover_recomputes_the_wait_budget(
-    first_budget_ms: u32,
-    next_budget_ms: u32,
-) -> (u64, u64) {
-    let repo = Arc::new(MemoryRepository::default());
+/// The alias points at `version`, which carries the given default budget, and the
+/// only member is busy so every later request has to queue.
+struct SaturatedPool {
+    state: AgentState,
+    clock: Arc<AtomicU64>,
+    repo: Arc<dyn Repository>,
+}
+
+async fn saturated_pool(start_ms: u64, budget_ms: u32) -> SaturatedPool {
+    let clock = Arc::new(AtomicU64::new(start_ms));
+    let repo: Arc<dyn Repository> = Arc::new(MemoryRepository::with_clock(clock.clone()));
     let setup = AgentState::new(repo.clone());
-    ready_pool(&setup, "tenant", "prod").await;
-    let first_version = publish_with_budget(&setup, first_budget_ms).await;
-    let next_version = publish_with_budget(&setup, next_budget_ms).await;
-    // Point the alias at the first version and give that version its own member.
-    let mut pool = read_pool(&setup, "prod").await;
-    pool.config.versions = vec![VersionWeight {
-        version: first_version.clone(),
-        weight: 1,
-    }];
-    pool.version = first_version.clone();
-    pool.policy.target_concurrency = 1;
-    pool.policy.max_replicas = 4;
-    pool.policy.reserved_replicas = 1;
-    let alias = apply_pool(&setup, pool, "first").await;
-    let member = allocate(&setup, &alias, &first_version)
+    let published = publish_with_budget(&setup, budget_ms).await;
+    // A fresh alias that points at the published version from the start, so the
+    // pool holds exactly one member and it serves that version.
+    let update: AliasUpdate = serde_json::from_value(json!({
+        "rules_omitted": true,
+        "config": {
+            "tenant": "tenant", "template": "chat", "alias": "prod",
+            "seed": "seed", "versions": [{"version": published, "weight": 1}]
+        },
+        "operation_id": "enable",
+        "service_pool": {
+            "reserved_replicas": 1, "max_replicas": 1, "target_concurrency": 1
+        }
+    }))
+    .unwrap();
+    let alias = setup.update_alias(&update).await.unwrap();
+    let member = allocate(&setup, &alias, &published)
         .await
-        .expect("the first version needs a member");
+        .expect("the version needs a member");
     mark_ready(&setup, &member, "runtime-1").await;
-    // The member of the version the alias no longer points at is drained by the
-    // cutover, so the queueing request below has to target the current version.
     let holder = reserve(
         &setup,
         &request("tenant", "prod", "holder", "holder-0", None),
-        setup.service_time_ms().await.unwrap() + 10_000,
+        start_ms + 600_000,
     )
     .await;
     assert_eq!(holder.mapping.member_id, member.binding.binding_id);
+    SaturatedPool {
+        state: setup,
+        clock,
+        repo,
+    }
+}
+
+/// The cutoff of a queued waiter is the moment it started waiting plus the budget
+/// of the version it was admitted against, capped by the request deadline.
+fn expected_cutoff(started: u64, budget_ms: u32, deadline: u64) -> u64 {
+    started.saturating_add(u64::from(budget_ms)).min(deadline)
+}
+
+#[tokio::test]
+async fn a_rejected_commit_does_not_extend_the_queued_window() {
+    let start = 10_000;
+    let budget = 300;
+    let pool = saturated_pool(start, budget).await;
     let metrics = Arc::new(Metrics::default());
-    let meter = Meter::new(repo, metrics.clone());
+    let meter = Meter::with_clock(pool.repo.clone(), metrics.clone(), pool.clock.clone());
+    // The first commit takes 200ms and is rejected.
+    meter.conflict.store(true, Ordering::SeqCst);
+    meter.first_commit_delay_ms.store(200, Ordering::Relaxed);
+    let state = AgentState::new(meter.clone());
+    let deadline = start + 60_000;
+    let waiting = request("tenant", "prod", "conflict", "conflict-0", None);
+
+    let outcome = state.try_admit_service(&waiting, deadline).await.unwrap();
+    let Admission::Full { until } = outcome else {
+        panic!("a saturated pool must queue the request")
+    };
+    assert_eq!(
+        until,
+        expected_cutoff(start, budget, deadline),
+        "a rejected commit must not push the cutoff out"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_budget_reports_a_timeout_instead_of_contention() {
+    let start = 10_000;
+    let budget = 10;
+    let pool = saturated_pool(start, budget).await;
+    let metrics = Arc::new(Metrics::default());
+    let meter = Meter::with_clock(pool.repo.clone(), metrics.clone(), pool.clock.clone());
+    // The first commit takes longer than the budget and is rejected, so the
+    // retry finds the window already elapsed.
+    meter.first_commit_delay_ms.store(11, Ordering::Relaxed);
+    meter.conflict.store(true, Ordering::SeqCst);
+    let state = AgentState::new(meter.clone());
+    let deadline = start + 60_000;
+    let waiting = request("tenant", "prod", "expired", "expired-0", None);
+
+    let outcome = state.try_admit_service(&waiting, deadline).await;
+    assert!(
+        matches!(outcome, Ok(Admission::DeadlineElapsed { .. })),
+        "an elapsed budget must report a timeout, got {outcome:?}"
+    );
+    assert!(
+        metrics.commits.load(Ordering::Relaxed) < limits::CAS_ATTEMPTS as u64,
+        "the retry must stop once the budget elapsed, saw {} commits",
+        metrics.commits.load(Ordering::Relaxed)
+    );
+}
+
+#[tokio::test]
+async fn cutover_to_a_shorter_budget_shortens_the_queued_cutoff() {
+    let start = 10_000;
+    let first = 5_000;
+    let next = 300;
+    let pool = saturated_pool(start, first).await;
+    let next_version = publish_with_budget(&pool.state, next).await;
+    let metrics = Arc::new(Metrics::default());
+    let meter = Meter::with_clock(pool.repo.clone(), metrics.clone(), pool.clock.clone());
     // Reject the first commit and pause the retry so the cutover lands in between.
     meter.conflict.store(true, Ordering::SeqCst);
     meter.pause_retry.store(true, Ordering::SeqCst);
     let state = AgentState::new(meter.clone());
-    let deadline = state.service_time_ms().await.unwrap() + 60_000;
+    let deadline = start + 600_000;
     let waiting = request("tenant", "prod", "cutover", "cutover-0", None);
 
     let slow = state.clone();
@@ -287,36 +393,46 @@ async fn cutover_recomputes_the_wait_budget(
     tokio::time::timeout(Duration::from_secs(2), meter.paused.notified())
         .await
         .unwrap();
-    retarget_alias(&setup, "prod", &next_version).await;
+    retarget_alias(&pool.state, "prod", &next_version).await;
     meter.resume.notify_one();
     let Admission::Full { until } = task.await.unwrap().unwrap() else {
         panic!("a saturated pool must queue the request")
     };
-    (until, setup.service_time_ms().await.unwrap())
-}
-
-/// The cutoff is `now + budget`, so compare the remaining budget against the
-/// budget the retargeted version declares.
-fn remaining_budget(until: u64, now: u64) -> i64 {
-    until as i64 - now as i64
-}
-
-#[tokio::test]
-async fn cutover_to_a_shorter_budget_shortens_the_queued_cutoff() {
-    let (until, now) = cutover_recomputes_the_wait_budget(5_000, 300).await;
-    let remaining = remaining_budget(until, now);
-    assert!(
-        remaining <= 300,
-        "the retry must use the 300ms budget of the version it re-read, remaining {remaining}"
+    assert_eq!(
+        until,
+        expected_cutoff(start, next, deadline),
+        "the retry must use the budget of the version it re-read"
     );
 }
 
 #[tokio::test]
 async fn cutover_to_a_longer_budget_extends_the_queued_cutoff() {
-    let (until, now) = cutover_recomputes_the_wait_budget(300, 1_800).await;
-    let remaining = remaining_budget(until, now);
-    assert!(
-        remaining >= 1_799,
-        "the retry must use the 1800ms budget of the version it re-read, remaining {remaining}"
+    let start = 10_000;
+    let first = 300;
+    let next = 1_800;
+    let pool = saturated_pool(start, first).await;
+    let next_version = publish_with_budget(&pool.state, next).await;
+    let metrics = Arc::new(Metrics::default());
+    let meter = Meter::with_clock(pool.repo.clone(), metrics.clone(), pool.clock.clone());
+    meter.conflict.store(true, Ordering::SeqCst);
+    meter.pause_retry.store(true, Ordering::SeqCst);
+    let state = AgentState::new(meter.clone());
+    let deadline = start + 600_000;
+    let waiting = request("tenant", "prod", "cutover", "cutover-0", None);
+
+    let slow = state.clone();
+    let task = tokio::spawn(async move { slow.try_admit_service(&waiting, deadline).await });
+    tokio::time::timeout(Duration::from_secs(2), meter.paused.notified())
+        .await
+        .unwrap();
+    retarget_alias(&pool.state, "prod", &next_version).await;
+    meter.resume.notify_one();
+    let Admission::Full { until } = task.await.unwrap().unwrap() else {
+        panic!("a saturated pool must queue the request")
+    };
+    assert_eq!(
+        until,
+        expected_cutoff(start, next, deadline),
+        "the retry must use the budget of the version it re-read"
     );
 }

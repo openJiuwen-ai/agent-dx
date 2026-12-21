@@ -148,6 +148,7 @@ impl AgentState {
         )?;
         let session_key = session_key(scope)?;
         let receipt_key = receipt_key(&request.scope, &request.request_id)?;
+        let mut wait_started = None;
         for _ in 0..limits::CAS_ATTEMPTS {
             scan.more = false;
             if let Some(row) = self.store.get(&receipt_key).await? {
@@ -254,11 +255,15 @@ impl AgentState {
             };
             let Some((key, member_record, mut member)) = available else {
                 let wait_ms = pool.policy.admission_wait_ms(&template);
-                // The cutoff is derived from the version and alias policy this attempt
-                // read. A rejected CAS means nothing was queued yet, so the retry
-                // recomputes it from the pool it reads again. Once the waiter is
-                // queued its cutoff lives in the queue and is reused from there.
-                let until = now.saturating_add(u64::from(wait_ms)).min(deadline);
+                // The wait starts when this request first needed to queue and stays
+                // there. The budget may change when the alias is cut over, so it is
+                // resolved again on every attempt, but a rejected CAS queued nothing
+                // yet and must not extend the window.
+                let started = *wait_started.get_or_insert(now);
+                let until = started.saturating_add(u64::from(wait_ms)).min(deadline);
+                if until <= now {
+                    return Ok(Admission::DeadlineElapsed { until });
+                }
                 if let Some(w) = queue.items.iter().find(|w| w.matches(request)) {
                     return Ok(Admission::Full { until: w.until });
                 }
