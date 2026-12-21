@@ -238,24 +238,36 @@ def install_runtime(prefix: Path, package: Path, files: dict) -> None:
     init.mkdir(exist_ok=True)
     if any(p.name != "adx-init" for p in init.iterdir()):
         raise ValueError("unexpected init directory contents")
+    os.chown(init, 0, 0)
     init.chmod(0o555)
     image = files["runtime/adx-runtime-rootfs.img"]
     for name, path in (("runtime/adx-init", init / "adx-init"),
                        ("runtime/adx-runtime-rootfs.img", runtime / (image + ".erofs"))):
         if path.is_symlink():
             raise ValueError("invalid split runtime destination")
-        if path.exists() and sha256(path) == files[name]:
-            continue
-        if path.exists() and path.parent != init:
-            raise ValueError("unexpected split image digest")
+        is_init = path.parent == init
+        if path.exists():
+            info = path.stat()
+            # Replace a drifted init rather than modifying an inode that may be mounted.
+            valid_init = (info.st_uid, info.st_gid, info.st_mode) == (0, 0, stat.S_IFREG | 0o555)
+            if (not is_init or valid_init) and sha256(path) == files[name]:
+                continue
+            if not is_init:
+                raise ValueError("unexpected split image digest")
         with tempfile.TemporaryDirectory(dir=runtime) as stage:
             tmp = Path(stage) / "payload"
             shutil.copyfile(package / name, tmp)
             if sha256(tmp) != files[name]:
                 raise ValueError("split runtime digest mismatch")
             os.chown(tmp, 0, 0)
-            tmp.chmod(0o555 if path.parent == init else 0o444)
-            tmp.replace(path)
+            tmp.chmod(0o555 if is_init else 0o444)
+            if is_init:
+                init.chmod(0o755)
+            try:
+                tmp.replace(path)
+            finally:
+                if is_init:
+                    init.chmod(0o555)
 
 
 def main() -> None:

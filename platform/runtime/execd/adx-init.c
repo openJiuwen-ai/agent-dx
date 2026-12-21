@@ -13,6 +13,8 @@
 
 extern char **environ;
 
+static const int required_seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+
 static void fail(const char *op) {
     perror(op);
     _exit(127);
@@ -37,8 +39,7 @@ static void detach_init(void) {
         }
     }
     if (close(in)) fail("close init");
-    int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
-    if (fcntl(fd, F_ADD_SEALS, seals)) fail("seal init");
+    if (fcntl(fd, F_ADD_SEALS, required_seals)) fail("seal init");
     char *args[] = {"adx-init", "--sealed", NULL};
     syscall(SYS_execveat, fd, "", args, environ, AT_EMPTY_PATH);
     fail("execveat init");
@@ -51,7 +52,7 @@ int main(int argc, char **argv) {
     if (self < 0) fail("reopen init");
     int seals = fcntl(self, F_GET_SEALS);
     if (close(self) || argc != 2 || strcmp(argv[1], "--sealed") ||
-        seals != (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) return 127;
+        seals < 0 || (seals & required_seals) != required_seals) return 127;
 
     // Match init.rs. Wait only for the service and its reparented orphans.
     const int forwarded[] = {SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1,

@@ -145,3 +145,83 @@ fn running_migration_history_requires_archive_at_transfer() {
         .insert(RECOVERY_EXECD_HISTORY.into(), ROOT.into());
     crate::storage::validate_checkpoint_target(&stored.spec, &point, &source).unwrap();
 }
+
+fn versioned_node(mut node: Node, version: &str) -> Node {
+    node.id = version.into();
+    node.labels.insert("NODE_ID".into(), version.into());
+    node.labels.insert("zone".into(), version.into());
+    deploy(&mut node, version);
+    node
+}
+
+#[test]
+fn create_candidates_do_not_cross_execd_versions() {
+    for cache in [0, 32] {
+        for order in [["a", "b"], ["b", "a"]] {
+            let config = crate::SchedulerConfig {
+                candidate_cache_entries: cache,
+                ..Default::default()
+            };
+            let mut scheduler = Coordinator::with_config(1, Placement::Pack, config).unwrap();
+            let (mut stored, mut point, node) = fixture();
+            scheduler
+                .register(versioned_node(node.clone(), "a"))
+                .unwrap();
+            scheduler.register(versioned_node(node, "b")).unwrap();
+            for version in order {
+                bind(&mut stored, &mut point, version);
+                stored.spec.id = version.into();
+                scheduler.submit(stored.spec.clone()).unwrap();
+                let assigned = scheduler.schedule(0).unwrap();
+                assert_eq!(
+                    assigned.map(|a| a.node_id),
+                    Some(version.into()),
+                    "cache={cache}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_spread_excludes_incompatible_execd_domains() {
+    use adx_core::scheduling::{SpreadMode, TopologySpread};
+
+    let (mut stored, mut point, mut node) = fixture();
+    bind(&mut stored, &mut point, "a");
+    let mut scheduler = Coordinator::new(1, Placement::Pack).unwrap();
+    node.capacity.cpu_millis *= 4;
+    node.capacity.memory_bytes *= 4;
+    scheduler
+        .register(versioned_node(node.clone(), "a"))
+        .unwrap();
+    let mut b = versioned_node(node, "b");
+    b.labels.remove(RECOVERY_EXECD_HISTORY);
+    scheduler.register(b.clone()).unwrap();
+    for id in ["one", "two"] {
+        let mut spec = stored.spec.clone();
+        spec.id = id.into();
+        scheduler.submit(spec).unwrap();
+        assert_eq!(scheduler.schedule(0).unwrap().unwrap().node_id, "a");
+    }
+    assert_eq!(scheduler.stats(0).unwrap().cache_hits, 1);
+    stored.spec.scheduling.topology_spread.push(TopologySpread {
+        selector: Default::default(),
+        topology_key: "zone".into(),
+        min_domains: 1,
+        max_skew: 1,
+        when_unsatisfiable: SpreadMode::DoNotSchedule,
+    });
+    let plan = checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).unwrap();
+    assert_eq!(
+        scheduler.recovery_candidate(&plan).unwrap().as_deref(),
+        Some("a")
+    );
+    // Once B can fetch A, the empty domain must count again.
+    deploy(&mut b, "b");
+    scheduler.register(b).unwrap();
+    assert_eq!(
+        scheduler.recovery_candidate(&plan).unwrap().as_deref(),
+        Some("b")
+    );
+}

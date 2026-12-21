@@ -9,6 +9,6 @@ tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
 chmod 0755 "$tree"
 install -D -m 0755 "$output/adx-execd" "$tree/usr/local/bin/adx-execd"
-if [[ -f $2 ]]; then install -m 0755 "$2" "$tree/usr/local/bin/envd"; fi
+if [[ -f ${2:-} ]]; then install -m 0755 "$2" "$tree/usr/local/bin/envd"; fi
 mkfs.erofs -T 0 -U 00000000-0000-0000-0000-000000000000 -E noinline_data "$output/adx-bootstrap.img" "$tree"
 fsck.erofs "$output/adx-bootstrap.img"

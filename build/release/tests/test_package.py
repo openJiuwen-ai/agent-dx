@@ -83,6 +83,18 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(installed.stat().st_mode & 0o7777, 0o555)
             self.assertEqual((prefix / "runtime" / (pkg.sha(image) + ".erofs")).read_bytes(), b"guest")
             self.assertEqual((tree / "usr/local/bin/adx-execd").read_bytes(), b"original")
+            os.chown(installed.parent, 0, 1)
+            os.chown(installed, 0, 1)
+            installed.chmod(0o644)
+            install_runtime(prefix, package, files)
+            for path in (installed.parent, installed):
+                info = path.stat()
+                self.assertEqual((info.st_uid, info.st_gid, info.st_mode & 0o7777), (0, 0, 0o555))
+            init.write_bytes(b"updated")
+            files["runtime/adx-init"] = pkg.sha(init)
+            install_runtime(prefix, package, files)
+            self.assertEqual(installed.read_bytes(), b"updated")
+            self.assertEqual(installed.parent.stat().st_mode & 0o7777, 0o555)
             (installed.parent / "extra").touch()
             with self.assertRaises(ValueError):
                 install_runtime(prefix, package, files)

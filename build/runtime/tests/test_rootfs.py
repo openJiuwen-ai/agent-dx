@@ -57,6 +57,16 @@ def fixture(base):
 
 
 class RuntimeRootfsTests(unittest.TestCase):
+    @unittest.skipUnless(all(shutil.which(cmd) for cmd in ('musl-gcc', 'mkfs.erofs', 'fsck.erofs')),
+                         'requires native bootstrap tools')
+    def test_bootstrap_without_envd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'adx-execd').write_bytes(b'execd')
+            subprocess.run(['/bin/bash', 'build/runtime/build-bootstrap.sh', tmp],
+                           cwd=Path(__file__).resolve().parents[3], check=True)
+            self.assertTrue((root / 'adx-bootstrap.img').is_file())
+
     def test_reuse_checks_inputs_and_previous_payload(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
