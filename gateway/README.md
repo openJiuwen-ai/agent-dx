@@ -14,6 +14,8 @@ the first adapter, not part of the generic relay contract:
 * `IngressRouteResolver` reads the shared in-memory `RouteStore`. The production Ingress discovers Coordinator through Redis, receives an initial full route snapshot followed by gRPC deltas, and verifies API keys through Coordinator with a bounded short-lived cache.
 * `ingress::IngressExtension` lets external recipes (such as [`adx-agent-gateway`](../recipes/adx-run/gateway/Cargo.toml) in [`recipes/adx-run/`](../recipes/adx-run/README.md)) compose domain routes and listeners in-process with `data-plane-gateway` without adding a dependency from core `gateway/` onto Agent crates.
 
+The nested [`egress`](egress/Cargo.toml) crate (`adx-egress`) is the node-local Egress data plane. It is a bottom-layer, self-contained module of the relay domain: it depends only on platform infrastructure crates (`adx-core`, `adx-protocol`, `adx-observability`) and third-party libraries, and references no code of the process that hosts it. Relay hosts it in both process forms; see [Egress data plane](#egress-data-plane).
+
 The typed public Ingress → Relay → EXECD operations are defined by the
 [`data-plane.yaml`](../platform/api/openapi/data-plane.yaml) OpenAPI contract.
 Generic port forwarding and reverse tunnels carry application-defined protocols
@@ -380,7 +382,7 @@ Compression failure retains the uncompressed staging file and reports an error
 rather than deleting log data. When a dedicated access file exists, enabled access/audit events go there. Without a file sink, enabled events enter stdout. The access and audit enable switches are independent; disabling one drops its corresponding events.
 
 Ingress also replaces Traefik for the existing public control-plane
-surface. Only a fixed set of paths such as `/api/environment`, `/functions`,
+surface. Only a fixed set of paths such as `/api/environment`, `/api/admin`, `/functions`,
 `/serverless`, `/terminal`, `/invocations`, and `/global-scheduler` is proxied to the configured
 `ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS` (leading and trailing whitespace
 is ignored). For a separate HTTPS API Server,
@@ -436,6 +438,14 @@ failures retry at most once per second without stopping data traffic.
 Adxlet validates the session and snapshot order. An absent or expired
 observation is unknown, never evidence of idleness. Session registration, startup reconciliation and process assembly are wired by Adxlet in both process modes. See [protocol boundaries](../platform/api/proto/README.md).
 
+### Egress data plane
+
+Relay hosts the transparent IPv4 TCP listener. sandboxd alone owns packet
+steering. Adxlet installs rules only for opted-in environments on capable runtimes over
+the private Unix control socket. HTTP/1.1 requests are checked individually;
+Execd's exact internal destination is relayed as a byte stream.
+See [deployment and policy semantics](../docs/testing/relay-process-modes.md#egress-数据面的托管).
+
 The source layout follows the process and responsibility boundary:
 
 ```text
@@ -444,6 +454,9 @@ src/common/    CONNECT metadata and RouteInfo model
 src/node/      H2 admission, TCP relay, activity tracking/client
 src/ingress/      route store/watcher, resolver, H2 and backend HTTP pools,
                direct H2 L4 connector, HTTP/WebSocket and CONNECT serving
+egress/        Node-local Egress data plane (`adx-egress`): selective delivery, static
+               adjudication, HTTP forward plane and control contract server
+src/egress_host.rs  Egress data plane hosted by the Relay service
 ```
 
 Run the complete local protocol matrix with:

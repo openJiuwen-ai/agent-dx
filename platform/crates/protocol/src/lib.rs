@@ -7,6 +7,7 @@ mod checkpoint_cleanup;
 pub mod directory;
 mod envd;
 mod environment_control;
+mod inline_access;
 pub mod inspection;
 pub use admission::{scheduling_deadline, scheduling_failure};
 mod runtime_profile;
@@ -77,6 +78,7 @@ impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
         let spec = Self {
             run_policy: value.run_policy.map(TryInto::try_into).transpose()?,
             envd: value.envd.map(Into::into),
+            access: value.access.map(TryInto::try_into).transpose()?,
             compatibility: value.compatibility.map(Into::into),
             runtime_profile: value.runtime_profile.map(TryInto::try_into).transpose()?,
             snapshot_id: value.snapshot_id,
@@ -118,6 +120,7 @@ impl From<adx_core::EnvironmentSpec> for control::EnvironmentSpec {
             snapshot_oversubscription: None,
             run_policy: value.run_policy.map(Into::into),
             envd: value.envd.map(Into::into),
+            access: value.access.map(Into::into),
             compatibility: value.compatibility.map(Into::into),
             runtime_profile: value.runtime_profile.map(Into::into),
             snapshot_id: value.snapshot_id,
@@ -200,6 +203,22 @@ mod tests {
                 gateway_auth: false,
                 access_token: Some("a".repeat(32)),
                 ingress_sources: Vec::new(),
+            }),
+            access: Some(adx_core::inline_access::EnvironmentAccessConfig {
+                inline_policy: Some(adx_core::inline_access::InlinePolicy {
+                    rules: vec![adx_core::inline_access::EgressRule {
+                        r#match: adx_core::inline_access::EgressMatch {
+                            scheme: "http".into(),
+                            host: "api.example.com".into(),
+                            port: 80,
+                            method: Some("POST".into()),
+                            path_exact: Some("/api".into()),
+                        },
+                        set_request_headers: [("X-API-Key".to_string(), "secret".to_string())]
+                            .into_iter()
+                            .collect(),
+                    }],
+                }),
             }),
             compatibility: Some(adx_core::environment_control::EnvironmentCompatibility {
                 template_id: "template-id".into(),
@@ -786,6 +805,13 @@ pub mod runtime {
     tonic::include_proto!("adx.runtime.v1");
 }
 pub mod runtime_stream;
+
+/// Node-local control contract of the Egress data plane
+/// (`egress_control.proto`). The node control plane is the only client; the
+/// server is the Egress data plane hosted by Relay.
+pub mod egress_control {
+    tonic::include_proto!("adx.egress.control.v1");
+}
 
 impl TryFrom<control::RetentionPolicy> for adx_core::lifecycle::RetentionPolicy {
     type Error = Error;

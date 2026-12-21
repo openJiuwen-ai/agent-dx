@@ -48,15 +48,17 @@ impl Directory {
             Some(Instant::now() + Duration::from_millis(frame.valid_for_millis.min(5000)));
         Ok(())
     }
-    pub fn select(&mut self) -> Option<pb::NodeEndpoint> {
+    fn select_filtered(&mut self, access_runtime: Option<&str>) -> Option<pb::NodeEndpoint> {
         if self.valid_until.is_none_or(|t| Instant::now() >= t) {
             return None;
         }
-        let available = self
-            .nodes
-            .iter()
-            .filter(|node| node.endpoint.accepting_allocations)
-            .count();
+        let eligible = |node: &NodeEntry| {
+            node.endpoint.accepting_allocations
+                && access_runtime.is_none_or(|class| {
+                    adx_core::scheduling::supports_inline_access(&node.labels, class)
+                })
+        };
+        let available = self.nodes.iter().filter(|node| eligible(node)).count();
         if available == 0 {
             return None;
         }
@@ -64,21 +66,27 @@ impl Directory {
         let node = self
             .nodes
             .iter()
-            .filter(|node| node.endpoint.accepting_allocations)
+            .filter(|node| eligible(node))
             .nth(self.next)
             .map(|node| node.endpoint.clone());
         self.next += 1;
         node
     }
+    pub fn select(&mut self) -> Option<pb::NodeEndpoint> {
+        self.select_filtered(None)
+    }
     /// Keep hard node placement on its only eligible entry node. The node
     /// still performs authoritative local admission and Coordinator claim;
     /// this only avoids a guaranteed miss and central forwarding hop.
+    /// Access-managed creates only enter nodes that reported the inline
+    /// access capability; otherwise the central Coordinator decides.
     pub fn select_for(&mut self, spec: &pb::EnvironmentSpec) -> Option<pb::NodeEndpoint> {
+        let access_runtime = spec.access.as_ref().map(|_| spec.runtime_class.as_str());
         let Some(scheduling) = spec.scheduling.clone() else {
-            return self.select();
+            return self.select_filtered(access_runtime);
         };
         let Ok(policy): Result<SchedulingPolicy, _> = scheduling.try_into() else {
-            return self.select();
+            return self.select_filtered(access_runtime);
         };
         let has_hard_node = !policy.required_node.is_empty()
             || policy
@@ -86,7 +94,7 @@ impl Directory {
                 .iter()
                 .any(|group| group.required && group.target == PlacementTarget::Node);
         if !has_hard_node {
-            return self.select();
+            return self.select_filtered(access_runtime);
         }
         if self.valid_until.is_none_or(|t| Instant::now() >= t) {
             return None;
@@ -95,6 +103,11 @@ impl Directory {
             .nodes
             .iter()
             .filter(|node| node.endpoint.accepting_allocations)
+            .filter(|node| {
+                access_runtime.is_none_or(|class| {
+                    adx_core::scheduling::supports_inline_access(&node.labels, class)
+                })
+            })
             .filter(|node| {
                 policy.matches_node(&node.labels)
                     && policy
@@ -115,7 +128,7 @@ impl Directory {
             })
             .collect::<Vec<_>>();
         if matches.is_empty() {
-            return self.select();
+            return self.select_filtered(access_runtime);
         }
         self.next %= matches.len();
         let node = matches[self.next].endpoint.clone();
@@ -257,6 +270,42 @@ mod tests {
         };
 
         assert_eq!(d.select_for(&spec).unwrap().node_id, "b");
+    }
+
+    #[test]
+    fn access_only_enters_a_node_that_verified_the_requested_class() {
+        let mut directory = Directory::default();
+        let node = |id: &str, value: &str| pb::NodeEndpoint {
+            node_id: id.into(),
+            address: format!("{id}:9000"),
+            relay_address: format!("{id}:9443"),
+            session_id: "boot".into(),
+            accepting_allocations: true,
+            labels: [(
+                adx_core::scheduling::NODE_INLINE_ACCESS_LABEL.into(),
+                value.into(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        directory
+            .update(pb::NodeDirectory {
+                epoch: 1,
+                nodes: vec![node("old", "v1"), node("new", "v1:runc")],
+                valid_for_millis: 1000,
+            })
+            .unwrap();
+        let mut spec = pb::EnvironmentSpec {
+            runtime_class: "runc".into(),
+            access: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(directory.select_for(&spec).unwrap().node_id, "new");
+        spec.runtime_class = "runsc".into();
+        assert_eq!(directory.select_for(&spec).unwrap().node_id, "old");
+        spec.runtime_class = "kata".into();
+        assert!(directory.select_for(&spec).is_none());
     }
 
     #[test]

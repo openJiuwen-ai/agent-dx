@@ -24,6 +24,7 @@ struct Server {
     running: Arc<Mutex<bool>>,
     pending: Arc<Mutex<bool>>,
     advertise_pending: bool,
+    selective_class: Option<String>,
     xpu: Arc<Mutex<Vec<XpuAllocation>>>,
     entered: Arc<Semaphore>,
     release: Arc<Semaphore>,
@@ -52,6 +53,7 @@ impl Default for Server {
             running: Arc::default(),
             pending: Arc::default(),
             advertise_pending: false,
+            selective_class: None,
             xpu: Arc::default(),
             entered: Arc::new(Semaphore::new(0)),
             release: Arc::new(Semaphore::new(1)),
@@ -233,6 +235,7 @@ impl sandbox_service_server::SandboxService for Server {
             status: 0,
             exit_code: 137,
             message: self.exit_message.clone().unwrap_or_default(),
+            ..Default::default()
         });
         if let Some(reason) = self.exit_reason {
             response
@@ -253,14 +256,23 @@ impl sandbox_service_server::SandboxService for Server {
         {
             return Err(Status::unavailable("environment service not ready"));
         }
+        let mut runtimes = vec![RuntimeInfo {
+            runtime_class: "runsc".into(),
+            supports_checkpoint_restore: true,
+            selective_egress_v1: false,
+            checkpoint_handoff_path: "/run/backend/checkpoint".into(),
+            restore_env_path: "/run/backend/environment".into(),
+        }];
+        if let Some(class) = &self.selective_class {
+            runtimes.push(RuntimeInfo {
+                runtime_class: class.clone(),
+                selective_egress_v1: true,
+                ..Default::default()
+            });
+        }
         Ok(Response::new(ListAvailableRuntimesResponse {
-            runtime_classes: vec!["runsc".into()],
-            runtimes: vec![RuntimeInfo {
-                runtime_class: "runsc".into(),
-                supports_checkpoint_restore: true,
-                checkpoint_handoff_path: "/run/backend/checkpoint".into(),
-                restore_env_path: "/run/backend/environment".into(),
-            }],
+            runtime_classes: runtimes.iter().map(|r| r.runtime_class.clone()).collect(),
+            runtimes,
         }))
     }
     async fn set_network_policy(
@@ -338,6 +350,42 @@ async fn discovers_runtime_classes_from_sandboxd_uds() {
 }
 
 #[tokio::test]
+async fn selective_delivery_rechecks_the_requested_class_before_each_rpc() {
+    let server = Server {
+        selective_class: Some("runc".into()),
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let mut source = spec();
+    source.access = Some(
+        serde_json::from_value(serde_json::json!({
+            "inlinePolicy":{"rules":[{"match":{"host":"reports.example.test"}}]}
+        }))
+        .unwrap(),
+    );
+    let checkpoint = tempfile::tempdir().unwrap();
+    for outcome in [
+        adapter.start(&source, "start", 1, &[]).await.map(|_| ()),
+        adapter
+            .restore(&source, "restore", 1, &[], checkpoint.path())
+            .await
+            .map(|_| ()),
+        adapter.apply_network("update", &source).await,
+    ] {
+        assert!(
+            matches!(outcome, Err(adx_core::Error::Unavailable(message)) if message.contains("selective egress"))
+        );
+    }
+    assert!(server.starts.lock().unwrap().is_empty());
+    assert!(server.network_updates.lock().unwrap().is_empty());
+    source.runtime_class = "runc".into();
+    adapter.start(&source, "allowed", 1, &[]).await.unwrap();
+    assert_eq!(server.starts.lock().unwrap()[0].runtime, "runc");
+    adapter.apply_network("allowed", &source).await.unwrap();
+    assert_eq!(server.network_updates.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn running_runsc_retains_input_after_restore_acknowledgement() {
     let (adapter, _server) = connect(Server::default()).await;
     let mut source = spec();
@@ -359,6 +407,7 @@ fn spec() -> EnvironmentSpec {
         run_policy: None,
         compatibility: None,
         runtime_profile: None,
+        access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),

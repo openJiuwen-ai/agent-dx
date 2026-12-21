@@ -65,6 +65,10 @@ impl RpcClient {
             caller: Caller(Some(principal)),
         }
     }
+    /// Whether this client authenticates and encrypts its connections with mTLS.
+    pub fn is_encrypted(&self) -> bool {
+        self.tls.is_some()
+    }
     pub fn endpoint(&self, address: &str) -> Result<Endpoint, std::io::Error> {
         let scheme = if self.tls.is_some() { "https" } else { "http" };
         let address = if address.contains("://") {

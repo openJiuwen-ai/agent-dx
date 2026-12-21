@@ -381,6 +381,10 @@ class EnvironmentClient:
         """Reject unsupported servers before sending a timeout-dependent create."""
         self._require_capability("tunnel-http-timeout-v1", "tunnel HTTP timeouts")
 
+    def require_inline_access(self) -> None:
+        """Reject unsupported servers before sending an access-managed create."""
+        self._require_capability("inline-access-v1", "inline egress access configuration")
+
     def _require_capability(self, name: str, description: str) -> None:
         response = self._control_read_get(f"{self._base}/capabilities", headers={"X-Auth": self._token}, timeout=10)
         if response.status_code in (404, 405, 501):

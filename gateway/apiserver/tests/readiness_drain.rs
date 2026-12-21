@@ -72,6 +72,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
     list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    get_capabilities(GetCapabilitiesRequest) -> GetCapabilitiesResponse,
     get_environment_control(GetEnvironmentControlRequest) -> EnvironmentControlRecord,
     batch_get_environment_control(BatchGetEnvironmentControlRequest)
         -> BatchGetEnvironmentControlResponse,

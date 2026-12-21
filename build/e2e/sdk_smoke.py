@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Public, installed SDK acceptance against a real provisioned ADX platform."""
 
+# CLI progress and the JSON result are part of the acceptance driver output.
+# ruff: noqa: T201
+
 import argparse
 import importlib.metadata
 import json
@@ -17,6 +20,7 @@ parser.add_argument('--image', required=True)
 parser.add_argument('--ca', type=pathlib.Path, required=True)
 parser.add_argument('--output', type=pathlib.Path, required=True)
 parser.add_argument('--runtime', default='runc')
+parser.add_argument('--require-access', action='store_true', help='Require a schedulable inline Access v1 node')
 args = parser.parse_args()
 os.environ['SSL_CERT_FILE'] = str(args.ca.resolve())
 from adx_environment import ConnectionConfig, Environment
@@ -37,6 +41,13 @@ connection = ConnectionConfig(
 )
 instances = []
 try:
+    if args.require_access:
+        from adx_environment import resources
+        from egress_ready import wait_for_access
+
+        start = time.monotonic()
+        result['access_node'] = wait_for_access(lambda: resources(connection=connection), runtime=args.runtime)
+        result['cases'].append({'id': 'access.ready', 'status': 'passed', 'seconds': time.monotonic() - start})
     for i in range(2):
         start = time.monotonic()
         s = Environment(

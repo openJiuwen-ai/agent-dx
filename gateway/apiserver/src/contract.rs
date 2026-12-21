@@ -63,6 +63,8 @@ struct Create {
     #[serde(rename = "dataPlane")]
     data_plane: Value,
     tunnel: Tunnel,
+    /// Optional HTTP constraints over an existing network policy.
+    access: Option<adx_core::inline_access::EnvironmentAccessConfig>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -796,10 +798,21 @@ pub fn create_spec_with_oversubscription(
     if let Some(e) = runtime_profile {
         e.validate().map_err(|e| invalid(&e.to_string()))?;
     }
+    if body
+        .as_object()
+        .is_some_and(|object| object.get("access").is_some_and(Value::is_null))
+    {
+        return Err(invalid("access must be an object when present"));
+    }
     let mut r: Create =
         serde_json::from_value(body).map_err(|_| invalid("invalid create request"))?;
     if caller.tenant_id.is_empty() {
         return Err(Status::unauthenticated("verified identity required"));
+    }
+    if r.access.is_some() && !caller.administrator {
+        return Err(Status::permission_denied(
+            "administrator permission required to configure inline access rules",
+        ));
     }
     let rootfs_value = std::mem::take(&mut r.rootfs);
     let mut root = rootfs(rootfs_value, &r.image)?;
@@ -1203,6 +1216,18 @@ pub fn create_spec_with_oversubscription(
     } else {
         None
     };
+    let access = r
+        .access
+        .map(|config| -> Result<pb::EnvironmentAccessConfig, Status> {
+            if config.rules().is_empty() {
+                return Err(invalid("access requires 1..=100 HTTP rules"));
+            }
+            config
+                .validate()
+                .map_err(|error| invalid(&error.to_string()))?;
+            Ok(config.into())
+        })
+        .transpose()?;
     Ok(pb::EnvironmentSpec {
         snapshot_oversubscription: oversubscription
             .filter(|_| snapshot.is_some())
@@ -1212,6 +1237,7 @@ pub fn create_spec_with_oversubscription(
         run_policy: None,
         compatibility: None,
         runtime_profile,
+        access,
         id: format!("{}-{}", r.namespace, r.name),
         tenant_id: caller.tenant_id.clone(),
         image: root.imageurl.trim().into(),

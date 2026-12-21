@@ -1,4 +1,4 @@
-use adx_core::scheduling::NODE_HOST_UUID_LABEL;
+use adx_core::scheduling::{NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL};
 use adx_process::{read_config, shutdown};
 use adx_protocol::control as pb;
 use adx_transport::rpc::{RpcChannel, RpcClient};
@@ -106,6 +106,9 @@ struct Config {
     network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     #[serde(default)]
     platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
+    /// Egress data plane of this node; absent on nodes without one.
+    #[serde(default)]
+    egress: Option<adxlet::egress_config::EgressSection>,
 }
 fn reconciliation_full_interval() -> u64 {
     60
@@ -461,6 +464,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
         })
         .transpose()?;
+    // The Egress data plane is hosted by Relay: in the embedded form this
+    // process starts it next to the relay service, in the standalone form
+    // the `adx-relay` process hosts it. Either way the node process drives
+    // it through the control socket of the `egress_control` contract, never
+    // by an in-process call.
+    let node_egress = match config.egress.as_ref() {
+        Some(section) => Some(match config.proxy_mode {
+            adxlet::proxy::ProxyMode::Embedded => {
+                section.embedded(&config.proxy_socket, Vec::new())?
+            }
+            adxlet::proxy::ProxyMode::Standalone => section.standalone(&config.proxy_socket)?,
+        }),
+        None => None,
+    };
+    let egress_control = match &node_egress {
+        Some(egress) => Some(Arc::new(adxlet::egress_control::EgressControl::new(
+            egress.control_socket().to_path_buf(),
+            timeout,
+        )?)),
+        None => None,
+    };
     let runtime_config = RuntimeConfig {
         runtime_profile: config.runtime_profile,
         checkpoint_runtime_binaries: config.checkpoint_runtime_binaries,
@@ -535,6 +559,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_max_concurrent_checkpoints(config.max_concurrent_checkpoints)?
     .with_health_check(config.execd_health_failure_threshold)?;
+    if let Some(control) = &egress_control {
+        manager = manager.with_egress(control.clone())?;
+    }
     let checkpoint_storage = match (config.checkpoint_dir, config.checkpoint_storage) {
         (Some(root), None) => Some(adxlet::checkpoint::StorageConfig::Local { root }),
         (None, storage) => storage,
@@ -575,16 +602,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.update_devices(o.devices.clone(), valid)?;
     let embedded = if config.proxy_mode == adxlet::proxy::ProxyMode::Embedded {
         adx_process::resource::raise_nofile_soft_limit_from_env()?;
+        // The embedded Relay hosts the Egress data plane of this node: it
+        // is bound before Relay serves and shares Relay's lifetime.
+        let egress = match &node_egress {
+            Some(egress) => Some(
+                egress
+                    .data_plane()
+                    .cloned()
+                    .ok_or("the embedded Egress data plane was not assembled")?,
+            ),
+            None => None,
+        };
         Some(
             adxlet::proxy::EmbeddedProxy::start(
                 data_plane_gateway::config::RelayConfig::from_env()?,
                 &config.proxy_socket,
+                egress,
             )
             .await?,
         )
     } else {
         None
     };
+    // Do not gate ordinary node admission on an optional Egress listener.
     let mut labels = config.labels;
     labels.retain(|key, _| !key.starts_with("ADX_RECOVERY_") && key != "ADX_CHECKPOINT_SCOPE");
     labels.extend(runtime.recovery_labels());
@@ -592,6 +632,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         labels.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
     }
     labels.remove(NODE_HOST_UUID_LABEL);
+    labels.remove(NODE_INLINE_ACCESS_LABEL);
     match read_host_uuid(Path::new(DMI_HOST_UUID_PATH)) {
         Ok(host_uuid) => {
             labels.insert(NODE_HOST_UUID_LABEL.into(), host_uuid.to_string());
@@ -702,6 +743,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::future::pending::<adx_core::Result<()>>().await
         }
     };
+    let egress_replay = async {
+        let Some(control) = &egress_control else {
+            return std::future::pending::<adx_core::Result<()>>().await;
+        };
+        let mut previous = None;
+        loop {
+            // sandboxd periodically probes Relay, so readiness may arrive after
+            // the first node report. Only advertise Access after both agree.
+            let classes = runtime.selective_egress_classes().await;
+            let ready = match control.listener().await {
+                Ok(state) if !classes.is_empty() => {
+                    if previous == Some(state.instance) {
+                        true
+                    } else if let Err(error) = manager.replay_egress_adoption().await {
+                        adx_observability::warn!(%error, "egress binding replay failed");
+                        false
+                    } else {
+                        previous = Some(state.instance);
+                        true
+                    }
+                }
+                _ => false,
+            };
+            observed.send_modify(|snapshot| {
+                snapshot.selective_egress = if ready { classes } else { vec![] }
+            });
+            tokio::time::sleep(period).await;
+        }
+    };
     let pressure_samples = async {
         if let (Some(config), Some(gate)) = (&config.pressure, &mut pressure_gate) {
             if let Some(paths) = config.paths() {
@@ -752,6 +822,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capacity_samples,
             capability_samples,
             sandboxd_health_samples,
+            egress_replay,
             pressure_samples
         )?;
         Ok::<(), Box<dyn std::error::Error>>(())
@@ -1138,6 +1209,36 @@ mod tests {
             Some(ResourceSource::Auto { .. })
         ));
         assert!(config.checkpoint_dir.is_none());
+    }
+
+    #[test]
+    fn egress_example_names_the_control_contract_of_a_standalone_relay() {
+        let config: Config = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node.json"
+        )))
+        .unwrap();
+        assert!(config.proxy_mode == adxlet::proxy::ProxyMode::Standalone);
+        let section = config
+            .egress
+            .expect("node.json documents the egress section");
+        let egress = section.standalone(&config.proxy_socket).unwrap();
+        // The default control socket sits next to the relay route socket.
+        assert_eq!(
+            egress.control_socket(),
+            Path::new("/opt/adx/run/egress-control.sock")
+        );
+        assert!(egress.data_plane().is_none());
+    }
+
+    #[test]
+    fn a_node_without_an_egress_section_assembles_no_data_plane() {
+        let config: Config = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node-jiuwenbox.json"
+        )))
+        .unwrap();
+        assert!(config.egress.is_none());
     }
 
     #[test]

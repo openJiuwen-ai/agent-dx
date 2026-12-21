@@ -1510,7 +1510,9 @@ components:
       - status
       additionalProperties: false
       description: PTY stdout may include terminal echo and framing markers; the SDK strips framing. Running has
-        no exit_code.
+        no exit_code. If the shell exits without a marker, polls remain nonblocking and report running until
+        the reader finishes or one second passes from the first observed exit. The terminal poll returns
+        the shell exit code and the output collected so far.
     ProcessExecRequest:
       type: object
       properties:

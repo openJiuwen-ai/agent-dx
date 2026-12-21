@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from cgroup_limits import v2_directory
-from network_config import sandboxd_gateway_range
+from network_config import configure_egress, sandboxd_gateway_range, sandboxd_network
 
 logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
 
@@ -110,6 +110,13 @@ admin = PRIVATE / 'admin-key'
 if not admin.exists():
     admin.write_text(secrets.token_hex(32))
     admin.chmod(0o600)
+# Administrator of the business tenant: access artifacts are tenant-scoped,
+# so publishing policies for e2e-owned environments needs an administrator
+# whose tenant matches the environment owner.
+admin_e2e = PRIVATE / 'admin-e2e-key'
+if not admin_e2e.exists():
+    admin_e2e.write_text(secrets.token_hex(32))
+    admin_e2e.chmod(0o600)
 
 
 def tls(n, peers):
@@ -130,7 +137,12 @@ R.mkdir(exist_ok=True)
 runsc_node = os.getenv('ADX_E2E_RUNSC_NODE', '')
 if runsc_node not in ('', 'node1', 'node2'):
     raise ValueError('invalid E2E runsc node')
-runsc_enabled = runsc_node == node
+egress_flag = os.getenv('ADX_E2E_EGRESS', '0')
+if egress_flag not in ('0', '1'):
+    raise ValueError('invalid E2E egress mode')
+egress_needs_runsc = os.getenv('ADX_TEST_RUNTIME', 'runsc') == 'runsc'
+egress_enabled = egress_flag == '1' and (not egress_needs_runsc or runsc_node in ('', node))
+runsc_enabled = runsc_node == node or (egress_enabled and egress_needs_runsc)
 if runsc_enabled and not pathlib.Path('/usr/local/bin/runsc').is_file():
     raise RuntimeError('selected heterogeneous runtime worker has no runsc binary')
 runsc_basic = 'runsc = ""\n' if runsc_enabled else ''
@@ -158,10 +170,7 @@ if registry_auth.exists():
 (R / 'config.toml').write_text(f'''rootDir = "{R}/root"
 storeDir = "{R}/store"
 [plugin.network]
-ip_range = "{sandboxd_gateway_range(node)}"
-nat_backend = "iptables"
-enable_local_dnat = true
-enable_network_acl = true
+{sandboxd_network(node, egress_enabled)}
 [plugin.resource]
 disable_cgroup = false
 cpu_limit_mode = "quota"
@@ -268,6 +277,7 @@ if node == 'node1':
         },
         'bootstrap_credentials': [
             {'key_file': str(admin), 'tenant_id': 'admin', 'administrator': True, 'expires_at_unix_seconds': 0},
+            {'key_file': str(admin_e2e), 'tenant_id': 'e2e', 'administrator': True, 'expires_at_unix_seconds': 0},
             {'key_file': str(key), 'tenant_id': 'e2e', 'administrator': False, 'expires_at_unix_seconds': 0},
             {'key_file': str(other), 'tenant_id': 'e2e-other', 'administrator': False, 'expires_at_unix_seconds': 0},
         ],
@@ -341,9 +351,12 @@ node_config['runtime_control'] = {
     'advertised_address': f'http://{bridge_ip}:19003',
     'key_file': str(P / 'runtime-control-key'),
 }
+relay_env = np.copy()
+if egress_enabled:
+    configure_egress(node_config, relay_env, f'{socket.gethostbyname(host)}:14317')
 add(node, 'adxlet', node_config, np)
 if relay_mode == 'standalone':
-    add('relay', 'relay', {}, np)
+    add('relay', 'relay', {}, relay_env)
 if node == 'node1':
     ingress_mode = os.getenv('ADX_E2E_INGRESS_MODE', 'embedded')
     if ingress_mode not in ('embedded', 'standalone'):

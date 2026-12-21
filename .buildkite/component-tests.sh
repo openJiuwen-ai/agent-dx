@@ -13,7 +13,7 @@ case "$component" in
     export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/redis-component"
     ;;
   gateway)
-    packages=(adx-apiserver data-plane-gateway)
+    packages=(adx-apiserver data-plane-gateway adx-egress)
     ;;
   execd)
     packages=(adx-execd)
@@ -40,6 +40,10 @@ if [[ $component == platform ]]; then
   echo '--- :test_tube: Redis snapshot retirement and inventory recovery'
   cargo test --locked --package=adx-coordinator --lib --test snapshots -j "${JOBS:-4}" \
     -- --ignored --test-threads=1 snapshot_retirement collection_removes_only_finished_agent_families
+  echo '--- :test_tube: Redis inline access reservation and publication'
+  cargo test --locked --package=adx-coordinator --lib -j "${JOBS:-4}" \
+    -- --ignored --test-threads=1 assigned_reservation_carries_the_create_time_access_authority \
+    first_publication_installs_the_access_authority_of_a_memory_reservation
   echo '--- :test_tube: Redis lease and standby ST'
   lease_args=(--ignored --test-threads=1)
   for test in \

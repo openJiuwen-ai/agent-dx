@@ -1,6 +1,10 @@
 //! Optional process composition. Both modes keep the same protected binding RPC.
 use adx_core::{Error, Result};
-use data_plane_gateway::{config::RelayConfig, node::RelayService};
+use data_plane_gateway::{
+    config::RelayConfig,
+    egress_host::{EgressHost, EgressServiceConfig},
+    node::RelayService,
+};
 use std::path::Path;
 use tokio::{sync::oneshot, task::JoinHandle};
 #[derive(Default, serde::Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +26,15 @@ pub struct EmbeddedProxy {
     task: JoinHandle<Result<()>>,
 }
 impl EmbeddedProxy {
-    pub async fn start(config: RelayConfig, route_socket: &Path) -> Result<Self> {
+    /// Start Relay in this process. `egress` is the node's Egress data
+    /// plane, when the node configuration carries one: it is bound before
+    /// Relay serves and shares its lifetime, so a data plane that cannot
+    /// start fails this process, and the process stops when either stops.
+    pub async fn start(
+        config: RelayConfig,
+        route_socket: &Path,
+        egress: Option<EgressServiceConfig>,
+    ) -> Result<Self> {
         let dir = config
             .activity_uds_dir
             .as_ref()
@@ -32,9 +44,15 @@ impl EmbeddedProxy {
                 "embedded proxy route socket must match Adxlet".into(),
             ));
         }
-        let service = RelayService::bind(config)
+        let mut service = RelayService::bind(config)
             .await
             .map_err(|e| Error::Unavailable(e.to_string()))?;
+        if let Some(egress) = egress {
+            let host = EgressHost::bind(egress)
+                .await
+                .map_err(|error| Error::Unavailable(error.to_string()))?;
+            service = service.with_egress(host);
+        }
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             service

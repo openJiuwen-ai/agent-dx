@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "environment.proto",
         "environment_types.proto",
         "access_control.proto",
+        "egress_control.proto",
         "snapshot.proto",
         "snapshot_preparation.proto",
         "volume.proto",
@@ -32,11 +33,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .skip_debug(".adx.control.v1.EnvironmentCompatibility")
         .skip_debug(".adx.control.v1.EnvdServiceConfig")
         .skip_debug(".adx.control.v1.SandboxRouteCompatibility")
+        .skip_debug(".adx.control.v1.EgressRule")
         .compile_protos(
             &[
                 proto.join("environment.proto"),
                 proto.join("access_control.proto"),
             ],
+            std::slice::from_ref(&proto),
+        )?;
+    tonic_build::configure()
+        .extern_path(".adx.control.v1", "crate::control")
+        .compile_protos(
+            &[proto.join("egress_control.proto")],
             std::slice::from_ref(&proto),
         )?;
     println!(

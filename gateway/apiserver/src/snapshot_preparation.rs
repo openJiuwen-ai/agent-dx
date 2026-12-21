@@ -159,6 +159,11 @@ impl EnvironmentService {
                     .ok_or_else(|| Status::invalid_argument("invalid preparation deadline"))
             })
             .transpose()?;
+        // Snapshot seeds never inherit inline access configuration or header
+        // values, and the registration name must not derive from them.
+        if let Some(environment) = input.get_mut("environment").and_then(Value::as_object_mut) {
+            environment.remove("access");
+        }
         let bytes = serde_json::to_vec(&input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
         let registration = format!("adx-agent-{id}-{:x}", Sha256::digest(bytes));
@@ -195,12 +200,15 @@ impl EnvironmentService {
         {
             return Err(Status::invalid_argument("invalid seed launch geometry"));
         }
-        let spec = crate::contract::create_spec_with_oversubscription(
+        let mut spec = crate::contract::create_spec_with_oversubscription(
             input.environment,
             caller,
             self.clients.config.runtime_profile.as_ref(),
             self.clients.config.oversubscription.as_ref(),
         )?;
+        // Preparation seed metadata is reusable and must never carry inline
+        // access rules or header values toward snapshot templates.
+        spec.access = None;
         let mut client =
             pb::snapshot_preparation_service_client::SnapshotPreparationServiceClient::new(
                 self.clients.coordinator().await?,
