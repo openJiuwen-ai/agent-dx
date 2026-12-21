@@ -60,3 +60,32 @@ impl TryFrom<pb::RuntimeProfile> for RuntimeProfile {
         Ok(value)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_profile_round_trip() {
+        let profile = RuntimeProfile {
+            rootfs: Rootfs {
+                runtime_class: "runsc".into(),
+                r#type: "local".into(),
+                path: "/root.img".into(),
+                image: String::new(),
+                readonly: false,
+            },
+            bootstrap: Bootstrap {
+                r#type: "bind".into(),
+                root: format!("/runtime/execd/{}", "a".repeat(64)),
+                image: String::new(),
+                target: "/__adx".into(),
+                entrypoint: vec!["/__adx_init/adx-init".into()],
+                image_process_config: "/etc/custom.json".into(),
+            },
+            env: Default::default(),
+        };
+        let wire = pb::RuntimeProfile::from(profile.clone());
+        assert_eq!(RuntimeProfile::try_from(wire).unwrap(), profile);
+    }
+}

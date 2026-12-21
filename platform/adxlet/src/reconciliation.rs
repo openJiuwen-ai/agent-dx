@@ -83,7 +83,11 @@ impl Adxlet {
             .checkpoint
             .as_ref()
             .ok_or_else(|| Error::Unavailable("checkpoint storage is not configured".into()))?;
-        checkpoint.store.release(&snapshot.artifact).await
+        checkpoint.store.release(&snapshot.artifact).await?;
+        if let Some(history) = self.services.runtime.execd_history() {
+            history.release_snapshot(&snapshot.artifact.location);
+        }
+        Ok(())
     }
 
     /// Remove artifacts authorized by a durable Coordinator cleanup task.
@@ -234,6 +238,14 @@ impl Adxlet {
         for (id, result) in fenced {
             if let Err(error) = result {
                 deferred(&mut failure, &id, error);
+            }
+        }
+        if let Some(history) = self.services.runtime.execd_history() {
+            for snapshot in snapshots
+                .iter()
+                .filter(|s| s.source_node_id == self.node_id)
+            {
+                history.retain_snapshot(snapshot);
             }
         }
         let Catalog {
@@ -414,6 +426,14 @@ impl Adxlet {
                 })
         });
         if failure.is_none() && inputs_ready && known_inputs {
+            if let Some(history) = self.services.runtime.execd_history() {
+                let history = history.clone();
+                tokio::task::spawn_blocking(move || history.inventory_ready())
+                    .await
+                    .map_err(|e| {
+                        Error::Unavailable(format!("Execd inventory cleanup failed: {e}"))
+                    })?;
+            }
             if let Some(checkpoint) = &self.services.checkpoint {
                 let retained = tokio::task::spawn_blocking(move || {
                     let mut complete: Vec<_> = artifacts.values().cloned().collect();

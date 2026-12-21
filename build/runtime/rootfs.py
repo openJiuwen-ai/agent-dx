@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compose the pinned openEuler filesystem and static runtime into local EROFS."""
+"""Build the pinned openEuler root filesystem independently of Execd."""
 
 import argparse
 from dataclasses import dataclass
@@ -60,7 +60,8 @@ def reuse_image(stage, url, digest, expected):
 
     component = stage / 'previous-execd'
     component.mkdir()
-    payload = {'manifest.json', 'adx-execd', 'adx-runtime-rootfs.img', 'envd-manifest.json', 'envd-LICENSE'}
+    payload = {'manifest.json', 'adx-execd', 'adx-runtime-rootfs.img', 'envd-manifest.json', 'envd-LICENSE',
+               'adx-init', 'adx-bootstrap.img'}
     with tarfile.open(archive, 'r:gz') as source:
         for member in source:
             path = PurePosixPath(member.name)
@@ -70,7 +71,7 @@ def reuse_image(stage, url, digest, expected):
                 raise ValueError('unexpected previous Execd archive member')
             with source.extractfile(member) as stream, (component / path).open('xb') as target:
                 shutil.copyfileobj(stream, target)
-            payload.remove(path.as_posix())
+            payload.discard(path.as_posix())
     if payload:
         raise ValueError('previous Execd archive is incomplete')
 
@@ -99,12 +100,11 @@ def reuse_image(stage, url, digest, expected):
     guest_bin = guest / 'usr/local/bin'
     if any(path.is_symlink() for path in (guest, guest / 'usr', guest / 'usr/local', guest_bin)):
         raise ValueError('unexpected symlink in previous EROFS binary path')
-    for name, key in (('adx-execd', 'execd_sha256'), ('envd', 'envd_sha256')):
-        binary = guest_bin / name
-        if binary.is_symlink() or not binary.is_file() or sha256(binary) != expected[key]:
-            raise ValueError(f'previous EROFS contains a different {name}')
-        if stat.S_IMODE(binary.stat().st_mode) != 0o755:
-            raise ValueError(f'previous EROFS has unexpected executable permissions for {name}')
+    envd = guest_bin / 'envd'
+    if envd.is_symlink() or not envd.is_file() or sha256(envd) != expected['envd_sha256']:
+        raise ValueError('previous EROFS contains a different envd')
+    if stat.S_IMODE(envd.stat().st_mode) != 0o755 or (guest_bin / 'adx-execd').exists():
+        raise ValueError('previous EROFS has an invalid runtime layout')
     return image, metadata['rootfs_sha256'], commit
 
 
@@ -239,7 +239,7 @@ def build(binary, output, *, base_archive=None, target=None, envd=None, reuse_ur
     mkfs = _executable('mkfs.erofs')
     metadata = {key: pin[key] for key in ('schema_version', 'distribution', 'version', 'image_reference')}
     metadata.update(target=target, manifest_digest=base['manifest_digest'],
-                    base_sha256=base['sha256'], execd_sha256=sha256(binary))
+                    base_sha256=base['sha256'], layout='split-v1')
     provenance = {}
     if envd is not None:
         # The guest metadata stays independent of this release-side reuse fingerprint.
@@ -278,18 +278,17 @@ def build(binary, output, *, base_archive=None, target=None, envd=None, reuse_ur
             directory(root, name)
         (root / 'tmp').chmod(0o1777)
         (root / 'var/tmp').chmod(0o1777)
-        executable = root / 'usr/local/bin/adx-execd'
-        if executable.is_symlink():
-            raise ValueError('Execd output is a symlink')
-        shutil.copyfile(binary, executable)
-        executable.chmod(0o755)
+        directory(root, '__adx_init')
+        if os.path.lexists(root / 'usr/local/bin/adx-execd'):
+            raise ValueError('base image already contains Execd')
+        if any((root / '__adx').iterdir()) or any((root / '__adx_init').iterdir()):
+            raise ValueError('runtime mountpoints must be empty')
         if envd is not None:
             install_envd(root, envd)
-        for name in ('usr', 'bin', 'sbin', 'etc', 'home', 'root', 'lib', 'lib64'):
-            (root / '__adx' / name).symlink_to('/' + name)
         write_file(root / 'etc/adx-runtime-rootfs.json', json.dumps(metadata, sort_keys=True) + '\n')
         image = stage / 'rootfs.img'
-        subprocess.run([mkfs, '-E', 'noinline_data', str(image), str(root)], check=True)
+        options = ['-T', '0', '-U', '00000000-0000-0000-0000-000000000000']
+        subprocess.run([mkfs, *options, '-E', 'noinline_data', str(image), str(root)], check=True)
         subprocess.run([_executable('fsck.erofs'), str(image)], check=True)
         metadata['rootfs_sha256'] = sha256(image)
         shutil.copyfile(image, output)

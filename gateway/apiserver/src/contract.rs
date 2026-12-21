@@ -1194,7 +1194,7 @@ pub fn create_spec_with_oversubscription(
     }
     let runtime_profile = if snapshot.is_none() {
         runtime_profile.cloned().map(|mut value| {
-            value.rootfs.runtime_class.clone_from(&root.runtime);
+            value.select_runtime(&root.runtime);
             if let Some(readonly) = root.readonly {
                 value.rootfs.readonly = readonly;
             }

@@ -48,13 +48,6 @@ class FullSDK(Acceptance):
             policy["conch"]["filesystem_policy"]["bind_mounts"].append(mount)
         (self.run / "policy.yaml").write_text(yaml.safe_dump(policy))
         await self.start_jw()
-        self.package = self.root / "package-sdk"
-        await asyncio.to_thread(
-            command, "python3", str(self.root / "adx/build/release/package.py"), "verify", str(self.package)
-        )
-        manifest = json.loads((self.package / "manifest.json").read_text())
-        if not (manifest["files"]["runtime/adx-runtime-rootfs.img"] == self.sha):
-            raise AssertionError("bootstrap differs from verified package")
         self.config_path = self.run / "deployment.yaml"
         self.namespace = "jbx-" + self.name
         self.tls_dir = self.run / "tls"
@@ -213,7 +206,8 @@ class FullSDK(Acceptance):
             },
             ingress_env,
         )
-        image = str(self.root / "artifacts/execd.erofs")
+        profile = self.profile(self.backends[0])
+        profile["env"] = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
         config = {
             "schema_version": 1,
             "package_dir": str(self.package),
@@ -223,16 +217,7 @@ class FullSDK(Acceptance):
             "restart_delay_ms": 1000,
             "stop_timeout_seconds": 90,
             "services": services,
-            "runtime_profile": {
-                "rootfs": {"runtime_class": "supervisor", "type": "local", "path": image, "readonly": False},
-                "bootstrap": {
-                    "type": "erofs",
-                    "root": image,
-                    "target": "/__adx",
-                    "entrypoint": ["/__adx/usr/local/bin/adx-execd"],
-                },
-                "env": {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
-            },
+            "runtime_profile": profile,
         }
         self.config_path.write_text(json.dumps(config, indent=2))
         self.config_path.chmod(0o600)
@@ -432,15 +417,14 @@ class FullSDK(Acceptance):
             value = await self.sdk_rpc("create", backend)
             ids[backend] = value["id"]
             value["record"] = self.record(value["id"])
-            mount = command("findmnt", "-J", "-T", str(self.run / "runtime/state/bootstrap" / self.sha))
-            if not ("erofs" in mount and "ro," in mount):
-                raise AssertionError(mount)
-            value["host_erofs"] = json.loads(mount)
+            mount = value["record"]["spec"]["runtime_profile"]["bootstrap"]
+            if mount["root"] != self.profile(backend)["bootstrap"]["root"]:
+                raise AssertionError("unexpected Execd deployment directory")
             (self.run / ("create-" + backend + ".json")).write_text(
                 json.dumps(value, indent=2, ensure_ascii=False)
             )
-            self.results.append({"case": backend + "-create-exec-files-erofs", "status": "passed"})
-            logging.info("%s %s %s", "PASS", backend, "create-exec-files-erofs")
+            self.results.append({"case": backend + "-create-exec-files-bind", "status": "passed"})
+            logging.info("%s %s %s", "PASS", backend, "create-exec-files-bind")
         before = {backend: self.record(environment_id) for backend, environment_id in ids.items()}
         await self.restart_service("node1")
         await self.until(lambda: self.same_runtimes_ready(ids, before), "adxlet adopts original runtimes")

@@ -212,22 +212,26 @@ fn inherit_template(
             .map(Into::into)
             .collect();
     }
-    if snapshot.artifact.storage == "local" {
-        if policy.required_node.is_empty() {
-            policy.required_node.push(Default::default());
-        }
-        for alternative in &mut policy.required_node {
-            let required = pb::LabelRequirement {
-                key: "NODE_ID".into(),
-                op: pb::SelectorOp::In as i32,
-                values: vec![snapshot.source_node_id.clone()],
-            };
-            if !alternative.expressions.contains(&required) {
-                alternative.expressions.push(required);
-            }
-        }
+    let bind = template.execd_bind();
+    let evidence = &snapshot.recovery_profile;
+    if bind.is_some_and(|b| !b.matches_execd(evidence)) {
+        return Err(Error::Invalid(
+            "snapshot Execd bind evidence is missing or mismatched".into(),
+        ));
     }
-    if snapshot.artifact.storage != "local" {
+    // A shared store alone does not make a mutable root or an unmeasured
+    // backend portable. A local clone still rechecks its captured tree.
+    let local_only = bind.is_some()
+        && ((template.custom_rootfs()
+            && adx_core::checkpoint::immutable_oci_rootfs(template).is_none())
+            || !evidence.contains_key("ADX_RECOVERY_RUNTIME_runsc")
+            || snapshot.artifact.scope.is_empty());
+    let local = snapshot.artifact.storage == "local";
+    if local || local_only {
+        require_label(policy, "NODE_ID", &snapshot.source_node_id);
+    }
+    let scoped = !snapshot.artifact.scope.is_empty() && !evidence.is_empty();
+    if !local {
         let shared_pause = request
             .lifecycle
             .as_ref()
@@ -247,8 +251,37 @@ fn inherit_template(
             });
         }
         require_shared_storage(policy, &snapshot.artifact.storage);
+        if scoped {
+            require_label(policy, "ADX_CHECKPOINT_SCOPE", &snapshot.artifact.scope);
+        }
     }
-    request.try_into()
+    // Pinning the source node does not pin its deployed Execd across upgrades.
+    let required = if local || local_only {
+        bind.map(|_| {
+            use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
+            [RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256]
+                .into_iter()
+                .map(|key| (key.to_string(), evidence[key].clone()))
+                .collect()
+        })
+    } else if scoped {
+        Some(crate::storage::checkpoint_requirements(
+            template, evidence, false,
+        )?)
+    } else {
+        None
+    };
+    let mut spec: EnvironmentSpec = request.try_into()?;
+    if let Some(required) = required {
+        super::recovery::require_checkpoint(
+            &mut spec.scheduling,
+            required,
+            bind.filter(|b| local || (scoped && b.history_compatible(evidence)))
+                .and_then(|b| b.runtime_dir()),
+        );
+        spec.scheduling.validate()?;
+    }
+    Ok(spec)
 }
 
 fn inherit_service_protection(
@@ -323,13 +356,17 @@ fn has_placement(policy: &pb::SchedulingPolicy, shared_pause: bool) -> bool {
 }
 
 fn require_shared_storage(policy: &mut pb::SchedulingPolicy, storage: &str) {
+    require_label(policy, "ADX_CHECKPOINT_STORAGE", storage);
+}
+
+fn require_label(policy: &mut pb::SchedulingPolicy, key: &str, value: &str) {
     if policy.required_node.is_empty() {
         policy.required_node.push(Default::default());
     }
     let required = pb::LabelRequirement {
-        key: "ADX_CHECKPOINT_STORAGE".into(),
+        key: key.into(),
         op: pb::SelectorOp::In as i32,
-        values: vec![storage.into()],
+        values: vec![value.into()],
     };
     for alternative in &mut policy.required_node {
         if !alternative.expressions.contains(&required) {
@@ -372,6 +409,122 @@ mod tests {
             snapshot_id: Some(snapshot.id.clone()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn bind_clone_keeps_capture_evidence_across_rpc_and_pins_unqualified_sources() {
+        let mut snapshot = source("shared");
+        snapshot.artifact.scope = "backend".into();
+        let path = format!("/runtime/execd/{}", "a".repeat(64));
+        let image = format!("app@sha256:{}", "b".repeat(64));
+        snapshot.template.image.clone_from(&image);
+        snapshot.template.runtime_profile = Some(
+            serde_json::from_value(serde_json::json!({
+                "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
+                "bootstrap":{"type":"bind","root":path,"target":"/__adx",
+                    "entrypoint":["/__adx_init/adx-init"]}
+            }))
+            .unwrap(),
+        );
+        let clone = |s: &Snapshot| inherit_template(clone_request(s), s, None);
+        assert!(clone(&snapshot).is_err());
+        snapshot.recovery_profile = [
+            ("ADX_RECOVERY_EXECD_BIND".into(), path),
+            ("ADX_RECOVERY_EXECD_SHA256".into(), "a".repeat(64)),
+            ("ADX_RECOVERY_OCI_ROOTFS".into(), image),
+        ]
+        .into();
+        let mut labels = BTreeMap::from([
+            ("ADX_CHECKPOINT_STORAGE".into(), "shared".into()),
+            ("ADX_CHECKPOINT_SCOPE".into(), "backend".into()),
+            ("NODE_ID".into(), "other".into()),
+            ("ADX_RECOVERY_OCI".into(), "1".into()),
+        ]);
+        assert!(!clone(&snapshot).unwrap().scheduling.matches_node(&labels));
+        // Same node ID after upgrade, but no runtime measurement or archive at capture.
+        let mut upgraded = labels.clone();
+        upgraded.insert("NODE_ID".into(), snapshot.source_node_id.clone());
+        upgraded.insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        upgraded.insert(
+            "ADX_RECOVERY_EXECD_BIND".into(),
+            format!("/runtime/execd/{}", "f".repeat(64)),
+        );
+        upgraded.insert("ADX_RECOVERY_EXECD_SHA256".into(), "f".repeat(64));
+        let unmeasured = clone(&snapshot).unwrap();
+        assert!(!unmeasured.scheduling.matches_node(&upgraded));
+        upgraded.extend(snapshot.recovery_profile.clone());
+        assert!(unmeasured.scheduling.matches_node(&upgraded));
+        snapshot
+            .recovery_profile
+            .insert("ADX_RECOVERY_RUNTIME_runsc".into(), "d".repeat(64));
+        let wire = pb::ReusableSnapshot::try_from(snapshot.clone()).unwrap();
+        let saved = Snapshot::try_from(wire).unwrap();
+        assert_eq!(saved, snapshot);
+        let restored = clone(&saved).unwrap();
+        assert_eq!(restored.runtime_profile, snapshot.template.runtime_profile);
+        labels.extend(snapshot.recovery_profile.clone());
+        assert!(restored.scheduling.matches_node(&labels));
+        for key in [
+            "ADX_CHECKPOINT_SCOPE",
+            "ADX_RECOVERY_EXECD_BIND",
+            "ADX_RECOVERY_RUNTIME_runsc",
+        ] {
+            let mut bad = labels.clone();
+            bad.remove(key);
+            assert!(!restored.scheduling.matches_node(&bad));
+        }
+        // A default root requires the captured EROFS instead of an OCI image.
+        snapshot.template.image.clear();
+        snapshot.recovery_profile.remove("ADX_RECOVERY_OCI_ROOTFS");
+        for (key, value) in [
+            ("ADX_RECOVERY_ROOTFS_SHA256", "e".repeat(64)),
+            ("ADX_RECOVERY_ROOTFS_PATH", "/root.img".into()),
+        ] {
+            labels.insert(key.into(), value.clone());
+            snapshot.recovery_profile.insert(key.into(), value);
+        }
+        let restored = clone(&snapshot).unwrap();
+        labels.insert("ADX_RECOVERY_EXECD_SHA256".into(), "f".repeat(64));
+        labels.insert(
+            "ADX_RECOVERY_EXECD_BIND".into(),
+            format!("/runtime/execd/{}", "f".repeat(64)),
+        );
+        assert!(!restored.scheduling.matches_node(&labels));
+        labels.insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        assert!(!restored.scheduling.matches_node(&labels));
+        snapshot
+            .recovery_profile
+            .insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        let restored = clone(&snapshot).unwrap();
+        assert!(restored.scheduling.matches_node(&labels));
+        assert_eq!(
+            inherit_template(restored.clone().into(), &snapshot, Some(&restored)).unwrap(),
+            restored
+        );
+        for key in ["ADX_RECOVERY_ROOTFS_SHA256", "ADX_CHECKPOINT_SCOPE"] {
+            let mut bad = labels.clone();
+            bad.remove(key);
+            assert!(!restored.scheduling.matches_node(&bad));
+        }
+        snapshot.artifact.storage = "local".into();
+        snapshot.artifact.scope.clear();
+        let local = clone(&snapshot).unwrap();
+        assert!(!local.scheduling.matches_node(&labels));
+        labels.insert("NODE_ID".into(), snapshot.source_node_id.clone());
+        let node = crate::Node {
+            id: snapshot.source_node_id.clone(),
+            labels,
+            capacity: local.resources,
+            runtime_classes: vec!["runsc".into()],
+            devices: vec![],
+            available: true,
+        };
+        let mut scheduler = crate::Coordinator::new(1, crate::Placement::Pack).unwrap();
+        scheduler.register(node).unwrap();
+        assert_eq!(
+            scheduler.recovery_candidate(&local).unwrap(),
+            Some(snapshot.source_node_id)
+        );
     }
 
     #[test]

@@ -34,13 +34,13 @@ E2B 错误使用原始 JSON `{code, message, error_code?}`，不使用 ADX data 
 3. 使用 fromImage 在本租户登记名称并准备 Golden Snapshot；已有快照可直接按 snapshotId 创建。E2B 配置不保存第二份模板目录，也不依赖 Agent Template、Activator 或 ADX_AGENT_CONFIG。准备流程复用 Coordinator 与现有 worker，需要支持真实 Snapshot 的运行后端。
 4. API Server 与 worker 配置相同可信 RuntimeProfile，worker 标签匹配 requiredNodeLabels。标签不安装 profile；当前每个 worker deployment 只有一个 profile。
 
-API Server `config` 示例使用支持内存 Snapshot 的 Firecracker 后端（替换域名、路径、实际 Relay 来源和工件摘要）：
+以下 API Server `config` 示例使用支持内存 Snapshot 的 Firecracker 后端。升级到分离布局时，保留原 RootFS 路径，将 API Server 和 worker 的 `bootstrap.root` 同步改为包含 Execd 和 envd 的 `adx-bootstrap.img`。请替换域名、路径、实际 Relay 来源和工件摘要。
 
 ```json
 {
   "runtime_profile": {
     "rootfs": {"runtime_class": "firecracker", "type": "local", "path": "/opt/adx/e2b-v1/runtime/adx-runtime-rootfs.img", "readonly": false},
-    "bootstrap": {"type": "erofs", "root": "/opt/adx/e2b-v1/runtime/adx-runtime-rootfs.img", "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
+    "bootstrap": {"type": "erofs", "root": "/opt/adx/e2b-v1/runtime/adx-bootstrap.img", "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
     "env": {"ADX_ENVD_PATH": "/__adx/usr/local/bin/envd", "ADX_ENVD_SHA256": "REPLACE_WITH_BUILT_ENVD_SHA256", "ADX_ENVD_DEFAULT_USER": "user", "ADX_ENVD_DEFAULT_WORKDIR": "/home/user"}
   },
   "e2b": {

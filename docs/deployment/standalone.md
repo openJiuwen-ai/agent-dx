@@ -14,7 +14,7 @@
 
   安装器校验 `manifest.json`、所有文件摘要和主机架构，将版本安装到 `/opt/adx/releases/<commit>`，再原子切换 `/opt/adx/current`。它创建并保留 `/opt/adx/config`、`/opt/adx/data`、`/opt/adx/run`，并默认创建 `/usr/local/bin/adxctl`；重新安装同一个版本时才需要 `--replace`。`adxctl config init` 创建 `/opt/adx/config/deployment.yaml`。自定义根目录可使用 `--prefix`，自定义命令目录可使用 `--bin-dir`，同时需要调整部署 YAML 中的包、状态和数据路径。不要混用不同包的二进制或 SDK。
 - 按 `third_party/sandboxd/source.json` 准备外部 sandboxd。默认示例连接 `/run/sandboxd/sandboxd.sock`。sandboxd 的运行时、网络、镜像访问与主机权限由部署环境准备。
-- 配置随包部署的本地 `runtime/adx-runtime-rootfs.img`：默认用作实例根文件系统，自定义镜像时只读挂载内置环境，用户镜像不需要预装 Execd。配置及启动语义见 [本地运行环境](runtime-environment.md)。
+- 安装包提供独立的 RootFS、Execd 和 init。默认 runsc 使用只读目录挂载，`adxctl` 根据发布清单解析路径。用户镜像不需要预装 Execd。见[本地运行环境](runtime-environment.md)。
 - `adxctl config init` 默认生成由 ADX 托管本机 Redis 的单机配置；外置 Redis 使用 `--profile standalone-external-redis`。两种方式都应启用 AOF 和持久化磁盘；具体命令见 [`adxctl` Redis 部署](adxctl.md#单机-standalone-部署)。
 
 ```sh

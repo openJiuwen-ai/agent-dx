@@ -130,7 +130,7 @@ impl Controller {
         )?;
 
         // Validate names before any lifecycle mutation.
-        let snapshot = Snapshot::new_with_kind(
+        let mut snapshot = Snapshot::new_with_kind(
             request.kind,
             id.clone(),
             request.names.clone(),
@@ -148,6 +148,12 @@ impl Controller {
             .runtime
             .checkpoint_supported(&self.record.spec.runtime_class)
             .await?;
+        snapshot.recovery_profile = tokio::time::timeout_at(
+            deadline,
+            self.capture_profile(adx_core::lifecycle::CheckpointStorage::Configured),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("snapshot timed out preparing Execd".into()))??;
         // Capture directly for the reusable Snapshot. It never owns an anonymous restore point.
         let staged = self
             .capture_directory(
@@ -313,6 +319,10 @@ impl Controller {
                     if remaining.is_zero() {
                         return Err(Error::Unavailable("snapshot publication timed out".into()));
                     }
+                    // Keep the dependency even if the publication reply is lost.
+                    if let Some(history) = self.services.runtime.execd_history() {
+                        history.retain_snapshot(&pending.snapshot);
+                    }
                     pending.snapshot = tokio::time::timeout_at(
                         deadline,
                         catalog.publish(pending.snapshot.clone(), remaining),
@@ -367,6 +377,8 @@ impl super::Controller {
         if spec.snapshot_id.as_deref() != Some(snapshot.id.as_str())
             || spec.id == snapshot.template.id
             || spec.tenant_id != snapshot.template.tenant_id
+            || spec.runtime_profile != snapshot.template.runtime_profile
+            || spec.execution.rootfs != snapshot.template.execution.rootfs
             || spec.image != snapshot.template.image
             || spec.runtime_class != snapshot.template.runtime_class
             || snapshot.state == SnapshotState::Deleted
@@ -396,7 +408,7 @@ impl super::Controller {
             return Err(error);
         }
         self.record.snapshot_source = Some(adx_core::RestorePoint {
-            recovery_profile: Default::default(),
+            recovery_profile: snapshot.recovery_profile,
             id: snapshot.id.clone(),
             artifact: snapshot.artifact.clone(),
             expires_at_unix_seconds: None,

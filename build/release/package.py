@@ -81,6 +81,8 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
     elif runtime_root.is_file():
         inputs["runtime/adx-runtime-rootfs.img"] = runtime_root
     if "runtime/adx-runtime-rootfs.img" in inputs:
+        for name in ("adx-init", "adx-bootstrap.img"):
+            inputs["runtime/" + name] = binary_dir / name
         inputs["runtime/adx-runtime-rootfs.json"] = runtime_root.with_suffix(".json")
         for name in ("source.json", "NOTICE"):
             inputs[f"third_party/runtime-rootfs/{name}"] = ROOT / "third_party/runtime-rootfs" / name
@@ -151,6 +153,17 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
                 "install.sh",
             }:
                 dest.chmod(0o755)
+        files = {name: sha(stage / name) for name in sorted(inputs)}
+        # Multi-stage images can retain bin/ and supply their own rootfs. Keep
+        # their two bind mounts in the manifest without duplicating ELF bytes.
+        if "runtime/adx-init" in files:
+            digest = files["runtime/adx-execd"]
+            for name, relative in (("adx-init", "init/adx-init"),
+                                   ("adx-execd", f"execd/{digest}/usr/local/bin/adx-execd")):
+                path = "bin/runtime/" + relative
+                (stage / path).parent.mkdir(parents=True, exist_ok=True)
+                os.link(stage / "runtime" / name, stage / path)
+                files[path] = files["runtime/" + name]
         manifest = {
             "schema_version": 1,
             "commit": identity.commit,
@@ -158,7 +171,7 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
             "target": identity.target,
             "profile": identity.profile,
             "redis_version": "7.2.5",
-            "files": {name: sha(stage / name) for name in sorted(inputs)},
+            "files": files,
         }
         if backend_dir is not None:
             manifest["with_sandboxd"] = True

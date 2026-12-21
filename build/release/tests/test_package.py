@@ -1,4 +1,5 @@
 import json
+import os
 import importlib.util
 import platform
 import subprocess
@@ -13,6 +14,91 @@ s.loader.exec_module(pkg)
 
 
 class PackageTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root")
+    def test_execd_bind_tree(self):
+        from unittest.mock import patch
+        from package_manifest import install_execd, sha256
+
+        with tempfile.TemporaryDirectory() as temporary:
+            prefix = Path(temporary)
+            source = prefix / "adx-execd"
+            source.write_bytes(Path("/bin/sh").read_bytes())
+            source.chmod(0o755)
+            digest = pkg.sha(source)
+            with patch("package_manifest.sha256", wraps=sha256) as measure:
+                root = install_execd(prefix, source, digest)
+                self.assertEqual(measure.call_count, 1)
+            self.assertEqual(root, prefix / "runtime/execd" / digest)
+            binary = root / "usr/local/bin/adx-execd"
+            self.assertEqual(pkg.sha(binary), digest)
+            self.assertEqual(source.stat().st_mode & 0o777, 0o755)
+            inode = binary.stat().st_ino
+            self.assertEqual(install_execd(prefix, source, digest), root)
+            self.assertEqual(binary.stat().st_ino, inode)
+            for path in [root, *root.rglob("*")]:
+                info = path.lstat()
+                self.assertEqual((info.st_uid, info.st_gid, info.st_mode & 0o7777), (0, 0, 0o555))
+            with self.assertRaises(ValueError):
+                install_execd(prefix, source, "a" * 64)
+            self.assertFalse((root.parent / ("a" * 64)).exists())
+            extra = root / "tmp"
+            extra.mkdir()
+            with self.assertRaises(ValueError):
+                install_execd(prefix, source, digest)
+            extra.rmdir()
+            binary.parent.chmod(0o755)
+            with self.assertRaises(ValueError):
+                install_execd(prefix, source, digest)
+            binary.parent.chmod(0o555)
+            binary.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                install_execd(prefix, source, digest)
+            binary.unlink()
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                install_execd(prefix, source, digest)
+            binary.symlink_to(source)
+            with self.assertRaises(ValueError):
+                install_execd(prefix, source, digest)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires Linux root")
+    def test_split_install_keeps_original_execd_and_excludes_sidecars(self):
+        from package_manifest import install_execd, install_runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            prefix = Path(temporary)
+            package = prefix / "package"
+            (package / "runtime").mkdir(parents=True)
+            elf = package / "runtime/adx-execd"
+            elf.write_bytes(b"original")
+            tree = install_execd(prefix, elf, pkg.sha(elf))
+            init = package / "runtime/adx-init"
+            image = package / "runtime/adx-runtime-rootfs.img"
+            init.write_bytes(b"init")
+            image.write_bytes(b"guest")
+            files = {str(p.relative_to(package)): pkg.sha(p) for p in [init, image]}
+            install_runtime(prefix, package, files)
+            install_runtime(prefix, package, files)
+            installed = prefix / "runtime/init/adx-init"
+            self.assertEqual(installed.read_bytes(), b"init")
+            self.assertEqual(installed.stat().st_mode & 0o7777, 0o555)
+            self.assertEqual((prefix / "runtime" / (pkg.sha(image) + ".erofs")).read_bytes(), b"guest")
+            self.assertEqual((tree / "usr/local/bin/adx-execd").read_bytes(), b"original")
+            os.chown(installed.parent, 0, 1)
+            os.chown(installed, 0, 1)
+            installed.chmod(0o644)
+            install_runtime(prefix, package, files)
+            for path in (installed.parent, installed):
+                info = path.stat()
+                self.assertEqual((info.st_uid, info.st_gid, info.st_mode & 0o7777), (0, 0, 0o555))
+            init.write_bytes(b"updated")
+            files["runtime/adx-init"] = pkg.sha(init)
+            install_runtime(prefix, package, files)
+            self.assertEqual(installed.read_bytes(), b"updated")
+            self.assertEqual(installed.parent.stat().st_mode & 0o7777, 0o555)
+            (installed.parent / "extra").touch()
+            with self.assertRaises(ValueError):
+                install_runtime(prefix, package, files)
+
     def test_inspector_is_part_of_the_platform_release(self):
         self.assertIn("adx-inspect", pkg.BINARIES)
 
@@ -110,10 +196,12 @@ class PackageTests(unittest.TestCase):
             rootfs_provenance = {
                 "target": target, "base_sha256": rootfs_pin["sha256"],
                 "manifest_digest": rootfs_pin["manifest_digest"],
-                "execd_sha256": pkg.sha(binaries / "adx-execd"),
+                "layout": "split-v1",
                 "rootfs_sha256": pkg.sha(binaries / "adx-runtime-rootfs.img"),
             }
             (binaries / "adx-runtime-rootfs.json").write_text(json.dumps(rootfs_provenance))
+            (binaries / "adx-init").write_bytes(b"init fixture")
+            (binaries / "adx-bootstrap.img").write_bytes(b"bootstrap")
             pin = json.loads((pkg.ROOT / "third_party/sandboxd/source.json").read_text())
             metadata = {
                 "target": target,
@@ -129,6 +217,15 @@ class PackageTests(unittest.TestCase):
             )
             manifest = pkg.verify(output)
             self.assertTrue(manifest["with_sandboxd"])
+            self.assertIn("runtime/adx-init", manifest["files"])
+            digest = manifest["files"]["runtime/adx-execd"]
+            for name, relative in (("adx-init", "init/adx-init"),
+                                   ("adx-execd", f"execd/{digest}/usr/local/bin/adx-execd")):
+                path = "bin/runtime/" + relative
+                self.assertEqual(manifest["files"][path], manifest["files"]["runtime/" + name])
+                self.assertTrue((output / path).samefile(output / "runtime" / name))
+            self.assertIn("runtime/adx-bootstrap.img", manifest["files"])
+            self.assertNotIn("runtime/adx-split-rootfs.img", manifest["files"])
             self.assertIn("lib/sandboxd_preflight.py", manifest["files"])
             for name in pkg.GVISOR_BINARIES:
                 self.assertIn(f"runtime/sandboxd/{name}", manifest["files"])

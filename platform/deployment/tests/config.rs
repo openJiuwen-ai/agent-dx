@@ -74,6 +74,20 @@ fn test_deployment(root: &std::path::Path) -> Deployment {
 }
 
 #[test]
+fn execd_cache_budget_must_fit_one_archive_when_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    let mut deployment = test_deployment(root.path());
+    for size in [-1, 0, 1, 134_217_727, 134_217_728, 536_870_912] {
+        deployment.services[0].config["execd_cache_bytes"] = json!(size);
+        assert_eq!(
+            deployment.validate().is_ok(),
+            size == 0 || size >= 134_217_728,
+            "{size}"
+        );
+    }
+}
+
+#[test]
 fn load_accepts_yaml_and_rejects_json_deployment_files() {
     let root = tempfile::tempdir().unwrap();
     let yaml_path = root.path().join("deployment.yaml");
@@ -380,6 +394,19 @@ fn worker_profile_requires_an_explicit_cluster_node_id() {
     assert!(error.contains("node profile requires config.node_id"));
 }
 
+fn with_package(mut deployment: Deployment, root: &std::path::Path) -> Deployment {
+    deployment.package_dir = root.to_owned();
+    std::fs::write(
+        root.join("manifest.json"),
+        json!({"files":{
+            "runtime/adx-execd":"b".repeat(64), "runtime/adx-runtime-rootfs.img":"c".repeat(64)
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    deployment
+}
+
 #[test]
 fn api_profiles_render_wildcard_host_paths_and_preserve_explicit_overrides() {
     let root = tempfile::tempdir().unwrap();
@@ -391,7 +418,7 @@ fn api_profiles_render_wildcard_host_paths_and_preserve_explicit_overrides() {
         ] {
             let path = root.path().join(format!("{profile}-{case}.yaml"));
             std::fs::write(&path, format!("schema_version: 1\nprofile: {profile}\n{fields}")).unwrap();
-            let deployment = Deployment::load(&path).unwrap();
+            let deployment = with_package(Deployment::load(&path).unwrap(),root.path());
             let output = root.path().join(format!("{profile}-{case}"));
             deployment.render(&output).unwrap();
             let api: serde_json::Value = serde_json::from_slice(
@@ -415,7 +442,9 @@ fn ingress_api_only_renders_workspace_switch_when_explicitly_set() {
         }
         std::fs::write(&path, yaml).unwrap();
         let output = root.path().join("rendered");
-        Deployment::load(&path).unwrap().render(&output).unwrap();
+        with_package(Deployment::load(&path).unwrap(), root.path())
+            .render(&output)
+            .unwrap();
         let bytes = std::fs::read(output.join("apiserver.json")).unwrap();
         let api: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let affinity = &api["workspace_affinity"];
@@ -743,7 +772,7 @@ fn ingress_api_profile_embeds_ingress_in_apiserver_by_default() {
     // The example file is the explicit test input for this address.
     assert!(source.contains("ADX_DATA_PLANE_INGRESS_TLS_BIND: 0.0.0.0:8443"));
     let mut deployment: Deployment = serde_saphyr::from_str(source).unwrap();
-    deployment.package_dir = root.path().join("package");
+    deployment = with_package(deployment, root.path());
     deployment.state_dir = root.path().join("state");
 
     let output = root.path().join("embedded-ingress");
@@ -808,7 +837,7 @@ fn ingress_api_profile_can_render_explicit_standalone_ingress() {
     // The example file is the explicit test input for this address.
     assert!(source.contains("ADX_DATA_PLANE_INGRESS_TLS_BIND: 0.0.0.0:8443"));
     let mut deployment: Deployment = serde_saphyr::from_str(source).unwrap();
-    deployment.package_dir = root.path().join("package");
+    deployment = with_package(deployment, root.path());
     deployment.state_dir = root.path().join("state");
     deployment
         .services
@@ -1039,6 +1068,7 @@ fn environment_api_discovery_defaults_and_overrides_are_usable() {
     ))
     .unwrap();
     deployment.state_dir = root.path().to_owned();
+    deployment = with_package(deployment, root.path());
     deployment.render(&root.path().join("defaults")).unwrap();
     let generated: serde_json::Value = serde_json::from_slice(
         &std::fs::read(root.path().join("defaults/apiserver.json")).unwrap(),
@@ -1181,15 +1211,166 @@ fn shipped_role_deployment_examples_are_valid() {
 }
 
 #[test]
+fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
+    use adx_core::runtime_profile::{EXECD_ENTRY, INIT_ENTRY};
+    let root = tempfile::tempdir().unwrap();
+    let package = root.path().join("current");
+    let image = package.join("runtime/adx-runtime-rootfs.img");
+    let path = root.path().join("deployment.yaml");
+    let mut config = json!({
+        "schema_version":1, "profile":"node", "package_dir":package,
+        "runtime_profile":{
+            "rootfs":{"type":"local","runtime_class":"runsc","path":image},
+            "bootstrap":{"type":"erofs","root":image,"target":"/__adx","entrypoint":[EXECD_ENTRY]}
+        },
+        "service_overrides":{"adxlet":{"config":{"node_id":"test","jiuwenbox":{
+            "bootstrap":{"image":image,"target":"/__adx","command":[EXECD_ENTRY],"sha256":"a".repeat(64)},
+            "classes":{}
+        }}}}
+    });
+    let load = |config: &serde_json::Value| {
+        std::fs::write(&path, config.to_string()).unwrap();
+        Deployment::load(&path).unwrap()
+    };
+    assert_eq!(
+        load(&config).runtime_profile.unwrap().bootstrap.r#type,
+        "erofs"
+    );
+    std::fs::create_dir_all(package.join("runtime")).unwrap();
+    std::fs::write(
+        package.join("runtime/adx-runtime-rootfs.json"),
+        r#"{"layout":"split-v1"}"#,
+    )
+    .unwrap();
+    for (class, entry) in [
+        ("runc", EXECD_ENTRY),
+        ("supervisor", EXECD_ENTRY),
+        ("conch", EXECD_ENTRY),
+        ("runsc", INIT_ENTRY),
+    ] {
+        let mut case = config.clone();
+        case["runtime_profile"]["rootfs"]["runtime_class"] = json!(class);
+        let deployment = load(&case);
+        let boot = deployment.runtime_profile.unwrap().bootstrap;
+        assert_eq!(boot.r#type, "bind", "{class}");
+        assert_eq!(boot.entrypoint, [entry], "{class}");
+        assert_eq!(
+            boot.root,
+            root.path().join("runtime/execd").to_str().unwrap()
+        );
+        let node = deployment
+            .services
+            .iter()
+            .find(|s| s.role == Role::Adxlet)
+            .unwrap();
+        assert_eq!(node.config["jiuwenbox"], json!({"classes":{}}));
+    }
+
+    config["runtime_profile"]["bootstrap"]["root"] = json!("/custom/bootstrap.img");
+    assert_eq!(
+        load(&config).runtime_profile.unwrap().bootstrap.r#type,
+        "erofs"
+    );
+    config["runtime_profile"]["rootfs"]["path"] = json!("/custom/bootstrap.img");
+    assert_eq!(
+        load(&config).runtime_profile.unwrap().bootstrap.r#type,
+        "erofs"
+    );
+}
+
+#[test]
+fn legacy_root_only_profile_keeps_custom_runtime_image() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("runtime")).unwrap();
+    std::fs::write(
+        root.path().join("runtime/adx-runtime-rootfs.json"),
+        r#"{"layout":"split-v1"}"#,
+    )
+    .unwrap();
+    let path = root.path().join("standalone.yaml");
+    let config = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nruntime_profile:\n  rootfs: {{path: /custom/runtime.img}}\n  bootstrap: {{root: /custom/runtime.img}}\n", root.path().display());
+    std::fs::write(&path, &config).unwrap();
+    let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+    assert_eq!(runtime.rootfs.path, "/custom/runtime.img");
+    assert_eq!(
+        runtime.bootstrap.root,
+        root.path().join("runtime/execd").to_str().unwrap()
+    );
+    // A multi-stage image copies bin/ and manifest.json but supplies its own RootFS.
+    std::fs::remove_file(root.path().join("runtime/adx-runtime-rootfs.json")).unwrap();
+    std::fs::create_dir_all(root.path().join("bin/runtime/init")).unwrap();
+    std::fs::write(root.path().join("bin/runtime/init/adx-init"), "fixture").unwrap();
+    let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+    assert_eq!(
+        runtime.bootstrap.root,
+        root.path().join("bin/runtime/execd").to_str().unwrap()
+    );
+    std::fs::write(
+        &path,
+        config.replace("bootstrap: {root:", "bootstrap: {type: bind, root:"),
+    )
+    .unwrap();
+    assert!(Deployment::load(&path).is_err());
+}
+
+#[test]
+fn bootstrap_defaults_follow_package_layout_and_preserve_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    let full = MINIMAL_YAML.replace("/opt/adx", "/srv/adx");
+    let profile = "schema_version: 1\nprofile: standalone\npackage_dir: /srv/adx/current\n";
+    for base in [&full[..], profile] {
+        let config = format!("{base}runtime_profile:\n  rootfs: {{type: local, runtime_class: runsc, path: /custom.img}}\n");
+        std::fs::write(&path, config.replace("runsc", "supervisor")).unwrap();
+        let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+        assert_eq!(
+            runtime.bootstrap.entrypoint,
+            [adx_core::runtime_profile::EXECD_ENTRY]
+        );
+        std::fs::write(&path, format!("{config}  bootstrap: {{root: relative}}")).unwrap();
+        assert!(Deployment::load(&path).is_err());
+        for (extra, expected) in [
+            ("", "/srv/adx/runtime/execd"),
+            ("  bootstrap: {type: bind, root: /custom/execd, target: /__adx, entrypoint: [/__adx_init/adx-init]}", "/custom/execd"),
+        ] {
+            std::fs::write(&path, format!("{config}{extra}")).unwrap();
+            let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+            assert_eq!(runtime.bootstrap.root, expected);
+            assert_eq!(runtime.rootfs.path, "/custom.img");
+        }
+    }
+    std::fs::write(&path, profile).unwrap();
+    let runtime = Deployment::load(&path).unwrap().runtime_profile.unwrap();
+    assert_eq!(runtime.bootstrap.root, "/srv/adx/runtime/execd");
+    assert_eq!(
+        runtime.rootfs.path,
+        "/srv/adx/current/runtime/adx-runtime-rootfs.img"
+    );
+}
+
+#[test]
 fn common_environment_is_rendered_to_node_and_api() {
     let root = tempfile::tempdir().unwrap();
     let environment = json!({"rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/adx/root.img","readonly":false},
-       "bootstrap":{"type":"erofs","root":"/opt/adx/root.img","target":"/__adx","entrypoint":["/__adx/usr/local/bin/adx-execd"]}});
+       "bootstrap":{"type":"bind","root":format!("/opt/adx/runtime/execd/{}", "b".repeat(64)),"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}});
     let mut deployment = test_deployment(root.path());
     deployment.runtime_profile = Some(serde_json::from_value(environment).unwrap());
     deployment
         .services
         .push(serde_json::from_value(json!({"id":"api","role":"apiserver","config":{}})).unwrap());
+    deployment = with_package(deployment, root.path());
+    let mut expected = deployment.runtime_profile.clone();
+    expected.as_mut().unwrap().rootfs.path = root
+        .path()
+        .join(format!("runtime/{}.erofs", "c".repeat(64)))
+        .display()
+        .to_string();
+    deployment.runtime_profile.as_mut().unwrap().rootfs.path = root
+        .path()
+        .join("runtime/adx-runtime-rootfs.img")
+        .display()
+        .to_string();
+    deployment.runtime_profile.as_mut().unwrap().bootstrap.root = "/opt/adx/runtime/execd".into();
     let output_directory = root.path().join("env-config");
     deployment.render(&output_directory).unwrap();
     for role in ["node", "api"] {
@@ -1199,7 +1380,7 @@ fn common_environment_is_rendered_to_node_and_api() {
         .unwrap();
         let actual: adx_core::runtime_profile::RuntimeProfile =
             serde_json::from_value(rendered_config["runtime_profile"].clone()).unwrap();
-        assert_eq!(Some(actual), deployment.runtime_profile);
+        assert_eq!(Some(actual), expected);
     }
 }
 
@@ -1349,7 +1530,7 @@ fn node_control_stream_example_survives_profile_expansion_and_render() {
     // The example file is the explicit test input for this address.
     assert!(yaml.contains("listen: 0.0.0.0:19003"));
     std::fs::write(&path, yaml).unwrap();
-    let deployment = Deployment::load(&path).unwrap();
+    let deployment = with_package(Deployment::load(&path).unwrap(), root.path());
     let node = deployment
         .services
         .iter()

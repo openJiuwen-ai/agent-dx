@@ -56,7 +56,7 @@ An opt-in experimental [E2B compatibility profile](docs/deployment/e2b-compatibi
 
 ADX core release packages (`ADX_WITH_AGENT=0`, the default) target Linux and contain `adx-coordinator`, `adxlet` (embedded Relay by default), `adx-apiserver` (embedded Ingress by default), the optional standalone `adx-ingress` and `adx-relay` binaries, `adxctl`, the read-only [`adx-inspect`](docs/deployment/adx-inspect.md), Execd, the Python Environment SDK, and managed Redis with `redis-cli`. Setting `ADX_WITH_AGENT=1` additionally ships `adx-activator` and `adx-run-ingress` from [`recipes/adx-run/`](recipes/adx-run/README.md). The debug forwarder is a source-build tool. sandboxd remains independently managed and is pinned by [`third_party/sandboxd/source.json`](third_party/sandboxd/source.json).
 
-The opt-in [Jiuwenbox adapter](docs/testing/jiuwenbox-runtime.md) supports the `supervisor` and `conch` classes using independently managed Jiuwenbox/Conch services. Execd uses a separately mounted EROFS artifact. See the [runtime acceptance tools](build/e2e/jiuwenbox/README.md) for deployment prerequisites and reproducible checks.
+The opt-in [Jiuwenbox adapter](docs/testing/jiuwenbox-runtime.md) supports the `supervisor` and `conch` classes using independently managed Jiuwenbox/Conch services. Both classes mount the deployed Execd directory read-only and start the binary directly. See the [runtime acceptance tools](build/e2e/jiuwenbox/README.md) for deployment prerequisites and reproducible checks.
 
 ```sh
 mkdir adx-release
@@ -126,7 +126,9 @@ finally:
     environment.kill()
 ```
 
-The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
+The packaged Linux rootfs contains no Execd. For local roots, `adxctl` derives the Execd directory from `package_dir` unless you specify `runtime_profile.bootstrap`. On upgrade, `adxctl` recognizes the [old shared RootFS bootstrap](docs/deployment/runtime-environment.md) and selects the packaged bind mounts in memory. Ordinary runsc nodes mount Execd and a separate namespace init read-only for both default and custom roots. The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
+
+For runsc bind mounts, shared checkpoint storage (distributed filesystems or S3 with a fixed endpoint) enables Execd history by default. Set `execd_cache_bytes: 0` on adxlet to disable it.
 
 ## 🏗️ Deployment options
 

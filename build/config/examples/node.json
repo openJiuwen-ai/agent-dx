@@ -65,11 +65,11 @@
       "readonly": false
     },
     "bootstrap": {
-      "type": "erofs",
-      "root": "/opt/adx/current/runtime/adx-runtime-rootfs.img",
+      "type": "bind",
+      "root": "/opt/adx/runtime/execd/0000000000000000000000000000000000000000000000000000000000000000",
       "target": "/__adx",
       "entrypoint": [
-        "/__adx/usr/local/bin/adx-execd"
+        "/__adx_init/adx-init"
       ],
       "image_process_config": "/etc/adx-image-process.json"
     },

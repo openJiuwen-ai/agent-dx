@@ -2734,6 +2734,7 @@ impl Session {
                 .get_snapshot(result.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?)
                 .await?;
             if snapshot.template.tenant_id != result.spec.tenant_id
+                || snapshot.recovery_profile != source.recovery_profile
                 || snapshot.artifact != source.artifact
                 || source.origin.as_ref() != Some(&snapshot.origin()?)
                 || !snapshot

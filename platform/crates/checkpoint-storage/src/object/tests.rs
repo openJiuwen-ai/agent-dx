@@ -40,3 +40,19 @@ async fn idle_verification_is_paced_and_yields_to_execution() {
         Some(true)
     );
 }
+
+#[tokio::test]
+async fn bounded_read_checks_the_stream_even_when_metadata_understates_size() {
+    let remote = object_store::memory::InMemory::new();
+    let key = Key::from("manifest.json");
+    remote.put(&key, b"abcd".to_vec().into()).await.unwrap();
+    let read = |object| read_limited(object, 4, || invalid("manifest too large"));
+    assert_eq!(
+        read(remote.get(&key).await.unwrap()).await.unwrap(),
+        b"abcd"
+    );
+    remote.put(&key, b"abcde".to_vec().into()).await.unwrap();
+    let mut object = remote.get(&key).await.unwrap();
+    object.meta.size = 4;
+    assert!(matches!(read(object).await, Err(Error::Invalid(_))));
+}

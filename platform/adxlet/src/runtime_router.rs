@@ -8,7 +8,7 @@ use adx_core::{
     Error, Result,
 };
 use async_trait::async_trait;
-use std::{net::IpAddr, path::Path, time::Duration};
+use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub struct RuntimeRouter {
@@ -17,10 +17,14 @@ pub struct RuntimeRouter {
 }
 impl RuntimeRouter {
     pub fn recovery_labels(&self) -> std::collections::BTreeMap<String, String> {
-        self.sandboxd
-            .as_ref()
-            .map(Sandboxd::recovery_labels)
-            .unwrap_or_default()
+        if let Some(runtime) = &self.sandboxd {
+            return runtime.recovery_labels();
+        }
+        let mut labels = std::collections::BTreeMap::new();
+        if let Some(runtime) = &self.jiuwenbox {
+            runtime.add_execd_labels(&mut labels);
+        }
+        labels
     }
 
     pub fn new(sandboxd: Option<Sandboxd>, jiuwenbox: Option<Jiuwenbox>) -> Result<Self> {
@@ -83,11 +87,16 @@ impl RuntimeRouter {
 
 #[async_trait]
 impl RuntimeDriver for RuntimeRouter {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        self.sandboxd.as_ref()?.execd_history()
+    }
     fn recovery_profile(
         &self,
         spec: &EnvironmentSpec,
+        verified: Option<&crate::execd_history::VerifiedTree>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        self.class(&spec.runtime_class)?.recovery_profile(spec)
+        self.class(&spec.runtime_class)?
+            .recovery_profile(spec, verified)
     }
 
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
@@ -115,6 +124,18 @@ impl RuntimeDriver for RuntimeRouter {
             .start(spec, id, generation, devices)
             .await
     }
+    async fn restart_with_execd(
+        &self,
+        spec: &EnvironmentSpec,
+        record: &adx_core::EnvironmentRecord,
+        tree: &crate::execd_history::VerifiedTree,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        self.class(&spec.runtime_class)?
+            .restart_with_execd(spec, record, tree, deadline)
+            .await
+    }
+
     async fn start_with_deadline(
         &self,
         spec: &EnvironmentSpec,

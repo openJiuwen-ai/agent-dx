@@ -395,6 +395,7 @@ impl Coordinator {
             return Err(Error::Conflict);
         }
         let mut canonical = queued.clone();
+        canonical.scheduling.recovering = false;
         canonical.scheduling.required_node = spec.scheduling.required_node.clone();
         if !canonical
             .scheduling

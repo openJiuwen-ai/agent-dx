@@ -9,7 +9,7 @@ use serde_json::json;
 fn runtime_profile() -> RuntimeProfile {
     serde_json::from_value(json!({
         "rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/adx/runtime/rootfs.img","readonly":false},
-        "bootstrap":{"type":"erofs","root":"/opt/adx/runtime/rootfs.img","target":"/__adx",
+        "bootstrap":{"type":"erofs","root":"/opt/adx/runtime/adx-bootstrap.img","target":"/__adx",
             "entrypoint":["/__adx/usr/local/bin/adx-execd"],
             "image_process_config":"/etc/adx/custom-image-process.json"},
         "env":{"PLATFORM_VALUE":"configured"}
@@ -115,7 +115,7 @@ fn default_image_keeps_existing_profile_path_precedence() {
 }
 
 #[test]
-fn default_rootfs_uses_local_artifact_without_bootstrap_mount() {
+fn default_rootfs_uses_local_artifact_with_bootstrap_mount() {
     let config = Config {
         runtime_profile: Some(runtime_profile()),
         ..Default::default()
@@ -131,12 +131,12 @@ fn default_rootfs_uses_local_artifact_without_bootstrap_mount() {
         ))
     );
     assert!(!root.readonly);
-    assert!(r.mounts.is_empty());
+    assert_eq!(r.mounts[0].target, "/__adx");
     assert_eq!(r.command, runtime_profile().bootstrap.entrypoint);
 }
 
 #[test]
-fn runtime_and_readonly_overlay_reuses_the_deployment_root_without_bootstrap_mount() {
+fn runtime_and_readonly_overlay_reuses_the_deployment_root_with_bootstrap_mount() {
     let mut profile = runtime_profile();
     profile.env.insert("PATH".into(), "/profile/bin".into());
     let config = Config {
@@ -160,7 +160,7 @@ fn runtime_and_readonly_overlay_reuses_the_deployment_root_without_bootstrap_mou
             "/opt/adx/runtime/rootfs.img".into()
         ))
     );
-    assert!(request.mounts.is_empty());
+    assert_eq!(request.mounts[0].target, "/__adx");
     assert_eq!(request.envs["PATH"], "/profile/bin");
 }
 
@@ -326,4 +326,150 @@ fn explicit_local_rootfs_keeps_caller_environment_and_execd_bootstrap() {
     wanted.env.insert("PATH".into(), String::new());
     let request = start_request(&wanted, "local-1", 1, &[], &config).unwrap();
     assert_eq!(request.envs["PATH"], "");
+}
+
+fn bind_profile() -> RuntimeProfile {
+    let mut profile = runtime_profile();
+    profile.bootstrap.r#type = "bind".into();
+    profile.bootstrap.entrypoint = vec![adx_core::runtime_profile::INIT_ENTRY.into()];
+    profile.bootstrap.root = format!("/opt/adx/runtime/execd/{}", "a".repeat(64));
+    profile
+}
+
+#[test]
+fn bind_profile_rejects_backend_source_and_mount_conflicts() {
+    let config = Config {
+        runtime_profile: Some(bind_profile()),
+        ..Default::default()
+    };
+    let mut wanted = spec("ubuntu:24.04");
+    wanted.runtime_profile = config.runtime_profile.clone();
+    assert!(start_request(&wanted, "i", 1, &[], &config).is_err());
+    wanted.runtime_class = "runsc".into();
+    wanted.execution.extra_config = r#"{"managedRuntimeProfile":"docker"}"#.into();
+    assert!(start_request(&wanted, "i", 1, &[], &config).is_err());
+    wanted.execution.extra_config.clear();
+    wanted.envd = Some(
+        serde_json::from_value(json!({"version":"1", "access_token":"t".repeat(32)})).unwrap(),
+    );
+    let error = wanted.validate().unwrap_err();
+    assert!(
+        error.to_string().contains("additional guest services"),
+        "{error}"
+    );
+    wanted.envd = None;
+    wanted.runtime_profile.as_mut().unwrap().bootstrap.root =
+        format!("/other/execd/{}", "b".repeat(64));
+    assert!(start_request(&wanted, "i", 1, &[], &config).is_err());
+    wanted.runtime_profile = config.runtime_profile.clone();
+    wanted.execution.rootfs = Some(Rootfs {
+        readonly: false,
+        source: StorageSource::Image(std::mem::take(&mut wanted.image)),
+    });
+    wanted.execution.inherit_entrypoint = true;
+    wanted.env.insert("PATH".into(), "/app".into());
+    for target in [
+        "/",
+        "/__adx",
+        "//__adx/./usr",
+        "/__adx/usr/local/bin/adx-execd",
+        "/__adx_init/adx-init",
+        "/data",
+    ] {
+        wanted.execution.mounts = vec![adx_core::execution::Mount {
+            kind: "bind".into(),
+            target: target.into(),
+            options: vec!["ro".into()],
+            source: StorageSource::Local("/host/data".into()).into(),
+            create_if_missing: false,
+            create_options: None,
+        }];
+        let result = start_request(&wanted, "i", 1, &[], &config);
+        if target == "/data" {
+            let request = result.unwrap();
+            assert_eq!(request.mounts.len(), 3);
+            assert_eq!(request.mounts[0].target, "/data");
+            assert_eq!(request.envs["PATH"], "/app");
+            assert_eq!(
+                request.inject_entrypoint,
+                "/etc/adx/custom-image-process.json"
+            );
+        } else {
+            assert!(result.is_err(), "{target}");
+        }
+    }
+}
+
+#[test]
+fn runsc_bind_uses_init_and_execd_for_default_and_custom_roots() {
+    let profile = bind_profile();
+    let config = Config {
+        runtime_profile: Some(profile.clone()),
+        ..Default::default()
+    };
+    for image in ["", "ubuntu:24.04"] {
+        let mut wanted = spec(image);
+        wanted.runtime_class = "runsc".into();
+        wanted.runtime_profile = Some(profile.clone());
+        let request = start_request(&wanted, "i", 1, &[], &config).unwrap();
+        assert_eq!(request.command, ["/__adx_init/adx-init"]);
+        wanted.runtime_profile.as_mut().unwrap().bootstrap.root =
+            format!("/opt/adx/runtime/execd/{}", "b".repeat(64));
+        assert!(start_request(&wanted, "i", 1, &[], &config).is_err());
+        assert_eq!(request.mounts.len(), 2);
+        assert_eq!(request.mounts[0].target, "/__adx");
+        assert_eq!(
+            request.mounts[0].source,
+            Some(proto::mount::Source::HostPath(
+                profile.bootstrap.root.clone()
+            ))
+        );
+        if !image.is_empty() {
+            assert_eq!(
+                request.rootfs.unwrap().source,
+                Some(proto::rootfs_config::Source::ImageUrl(image.into()))
+            );
+        }
+        assert_eq!(request.mounts[1].target, "/__adx_init");
+        assert_eq!(
+            request.mounts[1].source,
+            Some(proto::mount::Source::HostPath(
+                "/opt/adx/runtime/init".into()
+            ))
+        );
+        for m in request.mounts {
+            assert_eq!(m.options, ["ro", "bind"]);
+        }
+    }
+}
+
+#[test]
+fn independent_erofs_bootstrap_is_mounted_for_both_roots() {
+    for class in ["firecracker", "runsc"] {
+        let mut profile = runtime_profile();
+        profile.rootfs.runtime_class = class.into();
+        let config = Config {
+            runtime_profile: Some(profile.clone()),
+            ..Default::default()
+        };
+        for image in ["", "app:v1"] {
+            let mut wanted = spec(image);
+            wanted.runtime_class = class.into();
+            wanted.runtime_profile = Some(profile.clone());
+            if class == "runsc" {
+                wanted.execution.extra_config = r#"{"managedRuntimeProfile":"docker"}"#.into();
+            }
+            let req = start_request(&wanted, "i", 1, &[], &config).unwrap();
+            assert_eq!(req.mounts.len(), 1);
+            assert_eq!(req.mounts[0].target, "/__adx");
+            assert_eq!(req.mounts[0].r#type, "erofs");
+            assert_eq!(req.mounts[0].options, ["ro"]);
+            assert_eq!(
+                req.mounts[0].source,
+                Some(proto::mount::Source::HostPath(
+                    profile.bootstrap.root.clone()
+                ))
+            );
+        }
+    }
 }

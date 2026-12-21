@@ -18,7 +18,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[3]
 LOCK = Path(__file__).with_name("prebuilt-lock.json")
 EXPECTED_CASES = (
-    "supervisor-create-exec-files-erofs",
+    "supervisor-create-exec-files-bind",
     "adxlet-restart",
     "coordinator-restart",
     "apiserver-restart",
@@ -122,27 +122,14 @@ def export_evidence(run_dir, output, acceptance_log=None):
 
 
 def cleanup_fixture(private):
-    # The SDK audit already proved the mount survives environment deletion.
-    # The runner now tears down its temporary node; other nodes' shared mounts stay.
-    digest = sha(private / "package-sdk/runtime/adx-runtime-rootfs.img")
-    target = private / "runs/smoke/runtime/state/bootstrap" / digest
-    findmnt = shutil.which("findmnt")
-    unmount = shutil.which("umount")
-    if not findmnt or not unmount:
-        raise FileNotFoundError("findmnt and umount are required for fixture cleanup")
-    result = subprocess.run([findmnt, "-J", "-M", str(target)], capture_output=True, text=True, check=True)
-    mounts = json.loads(result.stdout)["filesystems"]
-    if len(mounts) != 1 or mounts[0]["target"] != str(target) or mounts[0]["fstype"] != "erofs":
-        raise ValueError("unexpected fixture mount during teardown")
-    subprocess.run([unmount, "--", str(target)], check=True)
     shutil.rmtree(private)
-    return {"fixture_mount_unmounted": True, "private_directory_removed": True}
+    return {"private_directory_removed": True}
 
 
 def preflight():
     if sys.platform != "linux" or platform.machine() != "x86_64" or os.geteuid() != 0:
         raise ValueError("smoke requires a privileged Linux x86_64 worker")
-    for tool in ("busybox", "bwrap", "ip", "iptables", "mount", "findmnt", "losetup"):
+    for tool in ("busybox", "bwrap", "ip", "iptables"):
         if not shutil.which(tool):
             raise ValueError("missing backend prerequisite: " + tool)
     cgroup = Path("/sys/fs/cgroup")
@@ -165,7 +152,6 @@ def prepare_fixture(backend, package, private):
     owned = backend / "artifacts/host-config-owned"
     if owned.exists():
         (artifacts / owned.name).symlink_to(owned)
-    (artifacts / "execd.erofs").symlink_to(private / "package-sdk/runtime/adx-runtime-rootfs.img")
     sdk = private / "sdk-venv"
     subprocess.run([str(backend / "venv/bin/python"), "-m", "venv", str(sdk)], check=True)
     wheels = list((package / "sdk").glob("adx_environment-*.whl"))
@@ -207,7 +193,6 @@ def run(args):
                 "package_manifest_sha256": sha(package / "manifest.json"),
                 "sdk_wheel_sha256": sha(wheel),
                 "execd_sha256": sha(package / "runtime/adx-execd"),
-                "execd_erofs_sha256": sha(package / "runtime/adx-runtime-rootfs.img"),
                 "prebuilt_lock_sha256": sha(LOCK),
             }
             shutil.copy2(LOCK, output / "prebuilt-lock.json")

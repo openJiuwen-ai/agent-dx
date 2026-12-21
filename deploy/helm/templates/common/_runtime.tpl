@@ -2,7 +2,7 @@
 {{- define "adx.runtime.profile" -}}
 {{- $payload := .payload -}}
 {{- $execdToken := .execdToken -}}
-{{- dict "rootfs" (dict "runtime_class" "runsc" "type" "local" "path" $payload "readonly" false) "bootstrap" (dict "type" "erofs" "root" $payload "target" "/__adx" "entrypoint" (list "/__adx/usr/local/bin/adx-execd")) "env" (dict "PATH" "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "EXECD_HTTP_PORT" "50090" "EXECD_HTTP_TOKEN" $execdToken) | toJson -}}
+{{- dict "rootfs" (dict "runtime_class" "runsc" "type" "local" "path" $payload "readonly" false) "bootstrap" (dict "type" "bind" "root" "/opt/adx/runtime/execd" "target" "/__adx" "entrypoint" (list "/__adx_init/adx-init")) "env" (dict "PATH" "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "EXECD_HTTP_PORT" "50090" "EXECD_HTTP_TOKEN" $execdToken) | toJson -}}
 {{- end -}}
 
 {{- define "adx.runtime.controlEnv" -}}

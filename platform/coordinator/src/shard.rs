@@ -185,6 +185,11 @@ impl WorkerRelease {
 struct Signature {
     image: String,
     runtime: String,
+    // RuntimeFit distinguishes the full bind prefix + digest, custom roots
+    // and snapshots that may use archived Execd instead of an exact match.
+    execd_root: Option<String>,
+    custom_rootfs: bool,
+    snapshot: bool,
     cpu: u64,
     memory: u64,
 }
@@ -193,6 +198,9 @@ impl From<&EnvironmentSpec> for Signature {
         Self {
             image: r.image.clone(),
             runtime: r.runtime_class.clone(),
+            execd_root: r.execd_bind().map(|bind| bind.root.clone()),
+            custom_rootfs: r.custom_rootfs(),
+            snapshot: r.snapshot_id.is_some(),
             cpu: r.resources.cpu_millis,
             memory: r.resources.memory_bytes,
         }

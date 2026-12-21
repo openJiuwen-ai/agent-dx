@@ -114,6 +114,7 @@ def main():
         Path("/opt/adx-fc/bin/sandboxd"),
         Path("/opt/adx-fc/bin/firecracker"),
         base / "package/runtime/adx-execd",
+        base / "package/runtime/adx-bootstrap.img",
         base / "package/runtime/adx-runtime-rootfs.img",
         Path("/opt/adx-fc/artifacts/Image"),
         Path("/opt/adx-fc/artifacts/initrd.img"),
@@ -347,7 +348,7 @@ def main():
 
         wait(ready)
         (root / "backend-pids.json").write_text(json.dumps(backend_pids))
-        print("TWO FIRECRACKER NODES READY", flush=True)
+        print("TWO FIRECRACKER NODES READY", flush=True)  # noqa: T201 - scenario output
         if suite == "storage" and env.get("ADX_STORAGE_PROBE"):
             call(["python3", base / "e2e/firecracker/direct_storage.py", root, image], timeout=7200)
             result["direct_baseline"] = json.loads((evidence / "direct-storage.json").read_text())
@@ -373,7 +374,7 @@ def main():
             result.update(json.loads(sdk_result.read_text()))
         result["error"] = repr(error)
         result["status"] = "failed"
-        print("FAIL", repr(error), flush=True)
+        print("FAIL", repr(error), flush=True)  # noqa: T201 - scenario output
     finally:
         for address in ADDRESSES.values():
             rule = [

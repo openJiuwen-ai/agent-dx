@@ -334,6 +334,31 @@ fn create_and_central_queue_timeouts_are_distinct() {
 }
 
 #[test]
+fn jiuwenbox_bind_uses_the_direct_execd_entrypoint() {
+    let profile = serde_json::from_value(json!({
+        "rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/root.img"},
+        "bootstrap":{"type":"bind","target":"/__adx","root":format!("/opt/execd/{}", "a".repeat(64)),
+            "entrypoint":["/__adx_init/adx-init"]}
+    })).unwrap();
+    for runtime in ["supervisor", "conch", "runsc"] {
+        let message = adx_apiserver::contract::create_spec_with_environment(
+            json!({"name":"case","image":"app:v1","runtime":runtime}),
+            &caller(),
+            Some(&profile),
+        )
+        .unwrap();
+        let spec: adx_core::EnvironmentSpec = message.try_into().unwrap();
+        let entry = if runtime == "runsc" {
+            "/__adx_init/adx-init"
+        } else {
+            "/__adx/usr/local/bin/adx-execd"
+        };
+        assert_eq!(spec.execd_bind().unwrap().entrypoint, [entry]);
+        spec.validate().unwrap();
+    }
+}
+
+#[test]
 fn deployment_environment_supplies_default_root_and_runtime_but_snapshot_inherits_source() {
     let environment = serde_json::from_value(json!({
         "rootfs":{"runtime_class":"runc","type":"local","path":"/opt/adx/runtime/rootfs.img","readonly":false},

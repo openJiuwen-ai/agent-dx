@@ -89,3 +89,46 @@ fn rejects_relative_image_process_config_path() {
     value.bootstrap.image_process_config = "run/image-process.json".into();
     assert!(value.validate().is_err());
 }
+
+#[test]
+fn bind_is_specific_to_the_digest_tree_and_runtime_entrypoint() {
+    let root = format!("/opt/adx/runtime/execd/{}", "a".repeat(64));
+    let mut value = runtime_profile("local", "/root.img", "", "bind", &root, "");
+    value.validate().unwrap();
+    value.rootfs.runtime_class = "firecracker".into();
+    assert!(value.validate().is_err());
+    value.rootfs.runtime_class = "runsc".into();
+    assert!(
+        value.validate().is_err(),
+        "direct Execd bind must not bypass init"
+    );
+    value.bootstrap.entrypoint = vec!["/__adx_init/adx-init".into()];
+    value.validate().unwrap();
+    let history = [(
+        adx_core::checkpoint::RECOVERY_EXECD_HISTORY.into(),
+        "/opt/adx/runtime".into(),
+    )]
+    .into();
+    assert!(value.bootstrap.history_compatible(&history));
+    for class in ["supervisor", "conch"] {
+        let mut direct = value.clone();
+        direct.rootfs.runtime_class = class.into();
+        assert!(direct.validate().is_err());
+        direct.select_runtime(class);
+        direct.validate().unwrap();
+        assert!(!direct.bootstrap.history_compatible(&history));
+    }
+    for invalid in [
+        "/etc",
+        "/execd/current",
+        "/execd/abc",
+        &root.replace("/runtime", "/../runtime"),
+        &root.to_uppercase(),
+    ] {
+        value.bootstrap.root = invalid.into();
+        assert!(value.validate().is_err());
+    }
+    value.bootstrap.root = root;
+    value.bootstrap.entrypoint = vec!["/__adx/bin/sh".into()];
+    assert!(value.validate().is_err());
+}

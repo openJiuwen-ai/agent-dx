@@ -277,6 +277,15 @@ impl EnvironmentSpec {
         expected == *other
     }
 
+    pub fn custom_rootfs(&self) -> bool {
+        self.execution.rootfs.is_some() || !self.image.is_empty()
+    }
+
+    pub fn execd_bind(&self) -> Option<&runtime_profile::Bootstrap> {
+        let bootstrap = &self.runtime_profile.as_ref()?.bootstrap;
+        (bootstrap.r#type == "bind").then_some(bootstrap)
+    }
+
     /// Required guest services configured for this execution. Service-specific
     /// readiness and version checks belong to the runtime service owner.
     pub fn required_services(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -305,6 +314,26 @@ impl EnvironmentSpec {
         }
         if let Some(environment) = &self.runtime_profile {
             environment.validate()?;
+            if environment.bootstrap.r#type == "bind" {
+                if self.runtime_class != environment.rootfs.runtime_class {
+                    return Err(Error::Invalid("Execd bind runtime mismatch".into()));
+                }
+                if self.custom_rootfs() && self.required_services().next().is_some() {
+                    return Err(Error::Invalid(
+                        "Execd-only bind cannot supply additional guest services".into(),
+                    ));
+                }
+                if self.execution.mounts.iter().any(|mount| {
+                    let path = std::path::Path::new(&mount.target);
+                    ["/__adx", "/__adx_init"].iter().any(|target| {
+                        path.starts_with(target) || std::path::Path::new(target).starts_with(path)
+                    })
+                }) {
+                    return Err(Error::Invalid(
+                        "mount conflicts with a platform bootstrap directory".into(),
+                    ));
+                }
+            }
         } else if self.image.trim().is_empty() && self.execution.rootfs.is_none() {
             return Err(Error::Invalid(
                 "image or runtime environment is required".into(),
