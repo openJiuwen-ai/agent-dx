@@ -62,7 +62,11 @@ pub(crate) fn apply_pty(command: &mut portable_pty::CommandBuilder) {
 }
 
 pub(crate) fn is_reserved(key: &OsStr) -> bool {
-    key != "ADX_TOKEN" && key.to_string_lossy().starts_with("ADX_")
+    if key == "ADX_TOKEN" {
+        return false;
+    }
+    let name = key.to_string_lossy();
+    name.starts_with("ADX_") || name.starts_with("EXECD_") || name.starts_with("RRT_")
 }
 
 pub(crate) fn validate_override(key: &str) -> Result<(), String> {
@@ -95,6 +99,11 @@ mod tests {
                 OsString::from("ADX_TOKEN_EXTRA"),
                 OsString::from("reserved"),
             ),
+            (
+                OsString::from("EXECD_HTTP_TOKEN"),
+                OsString::from("secret-execd-token"),
+            ),
+            (OsString::from("RRT_HTTP_PORT"), OsString::from("50090")),
         ]);
         assert_eq!(values.len(), 3);
         assert!(values.contains(&(
@@ -108,6 +117,8 @@ mod tests {
     fn rejects_reserved_user_override() {
         assert!(validate_override("ADX_INTERNAL").is_err());
         assert!(validate_override("ADX_TOKEN_EXTRA").is_err());
+        assert!(validate_override("EXECD_HTTP_TOKEN").is_err());
+        assert!(validate_override("RRT_HTTP_PORT").is_err());
         assert!(validate_override("ADX_TOKEN").is_ok());
         assert!(validate_override("USER_VALUE").is_ok());
     }

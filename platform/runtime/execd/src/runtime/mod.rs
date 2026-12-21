@@ -82,12 +82,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    boot(
-        port("EXECD_HTTP_PORT", 50090)?,
-        std::env::var("EXECD_HTTP_TOKEN").ok(),
-        tunnel,
-    )
-    .await
+    let token = std::env::var("EXECD_HTTP_TOKEN").ok();
+    std::env::remove_var("EXECD_HTTP_TOKEN");
+    boot(port("EXECD_HTTP_PORT", 50090)?, token, tunnel).await
 }
 fn identity_from(
     environment: &std::collections::HashMap<String, String>,
@@ -226,6 +223,9 @@ impl control::CheckpointHooks for RuntimeHooks {
             constructor_cwd::initialize(environment.get(constructor_cwd::ENV).map(String::as_str))?;
             child_env::refresh_from_map(&environment);
             for (key, value) in &environment {
+                if key == "EXECD_HTTP_TOKEN" {
+                    continue;
+                }
                 std::env::set_var(key, value);
             }
             if let Some(token) = environment.get("EXECD_HTTP_TOKEN") {
