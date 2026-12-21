@@ -168,7 +168,7 @@ async fn mock_full_data_plane_protocol_matrix() {
         Ingress::new(
             resolver,
             connector,
-            IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap(),
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30)),
             http_target.port(),
             8765,
             http_target.to_string(),
@@ -681,9 +681,11 @@ async fn open_connect(
 }
 
 fn jwt(tenant: &str) -> String {
-    let payload = serde_json::json!({"sub": tenant, "exp": 0}).to_string();
+    let header =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload = serde_json::json!({"sub": tenant, "exp": 4102444800_i64}).to_string();
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
-    format!("e30.{payload}.signature")
+    format!("{header}.{payload}.signature")
 }
 
 async fn raw_http(ingress: std::net::SocketAddr, request: &str) -> String {
@@ -889,7 +891,7 @@ async fn assert_half_closed_route_cancel(websocket: bool) {
                 max_connections_per_node: 1,
                 ..Default::default()
             }),
-            IngressAuthenticator::new(true, false, "", Duration::from_secs(30)).unwrap(),
+            IngressAuthenticator::unsafe_dev_accept_unsigned_jwt(true, Duration::from_secs(30)),
             backend_address.port(),
             8765,
             backend_address.to_string(),
