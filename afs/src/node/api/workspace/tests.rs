@@ -482,6 +482,19 @@ impl Fixture {
         }
     }
 
+    fn on_account_lookup(&mut self, probe: impl Fn() + Send + Sync + 'static) {
+        let api = Arc::get_mut(&mut self.api).unwrap();
+        let mut config = api.node.config.clone();
+        config.ownerfs_workspace_default_gid =
+            Some(self.directory.path().metadata().unwrap().gid());
+        let mut defaults = crate::config::WorkspaceDefaults::from_config(&config);
+        defaults.lookup_probe = Some(Arc::new(probe));
+        let disk = Arc::new(LocalFs::open(api.node.config.ownerfs_data_dir.clone()).unwrap());
+        api.owner = Arc::new(
+            OwnerFs::new_local(self.roots.clone(), disk).with_workspace_defaults(defaults),
+        );
+    }
+
     async fn prepare_workspace(&self, owner: &str) -> RootReservation {
         let api = self.api.clone();
         let owner = owner.to_owned();
@@ -491,7 +504,7 @@ impl Fixture {
             let reservation = api.owner.reserve_workspace(OsStr::new(&owner)).unwrap();
             api.prepare(
                 &reservation,
-                &CreateWorkspace {
+                &mut CreateWorkspace {
                     quota_limit_bytes: None,
                     owner,
                     uid: Some(uid),
@@ -680,7 +693,7 @@ async fn repeated_home_preparation_reports_only_one_creation() {
     let uid = fixture.directory.path().metadata().unwrap().uid();
     let gid = fixture.directory.path().metadata().unwrap().gid();
     bridge::spawn_blocking(move || {
-        let request = CreateWorkspace {
+        let mut request = CreateWorkspace {
             quota_limit_bytes: None,
             owner: "concurrent".into(),
             uid: Some(uid),
@@ -692,11 +705,11 @@ async fn repeated_home_preparation_reports_only_one_creation() {
             .reserve_workspace(OsStr::new(&request.owner))
             .unwrap();
         assert!(
-            api.prepare(&reservation, &request, Instant::now() + api.timeout())
+            api.prepare(&reservation, &mut request, Instant::now() + api.timeout())
                 .unwrap()
         );
         assert!(
-            !api.prepare(&reservation, &request, Instant::now() + api.timeout())
+            !api.prepare(&reservation, &mut request, Instant::now() + api.timeout())
                 .unwrap()
         );
     })
@@ -907,6 +920,92 @@ async fn outlet_probes_wait_for_a_slot_within_the_request_deadline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_create_uses_one_home_lookup_per_request() {
+    let mut fixture = Fixture::new().await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    fixture.on_account_lookup(move || observed.lock().unwrap().push(std::thread::current().id()));
+    let uid = fixture.directory.path().metadata().unwrap().uid();
+    let probes = fixture.api.probe_capacity("entry").unwrap();
+    probes.close();
+    let body = json!({"owner": "once", "uid": uid});
+    for count in 1..=2 {
+        let (_, error) = fixture
+            .request("POST", "/v1/workspaces", body.clone())
+            .await;
+        // Closed probe slots fail immediately after the ownership check.
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("semaphore closed"),
+            "{error}"
+        );
+        assert_eq!(calls.lock().unwrap().len(), count);
+    }
+    fixture.prepare_workspace("explicit").await;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_expired_preparation_does_not_create_a_directory() {
+    let mut fixture = Fixture::new().await;
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    fixture.on_account_lookup(move || {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()))
+    });
+    let api = fixture.api.clone();
+    let uid = fixture.directory.path().metadata().unwrap().uid();
+    bridge::spawn_blocking(move || {
+        let request = CreateWorkspace {
+            owner: "expired".into(),
+            uid: Some(uid),
+            gid: None,
+            mode: None,
+            quota_limit_bytes: None,
+        };
+        let result = api.create(request, deadline, "expired");
+        assert!(!api.node.config.ownerfs_data_dir.join("expired").exists());
+        let reservation = api.owner.reserve_workspace(OsStr::new("expired")).unwrap();
+        api.meta.abort_root(&reservation).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .message
+                .contains("workspace creation deadline exceeded")
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn workspace_defaults_rpc_runs_account_lookup_off_the_async_worker() {
+    use afs_protocol::node_control::owner_control_server::OwnerControl;
+    let mut fixture = Fixture::new().await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    fixture.on_account_lookup(move || observed.lock().unwrap().push(std::thread::current().id()));
+    let service = crate::node::rpc::control::OwnerControlService::new(Default::default())
+        .with_owner_locks(
+            fixture.api.owner.peer_executor().unwrap(),
+            Arc::new(FixedPeerAuthenticator("entry")),
+        );
+    let reply = service
+        .workspace_defaults(tonic::Request::new(WorkspaceDefaultsRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (reply.uid, reply.gid),
+        (0, fixture.directory.path().metadata().unwrap().gid())
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_ne!(calls[0], std::thread::current().id());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_request_does_not_start_an_outlet_probe() {
     let fixture = Fixture::new().await;
     let reservation = fixture.prepare_workspace("expired").await;
@@ -1001,7 +1100,7 @@ async fn workspace_list_keeps_all_matching_roots_when_attributes_are_unavailable
         let gid = fixture.directory.path().metadata().unwrap().gid();
         bridge::spawn_blocking(move || {
             for owner in ["alice", "bob", "legacy name"] {
-                let request = CreateWorkspace {
+                let mut request = CreateWorkspace {
                     quota_limit_bytes: None,
                     owner: owner.into(),
                     uid: Some(uid),
@@ -1010,7 +1109,7 @@ async fn workspace_list_keeps_all_matching_roots_when_attributes_are_unavailable
                 };
                 let reservation = api.owner.reserve_workspace(OsStr::new(owner)).unwrap();
                 assert!(
-                    api.prepare(&reservation, &request, Instant::now() + api.timeout())
+                    api.prepare(&reservation, &mut request, Instant::now() + api.timeout())
                         .unwrap()
                 );
             }
@@ -1237,7 +1336,7 @@ async fn create_rejects_generation_replaced_after_preparation() {
         assert!(second.epoch > first.epoch);
         api.prepare(
             &second,
-            &CreateWorkspace {
+            &mut CreateWorkspace {
                 quota_limit_bytes: None,
                 owner: "replaced".into(),
                 uid: Some(uid),

@@ -492,23 +492,36 @@ impl WorkspaceApi {
         Ok((reply.uid, reply.gid))
     }
 
+    /// Keep the Home identity on this request, including when activation
+    /// succeeds but its reply is lost and we recover the result from Meta.
+    fn resolve_identity(
+        &self,
+        request: &mut CreateWorkspace,
+        home: &str,
+        info: &LookupNodeReply,
+        deadline: Instant,
+    ) -> Result<(u32, u32), ApiError> {
+        if let (Some(uid), Some(gid)) = (request.uid, request.gid) {
+            return Ok((uid, gid));
+        }
+        let (uid, gid) = self.home_defaults(home, info, deadline)?;
+        Ok((
+            *request.uid.get_or_insert(uid),
+            *request.gid.get_or_insert(gid),
+        ))
+    }
+
     /// Prepares the reserved root on its Home. Omitted uid/gid are resolved
     /// from the Home's defaults first, so the Home always receives explicit values.
     fn prepare(
         &self,
         reservation: &RootReservation,
-        request: &CreateWorkspace,
+        request: &mut CreateWorkspace,
         deadline: Instant,
     ) -> Result<bool, ApiError> {
         let home = &reservation.home_node_id;
         let info = self.node_info(home)?;
-        let (uid, gid) = match (request.uid, request.gid) {
-            (Some(uid), Some(gid)) => (uid, gid),
-            (uid, gid) => {
-                let defaults = self.home_defaults(home, &info, deadline)?;
-                (uid.unwrap_or(defaults.0), gid.unwrap_or(defaults.1))
-            }
-        };
+        let (uid, gid) = self.resolve_identity(request, home, &info, deadline)?;
         let params = RootCreateParams {
             name: request.owner.as_bytes().to_vec(),
             uid,
@@ -527,12 +540,14 @@ impl WorkspaceApi {
             supplementary_gids: Vec::new(),
         };
         let result = if *home == self.node.config.id {
+            check_create_deadline(deadline)?;
             self.owner
                 .peer_executor()
                 .map_err(ApiError::home)?
                 .prepare_owner_root(&self.node.config.id, &caller, reservation, &params)
         } else {
             let channel = self.channel(home, &info, deadline)?;
+            check_create_deadline(deadline)?;
             bridge::block_on(&self.runtime, async {
                 tokio::time::timeout_at(
                     deadline.into(),
@@ -676,7 +691,12 @@ impl WorkspaceApi {
     }
 
     /// `deadline` is the HTTP request deadline; no work starts after it.
-    fn create(&self, request: CreateWorkspace, deadline: Instant, request_id: &str) -> ApiResult {
+    fn create(
+        &self,
+        mut request: CreateWorkspace,
+        deadline: Instant,
+        request_id: &str,
+    ) -> ApiResult {
         validate_owner(&request.owner)?;
         let mode = request.permissions()?;
         if request.uid == Some(u32::MAX) || request.gid == Some(u32::MAX) {
@@ -690,8 +710,9 @@ impl WorkspaceApi {
         let mut location = self.meta.lookup_root(&id).map_err(ApiError::meta)?;
         let mut created = false;
         if location.is_none() {
+            check_create_deadline(deadline)?;
             match self.owner.reserve_workspace(OsStr::new(&request.owner)) {
-                Ok(reservation) => match self.prepare(&reservation, &request, deadline) {
+                Ok(reservation) => match self.prepare(&reservation, &mut request, deadline) {
                     Ok(was_created) => {
                         created = was_created;
                         #[cfg(test)]
@@ -743,16 +764,10 @@ impl WorkspaceApi {
         }
         let location = location.ok_or_else(|| ApiError::home("workspace was not activated"))?;
         let info = self.node_info(&location.home_node_id)?;
-        let defaults = if request.uid.is_none() || request.gid.is_none() {
-            self.home_defaults(&location.home_node_id, &info, deadline)?
-        } else {
-            (0, 0)
-        };
+        let (uid, gid) =
+            self.resolve_identity(&mut request, &location.home_node_id, &info, deadline)?;
         let attributes = self.attributes(&location, &info, deadline)?;
-        if attributes.uid != request.uid.unwrap_or(defaults.0)
-            || attributes.gid != request.gid.unwrap_or(defaults.1)
-            || attributes.mode & 0o7777 != mode
-        {
+        if attributes.uid != uid || attributes.gid != gid || attributes.mode & 0o7777 != mode {
             return Err(ApiError::conflict(
                 "workspace uid/gid/mode differ from request",
             ));
@@ -1371,6 +1386,13 @@ fn source_host_matches(expected: &str, actual: &str) -> bool {
     (expected, 2049)
         .to_socket_addrs()
         .is_ok_and(|mut addresses| addresses.any(|address| address.ip() == actual))
+}
+
+fn check_create_deadline(deadline: Instant) -> Result<(), ApiError> {
+    if Instant::now() >= deadline {
+        return Err(ApiError::home("workspace creation deadline exceeded"));
+    }
+    Ok(())
 }
 
 fn prepare_error(error: Error) -> ApiError {

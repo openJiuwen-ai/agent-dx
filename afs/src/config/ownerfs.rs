@@ -169,6 +169,8 @@ pub(crate) struct WorkspaceDefaults {
     user: String,
     uid: Option<u32>,
     gid: Option<u32>,
+    #[cfg(test)]
+    pub(crate) lookup_probe: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(feature = "ownerfs")]
@@ -178,12 +180,18 @@ impl WorkspaceDefaults {
             user: cfg.ownerfs_workspace_default_user.clone(),
             uid: cfg.ownerfs_workspace_default_uid,
             gid: cfg.ownerfs_workspace_default_gid,
+            #[cfg(test)]
+            lookup_probe: None,
         }
     }
 
     pub(crate) fn resolve(&self) -> Result<(u32, u32)> {
         if let (Some(uid), Some(gid)) = (self.uid, self.gid) {
             return Ok((uid, gid));
+        }
+        #[cfg(test)]
+        if let Some(probe) = &self.lookup_probe {
+            probe();
         }
         let account = account_identity(&self.user)?
             .ok_or_else(|| invalid(format!("workspace default user '{}' not found", self.user)))?;
