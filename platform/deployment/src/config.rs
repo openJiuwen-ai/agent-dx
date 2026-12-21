@@ -576,8 +576,11 @@ impl Deployment {
     // Old deployments mounted the same EROFS twice. Only a split package can
     // supply the replacement launcher. Leave independent boot images alone.
     fn upgrade_packaged_bootstrap(&mut self, root_only: bool) -> Result<()> {
-        use adx_core::runtime_profile::{DEFAULT_IMAGE_PROCESS_CONFIG, EXECD_ENTRY, INIT_ENTRY};
+        use adx_core::runtime_profile::{bind_entry, DEFAULT_IMAGE_PROCESS_CONFIG, EXECD_ENTRY};
         let Some(runtime) = &mut self.runtime_profile else {
+            return Ok(());
+        };
+        let Some(entry) = bind_entry(&runtime.rootfs.runtime_class) else {
             return Ok(());
         };
         let boot = &mut runtime.bootstrap;
@@ -586,7 +589,6 @@ impl Deployment {
             && Path::new(image) == self.package_dir.join("runtime/adx-runtime-rootfs.img")
             && boot.entrypoint == [EXECD_ENTRY];
         if runtime.rootfs.r#type != "local"
-            || runtime.rootfs.runtime_class != "runsc"
             || boot.root != *image
             || boot.target != "/__adx"
             || boot.image_process_config != DEFAULT_IMAGE_PROCESS_CONFIG
@@ -612,7 +614,7 @@ impl Deployment {
         };
         boot.r#type = "bind".into();
         boot.root = root.display().to_string();
-        boot.entrypoint = vec![INIT_ENTRY.into()];
+        boot.entrypoint = vec![entry.into()];
 
         // Jiuwenbox now inherits the same bootstrap. The old checksum belongs
         // to the previous RootFS, so it cannot identify the new Execd.

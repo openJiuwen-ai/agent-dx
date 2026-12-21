@@ -1242,19 +1242,29 @@ fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
         r#"{"layout":"split-v1"}"#,
     )
     .unwrap();
-    let deployment = load(&config);
-    let runtime = deployment.runtime_profile.as_ref().unwrap();
-    assert_eq!(runtime.bootstrap.entrypoint, [INIT_ENTRY]);
-    assert_eq!(
-        runtime.bootstrap.root,
-        root.path().join("runtime/execd").to_str().unwrap()
-    );
-    let node = deployment
-        .services
-        .iter()
-        .find(|s| s.role == Role::Adxlet)
-        .unwrap();
-    assert_eq!(node.config["jiuwenbox"], json!({"classes":{}}));
+    for (class, entry) in [
+        ("runc", EXECD_ENTRY),
+        ("supervisor", EXECD_ENTRY),
+        ("conch", EXECD_ENTRY),
+        ("runsc", INIT_ENTRY),
+    ] {
+        let mut case = config.clone();
+        case["runtime_profile"]["rootfs"]["runtime_class"] = json!(class);
+        let deployment = load(&case);
+        let boot = deployment.runtime_profile.unwrap().bootstrap;
+        assert_eq!(boot.r#type, "bind", "{class}");
+        assert_eq!(boot.entrypoint, [entry], "{class}");
+        assert_eq!(
+            boot.root,
+            root.path().join("runtime/execd").to_str().unwrap()
+        );
+        let node = deployment
+            .services
+            .iter()
+            .find(|s| s.role == Role::Adxlet)
+            .unwrap();
+        assert_eq!(node.config["jiuwenbox"], json!({"classes":{}}));
+    }
 
     config["runtime_profile"]["bootstrap"]["root"] = json!("/custom/bootstrap.img");
     assert_eq!(

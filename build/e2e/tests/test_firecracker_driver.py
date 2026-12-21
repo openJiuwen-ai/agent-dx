@@ -234,6 +234,14 @@ class FirecrackerEvidenceTests(unittest.TestCase):
         self.assertTrue(contains_expression(ast.parse(fixture), "'198.18.0.2/30'"))
         self.assertIn("_executable('ip'), 'netns', 'delete', probe_namespace", canonical)
 
+    def test_e2b_example_uses_a_separate_bootstrap_drive(self):
+        doc = (ROOT.parents[1] / 'docs/deployment/e2b-compatibility.md').read_text()
+        examples = (json.loads(block.split('```', 1)[0]) for block in doc.split('```json\n')[1:])
+        profile = next(example['runtime_profile'] for example in examples if 'runtime_profile' in example)
+        root = Path(profile['rootfs']['path'])
+        self.assertEqual(root.name, 'adx-runtime-rootfs.img')
+        self.assertEqual(Path(profile['bootstrap']['root']), root.with_name('adx-bootstrap.img'))
+
     def test_runtime_profile_uses_local_erofs_for_vm_and_pinned_oci_for_kubernetes(self):
         import fc_runtime_profile
 
