@@ -34,7 +34,7 @@ E2B 错误使用原始 JSON `{code, message, error_code?}`，不使用 ADX data 
 3. 使用 fromImage 在本租户登记名称并准备 Golden Snapshot；已有快照可直接按 snapshotId 创建。E2B 配置不保存第二份模板目录，也不依赖 Agent Template、Activator 或 ADX_AGENT_CONFIG。准备流程复用 Coordinator 与现有 worker，需要支持真实 Snapshot 的运行后端。
 4. API Server 与 worker 配置相同可信 RuntimeProfile，worker 标签匹配 requiredNodeLabels。标签不安装 profile；当前每个 worker deployment 只有一个 profile。
 
-runsc 使用 bind 布局时，请在 API Server 和 worker 的 `runtime_profile.env` 中设置 `ADX_ENVD_PATH=/__envd/envd`，并将 `ADX_ENVD_SHA256` 设为发布包 `runtime/envd/manifest.json` 中的摘要。原路径 `/__adx/usr/local/bin/envd` 在此布局下自动映射到新路径。只有要求 envd 的实例才会只读挂载与 init 同级的 envd 目录。自定义镜像仍需提供 bash、用户及工作目录。恢复时需要相同的 envd 摘要，节点只保留当前 envd，不从 Execd 历史缓存下载 envd。
+runsc 使用 bind 布局时，API Server 和 worker 继续使用 `ADX_ENVD_PATH=/__adx/usr/local/bin/envd`，`ADX_ENVD_SHA256` 取发布包 `runtime/envd/manifest.json` 中的摘要。只有请求 envd 的实例才会只读挂载节点的 `runtime/envd` 目录。Adxlet 仅在启动请求中转换为 `/__envd/envd`，快照保留原配置。恢复节点须使用相同的配置和固定版本 envd，历史 Execd 缓存不包含 envd。
 
 以下 API Server `config` 示例使用支持内存 Snapshot 的 Firecracker 后端。升级到分离布局时，保留原 RootFS 路径，将 API Server 和 worker 的 `bootstrap.root` 同步改为包含 Execd 和 envd 的 `adx-bootstrap.img`。请替换域名、路径、实际 Relay 来源和工件摘要。
 

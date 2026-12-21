@@ -336,60 +336,60 @@ fn bind_profile() -> RuntimeProfile {
     profile
 }
 
+fn envd_service() -> adx_core::envd::EnvdServiceConfig {
+    serde_json::from_value(json!({"version":"0.9.0","access_token":"t".repeat(32)})).unwrap()
+}
+
+fn host_mount(target: &str) -> adx_core::execution::Mount {
+    adx_core::execution::Mount {
+        kind: "bind".into(),
+        target: target.into(),
+        options: vec!["ro".into()],
+        source: StorageSource::Local("/host/data".into()).into(),
+        create_if_missing: false,
+        create_options: None,
+    }
+}
+
 #[test]
 fn runsc_envd_bind_is_service_scoped_and_pinned() {
-    for (image, path) in [
-        ("", "/__envd/envd"),
-        ("ubuntu:24.04", "/__adx/usr/local/bin/envd"),
-    ] {
-        let mut profile = bind_profile();
-        profile.env.insert("ADX_ENVD_PATH".into(), path.into());
-        profile.env.insert("ADX_ENVD_SHA256".into(), "a".repeat(64));
-        let config = Config {
-            runtime_profile: Some(profile.clone()),
-            ..Default::default()
-        };
+    let mut profile = bind_profile();
+    let path = "/__adx/usr/local/bin/envd";
+    profile.env.insert("ADX_ENVD_PATH".into(), path.into());
+    profile.env.insert("ADX_ENVD_SHA256".into(), "a".repeat(64));
+    let config = Config {
+        runtime_profile: Some(profile.clone()),
+        ..Default::default()
+    };
+    let start = |spec: &EnvironmentSpec| start_request(spec, "i", 1, &[], &config);
+    for image in ["", "ubuntu:24.04"] {
         let mut wanted = spec(image);
         wanted.runtime_class = "runsc".into();
-        wanted.runtime_profile = Some(profile);
-        let start = |spec: &EnvironmentSpec| start_request(spec, "i", 1, &[], &config);
+        wanted.runtime_profile = Some(profile.clone());
         let native = start(&wanted).unwrap();
         assert!(!native.mounts.iter().any(|m| m.target == "/__envd"));
         assert!(!native.envs.contains_key("ADX_ENVD_PATH"));
-        wanted.envd = Some(
-            serde_json::from_value(json!({"version":"1", "access_token":"t".repeat(32)})).unwrap(),
-        );
+
+        wanted.envd = Some(envd_service());
         let request = start(&wanted).unwrap();
+        assert_eq!(request.mounts.len(), native.mounts.len() + 1);
         let mount = request
             .mounts
             .iter()
             .find(|m| m.target == "/__envd")
             .unwrap();
-        assert_eq!(
-            mount.source,
-            Some(proto::mount::Source::HostPath(
-                "/opt/adx/runtime/envd".into()
-            ))
-        );
+        let source = proto::mount::Source::HostPath("/opt/adx/runtime/envd".into());
+        assert_eq!(mount.source, Some(source));
         assert_eq!(mount.options, ["ro", "bind"]);
         assert_eq!(request.envs["ADX_ENVD_PATH"], "/__envd/envd");
-        wanted
-            .runtime_profile
-            .as_mut()
-            .unwrap()
-            .env
-            .insert("ADX_ENVD_SHA256".into(), "b".repeat(64));
-        assert!(start(&wanted).is_err());
-        wanted.runtime_profile = config.runtime_profile.clone();
-        wanted.execution.mounts.push(adx_core::execution::Mount {
-            kind: "bind".into(),
-            target: "/__envd/envd".into(),
-            options: vec!["ro".into()],
-            source: StorageSource::Local("/host/data".into()).into(),
-            create_if_missing: false,
-            create_options: None,
-        });
+        assert_eq!(wanted.envd_bind(), Some(&profile));
+
+        wanted.execution.mounts.push(host_mount("/__envd/envd"));
         assert!(wanted.validate().is_err());
+        wanted.execution.mounts.clear();
+        let env = &mut wanted.runtime_profile.as_mut().unwrap().env;
+        env.insert("ADX_ENVD_SHA256".into(), "b".repeat(64));
+        assert!(start(&wanted).is_err());
     }
 }
 
@@ -406,9 +406,7 @@ fn bind_profile_rejects_backend_source_and_mount_conflicts() {
     wanted.execution.extra_config = r#"{"managedRuntimeProfile":"docker"}"#.into();
     assert!(start_request(&wanted, "i", 1, &[], &config).is_err());
     wanted.execution.extra_config.clear();
-    wanted.envd = Some(
-        serde_json::from_value(json!({"version":"1", "access_token":"t".repeat(32)})).unwrap(),
-    );
+    wanted.envd = Some(envd_service());
     let error = wanted.validate().unwrap_err();
     assert!(
         error.to_string().contains("additional guest services"),
@@ -433,14 +431,7 @@ fn bind_profile_rejects_backend_source_and_mount_conflicts() {
         "/__adx_init/adx-init",
         "/data",
     ] {
-        wanted.execution.mounts = vec![adx_core::execution::Mount {
-            kind: "bind".into(),
-            target: target.into(),
-            options: vec!["ro".into()],
-            source: StorageSource::Local("/host/data".into()).into(),
-            create_if_missing: false,
-            create_options: None,
-        }];
+        wanted.execution.mounts = vec![host_mount(target)];
         let result = start_request(&wanted, "i", 1, &[], &config);
         if target == "/data" {
             let request = result.unwrap();
@@ -505,6 +496,8 @@ fn independent_erofs_bootstrap_is_mounted_for_both_roots() {
     for class in ["firecracker", "runsc"] {
         let mut profile = runtime_profile();
         profile.rootfs.runtime_class = class.into();
+        let path = "/__adx/usr/local/bin/envd";
+        profile.env.insert("ADX_ENVD_PATH".into(), path.into());
         let config = Config {
             runtime_profile: Some(profile.clone()),
             ..Default::default()
@@ -516,7 +509,9 @@ fn independent_erofs_bootstrap_is_mounted_for_both_roots() {
             if class == "runsc" {
                 wanted.execution.extra_config = r#"{"managedRuntimeProfile":"docker"}"#.into();
             }
+            wanted.envd = Some(envd_service());
             let req = start_request(&wanted, "i", 1, &[], &config).unwrap();
+            assert_eq!(req.envs["ADX_ENVD_PATH"], path);
             assert_eq!(req.mounts.len(), 1);
             assert_eq!(req.mounts[0].target, "/__adx");
             assert_eq!(req.mounts[0].r#type, "erofs");

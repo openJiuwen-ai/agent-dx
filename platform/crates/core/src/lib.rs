@@ -286,18 +286,15 @@ impl EnvironmentSpec {
         (bootstrap.r#type == "bind").then_some(bootstrap)
     }
 
-    /// The old packaged path lives under the now Execd-only bind. Keep
-    /// explicit guest paths and independent bootstrap images unchanged.
-    pub fn envd_bind(&self) -> bool {
-        self.envd.is_some()
-            && self.runtime_class == "runsc"
-            && self.runtime_profile.as_ref().is_some_and(|p| {
-                p.bootstrap.r#type == "bind"
-                    && matches!(
-                        p.env.get("ADX_ENVD_PATH").map(String::as_str),
-                        Some("/__adx/usr/local/bin/envd" | "/__envd/envd")
-                    )
-            })
+    /// Keep the packaged path in the profile. Only runsc splits the guest mount.
+    pub fn envd_bind(&self) -> Option<&runtime_profile::RuntimeProfile> {
+        self.envd.as_ref()?;
+        self.runtime_profile.as_ref().filter(|p| {
+            self.runtime_class == "runsc"
+                && p.bootstrap.r#type == "bind"
+                && p.env.get("ADX_ENVD_PATH").map(String::as_str)
+                    == Some("/__adx/usr/local/bin/envd")
+        })
     }
 
     /// Required guest services configured for this execution. Service-specific
@@ -308,7 +305,6 @@ impl EnvironmentSpec {
 
     pub fn validate(&self) -> Result<()> {
         if let Some(envd) = &self.envd {
-            envd.validate()?;
             envd.validate_execution(&self.execution)?;
         }
         if let Some(compatibility) = &self.compatibility {
@@ -332,7 +328,7 @@ impl EnvironmentSpec {
                 if self.runtime_class != environment.rootfs.runtime_class {
                     return Err(Error::Invalid("Execd bind runtime mismatch".into()));
                 }
-                let envd = self.envd_bind();
+                let envd = self.envd_bind().is_some();
                 if self.custom_rootfs() && self.required_services().next().is_some() && !envd {
                     return Err(Error::Invalid(
                         "Execd-only bind cannot supply additional guest services".into(),

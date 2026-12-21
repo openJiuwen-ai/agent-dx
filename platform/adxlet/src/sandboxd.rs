@@ -325,7 +325,7 @@ impl Sandboxd {
                 let identity = rootfs_identity(profile)?;
                 let history = if let Some(p) = profile.filter(|p| p.bootstrap.r#type == "bind") {
                     recovery::verify_execd(&p.bootstrap)?;
-                    recovery::verify_init(&p.bootstrap)?;
+                    recovery::bind_digest(&p.bootstrap, "init", "adx-init")?;
                     crate::execd_history::History::open(&p.bootstrap, config.execd_cache_bytes)?
                 } else {
                     None
@@ -891,7 +891,6 @@ pub(crate) fn build_start_request(
         envs.remove(key);
     }
     if let Some(service) = &spec.envd {
-        service.validate()?;
         let profile = config.runtime_profile.as_ref().ok_or_else(|| {
             Error::Invalid("envd service requires a trusted runtime profile".into())
         })?;
@@ -1002,7 +1001,7 @@ pub(crate) fn build_start_request(
             });
         };
         mount("init", "/__adx_init");
-        if spec.envd_bind() {
+        if spec.envd_bind().is_some() {
             mount("envd", "/__envd");
             envs.insert("ADX_ENVD_PATH".into(), "/__envd/envd".into());
         }
@@ -1540,8 +1539,8 @@ impl RuntimeDriver for Sandboxd {
                 "checkpoint runtime deployment differs from this node".into(),
             ));
         }
-        if spec.envd_bind() {
-            recovery::verify_envd(spec.runtime_profile.as_ref().ok_or(Error::Conflict)?)?;
+        if let Some(profile) = spec.envd_bind() {
+            recovery::verify_envd(profile)?;
         }
         let bind = spec.execd_bind();
         let published = self.recovery_profiles.get(&spec.runtime_class);

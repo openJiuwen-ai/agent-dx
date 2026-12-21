@@ -533,18 +533,27 @@ class PackageTests(unittest.TestCase):
             binary = envd / "envd"
             binary.write_bytes(b"envd")
             (envd / "manifest.json").write_text(json.dumps({"sha256": pkg.sha(binary)}))
+
+            def assemble(destination):
+                identity = pkg.BuildIdentity("a" * 40, False, "fixture", "debug")
+                return pkg.assemble(binaries, redis, redis_cli, wheel, destination, identity)
+
             output = root / "package"
-            manifest = pkg.assemble(
-                binaries, redis, redis_cli, wheel, output, pkg.BuildIdentity("a" * 40, False, "fixture", "debug")
-            )
+            manifest = assemble(output)
             self.assertIn("runtime/envd/manifest.json", manifest["files"])
             self.assertIn("runtime/envd/LICENSE", manifest["files"])
             self.assertEqual(manifest["files"]["bin/runtime/envd/envd"], pkg.sha(binary))
             binary.write_bytes(b"wrong version")
             with self.assertRaisesRegex(ValueError, "envd binary"):
-                pkg.assemble(binaries, redis, redis_cli, wheel, root / "bad", pkg.BuildIdentity(
-                    "a" * 40, False, "fixture", "debug"
-                ))
+                assemble(root / "bad")
+            binary.rename(binaries / "adx-envd")
+            with self.assertRaisesRegex(ValueError, "multiple sources"):
+                assemble(root / "mixed")
+            (envd / "LICENSE").rename(binaries / "envd-LICENSE")
+            (envd / "manifest.json").rename(binaries / "envd-manifest.json")
+            envd.rmdir()
+            (binaries / "adx-envd").write_bytes(b"envd")
+            self.assertEqual(assemble(root / "component")["files"], manifest["files"])
             pkg.verify(output)
             (output / "runtime/envd/manifest.json").write_text("tampered")
             with self.assertRaises(ValueError):

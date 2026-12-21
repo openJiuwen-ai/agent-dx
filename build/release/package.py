@@ -52,24 +52,20 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
         inputs.update({f"bin/{name}": binary_dir / name for name in AFS_HIXL_MODULES})
     inputs["runtime/adx-execd"] = binary_dir / "adx-execd"
     envd_dir = binary_dir / "envd"
-    envd_component = (binary_dir / "adx-envd", binary_dir / "envd-manifest.json", binary_dir / "envd-LICENSE")
-    if envd_dir.exists() and any(path.exists() for path in envd_component):
-        raise ValueError("envd provenance has multiple sources")
-    if envd_dir.exists():
+    artifacts = (binary_dir / "adx-envd", binary_dir / "envd-manifest.json", binary_dir / "envd-LICENSE")
+    from_build = envd_dir.exists()
+    from_component = any(path.exists() for path in artifacts)
+    if from_build:
+        if from_component:
+            raise ValueError("envd provenance has multiple sources")
         if envd_dir.is_symlink() or not envd_dir.is_dir():
             raise ValueError("envd build output must be a directory")
-        envd_binary = envd_dir / "envd"
-        envd_manifest = envd_dir / "manifest.json"
-        envd_license = envd_dir / "LICENSE"
-    elif any(path.exists() for path in envd_component):
-        envd_binary, envd_manifest, envd_license = envd_component
-    else:
-        envd_manifest = envd_license = None
-    if envd_manifest is not None:
-        if any(path.is_symlink() or not path.is_file() for path in (envd_manifest, envd_license)):
-            raise ValueError("envd build manifest and license are required")
-        envd = json.loads(envd_manifest.read_text())
-        if envd_binary.is_symlink() or not envd_binary.is_file() or sha(envd_binary) != envd.get("sha256"):
+        artifacts = (envd_dir / "envd", envd_dir / "manifest.json", envd_dir / "LICENSE")
+    if from_build or from_component:
+        if any(path.is_symlink() or not path.is_file() for path in artifacts):
+            raise ValueError("envd binary, manifest and license are required")
+        envd_binary, envd_manifest, envd_license = artifacts
+        if sha(envd_binary) != json.loads(envd_manifest.read_text()).get("sha256"):
             raise ValueError("envd binary does not match its manifest")
         inputs[ENVD_BINARY] = envd_binary
         inputs["runtime/envd/manifest.json"] = envd_manifest

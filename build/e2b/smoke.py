@@ -181,11 +181,8 @@ def main():
                 "control port was not blocked",
             )
             checks.append('envd authentication and blocked initialization/control ports')
-            for path, payload in [
-                (posixpath.join(detail_path, 'pause'), {'memory': False}),
-                (posixpath.join(detail_path, 'snapshots'), {'memory': False}),
-            ]:
-                response = api('POST', path, json=payload)
+            for action in ('pause', 'snapshots'):
+                response = api('POST', posixpath.join(detail_path, action), json={'memory': False})
                 require(response.status_code == 400, "unsupported capability was accepted")
                 require(
                     response.json().get('error_code') == 'capability_not_supported',
