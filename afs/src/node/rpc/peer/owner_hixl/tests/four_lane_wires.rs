@@ -203,7 +203,7 @@ async fn nine_concurrent_windows_use_four_wires_and_split_each_lanes_exports() {
         assert!(size == 2 * SLOT || size == 4 * SLOT);
         short += usize::from(size == 2 * SLOT);
         assert_eq!(
-            window.bytes.as_ref(),
+            window.bytes.to_vec(),
             &expected[index * SLOT..index * SLOT + size]
         );
     }

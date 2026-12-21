@@ -1433,20 +1433,19 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 | --- | --- | --- | --- |
 | `grpc`（默认） | gRPC | gRPC | gRPC |
 | `rdma` | RDMA | RDMA | RDMA |
-| `hixl` | HIXL 缓冲读 | 默认不支持。两端启用缓冲写后使用 HIXL | Node 启动配置拒绝 |
-| `auto` | 符合文件策略时优先 HIXL，其后为 RDMA、gRPC | 默认 RDMA、gRPC。两端启用缓冲写且达到阈值时优先 HIXL | RDMA、gRPC |
+| `hixl` | HIXL 缓冲读 | HIXL 缓冲写，须协商能力并校验授权 | Node 启动配置拒绝 |
+| `auto` | 缓冲读优先 HIXL，其后为 RDMA、gRPC | 缓冲写优先 HIXL，其后为 RDMA、gRPC | RDMA、gRPC |
 
 `rdma` 需要 `rdma` feature 和 `rdma_device`。`hixl` 需要 `hixl` feature、`fs = "ownerfs"`
 和至少一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS，并要求在 `[hixl].trusted_peers` 中列出
-允许使用同一注册内存池的节点 ID。每个 ID 都必须由 `cluster_nodes` 中的 IP 推导，两端分别配置对端。
-设备网络只向这些受信节点开放。普通 Release 只释放软件槽位占用，native 注册仍在。
+允许使用同一窗口内存池的节点 ID。每个 ID 都必须由 `cluster_nodes` 中的 IP 推导，两端分别配置对端。
+设备网络只向这些受信节点开放。普通 Release 只释放软件槽位占用，已注册的窗口保持注册。
 在双机验证超时隔绝、保留与槽复用前保持生产 HIXL 关闭。`auto` 在设备列表为空时不启用 HIXL；列表非空时，也只在 HIXL 支持对应文件操作时尝试。
-本地或对端明确报告不支持时可以选择下一候选。鉴权、协议、校验失败、临时资源不足和提交结果未知
-返回错误。显式 HIXL 的 OPEN 不携带 gRPC 文件正文。`auto` 回落到普通 gRPC 且本机没有 HIXL 适配器时，
-保留 gRPC 的只读 OPEN 预取。配置了 HIXL 适配器时，仅在启用 `ownerfs_snapshot_reads` 且 gRPC 是
-小文件的正文通道时允许预取。
+支持的远端缓冲读写不设文件大小或请求长度门槛。显式 `hixl` 或 `auto` 选中 HIXL 时，若开启 `ownerfs_snapshot_reads`，不超过 4096 字节的只读文件可复用 OPEN 回复中的内联正文，未命中时走单文件 HIXL。非快照、可写、截断、`O_DIRECT` 和 `O_PATH` 打开不使用该特例。
+`auto` 仅在本地或对端明确报告不支持且可安全回退时选择下一候选。普通 gRPC 的只读 OPEN 预取规则不变。
+显式 HIXL 不回退。鉴权、协议、校验失败、临时资源不足和提交结果未知均返回错误，不换通道重放失败的写入。
 
-配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端均启用 `ownerfs_buffered_writes` 后才可协商缓冲写，读写授权分别校验。显式 HIXL 在远端可写或截断打开前确认写能力。协商失败时不发送 `Open`，文件保持原样。Create 和 `O_DIRECT` 打开返回不支持。HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
+配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端默认提供缓冲写能力，仍须协议协商，读写授权分别校验。显式 HIXL 在远端可写或截断打开前确认写能力。协商失败时不发送 `Open`，文件保持原样。Create 和 `O_DIRECT` 打开返回不支持。HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
 
 同一客户端通过其他句柄写入或截断时，会按文件身份清理 gRPC OPEN 预取，即使当前没有 HIXL 适配器。
 若 OPEN 等待期间发生失效，客户端丢弃回复中的预取正文，后续读重新从 Home 取数。
@@ -1481,7 +1480,7 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 
 `[hixl].transport` 选择链路，`buffer_pool` 控制 HIXL 中转池，`fabric_mem` 选择 Host Fabric 窗口。默认值依次为 `"roce"`、`false`、`false`。有效组合见[版本与配套要求](#hixl-版本与配套要求)。
 
-UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `data_mode = "hixl"`，使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。使用缓冲写时，两端均须开启 `ownerfs_buffered_writes`。
+UB CTP 要求双方所有 lane 使用同一超节点内的 `Ascend950` 系列设备。Node 启动时检查本地设备的超节点 ID，跨节点协商时拒绝缺失或不匹配的 ID。两端 OwnerFs 均须显式配置 `data_mode = "hixl"`，使用与 Node 配套的 `libafs_hixl.so`，保留 mTLS、`cluster_nodes` 和 `trusted_peers`，省略 `device_listen_port` 和 `fabric_mem_*`。`HCCL_INTRA_ROCE_ENABLE` 须缺省或为 `0`。
 
 `link_priority` 仅用于 UB CTP，可省略或设为 `PEER2NET`、`PEER2PEER`。显式配置时，部署方须确认实际加载的 HIXL 9.3.0 系列 SDK 支持该选项，Node 不检测此能力。健康检查的 `ub_super_pod_id` 表示硬件域，`configured_link_priority` 仅表示本地配置偏好。首选链路不可用时，SDK 可选择其他链路，实际选路以 SDK 匹配日志为准。切换前排空并停止两端 Node，同步更新二进制、模块和配置。
 
@@ -1501,16 +1500,11 @@ RoCE 直传出现 `roce:device Initialize failed` 时，先保留 SDK 状态码�
 
 OwnerFs HIXL v1 要求双方显式提供 `memory_kind`；不要混部未上线的旧协议原型。切换前先排空并停止双方 Node，再同步更新配置和进程环境后重启。回退 Fabric 时按同样顺序操作，恢复原 RoCE 配置，或将两端恢复为 `transport = "hccs"`、`buffer_pool = true`、`fabric_mem = false`，并移除所有显式的 `fabric_mem_*` 调优字段。如同时回退二进制，恢复与该版本配套的模块及配置（旧版本使用 `export_slots`）。
 
-[A3 双卡 FabricMem 远端读模板](../../build/config/examples/afs/node-a3-fabricmem-read.toml)是可选的完整 Node 配置，
-适用于同一 super-pod 内的 A3 双卡 OwnerFs 节点。模板使用 `fs = "ownerfs"`、`data_mode = "hixl"`、
-HCCS（`transport = "hccs"`）和 `fabric_mem = true`，关闭中转池（`buffer_pool = false`）。
-每条 lane 对同一 Home 复用一条控制会话；模板关闭远端缓冲写（`ownerfs_buffered_writes = false`）。
-每个 Reader 到同一 Home 的所有 lane 共用 8 个在途读窗口名额（`ownerfs_sessions_per_home = 8`），
-默认最多同时预热两条 lane。这里的只读仅指该远端 HIXL 数据路径，不表示整个文件系统只读。
+**A3 双卡 FabricMem**：同一 super-pod 内的两端从[通用 node.toml](../../build/config/examples/afs/node.toml)出发，先核对[版本与配套要求](#hixl-版本与配套要求)，将配套的 `libafs_hixl_fabric.so` 放在 `libafs_hixl.so` 旁。
 
-模板以 `node-192-0-2-10` 为例，Node 和 Meta 的示例地址分别为 `192.0.2.10` 和 `192.0.2.20`，ACL 可见设备号为 `0`、`1`。
-两端及 Meta 使用一致的 `cluster_nodes` 成员列表。各 Node 按本机 IP 设置身份、发布地址和证书，并在 `[hixl].trusted_peers` 中填写由对端 IP 推导的节点 ID。
-模板中的 `tls_encryption_enabled = true` 需与 Meta 和另一端一致。已有部署按需合并 `fs`、`data_mode` 和 `[hixl]`，保留现场身份、地址和一致的 TLS 策略。
+- 顶层改为 `fs = "ownerfs"`、`data_mode = "hixl"`，按现场设置 `ownerfs_mount`、本机身份、地址和证书。两端与 Meta 保持一致的 `cluster_nodes` 和加密 mTLS（`auth_mode = "mtls"`、`tls_encryption_enabled = true`）。
+- 在 `[hixl]` 中将对端节点 ID 加入 `trusted_peers`，设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`。两条 lane 对同一 Home 默认共用 8 个在途读写窗口，已授权并协商成功的缓冲写也可使用该路径。
+- 启用两个 `[[hixl.devices]]`，分别填写本机 ACL 可见的 `device_id`（如 `0`、`1`），不要设置 `device_listen_port`。
 
 启用中转池时，只设置 `buffer_pool = true` 即可使用默认规格。`buffer_pool_count` 是每个设备池的块数，`buffer_pool_size_mib` 是每块的 MiB 数。每条 lane 有两个池，默认 `4 × 8 MiB × 2 = 64 MiB` HBM。每池块数和每块 MiB 数均为 1..=64，两池合计每条 lane 不超过 512 MiB；Host 收发槽另算。
 
@@ -1535,17 +1529,13 @@ advertise_endpoint = "https://192.0.2.10:7500"
 trusted_peers = ["node-10-0-0-12"] # 由 cluster_nodes 推导的对端 ID
 transport = "roce"
 buffer_pool = false
-window_bytes = 4194304
 receive_slots = 256
 export_slots_per_session = 32
 ownerfs_read_group_bytes = 33554432
-ownerfs_read_group_max_inflight = 2
 ownerfs_read_group_host_budget_bytes = 1073741824
-ownerfs_min_file_bytes = 1048576
-ownerfs_min_write_bytes = 524288
 ownerfs_sessions_per_home = 8
-ownerfs_batch_read = true
-ownerfs_batch_max_file_bytes = 4194304
+ownerfs_snapshot_reads = false
+reader_async_depth = 0
 
 [[hixl.devices]]
 device_id = 0
@@ -1556,34 +1546,46 @@ device_id = 1
 
 上例的引擎地址为 `192.0.2.10:20000` 和 `192.0.2.10:20001`，SDK 设备监听端口分别为 `30000` 和 `30001`。
 
-- `ownerfs_read_group_bytes`：单次取回的目标字节数，`window_bytes` 的整数倍，默认 32 MiB（八个
-  4 MiB 窗口）。配置和 Home Prepare 统一接受最多 128 MiB，每次最多 64 个描述符。实际取回还受
-  两端较小的 `window_bytes`、本地接收槽和所选对端 lane 的协商导出槽容量约束。
-  每个打开最多占用 `组 × ownerfs_read_group_max_inflight` 的在途窗口，默认 1 GiB 预算支持约
+升级时，请先从 `[hixl]` 删除以下旧键。保留任意一个都会导致配置校验失败：
+
+- 固定槽大小与空闲期限：`window_bytes`、`session_idle_ms`。
+- 自动选择的读优化：`reader_shared_slots`、`ownerfs_read_group_max_inflight`、`ownerfs_batch_read`、`ownerfs_batch_max_file_bytes`。
+- 已移除的正文选路和写能力开关：`ownerfs_min_file_bytes`、`ownerfs_min_write_bytes`、`ownerfs_buffered_writes`。
+
+原先设置 `ownerfs_buffered_writes = false` 只会关闭 HIXL 写通道，不是文件只读权限。升级后需要限制写入时，请检查实际的文件授权。启用快照读的节点应同时更新配套原生模块。
+
+- 所有 HIXL 后端的本地接收槽和导出槽均固定为每槽 4 MiB。
+- `ownerfs_read_group_bytes`：单次取回的目标字节数，必须是 4 MiB 的整数倍，默认 32 MiB（八个
+  4 MiB 槽）。配置和 Home Prepare 统一接受最多 128 MiB，每次最多 64 个描述符。实际取回还受
+  两端较小的单槽容量、本地接收槽数和所选对端 lane 的协商导出槽数约束。
+  按每个打开两个满组估算，默认 1 GiB 预算支持约
   16 个并发打开；并发更多时按需调大预算或缩小组。
 - `receive_slots`（1..=4096，默认 256）和 `export_slots_per_session`（默认 32，每 lane 乘以会话数后为 1..=4096）是每条 lane 的接收槽数和每会话导出槽数；不再使用 `export_slots` 配置键。各模式共用默认值。每条 lane 的逻辑窗口容量为
-  `window_bytes × (receive_slots + export_slots_per_session × ownerfs_sessions_per_home)`，默认 2 GiB。启动前检查全部 lane 的窗口总量：`node_host_pool_budget_bytes` 默认为 16 GiB，正好容纳 8 条默认 lane；更多 lane 需显式提高预算或缩小槽池。只有启用 Buffer Pool 才使用 HBM 中转池，沿用每条 lane 的 512 MiB 上限；HBM 和 OwnerFs 预读缓存均不计入节点 Host 窗口预算。普通 RoCE 直传的接收槽与导出槽合计不超过 4000 个；内存有限时显式调低容量并核对读组大小。
+  `4 MiB × (receive_slots + export_slots_per_session × ownerfs_sessions_per_home)`，默认 2 GiB。非 FabricMem 模式按逻辑容量计入 Host 预算。
+- A3 FabricMem 将每条 lane 的接收池和导出池分别向上取整到 1 GiB 的整数倍，按取整后的大小分配、注册并计入 Host 预算，不增加逻辑槽数。例如 `receive_slots = 64`、`export_slots_per_session = 8`、`ownerfs_sessions_per_home = 8` 时，两池各有 64 槽（256 MiB），每条 lane 实际需要 `1 GiB + 1 GiB = 2 GiB`。
+- 启动前检查所有 lane 的 Host 窗口总量。`node_host_pool_budget_bytes` 默认 16 GiB，可容纳 8 条默认 lane；FabricMem 每条 lane 至少需要 2 GiB，超过 8 条须提高预算。只有启用 Buffer Pool 才使用 HBM 中转池，沿用每条 lane 的 512 MiB 上限；HBM 和 OwnerFs 预读缓存均不计入节点 Host 窗口预算。普通 RoCE 直传的接收槽与导出槽合计不超过 4000 个；内存有限时显式调低容量并核对读组大小。
   各 lane 的池相互独立，同一 lane 上的多个 Home 和会话共享槽位。
 - `ownerfs_snapshot_reads` 默认关闭。只有数据在打开期间保持不可变、授权持续有效的部署可开启。默认按需读，即使另一个节点更新文件，同一个 fd 也会再次从 Home 取数。窗口预读和目录批量仅在该选项开启时生效。
-- `ownerfs_buffered_writes` 默认关闭。两端确认该能力后，才启用窗口写和下一窗口复用。
-- `ownerfs_read_group_max_inflight` 为 1 或 2，默认 2。启用快照读时，2 在消费当前窗口时预取下一个。
+- `[hixl]` 的 `reader_async_depth` 默认 `0`（同步 READ）。非零时允许单条 lane 同时在途的 SDK READ 批数为 `1..=min(4, receive_slots)`，仅用于 RoCE 直传、UB CTP 直传或 HCCS FabricMem；不适用于 Buffer Pool。此项在本机生效，不需要两端取值相同。深度 1 使用异步 API 但不重叠多批。需配套导出 `afs_hixl_submit_read` 和 `afs_hixl_poll_read` 的 ABI 1 原生模块，以及支持异步直传的 SDK；显式启用时缺少扩展符号会拒绝启动。原模块仍可在深度 0 下使用。该选项与上层预读深度独立，不增加接收槽容量。启用前须在目标硬件验证吞吐、CPU 开销和关停。
+- 启用快照读且 `receive_slots` 至少为 `2 × (ownerfs_read_group_bytes / 4194304)`（默认读组为 32 MiB，至少需要 16 槽，单组和双组在途均适用）时，非 FabricMem 的 Reader 自动共享接收槽，无需对端同步设置。需 ABI 1 模块导出 `afs_hixl_start_reply_receives_v1`，缺失时不能启动此共享模式。健康检查 `effective_reader_shared_slots` 表示本机是否启用共享，不表示每个窗口均可共享。
+- RoCE 和 HCCS 中转要求 `reader_async_depth = 0`。无论是否共享，中转的接收槽和导出槽均使用普通页，不向 HIXL 注册。RoCE 和 UB CTP 直传的共享接收槽使用普通页，其余槽使用 ACL Host，均向 HIXL 注册。普通页按 2 MiB 虚拟地址对齐。无需开启透明大页或预留 HugeTLB。UB CTP 的接收池和导出池分别注册；每池达到 8 槽时每组最多注册 32 MiB，尾组按实际槽数分配。无需修改 4 MiB 槽数、预算或对端配置。
+- 示例：现有直传快照 Reader 在 `[hixl]` 中设置 `receive_slots = 128`。每个读组按本机槽大小换算，单批最多 64 槽。若容量足够容纳预读深度再加一个读组，预留对应深度的工作槽，否则预留一组。以 32 MiB 读组、双窗口为例，每 lane 预留 16 槽，最多共享 112 槽。对端槽较小时按可用描述符数分窗，不让保留的旧回复阻塞后续读取。保留额度不足、非缓存读或目录批读走复制路径。对同一时间段的成功快照读，比较 `afs_hixl_reader_native_batch_calls_total` 与 `afs_hixl_reader_output_copy_seconds_count` 的增量可检查省去的整窗复制数；这不包括跨槽拼接和内核复制。
+- 健康检查的 `configured_reader_async_depth` 仅表示配置。对成功完成的异步 READ，`afs_hixl_reader_async_inflight` 记录提交后本 lane 尚未回收的请求数（含本批），不代表物理链路并行度；`afs_hixl_reader_async_submit_seconds` 只计提交调用，`afs_hixl_reader_sdk_transfer_seconds` 计 SDK 提交开始至查询确认完成的时间。不同请求可重叠，不能将这些时长相加作为墙钟时间。
+- 健康检查 `effective_read_group_max_inflight` 表示每个打开的在途读组上限。读预算能容纳两个完整读组时上限为 2，只能容纳一组时为 1。启用快照读且上限为 2 时，可在消费当前窗口时预取下一个。双窗口模式可在换窗等待期间提前请求后继窗口。共享槽模式下，已知长度的大文件顺序首读还可在首窗完成前发起第二窗；短窗、EOF 或失效时不采用预测结果。单文件顺序读逐步扩大窗口，缓存预算不足时按请求长度读取。若 OPEN 与本节点写入引发的缓存失效交叠，Reader 不用 OPEN 返回的旧长度判断 EOF。
+- `afs_hixl_operation_duration_seconds` 的 `receive_slot_wait` 记录 Reader 等待本地接收槽的时间，`reader_prefetch_wait` 记录换窗时领取预读结果的时间。前者按实际描述符数准入，遵守原请求截止时间。
+- Reader 向 FUSE 返回单个已校验窗口的切片时，首读和缓存命中都可共享普通内存或已保留的单槽切片；跨槽或跨窗口回复按需拼接。`afs_hixl_reader_output_copy_seconds_count` 统计从接收槽到普通内存的复制批次，不包含 FUSE 回复拼接或内核复制。
 - `ownerfs_read_group_host_budget_bytes`：缓存窗口、在途预取和目录批量共用的进程级预算，默认
-  1 GiB。预算必须覆盖所有配置的在途窗口，不再设固定 4 GiB 上限；此预算与 Host 槽池分开计量。
+  1 GiB。预算至少容纳一个完整读组，不再设固定 4 GiB 上限；此预算与 Host 槽池分开计量。
   共享切片和 FUSE 回复持有的分配计费到最后一个引用释放。批量索引另受
   `max(4 × ownerfs_read_group_bytes, 预算 / 2)` 限制。预算不足时按需单次取回仍可服务当前请求。
-- `ownerfs_min_file_bytes`：`auto` 下打开时文件大小达到该值才选 HIXL 窗口读取，默认 1 MiB。启用快照读时，更小的文件可使用
-  目录批量，普通读路径按 RDMA、gRPC 选择。
-- `ownerfs_min_write_bytes`：`auto` 下 OwnerFs 单次远端缓冲写的正文长度阈值，默认 `524288` 字节（512 KiB），
-  有效范围 `0..=1048576`。在发送 `PrepareWriteHixl` 或复用已授予的写槽之前比较；达到阈值才尝试 HIXL，
-  小于阈值沿用普通 RDMA/gRPC 策略。`0` 对所有非空缓冲写尝试 HIXL。默认从 512 KiB 到单次写上限 1 MiB 均符合大小条件。
-  显式 `data_mode = "hixl"` 不受此写阈值限制。
-- `ownerfs_sessions_per_home` 默认 `8`，限制本节点到同一 Home 跨所有 lane 的在途读窗口与缓冲写窗口总数，范围为 `1..=128`；启用 HIXL 时不得小于本地设备数。每张卡对每个 Home 复用一条控制会话；启用 `ownerfs_buffered_writes` 时，缓冲写与读共用该会话，各自持有独立票据。
+- `ownerfs_sessions_per_home` 默认 `8`，限制本节点到同一 Home 跨所有 lane 的在途读窗口与缓冲写窗口总数，范围为 `1..=128`；启用 HIXL 时不得小于本地设备数。每张卡对每个 Home 复用一条控制会话；缓冲写与读共用该会话，各自持有独立票据。选定 lane 后，读优先复用可携带上次释放票据的空闲请求槽，写优先复用同一授权和文件句柄的有效后继窗口。未命中不阻塞其他空闲槽。
   例如，四卡设为 `32` 时，本节点到同一 Home 最多四条控制会话，共用 32 个在途窗口名额。一次 32 MiB 满组取回消耗一个窗口名额，但需要所选 lane 的本地接收池和对端导出池各提供八个 4 MiB 槽。导出池仍按上述公式配置，实际并发还受可用槽数约束。
   Reader 获得 Home 和访问授权后在后台预建链。对同一 Home 最多同时预热两条 lane：一条建链较慢时，另一条就绪后即可服务前台。所有 lane 共用本轮截止时间；Home 明确报告不支持后不再发起新的协商，已发出的操作会收尾。预热使用现有同步 SDK 接口，无需 `ConnectAsync`。预热命中缓存不会给 Home 续期；会话复用时间以 Home 确认的协商、Prepare 或 Release 为准。前台扫描会跳过正在预热的 lane，并给其他 lane 留出时间，不会一直等待首条 lane 补发 Release。
   Prepare 应答丢失且尚未提交 DMA 时，Reader 用原票据补发 `NotSubmitted`；对端确认释放或确认该会话已排空退役后，同一 Reader 可以继续读。原生 READ 完成状态不明，或会话过期仍有未确认的导出槽时，保留故障 lane 的资源，其他健康 lane 可继续读。隔离覆盖该设备上的所有用户；进程停机排空失败仍隔离整组。Home 明确答复不支持时，预建链与按需读取按 Home 代际共用 60 秒负缓存。
-- `session_idle_ms`：reader 复用空闲会话的期限，默认 20000，范围 1..=20000。Home 会话过期仍为 30 秒。
-- `ownerfs_batch_read`：默认 `true`，把只读打开的小文件按目录批量取回；`ownerfs_batch_max_file_bytes`
-  是单文件上限（4097..=4194304，默认 4 MiB），文件不跨槽。连续翻页可复用有序文件名；Home 最多保留 8 个目录快照，每个快照的名字分配不超过 1 MiB。枚举时最多收集 4096 项；超过项数或字节预算即停止，不排序部分清单。该目录跳过批量预读，文件仍可单独读取。每页重新验证读授权，每个文件仍检查当前身份和版本。
+- Reader 空闲会话的复用期限为 20 秒。Home 会话过期仍为 30 秒。 需要轮换会话时，优先使用其他可用 lane；仍有旧请求占用槽时，等待计入本次请求的截止时间。DMA 完成状态未知时不会自动解除隔离。
+- 开启快照读后，只有大于 4 KiB 且能放入协商单槽（本地上限 4 MiB）的只读文件才参与目录批读。文件不跨槽。若本地没有足够的批读预算，Reader 改用 HIXL 按单文件读取；无需切换到 gRPC。
+  首批最多取 16 个文件，按实际认领的文件数扩大后续批次，最多 1024 个。多次越过下一批起点的跳读会暂停该目录的批读 5 秒。无需额外配置。Reader 和 Home 应同时升级：内部 `PrepareBatchHixl` 请求新增 `max_files`，Home 仅接受 1–1024，Reader 拒绝超过本次上限的回复。
+  连续翻页可复用有序文件名；Home 最多保留 8 个目录快照，每个快照的名字分配不超过 1 MiB。枚举时最多收集 4096 项；超过项数或字节预算即停止，不排序部分清单。该目录跳过批量预读，文件仍可单独读取。每页重新验证读授权，每个文件仍检查当前身份和版本。
 - `[[hixl.devices]]`：每张卡一个条目，最多 16 项。唯一必填项是 `device_id`（ACL 可见设备号）。
   可选的 `engine_id` 覆盖该卡的完整引擎地址（对端可达的 `IP:port`），`device_listen_port` 覆盖 SDK 设备监听端口。
 - 引擎 IP 优先使用 `[hixl].engine_ip`。未设置时，从 `advertise_endpoint` 提取字面 IP（IPv4 或方括号 IPv6，URI 可省略端口）；只有未配置
@@ -1597,7 +1599,7 @@ device_id = 1
 
 普通 Host 模式不自动绑核。在此模式下，每条 lane 在启动时把 ACL 可见设备号转换成驱动逻辑号，通过 Host 驱动的 DSMI 查询 PCI 总线、设备和功能号，优先从 sysfs 中唯一匹配的 PCI 设备读取 `numa_node`。
 
-如果无法确定 PCI NUMA 节点（例如驱动未提供拓扑、PCI 地址跨域重名或 `numa_node` 未知），就在实际分配接收槽和导出槽的 owner 线程上调用 `sched_getaffinity`。只有 CPU 掩码非空，且其中所有允许 CPU 都能确认属于同一个 NUMA 节点时，才用该节点作为回退。若没有可信节点、线程已有非默认内存策略或内核拒绝设置优先策略，则沿用原策略；否则仅在 `aclrtMallocHost` 和首次触页期间使用 Linux `MPOL_PREFERRED`，随后恢复原策略。优先节点内存不足时 Linux 可从其他节点分配，因此不保证页落点。
+如果无法确定 PCI NUMA 节点（例如驱动未提供拓扑、PCI 地址跨域重名或 `numa_node` 未知），就在实际分配接收槽和导出槽的 owner 线程上调用 `sched_getaffinity`。只有 CPU 掩码非空，且其中所有允许 CPU 都能确认属于同一个 NUMA 节点时，才用该节点作为回退。若没有可信节点、线程已有非默认内存策略或内核拒绝设置优先策略，则沿用原策略；否则仅在 Host 内存分配（ACL Host 使用 `aclrtMallocHost`，普通页使用 `posix_memalign`）和首次触页期间使用 Linux `MPOL_PREFERRED`，随后恢复原策略。优先节点内存不足时 Linux 可从其他节点分配，因此不保证页落点。
 
 启动日志 `AFS_HIXL_NUMA` 的 `device` 是 ACL 可见设备号。`source=pci` 表示选用 PCI 节点，`source=worker_cpu` 表示选用 owner 线程允许 CPU 共同所属的节点，`source=unknown` 和 `node=-1` 表示未选出节点。独立的 `policy=preferred|inherited` 记录首个接收槽分配时是采用临时优先策略还是沿用原策略；节点来源不代表策略已应用，也不代表实际页落点。
 

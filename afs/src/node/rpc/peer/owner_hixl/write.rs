@@ -43,9 +43,6 @@ impl OwnerReadSession {
         client: &OwnerFilesClient<Channel>,
         grant: &RootGrant,
     ) -> afs_error::Result<()> {
-        if !self.reader.policy.buffered_writes {
-            return Err(crate::node::rpc::peer::owner_hixl_write_unsupported());
-        }
         let access = root_access(grant);
         let deadline = self.reader.operation_deadline()?;
         runtime.block_on(async {
@@ -112,11 +109,7 @@ impl OwnerReadSession {
         data: &[u8],
         options: WriteOptions,
     ) -> afs_error::Result<Option<usize>> {
-        let policy = &self.reader.policy;
-        if !policy.buffered_writes
-            || data.is_empty()
-            || (policy.mode == DataMode::Auto && data.len() < policy.min_write_bytes)
-        {
+        if data.is_empty() {
             return Ok(None);
         }
         let reader = self.reader.clone();
