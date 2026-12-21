@@ -325,7 +325,7 @@ impl Sandboxd {
                 let identity = rootfs_identity(profile)?;
                 let history = if let Some(p) = profile.filter(|p| p.bootstrap.r#type == "bind") {
                     recovery::verify_execd(&p.bootstrap)?;
-                    recovery::verify_init(&p.bootstrap)?;
+                    recovery::bind_digest(&p.bootstrap, "init", "adx-init")?;
                     crate::execd_history::History::open(&p.bootstrap, config.execd_cache_bytes)?
                 } else {
                     None
@@ -891,7 +891,6 @@ pub(crate) fn build_start_request(
         envs.remove(key);
     }
     if let Some(service) = &spec.envd {
-        service.validate()?;
         let profile = config.runtime_profile.as_ref().ok_or_else(|| {
             Error::Invalid("envd service requires a trusted runtime profile".into())
         })?;
@@ -988,16 +987,24 @@ pub(crate) fn build_start_request(
         }));
     }
     if let Some(bind) = spec.execd_bind().filter(|_| spec.runtime_class == "runsc") {
-        let init = bind
+        let runtime = bind
             .runtime_dir()
-            .ok_or_else(|| Error::Invalid("missing init root".into()))?
-            .join("init");
-        mounts.push(proto::Mount {
-            r#type: "bind".into(),
-            target: "/__adx_init".into(),
-            source: Some(proto::mount::Source::HostPath(init.display().to_string())),
-            options: vec!["ro".into(), "bind".into()],
-        });
+            .ok_or_else(|| Error::Invalid("missing init root".into()))?;
+        let mut mount = |name: &str, target: &str| {
+            mounts.push(proto::Mount {
+                r#type: "bind".into(),
+                target: target.into(),
+                source: Some(proto::mount::Source::HostPath(
+                    runtime.join(name).display().to_string(),
+                )),
+                options: vec!["ro".into(), "bind".into()],
+            });
+        };
+        mount("init", "/__adx_init");
+        if spec.envd_bind().is_some() {
+            mount("envd", "/__envd");
+            envs.insert("ADX_ENVD_PATH".into(), "/__envd/envd".into());
+        }
     }
     // Kata's default OCI spec mounts /dev as tmpfs but omits devpts. Execd
     // allocates terminals inside the guest, without CAP_SYS_ADMIN to mount it.
@@ -1531,6 +1538,9 @@ impl RuntimeDriver for Sandboxd {
             return Err(Error::Invalid(
                 "checkpoint runtime deployment differs from this node".into(),
             ));
+        }
+        if let Some(profile) = spec.envd_bind() {
+            recovery::verify_envd(profile)?;
         }
         let bind = spec.execd_bind();
         let published = self.recovery_profiles.get(&spec.runtime_class);

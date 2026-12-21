@@ -45,7 +45,7 @@ REQUIRED_FILES = {
     "afs": {"afs-meta", "afs-node"},
 }
 OPTIONAL_FILE_SETS = {
-    "execd": {"envd-LICENSE", "envd-manifest.json"},
+    "execd": {"adx-envd", "envd-LICENSE", "envd-manifest.json"},
 }
 
 

@@ -402,6 +402,15 @@ mod tests {
         .unwrap()
     }
 
+    fn envd_service() -> adx_core::envd::EnvdServiceConfig {
+        adx_core::envd::EnvdServiceConfig {
+            version: "0.9.0".into(),
+            gateway_auth: false,
+            access_token: Some("a".repeat(32)),
+            ingress_sources: Vec::new(),
+        }
+    }
+
     fn clone_request(snapshot: &Snapshot) -> pb::EnvironmentSpec {
         pb::EnvironmentSpec {
             id: "clone".into(),
@@ -422,7 +431,8 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
                 "bootstrap":{"type":"bind","root":path,"target":"/__adx",
-                    "entrypoint":["/__adx_init/adx-init"]}
+                    "entrypoint":["/__adx_init/adx-init"]},
+                "env":{"ADX_ENVD_PATH":"/__adx/usr/local/bin/envd","ADX_ENVD_SHA256":"a".repeat(64)}
             }))
             .unwrap(),
         );
@@ -457,11 +467,18 @@ mod tests {
         snapshot
             .recovery_profile
             .insert("ADX_RECOVERY_RUNTIME_runsc".into(), "d".repeat(64));
+        snapshot.template.envd = Some(envd_service());
         let wire = pb::ReusableSnapshot::try_from(snapshot.clone()).unwrap();
         let saved = Snapshot::try_from(wire).unwrap();
         assert_eq!(saved, snapshot);
-        let restored = clone(&saved).unwrap();
+        // A caller's current deployment must not replace the captured envd pin.
+        let mut request = clone_request(&saved);
+        let mut current = saved.template.runtime_profile.clone().unwrap();
+        current.env.insert("ADX_ENVD_SHA256".into(), "b".repeat(64));
+        request.runtime_profile = Some(current.into());
+        let restored = inherit_template(request, &saved, None).unwrap();
         assert_eq!(restored.runtime_profile, snapshot.template.runtime_profile);
+        assert!(restored.envd_bind().is_some());
         labels.extend(snapshot.recovery_profile.clone());
         assert!(restored.scheduling.matches_node(&labels));
         for key in [
@@ -919,12 +936,7 @@ mod tests {
             NetworkRule, TrafficMode, TrafficPolicy,
         };
         let mut snapshot = source("s3");
-        snapshot.template.envd = Some(adx_core::envd::EnvdServiceConfig {
-            version: "0.9.0".into(),
-            gateway_auth: false,
-            access_token: Some("a".repeat(32)),
-            ingress_sources: Vec::new(),
-        });
+        snapshot.template.envd = Some(envd_service());
         let rules = vec![NetworkRule {
             action: NetworkAction::Deny,
             direction: NetworkDirection::Ingress,

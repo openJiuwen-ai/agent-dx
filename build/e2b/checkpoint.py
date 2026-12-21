@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real E2B KVM checkpoint acceptance driver.
+"""Real E2B KVM and runsc checkpoint acceptance driver.
 
 The state file contains only run metadata and resource IDs.  Credentials and
 per-sandbox envd/traffic tokens stay in process memory and are never written
@@ -107,19 +107,28 @@ def save_state(path, state):
     path.write_text(json.dumps(state, sort_keys=True, indent=2) + "\n")
 
 
-def clock_sample(box):
+def runtime_sample(box, envd_sha256):
     before = time.time()
     # BusyBox date is only required to implement the POSIX %s conversion.
     guest = float(box.commands.run("date +%s").stdout.strip())
     after = time.time()
     skew = abs(guest - ((before + after) / 2))
-    # Whole-second guest observations have up to one second quantization error;
-    # retain a small scheduling allowance plus the observed request duration.
-    clocksource = box.commands.run(
-        "cat /sys/devices/system/clocksource/clocksource0/current_clocksource"
-    ).stdout.strip()
+    if envd_sha256:
+        # runsc omits the VM clocksource sysfs entry. Check the actual bind
+        # before pause, after resume and in each clone.
+        digest = box.commands.run(
+            "grep -q ' /__envd .* ro,' /proc/mounts && sha256sum /__envd/envd"
+        ).stdout.split()[0]
+        if digest != envd_sha256:
+            raise AcceptanceError("unexpected runsc envd digest")
+        clocksource = None
+    else:
+        clocksource = box.commands.run(
+            "cat /sys/devices/system/clocksource/clocksource0/current_clocksource"
+        ).stdout.strip()
     return {
         "clocksource": clocksource,
+        "runsc_envd_sha256": envd_sha256,
         "guest_epoch": guest,
         "host_midpoint": (before + after) / 2,
         "request_seconds": after - before,
@@ -128,6 +137,7 @@ def clock_sample(box):
 
 
 def require_clock(sample):
+    # Allow for whole-second guest observations, scheduling and request time.
     if sample["skew_seconds"] > 3 + sample["request_seconds"]:
         raise AcceptanceError(f"guest/host epoch midpoint skew {sample['skew_seconds']:.3f}s")
 
@@ -174,6 +184,7 @@ def main():
     p.add_argument("--template", default="base")
     p.add_argument("--state", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--runsc-envd-sha256", help="verify the read-only runsc envd bind instead of VM clocksource")
     p.add_argument("--phase", choices=PHASES, default="all")
     p.add_argument("--pause-wait-seconds", type=float, default=0)
     p.add_argument("--snapshot-response-timeout-seconds", type=float, default=900)
@@ -252,7 +263,7 @@ def main():
             source = reconnect("source")
             pre = read(source)
             require_live(source, pre)
-            pre_clock = clock_sample(source)
+            pre_clock = runtime_sample(source, args.runsc_envd_sha256)
             require_status(
                 api("POST", f"/sandboxes/{source.sandbox_id}/pause", json={"memory": True}),
                 (204,),
@@ -264,7 +275,7 @@ def main():
             time.sleep(2)
             post = read(resumed)
             require_live(resumed, post)
-            post_clock = clock_sample(resumed)
+            post_clock = runtime_sample(resumed, args.runsc_envd_sha256)
             evidence["checks"].append(
                 {
                     "clock": {
@@ -417,7 +428,7 @@ def main():
                 )
                 if identity_changed or after["count"] <= before["count"]:
                     raise AcceptanceError("clone process did not continue independently")
-                clock = clock_sample(clone)
+                clock = runtime_sample(clone, args.runsc_envd_sha256)
                 require_clock(clock)
                 runtime_checks.append(
                     {

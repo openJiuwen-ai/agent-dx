@@ -19,6 +19,7 @@ from package_manifest import (  # noqa: E402
     AFS_BINARIES,
     AFS_HIXL_MODULES,
     BINARIES,
+    ENVD_BINARY,
     GVISOR_BINARIES,
     SANDBOXD_BINARIES,
     SANDBOXD_DEPLOYMENT_FILES,
@@ -51,26 +52,22 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
         inputs.update({f"bin/{name}": binary_dir / name for name in AFS_HIXL_MODULES})
     inputs["runtime/adx-execd"] = binary_dir / "adx-execd"
     envd_dir = binary_dir / "envd"
-    envd_component = (binary_dir / "envd-manifest.json", binary_dir / "envd-LICENSE")
-    if envd_dir.exists() and any(path.exists() for path in envd_component):
-        raise ValueError("envd provenance has multiple sources")
-    if envd_dir.exists():
+    artifacts = (binary_dir / "adx-envd", binary_dir / "envd-manifest.json", binary_dir / "envd-LICENSE")
+    from_build = envd_dir.exists()
+    from_component = any(path.exists() for path in artifacts)
+    if from_build:
+        if from_component:
+            raise ValueError("envd provenance has multiple sources")
         if envd_dir.is_symlink() or not envd_dir.is_dir():
             raise ValueError("envd build output must be a directory")
-        envd_manifest = envd_dir / "manifest.json"
-        envd_license = envd_dir / "LICENSE"
-    elif any(path.exists() for path in envd_component):
-        envd_manifest, envd_license = envd_component
-    else:
-        envd_manifest = envd_license = None
-    if envd_manifest is not None:
-        if any(path.is_symlink() or not path.is_file() for path in (envd_manifest, envd_license)):
-            raise ValueError("envd build manifest and license are required")
-        envd = json.loads(envd_manifest.read_text())
-        if not isinstance(envd.get("sha256"), str) or len(envd["sha256"]) != 64 or any(
-            character not in "0123456789abcdef" for character in envd["sha256"].lower()
-        ):
-            raise ValueError("envd build manifest is invalid")
+        artifacts = (envd_dir / "envd", envd_dir / "manifest.json", envd_dir / "LICENSE")
+    if from_build or from_component:
+        if any(path.is_symlink() or not path.is_file() for path in artifacts):
+            raise ValueError("envd binary, manifest and license are required")
+        envd_binary, envd_manifest, envd_license = artifacts
+        if sha(envd_binary) != json.loads(envd_manifest.read_text()).get("sha256"):
+            raise ValueError("envd binary does not match its manifest")
+        inputs[ENVD_BINARY] = envd_binary
         inputs["runtime/envd/manifest.json"] = envd_manifest
         inputs["runtime/envd/LICENSE"] = envd_license
     # Native Linux release builder supplies the EROFS payload. Debug/native macOS
@@ -155,7 +152,7 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
                 dest.chmod(0o755)
         files = {name: sha(stage / name) for name in sorted(inputs)}
         # Multi-stage images can retain bin/ and supply their own rootfs. Keep
-        # their two bind mounts in the manifest without duplicating ELF bytes.
+        # their bind mounts in the manifest without duplicating ELF bytes.
         if "runtime/adx-init" in files:
             digest = files["runtime/adx-execd"]
             for name, relative in (("adx-init", "init/adx-init"),

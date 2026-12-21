@@ -51,7 +51,7 @@ class ComponentManifestTests(unittest.TestCase):
             manifest = component.create_manifest("execd", directory, "a" * 40, target, source)
             self.assertEqual(set(manifest["files"]),
                              {"adx-execd", "adx-init", "adx-bootstrap.img", "adx-runtime-rootfs.img",
-                              "envd-manifest.json", "envd-LICENSE"})
+                              "adx-envd", "envd-manifest.json", "envd-LICENSE"})
             output = root / "restored.json"
             component.write_rootfs_metadata(directory, output)
             self.assertEqual(json.loads(output.read_text()), metadata)
