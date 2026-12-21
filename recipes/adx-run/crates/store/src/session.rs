@@ -148,10 +148,9 @@ impl AgentState {
         )?;
         let session_key = session_key(scope)?;
         let receipt_key = receipt_key(&request.scope, &request.request_id)?;
-        let mut wait_cutoff = None;
+        let mut wait_started: Option<u64> = None;
         for _ in 0..limits::CAS_ATTEMPTS {
             scan.more = false;
-            let deadline = wait_cutoff.unwrap_or(deadline);
             if let Some(row) = self.store.get(&receipt_key).await? {
                 return Ok(Admission::Duplicate(checked_receipt(request, &row)?));
             }
@@ -235,8 +234,22 @@ impl AgentState {
                 .service
                 .select(&template.service)
                 .map_err(Error::Invalid)?;
-            if deadline <= now {
-                return Ok(Admission::DeadlineElapsed { until: deadline });
+            // Once this request needed to queue, its window is fixed by the moment
+            // the wait started and the budget of the version this attempt reads.
+            // The budget may change when the alias is cut over, so it is resolved
+            // again on every attempt, but a rejected CAS queued nothing yet and must
+            // not extend the window. Until the request needs to queue, only the
+            // request deadline applies.
+            let effective_deadline = match wait_started {
+                Some(started) => started
+                    .saturating_add(u64::from(pool.policy.admission_wait_ms(&template)))
+                    .min(deadline),
+                None => deadline,
+            };
+            if effective_deadline <= now {
+                return Ok(Admission::DeadlineElapsed {
+                    until: effective_deadline,
+                });
             }
             let earlier = queue.earlier(request);
             let available = if let Some((k, row, m)) = directed {
@@ -255,9 +268,14 @@ impl AgentState {
                     .await?
             };
             let Some((key, member_record, mut member)) = available else {
-                let wait_ms = pool.policy.admission_wait_ms();
-                let until = *wait_cutoff
-                    .get_or_insert(now.saturating_add(u64::from(wait_ms)).min(deadline));
+                // The wait starts when this request first needs to queue.
+                let started = *wait_started.get_or_insert(now);
+                let until = started
+                    .saturating_add(u64::from(pool.policy.admission_wait_ms(&template)))
+                    .min(deadline);
+                if until <= now {
+                    return Ok(Admission::DeadlineElapsed { until });
+                }
                 if let Some(w) = queue.items.iter().find(|w| w.matches(request)) {
                     return Ok(Admission::Full { until: w.until });
                 }
@@ -346,7 +364,9 @@ impl AgentState {
             writes.push(put(&key, &member)?);
             let tx = Transaction::new(checks, writes)?.with_time_bounds(
                 None,
-                Some(idle_cutoff.map_or(deadline, |cutoff| cutoff.min(deadline))),
+                Some(
+                    idle_cutoff.map_or(effective_deadline, |cutoff| cutoff.min(effective_deadline)),
+                ),
             );
             if let Some(progress) = progress {
                 progress.start_write();
