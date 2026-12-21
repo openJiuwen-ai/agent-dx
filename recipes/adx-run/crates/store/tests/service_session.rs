@@ -779,7 +779,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
         b.plan_service_capacity(&initial)
     );
     assert_ne!(one.unwrap(), two.unwrap());
-    assert_eq!(get().await.target, 3);
+    assert_eq!(get().await.target_by_version["1"], 3);
     for i in 0..3 {
         let m = allocate(&a, &alias, "1").await.unwrap();
         mark_ready(&a, &m, &format!("runtime{i}")).await;
@@ -795,11 +795,11 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     a.plan_service_capacity(&get().await).await.unwrap();
     clock.store(100_099, Ordering::SeqCst);
     a.plan_service_capacity(&get().await).await.unwrap();
-    assert_eq!(get().await.target, 3);
+    assert_eq!(get().await.target_by_version["1"], 3);
     clock.store(100_100, Ordering::SeqCst);
     assert!(a.plan_service_capacity(&get().await).await.unwrap());
     let drained = get().await;
-    assert_eq!(drained.target, 0);
+    assert_eq!(drained.target_by_version["1"], 0);
     assert_eq!(drained.committed_slots(), 3);
     assert_eq!(drained.draining_by_version["1"], 3);
 }
@@ -844,8 +844,8 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
     assert!(a.plan_service_capacity(&get().await).await.unwrap());
     let state = get().await;
     assert_eq!(state.committed_slots(), 2);
-    assert_eq!(state.control.pending_creates.len(), 1);
-    assert_eq!(state.target, 2);
+    assert_eq!(state.control.pending_creates["1"].len(), 1);
+    assert_eq!(state.target_by_version["1"], 2);
 }
 
 #[tokio::test]
@@ -863,7 +863,7 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
     state.plan_service_capacity(&get().await).await.unwrap();
     let p = get().await;
     assert_eq!(p.committed_slots(), 130);
-    assert_eq!(p.control.capacity.pending, 129);
+    assert_eq!(p.control.capacity["1"].pending, 129);
 }
 
 #[tokio::test]
@@ -921,7 +921,7 @@ async fn full_pool_cutover(state: &AgentState, planner: &AgentState, plan_first:
     assert_eq!(draining.phase, ServiceMemberPhase::Draining);
     planner.plan_service_capacity(&get().await).await.unwrap();
     let planned = get().await;
-    assert_eq!((planned.version.as_str(), planned.target), ("2", 1));
+    assert_eq!(planned.target_by_version, [("2".into(), 1)].into());
     assert_eq!(planned.committed_slots(), 1);
     let (_, deleting) = state
         .begin_service_member_delete(&draining)

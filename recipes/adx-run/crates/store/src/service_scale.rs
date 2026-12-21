@@ -4,13 +4,13 @@ use crate::{
     AgentState, Error, Key, PoolIntent, Result, Revision, ServiceMemberPhase as Phase, Transaction,
 };
 use adx_agent_core::service_pool::Capacity;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn task_count(count: usize) -> Result<u32> {
     u32::try_from(count).map_err(|_| Error::Corrupt("too many pending creates".into()))
 }
 impl AgentState {
-    /// Commit against the exact policy, waiting queue and member snapshot.
+    /// Commit against the exact policy, waiting queue, operator revision and member snapshot.
     /// A failed fence leaves the demand pending for the next reconciliation.
     pub async fn plan_service_capacity(&self, saved: &PoolIntent) -> Result<bool> {
         let c = &saved.config;
@@ -34,17 +34,25 @@ impl AgentState {
         let mut checks = vec![check(&key, &record), qcheck.clone()];
         let mut writes = Vec::new();
         let members = self.member_snapshot(c, Some(&mut checks)).await?;
-        let version = pool.version.as_str();
-        let base = pool.policy.reserved_replicas;
-        let mut cap = Capacity::default();
+        let floor = pool
+            .policy
+            .weighted_targets(&c.versions, pool.policy.reserved_replicas)
+            .map_err(Error::Corrupt)?;
+        let mut capacity: BTreeMap<String, Capacity> = floor
+            .keys()
+            .map(|v| (v.clone(), Capacity::default()))
+            .collect();
+        let mut first = BTreeMap::new();
         let mut groups = BTreeSet::new();
         let mut earliest = None::<u64>;
-        for w in &queue.items {
+        for (position, w) in queue.items.iter().enumerate() {
             if w.pinned.is_some() {
                 continue;
             }
+            let version = c.select(&w.session).map_err(Error::Corrupt)?;
             if groups.insert(&w.session) {
-                cap.queued += 1;
+                capacity.entry(version.to_owned()).or_default().queued += 1;
+                first.entry(version.to_owned()).or_insert(position);
                 earliest = Some(earliest.map_or(w.until.min(w.live_until), |t| {
                     t.min(w.until).min(w.live_until)
                 }));
@@ -53,9 +61,9 @@ impl AgentState {
         let bound = queue.pinned_counts();
         let concurrency = pool.policy.target_concurrency;
         for m in &members {
-            if m.binding.template_ref.name() != version
-                || matches!(m.phase, Phase::Draining | Phase::Deleting)
-            {
+            let version = m.binding.template_ref.name().to_string();
+            let cap = capacity.entry(version).or_default();
+            if matches!(m.phase, Phase::Draining | Phase::Deleting) {
                 continue;
             }
             if m.ready_for_admission() {
@@ -67,26 +75,76 @@ impl AgentState {
                 cap.pending += 1;
             }
         }
-        // Reuse reservations from the previous pass. Old versions still occupy
-        // slots until they stop serving and their active requests drain.
-        let allocated = pool.allocated();
-        let budget = u32::try_from(u64::from(pool.policy.max_replicas).saturating_sub(allocated))
-            .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
-        let active = pool.active_members(version);
-        let added = cap.additional(base, concurrency).min(budget);
-        let mut target = active.saturating_add(added).max(base);
-        let elastic = added.saturating_sub(base.saturating_sub(active));
-        let tasks = &mut pool.control.pending_creates;
-        let previous = task_count(tasks.len())?;
-        tasks.resize_with(elastic as usize, || {
-            format!("pool-{}", uuid::Uuid::new_v4())
-        });
-        cap.pending += elastic;
-        let capacity = cap;
-        for mut m in members {
-            if m.binding.template_ref.name() != version {
-                continue;
+        let mut budget = u32::try_from(
+            u64::from(pool.policy.max_replicas).saturating_sub(pool.committed_slots()),
+        )
+        .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
+        let mut cancelled_tasks = false;
+        // Only positive-weight versions have targets. Retiring members still
+        // count against the service budget until isolated and drained.
+        let mut targets = BTreeMap::new();
+        let mut traffic = Vec::new();
+        let mut added = 0;
+        for (v, base) in &floor {
+            let cap = capacity[v];
+            let baseline = base
+                .saturating_sub(cap.ready)
+                .saturating_sub(cap.pending)
+                .min(budget);
+            let target = pool.active_members(v).saturating_add(baseline).max(*base);
+            targets.insert(v.clone(), target);
+            budget -= baseline;
+            added += baseline;
+            let mut extra = cap.additional(0, concurrency).saturating_sub(baseline);
+            if let Some(ids) = pool.control.pending_creates.get_mut(v) {
+                let keep = ids.len().min(extra as usize);
+                budget = budget.saturating_add(task_count(ids.len() - keep)?);
+                cancelled_tasks |= keep < ids.len();
+                ids.truncate(keep);
+                *targets.entry(v.clone()).or_default() += task_count(keep)?;
+                extra -= task_count(keep)?;
             }
+            if cap.queued > 0 && extra > 0 {
+                traffic.push((first[v], v, extra));
+            }
+        }
+        traffic.sort();
+        while budget > 0 && !traffic.is_empty() {
+            for (_, v, n) in &mut traffic {
+                if budget == 0 {
+                    break;
+                }
+                *targets.entry((*v).clone()).or_default() += 1;
+                pool.control
+                    .pending_creates
+                    .entry((*v).clone())
+                    .or_default()
+                    .push(format!("pool-{}", uuid::Uuid::new_v4()));
+                *n -= 1;
+                budget -= 1;
+                added += 1;
+            }
+            traffic.retain(|(_, _, n)| *n > 0);
+        }
+        pool.control
+            .pending_creates
+            .retain(|_, ids| !ids.is_empty());
+        for (v, ids) in &pool.control.pending_creates {
+            capacity.entry(v.clone()).or_default().pending += task_count(ids.len())?;
+        }
+        let mut removed = 0;
+        let mut ready_total = capacity.values().map(|s| s.ready).sum::<u32>();
+        let mut remaining = capacity.clone();
+        for mut m in members {
+            let v = m.binding.template_ref.name().to_owned();
+            // The lifecycle reconciler drains removed versions regardless of
+            // the idle window. Autoscaling must not restore their targets.
+            let Some(&base) = floor.get(&v) else {
+                continue;
+            };
+            let Some(cap) = remaining.get_mut(&v) else {
+                continue;
+            };
             let idle = m.ready_for_admission()
                 && m.sessions == 0
                 && m.running_requests == 0
@@ -102,21 +160,26 @@ impl AgentState {
                 && cap.pending > 0
                 && Capacity {
                     pending: cap.pending - 1,
-                    ..cap
+                    ..*cap
                 }
                 .additional(base, concurrency)
                     == 0;
-            if cancel || (eligible && cap.ready > base) {
+            if cancel
+                || (eligible && cap.ready > base && ready_total > pool.policy.reserved_replicas)
+            {
                 if cancel {
                     cap.pending -= 1;
                 } else {
                     cap.ready -= 1;
+                    ready_total -= 1;
                 }
-                target = target.saturating_sub(1);
-                *pool.draining_by_version.entry(version.into()).or_default() += 1;
+                let count = targets.entry(v.clone()).or_default();
+                *count = count.saturating_sub(1);
+                *pool.draining_by_version.entry(v).or_default() += 1;
                 m.draining_ready = m.ready_for_admission();
                 m.phase = Phase::Draining;
                 m.drain_started_unix_ms = Some(now);
+                removed += 1;
             } else if before == m.idle_since_ms {
                 continue;
             }
@@ -125,12 +188,12 @@ impl AgentState {
         if queue.due.take().is_some() || queue_dirty {
             writes.push(put(&qcheck.key, &queue)?);
         }
-
-        let changed = target != pool.target || previous != elastic;
+        let changed =
+            targets != pool.target_by_version || cancelled_tasks || added > 0 || removed > 0;
         let refresh = pool.control.demand_sequence != queue.sequence;
         pool.control.demand_sequence = queue.sequence;
         if changed {
-            pool.target = target;
+            pool.target_by_version = targets;
             pool.scale_revision = Revision::new().as_str().into();
         }
         if changed || refresh || pool.control.capacity != capacity {

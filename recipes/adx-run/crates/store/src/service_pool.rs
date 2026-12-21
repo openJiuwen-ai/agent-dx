@@ -358,7 +358,7 @@ impl AgentState {
                 .load::<PoolIntent>(&pool_key)
                 .await?
                 .ok_or_else(|| Error::Corrupt("service pool missing".into()))?;
-            let target = pool.target_for(version);
+            let target = pool.target_by_version.get(version).copied().unwrap_or(0);
             let allocated = pool.allocated_by_version.get(version).copied().unwrap_or(0);
             let count = pool.draining_by_version.entry(version.into()).or_default();
             let serving = allocated
@@ -534,10 +534,12 @@ impl AgentState {
             .load::<PoolIntent>(&pool_key)
             .await?
             .ok_or_else(|| Error::Conflict("pool removed".into()))?;
-        if pool.version != version {
-            return Ok(None);
-        }
-        let task = pool.control.pending_creates.last().cloned();
+        let task = pool
+            .control
+            .pending_creates
+            .get(version)
+            .and_then(|ids| ids.last())
+            .cloned();
         let id = task
             .clone()
             .unwrap_or_else(|| format!("pool-{}", uuid::Uuid::new_v4()));
@@ -603,17 +605,24 @@ impl AgentState {
                 ));
             }
             let mut checks = vec![check(&pool_key, &record)];
-            if pool.control.pending_creates.pop() != task {
+            let pending = &mut pool.control.pending_creates;
+            let next = pending.get_mut(version).and_then(Vec::pop);
+            if next != task {
                 return Ok(None);
             }
-            if task.is_some() {
+            if next.is_some() {
+                if pending.get(version).is_some_and(Vec::is_empty) {
+                    pending.remove(version);
+                }
                 let (qcheck, mut queue) = self
                     .queue_snapshot(&alias.tenant, &alias.template, &alias.alias)
                     .await?;
                 let now = self.store.time_ms().await?;
                 if queue.prune(now)
                     || queue.sequence != pool.control.demand_sequence
-                    || !queue.items.iter().any(|w| w.pinned.is_none())
+                    || !queue.items.iter().any(|w| {
+                        w.pinned.is_none() && alias.select(&w.session).is_ok_and(|v| v == version)
+                    })
                 {
                     self.notify_pool(&alias.tenant, &alias.template, &alias.alias)
                         .await;
@@ -622,7 +631,8 @@ impl AgentState {
                 checks.push(qcheck);
             }
             if pool.committed_slots() >= u64::from(pool.policy.max_replicas)
-                || pool.active_members(version) >= pool.target_for(version)
+                || pool.active_members(version)
+                    >= pool.target_by_version.get(version).copied().unwrap_or(0)
             {
                 return Ok(None);
             }
