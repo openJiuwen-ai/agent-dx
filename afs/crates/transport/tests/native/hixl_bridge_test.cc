@@ -535,6 +535,21 @@ int main(int argc, char **argv) {
     std::strcpy(injected.hixl, "9.2.0");
     injected.auto_connect = AFS_HIXL_CAP_SUPPORTED;
     injected.client_server_comm = AFS_HIXL_CAP_SUPPORTED;
+    if (scenario == "sdk-missing-init-unsupported" || scenario == "sdk-missing-init-failed" ||
+        scenario == "sdk-missing-with-old-runtime") {
+        const bool old_runtime = scenario == "sdk-missing-with-old-runtime";
+        std::strcpy(injected.cann_runtime, old_runtime ? "9.1.0" : "");
+        injected.hixl[0] = '\0';
+        reject_device_roce = scenario == "sdk-missing-init-unsupported";
+        fail_host_initialize = scenario == "sdk-missing-init-failed";
+        const auto result = afs_hixl_start_v1(3, "127.0.0.1:7920", 0, 4, 1, 1, AFS_HIXL_TRANSPORT_ROCE,
+            0, 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
+        assert(result == (fail_host_initialize ? hixl::FAILED : hixl::UNSUPPORTED));
+        assert(std::strstr(error, old_runtime ? "CANN Runtime" : "roce:device Initialize failed"));
+        assert(engine_init_calls == (old_runtime ? 0U : 1U) && registrations == 0);
+        assert(runtime == nullptr && device_resets[3] == 1 && acl_finalize_calls == 1);
+        return 0;
+    }
     if (scenario == "sdk-floor" || scenario == "sdk-floor-cleanup-failure") {
         // The common floor applies even when a valid device or a relay would
         // otherwise work. Neither package may mask an old version of the other.
@@ -573,15 +588,22 @@ int main(int argc, char **argv) {
         }
         assert(start(AFS_HIXL_TRANSPORT_ROCE, false, "9.1", "unknown") == hixl::UNSUPPORTED);
         assert(start(AFS_HIXL_TRANSPORT_ROCE, false, "10.0.0", "9.1.0.P257") == hixl::UNSUPPORTED);
-        assert(acl_init_calls == 12 && acl_finalize_calls == 12 && device_resets[0] == 12);
+        for (const auto version : {"9.2.0-alpha.1", "9.2.0-beta.2", "9.2.0-rc.1"}) {
+            assert(start(AFS_HIXL_TRANSPORT_ROCE, false, version, "9.2.0") == hixl::UNSUPPORTED);
+            assert(!runtime && std::strstr(error, "CANN Runtime") && std::strstr(error, version));
+            assert(start(AFS_HIXL_TRANSPORT_ROCE, false, "9.2.0", version) == hixl::UNSUPPORTED);
+            assert(!runtime && std::strstr(error, "HIXL") && std::strstr(error, version));
+        }
+        assert(acl_init_calls == 18 && acl_finalize_calls == 18 && device_resets[0] == 18);
         assert(feature_probes == 0 && engine_init_calls == 0 && fabric_opens == 0 && registrations == 0 && allocations == 0);
-        for (const auto version : {"9.2.0", "9.2.1", "9.2.0.P257", "9.10.0", "10.0.0", "custom", "9.x", ""}) {
+        for (const auto version : {"9.2.0", "9.2.1", "9.2.0.P257", "9.2.0+build.1", "9.2.1-rc.1",
+                                   "9.3.0-beta.1", "9.10.0", "10.0.0", "custom", "9.x", ""}) {
             assert(start(AFS_HIXL_TRANSPORT_ROCE, false, version, version) == hixl::SUCCESS);
             assert(runtime && std::strcmp(caps.hixl, version) == 0);
             assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
             afs_hixl_destroy(runtime);
         }
-        assert(feature_probes == 8 && engine_init_calls == 8 && finalizations == 8 && allocations == 0);
+        assert(feature_probes == 11 && engine_init_calls == 11 && finalizations == 11 && allocations == 0);
         return 0;
     }
     // Older kernel/driver labels do not independently override a working SDK.

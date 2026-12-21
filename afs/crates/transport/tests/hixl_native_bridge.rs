@@ -90,7 +90,23 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
             "{scenario}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        output.stderr
     };
+    for scenario in [
+        "sdk-missing-init-unsupported",
+        "sdk-missing-init-failed",
+        "sdk-missing-with-old-runtime",
+    ] {
+        let stderr = run(scenario);
+        let log = String::from_utf8_lossy(&stderr);
+        for package in ["runtime", "hixl"] {
+            let expected =
+                usize::from(package == "hixl" || scenario != "sdk-missing-with-old-runtime");
+            let warning =
+                format!("AFS_HIXL_VERSION warning: device=3 package={package} version unavailable");
+            assert_eq!(log.matches(&warning).count(), expected, "{scenario}: {log}");
+        }
+    }
     for case in [
         "listen-port",
         "invalid-listen-port",

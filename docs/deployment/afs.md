@@ -1402,13 +1402,13 @@ uid/gid/mode。
 
 Node 在每条 lane 的 ACL 上下文就绪后、初始化 HIXL 引擎前检查本机能力。`grpc`、`rdma` 和未配置设备的 `auto` 不加载模块，也不触发探测。
 
-AFS 分别检查 `runtime` 和 `hixl`。任一已知版本低于 9.2.0 时返回 `Unsupported`，不调用引擎 `Initialize`。版本信息缺失或无法解析时仅告警，仍检查另一包的版本。
+AFS 分别检查 `runtime` 和 `hixl`。任一已知版本低于 9.2.0 正式版时返回 `Unsupported`，不调用引擎 `Initialize`。`9.2.0-beta.2` 不达标，`9.2.0.P257` 和 `9.3.0-beta.1` 达标。版本缺失或无法解析时，探测阶段即输出带设备号和包名的 `AFS_HIXL_VERSION` 告警，仍检查另一包的版本。
 
 Linux 内核版本、HDK 版本和 `GetCapability` 结果仅用于诊断。通过上述检查后，即使 `client_server_comm` 为 `false` 或 `null`，RoCE 直传仍按配置调用 `Initialize`。是否可用以实际初始化、分配、注册及建链结果为准。
 
 实际初始化、内存分配和注册的错误处理及资源清理规则不变。`auto` 仅在明确不支持且清理完成时跳过 HIXL；显式 `hixl` 启动失败。资源不足、模块 ABI 错误和清理不完整均不会触发回退。
 
-启动成功后，查看 `ownerfs.hixl_capabilities` 日志或 `/health` 的 `checks.hixl.lanes[].capabilities`。字段为启动快照，未知值为 `null`，查询健康状态不会调用 SDK。Linux、HDK、Runtime 或 HIXL 版本缺失时，该启动日志以警告级别输出。
+启动成功后，查看 `ownerfs.hixl_capabilities` 日志或 `/health` 的 `checks.hixl.lanes[].capabilities`。字段为启动快照，未知值为 `null`，查询健康状态不会调用 SDK。Linux 或 HDK 版本缺失时，该启动日志以警告级别输出。
 
 | 字段 | 含义 |
 | --- | --- |

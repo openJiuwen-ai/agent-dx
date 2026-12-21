@@ -41,16 +41,15 @@ fn startup_snapshot(runtime: &afs_transport::hixl::HixlRuntimeGroup) -> HixlStar
             })
         })
         .collect::<Vec<_>>();
-    let versions_missing = startup.capabilities.iter().any(|caps| {
-        caps.linux_kernel.is_none()
-            || caps.hdk.is_none()
-            || caps.cann_runtime.is_none()
-            || caps.hixl.is_none()
-    });
+    // The native probe already warns about missing SDK packages, even on failed starts.
+    let host_versions_missing = startup
+        .capabilities
+        .iter()
+        .any(|caps| caps.linux_kernel.is_none() || caps.hdk.is_none());
     let lanes = serde_json::Value::Array(lanes);
-    if versions_missing {
+    if host_versions_missing {
         afs_logging::warn!("ownerfs.hixl_capabilities";
-            "reason" => "incomplete version evidence; verify the installed stack",
+            "reason" => "missing Linux or HDK version; verify the host stack",
             "lanes" => lanes.to_string());
     } else {
         afs_logging::info!("ownerfs.hixl_capabilities"; "lanes" => lanes.to_string());

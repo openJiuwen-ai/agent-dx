@@ -151,26 +151,28 @@ int write_error(char *out, size_t capacity, const char *message) {
     return -1;
 }
 
-// AFS supports the 9.2.0 release line and later across all HIXL transports.
-// The patch floor is zero. Compare numeric major/minor, not vendor suffixes.
-bool meets_sdk_floor(const char *package, const char *version, char *error, size_t error_len) {
-    if (!*version) { return true; } // Missing package reports are logged by Node.
+// Only a prerelease of the floor itself falls below 9.2.0. A vendor patch
+// (9.2.0.P257) or a prerelease of a later version (9.3.0-beta.1) is newer.
+bool meets_sdk_floor(int32_t device_id, const char *package, const char *version) {
+    const char *cursor = version;
     const char *end = version + std::strlen(version);
-    unsigned major = 0, minor = 0;
-    const auto first = std::from_chars(version, end, major);
-    if (first.ec == std::errc{} && first.ptr != end && *first.ptr == '.') {
-        const auto second = std::from_chars(first.ptr + 1, end, minor);
-        if (second.ec == std::errc{} && (second.ptr == end || *second.ptr == '.' ||
-                                        *second.ptr == '-' || *second.ptr == '+')) {
-            if (major > 9 || (major == 9 && minor >= 2)) { return true; }
-            if (error && error_len) {
-                std::snprintf(error, error_len, "AFS requires %s >= 9.2.0; found %s", package, version);
-            }
-            return false;
-        }
+    auto component = [&](unsigned &value) {
+        const auto parsed = std::from_chars(cursor, end, value);
+        cursor = parsed.ptr;
+        return parsed.ec == std::errc{};
+    };
+    unsigned major = 0, minor = 0, patch = 0;
+    if (component(major) && cursor != end && *cursor++ == '.' && component(minor) &&
+        (cursor == end || *cursor == '.' || *cursor == '-' || *cursor == '+')) {
+        if (major != 9) { return major > 9; }
+        if (minor != 2) { return minor > 2; }
+        if (cursor == end || *cursor != '.') { return true; }
+        ++cursor;
+        if (component(patch)) { return patch > 0 || cursor == end || *cursor != '-'; }
     }
-    std::fprintf(stderr, "AFS_HIXL_VERSION warning: cannot parse %s version '%s'; continuing SDK checks\n",
-                 package, version);
+    // Startup may fail before Node can publish a lane snapshot.
+    std::fprintf(stderr, "AFS_HIXL_VERSION warning: device=%d package=%s version %s%s\n",
+                 device_id, package, *version ? "unparseable: " : "unavailable", version);
     return true;
 }
 
@@ -769,8 +771,13 @@ extern "C" uint32_t afs_hixl_start_v1(int32_t device_id,
         *out_capabilities = {};
         auto &caps = *out_capabilities;
         afs_hixl_capabilities::probe_versions(caps);
-        if (!meets_sdk_floor("CANN Runtime", caps.cann_runtime, error, error_len) ||
-            !meets_sdk_floor("HIXL", caps.hixl, error, error_len)) {
+        const bool runtime_ok = meets_sdk_floor(device_id, "runtime", caps.cann_runtime);
+        const bool hixl_ok = meets_sdk_floor(device_id, "hixl", caps.hixl);
+        if (!runtime_ok || !hixl_ok) {
+            if (error && error_len) {
+                std::snprintf(error, error_len, "AFS requires %s >= 9.2.0; found %s",
+                              runtime_ok ? "HIXL" : "CANN Runtime", runtime_ok ? caps.hixl : caps.cann_runtime);
+            }
             cleanup_failed_start(holder, out_runtime);
             return kUnsupported;
         }
