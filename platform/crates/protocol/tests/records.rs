@@ -148,6 +148,8 @@ fn environment_options_roundtrip_preserves_backend_contract() {
             memory_bytes: 2 << 30,
             disk_bytes: 4 << 30,
         },
+        birth_memory_bytes: Some(512 << 20),
+        floor_memory_bytes: Some(256 << 20),
         extra_config: r#"{"networkStack":"netstack"}"#.into(),
     };
     let wire: control::ExecutionOptions = options.clone().into();

@@ -331,6 +331,7 @@ impl Session {
             assignment: record.assignment.clone(),
             result: None,
             detached_storage: None,
+            memory: None,
         };
         let artifacts = artifacts::record_artifacts(&record);
         let attaches_artifacts = record.checkpoint.is_some()

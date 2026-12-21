@@ -511,6 +511,27 @@ impl CoordinatorRpc {
                     continue;
                 }
                 let coordinator_epoch = state.session.epoch();
+                // Orchestrator takeover protection: when a paused environment is unbound
+                // with `active_obligation = true`, do NOT let `drive_resume` bypass
+                // `MigrationGrantV2` / `adx-response-proxy` by issuing raw `recover_environment`.
+                if stored
+                    .detached_storage
+                    .as_ref()
+                    .is_some_and(|d| d.active_obligation)
+                {
+                    if !wait_for_ready {
+                        return Err(Status::unavailable(
+                            "detached active_obligation resume awaits elasticity orchestrator MigrationGrantV2",
+                        ));
+                    }
+                    let changed = self.0.changed.notified();
+                    drop(state);
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    continue;
+                }
                 if stored.resume.is_some()
                     && stored
                         .resume_point(recovery::now().map_err(status)?)
@@ -907,9 +928,14 @@ impl CoordinatorRpc {
         let now = recovery::now()?;
         let pending = self
             .maintenance_candidates(maintenance::Cursor::Resume, epoch, generation, |record| {
-                record.resume.as_ref().is_some_and(|intent| {
-                    intent.retry_after_unix_seconds == 0 || now >= intent.retry_after_unix_seconds
-                })
+                !record
+                    .detached_storage
+                    .as_ref()
+                    .is_some_and(|d| d.active_obligation)
+                    && record.resume.as_ref().is_some_and(|intent| {
+                        intent.retry_after_unix_seconds == 0
+                            || now >= intent.retry_after_unix_seconds
+                    })
             })
             .await?;
         let selected = pending.len();

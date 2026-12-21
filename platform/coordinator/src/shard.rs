@@ -190,11 +190,12 @@ struct Signature {
 }
 impl From<&EnvironmentSpec> for Signature {
     fn from(r: &EnvironmentSpec) -> Self {
+        let admission = r.admission_resources();
         Self {
             image: r.image.clone(),
             runtime: r.runtime_class.clone(),
-            cpu: r.resources.cpu_millis,
-            memory: r.resources.memory_bytes,
+            cpu: admission.cpu_millis,
+            memory: admission.memory_bytes,
         }
     }
 }
@@ -247,6 +248,7 @@ pub(crate) struct ShardScheduler {
     excluded: BTreeMap<String, BTreeSet<String>>,
     pub stats: SchedulingStats,
     published: Arc<PublishedShardMetrics>,
+    default_emergency_headroom_bps: u32,
 }
 #[derive(Default)]
 pub(crate) struct PublishedShardMetrics {
@@ -349,7 +351,48 @@ impl ShardScheduler {
             excluded: BTreeMap::new(),
             stats: SchedulingStats::default(),
             published: Arc::default(),
+            default_emergency_headroom_bps: 0,
         }
+    }
+    pub(crate) fn set_default_emergency_headroom_bps(&mut self, bps: u32) {
+        self.default_emergency_headroom_bps = bps.min(10_000);
+        for state in self.nodes.values_mut() {
+            let effective = node_label_headroom_bps(&state.node)
+                .unwrap_or(self.default_emergency_headroom_bps);
+            state
+                .resources()
+                .scalar
+                .set_emergency_headroom_bps(effective);
+        }
+        self.cache.clear();
+        self.cache_order.clear();
+    }
+    pub(crate) fn set_node_emergency_headroom_bps(&mut self, id: &str, bps: u32) {
+        if let Some(state) = self.nodes.get_mut(id) {
+            state
+                .resources()
+                .scalar
+                .set_emergency_headroom_bps(bps.min(10_000));
+            self.cache.clear();
+            self.cache_order.clear();
+        }
+    }
+    pub(crate) fn replace_resources(
+        &mut self,
+        assignment: &Assignment,
+        new_resources: Resources,
+        allow_headroom: bool,
+    ) -> Result<()> {
+        if self.assigned.get(&assignment.environment_id) != Some(assignment) {
+            return Err(Error::Conflict);
+        }
+        let state = self.nodes.get(&assignment.node_id).ok_or(Error::NotFound)?;
+        state.resources().scalar.replace(
+            &assignment.environment_id,
+            new_resources,
+            allow_headroom,
+        )?;
+        Ok(())
     }
     pub(crate) fn forget_node(&mut self, id: &str) -> Result<()> {
         if self.assigned.values().any(|a| a.node_id == id) {
@@ -416,7 +459,16 @@ impl ShardScheduler {
             )
         })
     }
+    #[allow(dead_code)]
     pub fn restore(&mut self, spec: &EnvironmentSpec, assignment: &Assignment) -> Result<()> {
+        self.restore_with_resources(spec, assignment, spec.admission_resources())
+    }
+    pub fn restore_with_resources(
+        &mut self,
+        spec: &EnvironmentSpec,
+        assignment: &Assignment,
+        booked_resources: Resources,
+    ) -> Result<()> {
         if self.assigned.contains_key(&spec.id) {
             return Err(Error::Conflict);
         }
@@ -431,7 +483,7 @@ impl ShardScheduler {
         let NodeResources {
             scalar, devices, ..
         } = &mut *resources;
-        scalar.restore_with_devices(devices, &spec.id, spec.resources, &assignment.devices)?;
+        scalar.restore_with_devices(devices, &spec.id, booked_resources, &assignment.devices)?;
         if !assignment.devices.is_empty() {
             resources.free_devices = resources.devices.available().into();
         }
@@ -521,23 +573,28 @@ impl ShardScheduler {
     pub fn register(&mut self, node: Node) -> Result<()> {
         node.validate()?;
         let id = node.id.clone();
+        let headroom_bps =
+            node_label_headroom_bps(&node).unwrap_or(self.default_emergency_headroom_bps);
         if let Some(state) = self.nodes.get_mut(&node.id) {
             {
                 let mut resources = state.resources();
                 resources.devices.update(node.devices.clone())?;
                 resources.free_devices = resources.devices.available().into();
                 resources.scalar.set_capacity(node.capacity);
+                resources.scalar.set_emergency_headroom_bps(headroom_bps);
             }
             state.node = node;
         } else {
             let mut devices = DeviceLedger::default();
             devices.update(node.devices.clone())?;
             let free_devices = devices.available().into();
+            let mut scalar = ResourceLedger::new(node.capacity);
+            scalar.set_emergency_headroom_bps(headroom_bps);
             self.nodes.insert(
                 node.id.clone(),
                 NodeState {
                     resources: Arc::new(Mutex::new(NodeResources {
-                        scalar: ResourceLedger::new(node.capacity),
+                        scalar,
                         devices,
                         free_devices,
                         generations: BTreeMap::new(),
@@ -790,7 +847,7 @@ impl ShardScheduler {
             scalar.reserve_with_devices(
                 devices,
                 &r.id,
-                r.resources,
+                r.admission_resources(),
                 &r.scheduling.devices,
                 &allocations,
             )?;
@@ -868,6 +925,14 @@ impl ShardScheduler {
             assignment: assignment.clone(),
         })
     }
+}
+
+fn node_label_headroom_bps(node: &Node) -> Option<u32> {
+    node.labels
+        .get("emergency_headroom_bps")
+        .or_else(|| node.labels.get("ADX_EMERGENCY_HEADROOM_BPS"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|bps| bps.min(10_000))
 }
 
 #[cfg(test)]

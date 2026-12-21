@@ -380,6 +380,8 @@ impl Session {
             // Retirement follows ownership invalidation. A returning node remains
             // fenced until this authenticated process finishes reconciliation.
             checkpoint_gc_fenced: !session.is_some_and(|session| session.routable),
+            emergency_headroom_bps: None,
+            memory_pressure_blocked: false,
         };
         let id = &record.node.id;
         let mut cmd = redis::cmd("EVAL");

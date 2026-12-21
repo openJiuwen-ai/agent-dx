@@ -217,6 +217,7 @@ fn fresh_reservation(ticket: &Ticket, assignment: adx_core::Assignment) -> Store
         spec: ticket.spec.clone(),
         assignment,
         detached_storage: None,
+        memory: None,
         result: None,
     }
 }

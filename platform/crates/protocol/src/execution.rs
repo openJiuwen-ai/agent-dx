@@ -431,6 +431,8 @@ impl From<core::ExecutionOptions> for pb::ExecutionOptions {
                 memory_bytes: value.limits.memory_bytes,
                 disk_bytes: value.limits.disk_bytes,
             }),
+            birth_memory_bytes: value.birth_memory_bytes,
+            floor_memory_bytes: value.floor_memory_bytes,
             extra_config: value.extra_config,
         }
     }
@@ -489,6 +491,8 @@ impl TryFrom<pb::ExecutionOptions> for core::ExecutionOptions {
                 memory_bytes: limits.memory_bytes,
                 disk_bytes: limits.disk_bytes,
             },
+            birth_memory_bytes: value.birth_memory_bytes,
+            floor_memory_bytes: value.floor_memory_bytes,
             extra_config: value.extra_config,
         })
     }

@@ -158,6 +158,7 @@ impl Reservation {
                 assignment: self.assignment.clone(),
                 result: None,
                 detached_storage: None,
+                memory: None,
             },
             fence_source: false,
         })

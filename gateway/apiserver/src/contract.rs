@@ -1072,6 +1072,8 @@ pub fn create_spec_with_oversubscription(
             memory_bytes: memory_limit,
             disk_bytes: disk_limit,
         },
+        birth_memory_bytes: None,
+        floor_memory_bytes: None,
         extra_config,
     };
     environment

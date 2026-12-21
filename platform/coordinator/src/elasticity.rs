@@ -10,6 +10,7 @@ pub const CONTROL_RECORD_SCHEMA_VERSION: u32 = 1;
 pub const MIGRATION_GRANT_SCHEMA_VERSION: u32 = 2;
 pub const MAX_GAP_HINT_TTL_SECONDS: u64 = 600;
 pub const MAX_BORROW_RATIO_BPS: u32 = 10_000;
+pub const DEFAULT_EMERGENCY_HEADROOM_BPS: u32 = 1_500;
 
 fn default_control_schema() -> u32 {
     CONTROL_RECORD_SCHEMA_VERSION
@@ -148,9 +149,19 @@ pub struct SourceIdentity {
     pub generation: u64,
 }
 
+/// Reason why a paused environment was unbound into `DetachedStorage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParkReason {
+    DrainDetach,
+    BootGap,
+    Pressure,
+}
+
 /// Typed location for a paused environment unbound from its historical node
-/// during `Marked` / `Drain`. Historical `StoredEnvironment.assignment` stays
-/// intact as immutable provenance while effective physical ownership becomes `None`.
+/// during `Marked` / `Drain` or two-phase `park-unbound`. Historical
+/// `StoredEnvironment.assignment` stays intact as immutable provenance while
+/// effective physical ownership becomes `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachedStorage {
     #[serde(default = "default_control_schema")]
@@ -172,6 +183,9 @@ pub struct DetachedStorage {
     /// (e.g., parked under an in-flight model call or pending wake); false for idle dormant.
     #[serde(default)]
     pub active_obligation: bool,
+    /// Optional reason why this environment was unbound (backward-compatible with legacy records).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub park_reason: Option<ParkReason>,
 }
 
 impl DetachedStorage {
@@ -630,7 +644,7 @@ impl MigrationRecord {
     }
 
     pub fn holds_source_ref(&self) -> bool {
-        !self.stage.is_terminal() && self.stage.holds_source_ref()
+        !self.stage.is_terminal() && !self.grant.source_revoked && self.stage.holds_source_ref()
     }
 
     pub fn holds_target_ref(&self) -> bool {
@@ -749,6 +763,200 @@ pub struct DetachPausedResponse {
     pub skipped_environments: BTreeMap<String, String>,
     pub occupancy_seq: u64,
     pub epoch: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkUnboundRequest {
+    #[serde(default)]
+    pub pool_id: String,
+    pub source_node_id: String,
+    #[serde(default)]
+    pub source_node_session: String,
+    #[serde(default)]
+    pub storage_alias: String,
+    #[serde(default)]
+    pub checkpoint_digest: String,
+    #[serde(default)]
+    pub manifest: String,
+    pub park_reason: ParkReason,
+    #[serde(default = "default_true")]
+    pub active_obligation: bool,
+    #[serde(default)]
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeDebtDelta {
+    pub cpu_milli: u64,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkUnboundResponse {
+    pub ok: bool,
+    pub environment_id: String,
+    pub park_reason: ParkReason,
+    pub occupancy_seq: u64,
+    pub durable_revision: u64,
+    pub generation_floor: u64,
+    pub bridge_debt_added: BridgeDebtDelta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectAndGrantRequest {
+    pub environment_id: String,
+    #[serde(default)]
+    pub pool_id: String,
+    #[serde(default)]
+    pub preferred_nodes: Vec<String>,
+    #[serde(default)]
+    pub excluded_nodes: Vec<String>,
+    pub attempt: u32,
+    pub ttl_seconds: u64,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub bridge_parking: bool,
+    #[serde(default)]
+    pub restore_peak: ElasticityResources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+impl SelectAndGrantRequest {
+    pub fn payload_digest(&self, op_id: &str) -> Result<String> {
+        let mut preferred = self.preferred_nodes.clone();
+        preferred.sort();
+        let mut excluded = self.excluded_nodes.clone();
+        excluded.sort();
+        canonical_digest(&(
+            op_id,
+            &self.environment_id,
+            &self.pool_id,
+            preferred,
+            excluded,
+            self.attempt,
+            self.ttl_seconds,
+            self.bridge_parking,
+            self.restore_peak.normalized(),
+            &self.drain_op_id,
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationGrantEnvelope {
+    pub grant: MigrationGrantV2,
+    pub migration: MigrationRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectAndGrantNoCapacityResponse {
+    pub ok: bool,
+    pub code: String,
+    pub queued_wake: bool,
+    pub durable_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebindMigrationTargetRequest {
+    pub expected_attempt: u32,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub pool_id: String,
+    #[serde(default)]
+    pub preferred_nodes: Vec<String>,
+    #[serde(default)]
+    pub excluded_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_peak: Option<ElasticityResources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElasticityEventType {
+    CapacityFreed,
+    NodeReady,
+    DrainUpdated,
+    GapHintUpdated,
+    StateChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElasticityEvent {
+    pub epoch: u64,
+    pub durable_revision: u64,
+    pub queue_seq: u64,
+    pub live_seq: u64,
+    pub event_type: ElasticityEventType,
+    pub pool_id: String,
+    pub node_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryAction {
+    None,
+    Grow,
+    Shrink,
+    PressureParkNeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryReportRequest {
+    pub node_id: String,
+    pub node_session: String,
+    pub usage_bytes: u64,
+    pub memory_limit_bytes: u64,
+    pub memory_high_bytes: u64,
+    #[serde(default)]
+    pub high_event_triggered: bool,
+    #[serde(default)]
+    pub oom_events: u64,
+    pub observed_at_unix_seconds: u64,
+    #[serde(default)]
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryReportResponse {
+    pub ok: bool,
+    pub environment_id: String,
+    pub action: MemoryAction,
+    pub booked_bytes: u64,
+    pub target_limit_bytes: u64,
+    pub target_high_bytes: u64,
+    pub node_accepting_allocations: bool,
+    pub durable_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryConfirmRequest {
+    pub node_id: String,
+    pub node_session: String,
+    pub confirmed_limit_bytes: u64,
+    pub confirmed_high_bytes: u64,
+    #[serde(default)]
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryConfirmResponse {
+    pub ok: bool,
+    pub environment_id: String,
+    pub booked_bytes: u64,
+    pub durable_revision: u64,
 }
 
 /// Unique logical owner category per committed environment (`A` partition).
@@ -981,11 +1189,40 @@ mod tests {
             detached_at_unix_seconds: Some(100),
             drain_op_id: Some("drain-1".into()),
             active_obligation: true,
+            park_reason: Some(ParkReason::BootGap),
         };
         assert!(detached.validate("node-a", 3).is_ok());
         assert!(detached.validate("node-b", 3).is_err());
         assert!(detached.validate("node-a", 4).is_err());
         detached.storage_alias = "local".into();
         assert!(detached.validate("node-a", 3).is_err());
+    }
+
+    #[test]
+    fn detached_storage_deserializes_legacy_record_without_park_reason() {
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "source_identity": {
+                "node_id": "node-a",
+                "node_uid": "uid-a",
+                "node_session": "sess-a",
+                "assignment_id": "env-1:node-a:3",
+                "runtime_id": "env-1-3",
+                "generation": 3
+            },
+            "storage_alias": "shared-jfs",
+            "manifest": "/shared/env-1/g3/manifest.json",
+            "expiry": 9999999999u64,
+            "pin": "pin-1",
+            "generation_floor": 3,
+            "pool_id": "pool-1",
+            "detached_at_unix_seconds": 100,
+            "drain_op_id": "drain-1",
+            "active_obligation": true
+        });
+        let decoded: DetachedStorage = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.park_reason, None);
+        assert!(decoded.active_obligation);
+        assert!(decoded.validate("node-a", 3).is_ok());
     }
 }

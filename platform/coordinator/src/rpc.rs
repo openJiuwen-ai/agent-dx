@@ -708,6 +708,8 @@ struct Inner {
     /// living in `state`: the set is published independently of scheduler
     /// recovery, so a Coordinator that is still reconciling can answer it.
     host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
+    elasticity_events: StdMutex<ElasticityEventState>,
+    memory_policy: StdMutex<crate::storage::MemoryControlPolicy>,
     changed: Notify,
     node_directory: watch::Sender<Option<node_directory::Published>>,
     closing: watch::Sender<bool>,
@@ -784,6 +786,95 @@ async fn run_claim_batches(session: Session, mut requests: mpsc::Receiver<Pendin
                     let _ = request.response.send(Err(error.clone()));
                 }
             }
+        }
+    }
+}
+
+struct ElasticityEventState {
+    event_seq: u64,
+    durable_revision: u64,
+    queue_seq: u64,
+    live_seq: u64,
+    event_type: crate::elasticity::ElasticityEventType,
+    pool_id: String,
+    node_id: String,
+}
+
+impl Default for ElasticityEventState {
+    fn default() -> Self {
+        Self {
+            event_seq: 0,
+            durable_revision: 0,
+            queue_seq: 0,
+            live_seq: 0,
+            event_type: crate::elasticity::ElasticityEventType::StateChanged,
+            pool_id: String::new(),
+            node_id: String::new(),
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn publish_elasticity_event(
+        &self,
+        event_type: crate::elasticity::ElasticityEventType,
+        durable_revision: Option<u64>,
+        queue_seq: Option<u64>,
+        live_seq: Option<u64>,
+        pool_id: impl Into<String>,
+        node_id: impl Into<String>,
+    ) {
+        let mut guard = self
+            .elasticity_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.event_seq = guard.event_seq.saturating_add(1);
+        if let Some(rev) = durable_revision {
+            guard.durable_revision = guard.durable_revision.max(rev);
+        }
+        if let Some(q) = queue_seq {
+            guard.queue_seq = guard.queue_seq.max(q);
+        }
+        if let Some(l) = live_seq {
+            guard.live_seq = guard.live_seq.max(l);
+        }
+        guard.event_type = event_type;
+        guard.pool_id = pool_id.into();
+        guard.node_id = node_id.into();
+        drop(guard);
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn snapshot_elasticity_event(
+        &self,
+        last_event_seq: &mut u64,
+    ) -> crate::elasticity::ElasticityEvent {
+        let guard = self
+            .elasticity_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (event_type, pool_id, node_id) = if guard.event_seq > *last_event_seq {
+            *last_event_seq = guard.event_seq;
+            (
+                guard.event_type,
+                guard.pool_id.clone(),
+                guard.node_id.clone(),
+            )
+        } else {
+            (
+                crate::elasticity::ElasticityEventType::StateChanged,
+                guard.pool_id.clone(),
+                guard.node_id.clone(),
+            )
+        };
+        crate::elasticity::ElasticityEvent {
+            epoch: self.session.epoch(),
+            durable_revision: guard.durable_revision,
+            queue_seq: guard.queue_seq,
+            live_seq: guard.live_seq,
+            event_type,
+            pool_id,
+            node_id,
         }
     }
 }
@@ -994,6 +1085,10 @@ impl CoordinatorRpc {
         // retained until it registers, a liveness probe rules it lost, or
         // the retention cap expires (see `expire_nodes`).
         let mut scheduler = Coordinator::restore(&saved, placement)?;
+        let initial_headroom_bps = session.emergency_headroom_bps();
+        if initial_headroom_bps > 0 {
+            scheduler.set_default_emergency_headroom_bps(initial_headroom_bps);
+        }
         scheduler.use_generation_source(session.clone());
         let specs = saved
             .environments
@@ -1141,6 +1236,14 @@ impl CoordinatorRpc {
                 commit_apply::RESTORED_DELETION_CAPACITY,
             )),
             host_path_policy,
+            elasticity_events: StdMutex::new(ElasticityEventState {
+                durable_revision: saved.revision,
+                ..Default::default()
+            }),
+            memory_policy: StdMutex::new(crate::storage::MemoryControlPolicy {
+                emergency_headroom_bps: initial_headroom_bps,
+                ..Default::default()
+            }),
             changed: Notify::new(),
             node_directory: watch::channel(None).0,
             closing: watch::channel(false).0,
@@ -1293,6 +1396,46 @@ impl CoordinatorRpc {
             .reclaimers
             .write()
             .expect("reclaimer registry lock poisoned") = reclaimers;
+        self
+    }
+
+    /// Configure node-level emergency memory headroom in basis points (1500 = 15%, 0 = disabled).
+    pub async fn with_emergency_headroom_bps(self, bps: u32) -> Self {
+        let clamped = bps.min(10_000);
+        self.0.session.set_emergency_headroom_bps(clamped);
+        {
+            let mut policy = self
+                .0
+                .memory_policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            policy.emergency_headroom_bps = clamped;
+        }
+        {
+            let mut state = self.0.state.lock().await;
+            state.scheduler.set_default_emergency_headroom_bps(clamped);
+        }
+        self
+    }
+
+    /// Configure retry backoff in seconds after a local resume admission rejection (default 2s).
+    pub fn with_local_resume_retry_backoff_seconds(self, seconds: u64) -> Self {
+        self.0
+            .session
+            .set_local_resume_retry_backoff_seconds(seconds);
+        self
+    }
+
+    /// Configure dynamic working-set memory control thresholds and observation window.
+    pub fn with_memory_control_policy(
+        self,
+        policy: crate::storage::MemoryControlPolicy,
+    ) -> Self {
+        *self
+            .0
+            .memory_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
         self
     }
     /// Invalidate expired executions and their routes before admitting a
@@ -3264,7 +3407,35 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 state.refresh_volume_topology(&domains).map_err(status)?;
             }
             state.observe_live(&node_id);
-            service.0.changed.notify_waiters();
+            if let Some(saved_node) = state.nodes.get(&node_id) {
+                let is_ready = saved_node.node.available
+                    && !saved_node.scheduling_paused
+                    && !saved_node.memory_pressure_blocked
+                    && saved_node.session.as_ref().is_some_and(|s| s.routable);
+                if is_ready {
+                    let pool_id = saved_node
+                        .node
+                        .labels
+                        .get("pool_id")
+                        .or_else(|| saved_node.node.labels.get("akernel.pool"))
+                        .or_else(|| saved_node.node.labels.get("ADX_POOL_ID"))
+                        .filter(|v| !v.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "default".into());
+                    service.0.publish_elasticity_event(
+                        crate::elasticity::ElasticityEventType::NodeReady,
+                        None,
+                        Some(state.queue_seq),
+                        Some(state.live_seq),
+                        pool_id,
+                        node_id,
+                    );
+                } else {
+                    service.0.changed.notify_waiters();
+                }
+            } else {
+                service.0.changed.notify_waiters();
+            }
             Ok(Response::new(pb::RegisterNodeResponse {
                 shard_id: u32::try_from(shard).map_err(|_| Status::internal("shard overflow"))?,
                 coordinator_epoch: state.session.epoch(),
@@ -3533,6 +3704,7 @@ mod reconciliation_tests {
                 restart_pending: false,
             }),
             detached_storage: None,
+            memory: None,
         };
         assert!(
             requires_node_reconciliation(&environment),

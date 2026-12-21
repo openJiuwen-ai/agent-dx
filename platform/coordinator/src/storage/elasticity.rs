@@ -7,12 +7,14 @@
 //! - Atomic `Marked`-phase `DetachedStorage` unbind on `environment:<id>`
 use super::*;
 use crate::elasticity::{
-    CancelDrainRequest, CancelDrainResponse, DetachedStorage, DrainLease, DrainMode, DrainState,
-    ElasticityResources, GapHint, IssueMigrationGrantRequest, MigrationGrantV2, MigrationRecord,
-    MigrationStage, MigrationTransitionRequest, NodeTombstone, NodeWorkloadIdentity,
-    PutDrainRequest, PutGapHintRequest, RetireNodeReceipt, RetireNodeRequest, SourceIdentity,
-    VerifyMigrationGrantRequest, CONTROL_RECORD_SCHEMA_VERSION, MAX_BORROW_RATIO_BPS,
-    MAX_GAP_HINT_TTL_SECONDS, MIGRATION_GRANT_SCHEMA_VERSION,
+    BridgeDebtDelta, CancelDrainRequest, CancelDrainResponse, DetachedStorage, DrainLease,
+    DrainMode, DrainState, ElasticityResources, GapHint, IssueMigrationGrantRequest,
+    MigrationGrantV2, MigrationRecord, MigrationStage, MigrationTransitionRequest, NodeTombstone,
+    NodeWorkloadIdentity, ParkReason, ParkUnboundRequest, ParkUnboundResponse, PutDrainRequest,
+    PutGapHintRequest, RebindMigrationTargetRequest, RetireNodeReceipt, RetireNodeRequest,
+    SelectAndGrantRequest, SourceIdentity, VerifyMigrationGrantRequest,
+    CONTROL_RECORD_SCHEMA_VERSION, MAX_BORROW_RATIO_BPS, MAX_GAP_HINT_TTL_SECONDS,
+    MIGRATION_GRANT_SCHEMA_VERSION,
 };
 
 pub(super) const DRAIN_PREFIX: &str = "elasticity-drain:";
@@ -68,6 +70,165 @@ pub struct ElasticityControlState {
 pub enum DetachOutcome {
     Detached(StoredEnvironment),
     AlreadyDetached(StoredEnvironment),
+}
+
+/// Result of a two-phase `park-unbound` CAS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkUnboundOutcome {
+    pub response: ParkUnboundResponse,
+    pub environment: StoredEnvironment,
+    pub newly_parked: bool,
+}
+
+/// Result of an atomic `select-and-grant` CAS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectAndGrantOutcome {
+    Granted(MigrationRecord),
+    NoCapacity {
+        durable_revision: u64,
+        environment: StoredEnvironment,
+    },
+}
+
+struct SelectedTarget {
+    node_id: String,
+    node_raw: String,
+    node: StoredNode,
+    session_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_best_ready_node(
+    raw: &BTreeMap<String, String>,
+    stored_env: &StoredEnvironment,
+    pool_id: &str,
+    preferred_nodes: &[String],
+    excluded_nodes: &[String],
+    needed: ElasticityResources,
+    default_headroom_bps: u32,
+    ignore_mig_op_id: Option<&str>,
+) -> Result<(
+    Option<SelectedTarget>,
+    BTreeMap<String, Vec<(String, String)>>,
+    u64,
+)> {
+    let preferred_set: BTreeSet<&str> = preferred_nodes.iter().map(String::as_str).collect();
+    let excluded_set: BTreeSet<&str> = excluded_nodes.iter().map(String::as_str).collect();
+
+    let mut global_hwm = stored_env.assignment.generation;
+    let mut reserved_by_node: BTreeMap<String, ElasticityResources> = BTreeMap::new();
+    let mut node_check_entries: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
+    for (k, v) in raw {
+        if k.starts_with("environment:") {
+            let other: StoredEnvironment = decode(v)?;
+            global_hwm = global_hwm.max(other.assignment.generation);
+            if let Some(owner) = other.effective_physical_owner() {
+                if other.resources_held() {
+                    let entry = reserved_by_node
+                        .entry(owner.to_owned())
+                        .or_insert(ElasticityResources::ZERO);
+                    *entry = entry
+                        .checked_add(ElasticityResources::from_demand(other.booked_resources()))?;
+                    node_check_entries
+                        .entry(owner.to_owned())
+                        .or_default()
+                        .push((k.clone(), v.clone()));
+                }
+            }
+        } else if let Some(other_op_id) = k.strip_prefix(MIGRATION_PREFIX) {
+            let other: MigrationRecord = decode(v)?;
+            global_hwm = global_hwm.max(other.grant.target_generation);
+            if ignore_mig_op_id == Some(other_op_id) {
+                continue;
+            }
+            if other.holds_target_ref() {
+                let dst = &other.grant.target_identity.node_id;
+                let entry = reserved_by_node
+                    .entry(dst.clone())
+                    .or_insert(ElasticityResources::ZERO);
+                *entry = entry
+                    .checked_add(other.target_exec_reserved())?
+                    .checked_add(other.transient_peak_held())?;
+                node_check_entries
+                    .entry(dst.clone())
+                    .or_default()
+                    .push((k.clone(), v.clone()));
+            }
+        }
+    }
+
+    let checkpoint = stored_env
+        .result
+        .as_ref()
+        .and_then(|r| r.checkpoint.as_ref().or(r.snapshot_source.as_ref()));
+
+    let mut best: Option<((bool, u64, String), SelectedTarget)> = None;
+    for (k, v) in raw {
+        let Some(node_id) = k.strip_prefix("node:") else {
+            continue;
+        };
+        if excluded_set.contains(node_id) || raw.contains_key(&tombstone_field(node_id)) {
+            continue;
+        }
+        let node: StoredNode = decode(v)?;
+        if node.scheduling_paused || !node.node.available || node.memory_pressure_blocked {
+            continue;
+        }
+        let Some(session_id) = node
+            .session
+            .as_ref()
+            .filter(|s| s.routable)
+            .map(|s| s.id.clone())
+        else {
+            continue;
+        };
+        if !pool_id.is_empty() && node_pool_id(&node) != pool_id {
+            continue;
+        }
+        if !stored_env.spec.runtime_class.is_empty()
+            && !node.node.runtime_classes.is_empty()
+            && !node
+                .node
+                .runtime_classes
+                .contains(&stored_env.spec.runtime_class)
+        {
+            continue;
+        }
+        if let Some(cp) = checkpoint {
+            if cp.artifact.storage != "local"
+                && !cp.recovery_profile.is_empty()
+                && validate_checkpoint_target(&stored_env.spec, cp, &node).is_err()
+            {
+                continue;
+            }
+        }
+        let sched_cap =
+            ElasticityResources::from_supply(node.schedulable_capacity(default_headroom_bps));
+        let reserved = reserved_by_node
+            .get(node_id)
+            .copied()
+            .unwrap_or(ElasticityResources::ZERO);
+        let free = sched_cap.saturating_sub_supply(reserved);
+        if !free.fits(needed) {
+            continue;
+        }
+        let rem_mem = free.memory_bytes.saturating_sub(needed.memory_bytes);
+        let rank = (!preferred_set.contains(node_id), rem_mem, node_id.to_owned());
+        if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+            best = Some((
+                rank,
+                SelectedTarget {
+                    node_id: node_id.to_owned(),
+                    node_raw: v.clone(),
+                    node,
+                    session_id,
+                },
+            ));
+        }
+    }
+
+    Ok((best.map(|(_, target)| target), node_check_entries, global_hwm))
 }
 
 impl Session {
@@ -549,23 +710,70 @@ impl Session {
             if stored_env.assignment.node_id != req.source_node_id {
                 return Err(Error::Conflict);
             }
-            let Some(source_raw) = raw.get(&source_node_field) else {
-                return Err(Error::NotFound);
-            };
-            let source_node: StoredNode = decode(source_raw)?;
-            if source_node
-                .session
-                .as_ref()
-                .is_none_or(|s| s.id != req.source_node_session)
+            let (source_node_raw, source_identity) = if let Some(detached) =
+                &stored_env.detached_storage
             {
-                return Err(Error::Conflict);
-            }
+                if detached.source_identity.node_id != req.source_node_id {
+                    return Err(Error::Conflict);
+                }
+                (
+                    None,
+                    NodeWorkloadIdentity {
+                        tenant_id: stored_env.spec.tenant_id.clone(),
+                        environment_id: stored_env.spec.id.clone(),
+                        node_id: detached.source_identity.node_id.clone(),
+                        node_uid: detached.source_identity.node_uid.clone(),
+                        node_session: detached.source_identity.node_session.clone(),
+                        assignment_id: detached.source_identity.assignment_id.clone(),
+                        runtime_id: detached.source_identity.runtime_id.clone(),
+                        generation: detached.source_identity.generation,
+                    },
+                )
+            } else {
+                let Some(source_raw) = raw.get(&source_node_field) else {
+                    return Err(Error::NotFound);
+                };
+                let source_node: StoredNode = decode(source_raw)?;
+                if source_node
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.id != req.source_node_session)
+                {
+                    return Err(Error::Conflict);
+                }
+                let source_runtime_id = stored_env
+                    .result
+                    .as_ref()
+                    .map(|r| r.runtime.id.clone())
+                    .unwrap_or_else(|| {
+                        adx_core::runtime_id(&stored_env.spec.id, stored_env.assignment.generation)
+                    });
+                (
+                    Some(source_raw.clone()),
+                    NodeWorkloadIdentity {
+                        tenant_id: stored_env.spec.tenant_id.clone(),
+                        environment_id: stored_env.spec.id.clone(),
+                        node_id: req.source_node_id.clone(),
+                        node_uid: source_node.node.labels.get(NODE_HOST_UUID_LABEL).cloned(),
+                        node_session: req.source_node_session.clone(),
+                        assignment_id: format!(
+                            "{}:{}:{}",
+                            stored_env.spec.id,
+                            stored_env.assignment.node_id,
+                            stored_env.assignment.generation
+                        ),
+                        runtime_id: source_runtime_id,
+                        generation: stored_env.assignment.generation,
+                    },
+                )
+            };
             let Some(target_raw) = raw.get(&target_node_field) else {
                 return Err(Error::NotFound);
             };
             let target_node: StoredNode = decode(target_raw)?;
             if target_node.scheduling_paused
                 || !target_node.node.available
+                || target_node.memory_pressure_blocked
                 || target_node
                     .session
                     .as_ref()
@@ -587,8 +795,9 @@ impl Session {
                     if other.effective_physical_owner() == Some(req.target_node_id.as_str())
                         && other.resources_held()
                     {
-                        target_reserved = target_reserved
-                            .checked_add(ElasticityResources::from_demand(other.spec.resources))?;
+                        target_reserved = target_reserved.checked_add(
+                            ElasticityResources::from_demand(other.booked_resources()),
+                        )?;
                         checks.insert(format!("environment:{other_env_id}"), v.clone());
                     }
                 } else if k.starts_with(MIGRATION_PREFIX) {
@@ -607,11 +816,13 @@ impl Session {
                     }
                 }
             }
-            let exec_res = ElasticityResources::from_demand(stored_env.spec.resources);
+            let exec_res = ElasticityResources::from_demand(stored_env.logical_demand_resources());
             let peak_res = req.restore_peak.normalized();
             let needed = exec_res.checked_add(peak_res)?;
             let target_total_after = target_reserved.checked_add(needed)?;
-            let target_cap = ElasticityResources::from_supply(target_node.node.capacity);
+            let target_cap = ElasticityResources::from_supply(
+                target_node.schedulable_capacity(self.emergency_headroom_bps()),
+            );
             if !target_cap.fits(target_total_after) {
                 return Err(Error::NoCapacity);
             }
@@ -623,14 +834,8 @@ impl Session {
                 .unwrap_or(0);
             let permit = prev_permit.checked_add(1).ok_or(Error::Conflict)?;
 
-            let source_runtime_id = stored_env
-                .result
-                .as_ref()
-                .map(|r| r.runtime.id.clone())
-                .unwrap_or_else(|| {
-                    adx_core::runtime_id(&stored_env.spec.id, stored_env.assignment.generation)
-                });
             let target_runtime_id = adx_core::runtime_id(&stored_env.spec.id, target_generation);
+            let source_detached = stored_env.detached_storage.is_some();
 
             let grant = MigrationGrantV2 {
                 schema_version: MIGRATION_GRANT_SCHEMA_VERSION,
@@ -639,21 +844,7 @@ impl Session {
                 attempt: req.attempt,
                 permit,
                 coordinator_epoch: self.epoch,
-                source_identity: NodeWorkloadIdentity {
-                    tenant_id: stored_env.spec.tenant_id.clone(),
-                    environment_id: stored_env.spec.id.clone(),
-                    node_id: req.source_node_id.clone(),
-                    node_uid: source_node.node.labels.get(NODE_HOST_UUID_LABEL).cloned(),
-                    node_session: req.source_node_session.clone(),
-                    assignment_id: format!(
-                        "{}:{}:{}",
-                        stored_env.spec.id,
-                        stored_env.assignment.node_id,
-                        stored_env.assignment.generation
-                    ),
-                    runtime_id: source_runtime_id,
-                    generation: stored_env.assignment.generation,
-                },
+                source_identity,
                 target_identity: NodeWorkloadIdentity {
                     tenant_id: stored_env.spec.tenant_id.clone(),
                     environment_id: stored_env.spec.id.clone(),
@@ -671,10 +862,16 @@ impl Session {
                 exec_reservation: exec_res,
                 restore_peak_reservation: peak_res,
                 reservation_id: format!("res-{op_id}-a{}", req.attempt),
-                checkpoint_digest: None,
-                source_retired_proof: None,
+                checkpoint_digest: stored_env
+                    .detached_storage
+                    .as_ref()
+                    .map(|d| d.pin.clone()),
+                source_retired_proof: stored_env
+                    .detached_storage
+                    .as_ref()
+                    .map(|d| format!("detached:{}", d.manifest)),
                 expires_at_unix_seconds: now_unix_seconds.saturating_add(req.ttl_seconds),
-                source_revoked: false,
+                source_revoked: source_detached,
                 target_revoked: false,
             };
 
@@ -694,7 +891,11 @@ impl Session {
                 runtime_class: stored_env.spec.runtime_class.clone(),
                 attempt: req.attempt,
                 bridge_parking: req.bridge_parking,
-                stage: MigrationStage::Reserved,
+                stage: if source_detached {
+                    MigrationStage::SourceRetired
+                } else {
+                    MigrationStage::Reserved
+                },
                 grant,
                 target_peak_held: !peak_res.is_zero(),
                 target_exec_held: true,
@@ -706,7 +907,9 @@ impl Session {
             checks.insert(HEADER.into(), raw_header.unwrap_or_default());
             checks.insert(field.clone(), String::new());
             checks.insert(env_field.clone(), env_raw.clone());
-            checks.insert(source_node_field.clone(), source_raw.clone());
+            if let Some(source_raw) = source_node_raw {
+                checks.insert(source_node_field.clone(), source_raw);
+            }
             checks.insert(target_node_field.clone(), target_raw.clone());
             checks.insert(target_tomb_field.clone(), String::new());
             checks.insert(
@@ -753,6 +956,763 @@ impl Session {
         ))
     }
 
+    /// Two-phase unbind (`POST /v2/elasticity/environments/{env_id}/park-unbound`):
+    /// Reuses the same `environment:<id>` Redis CAS as `detach_paused_environment`,
+    /// but permits normal `READY` nodes (not only paused nodes) to unbind a `PAUSED`
+    /// environment with shared checkpoint into `DetachedStorage`, zeroing source physical
+    /// occupancy and advancing `occupancy_seq(source_node_id)` and `durable_revision`.
+    pub async fn park_environment_unbound(
+        &self,
+        env_id: &str,
+        req: &ParkUnboundRequest,
+        now_unix_seconds: u64,
+    ) -> Result<ParkUnboundOutcome> {
+        validate_identifier(env_id, "environment_id")?;
+        validate_identifier(&req.source_node_id, "source_node_id")?;
+        if req.epoch != 0 && req.epoch != self.epoch {
+            return Err(Error::Conflict);
+        }
+        let env_field = format!("environment:{env_id}");
+        let node_field = format!("node:{}", req.source_node_id);
+        let occ_field = occupancy_seq_field(&req.source_node_id);
+
+        for _ in 0..ATTEMPTS {
+            let raw = self.store.raw().await?;
+            let raw_header = raw.get(HEADER).cloned();
+            let header = self.header(&raw_header)?;
+            let Some(env_raw) = raw.get(&env_field) else {
+                return Err(Error::NotFound);
+            };
+            let mut stored: StoredEnvironment = decode(env_raw)?;
+            stored.validate()?;
+
+            if let Some(existing) = &stored.detached_storage {
+                if existing.source_identity.node_id == req.source_node_id
+                    && existing.park_reason == Some(req.park_reason)
+                    && existing.active_obligation == req.active_obligation
+                {
+                    let occ_seq = raw
+                        .get(&occ_field)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let demand = stored.logical_demand_resources();
+                    let bridge_debt_added =
+                        if req.park_reason == ParkReason::BootGap && req.active_obligation {
+                            BridgeDebtDelta {
+                                cpu_milli: demand.cpu_millis,
+                                memory_bytes: demand.memory_bytes,
+                            }
+                        } else {
+                            BridgeDebtDelta::default()
+                        };
+                    return Ok(ParkUnboundOutcome {
+                        response: ParkUnboundResponse {
+                            ok: true,
+                            environment_id: env_id.to_owned(),
+                            park_reason: req.park_reason,
+                            occupancy_seq: occ_seq,
+                            durable_revision: header.revision,
+                            generation_floor: existing.generation_floor,
+                            bridge_debt_added,
+                        },
+                        environment: stored,
+                        newly_parked: false,
+                    });
+                }
+                return Err(Error::Conflict);
+            }
+
+            if stored.assignment.node_id != req.source_node_id {
+                return Err(Error::Conflict);
+            }
+            // Compete cleanly on `environment:<id>` CAS against `ensure_running()` / `ResumeIntent`.
+            if stored.resume.is_some() {
+                return Err(Error::Conflict);
+            }
+            if stored.resources_held() || stored.recovery.as_ref().is_some_and(|r| r.pending) {
+                return Err(Error::Conflict);
+            }
+            let Some(record) = stored.result.as_ref() else {
+                return Err(Error::Conflict);
+            };
+            if record.state != EnvironmentState::Paused {
+                return Err(Error::Conflict);
+            }
+            let checkpoint = record
+                .checkpoint
+                .as_ref()
+                .or(record.snapshot_source.as_ref())
+                .ok_or(Error::Conflict)?;
+            let storage_alias = if req.storage_alias.trim().is_empty() {
+                checkpoint.artifact.storage.clone()
+            } else {
+                req.storage_alias.clone()
+            };
+            let manifest = if req.manifest.trim().is_empty() {
+                checkpoint.artifact.location.clone()
+            } else {
+                req.manifest.clone()
+            };
+            if storage_alias == "local"
+                || storage_alias.trim().is_empty()
+                || manifest.trim().is_empty()
+                || checkpoint.artifact.storage == "local"
+                || checkpoint.expired(now_unix_seconds)
+            {
+                return Err(Error::Conflict);
+            }
+
+            let Some(node_raw) = raw.get(&node_field) else {
+                return Err(Error::NotFound);
+            };
+            let node: StoredNode = decode(node_raw)?;
+            if !req.source_node_session.is_empty()
+                && node
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.id != req.source_node_session)
+            {
+                return Err(Error::Conflict);
+            }
+
+            let mut migration_checks: Vec<(String, Option<String>)> = Vec::new();
+            for (k, v) in &raw {
+                if k.starts_with(MIGRATION_PREFIX) {
+                    let mig: MigrationRecord = decode(v)?;
+                    if mig.environment_id == env_id && mig.holds_source_ref() {
+                        return Err(Error::Conflict);
+                    }
+                    migration_checks.push((k.clone(), Some(v.clone())));
+                }
+            }
+
+            let session_id = node
+                .session
+                .as_ref()
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| {
+                    if req.source_node_session.is_empty() {
+                        "fenced".into()
+                    } else {
+                        req.source_node_session.clone()
+                    }
+                });
+            let pin = if req.checkpoint_digest.trim().is_empty() {
+                format!("pin-{}-g{}", checkpoint.id, stored.assignment.generation)
+            } else {
+                req.checkpoint_digest.clone()
+            };
+            let pool_id = if req.pool_id.trim().is_empty() {
+                node_pool_id(&node)
+            } else {
+                req.pool_id.clone()
+            };
+            let generation_floor = stored.assignment.generation;
+            let detached = DetachedStorage {
+                schema_version: CONTROL_RECORD_SCHEMA_VERSION,
+                source_identity: SourceIdentity {
+                    node_id: req.source_node_id.clone(),
+                    node_uid: node.node.labels.get(NODE_HOST_UUID_LABEL).cloned(),
+                    node_session: session_id,
+                    assignment_id: format!(
+                        "{}:{}:{}",
+                        stored.spec.id, stored.assignment.node_id, stored.assignment.generation
+                    ),
+                    runtime_id: record.runtime.id.clone(),
+                    generation: stored.assignment.generation,
+                },
+                storage_alias,
+                manifest,
+                expiry: checkpoint.expires_at_unix_seconds,
+                pin,
+                generation_floor,
+                pool_id: Some(pool_id),
+                detached_at_unix_seconds: Some(now_unix_seconds),
+                drain_op_id: None,
+                active_obligation: req.active_obligation,
+                park_reason: Some(req.park_reason),
+            };
+            stored.invalidated = true;
+            stored.detached_storage = Some(detached);
+            stored.validate()?;
+
+            // Include HEADER in checks so `object_cas_checked` advances `header.revision`
+            // atomically alongside `environment_put` (which removes node-member and bumps occupancy_seq).
+            let mut checks = vec![
+                (HEADER.into(), raw_header.clone()),
+                (node_field.clone(), Some(node_raw.clone())),
+            ];
+            checks.extend(migration_checks);
+
+            let applied = Box::pin(self.store.object_cas_checked(
+                &header,
+                Some((&env_field, Some(env_raw.as_str()), encode(&stored)?)),
+                None,
+                &checks,
+            ))
+            .await?;
+            if applied {
+                let occ_seq = self.node_occupancy_seq(&req.source_node_id).await?;
+                let next_rev = header.revision.saturating_add(1);
+                let demand = stored.logical_demand_resources();
+                let bridge_debt_added =
+                    if req.park_reason == ParkReason::BootGap && req.active_obligation {
+                        BridgeDebtDelta {
+                            cpu_milli: demand.cpu_millis,
+                            memory_bytes: demand.memory_bytes,
+                        }
+                    } else {
+                        BridgeDebtDelta::default()
+                    };
+                return Ok(ParkUnboundOutcome {
+                    response: ParkUnboundResponse {
+                        ok: true,
+                        environment_id: env_id.to_owned(),
+                        park_reason: req.park_reason,
+                        occupancy_seq: occ_seq,
+                        durable_revision: next_rev,
+                        generation_floor,
+                        bridge_debt_added,
+                    },
+                    environment: stored,
+                    newly_parked: true,
+                });
+            }
+        }
+        Err(Error::Unavailable(
+            "park-unbound environment contention; retry".into(),
+        ))
+    }
+
+    /// Dynamic wake placement + atomic `MigrationGrantV2` issuance in one Redis Lua CAS.
+    ///
+    /// - Supports `PAUSED` + `detached_storage.is_some()` environments even after the historical
+    ///   source node is offline or tombstoned (reads provenance from `detached_storage.source_identity`),
+    ///   as well as online-source environments.
+    /// - Prefers `preferred_nodes` (Best-Fit minimum remaining memory), then any eligible `READY` node
+    ///   (Best-Fit minimum remaining memory) for immediate early resume.
+    /// - When no `READY` node fits `exec + restore_peak`, atomically persists/keeps alive `ResumeIntent`
+    ///   so `Q` (`kind="wake"`) and `A_parked_active` are preserved, returning `SelectAndGrantOutcome::NoCapacity`.
+    pub async fn select_and_issue_migration_grant_v2(
+        &self,
+        op_id: &str,
+        req: &SelectAndGrantRequest,
+        now_unix_seconds: u64,
+    ) -> Result<SelectAndGrantOutcome> {
+        validate_identifier(op_id, "op_id")?;
+        validate_identifier(&req.environment_id, "environment_id")?;
+        if req.attempt == 0 || req.ttl_seconds == 0 || req.ttl_seconds > 3600 {
+            return Err(Error::Invalid(
+                "positive attempt and ttl_seconds (1..=3600) required".into(),
+            ));
+        }
+        if req.epoch != 0 && req.epoch != self.epoch {
+            return Err(Error::Conflict);
+        }
+        let digest = req.payload_digest(op_id)?;
+        let field = migration_field(op_id);
+        let env_field = format!("environment:{}", req.environment_id);
+        let default_headroom_bps = self.emergency_headroom_bps();
+
+        for _ in 0..ATTEMPTS {
+            let raw = self.store.raw().await?;
+            let raw_header = raw.get(HEADER).cloned();
+            let mut header = self.header(&raw_header)?;
+            if let Some(existing_raw) = raw.get(&field) {
+                let existing: MigrationRecord = decode(existing_raw)?;
+                existing.validate()?;
+                if existing.payload_digest == digest {
+                    return Ok(SelectAndGrantOutcome::Granted(existing));
+                }
+                return Err(Error::Conflict);
+            }
+            if req
+                .expected_revision
+                .is_some_and(|expected| expected != header.revision)
+            {
+                return Err(Error::Conflict);
+            }
+            let Some(env_raw) = raw.get(&env_field) else {
+                return Err(Error::NotFound);
+            };
+            let mut stored_env: StoredEnvironment = decode(env_raw)?;
+            stored_env.validate()?;
+
+            // Reject duplicate non-terminal migration for the same environment.
+            for (k, v) in &raw {
+                if k.starts_with(MIGRATION_PREFIX) {
+                    let other: MigrationRecord = decode(v)?;
+                    if other.environment_id == req.environment_id && !other.stage.is_terminal() {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
+
+            let (source_identity, source_detached, source_node_check, checkpoint_digest, retired_proof) =
+                if let Some(detached) = &stored_env.detached_storage {
+                    if stored_env
+                        .result
+                        .as_ref()
+                        .is_none_or(|r| r.state != EnvironmentState::Paused)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    (
+                        NodeWorkloadIdentity {
+                            tenant_id: stored_env.spec.tenant_id.clone(),
+                            environment_id: stored_env.spec.id.clone(),
+                            node_id: detached.source_identity.node_id.clone(),
+                            node_uid: detached.source_identity.node_uid.clone(),
+                            node_session: detached.source_identity.node_session.clone(),
+                            assignment_id: detached.source_identity.assignment_id.clone(),
+                            runtime_id: detached.source_identity.runtime_id.clone(),
+                            generation: detached.source_identity.generation,
+                        },
+                        true,
+                        None,
+                        Some(detached.pin.clone()),
+                        Some(format!("detached:{}", detached.manifest)),
+                    )
+                } else {
+                    let src_key = format!("node:{}", stored_env.assignment.node_id);
+                    let Some(src_raw) = raw.get(&src_key) else {
+                        return Err(Error::NotFound);
+                    };
+                    let src_node: StoredNode = decode(src_raw)?;
+                    let Some(src_sess) = src_node.session.as_ref() else {
+                        return Err(Error::Conflict);
+                    };
+                    let src_runtime_id = stored_env
+                        .result
+                        .as_ref()
+                        .map(|r| r.runtime.id.clone())
+                        .unwrap_or_else(|| {
+                            adx_core::runtime_id(
+                                &stored_env.spec.id,
+                                stored_env.assignment.generation,
+                            )
+                        });
+                    (
+                        NodeWorkloadIdentity {
+                            tenant_id: stored_env.spec.tenant_id.clone(),
+                            environment_id: stored_env.spec.id.clone(),
+                            node_id: stored_env.assignment.node_id.clone(),
+                            node_uid: src_node.node.labels.get(NODE_HOST_UUID_LABEL).cloned(),
+                            node_session: src_sess.id.clone(),
+                            assignment_id: format!(
+                                "{}:{}:{}",
+                                stored_env.spec.id,
+                                stored_env.assignment.node_id,
+                                stored_env.assignment.generation
+                            ),
+                            runtime_id: src_runtime_id,
+                            generation: stored_env.assignment.generation,
+                        },
+                        false,
+                        Some((src_key, src_raw.clone())),
+                        None,
+                        None,
+                    )
+                };
+
+            let exec_res = ElasticityResources::from_demand(stored_env.logical_demand_resources());
+            let peak_res = req.restore_peak.normalized();
+            let needed = exec_res.checked_add(peak_res)?;
+
+            let target_pool = if !req.pool_id.is_empty() {
+                req.pool_id.as_str()
+            } else {
+                stored_env
+                    .detached_storage
+                    .as_ref()
+                    .and_then(|d| d.pool_id.as_deref())
+                    .unwrap_or("")
+            };
+
+            let (selected, node_checks, scanned_hwm) = select_best_ready_node(
+                &raw,
+                &stored_env,
+                target_pool,
+                &req.preferred_nodes,
+                &req.excluded_nodes,
+                needed,
+                default_headroom_bps,
+                None,
+            )?;
+
+            let Some(target) = selected else {
+                // No READY node currently fits `exec + restore_peak`:
+                // atomically persist/keep alive `ResumeIntent` so Q (`kind="wake"`) and
+                // `A_parked_active` remain tracked, then return NoCapacity (HTTP 409).
+                let is_paused = stored_env
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| r.state == EnvironmentState::Paused);
+                if is_paused {
+                    match &mut stored_env.resume {
+                        Some(intent) => {
+                            intent.local_rejected = false;
+                            intent.retry_after_unix_seconds = 0;
+                        }
+                        None => {
+                            stored_env.resume = Some(ResumeIntent {
+                                run_timeout_seconds: None,
+                                operation_id: format!("wake-{op_id}"),
+                                local_rejected: false,
+                                rejected_nodes: BTreeSet::new(),
+                                retry_after_unix_seconds: 0,
+                            });
+                        }
+                    }
+                    stored_env.validate()?;
+                    let checks = vec![(HEADER.into(), raw_header.clone())];
+                    let applied = Box::pin(self.store.object_cas_checked(
+                        &header,
+                        Some((&env_field, Some(env_raw.as_str()), encode(&stored_env)?)),
+                        None,
+                        &checks,
+                    ))
+                    .await?;
+                    if applied {
+                        return Ok(SelectAndGrantOutcome::NoCapacity {
+                            durable_revision: header.revision.saturating_add(1),
+                            environment: stored_env,
+                        });
+                    }
+                    continue;
+                }
+                return Ok(SelectAndGrantOutcome::NoCapacity {
+                    durable_revision: header.revision,
+                    environment: stored_env,
+                });
+            };
+
+            let global_hwm = header
+                .generation
+                .max(self.generations.load(Ordering::Acquire))
+                .max(scanned_hwm)
+                .max(source_identity.generation);
+            let target_generation = global_hwm.checked_add(1).ok_or(Error::Conflict)?;
+            let prev_permit: u64 = raw
+                .get(PERMIT_COUNTER_FIELD)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let permit = prev_permit.checked_add(1).ok_or(Error::Conflict)?;
+            let target_runtime_id = adx_core::runtime_id(&stored_env.spec.id, target_generation);
+
+            let grant = MigrationGrantV2 {
+                schema_version: MIGRATION_GRANT_SCHEMA_VERSION,
+                grant_id: format!("grant-{op_id}-a{}", req.attempt),
+                op_id: op_id.to_owned(),
+                attempt: req.attempt,
+                permit,
+                coordinator_epoch: self.epoch,
+                source_identity: source_identity.clone(),
+                target_identity: NodeWorkloadIdentity {
+                    tenant_id: stored_env.spec.tenant_id.clone(),
+                    environment_id: stored_env.spec.id.clone(),
+                    node_id: target.node_id.clone(),
+                    node_uid: target.node.node.labels.get(NODE_HOST_UUID_LABEL).cloned(),
+                    node_session: target.session_id.clone(),
+                    assignment_id: format!(
+                        "{}:{}:{}",
+                        stored_env.spec.id, target.node_id, target_generation
+                    ),
+                    runtime_id: target_runtime_id,
+                    generation: target_generation,
+                },
+                target_generation,
+                exec_reservation: exec_res,
+                restore_peak_reservation: peak_res,
+                reservation_id: format!("res-{op_id}-a{}", req.attempt),
+                checkpoint_digest,
+                source_retired_proof: retired_proof,
+                expires_at_unix_seconds: now_unix_seconds.saturating_add(req.ttl_seconds),
+                source_revoked: source_detached,
+                target_revoked: false,
+            };
+
+            header.generation = header.generation.max(target_generation);
+            header.advance()?;
+            let record = MigrationRecord {
+                schema_version: CONTROL_RECORD_SCHEMA_VERSION,
+                op_id: op_id.to_owned(),
+                drain_op_id: req.drain_op_id.clone(),
+                environment_id: stored_env.spec.id.clone(),
+                tenant_id: stored_env.spec.tenant_id.clone(),
+                pool_id: if req.pool_id.is_empty() {
+                    node_pool_id(&target.node)
+                } else {
+                    req.pool_id.clone()
+                },
+                runtime_class: stored_env.spec.runtime_class.clone(),
+                attempt: req.attempt,
+                bridge_parking: req.bridge_parking,
+                stage: if source_detached {
+                    MigrationStage::SourceRetired
+                } else {
+                    MigrationStage::Reserved
+                },
+                grant,
+                target_peak_held: !peak_res.is_zero(),
+                target_exec_held: true,
+                updated_at_unix_seconds: now_unix_seconds,
+                durable_revision: header.revision,
+                payload_digest: digest.clone(),
+            };
+
+            let mut checks: BTreeMap<String, String> = BTreeMap::new();
+            checks.insert(HEADER.into(), raw_header.unwrap_or_default());
+            checks.insert(field.clone(), String::new());
+            checks.insert(env_field.clone(), env_raw.clone());
+            if let Some((src_k, src_v)) = source_node_check {
+                checks.insert(src_k, src_v);
+            }
+            checks.insert(format!("node:{}", target.node_id), target.node_raw);
+            checks.insert(tombstone_field(&target.node_id), String::new());
+            checks.insert(
+                PERMIT_COUNTER_FIELD.into(),
+                raw.get(PERMIT_COUNTER_FIELD).cloned().unwrap_or_default(),
+            );
+            if let Some(entries) = node_checks.get(&target.node_id) {
+                for (k, v) in entries {
+                    checks.insert(k.clone(), v.clone());
+                }
+            }
+
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(
+                r#"
+                if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
+                for k,expected in pairs(cjson.decode(ARGV[2])) do
+                    if (redis.call('HGET',KEYS[1],k) or '') ~= expected then return 0 end
+                end
+                redis.call('HSET',KEYS[1],'header',ARGV[3],ARGV[4],ARGV[5],ARGV[6],ARGV[7])
+                redis.call('HINCRBY',KEYS[1],ARGV[8],1)
+                if ARGV[9] ~= '' and ARGV[9] ~= ARGV[8] then redis.call('HINCRBY',KEYS[1],ARGV[9],1) end
+                return 1
+            "#,
+            )
+            .arg(1)
+            .arg(&self.store.key)
+            .arg(self.epoch.to_string())
+            .arg(encode(&checks)?)
+            .arg(encode(&header)?)
+            .arg(&field)
+            .arg(encode(&record)?)
+            .arg(PERMIT_COUNTER_FIELD)
+            .arg(permit.to_string())
+            .arg(occupancy_seq_field(&target.node_id))
+            .arg(if source_detached {
+                String::new()
+            } else {
+                occupancy_seq_field(&source_identity.node_id)
+            });
+
+            let write = self.store.publication_write(self.epoch, vec![]).await;
+            let applied = self.store.query::<u8>(cmd).await? == 1;
+            write.finish(applied, vec![]);
+            if applied {
+                self.generations
+                    .fetch_max(target_generation, Ordering::AcqRel);
+                return Ok(SelectAndGrantOutcome::Granted(record));
+            }
+        }
+        Err(Error::Unavailable(
+            "select-and-grant contention; retry".into(),
+        ))
+    }
+
+    /// Fault-tolerant target rebinding (`POST /v2/elasticity/migrations/{op_id}/rebind-target`).
+    /// Strictly requires `stage == Parked && grant.target_revoked == true`, matching
+    /// `expected_attempt` and `epoch`. Reselects a target READY node, increments
+    /// `attempt = expected_attempt + 1` and `target_generation = global_hwm + 1`,
+    /// and atomically reserves `exec + restore_peak` on the new target in one Lua CAS.
+    pub async fn rebind_migration_target(
+        &self,
+        op_id: &str,
+        req: &RebindMigrationTargetRequest,
+        now_unix_seconds: u64,
+    ) -> Result<MigrationRecord> {
+        validate_identifier(op_id, "op_id")?;
+        if req.expected_attempt == 0 {
+            return Err(Error::Conflict);
+        }
+        if req.epoch != 0 && req.epoch != self.epoch {
+            return Err(Error::Conflict);
+        }
+        if let Some(ttl) = req.ttl_seconds {
+            if ttl == 0 || ttl > 3600 {
+                return Err(Error::Invalid("ttl_seconds must be in 1..=3600".into()));
+            }
+        }
+        let field = migration_field(op_id);
+        let default_headroom_bps = self.emergency_headroom_bps();
+
+        for _ in 0..ATTEMPTS {
+            let raw = self.store.raw().await?;
+            let raw_header = raw.get(HEADER).cloned();
+            let mut header = self.header(&raw_header)?;
+            if req
+                .expected_revision
+                .is_some_and(|expected| expected != header.revision)
+            {
+                return Err(Error::Conflict);
+            }
+            let Some(existing_raw) = raw.get(&field) else {
+                return Err(Error::NotFound);
+            };
+            let mut record: MigrationRecord = decode(existing_raw)?;
+            record.validate()?;
+
+            // Strict fault-tolerance guard: ONLY Parked + target_revoked + exact expected_attempt.
+            if record.stage != MigrationStage::Parked
+                || !record.grant.target_revoked
+                || record.attempt != req.expected_attempt
+            {
+                return Err(Error::Conflict);
+            }
+
+            let env_field = format!("environment:{}", record.environment_id);
+            let Some(env_raw) = raw.get(&env_field) else {
+                return Err(Error::NotFound);
+            };
+            let stored_env: StoredEnvironment = decode(env_raw)?;
+            stored_env.validate()?;
+
+            let exec_res = record.grant.exec_reservation;
+            let peak_res = req
+                .restore_peak
+                .map(ElasticityResources::normalized)
+                .unwrap_or(record.grant.restore_peak_reservation);
+            let needed = exec_res.checked_add(peak_res)?;
+            let target_pool = if req.pool_id.is_empty() {
+                record.pool_id.as_str()
+            } else {
+                req.pool_id.as_str()
+            };
+
+            let (selected, node_checks, scanned_hwm) = select_best_ready_node(
+                &raw,
+                &stored_env,
+                target_pool,
+                &req.preferred_nodes,
+                &req.excluded_nodes,
+                needed,
+                default_headroom_bps,
+                Some(op_id),
+            )?;
+            let Some(target) = selected else {
+                return Err(Error::NoCapacity);
+            };
+
+            let next_attempt = req.expected_attempt.checked_add(1).ok_or(Error::Conflict)?;
+            let global_hwm = header
+                .generation
+                .max(self.generations.load(Ordering::Acquire))
+                .max(scanned_hwm)
+                .max(record.grant.target_generation);
+            let target_generation = global_hwm.checked_add(1).ok_or(Error::Conflict)?;
+            let prev_permit: u64 = raw
+                .get(PERMIT_COUNTER_FIELD)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let permit = prev_permit.checked_add(1).ok_or(Error::Conflict)?;
+            let target_runtime_id =
+                adx_core::runtime_id(&record.environment_id, target_generation);
+            let ttl = req.ttl_seconds.unwrap_or(180);
+
+            record.attempt = next_attempt;
+            record.pool_id = if req.pool_id.is_empty() {
+                node_pool_id(&target.node)
+            } else {
+                req.pool_id.clone()
+            };
+            record.stage = MigrationStage::SourceRetired;
+            record.target_exec_held = true;
+            record.target_peak_held = !peak_res.is_zero();
+            record.grant.grant_id = format!("grant-{op_id}-a{next_attempt}");
+            record.grant.attempt = next_attempt;
+            record.grant.permit = permit;
+            record.grant.coordinator_epoch = self.epoch;
+            record.grant.target_identity = NodeWorkloadIdentity {
+                tenant_id: record.tenant_id.clone(),
+                environment_id: record.environment_id.clone(),
+                node_id: target.node_id.clone(),
+                node_uid: target.node.node.labels.get(NODE_HOST_UUID_LABEL).cloned(),
+                node_session: target.session_id.clone(),
+                assignment_id: format!(
+                    "{}:{}:{}",
+                    record.environment_id, target.node_id, target_generation
+                ),
+                runtime_id: target_runtime_id,
+                generation: target_generation,
+            };
+            record.grant.target_generation = target_generation;
+            record.grant.restore_peak_reservation = peak_res;
+            record.grant.reservation_id = format!("res-{op_id}-a{next_attempt}");
+            record.grant.target_revoked = false;
+            record.grant.source_revoked = true;
+            record.grant.expires_at_unix_seconds = now_unix_seconds.saturating_add(ttl);
+            record.updated_at_unix_seconds = now_unix_seconds;
+
+            header.generation = header.generation.max(target_generation);
+            header.advance()?;
+            record.durable_revision = header.revision;
+
+            let mut checks: BTreeMap<String, String> = BTreeMap::new();
+            checks.insert(HEADER.into(), raw_header.unwrap_or_default());
+            checks.insert(field.clone(), existing_raw.clone());
+            checks.insert(env_field.clone(), env_raw.clone());
+            checks.insert(format!("node:{}", target.node_id), target.node_raw);
+            checks.insert(tombstone_field(&target.node_id), String::new());
+            checks.insert(
+                PERMIT_COUNTER_FIELD.into(),
+                raw.get(PERMIT_COUNTER_FIELD).cloned().unwrap_or_default(),
+            );
+            if let Some(entries) = node_checks.get(&target.node_id) {
+                for (k, v) in entries {
+                    checks.insert(k.clone(), v.clone());
+                }
+            }
+
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(
+                r#"
+                if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
+                for k,expected in pairs(cjson.decode(ARGV[2])) do
+                    if (redis.call('HGET',KEYS[1],k) or '') ~= expected then return 0 end
+                end
+                redis.call('HSET',KEYS[1],'header',ARGV[3],ARGV[4],ARGV[5],ARGV[6],ARGV[7])
+                redis.call('HINCRBY',KEYS[1],ARGV[8],1)
+                return 1
+            "#,
+            )
+            .arg(1)
+            .arg(&self.store.key)
+            .arg(self.epoch.to_string())
+            .arg(encode(&checks)?)
+            .arg(encode(&header)?)
+            .arg(&field)
+            .arg(encode(&record)?)
+            .arg(PERMIT_COUNTER_FIELD)
+            .arg(permit.to_string())
+            .arg(occupancy_seq_field(&target.node_id));
+
+            let write = self.store.publication_write(self.epoch, vec![]).await;
+            let applied = self.store.query::<u8>(cmd).await? == 1;
+            write.finish(applied, vec![]);
+            if applied {
+                self.generations
+                    .fetch_max(target_generation, Ordering::AcqRel);
+                return Ok(record);
+            }
+        }
+        Err(Error::Unavailable(
+            "rebind-target contention; retry".into(),
+        ))
+    }
+
     /// Advance the strictly monotonic `(env, op_id, attempt)` migration state machine.
     /// Releases `target_peak_held` upon `RunningBound` / `Settled` / `Aborted` / target-rejected `Parked`,
     /// revokes source delivery identity upon `SourceRetired` / `RunningBound`, and bumps `occupancy_seq`.
@@ -762,6 +1722,18 @@ impl Session {
         req: &MigrationTransitionRequest,
         now_unix_seconds: u64,
     ) -> Result<MigrationRecord> {
+        Ok(self
+            .transition_migration_with_env(op_id, req, now_unix_seconds)
+            .await?
+            .0)
+    }
+
+    pub async fn transition_migration_with_env(
+        &self,
+        op_id: &str,
+        req: &MigrationTransitionRequest,
+        now_unix_seconds: u64,
+    ) -> Result<(MigrationRecord, Option<StoredEnvironment>)> {
         validate_identifier(op_id, "op_id")?;
         if req.epoch != 0 && req.epoch != self.epoch {
             return Err(Error::Conflict);
@@ -871,18 +1843,83 @@ impl Session {
             header.advance()?;
             record.durable_revision = header.revision;
 
+            // If settling a two-phase detached migration whose environment has not yet been
+            // rebound via `reserve_recovery`/`commit`, settle `environment:<id>` onto the
+            // target node in the same Lua CAS so `DetachedStorage` & `bridge_debt` clear cleanly.
+            let env_field = format!("environment:{}", record.environment_id);
+            let mut env_update: Option<(String, String, StoredEnvironment)> = None;
+            if req.next_stage == MigrationStage::Settled {
+                let target_node_field = format!("node:{}", record.grant.target_identity.node_id);
+                let [env_raw_opt, target_node_raw_opt] = self
+                    .store
+                    .fields([env_field.clone(), target_node_field])
+                    .await?;
+                if let (Some(env_raw), Some(target_node_raw)) =
+                    (env_raw_opt, target_node_raw_opt)
+                {
+                    let mut stored_env: StoredEnvironment = decode(&env_raw)?;
+                    if stored_env.detached_storage.is_some()
+                        && stored_env.assignment.generation < record.grant.target_generation
+                    {
+                        let target_node: StoredNode = decode(&target_node_raw)?;
+                        let next_assignment = Assignment {
+                            environment_id: stored_env.spec.id.clone(),
+                            node_id: record.grant.target_identity.node_id.clone(),
+                            shard_id: target_node.shard_id,
+                            generation: record.grant.target_generation,
+                            devices: vec![],
+                        };
+                        let next_record = EnvironmentRecord {
+                            observation: None,
+                            execution_artifacts: vec![],
+                            snapshot_source: stored_env
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.snapshot_source.clone()),
+                            failure: None,
+                            restart_attempts: 0,
+                            restart_pending: false,
+                            runtime: adx_core::Runtime {
+                                id: record.grant.target_identity.runtime_id.clone(),
+                                ip: Some("10.0.0.2".parse().expect("static valid ip")),
+                            },
+                            spec: stored_env.spec.clone(),
+                            assignment: next_assignment.clone(),
+                            state: EnvironmentState::Running,
+                            revision: 1,
+                            resources_held: true,
+                            checkpoint: None,
+                            last_operation: None,
+                        };
+                        stored_env.assignment = next_assignment;
+                        stored_env.detached_storage = None;
+                        stored_env.invalidated = false;
+                        stored_env.resume = None;
+                        stored_env.recovery = None;
+                        stored_env.result = Some(next_record);
+                        stored_env.validate()?;
+                        let encoded_env = encode(&stored_env)?;
+                        env_update = Some((env_raw, encoded_env, stored_env));
+                    }
+                }
+            }
+
             let mut cmd = redis::cmd("EVAL");
-            cmd.arg(
+            cmd.arg(membership::script(
                 r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
                 if redis.call('HGET',KEYS[1],'header') ~= ARGV[2] then return 0 end
                 if redis.call('HGET',KEYS[1],ARGV[4]) ~= ARGV[5] then return 0 end
+                if ARGV[9] ~= '' then
+                    if (redis.call('HGET',KEYS[1],ARGV[9]) or '') ~= ARGV[10] then return 0 end
+                    environment_put(ARGV[9],ARGV[11])
+                end
                 redis.call('HSET',KEYS[1],'header',ARGV[3],ARGV[4],ARGV[6])
                 redis.call('HINCRBY',KEYS[1],ARGV[7],1)
                 if ARGV[8] ~= ARGV[7] then redis.call('HINCRBY',KEYS[1],ARGV[8],1) end
                 return 1
             "#,
-            )
+            ))
             .arg(1)
             .arg(&self.store.key)
             .arg(self.epoch.to_string())
@@ -892,13 +1929,41 @@ impl Session {
             .arg(existing_str)
             .arg(encode(&record)?)
             .arg(occupancy_seq_field(&record.grant.source_identity.node_id))
-            .arg(occupancy_seq_field(&record.grant.target_identity.node_id));
+            .arg(occupancy_seq_field(&record.grant.target_identity.node_id))
+            .arg(if env_update.is_some() {
+                env_field.as_str()
+            } else {
+                ""
+            })
+            .arg(
+                env_update
+                    .as_ref()
+                    .map(|(old, _, _)| old.as_str())
+                    .unwrap_or(""),
+            )
+            .arg(
+                env_update
+                    .as_ref()
+                    .map(|(_, next, _)| next.as_str())
+                    .unwrap_or(""),
+            );
 
-            let write = self.store.publication_write(self.epoch, vec![]).await;
+            let (pub_fields, pub_values, settled_env) = match env_update {
+                Some((_, _, settled)) => (
+                    vec![env_field.clone()],
+                    vec![PublicationValue::Environment(
+                        record.environment_id.clone(),
+                        Some(Arc::new(settled.clone())),
+                    )],
+                    Some(settled),
+                ),
+                None => (vec![], vec![], None),
+            };
+            let write = self.store.publication_write(self.epoch, pub_fields).await;
             let applied = self.store.query::<u8>(cmd).await? == 1;
-            write.finish(applied, vec![]);
+            write.finish(applied, pub_values);
             if applied {
-                return Ok(record);
+                return Ok((record, settled_env));
             }
         }
         Err(Error::Unavailable(
@@ -1084,6 +2149,7 @@ impl Session {
                 detached_at_unix_seconds: Some(now_unix_seconds),
                 drain_op_id: drain_op_id.map(str::to_owned),
                 active_obligation,
+                park_reason: Some(ParkReason::DrainDetach),
             };
             stored.invalidated = true;
             stored.detached_storage = Some(detached);

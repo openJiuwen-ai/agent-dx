@@ -248,12 +248,19 @@ impl Coordinator {
                 .node_shards
                 .insert(id.clone(), registration.shard_id);
             coordinator.shards[registration.shard_id].register(node.clone())?;
+            if let Some(bps) = registration.emergency_headroom_bps {
+                coordinator.shards[registration.shard_id].set_node_emergency_headroom_bps(id, bps);
+            }
             Arc::make_mut(&mut coordinator.snapshot).update_node(node);
         }
         for (id, environment) in &saved.environments {
-            if environment.resources_held() {
+            if environment.resources_held() && environment.effective_physical_owner().is_some() {
                 let shard = environment.assignment.shard_id;
-                coordinator.shards[shard].restore(&environment.spec, &environment.assignment)?;
+                coordinator.shards[shard].restore_with_resources(
+                    &environment.spec,
+                    &environment.assignment,
+                    environment.booked_resources(),
+                )?;
                 coordinator
                     .requests
                     .insert(id.clone(), (shard, environment.spec.clone()));
@@ -883,11 +890,45 @@ impl Coordinator {
         self.wake_pending(None);
         Ok(())
     }
+    pub fn set_default_emergency_headroom_bps(&mut self, bps: u32) {
+        for shard in &mut self.shards {
+            shard.set_default_emergency_headroom_bps(bps);
+        }
+        for id in self.node_shards.keys() {
+            self.journal.record(id);
+        }
+        self.wake_pending(None);
+    }
+
+    pub fn update_environment_memory(
+        &mut self,
+        assignment: &Assignment,
+        new_resources: adx_core::Resources,
+        allow_headroom: bool,
+    ) -> Result<()> {
+        self.shards
+            .get_mut(assignment.shard_id)
+            .ok_or(Error::NotFound)?
+            .replace_resources(assignment, new_resources, allow_headroom)?;
+        self.journal.record(&assignment.node_id);
+        self.wake_pending(None);
+        Ok(())
+    }
+
     /// Apply a committed same-node resume to the incremental scheduling view.
     pub fn restore_assignment(
         &mut self,
         spec: &EnvironmentSpec,
         assignment: &Assignment,
+    ) -> Result<()> {
+        self.restore_assignment_with_resources(spec, assignment, spec.admission_resources())
+    }
+
+    pub fn restore_assignment_with_resources(
+        &mut self,
+        spec: &EnvironmentSpec,
+        assignment: &Assignment,
+        booked_resources: adx_core::Resources,
     ) -> Result<()> {
         if self.requests.contains_key(&spec.id)
             || self.node_shards.get(&assignment.node_id) != Some(&assignment.shard_id)
@@ -897,7 +938,7 @@ impl Coordinator {
         self.shards
             .get_mut(assignment.shard_id)
             .ok_or(Error::NotFound)?
-            .restore(spec, assignment)?;
+            .restore_with_resources(spec, assignment, booked_resources)?;
         self.requests
             .insert(spec.id.clone(), (assignment.shard_id, spec.clone()));
         Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {

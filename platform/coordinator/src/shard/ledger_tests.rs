@@ -95,6 +95,8 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
                 retirement: None,
                 last_incident_id: None,
                 upgrade_pause: None,
+                emergency_headroom_bps: None,
+                memory_pressure_blocked: false,
                 process_maintenance: None,
             },
         );
@@ -119,6 +121,7 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
                     recovery: None,
                     invalidated: false,
                     detached_storage: None,
+                    memory: None,
                 },
             );
         }

@@ -130,9 +130,25 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
         // waking scheduling or acknowledging any item in this batch. Retain
         // each environment's publication guard through that boundary even if
         // the original RPC was cancelled after enqueueing.
+        let freed_node = completed.iter().find_map(|(_, _, result)| {
+            result
+                .as_ref()
+                .ok()
+                .filter(|rec| !rec.resources_held)
+                .map(|rec| rec.assignment.node_id.clone())
+        });
         drop(state);
         drop(retired);
-        if completed.iter().any(|(_, _, result)| result.is_ok()) {
+        if let Some(node_id) = freed_node {
+            owner.publish_elasticity_event(
+                crate::elasticity::ElasticityEventType::CapacityFreed,
+                None,
+                None,
+                None,
+                "",
+                node_id,
+            );
+        } else if completed.iter().any(|(_, _, result)| result.is_ok()) {
             owner.changed.notify_waiters();
         }
         for (_publication, reply, result) in completed {

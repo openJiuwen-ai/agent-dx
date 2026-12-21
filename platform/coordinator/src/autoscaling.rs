@@ -3,8 +3,12 @@ use crate::rpc::CoordinatorRpc;
 use adx_core::{Error, Result as DomainResult};
 use adx_protocol::control::{self as pb, coordinator_service_server::CoordinatorService};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::Incoming, Method, Request, Response, StatusCode};
+use futures_util::StreamExt;
+use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
+use hyper::{
+    body::{Frame, Incoming},
+    Method, Request, Response, StatusCode,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -13,6 +17,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status};
 
 #[derive(Debug)]
@@ -216,9 +221,25 @@ fn queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
     json!({"count": instances.len(), "instanceInfos": instances})
 }
 
-fn response(result: Result<Value, Status>) -> Response<Full<Bytes>> {
-    let (status, body) = match result {
-        Ok(value) => (StatusCode::OK, value),
+type HttpBody = BoxBody<Bytes, Infallible>;
+
+fn json_response(status: StatusCode, body: Value) -> Response<HttpBody> {
+    let mut response = Response::new(Full::new(Bytes::from(body.to_string())).boxed());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn response(result: Result<Value, Status>) -> Response<HttpBody> {
+    match result {
+        Ok(value) => json_response(StatusCode::OK, value),
         Err(error) => {
             let status = match error.code() {
                 Code::InvalidArgument => StatusCode::BAD_REQUEST,
@@ -231,21 +252,29 @@ fn response(result: Result<Value, Status>) -> Response<Full<Bytes>> {
                 Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (
+            json_response(
                 status,
                 json!({"error": {"code": format!("{:?}", error.code()), "message": error.message()}}),
             )
         }
-    };
-    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
-    *response.status_mut() = status;
+    }
+}
+
+fn sse_response(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Response<HttpBody> {
+    let stream = ReceiverStream::new(rx).map(|chunk| Ok::<_, Infallible>(Frame::data(chunk)));
+    let mut response = Response::new(BodyExt::boxed(StreamBody::new(stream)));
+    *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
+        hyper::header::HeaderValue::from_static("text/event-stream"),
     );
     response.headers_mut().insert(
         hyper::header::CACHE_CONTROL,
-        hyper::header::HeaderValue::from_static("no-store"),
+        hyper::header::HeaderValue::from_static("no-cache"),
+    );
+    response.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("keep-alive"),
     );
     response
 }
@@ -311,6 +340,11 @@ pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::i
                                 "upgrade body exceeds limit or cannot be read",
                             )),
                         }
+                    } else if request.method() == Method::GET
+                        && request.uri().path().trim_end_matches('/') == "/v2/elasticity/events"
+                    {
+                        let rx = coordinator.subscribe_elasticity_events();
+                        return Ok::<_, Infallible>(sse_response(rx));
                     } else if request.uri().path().starts_with("/v2/elasticity/") {
                         let (parts, body) = request.into_parts();
                         let mut query = HashMap::new();
@@ -324,34 +358,54 @@ pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::i
                             }
                         }
                         if duplicate_query {
-                            Err(Status::invalid_argument("duplicate query parameter"))
-                        } else {
-                            match Limited::new(body, 262_144).collect().await {
-                                Ok(body) => {
-                                    let raw = body.to_bytes();
-                                    let parsed = if raw.is_empty() {
-                                        Ok(Value::Null)
-                                    } else {
-                                        serde_json::from_slice::<Value>(&raw)
-                                    };
-                                    match parsed {
-                                        Ok(value) => coordinator
-                                            .elasticity_http(
-                                                &parts.method,
-                                                parts.uri.path(),
-                                                &query,
-                                                value,
-                                            )
-                                            .await
-                                            .map_err(adx_protocol::status),
-                                        Err(_) => Err(Status::invalid_argument(
-                                            "JSON elasticity request required",
-                                        )),
+                            return Ok::<_, Infallible>(response(Err(Status::invalid_argument(
+                                "duplicate query parameter",
+                            ))));
+                        }
+                        match Limited::new(body, 262_144).collect().await {
+                            Ok(body) => {
+                                let raw = body.to_bytes();
+                                let parsed = if raw.is_empty() {
+                                    Ok(Value::Null)
+                                } else {
+                                    serde_json::from_slice::<Value>(&raw)
+                                };
+                                match parsed {
+                                    Ok(value) => match coordinator
+                                        .elasticity_http(
+                                            &parts.method,
+                                            parts.uri.path(),
+                                            &query,
+                                            value,
+                                        )
+                                        .await
+                                    {
+                                        Ok((status, payload)) => {
+                                            return Ok::<_, Infallible>(json_response(
+                                                status, payload,
+                                            ));
+                                        }
+                                        Err(error) => {
+                                            return Ok::<_, Infallible>(response(Err(
+                                                adx_protocol::status(error),
+                                            )));
+                                        }
+                                    },
+                                    Err(_) => {
+                                        return Ok::<_, Infallible>(response(Err(
+                                            Status::invalid_argument(
+                                                "JSON elasticity request required",
+                                            ),
+                                        )));
                                     }
                                 }
-                                Err(_) => Err(Status::invalid_argument(
-                                    "elasticity body exceeds limit or cannot be read",
-                                )),
+                            }
+                            Err(_) => {
+                                return Ok::<_, Infallible>(response(Err(
+                                    Status::invalid_argument(
+                                        "elasticity body exceeds limit or cannot be read",
+                                    ),
+                                )));
                             }
                         }
                     } else {

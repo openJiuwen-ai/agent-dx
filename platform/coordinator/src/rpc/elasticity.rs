@@ -8,15 +8,20 @@
 use super::*;
 use crate::elasticity::{
     CancelDrainRequest, CancelDrainResponse, DetachPausedRequest, DetachPausedResponse, DrainLease,
-    ElasticityNodeAdmission, ElasticityNodeView, ElasticityResources, ElasticitySnapshot,
-    IssueMigrationGrantRequest, LogicalActive, LogicalOwner, MigrationGrantV2, MigrationRecord,
-    MigrationStage, MigrationTransitionRequest, NodeHoldView, PendingRequestView,
-    PoolElasticitySnapshot, PutDrainRequest, PutGapHintRequest, RetireNodeReceipt,
-    RetireNodeRequest, VerifyMigrationGrantRequest, ELASTICITY_SCHEMA_VERSION,
+    ElasticityEventType, ElasticityNodeAdmission, ElasticityNodeView, ElasticityResources,
+    ElasticitySnapshot, IssueMigrationGrantRequest, LogicalActive, LogicalOwner, MemoryAction,
+    MemoryConfirmRequest, MemoryConfirmResponse, MemoryReportRequest, MemoryReportResponse,
+    MigrationGrantEnvelope, MigrationGrantV2, MigrationRecord, MigrationStage,
+    MigrationTransitionRequest, NodeHoldView, ParkReason, ParkUnboundRequest, ParkUnboundResponse,
+    PendingRequestView, PoolElasticitySnapshot, PutDrainRequest, PutGapHintRequest,
+    RebindMigrationTargetRequest, RetireNodeReceipt, RetireNodeRequest,
+    SelectAndGrantNoCapacityResponse, SelectAndGrantRequest, VerifyMigrationGrantRequest,
+    ELASTICITY_SCHEMA_VERSION,
 };
-use crate::storage::{DetachOutcome, ElasticityControlState};
+use crate::storage::{DetachOutcome, ElasticityControlState, SelectAndGrantOutcome};
 use adx_core::scheduling::NODE_HOST_UUID_LABEL;
-use hyper::Method;
+use bytes::Bytes;
+use hyper::{Method, StatusCode};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,6 +95,7 @@ struct FrozenSnapshotInputs {
     environments: BTreeMap<String, Arc<StoredEnvironment>>,
     pending: Vec<crate::PendingRequest>,
     control: ElasticityControlState,
+    default_emergency_headroom_bps: u32,
 }
 
 impl CoordinatorRpc {
@@ -148,6 +154,7 @@ impl CoordinatorRpc {
                 environments,
                 pending,
                 control,
+                default_emergency_headroom_bps: state.session.emergency_headroom_bps(),
             }
         };
         // State lock is dropped here; all aggregation runs completely off-lock.
@@ -162,16 +169,25 @@ impl CoordinatorRpc {
             state.session.clone()
         };
         let (lease, updated_node) = session.put_drain_lease(op_id, &req, now).await?;
+        let mut live_seq = None;
         if let Some(node) = updated_node {
             let mut state = self.0.state.lock().await;
             if !state.needs_recovery && state.session.epoch() == session.epoch() {
                 state.scheduler.register(node.node.clone())?;
                 state.nodes.insert(node.node.id.clone(), node.clone());
                 state.live_seq = state.live_seq.saturating_add(1);
+                live_seq = Some(state.live_seq);
                 state.observe_metric_node(&node.node.id);
             }
         }
-        self.0.changed.notify_waiters();
+        self.0.publish_elasticity_event(
+            ElasticityEventType::DrainUpdated,
+            Some(lease.durable_revision),
+            None,
+            live_seq,
+            lease.pool_id.clone(),
+            lease.node_id.clone(),
+        );
         Ok(lease)
     }
 
@@ -196,7 +212,14 @@ impl CoordinatorRpc {
             state.session.clone()
         };
         let response = session.cancel_drain_lease(op_id, &req, now).await?;
-        self.0.changed.notify_waiters();
+        self.0.publish_elasticity_event(
+            ElasticityEventType::DrainUpdated,
+            Some(response.lease.durable_revision),
+            None,
+            None,
+            response.lease.pool_id.clone(),
+            response.lease.node_id.clone(),
+        );
         Ok(response)
     }
 
@@ -207,7 +230,16 @@ impl CoordinatorRpc {
             state.healthy()?;
             state.session.clone()
         };
-        session.put_gap_hint(&req, now).await
+        let hint = session.put_gap_hint(&req, now).await?;
+        self.0.publish_elasticity_event(
+            ElasticityEventType::GapHintUpdated,
+            None,
+            None,
+            None,
+            hint.pool_id.clone(),
+            "",
+        );
+        Ok(hint)
     }
 
     pub async fn issue_migration_grant_v2(
@@ -222,7 +254,136 @@ impl CoordinatorRpc {
             state.session.clone()
         };
         let record = session.issue_migration_grant_v2(op_id, &req, now).await?;
-        self.0.changed.notify_waiters();
+        self.0.publish_elasticity_event(
+            ElasticityEventType::StateChanged,
+            Some(record.durable_revision),
+            None,
+            None,
+            record.pool_id.clone(),
+            record.grant.target_identity.node_id.clone(),
+        );
+        Ok(record)
+    }
+
+    /// Two-phase unbind (`POST /v2/elasticity/environments/{env_id}/park-unbound`):
+    /// Unbinds a paused shared-checkpoint environment on a normal READY (or paused) node,
+    /// zeroes physical occupancy on the source node, and immediately notifies the scheduler/SSE.
+    pub async fn park_environment_unbound(
+        &self,
+        env_id: &str,
+        req: ParkUnboundRequest,
+    ) -> Result<ParkUnboundResponse> {
+        let now = recovery::now()?;
+        let _publication = self.create_guard(format!("publication:{env_id}")).await;
+        let (session, epoch) = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            (state.session.clone(), state.session.epoch())
+        };
+        let outcome = session.park_environment_unbound(env_id, &req, now).await?;
+        let pool_id = outcome
+            .environment
+            .detached_storage
+            .as_ref()
+            .and_then(|d| d.pool_id.clone())
+            .unwrap_or_else(|| req.pool_id.clone());
+        let mut live_seq = None;
+        {
+            let mut state = self.0.state.lock().await;
+            if !state.needs_recovery && state.session.epoch() == epoch {
+                let _ = state.scheduler.retire_claim(env_id);
+                state.remember_environment(outcome.environment);
+                state.live_seq = state.live_seq.saturating_add(1);
+                live_seq = Some(state.live_seq);
+            }
+        }
+        self.0.publish_elasticity_event(
+            ElasticityEventType::CapacityFreed,
+            Some(outcome.response.durable_revision),
+            None,
+            live_seq,
+            pool_id,
+            req.source_node_id,
+        );
+        Ok(outcome.response)
+    }
+
+    /// Dynamic wake target selection + atomic `MigrationGrantV2` issuance.
+    pub async fn select_and_grant_migration(
+        &self,
+        op_id: &str,
+        req: SelectAndGrantRequest,
+    ) -> Result<SelectAndGrantOutcome> {
+        let now = recovery::now()?;
+        let _publication = self
+            .create_guard(format!("publication:{}", req.environment_id))
+            .await;
+        let (session, epoch) = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            (state.session.clone(), state.session.epoch())
+        };
+        let outcome = session
+            .select_and_issue_migration_grant_v2(op_id, &req, now)
+            .await?;
+        match &outcome {
+            SelectAndGrantOutcome::Granted(record) => {
+                self.0.publish_elasticity_event(
+                    ElasticityEventType::StateChanged,
+                    Some(record.durable_revision),
+                    None,
+                    None,
+                    record.pool_id.clone(),
+                    record.grant.target_identity.node_id.clone(),
+                );
+            }
+            SelectAndGrantOutcome::NoCapacity {
+                durable_revision,
+                environment,
+            } => {
+                let mut queue_seq = None;
+                {
+                    let mut state = self.0.state.lock().await;
+                    if !state.needs_recovery && state.session.epoch() == epoch {
+                        state.remember_environment(environment.clone());
+                        state.queue_seq = state.queue_seq.saturating_add(1);
+                        queue_seq = Some(state.queue_seq);
+                    }
+                }
+                self.0.publish_elasticity_event(
+                    ElasticityEventType::StateChanged,
+                    Some(*durable_revision),
+                    queue_seq,
+                    None,
+                    req.pool_id.clone(),
+                    "",
+                );
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Fault-tolerant rebind of a `Parked + target_revoked` migration to a new READY target.
+    pub async fn rebind_migration_target(
+        &self,
+        op_id: &str,
+        req: RebindMigrationTargetRequest,
+    ) -> Result<MigrationRecord> {
+        let now = recovery::now()?;
+        let session = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            state.session.clone()
+        };
+        let record = session.rebind_migration_target(op_id, &req, now).await?;
+        self.0.publish_elasticity_event(
+            ElasticityEventType::StateChanged,
+            Some(record.durable_revision),
+            None,
+            None,
+            record.pool_id.clone(),
+            record.grant.target_identity.node_id.clone(),
+        );
         Ok(record)
     }
 
@@ -232,14 +393,219 @@ impl CoordinatorRpc {
         req: MigrationTransitionRequest,
     ) -> Result<MigrationRecord> {
         let now = recovery::now()?;
-        let session = {
+        let (session, epoch) = {
             let state = self.0.recovered_state().await?;
             state.healthy()?;
-            state.session.clone()
+            (state.session.clone(), state.session.epoch())
         };
-        let record = session.transition_migration(op_id, &req, now).await?;
-        self.0.changed.notify_waiters();
+        let (record, settled_env) = session
+            .transition_migration_with_env(op_id, &req, now)
+            .await?;
+        let mut live_seq = None;
+        if let Some(env) = settled_env {
+            let mut state = self.0.state.lock().await;
+            if !state.needs_recovery && state.session.epoch() == epoch {
+                let _ = state.scheduler.retire_claim(&env.spec.id);
+                let _ = state.scheduler.restore_assignment_with_resources(
+                    &env.spec,
+                    &env.assignment,
+                    env.booked_resources(),
+                );
+                state.remember_environment(env);
+                state.live_seq = state.live_seq.saturating_add(1);
+                live_seq = Some(state.live_seq);
+            }
+        }
+        let event_type = if matches!(
+            record.stage,
+            MigrationStage::Parked
+                | MigrationStage::RunningBound
+                | MigrationStage::Settled
+                | MigrationStage::Aborted
+        ) {
+            ElasticityEventType::CapacityFreed
+        } else {
+            ElasticityEventType::StateChanged
+        };
+        self.0.publish_elasticity_event(
+            event_type,
+            Some(record.durable_revision),
+            None,
+            live_seq,
+            record.pool_id.clone(),
+            record.grant.target_identity.node_id.clone(),
+        );
         Ok(record)
+    }
+
+    /// Report cgroup working-set memory observation and evaluate grow/shrink/pressure action.
+    pub async fn report_environment_memory(
+        &self,
+        env_id: &str,
+        req: MemoryReportRequest,
+    ) -> Result<MemoryReportResponse> {
+        let _publication = self.create_guard(format!("publication:{env_id}")).await;
+        let (session, epoch) = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            (state.session.clone(), state.session.epoch())
+        };
+        let policy = *self
+            .0
+            .memory_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcome = session
+            .report_environment_memory(env_id, &req, policy)
+            .await?;
+        let pool_id = node_pool_id(&outcome.node);
+        let mut live_seq = None;
+        {
+            let mut state = self.0.state.lock().await;
+            if !state.needs_recovery && state.session.epoch() == epoch {
+                if outcome.booked_changed {
+                    let _ = state.scheduler.update_environment_memory(
+                        &outcome.environment.assignment,
+                        outcome.environment.booked_resources(),
+                        true,
+                    );
+                }
+                if outcome.node_pressure_changed {
+                    let mut sched_node = outcome.node.node.clone();
+                    sched_node.available &= !outcome.node.scheduling_paused
+                        && !outcome.node.memory_pressure_blocked
+                        && outcome.node.process_maintenance.is_none();
+                    let _ = state.scheduler.register(sched_node);
+                    state
+                        .nodes
+                        .insert(outcome.node.node.id.clone(), outcome.node.clone());
+                    state.observe_metric_node(&outcome.node.node.id);
+                }
+                state.remember_environment(outcome.environment);
+                state.live_seq = state.live_seq.saturating_add(1);
+                live_seq = Some(state.live_seq);
+            }
+        }
+        if outcome.booked_changed
+            || outcome.node_pressure_changed
+            || outcome.response.action != MemoryAction::None
+        {
+            self.0.publish_elasticity_event(
+                ElasticityEventType::StateChanged,
+                Some(outcome.response.durable_revision),
+                None,
+                live_seq,
+                pool_id,
+                req.node_id,
+            );
+        }
+        Ok(outcome.response)
+    }
+
+    /// Confirm physical cgroup memory limit readback; settles pending grow or releases shrink slot.
+    pub async fn confirm_environment_memory(
+        &self,
+        env_id: &str,
+        req: MemoryConfirmRequest,
+    ) -> Result<MemoryConfirmResponse> {
+        let _publication = self.create_guard(format!("publication:{env_id}")).await;
+        let (session, epoch) = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            (state.session.clone(), state.session.epoch())
+        };
+        let outcome = session.confirm_environment_memory(env_id, &req).await?;
+        let pool_id = node_pool_id(&outcome.node);
+        let mut live_seq = None;
+        {
+            let mut state = self.0.state.lock().await;
+            if !state.needs_recovery && state.session.epoch() == epoch {
+                let _ = state.scheduler.update_environment_memory(
+                    &outcome.environment.assignment,
+                    outcome.environment.booked_resources(),
+                    true,
+                );
+                if outcome.node_pressure_changed {
+                    let mut sched_node = outcome.node.node.clone();
+                    sched_node.available &= !outcome.node.scheduling_paused
+                        && !outcome.node.memory_pressure_blocked
+                        && outcome.node.process_maintenance.is_none();
+                    let _ = state.scheduler.register(sched_node);
+                    state
+                        .nodes
+                        .insert(outcome.node.node.id.clone(), outcome.node.clone());
+                    state.observe_metric_node(&outcome.node.node.id);
+                }
+                state.remember_environment(outcome.environment);
+                state.live_seq = state.live_seq.saturating_add(1);
+                live_seq = Some(state.live_seq);
+            }
+        }
+        let event_type = if outcome.freed_bytes > 0 {
+            ElasticityEventType::CapacityFreed
+        } else {
+            ElasticityEventType::StateChanged
+        };
+        self.0.publish_elasticity_event(
+            event_type,
+            Some(outcome.response.durable_revision),
+            None,
+            live_seq,
+            pool_id,
+            req.node_id,
+        );
+        Ok(outcome.response)
+    }
+
+    /// Subscribe to debounced (~20ms coalescing window) elasticity SSE events.
+    /// Uses a bounded non-blocking per-client channel and lock-free event state so
+    /// slow clients, backpressure, or disconnects can NEVER block the Coordinator `State` mutex.
+    pub(crate) fn subscribe_elasticity_events(&self) -> mpsc::Receiver<Bytes> {
+        let (tx, rx) = mpsc::channel::<Bytes>(64);
+        let inner = Arc::clone(&self.0);
+        let mut closing = inner.closing.subscribe();
+        tokio::spawn(async move {
+            // Flush initial SSE comment so HTTP 200 headers arrive immediately.
+            if tx.try_send(Bytes::from_static(b": connected\n\n")).is_err() {
+                return;
+            }
+            let mut last_seq = inner
+                .elasticity_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .event_seq;
+            loop {
+                let notified = inner.changed.notified();
+                tokio::select! {
+                    biased;
+                    changed = closing.changed() => {
+                        if changed.is_err() || *closing.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tx.closed() => break,
+                    _ = notified => {}
+                }
+                // Coalesce burst notifications over a ~20ms debounce window.
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                let event = inner.snapshot_elasticity_event(&mut last_seq);
+                if let Ok(payload) = serde_json::to_string(&event) {
+                    let frame = format!("event: elasticity\ndata: {payload}\n\n");
+                    match tx.try_send(Bytes::from(frame)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // Drop/coalesce under client backpressure without blocking.
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+            }
+        });
+        rx
     }
 
     pub async fn get_migration(&self, op_id: &str) -> Result<MigrationRecord> {
@@ -383,30 +749,56 @@ impl CoordinatorRpc {
         Ok(receipt)
     }
 
-    /// HTTP dispatcher for `/v2/elasticity/*` routes served on the management HTTP port.
+    /// HTTP dispatcher for `/v2/elasticity/*` JSON routes served on the management HTTP port.
     pub(crate) async fn elasticity_http(
         &self,
         method: &Method,
         path: &str,
         query: &HashMap<String, String>,
         body: Value,
-    ) -> Result<Value> {
+    ) -> Result<(StatusCode, Value)> {
         let trimmed = path.trim_end_matches('/');
         if method == Method::GET && trimmed == "/v2/elasticity/snapshot" {
             let cluster = query.get("cluster").map(String::as_str);
             let snapshot = self.elasticity_snapshot(cluster).await?;
-            return serde_json::to_value(snapshot)
-                .map_err(|_| Error::Invalid("elasticity snapshot serialization failed".into()));
+            return Ok((StatusCode::OK, to_json(snapshot)?));
         }
         if method == Method::POST && trimmed == "/v2/elasticity/gap-hint" {
             let req: PutGapHintRequest = parse_json(body)?;
             let hint = self.put_gap_hint(req).await?;
-            return to_json(hint);
+            return Ok((StatusCode::OK, to_json(hint)?));
         }
         if method == Method::POST && trimmed == "/v2/elasticity/migrations/verify-grant" {
             let req: VerifyMigrationGrantRequest = parse_json(body)?;
             let grant = self.verify_migration_grant_v2(req).await?;
-            return to_json(grant);
+            return Ok((StatusCode::OK, to_json(grant)?));
+        }
+        if let Some(rest) = trimmed.strip_prefix("/v2/elasticity/environments/") {
+            if let Some(env_id) = rest.strip_suffix("/park-unbound") {
+                if method == Method::POST && !env_id.contains('/') {
+                    let req: ParkUnboundRequest = parse_json(body)?;
+                    return Ok((
+                        StatusCode::OK,
+                        to_json(self.park_environment_unbound(env_id, req).await?)?,
+                    ));
+                }
+            } else if let Some(env_id) = rest.strip_suffix("/memory/confirm") {
+                if method == Method::POST && !env_id.contains('/') {
+                    let req: MemoryConfirmRequest = parse_json(body)?;
+                    return Ok((
+                        StatusCode::OK,
+                        to_json(self.confirm_environment_memory(env_id, req).await?)?,
+                    ));
+                }
+            } else if let Some(env_id) = rest.strip_suffix("/memory") {
+                if method == Method::POST && !env_id.contains('/') {
+                    let req: MemoryReportRequest = parse_json(body)?;
+                    return Ok((
+                        StatusCode::OK,
+                        to_json(self.report_environment_memory(env_id, req).await?)?,
+                    ));
+                }
+            }
         }
         if let Some(rest) = trimmed.strip_prefix("/v2/elasticity/drains/") {
             if let Some(op_id) = rest.strip_suffix("/cancel") {
@@ -420,16 +812,16 @@ impl CoordinatorRpc {
                     } else {
                         parse_json(body)?
                     };
-                    return to_json(self.cancel_drain_lease(op_id, req).await?);
+                    return Ok((StatusCode::OK, to_json(self.cancel_drain_lease(op_id, req).await?)?));
                 }
             } else if !rest.contains('/') {
                 match *method {
                     Method::PUT => {
                         let req: PutDrainRequest = parse_json(body)?;
-                        return to_json(self.put_drain_lease(rest, req).await?);
+                        return Ok((StatusCode::OK, to_json(self.put_drain_lease(rest, req).await?)?));
                     }
                     Method::GET => {
-                        return to_json(self.get_drain_lease(rest).await?);
+                        return Ok((StatusCode::OK, to_json(self.get_drain_lease(rest).await?)?));
                     }
                     _ => {}
                 }
@@ -439,7 +831,10 @@ impl CoordinatorRpc {
             if let Some(node_id) = rest.strip_suffix("/retire") {
                 if method == Method::POST && !node_id.contains('/') {
                     let req: RetireNodeRequest = parse_json(body)?;
-                    return to_json(self.commit_node_retirement(node_id, req).await?);
+                    return Ok((
+                        StatusCode::OK,
+                        to_json(self.commit_node_retirement(node_id, req).await?)?,
+                    ));
                 }
             } else if let Some(node_id) = rest.strip_suffix("/detach-paused") {
                 if method == Method::POST && !node_id.contains('/') {
@@ -455,23 +850,68 @@ impl CoordinatorRpc {
                     } else {
                         parse_json(body)?
                     };
-                    return to_json(self.detach_paused_environments(node_id, req).await?);
+                    return Ok((
+                        StatusCode::OK,
+                        to_json(self.detach_paused_environments(node_id, req).await?)?,
+                    ));
                 }
             }
         }
         if let Some(rest) = trimmed.strip_prefix("/v2/elasticity/migrations/") {
-            if let Some(op_id) = rest.strip_suffix("/grant") {
+            if let Some(op_id) = rest.strip_suffix("/select-and-grant") {
+                if method == Method::POST && !op_id.contains('/') {
+                    let req: SelectAndGrantRequest = parse_json(body)?;
+                    return match self.select_and_grant_migration(op_id, req).await? {
+                        SelectAndGrantOutcome::Granted(migration) => Ok((
+                            StatusCode::OK,
+                            to_json(MigrationGrantEnvelope {
+                                grant: migration.grant.clone(),
+                                migration,
+                            })?,
+                        )),
+                        SelectAndGrantOutcome::NoCapacity {
+                            durable_revision, ..
+                        } => Ok((
+                            StatusCode::CONFLICT,
+                            to_json(SelectAndGrantNoCapacityResponse {
+                                ok: false,
+                                code: "no_capacity".into(),
+                                queued_wake: true,
+                                durable_revision,
+                            })?,
+                        )),
+                    };
+                }
+            } else if let Some(op_id) = rest.strip_suffix("/rebind-target") {
+                if method == Method::POST && !op_id.contains('/') {
+                    let req: RebindMigrationTargetRequest = parse_json(body)?;
+                    let migration = self.rebind_migration_target(op_id, req).await?;
+                    return Ok((
+                        StatusCode::OK,
+                        to_json(MigrationGrantEnvelope {
+                            grant: migration.grant.clone(),
+                            migration,
+                        })?,
+                    ));
+                }
+            } else if let Some(op_id) = rest.strip_suffix("/grant") {
                 if method == Method::POST && !op_id.contains('/') {
                     let req: IssueMigrationGrantRequest = parse_json(body)?;
-                    return to_json(self.issue_migration_grant_v2(op_id, req).await?);
+                    return Ok((
+                        StatusCode::OK,
+                        to_json(self.issue_migration_grant_v2(op_id, req).await?)?,
+                    ));
                 }
             } else if let Some(op_id) = rest.strip_suffix("/transition") {
                 if method == Method::POST && !op_id.contains('/') {
                     let req: MigrationTransitionRequest = parse_json(body)?;
-                    return to_json(self.transition_migration(op_id, req).await?);
+                    return Ok((
+                        StatusCode::OK,
+                        to_json(self.transition_migration(op_id, req).await?)?,
+                    ));
                 }
             } else if method == Method::GET && !rest.contains('/') {
-                return to_json(self.get_migration(rest).await?);
+                return Ok((StatusCode::OK, to_json(self.get_migration(rest).await?)?));
             }
         }
         Err(Error::NotFound)
@@ -571,11 +1011,12 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
     }
 
     // Physical environment holds per node (only environments with effective physical owner).
+    // Uses dynamic `booked_resources()` so `StoredMemory` holds and static specs unify cleanly.
     let mut env_phys_held_by_node: BTreeMap<String, ElasticityResources> = BTreeMap::new();
     for env in frozen.environments.values() {
         if let Some(owner_node) = env.effective_physical_owner() {
             if env.resources_held() {
-                let demand = ElasticityResources::from_demand(env.spec.resources);
+                let demand = ElasticityResources::from_demand(env.booked_resources());
                 let held = env_phys_held_by_node
                     .entry(owner_node.to_owned())
                     .or_insert(ElasticityResources::ZERO);
@@ -623,7 +1064,13 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
         } else {
             node.node.runtime_classes.clone()
         };
-        let cap = ElasticityResources::from_supply(node.node.capacity);
+        // Cross-repo contract (scaling-controller P0-W3): report net schedulable capacity
+        // (physical capacity minus emergency_headroom) so empty nodes satisfy
+        // `physical_free == capacity` (`Capacity - Free == 0`) while internal ledger retains
+        // `emergency_headroom` for running-sandbox bursts, clamping `physical_free`/`steady_free` >= 0.
+        let cap = ElasticityResources::from_supply(
+            node.schedulable_capacity(frozen.default_emergency_headroom_bps),
+        );
         let env_held = env_phys_held_by_node
             .get(id)
             .copied()
@@ -743,7 +1190,7 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
             env.spec.runtime_class.clone()
         };
         let pool = get_pool(&mut pools, &pool_id, &runtime, durable_rev);
-        let demand = ElasticityResources::from_demand(env.spec.resources);
+        let demand = ElasticityResources::from_demand(env.logical_demand_resources());
 
         // Deleted without held resources -> no logical demand.
         if record.state == EnvironmentState::Deleted
@@ -801,13 +1248,19 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
                             .unwrap_or(LogicalOwner::ParkedActive)
                     }
                 }
-                _ => match classify_node(&mig.grant.source_identity.node_id) {
-                    Some(o) => o,
-                    None => {
-                        pool.ambiguous = true;
-                        LogicalOwner::Normal
+                _ => {
+                    if env.detached_storage.is_some() {
+                        LogicalOwner::ParkedActive
+                    } else {
+                        match classify_node(&mig.grant.source_identity.node_id) {
+                            Some(o) => o,
+                            None => {
+                                pool.ambiguous = true;
+                                LogicalOwner::Normal
+                            }
+                        }
                     }
-                },
+                }
             }
         } else if env.detached_storage.is_some()
             || (record.state == EnvironmentState::Paused && env.resume.is_some())
@@ -833,8 +1286,8 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
             pool.parked_active = pool.parked_active.checked_add(demand)?;
             pool.parked_count += 1;
         }
-        if let Some(mig) = active_mig {
-            if mig.bridge_parking
+        let mig_bridge_debt = active_mig.is_some_and(|mig| {
+            mig.bridge_parking
                 && matches!(
                     mig.stage,
                     MigrationStage::SourceRetired
@@ -842,9 +1295,12 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
                         | MigrationStage::Restoring
                         | MigrationStage::Unknown
                 )
-            {
-                pool.bridge_debt = pool.bridge_debt.checked_add(demand)?;
-            }
+        });
+        let detached_boot_gap_debt = env.detached_storage.as_ref().is_some_and(|d| {
+            d.active_obligation && d.park_reason == Some(ParkReason::BootGap)
+        });
+        if mig_bridge_debt || detached_boot_gap_debt {
+            pool.bridge_debt = pool.bridge_debt.checked_add(demand)?;
         }
 
         // Durable WakeIntent without target reservation enters Q with kind="wake" (exempt from PendingGrace).
@@ -901,7 +1357,7 @@ fn build_elasticity_snapshot(frozen: FrozenSnapshotInputs) -> Result<ElasticityS
             },
             request_id: req.spec.id.clone(),
             runtime_class: runtime,
-            exec: ElasticityResources::from_demand(req.spec.resources),
+            exec: ElasticityResources::from_demand(req.spec.admission_resources()),
             extra_peak: ElasticityResources::ZERO,
             age_ms: frozen.as_of_millis.saturating_sub(req.enqueue_time_millis),
             reserved: false,

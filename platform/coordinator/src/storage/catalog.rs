@@ -1663,6 +1663,10 @@ mod tests {
             upgrade_index: Default::default(),
             releases: Default::default(),
             legacy_checkpoint_proofs: Default::default(),
+            local_resume_retry_backoff_seconds: Arc::new(AtomicU64::new(
+                super::resume::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS,
+            )),
+            emergency_headroom_bps: Arc::new(AtomicU32::new(0)),
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

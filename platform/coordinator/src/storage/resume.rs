@@ -1,6 +1,9 @@
 //! Durable demand and placement decisions share the Environment's Redis CAS.
 use super::*;
 
+/// Default retry backoff after a local admission rejection (previously hardcoded to 30s).
+pub const DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS: u64 = 2;
+
 enum ResumeAdmitMode {
     CreateOrJoin,
     ExistingOnly,
@@ -240,6 +243,23 @@ impl Session {
         operation_id: &str,
         now: u64,
     ) -> Result<StoredEnvironment> {
+        self.reject_local_resume_with_backoff(
+            assignment,
+            operation_id,
+            now,
+            self.local_resume_retry_backoff_seconds(),
+        )
+        .await
+    }
+
+    /// Record a definitive local admission rejection with a configurable retry backoff.
+    pub async fn reject_local_resume_with_backoff(
+        &self,
+        assignment: &Assignment,
+        operation_id: &str,
+        now: u64,
+        retry_backoff_seconds: u64,
+    ) -> Result<StoredEnvironment> {
         let field = format!("environment:{}", assignment.environment_id);
         for _ in 0..ATTEMPTS {
             let [header_value, value] = self.store.fields([HEADER.into(), field.clone()]).await?;
@@ -264,7 +284,7 @@ impl Session {
             intent.local_rejected = true;
             intent.rejected_nodes.insert(assignment.node_id.clone());
             if intent.retry_after_unix_seconds == 0 {
-                intent.retry_after_unix_seconds = now.saturating_add(30);
+                intent.retry_after_unix_seconds = now.saturating_add(retry_backoff_seconds);
             }
             if self
                 .store

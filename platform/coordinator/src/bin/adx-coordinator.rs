@@ -91,6 +91,12 @@ struct Config {
     /// and releases the lease. Deployment grace periods must cover it.
     #[serde(default = "default_shutdown_timeout_seconds")]
     shutdown_timeout_seconds: u64,
+    /// Node-level emergency memory headroom in basis points (default 1500 = 15%).
+    #[serde(default = "default_emergency_headroom_bps")]
+    emergency_headroom_bps: u32,
+    /// Retry backoff after a definitive local resume rejection (default 2s).
+    #[serde(default = "default_local_resume_retry_backoff_seconds")]
+    local_resume_retry_backoff_seconds: u64,
     redis_url: String,
     namespace: String,
     scheduler_shards: usize,
@@ -130,6 +136,12 @@ fn default_standby_check_seconds() -> u64 {
 }
 fn default_shutdown_timeout_seconds() -> u64 {
     15
+}
+fn default_emergency_headroom_bps() -> u32 {
+    adx_coordinator::elasticity::DEFAULT_EMERGENCY_HEADROOM_BPS
+}
+fn default_local_resume_retry_backoff_seconds() -> u64 {
+    adx_coordinator::storage::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS
 }
 
 /// Resolve a literal `advertised_address: "auto"` to this process's outbound
@@ -432,7 +444,10 @@ async fn run_primary(
         result = Box::pin(recover) => result?,
     };
     recovery_renewal.shutdown().await;
-    let session = session.with_legacy_checkpoint_proofs(config.legacy_checkpoint_proofs.clone());
+    let session = session
+        .with_legacy_checkpoint_proofs(config.legacy_checkpoint_proofs.clone())
+        .with_emergency_headroom_bps(config.emergency_headroom_bps)
+        .with_local_resume_retry_backoff_seconds(config.local_resume_retry_backoff_seconds);
     // Bind the epoch we just took to the lease, and gate the whole primary
     // role on it: anything but a successful renewal means the lease was
     // lost during begin (or another instance owns primaryship) and no
@@ -486,7 +501,10 @@ async fn run_primary(
     }
     let rpc = rpc
         .with_volume_domains(config.storage_domains.clone())?
-        .with_reclaimers(reclaimers);
+        .with_reclaimers(reclaimers)
+        .with_local_resume_retry_backoff_seconds(config.local_resume_retry_backoff_seconds)
+        .with_emergency_headroom_bps(config.emergency_headroom_bps)
+        .await;
     let metrics_listener = match config.metrics_listen {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,

@@ -267,6 +267,46 @@ pub struct EnvironmentSpec {
 }
 
 impl EnvironmentSpec {
+    /// Ceiling memory quota (maximum allowed limit for this environment).
+    pub fn ceiling_memory_bytes(&self) -> u64 {
+        self.resources.memory_bytes
+    }
+
+    /// Initial birth memory quota; defaults to ceiling for traditional static sandboxes.
+    pub fn birth_memory_bytes(&self) -> u64 {
+        self.execution
+            .birth_memory_bytes
+            .unwrap_or(self.resources.memory_bytes)
+    }
+
+    /// Minimum shrink floor memory quota; defaults to birth memory quota.
+    pub fn floor_memory_bytes(&self) -> u64 {
+        self.execution
+            .floor_memory_bytes
+            .unwrap_or_else(|| self.birth_memory_bytes())
+    }
+
+    /// Whether explicit elastic working-set memory bounds are configured.
+    pub fn is_elastic_memory(&self) -> bool {
+        self.execution.birth_memory_bytes.is_some() || self.execution.floor_memory_bytes.is_some()
+    }
+
+    /// Initial admission resources (`birth_memory_bytes` for elastic sandboxes,
+    /// identical to `self.resources` for traditional static sandboxes).
+    pub fn admission_resources(&self) -> Resources {
+        Resources {
+            memory_bytes: self.birth_memory_bytes(),
+            ..self.resources
+        }
+    }
+
+    /// Configure explicit elastic memory birth and floor bounds (both `<= ceiling`).
+    pub fn with_elastic_memory(mut self, birth_memory_bytes: u64, floor_memory_bytes: u64) -> Self {
+        self.execution.birth_memory_bytes = Some(birth_memory_bytes);
+        self.execution.floor_memory_bytes = Some(floor_memory_bytes);
+        self
+    }
+
     /// Compare assignment configuration, excluding the mutable network policy.
     /// Ownership and revision checks remain the caller's responsibility.
     pub fn matches_immutable_fields(&self, other: &Self) -> bool {
@@ -326,6 +366,7 @@ pub struct ResourceLedger {
     capacity: Resources,
     used: Resources,
     reservations: BTreeMap<String, Resources>,
+    emergency_headroom_bps: u32,
 }
 
 impl ResourceLedger {
@@ -334,10 +375,30 @@ impl ResourceLedger {
             capacity,
             used: Resources::default(),
             reservations: BTreeMap::new(),
+            emergency_headroom_bps: 0,
         }
     }
     pub fn set_capacity(&mut self, capacity: Resources) {
         self.capacity = capacity;
+    }
+    pub fn set_emergency_headroom_bps(&mut self, bps: u32) {
+        self.emergency_headroom_bps = bps.min(10_000);
+    }
+    pub fn emergency_headroom_bps(&self) -> u32 {
+        self.emergency_headroom_bps
+    }
+    pub fn emergency_headroom_bytes(&self) -> u64 {
+        ((u128::from(self.capacity.memory_bytes) * u128::from(self.emergency_headroom_bps))
+            / 10_000) as u64
+    }
+    pub fn schedulable_capacity(&self) -> Resources {
+        Resources {
+            memory_bytes: self
+                .capacity
+                .memory_bytes
+                .saturating_sub(self.emergency_headroom_bytes()),
+            ..self.capacity
+        }
     }
     pub fn capacity(&self) -> Resources {
         self.capacity
@@ -345,12 +406,47 @@ impl ResourceLedger {
     pub fn used(&self) -> Resources {
         self.used
     }
+    pub fn reservation(&self, id: &str) -> Option<Resources> {
+        self.reservations.get(id).copied()
+    }
     /// Whether this concrete execution already contributes to resource usage.
     pub fn contains(&self, id: &str) -> bool {
         self.reservations.contains_key(id)
     }
     pub fn available(&self) -> Resources {
-        self.capacity.saturating_sub(self.used)
+        self.schedulable_capacity().saturating_sub(self.used)
+    }
+    /// Update an existing reservation's scalar resources (e.g. dynamic memory grow/shrink).
+    /// When `allow_headroom` is true, running sandboxes may burst into `emergency_headroom`
+    /// up to full physical `capacity`; shrinking always succeeds and frees capacity.
+    pub fn replace(
+        &mut self,
+        id: &str,
+        new_resources: Resources,
+        allow_headroom: bool,
+    ) -> Result<()> {
+        new_resources.validate()?;
+        let old = *self.reservations.get(id).ok_or(Error::NotFound)?;
+        if old == new_resources {
+            return Ok(());
+        }
+        let next_used = self.used.saturating_sub(old).checked_add(new_resources)?;
+        if new_resources.cpu_millis > old.cpu_millis
+            || new_resources.memory_bytes > old.memory_bytes
+            || new_resources.disk_bytes > old.disk_bytes
+        {
+            let cap = if allow_headroom {
+                self.capacity
+            } else {
+                self.schedulable_capacity()
+            };
+            if !next_used.fits(&cap) {
+                return Err(Error::NoCapacity);
+            }
+        }
+        self.reservations.insert(id.into(), new_resources);
+        self.used = next_used;
+        Ok(())
     }
     // A replay needs no scalar write, but may still repair missing device ownership.
     fn next_usage(

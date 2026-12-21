@@ -465,6 +465,7 @@ impl CoordinatorRpc {
                 invalidated: false,
                 failed_since_unix_seconds: None,
                 detached_storage: None,
+                memory: None,
             };
             state.accept_stored_claim(record).map_err(status)?;
             state

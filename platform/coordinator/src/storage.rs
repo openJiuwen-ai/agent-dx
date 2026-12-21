@@ -17,7 +17,14 @@ mod collection;
 mod create_receipts;
 mod credentials;
 pub(crate) mod elasticity;
-pub use elasticity::{DetachOutcome, ElasticityControlState};
+pub use elasticity::{
+    DetachOutcome, ElasticityControlState, ParkUnboundOutcome, SelectAndGrantOutcome,
+};
+pub mod memory;
+pub use memory::{
+    MemoryConfirmOutcome, MemoryControlPolicy, MemoryReportOutcome, MemoryWindow,
+    PendingMemoryTarget, StoredMemory,
+};
 mod failure;
 pub use failure::NodeFailure;
 pub(crate) use failure::NodeLoss;
@@ -41,6 +48,7 @@ pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
 mod checkpoint_contention_tests;
 mod resume;
+pub use resume::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS;
 pub(crate) use resume::ResumeAdmission;
 mod process_maintenance;
 mod snapshot_preparation;
@@ -60,7 +68,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -279,6 +287,13 @@ pub struct StoredNode {
     /// A task-owned pause retains the administrator's latest independent intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_pause: Option<UpgradePause>,
+    /// Optional per-node emergency memory headroom in basis points (1500 = 15%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_headroom_bps: Option<u32>,
+    /// Set true when running sandbox growth cannot be accommodated even using
+    /// emergency headroom; closes new allocations until pressure is relieved.
+    #[serde(default)]
+    pub memory_pressure_blocked: bool,
 }
 
 impl StoredNode {
@@ -344,6 +359,9 @@ pub struct StoredEnvironment {
     /// provenance for storage invariants, while effective physical owner is `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detached_storage: Option<crate::elasticity::DetachedStorage>,
+    /// Crash-safe dynamic working-set memory ledger (`booked = max(confirmed, pending)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<memory::StoredMemory>,
     pub spec: EnvironmentSpec,
     pub assignment: Assignment,
     pub result: Option<EnvironmentRecord>,
@@ -548,6 +566,9 @@ impl StoredEnvironment {
             {
                 return Err(Error::Conflict);
             }
+        }
+        if let Some(memory) = &self.memory {
+            memory.validate(&self.spec)?;
         }
         Ok(())
     }
@@ -1434,6 +1455,10 @@ impl RedisStore {
                         h.epoch.checked_mul(1_u64 << 32).ok_or(Error::Conflict)?,
                     )),
                     legacy_checkpoint_proofs: Default::default(),
+                    local_resume_retry_backoff_seconds: Arc::new(AtomicU64::new(
+                        resume::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS,
+                    )),
+                    emergency_headroom_bps: Arc::new(AtomicU32::new(0)),
                 };
                 // Object CAS does not advance the shared header. An old writer
                 // can therefore commit after the pre-fence scan but before the
@@ -1626,8 +1651,40 @@ pub struct Session {
     upgrade_index: Arc<Mutex<Option<Arc<upgrade::UpgradeCache>>>>,
     generations: Arc<AtomicU64>,
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
+    local_resume_retry_backoff_seconds: Arc<AtomicU64>,
+    emergency_headroom_bps: Arc<AtomicU32>,
 }
 impl Session {
+    pub fn with_local_resume_retry_backoff_seconds(self, seconds: u64) -> Self {
+        self.local_resume_retry_backoff_seconds
+            .store(seconds, Ordering::Release);
+        self
+    }
+
+    pub fn set_local_resume_retry_backoff_seconds(&self, seconds: u64) {
+        self.local_resume_retry_backoff_seconds
+            .store(seconds, Ordering::Release);
+    }
+
+    pub fn local_resume_retry_backoff_seconds(&self) -> u64 {
+        self.local_resume_retry_backoff_seconds
+            .load(Ordering::Acquire)
+    }
+
+    pub fn with_emergency_headroom_bps(self, bps: u32) -> Self {
+        self.emergency_headroom_bps
+            .store(bps.min(10_000), Ordering::Release);
+        self
+    }
+
+    pub fn set_emergency_headroom_bps(&self, bps: u32) {
+        self.emergency_headroom_bps
+            .store(bps.min(10_000), Ordering::Release);
+    }
+
+    pub fn emergency_headroom_bps(&self) -> u32 {
+        self.emergency_headroom_bps.load(Ordering::Acquire)
+    }
     pub(crate) fn committed_changes(&self) -> broadcast::Receiver<ControlChange> {
         self.store.connection.committed_changes.subscribe()
     }
@@ -2022,8 +2079,9 @@ impl Session {
                     &mut node,
                     previous.node.labels.get(NODE_HOST_UUID_LABEL),
                 );
-                node.available &=
-                    !previous.scheduling_paused && previous.process_maintenance.is_none();
+                node.available &= !previous.scheduling_paused
+                    && previous.process_maintenance.is_none()
+                    && !previous.memory_pressure_blocked;
                 if let Some(current) = session.as_ref().filter(|current| {
                     current.routable && previous.session.as_ref().is_some_and(|old| !old.routable)
                 }) {
@@ -2052,6 +2110,8 @@ impl Session {
                     checkpoint_scopes: checkpoint_scopes.clone(),
                     checkpoint_gc_fenced,
                     upgrade_pause: previous.upgrade_pause.clone(),
+                    emergency_headroom_bps: previous.emergency_headroom_bps,
+                    memory_pressure_blocked: previous.memory_pressure_blocked,
                 };
                 self.observe_node(record.clone());
                 return Ok(record);
@@ -2129,8 +2189,9 @@ impl Session {
                     && previous.proxy_address == proxy_address
                     && previous.session.as_ref().map(|s| &s.id) == session.as_ref().map(|s| &s.id)
                 {
-                    node.available &=
-                        !previous.scheduling_paused && previous.process_maintenance.is_none();
+                    node.available &= !previous.scheduling_paused
+                        && previous.process_maintenance.is_none()
+                        && !previous.memory_pressure_blocked;
                     if let Some(current) = session.as_ref().filter(|current| {
                         current.routable
                             && previous.session.as_ref().is_some_and(|old| !old.routable)
@@ -2160,6 +2221,8 @@ impl Session {
                         checkpoint_scopes: checkpoint_scopes.clone(),
                         checkpoint_gc_fenced,
                         upgrade_pause: previous.upgrade_pause.clone(),
+                        emergency_headroom_bps: previous.emergency_headroom_bps,
+                        memory_pressure_blocked: previous.memory_pressure_blocked,
                     };
                     self.observe_node(record.clone());
                     return Ok(record);
@@ -2257,6 +2320,12 @@ impl Session {
                 checkpoint_scopes: checkpoint_scopes.clone(),
                 checkpoint_gc_fenced,
                 upgrade_pause,
+                emergency_headroom_bps: previous
+                    .as_ref()
+                    .and_then(|old| old.emergency_headroom_bps),
+                memory_pressure_blocked: previous
+                    .as_ref()
+                    .is_some_and(|old| old.memory_pressure_blocked && !host_replaced),
             };
             let encoded = encode(&record)?;
             if node_value.as_ref() == Some(&encoded) {
@@ -2517,6 +2586,7 @@ impl Session {
             assignment,
             result: None,
             detached_storage: None,
+            memory: None,
         };
         record.validate()?;
         if record.assignment.generation >> 32 == self.epoch {

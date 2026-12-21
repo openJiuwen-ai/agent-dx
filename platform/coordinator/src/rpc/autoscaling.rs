@@ -32,11 +32,15 @@ fn node_admission(
     let matching_live = live.filter(|(live, _)| live.matches_registration(node));
     let accepting_allocations = node.node.available
         && !node.scheduling_paused
+        && !node.memory_pressure_blocked
         && node.process_maintenance.is_none()
         && routable
         && matching_live.is_some_and(|(live, _)| live.reports_accepting());
     let mut blockers = Vec::new();
     if !accepting_allocations {
+        if node.memory_pressure_blocked {
+            blockers.push(Blocker::MemoryPressure);
+        }
         if let Some(pause) = &node.upgrade_pause {
             blockers.push(Blocker::Upgrading);
             if pause.original_paused {
@@ -335,6 +339,7 @@ mod tests {
             recovery: None,
             invalidated: false,
             detached_storage: None,
+            memory: None,
             result: None,
         }
     }
@@ -514,6 +519,8 @@ mod tests {
             checkpoint_scopes: Default::default(),
             checkpoint_gc_fenced: false,
             upgrade_pause: None,
+            emergency_headroom_bps: None,
+            memory_pressure_blocked: false,
         }
     }
 
