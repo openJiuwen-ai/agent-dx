@@ -50,6 +50,8 @@ runtime_control:
   key_file: /opt/adx/data/runtime-control-key
 ```
 
+也可以将 Relay 的 `endpoint` 和 adxlet 的 `runtime_control.listen` 分别设为本机网桥地址上的 `10.88.0.1:19004` 和 `10.88.0.1:19003`。使用实际网桥 IPv4，启动前确认地址已就绪，通告地址和可信端点同步使用该地址。此时 sandboxd 必须支持并配置向该 IPv4 和端口投递的 TPROXY 规则及直连防护。旧节点保留通配监听配置。
+
 分进程的 adxlet 只配置 `egress: {}` 或指定 `control_socket`。Relay 配置
 `ADX_EGRESS_ENDPOINT=0.0.0.0:19004`；
 `ADX_EGRESS_CONTROL_SOCKET` 默认是 Relay 控制目录下的 `egress-control.sock`。
