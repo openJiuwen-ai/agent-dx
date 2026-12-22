@@ -29,6 +29,7 @@ import math
 import os
 import random
 import re
+import ssl
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
@@ -251,6 +252,17 @@ _CONTROL_READ_STATUS_CODES = frozenset((429, 502, 503, 504))
 _CONTROL_READ_ERRORS = _DIRECT_SAFE_FALLBACK_ERRORS + _DIRECT_UNKNOWN_OUTCOME_ERRORS
 
 
+def _certificate_rejected(error: Optional[BaseException]) -> bool:
+    """HTTPX and httpcore wrap a definitive TLS verification failure."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return False
+
+
 class EnvironmentClient:
     """Thin HTTP client over the frontend environment v1 control plane.
 
@@ -335,6 +347,8 @@ class EnvironmentClient:
             try:
                 response = self._http.get(url, timeout=remaining, **kwargs)
             except _CONTROL_READ_ERRORS as error:
+                if _certificate_rejected(error):
+                    raise error
                 last_error = error
             else:
                 if response.status_code not in _CONTROL_READ_STATUS_CODES:
@@ -923,6 +937,8 @@ class EnvironmentClient:
             page = response.json()
         except ValueError as exc:
             raise EnvironmentError("environment list returned invalid JSON") from exc
+        if isinstance(page, list):
+            return {"items": page}
         if not isinstance(page, dict) or not isinstance(page.get("items"), list):
             raise EnvironmentError("environment list returned an invalid response")
         return page
