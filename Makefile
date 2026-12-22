@@ -198,7 +198,7 @@ process-smoke:
 
 .PHONY: platform-e2e
 platform-e2e:
-	$(PYTHON) build/e2e/run.py --bundle "$(BUNDLE_DIR)" --output "$(EVIDENCE_DIR)" --profile "$(E2E_PROFILE)"
+	$(PYTHON) build/e2e/run.py --bundle "$(BUNDLE_DIR)" --output "$(EVIDENCE_DIR)" --profile "$(E2E_PROFILE)" --cgroupns "$(E2E_CGROUPNS)"
 
 .PHONY: platform-k8s-e2e
 platform-k8s-e2e:
