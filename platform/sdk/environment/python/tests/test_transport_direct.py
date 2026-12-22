@@ -1987,6 +1987,58 @@ def test_safe_id_matches_router_sanitize():
     print("ok: safe_id sanitize")
 
 
+def test_download_settings_scales_budget_for_large_files():
+    old_to = os.environ.pop("ADX_DIRECT_DOWNLOAD_TIMEOUT", None)
+    old_rate = os.environ.pop("ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC", None)
+    try:
+        small_t, idle_t, _ = EnvironmentClient.download_settings(None, expected_size=10 * 1024 * 1024)
+        _check(small_t == 300.0 and idle_t == 30.0, f"small file budget: {small_t}, {idle_t}")
+        archive_t, _, _ = EnvironmentClient.download_settings(None, expected_size=50 * 1024 * 1024)
+        _check(archive_t == 800.0, f"50MiB archive budget should scale to 800s at 64KiB/s, got {archive_t}")
+        med_t, _, _ = EnvironmentClient.download_settings(None, expected_size=128 * 1024 * 1024)
+        _check(med_t == 2048.0, f"128MiB file budget should scale to 2048s, got {med_t}")
+        huge_t, _, _ = EnvironmentClient.download_settings(None, expected_size=4 * 1024 * 1024 * 1024)
+        _check(huge_t == 3600.0, f"huge file budget should cap at 3600s, got {huge_t}")
+        os.environ["ADX_DIRECT_DOWNLOAD_TIMEOUT"] = "420"
+        env_t, _, _ = EnvironmentClient.download_settings(None, expected_size=512 * 1024 * 1024)
+        _check(env_t == 420.0, f"explicit env timeout should win, got {env_t}")
+    finally:
+        if old_to is not None:
+            os.environ["ADX_DIRECT_DOWNLOAD_TIMEOUT"] = old_to
+        else:
+            os.environ.pop("ADX_DIRECT_DOWNLOAD_TIMEOUT", None)
+        if old_rate is not None:
+            os.environ["ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC"] = old_rate
+        else:
+            os.environ.pop("ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC", None)
+
+
+def test_download_settings_invalid_min_rate_falls_back_to_default():
+    old_to = os.environ.pop("ADX_DIRECT_DOWNLOAD_TIMEOUT", None)
+    old_rate = os.environ.pop("ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC", None)
+    size_50m = 50 * 1024 * 1024
+    try:
+        for bad_rate in ("abc", "", "0", "-10", "nan", "inf", "-inf"):
+            os.environ["ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC"] = bad_rate
+            total_t, _, _ = EnvironmentClient.download_settings(None, expected_size=size_50m)
+            _check(
+                total_t == 800.0,
+                f"invalid min_rate={bad_rate!r} should fall back to 65536 (800s), got {total_t}",
+            )
+        os.environ["ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC"] = "131072"
+        custom_t, _, _ = EnvironmentClient.download_settings(None, expected_size=size_50m)
+        _check(custom_t == 400.0, f"custom min_rate=131072 should yield 400s, got {custom_t}")
+    finally:
+        if old_to is not None:
+            os.environ["ADX_DIRECT_DOWNLOAD_TIMEOUT"] = old_to
+        else:
+            os.environ.pop("ADX_DIRECT_DOWNLOAD_TIMEOUT", None)
+        if old_rate is not None:
+            os.environ["ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC"] = old_rate
+        else:
+            os.environ.pop("ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC", None)
+
+
 if __name__ == "__main__":
     test_create_uses_sse_and_returns_running_final()
     test_create_transport_default_covers_default_logical_budget()
@@ -2039,4 +2091,6 @@ if __name__ == "__main__":
     test_tunnel_large_response_example_local_server_serves_owned_ephemeral_port()
     test_tunnel_client_ignores_proxy_env_for_local_upstream()
     test_safe_id_matches_router_sanitize()
+    test_download_settings_scales_budget_for_large_files()
+    test_download_settings_invalid_min_rate_falls_back_to_default()
     print("\nALL PASS")

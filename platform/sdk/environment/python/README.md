@@ -716,9 +716,11 @@ invalid values. Managed Environments use the persisted creation option.
 The two peers negotiate their smaller limit. This per-environment bound does
 not establish the total capacity of a shared SDK host or upstream LLM service.
 
-Tunnel recovery and upstream HTTP pooling run in the Python SDK. Deploy the
-updated SDK on the host that owns `TunnelClient` to receive these fixes; updating
-Execd alone does not repair an older client's recovery behavior. Existing
+Upgrade the SDK host and Execd together. The first application frame must be a
+V1 or V2 Hello. Execd closes the connection after 10 seconds without Hello.
+V2 clients report retained HTTP request IDs in `active_http_ids` so Execd can
+cancel abandoned requests before forwarding new ones. If response headers
+were lost after an upload, the SDK resends them without repeating the upload. Existing
 Environment calls can omit the new option. Explicit concurrency configuration
 requires a supporting server, and values above 64 are rejected.
 
@@ -972,10 +974,14 @@ errors remain immediate failures. This policy applies to regular-file copies and
 Ordinary uploads do not acquire these gateway-status retries. Resumable uploads
 retain their existing upload-ID and progress-query recovery.
 
-For a direct ordinary-file copy, `ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` defaults
-to 30 seconds of HTTP read inactivity. `ADX_DIRECT_DOWNLOAD_TIMEOUT` defaults
-to 300 seconds for the file transfer after the initial metadata lookup. A negative
-total disables the shared deadline while retaining the read-inactivity timeout.
+For a direct regular-file `copy_to_local()`, the transfer budget starts after
+metadata lookup. By default it is the file size divided by
+`ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC` (65536 bytes/s), bounded to 300–3600
+seconds. A 50 MiB file gets 800 seconds. Unknown sizes use 300 seconds.
+An explicit `ADX_DIRECT_DOWNLOAD_TIMEOUT` overrides this calculation. A negative
+total disables the deadline. The independent read-inactivity timeout
+`ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` still defaults to 30 seconds.
+`stream_file()` keeps its own default total of 300 seconds.
 The SDK caps each request's phase timeouts and deferral retries using the remaining
 budget, and checks the deadline before and after reading each body chunk and before
 publishing the destination. A synchronous read already in progress returns
@@ -1056,8 +1062,8 @@ Background commands run without an execution deadline by default. Pass
 
 Command output is bounded. The API Server supplies defaults of 4 MiB per stdout/stderr
 stream. Operators can configure `ADX_EXECD_COMMAND_STDOUT_LIMIT_BYTES` and
-`ADX_EXECD_COMMAND_STDERR_LIMIT_BYTES` on the API Server; these override request
-Environment variables. `CommandResult.truncated`, `stdout_truncated`, and
+`ADX_EXECD_COMMAND_STDERR_LIMIT_BYTES` on the API Server. Environment creation rejects
+`EXECD_*`, `RRT_*` and `ADX_*` variables except `ADX_TOKEN`. `CommandResult.truncated`, `stdout_truncated`, and
 `stderr_truncated` indicate retained prefixes. To retrieve larger output reliably,
 redirect it to a file and download that file. Increasing the stream limits retains
 the independent command-registry memory budget.

@@ -393,6 +393,18 @@ class TunnelClient:
             self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             self._loop.close()
 
+    def _active_http_ids(self) -> list[str]:
+        """Return retained in-flight/streaming HTTP request IDs for resume reconciliation."""
+        resume_state = self._resume_state
+        if resume_state is None:
+            return []
+        active_ids = (
+            set(resume_state["inflight"])
+            | set(resume_state["stream_requests"])
+            | set(resume_state["response_credits"])
+        )
+        return sorted(rid for rid in active_ids if isinstance(rid, str) and rid)
+
     async def _close_shared_http_client(self) -> None:
         if self._http_client is None:
             return
@@ -473,6 +485,7 @@ class TunnelClient:
                                 max_ws_message_size=self._max_ws_message_size,
                                 resumable=True,
                                 session_id=self._session_id,
+                                active_http_ids=self._active_http_ids(),
                             )
                         )
                     )
@@ -736,7 +749,8 @@ class TunnelClient:
                 if connection is not None and current is not connection:
                     return None
                 can_send = current is not None and resume_state["ws_ready"].is_set()
-                if can_send and (connection is not None or state["ready"].is_set()):
+                is_ready = connection is not None or state["ready"].is_set()
+                if can_send and is_ready:
                     try:
                         state["credits"].get_nowait()
                         return current
@@ -973,17 +987,22 @@ class TunnelClient:
                 except ws_exc.ConnectionClosed:
                     logging.getLogger(__name__).debug("Best-effort operation failed", exc_info=True)
             finally:
-                stream_requests.pop(rid, None)
+                if stream_requests.get(rid) is request_state:
+                    stream_requests.pop(rid, None)
                 remember_terminated(rid)
 
-        async def await_and_send(rid: str, task) -> None:
-            frame = await task
-            if frame is not None:
-                await send_frame(frame)
+        async def run_http_req(client, frame: dict) -> None:
+            rid = frame.get("id", "")
+            result = await build_http_resp_frame(client, frame)
+            if result is None:
+                return
+            if rid:
+                completed[rid] = (result, time.monotonic())
+                cleanup_completed()
+            await send_frame(result)
 
         def handle_http_req(client, frame: dict):
             rid = frame.get("id", "")
-            cleanup_completed()
             if rid and rid in response_credits:
                 return asyncio.ensure_future(send_frame(response_credits[rid]["begin_frame"]))
             if rid and rid in completed:
@@ -992,23 +1011,16 @@ class TunnelClient:
             if rid and rid in inflight:
                 return asyncio.ensure_future(asyncio.sleep(0))
 
-            task = asyncio.ensure_future(build_http_resp_frame(client, frame))
+            task = asyncio.ensure_future(run_http_req(client, frame))
             if rid:
                 inflight[rid] = task
 
                 def done_callback(t, request_id=rid):
-                    inflight.pop(request_id, None)
-                    if not t.cancelled():
-                        try:
-                            result = t.result()
-                            if result is not None:
-                                completed[request_id] = (result, time.monotonic())
-                                cleanup_completed()
-                        except Exception:
-                            logging.getLogger(__name__).debug("Best-effort operation failed", exc_info=True)
+                    if inflight.get(request_id) is t:
+                        inflight.pop(request_id, None)
 
                 task.add_done_callback(done_callback)
-            return asyncio.ensure_future(await_and_send(rid, task))
+            return task
 
         async def handle_http_req_begin(client, frame: dict):
             rid = frame.get("id")
@@ -1018,6 +1030,11 @@ class TunnelClient:
                 uuid.UUID(rid)
             except ValueError as exc:
                 raise ProtocolError("streaming request id must be a UUID string") from exc
+            # An upload stays registered while its response waits for credits.
+            # Replay the response headers if the peer missed them before disconnect.
+            if rid in response_credits:
+                await send_frame(response_credits[rid]["begin_frame"])
+                return None
             if rid in stream_requests:
                 request_state = stream_requests[rid]
                 await send_frame(
@@ -1032,9 +1049,6 @@ class TunnelClient:
                     }
                 )
                 return request_state["task"]
-            if rid in response_credits:
-                await send_frame(response_credits[rid]["begin_frame"])
-                return None
             content_length = frame.get("content_length")
             if content_length is not None:
                 if not isinstance(content_length, int) or content_length < 0:
@@ -1049,6 +1063,12 @@ class TunnelClient:
                     )
                     return None
             if len(http_tasks) >= negotiated_max_inflight:
+                logger.warning(
+                    "tunnel max_inflight limit reached id=%s inflight=%d/%d",
+                    rid,
+                    len(http_tasks),
+                    negotiated_max_inflight,
+                )
                 await send_frame(
                     {
                         "type": "error",
@@ -1346,6 +1366,7 @@ class TunnelClient:
                                 "message": "request body exceeds tunnel limit",
                             }
                         )
+                        http_tasks.discard(request_state["task"])
                         request_state["task"].cancel()
                         stream_requests.pop(rid, None)
                         remember_terminated(rid)
@@ -1367,6 +1388,7 @@ class TunnelClient:
                                 "message": "request stream exceeded advertised window",
                             }
                         )
+                        http_tasks.discard(request_state["task"])
                         request_state["task"].cancel()
                         stream_requests.pop(rid, None)
                         remember_terminated(rid)
@@ -1435,8 +1457,15 @@ class TunnelClient:
                         )
                 elif ftype == "http_req":
                     rid = frame.get("id", "")
-                    is_existing = rid in inflight or rid in completed
+                    cleanup_completed()
+                    is_existing = rid in inflight or rid in completed or rid in response_credits
                     if not is_existing and len(http_tasks) >= negotiated_max_inflight:
+                        logger.warning(
+                            "tunnel max_inflight limit reached id=%s inflight=%d/%d",
+                            rid,
+                            len(http_tasks),
+                            negotiated_max_inflight,
+                        )
                         await send_frame(
                             {
                                 "type": "error",
@@ -1447,9 +1476,10 @@ class TunnelClient:
                         continue
                     t = handle_http_req(client, frame)
                     tasks.add(t)
-                    http_tasks.add(t)
                     t.add_done_callback(tasks.discard)
-                    t.add_done_callback(http_tasks.discard)
+                    if not is_existing:
+                        http_tasks.add(t)
+                        t.add_done_callback(http_tasks.discard)
                 elif ftype == "http_req_begin":
                     if negotiated_protocol_version < PROTOCOL_VERSION:
                         raise ProtocolError("received streaming request before V2 negotiation")
@@ -1472,6 +1502,7 @@ class TunnelClient:
                                 "message": "request content length mismatch",
                             }
                         )
+                        http_tasks.discard(request_state["task"])
                         request_state["task"].cancel()
                         stream_requests.pop(rid, None)
                         remember_terminated(rid)
@@ -1524,14 +1555,20 @@ class TunnelClient:
                     response_state = response_credits.pop(rid, None)
                     if response_state is not None:
                         _close_response_flow(response_state)
+                        remember_terminated(rid)
+                    completed.pop(rid, None)
                     request_state = stream_requests.pop(rid, None)
                     if request_state is not None:
-                        request_state["task"].cancel()
+                        task = request_state["task"]
+                        http_tasks.discard(task)
+                        task.cancel()
                         remember_terminated(rid)
                         continue
-                    task = inflight.get(rid)
+                    task = inflight.pop(rid, None)
                     if task is not None:
+                        http_tasks.discard(task)
                         task.cancel()
+                        remember_terminated(rid)
                         continue
                     task = ws_tasks.pop(rid, None)
                     if task is not None:

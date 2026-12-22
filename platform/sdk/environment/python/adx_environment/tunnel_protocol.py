@@ -137,6 +137,7 @@ def hello_frame(
     max_ws_message_size: int = DEFAULT_MAX_WS_MESSAGE_BYTES,
     resumable: bool = True,
     session_id: str | None = None,
+    active_http_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> dict:
     if protocol_version <= 0:
         raise ValueError("protocol_version must be greater than zero")
@@ -155,6 +156,16 @@ def hello_frame(
             session_id = str(uuid.UUID(session_id))
         except (ValueError, AttributeError) as exc:
             raise ValueError("resumable hello requires a UUID session_id") from exc
+    normalized_active_http_ids: list[str] | None = None
+    if active_http_ids is not None:
+        if isinstance(active_http_ids, (str, bytes)):
+            raise TypeError("active_http_ids must be an iterable of request id strings")
+        seen_ids: set[str] = set()
+        for item in active_http_ids:
+            if not isinstance(item, str) or not item:
+                raise ValueError("active_http_ids must contain non-empty strings")
+            seen_ids.add(item)
+        normalized_active_http_ids = sorted(seen_ids)
     frame = {
         "type": "hello",
         "protocol_version": protocol_version,
@@ -168,4 +179,6 @@ def hello_frame(
         frame["resume"] = True
         if session_id is not None:
             frame["session_id"] = session_id
+        if normalized_active_http_ids is not None:
+            frame["active_http_ids"] = normalized_active_http_ids
     return frame

@@ -97,6 +97,18 @@ class HelloFrameTests(unittest.TestCase):
         frame = hello_frame(session_id=REQUEST_ID)
         self.assertTrue(frame["resume"])
         self.assertEqual(frame["session_id"], REQUEST_ID)
+        self.assertNotIn("active_http_ids", frame)
+
+    def test_hello_normalizes_optional_active_http_ids(self):
+        second_id = "11112233-4455-6677-8899-aabbccddeeff"
+        frame = hello_frame(session_id=REQUEST_ID, active_http_ids=[second_id, REQUEST_ID, second_id])
+        self.assertEqual(frame["active_http_ids"], [REQUEST_ID, second_id])
+        empty_frame = hello_frame(session_id=REQUEST_ID, active_http_ids=[])
+        self.assertEqual(empty_frame["active_http_ids"], [])
+        with self.assertRaises(TypeError):
+            hello_frame(session_id=REQUEST_ID, active_http_ids=REQUEST_ID)
+        with self.assertRaises(ValueError):
+            hello_frame(session_id=REQUEST_ID, active_http_ids=[""])
 
     def test_hello_can_explicitly_advertise_v1_for_rollout_fallback(self):
         self.assertEqual(hello_frame(protocol_version=1)["protocol_version"], 1)
