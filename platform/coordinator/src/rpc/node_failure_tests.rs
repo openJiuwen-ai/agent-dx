@@ -372,6 +372,7 @@ async fn new_primary_resumes_closed_session_members_without_waiting_for_probes()
         .unwrap();
         let mut running = old.get("closed-owner").await.unwrap().effective_record();
         running.state = EnvironmentState::Running;
+        running.runtime.control_token_hash = Some([1; 32]);
         running.revision = 2;
         running.runtime.id = format!("closed-owner-{}", running.assignment.generation);
         running.runtime.ip = Some("127.0.0.1".parse().unwrap());

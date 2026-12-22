@@ -443,21 +443,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .runtime_control
         .as_ref()
         .map(|config| -> adx_core::Result<_> {
-            let secret = config.load_key()?;
+            config.validate()?;
             env.insert(
                 "ADX_RUNTIME_CONTROL_ADDRESS".into(),
                 config.advertised_address.clone(),
             );
-            // Host-only input to the Start adapter; removed before runtime injection.
-            env.insert(
-                "ADX_RUNTIME_CONTROL_SECRET".into(),
-                String::from_utf8(secret.clone()).map_err(|_| {
-                    adx_core::Error::Invalid("runtime control key must be UTF-8".into())
-                })?,
-            );
             Ok((
                 config.listen,
-                adxlet::control_stream::RuntimeControlHub::new(secret, timeout)?,
+                adxlet::control_stream::RuntimeControlHub::new(timeout)?,
             ))
         })
         .transpose()?;

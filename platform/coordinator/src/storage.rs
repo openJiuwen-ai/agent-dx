@@ -483,6 +483,7 @@ impl StoredEnvironment {
             restart_attempts: 0,
             restart_pending: false,
             runtime: adx_core::Runtime {
+                control_token_hash: None,
                 id: adx_core::runtime_id(&self.spec.id, self.assignment.generation),
                 ip: None,
             },
@@ -498,6 +499,7 @@ impl StoredEnvironment {
             if !self.invalidated && !execution.released && record.runtime.id != execution.runtime_id
             {
                 record.runtime.id = execution.runtime_id.clone();
+                record.runtime.control_token_hash = None;
                 record.runtime.ip = None;
                 record.state = EnvironmentState::Pending;
                 record.revision = execution.revision.saturating_sub(1);
@@ -694,7 +696,13 @@ fn validate_result(r: &EnvironmentRecord) -> Result<()> {
         return Err(Error::Conflict);
     }
     match r.state {
-        EnvironmentState::Running if r.resources_held && r.runtime.ip.is_some() => Ok(()),
+        EnvironmentState::Running
+            if r.resources_held
+                && r.runtime.ip.is_some()
+                && r.runtime.control_token_hash.is_some() =>
+        {
+            Ok(())
+        }
         EnvironmentState::Paused
             if !r.resources_held
                 && r.runtime.ip.is_none()
@@ -747,6 +755,11 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
     if let Some(previous) = &old.result {
         if previous == r {
             return Ok(false);
+        }
+        if previous.runtime.id == r.runtime.id
+            && previous.runtime.control_token_hash != r.runtime.control_token_hash
+        {
+            return Err(Error::Conflict);
         }
         let restarting = previous.state == EnvironmentState::Failed
             && previous.restart_pending

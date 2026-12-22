@@ -28,6 +28,9 @@ impl Drop for Process {
     }
 }
 fn start(address: &str) -> Process {
+    start_with_token(address, TOKEN)
+}
+fn start_with_token(address: &str, token: &str) -> Process {
     let temp = tempfile::tempdir().unwrap();
     let fifo = temp.path().join("handoff");
     let name = CString::new(fifo.to_str().unwrap()).unwrap();
@@ -59,10 +62,7 @@ fn start(address: &str) -> Process {
         .env("ADX_RUNTIME_ID", "i-1")
         .env("ADX_OWNERSHIP_GENERATION", "1")
         .env("ADX_RUNTIME_CONTROL_ADDRESS", address)
-        .env(
-            "ADX_RUNTIME_CONTROL_TOKEN",
-            execution_token(SECRET, &identity()).unwrap(),
-        )
+        .env("ADX_RUNTIME_CONTROL_TOKEN", token)
         .env("ADX_EXECD_CONTROL_SOCKET_PATH", temp.path())
         .env("ADX_ENV_FILE", temp.path().join("env"))
         .env("ADX_CHECKPOINT_HANDOFF_FILE", fifo)
@@ -110,6 +110,7 @@ fn record() -> EnvironmentRecord {
         state: EnvironmentState::Starting,
         revision: 1,
         runtime: adx_core::Runtime {
+            control_token_hash: Some(token_hash(TOKEN)),
             id: "i-1".into(),
             ip: None,
         },
@@ -215,11 +216,24 @@ impl RuntimeDriver for ManagedRuntime {
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
     ) -> adx_core::Result<IpAddr> {
+        unreachable!()
+    }
+    async fn start_with_deadline(
+        &self,
+        launch: adxlet::RuntimeLaunch<'_>,
+        _: &str,
+        _: u64,
+        _: &[adx_core::scheduling::DeviceAllocation],
+        _: tokio::time::Instant,
+    ) -> adx_core::Result<IpAddr> {
         assert!(
             self.hub.observed(&identity())?.is_none(),
             "expectation must precede Start"
         );
-        *self.process.lock().unwrap() = Some(start(&self.address));
+        *self.process.lock().unwrap() = Some(start_with_token(
+            &self.address,
+            launch.control_token.unwrap(),
+        ));
         // Deliberately let Ready arrive before the backend Start response.
         self.hub.wait_ready(&identity()).await?;
         Ok("127.0.0.1".parse().unwrap())
@@ -277,9 +291,8 @@ impl adxlet::Routes for Routes {
 }
 #[tokio::test]
 async fn adxlet_creation_and_event_driven_checkpoint_wait_for_state_publication() {
-    let test = setup(None, true).await;
+    let test = setup(None, false).await;
     test.client.abort();
-    test.hub.disconnect(&identity()).unwrap();
     let runtime = Arc::new(ManagedRuntime {
         address: test.address.clone(),
         hub: test.hub.clone(),
@@ -407,12 +420,39 @@ async fn restored_binary_reconnects_to_target_node_with_scoped_credential() {
     let target_identity = RuntimeControlClient::identity(&target);
     let target_node = setup(None, false).await;
     target_node.client.abort();
-    target_node.hub.expect(&target_identity).unwrap();
+    let target_token = "cd".repeat(32);
+    target.runtime.control_token_hash = Some(token_hash(&target_token));
     let target_control = RuntimeControlClient::new(1, Duration::from_secs(2))
         .unwrap()
         .with_stream(target_node.hub.clone());
+    target_control.expect_runtime(&target).unwrap();
+
+    // Even with the new identity, the previous execution's token must not register.
+    use adx_protocol::runtime as pb;
+    let mut stale = status.clone();
+    stale.identity = target_identity.clone();
+    let mut client = pb::runtime_control_service_client::RuntimeControlServiceClient::connect(
+        target_node.address.clone(),
+    )
+    .await
+    .unwrap();
+    let rejected = client
+        .open_control(tokio_stream::iter([pb::RuntimeEvent {
+            event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
+                token: TOKEN.into(),
+                status_json: serde_json::to_vec(&stale).unwrap(),
+            })),
+        }]))
+        .await;
+    assert_eq!(rejected.unwrap_err().code(), tonic::Code::Unauthenticated);
+    assert!(target_node
+        .hub
+        .observed(&target_identity)
+        .unwrap()
+        .is_none());
+
     let environment = process.temp.path().join("restored-env");
-    std::fs::write(&environment, format!("ADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-2\nADX_OWNERSHIP_GENERATION=2\nADX_RUNTIME_CONTROL_ADDRESS={}\nADX_RUNTIME_CONTROL_TOKEN={}\n", target_node.address, execution_token(SECRET, &target_identity).unwrap())).unwrap();
+    std::fs::write(&environment, format!("ADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-2\nADX_OWNERSHIP_GENERATION=2\nADX_RUNTIME_CONTROL_ADDRESS={}\nADX_RUNTIME_CONTROL_TOKEN={}\n", target_node.address, target_token)).unwrap();
     // The existing boot-time path is refreshed only after backend handoff.
     std::fs::copy(&environment, process.temp.path().join("env")).unwrap();
     test.hub.retire(&identity());

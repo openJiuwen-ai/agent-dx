@@ -418,12 +418,13 @@ impl Sandboxd {
 
     async fn execution_request(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         reuse_binding: bool,
     ) -> Result<Request<proto::StartRequest>> {
+        let spec = launch.spec;
         let mut config = if reuse_binding {
             self.recovery_config(spec)?
         } else {
@@ -446,7 +447,7 @@ impl Sandboxd {
                     .insert("ADX_ENV_FILE".into(), info.restore_env_path);
             }
         }
-        let mut request = start_request(spec, runtime_id, generation, devices, &config)?;
+        let mut request = start_request(launch, runtime_id, generation, devices, &config)?;
         crate::managed_mounts::prepare(spec).await?;
         runsc_mounts::normalize(&mut request).await?;
         Ok(self.request(request))
@@ -454,12 +455,13 @@ impl Sandboxd {
 
     async fn restore_request(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         source: crate::RestoreSource<'_>,
     ) -> Result<Request<proto::StartRequest>> {
+        let spec = launch.spec;
         let path = source.path;
         let origin = source.origin;
         self.checkpoint_supported(&spec.runtime_class).await?;
@@ -467,7 +469,7 @@ impl Sandboxd {
             return Err(Error::Invalid("absolute checkpoint path required".into()));
         }
         let mut request = self
-            .execution_request(spec, runtime_id, generation, devices, true)
+            .execution_request(launch, runtime_id, generation, devices, true)
             .await?;
         if let Some(origin) = origin {
             let context = adx_core::runtime::RuntimeRestore {
@@ -789,15 +791,17 @@ impl Sandboxd {
     }
 }
 
-pub fn start_request(
-    spec: &EnvironmentSpec,
+pub fn start_request<'a>(
+    launch: impl Into<crate::RuntimeLaunch<'a>>,
     runtime_id: &str,
     ownership_generation: u64,
     devices: &[adx_core::scheduling::DeviceAllocation],
     config: &Config,
 ) -> Result<proto::StartRequest> {
+    let launch = launch.into();
+    let spec = launch.spec;
     let mut request = build_start_request(
-        spec,
+        launch,
         runtime_id,
         ownership_generation,
         devices,
@@ -815,13 +819,14 @@ pub fn start_request(
 }
 
 pub(crate) fn build_start_request(
-    spec: &EnvironmentSpec,
+    launch: crate::RuntimeLaunch<'_>,
     runtime_id: &str,
     ownership_generation: u64,
     devices: &[adx_core::scheduling::DeviceAllocation],
     config: &Config,
     omit_profile_path_for_custom_rootfs: bool,
 ) -> Result<proto::StartRequest> {
+    let spec = launch.spec;
     spec.validate()?;
     adx_core::scheduling::validate_device_assignment(&spec.scheduling.devices, devices)?;
     if runtime_id.is_empty()
@@ -911,20 +916,12 @@ pub(crate) fn build_start_request(
             envs.insert("ADX_ENVD_ACCESS_TOKEN".into(), token.clone());
         }
     }
-    if let (Some(address), Some(secret)) = (
-        config.env.get("ADX_RUNTIME_CONTROL_ADDRESS"),
-        config.env.get("ADX_RUNTIME_CONTROL_SECRET"),
-    ) {
-        let identity = adx_core::runtime::RuntimeIdentity {
-            environment_id: spec.id.clone(),
-            runtime_id: runtime_id.into(),
-            ownership_generation,
-        };
+    if let Some(address) = config.env.get("ADX_RUNTIME_CONTROL_ADDRESS") {
+        let token = launch
+            .control_token
+            .ok_or_else(|| Error::Invalid("runtime control requires an execution token".into()))?;
         envs.insert("ADX_RUNTIME_CONTROL_ADDRESS".into(), address.clone());
-        envs.insert(
-            "ADX_RUNTIME_CONTROL_TOKEN".into(),
-            adx_protocol::runtime_stream::execution_token(secret.as_bytes(), &identity)?,
-        );
+        envs.insert("ADX_RUNTIME_CONTROL_TOKEN".into(), token.to_owned());
     }
     envs.remove("ADX_RESTORE_ORIGIN");
     envs.insert("ADX_ENVIRONMENT_ID".into(), spec.id.clone());
@@ -1492,9 +1489,6 @@ pub(crate) fn environment_network_policy(
 }
 
 fn runtime_control_peer(config: &Config) -> Result<Option<proto::NetworkEndpoint>> {
-    if !config.env.contains_key("ADX_RUNTIME_CONTROL_SECRET") {
-        return Ok(None);
-    }
     let Some(address) = config.env.get("ADX_RUNTIME_CONTROL_ADDRESS") else {
         return Ok(None);
     };
@@ -1655,12 +1649,12 @@ impl RuntimeDriver for Sandboxd {
         devices: &[adx_core::scheduling::DeviceAllocation],
         path: &Path,
     ) -> Result<IpAddr> {
-        self.restore_from(spec, runtime_id, generation, devices, path, None)
+        self.restore_from(spec.into(), runtime_id, generation, devices, path, None)
             .await
     }
     async fn restore_from(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
@@ -1670,7 +1664,7 @@ impl RuntimeDriver for Sandboxd {
         let started = tokio::time::Instant::now();
         let request = self
             .restore_request(
-                spec,
+                launch,
                 runtime_id,
                 generation,
                 devices,
@@ -1681,7 +1675,7 @@ impl RuntimeDriver for Sandboxd {
         let start = tokio::time::Instant::now();
         let result = self.execute_start(runtime_id, request, None).await;
         adx_observability::info!(
-            event = "environment_backend_restore_stages", environment_id = %spec.id,
+            event = "environment_backend_restore_stages", environment_id = %launch.spec.id,
             %runtime_id, request_ms, start_rpc_ms = start.elapsed().as_secs_f64() * 1_000.0,
             total_ms = started.elapsed().as_secs_f64() * 1_000.0,
             success = result.is_ok(), "backend restore stages completed"
@@ -1690,7 +1684,7 @@ impl RuntimeDriver for Sandboxd {
     }
     async fn restore_from_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
@@ -1698,7 +1692,7 @@ impl RuntimeDriver for Sandboxd {
         deadline: tokio::time::Instant,
     ) -> Result<IpAddr> {
         let request = self
-            .restore_request(spec, runtime_id, generation, devices, source)
+            .restore_request(launch, runtime_id, generation, devices, source)
             .await?;
         self.execute_start(runtime_id, request, Some(deadline))
             .await
@@ -1779,38 +1773,44 @@ impl RuntimeDriver for Sandboxd {
         devices: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<IpAddr> {
         let request = self
-            .execution_request(spec, runtime_id, ownership_generation, devices, false)
+            .execution_request(
+                spec.into(),
+                runtime_id,
+                ownership_generation,
+                devices,
+                false,
+            )
             .await?;
         self.execute_start(runtime_id, request, None).await
     }
 
     async fn restart_with_execd(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         record: &adx_core::EnvironmentRecord,
         tree: &crate::execd_history::VerifiedTree,
         deadline: tokio::time::Instant,
     ) -> Result<std::net::IpAddr> {
-        tree.recheck_restart(spec.execd_bind().ok_or(Error::Conflict)?)
+        tree.recheck_restart(launch.spec.execd_bind().ok_or(Error::Conflict)?)
             .await?;
         let id = &record.runtime.id;
         let owner = &record.assignment;
         let request = self
-            .execution_request(spec, id, owner.generation, &owner.devices, true)
+            .execution_request(launch, id, owner.generation, &owner.devices, true)
             .await?;
         self.execute_start(id, request, Some(deadline)).await
     }
 
     async fn start_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         deadline: tokio::time::Instant,
     ) -> Result<IpAddr> {
         let request = self
-            .execution_request(spec, runtime_id, generation, devices, false)
+            .execution_request(launch, runtime_id, generation, devices, false)
             .await?;
         self.execute_start(runtime_id, request, Some(deadline))
             .await
@@ -2444,33 +2444,25 @@ mod tests {
         assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_ADDRESS"));
         assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_TOKEN"));
         assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_SECRET"));
-        let secret = "0123456789abcdef0123456789abcdef";
         let config = Config {
-            env: HashMap::from([
-                (
-                    "ADX_RUNTIME_CONTROL_ADDRESS".into(),
-                    "http://node:19003".into(),
-                ),
-                ("ADX_RUNTIME_CONTROL_SECRET".into(), secret.into()),
-            ]),
+            env: HashMap::from([(
+                "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+                "http://node:19003".into(),
+            )]),
             ..Config::default()
         };
-        let request = start_request(&spec, "i-7", 7, &[], &config).unwrap();
-        let identity = adx_core::runtime::RuntimeIdentity {
-            environment_id: spec.id.clone(),
-            runtime_id: "i-7".into(),
-            ownership_generation: 7,
+        assert!(start_request(&spec, "i-7", 7, &[], &config).is_err());
+        let token = "af".repeat(32);
+        let launch = crate::RuntimeLaunch {
+            spec: &spec,
+            control_token: Some(&token),
         };
+        let request = start_request(launch, "i-7", 7, &[], &config).unwrap();
         assert_eq!(
             request.envs["ADX_RUNTIME_CONTROL_ADDRESS"],
             "http://node:19003"
         );
-        adx_protocol::runtime_stream::verify_token(
-            secret.as_bytes(),
-            &identity,
-            &request.envs["ADX_RUNTIME_CONTROL_TOKEN"],
-        )
-        .unwrap();
+        assert_eq!(request.envs["ADX_RUNTIME_CONTROL_TOKEN"], token);
         assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_SECRET"));
     }
     #[test]

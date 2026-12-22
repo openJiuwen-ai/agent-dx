@@ -84,6 +84,7 @@ async fn seed(redis: &common::Redis, count: usize) -> RedisStore {
         state: adx_core::EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "scale-000000-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

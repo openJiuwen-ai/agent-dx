@@ -7,7 +7,7 @@ use adx_core::{
 };
 use adx_protocol::{
     runtime as pb,
-    runtime_stream::{execution_token, ControlOperation},
+    runtime_stream::{token_hash, ControlOperation},
 };
 use adxlet::checkpoint::{
     CheckpointCooperation, LocalCheckpointStore, PauseRequest, ResumeRequest,
@@ -270,7 +270,7 @@ impl RuntimeDriver for Backend {
     }
     async fn restore_from(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         id: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -527,9 +527,9 @@ async fn fixture_with_control(
         runtime_id: "environment-1".into(),
         ownership_generation: 1,
     };
-    let secret = vec![9; 32];
-    let hub = RuntimeControlHub::new(secret.clone(), Duration::from_secs(5)).unwrap();
-    hub.expect(&identity).unwrap();
+    let token = "09".repeat(32);
+    let hub = RuntimeControlHub::new(Duration::from_secs(5)).unwrap();
+    hub.expect(&identity, token_hash(&token)).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(hub.clone().serve(listener));
@@ -552,7 +552,7 @@ async fn fixture_with_control(
     events
         .send(pb::RuntimeEvent {
             event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
-                token: execution_token(&secret, &identity).unwrap(),
+                token,
                 status_json: serde_json::to_vec(&status).unwrap(),
             })),
         })

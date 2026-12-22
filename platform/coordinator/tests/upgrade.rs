@@ -586,6 +586,7 @@ fn running_record() -> EnvironmentRecord {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "environment-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

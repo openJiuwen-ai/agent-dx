@@ -42,6 +42,7 @@ fn environment_identity_survives_runtime_replacement() {
         state: EnvironmentState::Running,
         revision: 1,
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: "environment-a-1".into(),
             ip: Some("10.0.0.1".parse().unwrap()),
         },
@@ -55,6 +56,7 @@ fn environment_identity_survives_runtime_replacement() {
     replace_runtime(
         &mut record,
         Runtime {
+            control_token_hash: Some([1; 32]),
             id: "environment-a-2".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

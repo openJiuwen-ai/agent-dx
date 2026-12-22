@@ -6,14 +6,15 @@
 runtime_control:
   listen: 10.231.16.1:19003
   advertised_address: http://10.231.16.1:19003
-  key_file: /opt/adx/data/runtime-control-key
 ```
 
 上述地址是示例，应替换为**运行环境内可以访问的本节点 IPv4 地址**。当前固定 sandboxd 的网络策略使用 IPv4 CIDR，控制地址不接受域名或 IPv6，配置校验会直接拒绝。`127.0.0.1` 在独立网络命名空间的运行环境内指向运行环境本身，不能用作普通 Runtime 的回连地址。Kubernetes 可使用节点 Pod IP 或实际可达的宿主地址；网络策略、路由和防火墙需要允许 Runtime 到该节点的 TCP 19003。端口可改，但 advertised_address 必须与实际监听和转发一致。
 
-`key_file` 必须为绝对路径。首次启动由 adxlet 创建父目录及随机主密钥，文件权限 0600，落盘后才使用；后续启动读取同一密钥。也可以部署时提供 32–4096 字节 UTF-8 密钥文件，权限 0600/0400。目录须可写，文件须随节点状态保留。它与管理员 API Key、Execd HTTP token、组件 mTLS 证书是不同凭证。
+adxlet 为每次新执行生成独立的随机 Token，在调用后端前登记摘要，允许 Execd 在 Start 返回前完成认证并上报 Ready。节点无需配置或保存控制流主密钥。控制流凭证独立于管理员 API Key、Execd HTTP Token 和组件 mTLS 证书。
 
-adxlet 自动注入 `ADX_RUNTIME_CONTROL_ADDRESS` 和按执行身份派生的 `ADX_RUNTIME_CONTROL_TOKEN`；主密钥不会进入实例环境。用户不需要在 SDK 的 env 中配置这些字段，普通请求中的同名值不会生效。恢复时按目标节点/执行身份刷新地址和凭证，Execd 重连到目标节点。
+adxlet 自动注入 `ADX_RUNTIME_CONTROL_ADDRESS` 和 `ADX_RUNTIME_CONTROL_TOKEN`，忽略普通请求中的同名值。恢复和冷重启使用新凭证。已发布的 Running 执行在 adxlet 重启时通过 Coordinator 权威记录中的 SHA-256 摘要接管。仅写入本地降级日志的执行仍按原有日志恢复流程处理。
+
+升级前应排空旧执行并移除 `runtime_control.key_file`。新版本无法接管没有摘要的旧 Running 记录。Coordinator 与 adxlet 需同步升级，避免混用不同版本的内部协议。
 
 使用 profile 配置时，可按 [`deployment-node-control-stream.yaml`](../../build/config/examples/deployment-node-control-stream.yaml) 写本节点配置：
 

@@ -312,6 +312,7 @@ fn record(id: &str, state: EnvironmentState) -> EnvironmentRecord {
             2
         },
         runtime: adx_core::Runtime {
+            control_token_hash: (state != EnvironmentState::Pending).then_some([1; 32]),
             id: format!("{id}-7"),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

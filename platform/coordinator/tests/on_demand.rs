@@ -199,13 +199,14 @@ impl RuntimeDriver for Backend {
     }
     async fn restore_from(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         runtime: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         path: &Path,
         _: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         assert_eq!(
             std::fs::read(path.join("memory")).unwrap(),
             b"continued-state:42"

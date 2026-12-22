@@ -112,6 +112,7 @@ async fn authority_cycles_are_silent_until_cleanup_failure_or_state_change() {
         state: EnvironmentState::Pending,
         revision: 0,
         runtime: adx_core::Runtime {
+            control_token_hash: None,
             id: format!("{}-1", spec.id),
             ip: None,
         },

@@ -1,6 +1,6 @@
 use super::*;
 use adx_core::runtime::{RuntimeIdentity, RuntimePhase, RuntimeStatus};
-use adx_protocol::{runtime as pb, runtime_stream::execution_token};
+use adx_protocol::{runtime as pb, runtime_stream::token_hash};
 use hyper_util::rt::TokioIo;
 use std::{
     io,
@@ -102,7 +102,7 @@ async fn hello(
     client: &mut pb::runtime_control_service_client::RuntimeControlServiceClient<
         tonic::transport::Channel,
     >,
-    secret: &[u8],
+    token: &str,
     state: &RuntimeStatus,
 ) -> (
     mpsc::Sender<pb::RuntimeEvent>,
@@ -112,7 +112,7 @@ async fn hello(
     events
         .send(pb::RuntimeEvent {
             event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
-                token: execution_token(secret, &state.identity).unwrap(),
+                token: token.to_owned(),
                 status_json: serde_json::to_vec(state).unwrap(),
             })),
         })
@@ -128,10 +128,10 @@ async fn hello(
 
 #[tokio::test]
 async fn registered_execution_outlives_the_registration_deadline() {
-    let secret = vec![7; 32];
-    let hub = RuntimeControlHub::new(secret.clone(), Duration::from_secs(1)).unwrap();
+    let token = "07".repeat(32);
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let state = status();
-    hub.expect(&state.identity).unwrap();
+    hub.expect(&state.identity, token_hash(&token)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(
@@ -139,7 +139,7 @@ async fn registered_execution_outlives_the_registration_deadline() {
             .serve_with_registration_timeout(listener, Duration::from_millis(100)),
     );
     let (mut client, closed) = connected_client(address).await;
-    let peer = hello(&mut client, &secret, &state).await;
+    let peer = hello(&mut client, &token, &state).await;
     hub.wait_ready(&state.identity).await.unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
@@ -158,17 +158,17 @@ async fn registered_execution_outlives_the_registration_deadline() {
 
 #[tokio::test]
 async fn stream_replacement_on_one_connection_keeps_the_replacement_alive() {
-    let secret = vec![7; 32];
-    let hub = RuntimeControlHub::new(secret.clone(), Duration::from_secs(1)).unwrap();
+    let token = "07".repeat(32);
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let mut state = status();
-    hub.expect(&state.identity).unwrap();
+    hub.expect(&state.identity, token_hash(&token)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(hub.clone().serve(listener));
     let (mut client, closed) = connected_client(address).await;
-    let first = hello(&mut client, &secret, &state).await;
+    let first = hello(&mut client, &token, &state).await;
     state.revision += 1;
-    let second = hello(&mut client, &secret, &state).await;
+    let second = hello(&mut client, &token, &state).await;
     hub.wait_ready(&state.identity).await.unwrap();
     drop(first);
     assert!(
@@ -187,18 +187,18 @@ async fn stream_replacement_on_one_connection_keeps_the_replacement_alive() {
 
 #[tokio::test]
 async fn replacement_connection_releases_old_tcp_without_closing_new_tcp() {
-    let secret = vec![7; 32];
-    let hub = RuntimeControlHub::new(secret.clone(), Duration::from_secs(1)).unwrap();
+    let token = "07".repeat(32);
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let mut state = status();
-    hub.expect(&state.identity).unwrap();
+    hub.expect(&state.identity, token_hash(&token)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(hub.clone().serve(listener));
     let (mut first_client, first_closed) = connected_client(address).await;
-    let first = hello(&mut first_client, &secret, &state).await;
+    let first = hello(&mut first_client, &token, &state).await;
     let (mut second_client, second_closed) = connected_client(address).await;
     state.revision += 1;
-    let second = hello(&mut second_client, &secret, &state).await;
+    let second = hello(&mut second_client, &token, &state).await;
     tokio::time::timeout(Duration::from_millis(300), first_closed.notified())
         .await
         .unwrap();
@@ -218,23 +218,25 @@ async fn replacement_connection_releases_old_tcp_without_closing_new_tcp() {
 
 #[tokio::test]
 async fn another_execution_cannot_share_an_owned_tcp_connection() {
-    let secret = vec![7; 32];
-    let hub = RuntimeControlHub::new(secret.clone(), Duration::from_secs(1)).unwrap();
+    let token = "07".repeat(32);
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let state = status();
     let mut other = state.clone();
     other.identity.runtime_id = "transport-proof-2".into();
     other.identity.ownership_generation = 2;
-    hub.expect(&state.identity).unwrap();
-    hub.expect(&other.identity).unwrap();
+    hub.expect(&state.identity, token_hash(&token)).unwrap();
+    let other_token = "ab".repeat(32);
+    hub.expect(&other.identity, token_hash(&other_token))
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(hub.clone().serve(listener));
     let (mut client, closed) = connected_client(address).await;
-    let first = hello(&mut client, &secret, &state).await;
+    let first = hello(&mut client, &token, &state).await;
     let (send, receive) = mpsc::channel(4);
     send.send(pb::RuntimeEvent {
         event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
-            token: execution_token(&secret, &other.identity).unwrap(),
+            token: other_token,
             status_json: serde_json::to_vec(&other).unwrap(),
         })),
     })
@@ -265,10 +267,10 @@ async fn another_execution_cannot_share_an_owned_tcp_connection() {
 
 #[tokio::test]
 async fn retired_execution_closes_its_tcp_connection_with_client_channel_alive() {
-    let secret = vec![7; 32];
-    let hub = RuntimeControlHub::new(secret.clone(), Duration::from_secs(1)).unwrap();
+    let token = "07".repeat(32);
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let state = status();
-    hub.expect(&state.identity).unwrap();
+    hub.expect(&state.identity, token_hash(&token)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(hub.clone().serve(listener));
@@ -292,7 +294,7 @@ async fn retired_execution_closes_its_tcp_connection_with_client_channel_alive()
     events
         .send(pb::RuntimeEvent {
             event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
-                token: execution_token(&secret, &state.identity).unwrap(),
+                token,
                 status_json: serde_json::to_vec(&state).unwrap(),
             })),
         })
@@ -320,7 +322,7 @@ async fn retired_execution_closes_its_tcp_connection_with_client_channel_alive()
 
 #[tokio::test]
 async fn tcp_peer_without_a_runtime_hello_is_closed_without_http2_keepalive() {
-    let hub = RuntimeControlHub::new(vec![7; 32], Duration::from_secs(1)).unwrap();
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server =

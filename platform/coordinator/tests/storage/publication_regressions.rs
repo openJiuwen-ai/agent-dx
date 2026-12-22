@@ -66,6 +66,7 @@ fn running() -> EnvironmentRecord {
             devices: vec![],
         },
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: "review-env-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -123,6 +124,8 @@ async fn receipt_recovery_scenario() {
         .await
         .unwrap();
     let mut restored = saved.result.unwrap();
+    assert!(restored.runtime.control_token_hash.is_none());
+    restored.runtime.control_token_hash = Some([2; 32]);
     restored.state = EnvironmentState::Running;
     restored.resources_held = true;
     restored.runtime.ip = Some("10.0.0.3".parse().unwrap());
@@ -167,6 +170,8 @@ async fn receipt_recovery_scenario() {
         .await
         .unwrap();
     let mut current = saved.result.unwrap();
+    assert!(current.runtime.control_token_hash.is_none());
+    current.runtime.control_token_hash = Some([3; 32]);
     current.state = EnvironmentState::Running;
     current.resources_held = true;
     current.runtime.ip = Some("10.0.0.4".parse().unwrap());

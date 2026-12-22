@@ -149,6 +149,22 @@ pub struct RuntimeRootfsIdentity {
     pub sha256: String,
 }
 
+/// Inputs scoped to one Start/Restore. The token must never enter a persisted spec.
+#[derive(Clone, Copy)]
+pub struct RuntimeLaunch<'a> {
+    pub spec: &'a EnvironmentSpec,
+    pub control_token: Option<&'a str>,
+}
+
+impl<'a> From<&'a EnvironmentSpec> for RuntimeLaunch<'a> {
+    fn from(spec: &'a EnvironmentSpec) -> Self {
+        Self {
+            spec,
+            control_token: None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
     fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
@@ -180,7 +196,7 @@ pub trait RuntimeDriver: Send + Sync {
     /// Cold restart of an existing execution bound to a verified historical tree.
     async fn restart_with_execd(
         &self,
-        _spec: &EnvironmentSpec,
+        _spec: crate::RuntimeLaunch<'_>,
         _record: &adx_core::EnvironmentRecord,
         _tree: &crate::execd_history::VerifiedTree,
         _deadline: tokio::time::Instant,
@@ -191,19 +207,22 @@ pub trait RuntimeDriver: Send + Sync {
     /// Prepare and start within the create deadline rather than the node RPC cap.
     async fn start_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         deadline: tokio::time::Instant,
     ) -> Result<std::net::IpAddr> {
-        tokio::time::timeout_at(deadline, self.start(spec, runtime_id, generation, devices))
-            .await
-            .map_err(|_| Error::Unavailable("runtime start deadline exceeded".into()))?
+        tokio::time::timeout_at(
+            deadline,
+            self.start(launch.spec, runtime_id, generation, devices),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("runtime start deadline exceeded".into()))?
     }
     async fn restore_from_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
@@ -213,7 +232,7 @@ pub trait RuntimeDriver: Send + Sync {
         tokio::time::timeout_at(
             deadline,
             self.restore_from(
-                spec,
+                launch,
                 runtime_id,
                 generation,
                 devices,
@@ -275,7 +294,7 @@ pub trait RuntimeDriver: Send + Sync {
     }
     async fn restore_from(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
@@ -287,7 +306,7 @@ pub trait RuntimeDriver: Send + Sync {
                 "runtime does not support snapshot cloning".into(),
             ));
         }
-        self.restore(spec, runtime_id, generation, devices, path)
+        self.restore(launch.spec, runtime_id, generation, devices, path)
             .await
     }
     /// Read-only inventory of managed runtimes. Failure is never an empty list.

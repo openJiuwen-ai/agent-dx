@@ -965,8 +965,7 @@ async fn failed_create_retries_late_backend_cleanup_without_polling() {
     };
     let (adapter, _server) = connect(server.clone()).await;
     let hooks = Arc::new(LifecycleHooks::default());
-    let hub = adxlet::control_stream::RuntimeControlHub::new(vec![7; 32], Duration::from_secs(1))
-        .unwrap();
+    let hub = adxlet::control_stream::RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let control = adxlet::runtime_control::RuntimeControlClient::new(50090, Duration::from_secs(1))
         .unwrap()
         .with_stream(hub);
@@ -1012,8 +1011,7 @@ async fn start_timeout_keeps_targeted_cleanup_for_late_backend() {
     };
     let (adapter, _server) = connect(server.clone()).await;
     let hooks = Arc::new(LifecycleHooks::default());
-    let hub = adxlet::control_stream::RuntimeControlHub::new(vec![7; 32], Duration::from_secs(1))
-        .unwrap();
+    let hub = adxlet::control_stream::RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let control = adxlet::runtime_control::RuntimeControlClient::new(50090, Duration::from_secs(1))
         .unwrap()
         .with_stream(hub);
@@ -1498,16 +1496,10 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
         }),
         dns: None,
     };
-    let env = HashMap::from([
-        (
-            "ADX_RUNTIME_CONTROL_ADDRESS".into(),
-            "http://10.231.16.1:19003".into(),
-        ),
-        (
-            "ADX_RUNTIME_CONTROL_SECRET".into(),
-            "0123456789abcdef0123456789abcdef".into(),
-        ),
-    ]);
+    let env = HashMap::from([(
+        "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+        "http://10.231.16.1:19003".into(),
+    )]);
     let mut spec = spec();
     spec.execution.network = Some(policy.clone());
     // A user-provided callback must never become a platform-owned ACL exception.
@@ -1515,8 +1507,13 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
         "ADX_RUNTIME_CONTROL_ADDRESS".into(),
         "http://10.99.1.1:5555".into(),
     );
+    let token = "12".repeat(32);
+    let launch = adxlet::RuntimeLaunch {
+        spec: &spec,
+        control_token: Some(&token),
+    };
     let request = start_request(
-        &spec,
+        launch,
         "i-1",
         1,
         &[],
@@ -1528,7 +1525,16 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
     .unwrap();
     let server = Server::default();
     let (adapter, _harness) = connect_with_env(server.clone(), env).await;
-    adapter.start(&spec, "i-1", 1, &[]).await.unwrap();
+    adapter
+        .start_with_deadline(
+            launch,
+            "i-1",
+            1,
+            &[],
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
     adapter
         .set_network_policy("i-1", Some(&policy), &[], None)
         .await
@@ -1599,7 +1605,6 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
 #[tokio::test]
 async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
     use adx_core::{execution as model, runtime::RuntimeIdentity};
-    use adx_protocol::runtime_stream::execution_token;
 
     let mut spec = spec();
     spec.execution.network = Some(model::NetworkPolicy {
@@ -1627,7 +1632,7 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
     spec.env
         .insert("ADX_RUNTIME_CONTROL_SECRET".into(), "old-secret".into());
     let target_address = "http://10.232.16.1:19004";
-    let target_secret = "target-node-secret-0123456789abcdef";
+    let target_token = "ab".repeat(32);
     let target = RuntimeIdentity {
         environment_id: spec.id.clone(),
         runtime_id: "i-2".into(),
@@ -1636,16 +1641,16 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
     let server = Server::default();
     let (adapter, _harness) = connect_with_env(
         server.clone(),
-        HashMap::from([
-            ("ADX_RUNTIME_CONTROL_ADDRESS".into(), target_address.into()),
-            ("ADX_RUNTIME_CONTROL_SECRET".into(), target_secret.into()),
-        ]),
+        HashMap::from([("ADX_RUNTIME_CONTROL_ADDRESS".into(), target_address.into())]),
     )
     .await;
     let checkpoint = tempfile::tempdir().unwrap();
     adapter
         .restore_from(
-            &spec,
+            adxlet::RuntimeLaunch {
+                spec: &spec,
+                control_token: Some(&target_token),
+            },
             &target.runtime_id,
             target.ownership_generation,
             &[],
@@ -1657,10 +1662,7 @@ async fn blocked_restore_uses_target_node_control_endpoint_and_credential() {
     let starts = server.starts.lock().unwrap();
     let request = &starts[0];
     assert_eq!(request.envs["ADX_RUNTIME_CONTROL_ADDRESS"], target_address);
-    assert_eq!(
-        request.envs["ADX_RUNTIME_CONTROL_TOKEN"],
-        execution_token(target_secret.as_bytes(), &target).unwrap()
-    );
+    assert_eq!(request.envs["ADX_RUNTIME_CONTROL_TOKEN"], target_token);
     assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_SECRET"));
     assert_eq!(
         request.checkpoint_info.as_ref().unwrap().checkpoint_dir,
@@ -1827,7 +1829,7 @@ async fn cold_start_uses_create_deadline_beyond_the_node_rpc_cap() {
         tokio::spawn(async move {
             adapter
                 .start_with_deadline(
-                    &spec(),
+                    (&spec()).into(),
                     "i-1",
                     1,
                     &[],
@@ -1851,7 +1853,7 @@ async fn expired_create_deadline_never_issues_start() {
     let (adapter, _server) = connect(server.clone()).await;
     assert!(adapter
         .start_with_deadline(
-            &spec(),
+            (&spec()).into(),
             "i-1",
             1,
             &[],
@@ -1969,7 +1971,7 @@ async fn backend_start_errors_preserve_non_timeout_status_and_message() {
         .await;
         let error = adapter
             .start_with_deadline(
-                &spec(),
+                (&spec()).into(),
                 "i-1",
                 1,
                 &[],
@@ -2158,8 +2160,7 @@ async fn periodic_authority_retires_failed_controller_and_reaps_late_runtime() {
     };
     let (adapter, _server) = connect(server.clone()).await;
     let hooks = Arc::new(LifecycleHooks::default());
-    let hub = adxlet::control_stream::RuntimeControlHub::new(vec![7; 32], Duration::from_secs(1))
-        .unwrap();
+    let hub = adxlet::control_stream::RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let control = adxlet::runtime_control::RuntimeControlClient::new(50090, Duration::from_secs(1))
         .unwrap()
         .with_stream(hub);
@@ -2655,6 +2656,7 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
         spec: old.clone(),
         assignment: assignment.clone(),
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "i-2".into(),
             ip: Some(ip),
         },

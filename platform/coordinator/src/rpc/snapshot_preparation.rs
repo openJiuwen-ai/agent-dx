@@ -1229,6 +1229,7 @@ mod tests {
             state: EnvironmentState::Running,
             revision: 8,
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: format!("{}-1", spec.id),
                 ip: None,
             },

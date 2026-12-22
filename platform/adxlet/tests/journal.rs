@@ -105,6 +105,7 @@ fn record(revision: u64) -> EnvironmentRecord {
             devices: vec![],
         },
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "i-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

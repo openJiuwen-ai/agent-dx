@@ -4,7 +4,7 @@ use adx_execd::runtime::{
     control::{CheckpointHooks, Controller, Handoff, HandoffOutcome},
     control_stream::{run, ControlStreamConfig},
 };
-use adx_protocol::runtime_stream::{execution_token, ControlOperation};
+use adx_protocol::runtime_stream::{token_hash, ControlOperation};
 use adxlet::control_stream::RuntimeControlHub;
 use std::{
     io,
@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::oneshot};
 
-const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
 fn identity() -> RuntimeIdentity {
     RuntimeIdentity {
         environment_id: "i".into(),
@@ -51,9 +51,9 @@ impl Drop for Test {
     }
 }
 async fn setup(token: Option<String>, armed: bool) -> Test {
-    let hub = RuntimeControlHub::new(SECRET.to_vec(), Duration::from_secs(2)).unwrap();
+    let hub = RuntimeControlHub::new(Duration::from_secs(2)).unwrap();
     if armed {
-        hub.expect(&identity()).unwrap();
+        hub.expect(&identity(), token_hash(TOKEN)).unwrap();
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -65,7 +65,7 @@ async fn setup(token: Option<String>, armed: bool) -> Test {
     let controller = Controller::new(identity(), Arc::new(Hooks(Mutex::new(Some(rx))))).unwrap();
     let config = ControlStreamConfig {
         address: address.clone(),
-        token: token.unwrap_or_else(|| execution_token(SECRET, &identity()).unwrap()),
+        token: token.unwrap_or_else(|| TOKEN.to_owned()),
     };
     let current = controller.clone();
     let client = tokio::spawn(async move {
@@ -234,7 +234,7 @@ async fn invalid_hello_does_not_replace_a_healthy_control_connection() {
     let rejected = client
         .open_control(tokio_stream::iter([pb::RuntimeEvent {
             event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
-                token: execution_token(SECRET, &identity()).unwrap(),
+                token: TOKEN.to_owned(),
                 status_json: serde_json::to_vec(&invalid).unwrap(),
             })),
         }]))
