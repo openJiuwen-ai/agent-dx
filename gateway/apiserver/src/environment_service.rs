@@ -2,6 +2,8 @@
 use crate::{
     clients::{authorize, Clients},
     contract,
+    errors::DenialDetail,
+    host_path_policy::QuotaDenial,
     metrics::Attempt,
     operations::{Kind, Operations},
     ownership::Cache,
@@ -257,6 +259,9 @@ impl EnvironmentService {
                         policy_revision = decision.revision,
                         "host_path denied by the Coordinator policy"
                     );
+                    if decision.quota_reason {
+                        return Err(quota_denial_status(decision.quota));
+                    }
                     return Err(Status::permission_denied(
                         "host_path is denied by denied_host_paths",
                     ));
@@ -907,6 +912,46 @@ pub(super) fn owner_covers_create(
             && cached.revision >= created.revision
             && cached.state == pb::EnvironmentState::Running as i32,
     )
+}
+
+fn quota_denial_status(quota: Option<QuotaDenial>) -> Status {
+    let message = quota.map_or_else(
+        || {
+            "Workspace quota exceeded for the requested host path. Reduce workspace usage and wait for the quota monitor to clear the block before creating another sandbox."
+                .to_owned()
+        },
+        |quota| {
+            format!(
+                "Workspace quota exceeded for the requested host path (used {}, limit {}). Reduce workspace usage and wait for the quota monitor to clear the block before creating another sandbox.",
+                format_bytes(quota.usage_bytes),
+                format_bytes(quota.limit_bytes)
+            )
+        },
+    );
+    let denial = DenialDetail {
+        reason: "WorkspaceQuotaExceeded".to_owned(),
+        usage_bytes: quota.map(|quota| quota.usage_bytes),
+        limit_bytes: quota.map(|quota| quota.limit_bytes),
+    };
+    match serde_json::to_vec(&serde_json::json!({ "denial": denial })) {
+        Ok(details) => Status::with_details(Code::PermissionDenied, message, details.into()),
+        Err(_) => Status::internal("denial detail encoding failed"),
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 fn map_create_owner_error(error: Status) -> Status {

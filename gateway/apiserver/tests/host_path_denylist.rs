@@ -59,7 +59,7 @@ fn frame(epoch: u64, revision: u64, paths: &[&str]) -> pb::HostPathPolicyFrame {
             .iter()
             .map(|path| pb::DeniedHostPath {
                 path: (*path).into(),
-                reason: "workspace quota exceeded".into(),
+                reason: "administrative block".into(),
                 comment: "ops ticket-123".into(),
                 created_at_unix_millis: 1_767_168_000_000,
             })
@@ -69,6 +69,19 @@ fn frame(epoch: u64, revision: u64, paths: &[&str]) -> pb::HostPathPolicyFrame {
 
 fn denied(error: &Status, expected: Code) {
     assert_eq!(error.code(), expected, "{error:?}");
+}
+
+fn quota_frame(path: &str, reason: &str) -> pb::HostPathPolicyFrame {
+    pb::HostPathPolicyFrame {
+        epoch: 1,
+        revision: 1,
+        entries: vec![pb::DeniedHostPath {
+            path: path.into(),
+            reason: reason.into(),
+            comment: "private operator note".into(),
+            created_at_unix_millis: 1_767_168_000_000,
+        }],
+    }
 }
 
 #[tokio::test]
@@ -156,6 +169,80 @@ async fn dynamic_policy_changes_apply_to_later_creates() {
         metrics.contains("adx_apiserver_host_path_policy_revision 3\n"),
         "{metrics}"
     );
+}
+
+#[tokio::test]
+async fn quota_reason_returns_readable_denial_and_bytes_without_changing_permissions() {
+    let service = wildcard_service();
+    service
+        .host_path_policy()
+        .apply(quota_frame(
+            "/mnt/workspaces/alice",
+            "workspace quota exceeded (used_bytes=12884901888, limit_bytes=10737418240)",
+        ))
+        .unwrap();
+    let error = service
+        .prepare_create(request("/mnt/workspaces/alice/subdir"), &caller())
+        .unwrap_err();
+    denied(&error, Code::PermissionDenied);
+    assert_eq!(
+        error.message(),
+        "Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB). Reduce workspace usage and wait for the quota monitor to clear the block before creating another sandbox."
+    );
+    let details: Value = serde_json::from_slice(error.details()).unwrap();
+    assert_eq!(details["denial"]["reason"], "WorkspaceQuotaExceeded");
+    assert_eq!(details["denial"]["usageBytes"], 12_884_901_888_u64);
+    assert_eq!(details["denial"]["limitBytes"], 10_737_418_240_u64);
+    assert!(!error.message().contains("private operator note"));
+}
+
+#[tokio::test]
+async fn old_quota_reason_has_no_numbers_and_ordinary_reasons_stay_unchanged() {
+    let service = wildcard_service();
+    service
+        .host_path_policy()
+        .apply(quota_frame("/mnt/old", "workspace quota exceeded"))
+        .unwrap();
+    let error = service
+        .prepare_create(request("/mnt/old"), &caller())
+        .unwrap_err();
+    denied(&error, Code::PermissionDenied);
+    assert!(error.message().contains("Workspace quota exceeded"));
+    assert!(!error.message().contains("used "));
+    let details: Value = serde_json::from_slice(error.details()).unwrap();
+    assert_eq!(details["denial"]["reason"], "WorkspaceQuotaExceeded");
+    assert!(details["denial"].get("usageBytes").is_none());
+
+    service
+        .host_path_policy()
+        .apply(quota_frame("/mnt/ordinary", "maintenance window"))
+        .unwrap();
+    let error = service
+        .prepare_create(request("/mnt/ordinary"), &caller())
+        .unwrap_err();
+    assert_eq!(error.message(), "host_path is denied by denied_host_paths");
+    assert!(error.details().is_empty());
+}
+
+#[tokio::test]
+async fn longest_matching_denial_selects_its_reason() {
+    let service = wildcard_service();
+    let mut policy = quota_frame("/mnt/workspaces", "maintenance window");
+    policy.entries.push(pb::DeniedHostPath {
+        path: "/mnt/workspaces/alice".into(),
+        reason: "workspace quota exceeded (used_bytes=2048, limit_bytes=1024)".into(),
+        comment: String::new(),
+        created_at_unix_millis: 1,
+    });
+    service.host_path_policy().apply(policy).unwrap();
+    let error = service
+        .prepare_create(request("/mnt/workspaces/alice/project"), &caller())
+        .unwrap_err();
+    assert!(error.message().contains("used 2.0 KiB, limit 1.0 KiB"));
+    let parent = service
+        .prepare_create(request("/mnt/workspaces/bob"), &caller())
+        .unwrap_err();
+    assert_eq!(parent.message(), "host_path is denied by denied_host_paths");
 }
 
 #[tokio::test]
