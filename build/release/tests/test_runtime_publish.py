@@ -23,6 +23,8 @@ class RuntimePublishTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.revision = "a" * 40
         self.release = "release-20261012.0-akernel.99"
+        self.current = json.loads(runtime.download_backend.PIN.read_text())
+        self.source = json.loads(runtime.download_backend.PIN.with_name("source.json").read_text())
         self.client = Mock()
         self.client.getObjectMetadata.return_value.status = 404
         self.client.putFile.return_value.status = 200
@@ -34,6 +36,7 @@ class RuntimePublishTests(unittest.TestCase):
             files = dict.fromkeys(runtime.download_backend.BACKEND_BINARIES, elf)
             files["manifest.json"] = json.dumps({
                 "sandboxd_revision": self.revision, "target": runtime.TARGETS[arch],
+                "source_files": self.source["files"],
                 "files": dict.fromkeys(files, hashlib.sha256(elf).hexdigest()),
             }).encode()
         else:
@@ -52,9 +55,12 @@ class RuntimePublishTests(unittest.TestCase):
         with patch.object(runtime.obs_upload, "configured_obs_client") as connect:
             pins = runtime.publish(self.root, self.revision, None, upload=False)
             connect.assert_not_called()
-        self.assertFalse(pins["published"])
-        self.assertNotIn("gvisor", pins)
-        backend = pins["sandboxd"]
+        self.assertFalse((self.root / "artifacts.json").exists())
+        backend = json.loads((self.root / "preview/artifacts.json").read_text())
+        self.assertEqual(backend, pins)
+        self.assertEqual(backend["gvisor"], self.current["gvisor"])
+        source = json.loads((self.root / "preview/source.json").read_text())
+        self.assertEqual(source, {**self.source, "revision": self.revision})
         self.assertEqual(backend["sandboxd_revision"], self.revision)
         for path, (arch, target) in zip(archives, runtime.TARGETS.items()):
             pin = backend["artifacts"][target]
@@ -87,8 +93,11 @@ class RuntimePublishTests(unittest.TestCase):
         with patch.object(runtime, "fetch_archive", side_effect=self.fetch), \
                 patch.object(runtime.obs_upload, "configured_obs_client", return_value=self.client):
             pins = runtime.publish(self.root, None, self.release, upload=True)
-        self.assertTrue(pins["published"])
-        self.assertNotIn("sandboxd", pins)
+        self.assertEqual(json.loads((self.root / "artifacts.json").read_text()), pins)
+        self.assertFalse((self.root / "source.json").exists())
+        self.assertEqual(pins["gvisor"]["release"], self.release)
+        self.assertEqual(pins["artifacts"], self.current["artifacts"])
+        self.assertEqual(pins["sandboxd_revision"], self.current["sandboxd_revision"])
         self.client.putFile.assert_not_called()
         self.client.close.assert_called_once()
         for arch, target in runtime.TARGETS.items():
@@ -114,5 +123,6 @@ class RuntimePublishTests(unittest.TestCase):
                 patch.object(runtime.obs_upload, "configured_obs_client", return_value=self.client):
             with self.assertRaisesRegex(RuntimeError, "readback"):
                 runtime.publish(self.root, self.revision, None, upload=True)
+        self.assertFalse((self.root / "artifacts.json").exists())
         self.client.putFile.assert_called_once()
         self.client.close.assert_called_once()

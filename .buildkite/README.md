@@ -46,8 +46,8 @@ Kubernetes deployment or PyPI credentials.
 | Build environment variable | Default | Accepted values |
 |---|---|---|
 | `ADX_RUNTIME_COMPONENT` | `both` | `sandboxd`, `gvisor`, `both` |
-| `ADX_SANDBOXD_REVISION` | Backend revision in `third_party/sandboxd/source.json` | Full lowercase commit SHA from `openJiuwen-ant/sandboxd` |
-| `ADX_GVISOR_RELEASE` | `RELEASE` in `build/release/download_runsc.py` | AKernel tag such as `release-20261012.0-akernel.4` |
+| `ADX_SANDBOXD_REVISION` | `sandboxd_revision` in `third_party/sandboxd/artifacts.json` | Full lowercase commit SHA from `openJiuwen-ant/sandboxd` |
+| `ADX_GVISOR_RELEASE` | `gvisor.release` in the same manifest | AKernel tag such as `release-20261012.0-akernel.4` |
 | `ADX_OBS_UPLOAD` | `0` | `0` verifies only, `1` publishes to the ADX release bucket |
 
 For example, set `ADX_RUNTIME_COMPONENT=gvisor` and `ADX_GVISOR_RELEASE=release-20261012.0-akernel.4`
@@ -65,14 +65,18 @@ includes its SHA256. Existing objects are reused after public download and
 digest verification. If interrupted, some objects can already exist. Retry
 with the same inputs. No rolling pointer is updated.
 
-Use `out/buildkite/runtime/runtime-pins.json` only after a successful build
-with `published: true`. A dry run reports proposed URLs. For sandboxd, copy
-the `sandboxd` object to `third_party/sandboxd/artifacts.json` and align
-`source.json` revision and files with `sandboxd_revision` and
-`sandboxd_source_files`, reviewing vendored protocol and license changes.
-For gVisor, update `RELEASE` and both target SHA256/SHA512 pairs in
-`build/release/download_runsc.py`. Review and test those changes separately.
-Publishing leaves the existing ADX pins and Base/nightly builds unchanged.
+After verified OBS publication, download `out/buildkite/runtime/artifacts.json`.
+It uses the format of [the checked-in runtime pins](../third_party/sandboxd/artifacts.json).
+The top-level `artifacts` map and `sandboxd_revision` select sandboxd.
+The `gvisor` section selects its release and both target archives.
+A single-component build retains the other component from the ADX checkout.
+Sandboxd builds also produce `source.json`, preserving the separate client protocol pin.
+Dry runs put the files under `out/buildkite/runtime/preview/` with proposed URLs only.
+
+Review the generated files against the latest `third_party/sandboxd/` before adoption.
+Apply only the selected component's changes, keeping the sandboxd source revision
+and file hashes in sync and checking vendored license and protocol changes.
+Publishing leaves Base and nightly builds on their checked-in versions.
 
 ## Pipeline controls
 

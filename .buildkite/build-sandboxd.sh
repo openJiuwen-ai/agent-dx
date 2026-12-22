@@ -5,7 +5,7 @@ arch=${1:?expected native architecture}
 [[ $(uname -s) == Linux && $(go env GOARCH) == "$arch" ]]
 go version | grep -F "go1.25.5 linux/$arch"
 [[ $(getconf GNU_LIBC_VERSION) == 'glibc 2.31' ]]
-revision=${ADX_SANDBOXD_REVISION:-$(python3 -c 'import json; print(json.load(open("third_party/sandboxd/source.json"))["revision"])')}
+revision=${ADX_SANDBOXD_REVISION:-$(python3 -c 'import json; print(json.load(open("third_party/sandboxd/artifacts.json"))["sandboxd_revision"])')}
 [[ $revision =~ ^[a-f0-9]{40}$ ]] || { echo 'Expected a full sandboxd commit SHA' >&2; exit 2; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

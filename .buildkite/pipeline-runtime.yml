@@ -47,8 +47,8 @@ steps:
     env: *linux
     command: &publish bash .buildkite/step.sh runtime bash .buildkite/publish-runtime.sh
     timeout_in_minutes: 30
-    artifact_paths: &results
-      - out/buildkite/runtime/runtime-pins.json
+    artifact_paths:
+      - out/buildkite/runtime/preview/*.json
       - out/buildkite/logs/step-runtime.log
     plugins:
       - kubernetes:
@@ -69,7 +69,9 @@ steps:
     env: *linux
     command: *publish
     timeout_in_minutes: 30
-    artifact_paths: *results
+    artifact_paths:
+      - out/buildkite/runtime/*.json
+      - out/buildkite/logs/step-runtime.log
     plugins:
       - kubernetes:
           podSpec:
