@@ -23,6 +23,19 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home" "$out"
 # The release target compiles two BPF objects with host clang. Supply only
 # the pinned headers from libbpf-dev, without installing Debian libraries.
+# Existing ADX image digests predate clang in Dockerfile.ci. Install only in
+# the disposable worker while those images are still in use.
+if ! command -v clang >/dev/null || ! command -v bzip2 >/dev/null; then
+  repo=ubuntu
+  if [[ $arch == arm64 ]]; then repo=ubuntu-ports; fi
+  for suite in focal focal-updates; do
+    echo "deb https://mirrors.aliyun.com/$repo $suite main universe"
+  done > "$work/build.list"
+  apt_options=(-o "Dir::Etc::sourcelist=$work/build.list" -o Dir::Etc::sourceparts=-
+    -o Acquire::Retries=3 -o Acquire::ForceIPv4=true -o Acquire::https::Timeout=30)
+  apt-get "${apt_options[@]}" update
+  DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" install -y --no-install-recommends clang bzip2
+fi
 clang --version
 curl -fsSL --proto '=https' --retry 3 --max-time 180 \
   "https://deb.debian.org/debian/pool/main/libb/libbpf/libbpf-dev_1.1.2-0+deb12u1_${arch}.deb" -o "$work/libbpf.deb"
