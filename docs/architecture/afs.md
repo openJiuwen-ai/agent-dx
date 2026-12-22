@@ -490,7 +490,7 @@ Home 排空超时后隔离 runtime 并保留未确认槽，返回 `NODE_TRANSFER
 的占用与隔离状态，清理错误计入停机失败。HIXL 构建的进程级看门狗覆盖 SDK 清理和 C/C++ 退出处理器。
 
 HIXL 缓冲写默认关闭。两端启用 `ownerfs_buffered_writes` 并由 Home 确认能力后，才使用 HIXL 写入已打开文件。
-显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。普通文件的 `create` 和 `mknod` 通过 gRPC 控制面创建，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。`O_DIRECT` 仍不支持。
+显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。`O_DIRECT` 仍不支持。
 默认每次读从 Home 获取当前数据，避免跨节点写入后重用旧字节或 EOF。只有数据不可变、打开期间授权稳定的
 部署才启用 `ownerfs_snapshot_reads`，允许只读句柄使用预读窗口和小文件目录批量。带 HIXL 的 Auto 路径也只在此选项开启时允许 gRPC OPEN 预取。
 Auto 写在发送 `PrepareWriteHixl` 或复用已授予的写槽之前，按本次缓冲写的正文长度选择通道。
