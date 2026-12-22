@@ -26,8 +26,7 @@ fn default_head_read_timeout_seconds() -> u64 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EgressServiceConfig {
-    /// Wildcard listener address of the Egress front door: sandbox outbound
-    /// traffic is diverted towards it.
+    /// Local IPv4 address for transparent delivery, or 0.0.0.0 for all interfaces.
     pub endpoint: String,
     /// Node-local control socket of the `egress_control` contract.
     #[serde(default)]
@@ -51,9 +50,11 @@ fn front_door(endpoint: &str) -> Result<SocketAddr> {
             "egress endpoint {endpoint} is not a socket address"
         ))
     })?;
-    if !address.is_ipv4() || !address.ip().is_unspecified() {
+    if !matches!(address.ip(), std::net::IpAddr::V4(ip)
+        if !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast())
+    {
         return Err(Error::Invalid(
-            "egress requires a wildcard IPv4 listener".into(),
+            "egress requires a local unicast IPv4 address or 0.0.0.0".into(),
         ));
     }
     Ok(address)
@@ -80,8 +81,10 @@ fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     // transparent option needs a borrowed socket2 handle before bind.
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
-    socket2::SockRef::from(&socket).set_ip_transparent_v4(true)?;
+    // IP_TRANSPARENT permits non-local binds. Bind normally first so a
+    // missing local address fails startup before we accept any traffic.
     socket.bind(addr)?;
+    socket2::SockRef::from(&socket).set_ip_transparent_v4(true)?;
     socket.listen(1024)
 }
 
@@ -230,6 +233,16 @@ mod tests {
     async fn test_service(dir: &Path) -> Result<EgressService> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         EgressService::from_listener(config(dir), listener).await
+    }
+
+    #[test]
+    fn accept_wildcard_and_specific_ipv4_front_doors() {
+        for endpoint in ["0.0.0.0:19004", "10.88.0.1:19004"] {
+            assert_eq!(front_door(endpoint).unwrap().to_string(), endpoint);
+        }
+        for endpoint in ["224.0.0.1:19004", "255.255.255.255:19004"] {
+            assert!(front_door(endpoint).is_err());
+        }
     }
 
     #[test]

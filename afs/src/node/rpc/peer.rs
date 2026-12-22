@@ -1472,14 +1472,9 @@ impl RemoteFiles for OwnerPeerClient {
         if flags & libc::O_TRUNC != 0 {
             self.invalidate_owner_body(&entry.identity.0);
         }
-        self.body_opened(
-            grant,
-            path,
-            &handle.opaque,
-            &entry.identity.0,
-            flags,
-            &entry.attributes,
-        );
+        // Create did not validate a prefetch generation, so its attributes
+        // cannot establish a read snapshot.
+        self.body_opened(grant, path, &handle.opaque, &entry.identity.0, flags, None);
         Ok(RemoteCreatedFile {
             file: remote_file(
                 grant,
@@ -1671,20 +1666,36 @@ impl RemoteFiles for OwnerPeerClient {
                 .attr
                 .ok_or_else(|| protocol_error("OwnerOpenReply missing attr"))?,
         )?;
-        if let (Some(generation), Some(bytes)) = (prefetch_generation, reply.prefetched_data) {
+        if flags & libc::O_TRUNC != 0 {
+            self.invalidate_owner_body(&identity.opaque);
+        }
+        let register = |snapshot| {
+            self.body_opened(
+                grant,
+                path,
+                &handle.opaque,
+                &identity.opaque,
+                flags,
+                snapshot,
+            );
+        };
+        if let Some(generation) = prefetch_generation
+            && (reply.prefetched_data.is_some() || self.hixl_read_session().is_some())
+        {
             let mut reads = self
                 .prefetched_reads
                 .lock()
                 .map_err(|_| protocol_error("OwnerFiles prefetch cache lock poisoned"))?;
-            // A completed mutation may have invalidated the file while OPEN
-            // was in flight. The identity is only known after the reply.
-            if reads.generation == generation
+            // Publish the handle under the generation lock. A mutation either
+            // invalidated OPEN already or will find the newly registered handle.
+            let current = reads.generation == generation
                 && !self.uncertain.contains(
                     &grant.home_node_id,
                     &grant.home_session_id,
                     &identity.opaque,
-                )
-            {
+                );
+            register(current.then_some(&attributes));
+            if current && let Some(bytes) = reply.prefetched_data {
                 reads.entries.insert(
                     handle.opaque.clone(),
                     PrefetchedOwnerRead {
@@ -1693,18 +1704,9 @@ impl RemoteFiles for OwnerPeerClient {
                     },
                 );
             }
+        } else {
+            register(None);
         }
-        if flags & libc::O_TRUNC != 0 {
-            self.invalidate_owner_body(&identity.opaque);
-        }
-        self.body_opened(
-            grant,
-            path,
-            &handle.opaque,
-            &identity.opaque,
-            flags,
-            &attributes,
-        );
         Ok((
             remote_file(
                 grant,
@@ -1811,8 +1813,8 @@ impl RemoteFiles for OwnerPeerClient {
         size: usize,
     ) -> afs_error::Result<prost::bytes::Bytes> {
         validate_length(size).map_err(|error| error.0)?;
-        if let Some(bytes) = self.try_hixl_reply(grant, file, offset, size) {
-            return Ok(bytes);
+        if let Some(reply) = self.try_hixl_reply(grant, file, offset, size) {
+            return reply;
         }
         if self.data_mode == DataMode::Grpc {
             if size != 0

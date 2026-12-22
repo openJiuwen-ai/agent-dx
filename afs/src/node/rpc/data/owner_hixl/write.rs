@@ -108,11 +108,6 @@ impl OwnerHixlService {
         peer: String,
         request: OwnerPrepareWriteHixlRequest,
     ) -> Result<Response<OwnerPrepareWriteHixlReply>, Status> {
-        if !self.buffered_writes {
-            return Err(super::unsupported_status(
-                "OwnerFs HIXL buffered writes are disabled",
-            ));
-        }
         let service = self.clone();
         self.spawn_phase(Operation::Prepare, move || {
             service.prepare_write_blocking(&peer, request)
@@ -127,11 +122,6 @@ impl OwnerHixlService {
         peer: String,
         request: OwnerFinishWriteHixlRequest,
     ) -> Result<Response<OwnerCommitWriteHixlReply>, Status> {
-        if !self.buffered_writes {
-            return Err(super::unsupported_status(
-                "OwnerFs HIXL buffered writes are disabled",
-            ));
-        }
         let service = self.clone();
         self.spawn_phase(Operation::Validate, move || {
             service.commit_write_blocking(&peer, &request)
@@ -146,11 +136,6 @@ impl OwnerHixlService {
         peer: String,
         request: OwnerAbortWriteHixlRequest,
     ) -> Result<Response<OwnerAbortWriteHixlReply>, Status> {
-        if !self.buffered_writes {
-            return Err(super::unsupported_status(
-                "OwnerFs HIXL buffered writes are disabled",
-            ));
-        }
         let service = self.clone();
         self.spawn_phase(Operation::Release, move || {
             service.abort_write_blocking(&peer, request)

@@ -12,7 +12,7 @@ public:
 };
 
 uint32_t AdxlEngine::MallocMem(MemType type, size_t bytes, void **address) {
-    if (type != MEM_HOST || bytes != 2U * 1024U * 1024U) { std::abort(); }
+    if (type != MEM_HOST || bytes != 1024U * 1024U * 1024U) { std::abort(); }
     const char *scenario = std::getenv("AFS_FABRIC_ALLOCATOR_SCENARIO");
     if (scenario == nullptr) { std::abort(); }
     if (std::strcmp(scenario, "adxl-alloc-failure") == 0) { return 203900U; }

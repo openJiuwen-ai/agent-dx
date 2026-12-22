@@ -110,13 +110,6 @@ admin = PRIVATE / 'admin-key'
 if not admin.exists():
     admin.write_text(secrets.token_hex(32))
     admin.chmod(0o600)
-# Administrator of the business tenant: access artifacts are tenant-scoped,
-# so publishing policies for e2e-owned environments needs an administrator
-# whose tenant matches the environment owner.
-admin_e2e = PRIVATE / 'admin-e2e-key'
-if not admin_e2e.exists():
-    admin_e2e.write_text(secrets.token_hex(32))
-    admin_e2e.chmod(0o600)
 
 
 def tls(n, peers):
@@ -277,7 +270,6 @@ if node == 'node1':
         },
         'bootstrap_credentials': [
             {'key_file': str(admin), 'tenant_id': 'admin', 'administrator': True, 'expires_at_unix_seconds': 0},
-            {'key_file': str(admin_e2e), 'tenant_id': 'e2e', 'administrator': True, 'expires_at_unix_seconds': 0},
             {'key_file': str(key), 'tenant_id': 'e2e', 'administrator': False, 'expires_at_unix_seconds': 0},
             {'key_file': str(other), 'tenant_id': 'e2e-other', 'administrator': False, 'expires_at_unix_seconds': 0},
         ],
