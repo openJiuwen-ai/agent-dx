@@ -346,6 +346,7 @@ impl AgentState {
                 phase: ReceiptPhase::Reserved,
                 updated_unix_ms: now,
                 lease_until_unix_ms: now.saturating_add(LEASE_MS),
+                forwarding_unix_ms: None,
             };
             let unsettled = unsettled_key(&receipt)?;
             checks.extend([check(&key, &member_record), missing(&unsettled)]);
@@ -714,6 +715,10 @@ impl AgentState {
             let now = self.store.time_ms().await?;
             let mut cutoff = deadline;
             let mut checks = vec![check(&key, &record)];
+            let first_forwarding = matches!(
+                (kind, receipt.phase),
+                (ReceiptUpdateKind::Forwarding, ReceiptPhase::Reserved)
+            );
             match (kind, receipt.phase) {
                 (ReceiptUpdateKind::Forwarding, ReceiptPhase::Reserved)
                 | (ReceiptUpdateKind::Renew, ReceiptPhase::Forwarding) => {
@@ -751,6 +756,9 @@ impl AgentState {
                 return Err(Error::Conflict(
                     "receipt lease or forwarding deadline elapsed".into(),
                 ));
+            }
+            if first_forwarding {
+                receipt.forwarding_unix_ms = Some(now);
             }
             receipt.updated_unix_ms = now;
             let write = put(&key, &receipt)?;
