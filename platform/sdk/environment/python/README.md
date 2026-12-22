@@ -682,6 +682,13 @@ published ports with the highest rule priority so a user default-deny policy
 cannot cut the control route. User priorities must be in `1..UINT32_MAX-1`.
 Enforcement is provided by sandboxd's network policy implementation.
 
+After each acknowledged update, the owning SDK reconnects the reverse tunnel
+asynchronously. It waits for overlapping policy calls to finish and allows
+5 ms for a back-to-back update before dialing. A further acknowledged
+update during a WebSocket handshake retires that attempt and starts a
+new one for the same session. Policy acknowledgement
+does not guarantee that the replacement tunnel is already connected.
+
 To configure concurrent reverse-tunnel requests, pass `tunnel_max_inflight=32`
 with `upstream=` when creating an Environment. The default is 32; the supported
 range is 1–64. The server must advertise `tunnel-concurrency-v1` and confirm the

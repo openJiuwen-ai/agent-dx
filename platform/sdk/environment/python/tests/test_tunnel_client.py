@@ -862,6 +862,11 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
         async def backoff(seconds):
             delays.append(seconds)
 
+        async def pending_upgrade(*_args):
+            self.reconnect()
+            self.reconnect()
+            await asyncio.Future()
+
         def connect(*_args, **_kwargs):
             event = next(attempts, "stop")
             delays.append("dial")
@@ -873,7 +878,10 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
             ws.send = mock.AsyncMock()
             ws.transport.is_closing.return_value = False
             context = mock.MagicMock()
-            context.__aenter__.return_value = ws
+            if event == "pending":
+                context.__aenter__.side_effect = pending_upgrade
+            else:
+                context.__aenter__.return_value = ws
             return context
 
         async def proxy(ws, _context):
@@ -927,6 +935,75 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
         )
         self.assertEqual(await self.reconnect_delays(["duplicate", "peer"]), ["dial", "dial", 1, "dial"])
 
+    async def test_policy_redial_coalesces_back_to_back_updates(self):
+        TunnelClient.__init__(self, "127.0.0.1:1")
+        loop = asyncio.get_running_loop()
+        self._loop = mock.Mock(wraps=loop)
+        releases = asyncio.Queue()
+
+        def schedule(delay, callback, delta):
+            releases.put_nowait((delay, callback, delta))
+
+        self._loop.call_later.side_effect = schedule
+        stack = mock.Mock(enter_async_context=mock.AsyncMock())
+        connection = object()
+
+        async def release_update():
+            delay, callback, delta = await asyncio.wait_for(releases.get(), 2)
+            self.assertEqual(delay, tunnel_client._POLICY_COALESCE_SECONDS)
+            callback(delta)
+
+        with self.policy_update():
+            task = asyncio.create_task(self._open_websocket(stack, connection))
+        with self.policy_update():
+            await release_update()
+            stack.enter_async_context.assert_not_called()
+        await release_update()
+        await asyncio.wait_for(task, 2)
+        stack.enter_async_context.assert_awaited_once_with(connection)
+
+    async def test_duplicate_updates_during_upgrade_preserve_dial_backoff(self):
+        delays = await asyncio.wait_for(self.reconnect_delays(["failed", "pending", "failed"]), 2)
+        self.assertEqual(delays, ["dial", 1, "dial", "dial", 2, "dial"])
+
+    async def test_stop_and_cancellation_during_upgrade_do_not_redial(self):
+        for action in ("stop", "cancel"):
+            with self.subTest(action=action):
+                await self.check_pending_shutdown(action)
+
+    async def check_pending_shutdown(self, action):
+        TunnelClient.__init__(self, "127.0.0.1:1")
+        self._loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def upgrade(*_args):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                closed.set()
+
+        with mock.patch.object(tunnel_client.ws_client, "connect") as connect:
+            connect.return_value.__aenter__.side_effect = upgrade
+            task = asyncio.create_task(self._connect_loop("ws://localhost/tunnel"))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                if action == "stop":
+                    self.stop()
+                    await asyncio.wait_for(task, 2)
+                else:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertTrue(closed.is_set())
+                self.assertIsNone(self._opening)
+                connect.assert_called_once()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await self._close_shared_http_client()
+
     async def test_policy_notification_during_close_does_not_bypass_backoff(self):
         for event in ("timeout", "closing", "close_frame", "timeout_after_abort"):
             with self.subTest(event=event):
@@ -972,6 +1049,40 @@ class TunnelClientReconnectTests(unittest.IsolatedAsyncioTestCase):
                 client.reconnect()
                 loop.call_soon_threadsafe.assert_not_called()
                 ws.transport.abort.assert_not_called()
+
+    async def test_policy_update_replaces_in_progress_handshake(self):
+        connected = asyncio.Queue()
+        opening = asyncio.Event()
+        release = asyncio.Event()
+        attempts = 0
+
+        async def hold_second_handshake(_ws, _request):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                opening.set()
+                await release.wait()
+                raise asyncio.CancelledError()
+
+        async def peer(ws):
+            await connected.put(json.loads(await ws.recv()))
+            await ws.wait_closed()
+
+        client = TunnelClient("127.0.0.1:1")
+        async with serve(peer, "127.0.0.1", 0, process_request=hold_second_handshake) as server:
+            url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            try:
+                self.assertTrue(await asyncio.to_thread(client.start, url, 2))
+                first = await asyncio.wait_for(connected.get(), 2)
+                client.reconnect()
+                await asyncio.wait_for(opening.wait(), 2)
+                client.reconnect()
+                replacement = await asyncio.wait_for(connected.get(), 2)
+                self.assertEqual(replacement["session_id"], first["session_id"])
+                self.assertEqual(attempts, 3)
+            finally:
+                release.set()
+                await asyncio.to_thread(client.stop)
 
     async def test_reconnect_replaces_unresponsive_ws_without_restarting_session(self):
         connected = asyncio.Queue()
