@@ -6,6 +6,7 @@ import ssl
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
+from urllib.parse import urljoin
 
 import httpx
 
@@ -40,7 +41,7 @@ class HttpTests(unittest.TestCase):
                                 ("https://host/", "https://host"), ("http://host", "http://host")):
             os.environ["ADX_SERVER_ADDRESS"] = address
             self.assertEqual(self.invoke([httpx.Response(200, json=[])], "list", "-q"), (0, "", ""))
-            self.assertEqual(str(self.calls[-1].url), target + "/api/instances?pageSize=1000")
+            self.assertEqual(str(self.calls[-1].url), urljoin(target, "/api/instances?pageSize=1000"))
 
     def test_c03_rejected_certificate_is_not_retried(self):
         failure = httpx.ConnectError("certificate verify failed")
@@ -49,6 +50,19 @@ class HttpTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("certificate verify failed", err)
         self.assertEqual(len(self.calls), 1)
+
+    def test_l02_null_cursor_finishes_after_all_pages(self):
+        for terminal in (None, ""):
+            first = httpx.Response(200, json={"items": [{"id": "a", "status": "running"}], "nextPageToken": "next"})
+            last = httpx.Response(200, json={"items": [{"id": "b", "status": "running"}], "nextPageToken": terminal})
+            self.assertEqual(self.invoke([first, last], "list", "-q"), (0, "a\nb\n", ""))
+
+    def test_l02_falsey_non_string_cursors_are_invalid(self):
+        for token in (0, False, [], {}):
+            page = httpx.Response(200, json={"items": [{"id": "a", "status": "running"}], "nextPageToken": token})
+            code, out, err = self.invoke([page], "list", "--quiet")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("page token", err)
 
     def test_l02_cursor_encoded_legacy_page(self):
         first = httpx.Response(200, json={"items": [], "nextPageToken": "one+/=&"})

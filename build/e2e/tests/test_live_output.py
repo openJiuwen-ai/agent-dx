@@ -182,14 +182,19 @@ class LiveOutputTests(unittest.TestCase):
                     result = run.output / 'sdk/sdk-result.json'
                     result.parent.mkdir(parents=True, exist_ok=True)
                     result.write_text(json.dumps({'instances': []}))
+                if 'data-plane' in args:
+                    cases = [{'id': name, 'status': 'passed'} for name in driver.CLI_CASES]
+                    return json.dumps({'cases': cases})
                 if 'capacity' in args:
                     raise RuntimeError('capacity assertion failed')
+                return ''
 
             run.execute = execute
             console = io.StringIO()
             with contextlib.redirect_stdout(console), self.assertRaisesRegex(RuntimeError, 'capacity assertion'):
                 run.scenarios(checks)
             self.assertEqual(checks, ['sdk', 'data-plane', 'lifecycle', 'auth'])
+            self.assertEqual([c['id'] for c in run.case_results[1]['subcases']], list(driver.CLI_CASES))
             self.assertEqual(
                 [r['status'] for r in run.case_results], ['passed', 'passed', 'passed', 'passed', 'failed']
             )

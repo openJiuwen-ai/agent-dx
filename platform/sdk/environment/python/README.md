@@ -52,7 +52,8 @@ adx-environment delete "$id"
   stdout/stderr and the remote exit code.
 - `exec -it ID` opens a PTY with `/bin/bash` by default. Use
   `exec -it ID -- /bin/sh` for minimal images. Put options for the
-  remote program after `--`. A pipe also allocates a PTY. EOF closes
+  remote program after `--`. A pipe also allocates a PTY and forwards
+  literal `0x1D` bytes. Only terminal input treats Ctrl+] as an escape. EOF closes
   input and waits for final output. The 60-second startup deadline does
   not limit an attached session. Ctrl+] disconnects with status 0, a
   local interrupt returns 130 and connection failure returns 1.

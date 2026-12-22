@@ -7,7 +7,7 @@ import socket
 import subprocess
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from adx_environment import ConnectionConfig, Environment
 from cli_acceptance import Client, cleanup, create
@@ -27,7 +27,7 @@ def baseline(executable, cli, *args, code=0):
 
 def check_tls(connection, ca, *cmd):
     """A localhost-only certificate must fail against 127.0.0.1 and without the private CA."""
-    port = urlsplit('//' + connection.server_address).port
+    port = urlsplit(urlunsplit(('https', connection.server_address, '', '', ''))).port
     with socket.create_server(('127.0.0.1', 0)) as gateway:
         cli = Client(connection, ca)
         cli.env.update(ADX_GATEWAY_ADDRESS=f'127.0.0.1:{gateway.getsockname()[1]}', ADX_GATEWAY_TLS='1')

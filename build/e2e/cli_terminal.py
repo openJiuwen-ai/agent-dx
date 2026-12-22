@@ -11,6 +11,7 @@ import termios
 import time
 import uuid
 from contextlib import contextmanager
+from pathlib import PurePosixPath
 
 
 class Console:
@@ -79,7 +80,7 @@ def terminal_cases(cli, env_id):
 def concurrency(cli, env_id):
     """F02. Ensure the ordinary command is running before detaching one PTY."""
     unique = uuid.uuid4().hex
-    path = '/tmp/cli-' + unique
+    path = PurePosixPath('/tmp') / f'cli-{unique}'
     command = f'mkfifo {path} && echo ready > {path}.ready && read -r x < {path} && printf "plain:%s" "$x"; exit 9'
     first_id, second_id = 'first-' + unique, 'second-' + unique
     second_cmd = f'echo {second_id}; read x; echo "PTY:$x"; exit 7'
@@ -120,9 +121,9 @@ def disconnect(cli, env_id):
     import copy
     import socket
     from concurrent.futures import ThreadPoolExecutor
-    from urllib.parse import urlsplit
+    from urllib.parse import urlsplit, urlunsplit
 
-    endpoint = urlsplit('//' + cli.env['ADX_SERVER_ADDRESS'])
+    endpoint = urlsplit(urlunsplit(('wss', cli.env['ADX_SERVER_ADDRESS'], '', '', '')))
     marker = uuid.uuid4().hex
     broken = copy.copy(cli)
     broken.env = cli.env.copy()

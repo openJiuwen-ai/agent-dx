@@ -1,4 +1,5 @@
 """CLI contracts including failures that must never feed partial IDs to a pipeline."""
+import argparse
 import io
 import os
 import unittest
@@ -6,6 +7,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from adx_environment import cli
+
+
+class ParserExit(Exception):
+    """Intercept argparse's exit hook without terminating the test runner."""
 
 
 class CliTests(unittest.TestCase):
@@ -20,11 +25,13 @@ class CliTests(unittest.TestCase):
         self.client = self.factory.return_value
 
     def call(self, *args):
-        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err, \
+                patch.object(argparse.ArgumentParser, "exit", side_effect=ParserExit) as exit_hook:
             try:
                 code = cli.main(list(args))
-            except SystemExit as error:
-                code = error.code
+            except ParserExit:
+                status = exit_hook.call_args.args
+                code = status[0] if status else 0
         return code, out.getvalue(), err.getvalue()
 
     def test_c01_help_and_errors(self):

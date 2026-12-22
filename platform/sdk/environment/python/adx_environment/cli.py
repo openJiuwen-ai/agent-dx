@@ -7,7 +7,7 @@ import re
 import sys
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -32,7 +32,7 @@ def _connection(args):
     raw = os.environ.get("ADX_SERVER_ADDRESS", "").strip()
     if not raw:
         raise RuntimeError("ADX_SERVER_ADDRESS is not set")
-    address = urlsplit(raw if "://" in raw else "//" + raw)
+    address = urlsplit(raw if "://" in raw else urlunsplit(("", raw, "", "", "")))
     if address.scheme not in ("", "https", "http") or not address.hostname or address.username is not None:
         raise ValueError("invalid ADX_SERVER_ADDRESS")
     if address.query or address.fragment or address.path not in ("", "/"):
@@ -125,7 +125,9 @@ def _running(client):
                 if not isinstance(tenant, str) or not tenant.isprintable():
                     raise ValueError("invalid tenant in instance list")
                 rows.append((_validate_id(item.get("id")), tenant))
-        token = page.get("nextPageToken", "")
+        token = page.get("nextPageToken")
+        if token is None:
+            return rows
         if not isinstance(token, str) or token in seen:
             raise ValueError("invalid or repeated instance page token")
         if not token:

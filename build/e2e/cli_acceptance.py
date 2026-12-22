@@ -40,9 +40,11 @@ def check_execution(cli, env_id):
                         'test -t 0 && printf "PTY:%s" "$1"; exit 17', 'sh', 'a b', code=17)
     if b'PTY:a b' not in out or b'Connecting to' not in err:
         raise AssertionError(('PTY argv or stream mismatch', out, err))
+    # ASCII GS is a local escape only when stdin is a terminal.
+    payload = b'cli-\x1dinput'
     out, _ = cli.call('exec', '-it', env_id, '--', '/bin/sh', '-c',
-                      'input=$(cat); printf "tail:%s" "$input"', data=b'cli-input')
-    if b'tail:cli-input' not in out:
+                      'input=$(cat); printf "tail:%s" "$input"; exit 17', data=payload, code=17)
+    if b'tail:' + payload not in out:
         raise AssertionError(('missing output after EOF', out))
     marker = 'cli-' + uuid.uuid4().hex
     cli.call('exec', env_id, f'umask 022 && printf cli > /tmp/{marker}')
