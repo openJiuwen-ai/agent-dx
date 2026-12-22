@@ -81,6 +81,7 @@ const OUTBOUND_CONTROL_RESERVE: usize = 32;
 const CONTROL_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const TERMINATED_STREAM_TTL: Duration = Duration::from_secs(30);
 const TERMINATED_STREAM_LIMIT: usize = 1024;
+const PENDING_CANCELLATION_LIMIT: usize = 1024;
 
 type HeaderList = Vec<(String, String)>;
 
@@ -467,9 +468,49 @@ struct ActiveClient {
     shutdown: oneshot::Sender<()>,
 }
 
+struct PendingCancellation {
+    message: String,
+    created_at: Instant,
+}
+
+struct PendingCancellationDelivery {
+    state: Arc<State>,
+    generation: u64,
+    session_id: String,
+    id: String,
+    message: String,
+    delivered: bool,
+}
+
+impl PendingCancellationDelivery {
+    fn mark_delivered(&mut self) {
+        self.delivered = true;
+    }
+}
+
+impl Drop for PendingCancellationDelivery {
+    fn drop(&mut self) {
+        if self.delivered {
+            return;
+        }
+        self.state.requeue_undelivered_cancellation(
+            self.generation,
+            &self.session_id,
+            std::mem::take(&mut self.id),
+            std::mem::take(&mut self.message),
+        );
+    }
+}
+
+enum SendOutboundError {
+    Full(OutboundMessage),
+    Disconnected(OutboundMessage),
+}
+
 struct OutboundMessage {
     message: Message,
     _data_permit: Option<OwnedSemaphorePermit>,
+    pending_cancel: Option<Box<PendingCancellationDelivery>>,
 }
 
 struct NegotiatedConnection {
@@ -852,6 +893,9 @@ struct State {
     /// Recently closed response ids absorb the peer's already-granted window
     /// without turning a single downstream cancellation into a tunnel reset.
     terminated_streams: Mutex<HashMap<(u64, String), Instant>>,
+    /// Undelivered downstream cancellation notices for disconnected resumable
+    /// sessions, replayed as `Frame::Error` when the same session resumes.
+    pending_cancellations: Mutex<HashMap<String, HashMap<String, PendingCancellation>>>,
     /// Monotonic identity of the active TunnelClient connection.
     active_generation: AtomicU64,
     /// Generation that already timed out negotiation and selected V1 fallback.
@@ -876,6 +920,7 @@ impl Default for State {
             response_streams: Mutex::new(HashMap::new()),
             stream_credits: Mutex::new(HashMap::new()),
             terminated_streams: Mutex::new(HashMap::new()),
+            pending_cancellations: Mutex::new(HashMap::new()),
             active_generation: AtomicU64::new(0),
             legacy_generation: AtomicU64::new(0),
             negotiated: Mutex::new(None),
@@ -904,21 +949,57 @@ impl State {
         }
     }
 
-    fn send_message_for_generation(&self, generation: u64, message: Message) -> Result<(), ()> {
+    fn send_outbound_for_generation(
+        &self,
+        generation: u64,
+        outbound: OutboundMessage,
+    ) -> Result<(), SendOutboundError> {
         let guard = self.active_client.lock().unwrap();
-        match guard
+        let result = match guard
             .as_ref()
             .filter(|client| client.generation == generation)
         {
-            Some(client) => client
-                .sender
-                .try_send(OutboundMessage {
-                    message,
-                    _data_permit: None,
-                })
-                .map_err(|_| ()),
-            None => Err(()),
-        }
+            Some(client) => match client.sender.try_send(outbound) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(outbound)) => {
+                    Err(SendOutboundError::Full(outbound))
+                }
+                Err(mpsc::error::TrySendError::Closed(outbound)) => {
+                    Err(SendOutboundError::Disconnected(outbound))
+                }
+            },
+            None => Err(SendOutboundError::Disconnected(outbound)),
+        };
+        drop(guard);
+        result
+    }
+
+    async fn send_outbound_for_generation_wait(
+        &self,
+        generation: u64,
+        outbound: OutboundMessage,
+    ) -> Result<(), ()> {
+        let sender = self
+            .active_client
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|client| client.generation == generation)
+            .map(|client| client.sender.clone())
+            .ok_or(())?;
+        sender.send(outbound).await.map_err(|_| ())
+    }
+
+    fn send_message_for_generation(&self, generation: u64, message: Message) -> Result<(), ()> {
+        self.send_outbound_for_generation(
+            generation,
+            OutboundMessage {
+                message,
+                _data_permit: None,
+                pending_cancel: None,
+            },
+        )
+        .map_err(|_| ())
     }
 
     async fn send_data_message_for_generation_wait(
@@ -943,6 +1024,7 @@ impl State {
             sender.send(OutboundMessage {
                 message,
                 _data_permit: Some(permit),
+                pending_cancel: None,
             }),
         )
         .await
@@ -992,6 +1074,7 @@ impl State {
             .send(OutboundMessage {
                 message,
                 _data_permit: None,
+                pending_cancel: None,
             })
             .await
             .map_err(|_| ())
@@ -1014,6 +1097,203 @@ impl State {
                 )
                 .await;
             });
+        }
+    }
+
+    fn insert_pending_cancellation_locked(
+        pending: &mut HashMap<String, HashMap<String, PendingCancellation>>,
+        session_id: &str,
+        id: String,
+        message: String,
+    ) {
+        let already_present = pending
+            .get(session_id)
+            .is_some_and(|entries| entries.contains_key(&id));
+        if !already_present {
+            let total: usize = pending.values().map(HashMap::len).sum();
+            if total >= PENDING_CANCELLATION_LIMIT {
+                if let Some((oldest_session, oldest_id)) = pending
+                    .iter()
+                    .flat_map(|(sid, entries)| {
+                        entries.iter().map(move |(req_id, entry)| {
+                            (entry.created_at, sid.clone(), req_id.clone())
+                        })
+                    })
+                    .min_by_key(|(created_at, _, _)| *created_at)
+                    .map(|(_, sid, req_id)| (sid, req_id))
+                {
+                    if let Some(entries) = pending.get_mut(&oldest_session) {
+                        entries.remove(&oldest_id);
+                        if entries.is_empty() {
+                            pending.remove(&oldest_session);
+                        }
+                    }
+                }
+            }
+        }
+        pending.entry(session_id.to_string()).or_default().insert(
+            id,
+            PendingCancellation {
+                message,
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    fn take_pending_cancellations(&self, session_id: &str) -> Vec<(String, String)> {
+        let Some(entries) = self
+            .pending_cancellations
+            .lock()
+            .unwrap()
+            .remove(session_id)
+        else {
+            return Vec::new();
+        };
+        let mut items: Vec<_> = entries.into_iter().collect();
+        items.sort_by_key(|(_, entry)| entry.created_at);
+        items
+            .into_iter()
+            .map(|(id, entry)| (id, entry.message))
+            .collect()
+    }
+
+    fn send_resumable_cancel_to_generation(
+        self: &Arc<Self>,
+        generation: u64,
+        session_id: &str,
+        id: String,
+        message: String,
+    ) {
+        let frame = Frame::Error {
+            id: id.clone(),
+            message: message.clone(),
+        };
+        let Ok(wire_message) = control_message(
+            &frame,
+            self.legacy_generation.load(Ordering::Acquire) == generation,
+        ) else {
+            return;
+        };
+        let outbound = OutboundMessage {
+            message: wire_message,
+            _data_permit: None,
+            pending_cancel: Some(Box::new(PendingCancellationDelivery {
+                state: self.clone(),
+                generation,
+                session_id: session_id.to_string(),
+                id,
+                message,
+                delivered: false,
+            })),
+        };
+        match self.send_outbound_for_generation(generation, outbound) {
+            Ok(()) => {}
+            Err(SendOutboundError::Full(outbound)) => {
+                let state = self.clone();
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            state.send_outbound_for_generation_wait(generation, outbound),
+                        )
+                        .await;
+                    });
+                }
+            }
+            Err(SendOutboundError::Disconnected(_outbound)) => {}
+        }
+    }
+
+    fn requeue_undelivered_cancellation(
+        self: &Arc<Self>,
+        failed_generation: u64,
+        session_id: &str,
+        id: String,
+        message: String,
+    ) {
+        let retry_generation = {
+            let mut pending = self.pending_cancellations.lock().unwrap();
+            let active_gen = self.active_generation.load(Ordering::Acquire);
+            let negotiated = self.negotiated.lock().unwrap();
+            match negotiated
+                .as_ref()
+                .filter(|conn| conn.generation == active_gen)
+            {
+                Some(conn)
+                    if conn.session_id.as_deref() == Some(session_id)
+                        && conn.generation != failed_generation =>
+                {
+                    Some(conn.generation)
+                }
+                Some(conn)
+                    if conn.session_id.is_some()
+                        && conn.session_id.as_deref() != Some(session_id) =>
+                {
+                    None
+                }
+                _ => {
+                    Self::insert_pending_cancellation_locked(
+                        &mut pending,
+                        session_id,
+                        id.clone(),
+                        message.clone(),
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(generation) = retry_generation {
+            self.remember_terminated_stream(generation, &id);
+            self.send_resumable_cancel_to_generation(generation, session_id, id, message);
+        }
+    }
+
+    fn notify_downstream_cancel(
+        self: &Arc<Self>,
+        fallback_generation: u64,
+        session_id: Option<&str>,
+        id: String,
+        message: &str,
+    ) {
+        let Some(session_id) = session_id else {
+            let target_generation = self
+                .active_client_generation()
+                .unwrap_or(fallback_generation);
+            self.remember_terminated_stream(target_generation, &id);
+            self.send_error_eventually(target_generation, id, message);
+            return;
+        };
+        let active_generation = {
+            let mut pending = self.pending_cancellations.lock().unwrap();
+            let active_gen = self.active_generation.load(Ordering::Acquire);
+            let negotiated = self.negotiated.lock().unwrap();
+            match negotiated
+                .as_ref()
+                .filter(|conn| conn.generation == active_gen)
+            {
+                Some(conn) if conn.session_id.as_deref() == Some(session_id) => {
+                    Some(conn.generation)
+                }
+                Some(conn) if conn.session_id.is_some() => return,
+                _ => {
+                    Self::insert_pending_cancellation_locked(
+                        &mut pending,
+                        session_id,
+                        id.clone(),
+                        message.to_string(),
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(generation) = active_generation {
+            self.remember_terminated_stream(generation, &id);
+            self.send_resumable_cancel_to_generation(
+                generation,
+                session_id,
+                id,
+                message.to_string(),
+            );
         }
     }
 
@@ -1133,16 +1413,13 @@ impl State {
             .then(|| entry.clone())
     }
 
-    fn remove_stream_credits(&self, id: &str) -> bool {
-        if let Some(entry) = self.stream_credits.lock().unwrap().remove(id) {
-            entry.closed.store(true, Ordering::Release);
-            entry.connected.store(false, Ordering::Release);
-            entry.semaphore.lock().unwrap().close();
-            entry.resume_notify.notify_waiters();
-            true
-        } else {
-            false
-        }
+    fn remove_stream_credits(&self, id: &str) -> Option<Arc<StreamCredits>> {
+        let entry = self.stream_credits.lock().unwrap().remove(id)?;
+        entry.closed.store(true, Ordering::Release);
+        entry.connected.store(false, Ordering::Release);
+        entry.semaphore.lock().unwrap().close();
+        entry.resume_notify.notify_waiters();
+        Some(entry)
     }
 
     fn try_acquire_negotiated_permit(
@@ -1288,6 +1565,10 @@ impl State {
             .lock()
             .unwrap()
             .retain(|_, cached| cached.session_id.as_deref() != Some(session_id));
+        self.pending_cancellations
+            .lock()
+            .unwrap()
+            .remove(session_id);
     }
 
     fn resumable_session_ids(&self) -> HashSet<String> {
@@ -1313,6 +1594,7 @@ impl State {
                 .values()
                 .filter_map(|credits| credits.session_id.clone()),
         );
+        sessions.extend(self.pending_cancellations.lock().unwrap().keys().cloned());
         sessions
     }
 
@@ -1497,38 +1779,36 @@ impl Drop for PendingRequestGuard {
         if !self.armed {
             return;
         }
-        let removed_pending = self
-            .state
-            .pending_http
-            .lock()
-            .unwrap()
-            .remove(&self.id)
-            .is_some();
-        let removed_cached = self
-            .state
-            .pending_requests
-            .lock()
-            .unwrap()
-            .remove(&self.id)
-            .is_some();
+        let removed_pending = self.state.pending_http.lock().unwrap().remove(&self.id);
+        let removed_cached = self.state.pending_requests.lock().unwrap().remove(&self.id);
         let removed_credits = self.state.remove_stream_credits(&self.id);
-        let removed_response = self
-            .state
-            .response_streams
-            .lock()
-            .unwrap()
-            .remove(&self.id)
-            .is_some();
-        let canceled = removed_pending || removed_cached || removed_credits || removed_response;
+        let removed_response = self.state.response_streams.lock().unwrap().remove(&self.id);
+        let session_id = removed_pending
+            .as_ref()
+            .and_then(|pending| pending.session_id.clone())
+            .or_else(|| {
+                removed_cached
+                    .as_ref()
+                    .and_then(|cached| cached.session_id.clone())
+            })
+            .or_else(|| {
+                removed_credits
+                    .as_ref()
+                    .and_then(|credits| credits.session_id.clone())
+            })
+            .or_else(|| {
+                removed_response
+                    .as_ref()
+                    .and_then(|sink| sink.session_id.clone())
+            });
+        let canceled = removed_pending.is_some()
+            || removed_cached.is_some()
+            || removed_credits.is_some()
+            || removed_response.is_some();
         if canceled {
-            let target_generation = self
-                .state
-                .active_client_generation()
-                .unwrap_or(self.generation);
-            self.state
-                .remember_terminated_stream(target_generation, &self.id);
-            self.state.send_error_eventually(
-                target_generation,
+            self.state.notify_downstream_cancel(
+                self.generation,
+                session_id.as_deref(),
                 self.id.clone(),
                 "downstream request closed",
             );
@@ -1570,22 +1850,10 @@ struct DownstreamStreamGuard {
 
 impl Drop for DownstreamStreamGuard {
     fn drop(&mut self) {
-        if self
-            .state
-            .response_streams
-            .lock()
-            .unwrap()
-            .remove(&self.id)
-            .is_some()
-        {
-            let target_generation = self
-                .state
-                .active_client_generation()
-                .unwrap_or(self.generation);
-            self.state
-                .remember_terminated_stream(target_generation, &self.id);
-            self.state.send_error_eventually(
-                target_generation,
+        if let Some(sink) = self.state.response_streams.lock().unwrap().remove(&self.id) {
+            self.state.notify_downstream_cancel(
+                self.generation,
+                sink.session_id.as_deref(),
                 self.id.clone(),
                 "downstream response closed",
             );
@@ -1895,14 +2163,25 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
     // request chunks so slow WAN uploads cannot starve heartbeat replies.
     let out = tokio::spawn(async move {
         loop {
-            let message = tokio::select! {
+            let OutboundMessage {
+                message,
+                _data_permit,
+                mut pending_cancel,
+            } = tokio::select! {
                 biased;
-                Some(m) = priority_rx.recv() => m,
-                Some(m) = rx.recv() => m.message,
+                Some(m) = priority_rx.recv() => OutboundMessage {
+                    message: m,
+                    _data_permit: None,
+                    pending_cancel: None,
+                },
+                Some(m) = rx.recv() => m,
                 else => break,
             };
             if sink.send(message).await.is_err() {
                 break;
+            }
+            if let Some(delivery) = pending_cancel.as_mut() {
+                delivery.mark_delivered();
             }
         }
     });
@@ -2048,32 +2327,57 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                 max_ws_message_size: (*max_ws_message_size).min(configured_max_ws_message_bytes()),
                 resumable: negotiated_session.is_some(),
             };
-            let mut negotiated = state.negotiated.lock().unwrap();
-            if let Some(existing) = negotiated.as_ref() {
-                if existing.generation == generation {
-                    if existing.protocol != protocol {
-                        execd_warn!(
-                            "[adx-execd] tunnel ignored_changed_duplicate_hello generation={generation}"
-                        );
+            {
+                let negotiated = state.negotiated.lock().unwrap();
+                if let Some(existing) = negotiated.as_ref() {
+                    if existing.generation == generation {
+                        if existing.protocol != protocol {
+                            execd_warn!(
+                                "[adx-execd] tunnel ignored_changed_duplicate_hello generation={generation}"
+                            );
+                        }
+                        return;
                     }
-                    return;
                 }
             }
             let was_legacy = state.legacy_generation.load(Ordering::Acquire) == generation;
-            *negotiated = Some(NegotiatedConnection {
-                generation,
-                protocol,
-                session_id: negotiated_session.clone(),
-                http: Arc::new(Semaphore::new(protocol.max_inflight)),
-                websocket: Arc::new(Semaphore::new(protocol.max_inflight)),
-            });
-            drop(negotiated);
-            state.protocol_notify.notify_waiters();
+            if let Some(session_id) = negotiated_session.as_deref() {
+                // Replay cancellations recorded while disconnected before publishing
+                // `negotiated` so Frame::Error is queued ahead of any new Port B
+                // request that could otherwise collide with max_inflight=1.
+                for (id, message) in state.take_pending_cancellations(session_id) {
+                    state.remember_terminated_stream(generation, &id);
+                    state.send_resumable_cancel_to_generation(generation, session_id, id, message);
+                }
+            }
+            {
+                let mut negotiated = state.negotiated.lock().unwrap();
+                if state.active_generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                if let Some(existing) = negotiated.as_ref() {
+                    if existing.generation == generation {
+                        return;
+                    }
+                }
+                *negotiated = Some(NegotiatedConnection {
+                    generation,
+                    protocol,
+                    session_id: negotiated_session.clone(),
+                    http: Arc::new(Semaphore::new(protocol.max_inflight)),
+                    websocket: Arc::new(Semaphore::new(protocol.max_inflight)),
+                });
+            }
             if let Some(session_id) = negotiated_session.as_deref() {
                 for stale in state.resumable_session_ids() {
                     if stale != session_id {
                         state.fail_resumable_session(&stale, "tunnel client session was replaced");
                     }
+                }
+                // Drain any cancellation recorded while `negotiated` was still None.
+                for (id, message) in state.take_pending_cancellations(session_id) {
+                    state.remember_terminated_stream(generation, &id);
+                    state.send_resumable_cancel_to_generation(generation, session_id, id, message);
                 }
                 let response_windows = state.rebind_resumable_session(session_id, generation);
                 resend_pending_requests(state, generation, Some(session_id));
@@ -2093,6 +2397,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                 // when a late hello upgrades subsequent traffic.
                 resend_pending_requests(state, generation, None);
             }
+            state.protocol_notify.notify_waiters();
             execd_info!(
                 "[adx-execd] tunnel protocol_v2 negotiated chunk={} inflight={} window={} body={} ws_message={} resume={}",
                 protocol.max_stream_chunk,
@@ -2227,13 +2532,11 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                     );
                 } else {
                     state.response_streams.lock().unwrap().remove(id);
-                    state.remember_terminated_stream(generation, id);
-                    let _ = state.send_to_generation(
+                    state.notify_downstream_cancel(
                         generation,
-                        &Frame::Error {
-                            id: id.clone(),
-                            message: "downstream request closed".into(),
-                        },
+                        pending.session_id.as_deref(),
+                        id.clone(),
+                        "downstream request closed",
                     );
                 }
             } else if let Some((credits, ack)) = state.ack_response_stream(id, generation) {
@@ -2438,14 +2741,17 @@ async fn dispatch_binary_from_client(
                 .is_err()
             {
                 queued_frames.fetch_sub(1, Ordering::AcqRel);
-                state.response_streams.lock().unwrap().remove(&id);
-                state.remember_terminated_stream(generation, &id);
-                let _ = state.send_to_generation(
+                let session_id = state
+                    .response_streams
+                    .lock()
+                    .unwrap()
+                    .remove(&id)
+                    .and_then(|sink| sink.session_id);
+                state.notify_downstream_cancel(
                     generation,
-                    &Frame::Error {
-                        id,
-                        message: "downstream response closed".into(),
-                    },
+                    session_id.as_deref(),
+                    id,
+                    "downstream response closed",
                 );
                 return Ok(());
             }
@@ -5552,6 +5858,7 @@ mod tests {
             .try_send(OutboundMessage {
                 message: Message::Binary(vec![0u8; 8]),
                 _data_permit: None,
+                pending_cancel: None,
             })
             .unwrap();
         *state.active_client.lock().unwrap() = Some(ActiveClient {
@@ -5603,10 +5910,13 @@ mod tests {
     }
 
     async fn recv_outbound_frame(rx: &mut mpsc::Receiver<OutboundMessage>) -> Frame {
-        let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let mut msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .expect("expected outbound frame")
             .expect("outbound channel open");
+        if let Some(delivery) = msg.pending_cancel.as_mut() {
+            delivery.mark_delivered();
+        }
         match msg.message {
             Message::Text(raw) => serde_json::from_str(&raw).unwrap(),
             other => panic!("expected text control frame, got {other:?}"),
@@ -5911,5 +6221,377 @@ mod tests {
         }
         assert!(state.is_terminated_stream(2, &pending_id));
         assert!(state.is_terminated_stream(2, &stream_id));
+    }
+
+    async fn spawn_test_server_with_state(state: Arc<State>) -> (u16, u16) {
+        let porta = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let portb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = porta.local_addr().unwrap().port();
+        let http_port = portb.local_addr().unwrap().port();
+        tokio::spawn(serve(porta, portb, state));
+        (ws_port, http_port)
+    }
+
+    async fn connect_resumable_v2_client_with_max_inflight(
+        ws_port: u16,
+        session_id: &str,
+        max_inflight: usize,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+        let mut client = connect_client(ws_port).await;
+        client
+            .send(
+                Frame::Hello {
+                    protocol_version: TUNNEL_PROTOCOL_VERSION,
+                    max_stream_chunk: DEFAULT_STREAM_CHUNK_BYTES,
+                    max_inflight,
+                    stream_window_frames: DEFAULT_STREAM_WINDOW_FRAMES,
+                    max_body_size: MAX_HTTP_BODY_BYTES,
+                    max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
+                    resume: true,
+                    session_id: Some(session_id.to_string()),
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumable_disconnect_then_downstream_cancel_replays_error_and_unblocks_next_request() {
+        let state = Arc::new(State::with_max_inflight(1));
+        let (ws_port, http_port) = spawn_test_server_with_state(state.clone()).await;
+        let session_id = "50112233-4455-4677-8899-aabbccddeeff";
+        let mut first = connect_resumable_v2_client_with_max_inflight(ws_port, session_id, 1).await;
+
+        let mut downstream = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        downstream
+            .write_all(
+                b"GET /stream-cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let first_req_id = match next_frame(&mut first).await {
+            Frame::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/stream-cancel");
+                id
+            }
+            other => panic!("expected first HttpReq, got {other:?}"),
+        };
+        first
+            .send(
+                Frame::HttpRespBegin {
+                    id: first_req_id.clone(),
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    content_length: None,
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        match next_frame(&mut first).await {
+            Frame::Window {
+                id,
+                credits: DEFAULT_STREAM_WINDOW_FRAMES,
+                ack_offset: Some(0),
+                complete: false,
+            } => assert_eq!(id, first_req_id),
+            other => panic!("expected initial response window, got {other:?}"),
+        }
+
+        // Fill all 16 initial window credits while keeping the stream open
+        // (more chunks pending upstream), then disconnect the WebSocket.
+        let mut offset = 0u64;
+        for index in 0..DEFAULT_STREAM_WINDOW_FRAMES {
+            let chunk = format!("chunk-{index:02}\n");
+            first
+                .send(
+                    BinaryEnvelope {
+                        id: first_req_id.clone(),
+                        kind: BinaryKind::HttpResponse,
+                        payload: Bytes::copy_from_slice(chunk.as_bytes()),
+                        end_of_body: false,
+                        offset: Some(offset),
+                    }
+                    .encode(DEFAULT_STREAM_CHUNK_BYTES)
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            offset += chunk.len() as u64;
+        }
+        // Wait until all 16 chunks are received by execd before disconnecting.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state
+                .response_streams
+                .lock()
+                .unwrap()
+                .get(&first_req_id)
+                .is_none_or(|sink| sink.received < offset as usize)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("execd should receive all 16 initial chunks");
+
+        first.close(None).await.unwrap();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.active_client_generation().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first WS connection should deactivate");
+        assert!(state
+            .response_streams
+            .lock()
+            .unwrap()
+            .contains_key(&first_req_id));
+
+        // While disconnected, cancel the downstream HTTP reader.
+        drop(downstream);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state
+                .response_streams
+                .lock()
+                .unwrap()
+                .contains_key(&first_req_id)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("DownstreamStreamGuard should drop while disconnected");
+        assert!(
+            state
+                .pending_cancellations
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .is_some_and(|entries| entries.contains_key(&first_req_id)),
+            "undelivered cancellation should be queued for session resume"
+        );
+
+        // Reconnect the same resumable session: execd must immediately replay
+        // Frame::Error for the cancelled stream instead of leaving it silent.
+        let mut resumed =
+            connect_resumable_v2_client_with_max_inflight(ws_port, session_id, 1).await;
+        match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut resumed))
+            .await
+            .expect("resumed session should receive replayed cancellation error")
+        {
+            Frame::Error { id, message } => {
+                assert_eq!(id, first_req_id);
+                assert_eq!(message, "downstream response closed");
+            }
+            other => panic!("expected replayed Frame::Error on resume, got {other:?}"),
+        }
+        assert!(state.pending_cancellations.lock().unwrap().is_empty());
+
+        // With max_inflight=1, the very next request must proceed immediately.
+        let second_request =
+            tokio::spawn(async move { http_get(http_port, "/after-cancel").await });
+        let second_req_id = match next_frame(&mut resumed).await {
+            Frame::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/after-cancel");
+                id
+            }
+            other => panic!("expected next HttpReq, got {other:?}"),
+        };
+        resumed
+            .send(
+                Frame::HttpRespBegin {
+                    id: second_req_id.clone(),
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/plain".into())],
+                    content_length: Some(2),
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_frame(&mut resumed).await,
+            Frame::Window { .. }
+        ));
+        resumed
+            .send(
+                BinaryEnvelope {
+                    id: second_req_id.clone(),
+                    kind: BinaryKind::HttpResponse,
+                    payload: Bytes::from_static(b"ok"),
+                    end_of_body: false,
+                    offset: Some(0),
+                }
+                .encode(DEFAULT_STREAM_CHUNK_BYTES)
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        resumed
+            .send(Frame::HttpRespEnd { id: second_req_id }.to_msg())
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), second_request)
+            .await
+            .expect("second request should complete")
+            .unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with("ok"),
+            "response={response:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumable_disconnect_then_pending_request_cancel_replays_error_on_resume() {
+        let state = Arc::new(State::with_max_inflight(1));
+        let (ws_port, http_port) = spawn_test_server_with_state(state.clone()).await;
+        let session_id = "60112233-4455-4677-8899-aabbccddeeff";
+        let mut first = connect_resumable_v2_client_with_max_inflight(ws_port, session_id, 1).await;
+
+        let mut downstream = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        downstream
+            .write_all(
+                b"GET /pending-cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let req_id = match next_frame(&mut first).await {
+            Frame::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/pending-cancel");
+                id
+            }
+            other => panic!("expected HttpReq, got {other:?}"),
+        };
+
+        first.close(None).await.unwrap();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.active_client_generation().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first WS connection should deactivate");
+        assert!(state.pending_http.lock().unwrap().contains_key(&req_id));
+
+        // Cancel downstream before HttpRespBegin while disconnected.
+        drop(downstream);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.pending_http.lock().unwrap().contains_key(&req_id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("PendingRequestGuard should drop while disconnected");
+
+        let mut resumed =
+            connect_resumable_v2_client_with_max_inflight(ws_port, session_id, 1).await;
+        match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut resumed))
+            .await
+            .expect("resumed session should receive pending request cancellation")
+        {
+            Frame::Error { id, message } => {
+                assert_eq!(id, req_id);
+                assert_eq!(message, "downstream request closed");
+            }
+            other => panic!("expected replayed Frame::Error, got {other:?}"),
+        }
+        assert!(state.pending_cancellations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumable_session_replacement_clears_pending_cancellations() {
+        let state = Arc::new(State::with_max_inflight(1));
+        let (ws_port, _http_port) = spawn_test_server_with_state(state.clone()).await;
+        let stale_session = "70112233-4455-4677-8899-aabbccddeeff";
+        let fresh_session = "80112233-4455-4677-8899-aabbccddeeff";
+        let req_id = make_id();
+        state.notify_downstream_cancel(
+            1,
+            Some(stale_session),
+            req_id,
+            "downstream response closed",
+        );
+        assert!(state
+            .pending_cancellations
+            .lock()
+            .unwrap()
+            .contains_key(stale_session));
+
+        let mut fresh =
+            connect_resumable_v2_client_with_max_inflight(ws_port, fresh_session, 1).await;
+        assert!(state.pending_cancellations.lock().unwrap().is_empty());
+
+        fresh
+            .send(
+                Frame::Ping {
+                    id: "probe".into(),
+                    timestamp: 1.0,
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut fresh))
+            .await
+            .expect("fresh session should receive pong")
+        {
+            Frame::Pong { id, .. } => assert_eq!(id, "probe"),
+            other => panic!("fresh session must not receive stale session errors, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_cancellation_requeues_if_resumed_connection_drops_before_delivery() {
+        let state = Arc::new(State::default());
+        let session_id = "90112233-4455-4677-8899-aabbccddeeff";
+        let req_id = make_id();
+        state.notify_downstream_cancel(
+            1,
+            Some(session_id),
+            req_id.clone(),
+            "downstream response closed",
+        );
+
+        // Generation 2 resumes, queues Frame::Error, then drops before flushing it.
+        let gen2_rx = install_test_client(&state, 2);
+        let hello = Frame::Hello {
+            protocol_version: TUNNEL_PROTOCOL_VERSION,
+            max_stream_chunk: DEFAULT_STREAM_CHUNK_BYTES,
+            max_inflight: 1,
+            stream_window_frames: DEFAULT_STREAM_WINDOW_FRAMES,
+            max_body_size: MAX_HTTP_BODY_BYTES,
+            max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
+            resume: true,
+            session_id: Some(session_id.to_string()),
+        };
+        dispatch_from_client(hello.clone(), &state, 2).await;
+        state.deactivate_generation(2, "tunnel client disconnected");
+        drop(gen2_rx);
+
+        assert!(state
+            .pending_cancellations
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|entries| entries.contains_key(&req_id)));
+
+        // Generation 3 resumes and receives the requeued Frame::Error.
+        let mut gen3_rx = install_test_client(&state, 3);
+        dispatch_from_client(hello, &state, 3).await;
+        match recv_outbound_frame(&mut gen3_rx).await {
+            Frame::Error { id, message } => {
+                assert_eq!(id, req_id);
+                assert_eq!(message, "downstream response closed");
+            }
+            other => panic!("expected requeued Frame::Error on gen 3, got {other:?}"),
+        }
+        assert!(state.pending_cancellations.lock().unwrap().is_empty());
     }
 }

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 import unittest
 import uuid
 from types import SimpleNamespace
@@ -276,64 +277,147 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                     break
             self.assertNotIn(request_id, self._resume_state["response_credits"])
 
-    async def test_active_binary_stream_extends_delayed_heartbeat_pong(self):
-        """Slow WAN uploads must not trigger false heartbeat disconnects while binary chunks arrive."""
+    async def test_heartbeat_shares_single_ping_timeout_budget_for_send_and_pong(self):
+        """Ping send and Pong wait must share one ping_timeout budget when no Pong arrives."""
         await self.peer.close()
         await asyncio.wait_for(self.task, 1)
 
-        class DelayedPongPeer(Peer):
+        class SlowPingPeer(Peer):
             def __init__(self):
                 super().__init__()
-                self.pings = []
+                self.ping_started_at = None
 
             async def send(self, message):
                 frame = message if isinstance(message, bytes) else json.loads(message)
+                if isinstance(frame, dict) and frame["type"] == "ping":
+                    self.ping_started_at = time.monotonic()
+                    await asyncio.sleep(0.07)
+                    await self.outgoing.put(frame)
+                    return
                 await self.outgoing.put(frame)
-                if not isinstance(frame, bytes) and frame["type"] == "ping":
-                    self.pings.append(frame)
 
-        self.peer = DelayedPongPeer()
+        self.peer = SlowPingPeer()
         self._ws = self.peer
-        self._ping_interval = 0.04
-        self._ping_timeout = 0.06
+        self._ping_interval = 0.02
+        self._ping_timeout = 0.1
         self.peer.feed(hello_frame(max_inflight=16))
-        self._http_client = httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda _request: httpx.Response(200, text="ok")),
-        )
         self._resume_state["ws_ready"].set()
         self.task = asyncio.create_task(self._proxy_loop(self.peer))
-        request_id = str(uuid.uuid4())
-        self.peer.feed({
-            "type": "http_req_begin",
-            "id": request_id,
-            "method": "POST",
-            "path": "/upload",
-            "headers": [],
-            "content_length": 4,
-        })
-        # Wait until the first heartbeat ping is sent without replying pong yet.
-        for _ in range(50):
-            if self.peer.pings:
-                break
-            await asyncio.sleep(0.01)
-        self.assertTrue(self.peer.pings, "expected heartbeat ping")
-        # Stream binary chunks across > 2x ping_timeout while pong is queued behind them.
-        for offset in range(4):
-            self.peer.feed(
-                BinaryEnvelope(
-                    request_id=request_id,
-                    kind=BinaryKind.HTTP_REQUEST_DATA,
-                    payload=b"x",
-                    offset=offset,
-                    end_of_body=(offset == 3),
-                ).encode()
+
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(self.task), 1)
+        elapsed = time.monotonic() - self.peer.ping_started_at
+        self.assertTrue(self.peer.closed.is_set())
+        self.assertGreaterEqual(elapsed, 0.08)
+        self.assertLess(elapsed, 0.14, f"heartbeat exceeded single ping_timeout budget: {elapsed:.3f}s")
+
+    async def test_disconnect_cancel_replayed_error_unblocks_first_new_request_under_max_inflight_one(self):
+        """After window exhaustion, disconnect, and replayed Error on resume, the first new request succeeds."""
+        await self.peer.close()
+        await asyncio.wait_for(self.task, 1)
+        await self._close_shared_http_client()
+
+        first_closed = asyncio.Event()
+
+        class MultiChunkStream(httpx.AsyncByteStream):
+            def __init__(self, chunk_total, closed_event):
+                self.chunk_total = chunk_total
+                self.closed_event = closed_event
+
+            async def __aiter__(self):
+                for idx in range(self.chunk_total):
+                    yield f"chunk-{idx:02d}\n".encode()
+
+            async def aclose(self):
+                self.closed_event.set()
+
+        def handle_request(request):
+            if request.url.path == "/first-stream":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/event-stream"},
+                    stream=MultiChunkStream(20, first_closed),
+                )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=ChunkedStream([b"fresh-ok"]),
             )
-            await asyncio.sleep(0.035)
-        self.assertFalse(self.peer.closed.is_set(), "active binary stream should extend delayed pong")
-        # Deliver the delayed pong and verify the loop stays healthy.
-        self.peer.feed({"type": "pong", "id": self.peer.pings[0]["id"]})
+
+        TunnelClient.__init__(self, "127.0.0.1:1", max_inflight=1, ping_interval=1000.0, ping_timeout=0.1)
+        self._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handle_request),
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+        )
+        self.peer = Peer()
+        self._ws = self.peer
+        self.peer.feed(hello_frame(max_inflight=1, stream_window_frames=16))
+        self.task = asyncio.create_task(self._proxy_loop(self.peer))
+
+        first_rid = str(uuid.uuid4())
+        self.peer.feed(
+            {
+                "type": "http_req",
+                "id": first_rid,
+                "method": "GET",
+                "path": "/first-stream",
+                "headers": [],
+                "body": "",
+            }
+        )
+        first_begin = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+        self.assertEqual(first_begin["type"], "http_resp_begin")
+        self.assertEqual(first_begin["id"], first_rid)
+
+        # Grant initial 16 credits and drain all 16 chunks so chunk 17 blocks waiting for credits.
+        self.peer.feed({"type": "window", "id": first_rid, "credits": 16, "ack_offset": 0})
+        for _ in range(16):
+            envelope = await self.next_data()
+            self.assertEqual(envelope.request_id, first_rid)
         await asyncio.sleep(0.02)
-        self.assertFalse(self.peer.closed.is_set())
+
+        # Disconnect WS while more chunks are still pending upstream.
+        await self.peer.close()
+        await asyncio.wait_for(self.task, 1)
+        self.assertIn(first_rid, self._resume_state["response_credits"])
+        self.assertEqual(len(self._resume_state["http_tasks"]), 1)
+
+        # Reconnect same session: Execd replays Frame::Error for the cancelled stream
+        # immediately before the very first new request arrives under max_inflight=1.
+        self.peer = Peer()
+        self._ws = self.peer
+        self._resume_state["ws_ready"].set()
+        self.peer.feed(hello_frame(max_inflight=1, stream_window_frames=16))
+        self.peer.feed({"type": "error", "id": first_rid, "message": "downstream response closed"})
+        second_rid = str(uuid.uuid4())
+        self.peer.feed(
+            {
+                "type": "http_req",
+                "id": second_rid,
+                "method": "GET",
+                "path": "/next",
+                "headers": [],
+                "body": "",
+            }
+        )
+        self.task = asyncio.create_task(self._proxy_loop(self.peer))
+
+        await asyncio.wait_for(first_closed.wait(), 1)
+        second_begin = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+        self.assertEqual(second_begin["type"], "http_resp_begin", f"expected http_resp_begin, got {second_begin}")
+        self.assertEqual(second_begin["id"], second_rid)
+        self.assertEqual(second_begin["status"], 200)
+
+        self.peer.feed({"type": "window", "id": second_rid, "credits": 4, "ack_offset": 0})
+        second_data = await self.next_data()
+        self.assertEqual((second_data.request_id, second_data.payload), (second_rid, b"fresh-ok"))
+        second_end = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+        self.assertEqual(second_end, {"type": "http_resp_end", "id": second_rid})
+        self.peer.feed({"type": "window", "id": second_rid, "credits": 0, "ack_offset": 8, "complete": True})
+        await asyncio.sleep(0)
+        self.assertNotIn(first_rid, self._resume_state["response_credits"])
+        self.assertNotIn(first_rid, self._resume_state["inflight"])
+        self.assertEqual(len(self._resume_state["http_tasks"]), 0)
 
     async def test_slow_continuous_upload_beyond_360s_succeeds(self):
         """Continuous 1 KiB/s uploads lasting >360s must not hit an artificial deadline."""

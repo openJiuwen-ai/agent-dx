@@ -603,7 +603,6 @@ class TunnelClient:
         pong_received = asyncio.Event()
         pending_ping_id: str | None = None
         heartbeat_timed_out = asyncio.Event()
-        last_binary_rx = 0.0
         negotiated_protocol_version = 1
         negotiated_stream_chunk = self._max_stream_chunk
         negotiated_max_inflight = self._max_inflight
@@ -657,34 +656,13 @@ class TunnelClient:
                 pending_ping_id = uuid.uuid4().hex
                 timestamp = int(time.time() * 1000)
                 pong_received.clear()
-                ping_sent_at = time.monotonic()
-                # During slow cross-region uploads, the peer's JSON pong can sit
-                # behind queued 64 KiB binary request chunks on the same WS link.
-                # Extend the pong wait while binary frames keep arriving so
-                # active uploads do not enter a 30s heartbeat reconnect loop.
-                active_stream_deadline = ping_sent_at + max(self._ping_timeout * 6.0, 60.0)
+
+                async def ping_and_wait(ping_id, ping_timestamp):
+                    await send_frame({"type": "ping", "id": ping_id, "timestamp": ping_timestamp})
+                    await pong_received.wait()
 
                 try:
-                    await asyncio.wait_for(
-                        send_frame({"type": "ping", "id": pending_ping_id, "timestamp": timestamp}),
-                        timeout=self._ping_timeout,
-                    )
-                    while True:
-                        try:
-                            await asyncio.wait_for(pong_received.wait(), timeout=self._ping_timeout)
-                            break
-                        except asyncio.TimeoutError:
-                            now = time.monotonic()
-                            if (
-                                last_binary_rx >= ping_sent_at
-                                and (now - last_binary_rx) < self._ping_timeout
-                                and now < active_stream_deadline
-                            ):
-                                logger.debug(
-                                    "TunnelClient heartbeat pong delayed during active binary stream; extending wait"
-                                )
-                                continue
-                            raise
+                    await asyncio.wait_for(ping_and_wait(pending_ping_id, timestamp), timeout=self._ping_timeout)
                 except asyncio.TimeoutError:
                     heartbeat_timed_out.set()
                     self._connected.clear()
@@ -1303,12 +1281,10 @@ class TunnelClient:
         async def receive_frames(client):
             nonlocal negotiated_protocol_version, negotiated_stream_chunk, negotiated_max_inflight
             nonlocal negotiated_stream_window, negotiated_max_body_size, negotiated_max_ws_message_size
-            nonlocal last_binary_rx
             async for message in ws:
                 if self._stopping.is_set():
                     break
                 if isinstance(message, bytes):
-                    last_binary_rx = time.monotonic()
                     envelope = BinaryEnvelope.decode(
                         message,
                         max_payload=negotiated_stream_chunk,
