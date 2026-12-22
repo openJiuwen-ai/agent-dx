@@ -396,8 +396,11 @@ timeout does not prove restore failed or permit another node to run concurrently
 An idle-automatically paused Environment can also be resumed manually with
 `POST /api/environment/v1/environments/{environmentId}/resume` or SDK `environment.resume()`.
 The same operation-prefixed request ID rules apply. Manual and traffic-triggered
-resume converge on one intent even when they race. Either requires an unexpired,
-valid checkpoint; local-only restore requires the owning node. After successful
+resume converge on one intent even when they race. Initial admission requires an
+unexpired, valid checkpoint. Once admitted, the durable resume intent protects the
+checkpoint across retention expiry, retries and node restart; expiry retirement
+that wins admission first rejects new resume demand. Explicit deletion can still
+terminate an admitted resume. Local-only restore requires the owning node. After successful
 resume the idle policy remains enabled and may pause the Environment again.
 
 ## Reusable snapshots

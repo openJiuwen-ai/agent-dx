@@ -56,6 +56,7 @@ async fn delayed_retry_and_discard_leave_state_available_and_reject_replacement(
             devices: vec![],
         };
         let initial = StoredEnvironment {
+            expiring_checkpoint: None,
             creation_generation: 1,
             creation: None,
             last_interruption: None,

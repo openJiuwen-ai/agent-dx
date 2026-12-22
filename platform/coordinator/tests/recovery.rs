@@ -89,6 +89,7 @@ fn saved() -> StoredSnapshot {
         environments: [(
             "i".into(),
             StoredEnvironment {
+                expiring_checkpoint: None,
                 creation_generation: assignment.generation,
                 creation: None,
                 last_interruption: None,

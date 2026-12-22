@@ -32,6 +32,7 @@ struct Backend {
     rejected_snapshot_records: Mutex<Vec<EnvironmentRecord>>,
     checkpoint_cleanups: Mutex<Vec<adx_core::CheckpointCleanup>>,
     execution_admission_error: Mutex<Option<Error>>,
+    pause_expiry_error: Mutex<Option<Error>>,
     execution_admission_delay: Mutex<Duration>,
     sampled_runtimes: Mutex<BTreeSet<String>>,
     stats_delays: Mutex<BTreeMap<String, Duration>>,
@@ -472,6 +473,14 @@ impl Routes for Backend {
 }
 #[async_trait]
 impl StateSink for Backend {
+    async fn claim_pause_expiry(&self, _: &EnvironmentRecord) -> Result<()> {
+        self.pause_expiry_error
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Ok(()), Err)
+    }
+
     async fn prepare_execution(
         &self,
         record: &EnvironmentRecord,
@@ -2655,7 +2664,9 @@ async fn recovery_retries_transient_execution_admission_errors() {
         // The same initialization deadline is retryable only before restore.
         (None, Duration::from_secs(10)),
     ] {
-        let (_temp, backend, node, seed, _) = shared_recovery_fixture().await;
+        let (_temp, backend, node, mut seed, _) = shared_recovery_fixture().await;
+        // Accepted recovery retains its input across admission retries and TTL.
+        seed.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(1);
         let node = if delay.is_zero() {
             node
         } else {
@@ -4928,4 +4939,79 @@ async fn skewed_stats_are_bounded_and_missing_samples_remain_unknown() {
         "adx_node_environment_resource_sample_available{runtime_class=\"firecracker\"} 1\n"
     ));
     eprintln!("runtime_sampling skewed_node_samples=64 slow_samples=32 injected_delay_ms=200 peak_concurrency={peak} elapsed_ms={}",start.elapsed().as_millis());
+}
+
+#[tokio::test]
+async fn restart_preserves_admitted_resume_after_pause_expiry() {
+    use adx_protocol::{auth::Peers, control as pb};
+    use pb::node_service_server::NodeService;
+    let (temp, backend, node, spec, assignment) = fixture();
+    let handle = node.environment(spec.clone(), assignment.clone()).unwrap();
+    let running = handle.create().await.unwrap();
+    let mut paused = handle
+        .pause(pause(running.record.revision))
+        .await
+        .unwrap()
+        .record;
+    // The Coordinator accepted Resume before TTL; its durable claim now prevents expiry.
+    *backend.pause_expiry_error.lock().unwrap() = Some(Error::Conflict);
+    paused.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(1);
+    let checkpoint = paused.checkpoint.clone();
+    let restarted = Arc::new(
+        Adxlet::new(
+            "node".into(),
+            backend.clone(),
+            backend.clone(),
+            backend.clone(),
+            backend.clone(),
+        )
+        .with_checkpointing(
+            Arc::new(LocalCheckpointStore::new(temp.path().into()).unwrap()),
+            backend.clone(),
+        )
+        .unwrap(),
+    );
+    restarted
+        .update_capacity(spec.resources, Duration::from_secs(60))
+        .unwrap();
+    restarted.reconcile(vec![paused.clone()]).await.unwrap();
+    assert!(restarted.accepting_allocations());
+    let handle = restarted.environment(spec, assignment.clone()).unwrap();
+    assert_eq!(handle.sync().await.unwrap().record.checkpoint, checkpoint);
+    assert_eq!(
+        handle.expire_checkpoint(u64::MAX).await,
+        Err(Error::Conflict)
+    );
+    let rpc = adxlet::rpc::NodeRpc::new(restarted, Peers::network(), "session".into());
+    let mut request = tonic::Request::new(pb::EnsureEnvironmentRunningRequest {
+        assignment: Some(assignment.clone().try_into().unwrap()),
+        operation_id: "accepted-resume".into(),
+        node_session_id: "session".into(),
+        ..Default::default()
+    });
+    request
+        .metadata_mut()
+        .insert("adx-component", "coordinator".parse().unwrap());
+    let result: EnvironmentRecord = rpc
+        .ensure_environment_running(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .record
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(result.state, EnvironmentState::Running);
+    assert_eq!(result.assignment, assignment);
+    assert_eq!(result.last_operation.unwrap().id, "accepted-resume");
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| *event == "restore")
+            .count(),
+        1
+    );
 }

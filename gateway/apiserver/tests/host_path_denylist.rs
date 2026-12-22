@@ -388,6 +388,7 @@ macro_rules! coordinator_stub {
 
 coordinator_stub![
     get_capabilities(GetCapabilitiesRequest) -> GetCapabilitiesResponse,
+    claim_pause_expiry(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
     get_environment_control(GetEnvironmentControlRequest) -> EnvironmentControlRecord,
     batch_get_environment_control(BatchGetEnvironmentControlRequest) -> BatchGetEnvironmentControlResponse,
     update_environment_control(UpdateEnvironmentControlRequest) -> EnvironmentControlRecord,

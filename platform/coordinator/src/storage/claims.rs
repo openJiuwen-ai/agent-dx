@@ -181,6 +181,7 @@ impl Session {
             };
             let generation = self.next_generation()?;
             let record = StoredEnvironment {
+                expiring_checkpoint: None,
                 creation_generation: generation,
                 creation: Some(CreationSummary::new(&candidate.request_id)?),
                 last_interruption: None,
@@ -388,6 +389,7 @@ impl Session {
                     let generation = self.next_generation()?;
 
                     let record = StoredEnvironment {
+                        expiring_checkpoint: None,
                         creation_generation: generation,
                         creation: Some(CreationSummary::new(&candidate.request_id)?),
                         last_interruption: None,

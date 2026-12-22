@@ -146,6 +146,7 @@ impl Reservation {
         }
         Ok(PublishedReservation {
             record: StoredEnvironment {
+                expiring_checkpoint: None,
                 creation_generation: self.assignment.generation,
                 creation: Some(CreationSummary::new(&self.request_id)?),
                 last_interruption: None,

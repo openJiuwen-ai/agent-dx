@@ -451,6 +451,7 @@ impl CoordinatorRpc {
                 devices: candidate.devices.clone(),
             };
             let record = StoredEnvironment {
+                expiring_checkpoint: None,
                 creation_generation: generation,
                 creation: Some(
                     crate::storage::CreationSummary::new(&candidate.request_id).map_err(status)?,

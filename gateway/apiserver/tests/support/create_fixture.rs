@@ -325,6 +325,7 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     unregister_node(UnregisterNodeRequest) -> UnregisterNodeResponse,
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    claim_pause_expiry(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
     retire_dormant(RetireDormantRequest) -> EnvironmentResult,
     add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
     remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,

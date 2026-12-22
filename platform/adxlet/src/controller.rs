@@ -88,7 +88,7 @@ enum Command {
     ),
     Pause(PauseRequest),
     Resume(ResumeRequest),
-    EnsureRunning(String, Option<u64>),
+    EnsureRunning(String, Option<u64>, bool),
     Network {
         policy: Option<adx_core::execution::NetworkPolicy>,
         operation_id: String,
@@ -275,13 +275,33 @@ impl EnvironmentHandle {
         operation_id: String,
         run_timeout_seconds: Option<u64>,
     ) -> Result<OperationResult> {
+        self.ensure_running_admission(operation_id, run_timeout_seconds, false)
+            .await
+    }
+
+    /// Only the authenticated Coordinator's persisted Resume intent grants this hold.
+    pub(crate) async fn ensure_admitted_running(
+        &self,
+        operation_id: String,
+        run_timeout_seconds: Option<u64>,
+    ) -> Result<OperationResult> {
+        self.ensure_running_admission(operation_id, run_timeout_seconds, true)
+            .await
+    }
+
+    async fn ensure_running_admission(
+        &self,
+        operation_id: String,
+        run_timeout_seconds: Option<u64>,
+        admitted: bool,
+    ) -> Result<OperationResult> {
         self.demand
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.submissions
             .restore(
                 &self.tx,
                 RestoreKey::Ensure,
-                Command::EnsureRunning(operation_id, run_timeout_seconds),
+                Command::EnsureRunning(operation_id, run_timeout_seconds, admitted),
             )
             .await
     }
@@ -1089,12 +1109,12 @@ impl Controller {
                 result
             }
             Command::Resume(request) => self.resume(request).await,
-            Command::EnsureRunning(operation_id, run_timeout_seconds) => {
+            Command::EnsureRunning(operation_id, run_timeout_seconds, admitted) => {
                 self.idle = None;
                 if self.record.state == EnvironmentState::Running {
                     self.sync().await
                 } else {
-                    self.resume(ResumeRequest {
+                    let request = ResumeRequest {
                         run_timeout_seconds,
                         operation_id,
                         expected_revision: self
@@ -1102,8 +1122,12 @@ impl Controller {
                             .as_ref()
                             .filter(|(op, _)| op.kind == adx_core::LifecycleKind::Resume)
                             .map_or(self.record.revision, |(op, _)| op.expected_revision),
-                    })
-                    .await
+                    };
+                    if admitted {
+                        self.resume_admitted(request).await
+                    } else {
+                        self.resume(request).await
+                    }
                 }
             }
             Command::Network {
@@ -1642,8 +1666,8 @@ impl Controller {
                 .clone()
                 .or_else(|| self.record.snapshot_source.clone());
             let has_source = restorable.is_some();
-            let cp = match (restorable, self.services.checkpoint.as_ref()) {
-                (Some(cp), Some(_)) => cp,
+            match (restorable, self.services.checkpoint.as_ref()) {
+                (Some(_), Some(_)) => (),
                 _ => {
                     // Nothing restorable — no checkpoint, no snapshot source,
                     // or no checkpoint backend configured on this node. Fail
@@ -1671,17 +1695,16 @@ impl Controller {
                     self.transition(Event::Fail)?;
                     return self.sync().await;
                 }
-            };
+            }
             let had_inputs = !self.record.execution_artifacts.is_empty();
             self.cleanup(EgressTeardown::Terminal).await?;
             if had_inputs {
                 self.record.revision =
                     self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
             }
-            if cp.expired(super::checkpoint::now()?) {
-                self.operation_intent(adx_core::observation::OperationIntent::Policy);
-                return self.delete(false, None).await;
-            }
+            // Reconcile authority before expiry arbitration. A durable Resume
+            // may own this point beyond TTL and must pass the authority gate.
+            // The serialized expiry loop still claims deletion separately.
             // A paused point is not executing. Restore owns complete artifact
             // validation; idle cache verification cannot delay node admission.
         } else {
@@ -2300,6 +2323,17 @@ impl Controller {
         user_delete: bool,
         termination: Option<adx_core::RuntimeFailure>,
     ) -> Result<OperationResult> {
+        let expiry_now = super::checkpoint::now()?;
+        if !user_delete
+            && self.record.state == EnvironmentState::Paused
+            && self
+                .record
+                .checkpoint
+                .as_ref()
+                .is_some_and(|cp| cp.expired(expiry_now))
+        {
+            self.services.sink.claim_pause_expiry(&self.record).await?;
+        }
         if let Err(error) = self.publish_operation_intent().await {
             if user_delete {
                 self.submissions.reject_delete();

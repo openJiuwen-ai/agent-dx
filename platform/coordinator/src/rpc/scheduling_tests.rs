@@ -23,6 +23,7 @@ fn spec(id: &str) -> EnvironmentSpec {
 
 fn pending(spec: EnvironmentSpec, assignment: adx_core::Assignment) -> StoredEnvironment {
     StoredEnvironment {
+        expiring_checkpoint: None,
         creation_generation: assignment.generation,
         creation: None,
         last_interruption: None,

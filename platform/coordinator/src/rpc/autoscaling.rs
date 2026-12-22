@@ -309,6 +309,7 @@ mod tests {
         }))
         .unwrap();
         StoredEnvironment {
+            expiring_checkpoint: None,
             assignment: Assignment {
                 environment_id: spec.id.clone(),
                 node_id: "peer".into(),

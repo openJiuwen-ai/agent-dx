@@ -342,3 +342,85 @@ async fn snapshot_retirement_retries_blocked_history_without_redeleting_artifact
     assert_eq!(backend.count(), 0);
     Ok(())
 }
+
+async fn paused_expiry_claim_during_redis_wait(replace_session: bool) {
+    let (_redis, proxy, session, mut direct) = hold_proxy().await;
+    let mut record = shared_owner(&session, "expiry-claim").await;
+    record.state = EnvironmentState::Paused;
+    record.resources_held = false;
+    record.runtime.ip = None;
+    record.revision += 1;
+    record.execution_artifacts.clear();
+    record.checkpoint = Some(adx_core::RestorePoint {
+        id: "expiring".into(),
+        artifact: artifact("expiry-claim"),
+        source_runtime_id: record.runtime.id.clone(),
+        recovery_profile: Default::default(),
+        expires_at_unix_seconds: Some(1),
+        origin: None,
+    });
+    session.commit(record.clone()).await.unwrap();
+    let svc = rpc(&session).await;
+    register_live(&svc).await;
+    let mut request = Request::new(pb::CommitEnvironmentRequest {
+        record: Some(record.clone().try_into().unwrap()),
+        node_session_id: "boot".into(),
+        ..Default::default()
+    });
+    *request.metadata_mut() = heartbeat("boot", 2).metadata().clone();
+    proxy.hold_matching_command(b"environment:expiry-claim");
+    let reached = proxy.gate.reached.notified();
+    tokio::pin!(reached);
+    reached.as_mut().enable();
+    let task = tokio::spawn({
+        let svc = svc.clone();
+        async move { svc.claim_pause_expiry(request).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .unwrap();
+    if replace_session {
+        let _: usize = redis::cmd("HSET")
+            .arg("adx:{test}:control:v1")
+            .arg("node-session:node")
+            .arg("replacement")
+            .query_async(&mut direct)
+            .await
+            .unwrap();
+        proxy.release();
+        assert!(
+            task.await.unwrap().is_err(),
+            "a replaced session claimed pause expiry"
+        );
+        assert!(session
+            .get("expiry-claim")
+            .await
+            .unwrap()
+            .expiring_checkpoint
+            .is_none());
+    } else {
+        // The gate proves A is waiting on Redis. An unrelated consumer must
+        // still acquire State while A is stopped, before its gate is released.
+        let progress = tokio::time::timeout(Duration::from_millis(200), svc.0.state.lock())
+            .await
+            .map(|state| state.healthy());
+        proxy.release();
+        task.await.unwrap().unwrap();
+        assert!(
+            progress.unwrap().is_ok(),
+            "pause expiry retained global State during Redis IO"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis"]
+async fn pause_expiry_redis_wait_does_not_hold_state() {
+    paused_expiry_claim_during_redis_wait(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis"]
+async fn pause_expiry_cas_rejects_a_replaced_node_session() {
+    paused_expiry_claim_during_redis_wait(true).await;
+}

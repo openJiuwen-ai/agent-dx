@@ -77,6 +77,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    claim_pause_expiry(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
 ]);
 
 #[tonic::async_trait]
