@@ -8,11 +8,8 @@ use tonic::{Code, Status};
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DenialDetail {
-    pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit_bytes: Option<u64>,
+    pub code: String,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -319,9 +316,11 @@ mod tests {
         assert_eq!(detail.code, ErrorCode::DeadlineExceeded);
         assert_eq!(detail.retry, RetryDirective::Never);
         assert_eq!(detail.outcome, OperationOutcome::Terminal);
-        assert!(status
-            .message()
-            .contains("backend preparation/runtime start"));
+        assert!(
+            status
+                .message()
+                .contains("backend preparation/runtime start")
+        );
     }
 
     #[test]

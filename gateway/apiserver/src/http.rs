@@ -4,21 +4,21 @@ use crate::{
     environment_service::EnvironmentService,
     errors::ErrorDetail,
     host_path_lookup::Lookup,
-    operations::{snapshot_value, Kind},
+    operations::{Kind, snapshot_value},
 };
 use adx_observability::trace;
 use adx_protocol::control as pb;
 use adx_transport::request::RequestContext;
 use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
-    body::{Frame, Incoming},
     Request, Response, StatusCode,
+    body::{Frame, Incoming},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -328,7 +328,7 @@ impl Api {
                     None,
                     None,
                     false,
-                )
+                );
             }
         };
         let method = request.method().as_str().to_string();
@@ -1071,10 +1071,29 @@ impl Api {
                     reason: String,
                     #[serde(default)]
                     comment: String,
+                    #[serde(default)]
+                    denial: Option<DenialInput>,
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct DenialInput {
+                    code: String,
+                    message: String,
                 }
                 let input: Input = serde_json::from_value(body)
                     .map_err(|_| Status::invalid_argument("invalid denied host path request"))?;
                 contract::validate_denied_host_path(&input.path)?;
+                let denial = input
+                    .denial
+                    .map(|denial| {
+                        contract::validate_denial(&denial.code, &denial.message).map(|_| {
+                            pb::DenialDetail {
+                                code: denial.code,
+                                message: denial.message,
+                            }
+                        })
+                    })
+                    .transpose()?;
                 let result = self
                     .clients
                     .rpc(
@@ -1084,6 +1103,7 @@ impl Api {
                             path: input.path.clone(),
                             reason: input.reason.clone(),
                             comment: input.comment.clone(),
+                            denial: denial.clone(),
                         })),
                     )
                     .await?;
@@ -1091,6 +1111,11 @@ impl Api {
                     .entry
                     .filter(|entry| entry.path == input.path)
                     .ok_or_else(|| Status::data_loss("invalid denied host path response"))?;
+                if denial.is_some() && entry.denial != denial {
+                    return Err(Status::invalid_argument(
+                        "Coordinator does not support denial detail",
+                    ));
+                }
                 adx_observability::info!(
                     action = "add_denied_host_path",
                     host_path = %entry.path,
@@ -1253,12 +1278,16 @@ fn key_value(key: &pb::TenantKey) -> Value {
     })
 }
 fn denied_host_path_value(entry: &pb::DeniedHostPath) -> Value {
-    json!({
+    let mut value = json!({
         "path": entry.path,
         "reason": entry.reason,
         "comment": entry.comment,
         "createdAtUnixMillis": entry.created_at_unix_millis,
-    })
+    });
+    if let Some(denial) = &entry.denial {
+        value["denial"] = json!({"code": denial.code, "message": denial.message});
+    }
+    value
 }
 fn snapshot_kind(query: &HashMap<String, String>) -> Result<Option<pb::SnapshotKind>, Status> {
     match query.get("kind").map(String::as_str) {
@@ -1949,6 +1978,27 @@ mod error_contract_tests {
         .expect("JSON error body")
     }
 
+    #[tokio::test]
+    async fn denial_detail_is_exposed_in_message_and_error_denial() {
+        let message =
+            "Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB).";
+        let status = crate::environment_service::denial_status(crate::errors::DenialDetail {
+            code: "WorkspaceQuotaExceeded".into(),
+            message: message.into(),
+        });
+        let response = error_response(status, "req-1", None, None, false);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = error_body(response).await;
+        assert_eq!(body["message"], message);
+        assert_eq!(body["error"]["code"], "PERMISSION_DENIED");
+        assert_eq!(body["error"]["retry"], "never");
+        assert_eq!(body["error"]["outcome"], "not_started");
+        assert_eq!(
+            body["error"]["denial"],
+            json!({"code": "WorkspaceQuotaExceeded", "message": message})
+        );
+    }
+
     #[test]
     fn probe_failure_keeps_conflict_status() {
         let failure = adx_core::probes::ProbeFailure::timeout("readiness deadline exceeded");
@@ -2283,8 +2333,8 @@ mod error_contract_tests {
             4000
         );
         assert_eq!(
-            resumed["resource"]["allocatable"]["resources"]["NPU/910B"]["vectors"]["values"]
-                ["count"]["vectors"]["cards"]["values"][0],
+            resumed["resource"]["allocatable"]["resources"]["NPU/910B"]["vectors"]["values"]["count"]
+                ["vectors"]["cards"]["values"][0],
             2
         );
     }
@@ -2609,14 +2659,16 @@ mod error_contract_tests {
             assert!(!caller.administrator);
         }
 
-        assert!(authenticate_delegated_service_with_secret(
-            "/api/environment/v1/environments",
-            None,
-            Some(b"dynamic-tenant.1"),
-            Some(token),
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            authenticate_delegated_service_with_secret(
+                "/api/environment/v1/environments",
+                None,
+                Some(b"dynamic-tenant.1"),
+                Some(token),
+            )
+            .unwrap()
+            .is_none()
+        );
 
         for bad_path in ["/api/admin/v1/keys", "/api/admin", "/api%2fadmin/v1/keys"] {
             assert_eq!(

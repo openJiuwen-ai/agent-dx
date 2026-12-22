@@ -9,10 +9,10 @@ use adx_apiserver::{
 };
 use adx_protocol::control as pb;
 use http::request as send_http_request;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 use tonic::{Code, Request, Response, Status};
 
@@ -62,6 +62,7 @@ fn frame(epoch: u64, revision: u64, paths: &[&str]) -> pb::HostPathPolicyFrame {
                 reason: "administrative block".into(),
                 comment: "ops ticket-123".into(),
                 created_at_unix_millis: 1_767_168_000_000,
+                denial: None,
             })
             .collect(),
     }
@@ -80,8 +81,18 @@ fn quota_frame(path: &str, reason: &str) -> pb::HostPathPolicyFrame {
             reason: reason.into(),
             comment: "private operator note".into(),
             created_at_unix_millis: 1_767_168_000_000,
+            denial: None,
         }],
     }
+}
+
+fn detailed_frame(path: &str, reason: &str, code: &str, message: &str) -> pb::HostPathPolicyFrame {
+    let mut frame = quota_frame(path, reason);
+    frame.entries[0].denial = Some(pb::DenialDetail {
+        code: code.into(),
+        message: message.into(),
+    });
+    frame
 }
 
 #[tokio::test]
@@ -146,9 +157,11 @@ async fn dynamic_policy_changes_apply_to_later_creates() {
     let service = wildcard_service();
     let policy = service.host_path_policy();
     policy.apply(frame(1, 1, &[])).unwrap();
-    assert!(service
-        .prepare_create(request("/mnt/workspaces/alice"), &caller())
-        .is_ok());
+    assert!(
+        service
+            .prepare_create(request("/mnt/workspaces/alice"), &caller())
+            .is_ok()
+    );
     policy
         .apply(frame(1, 2, &["/mnt/workspaces/alice"]))
         .unwrap();
@@ -161,9 +174,11 @@ async fn dynamic_policy_changes_apply_to_later_creates() {
     // Lifting the entry admits the same request again: the gate follows the set,
     // it does not remember past refusals.
     policy.apply(frame(1, 3, &[])).unwrap();
-    assert!(service
-        .prepare_create(request("/mnt/workspaces/alice"), &caller())
-        .is_ok());
+    assert!(
+        service
+            .prepare_create(request("/mnt/workspaces/alice"), &caller())
+            .is_ok()
+    );
     let metrics = service.metrics();
     assert!(
         metrics.contains("adx_apiserver_host_path_policy_revision 3\n"),
@@ -172,32 +187,34 @@ async fn dynamic_policy_changes_apply_to_later_creates() {
 }
 
 #[tokio::test]
-async fn quota_reason_returns_readable_denial_and_bytes_without_changing_permissions() {
+async fn caller_supplied_denial_is_returned_verbatim_without_changing_permissions() {
     let service = wildcard_service();
+    let message =
+        "Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB).";
     service
         .host_path_policy()
-        .apply(quota_frame(
+        .apply(detailed_frame(
             "/mnt/workspaces/alice",
-            "workspace quota exceeded (used_bytes=12884901888, limit_bytes=10737418240)",
+            "workspace quota exceeded",
+            "WorkspaceQuotaExceeded",
+            message,
         ))
         .unwrap();
     let error = service
         .prepare_create(request("/mnt/workspaces/alice/subdir"), &caller())
         .unwrap_err();
     denied(&error, Code::PermissionDenied);
-    assert_eq!(
-        error.message(),
-        "Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB). Reduce workspace usage and wait for the quota monitor to clear the block before creating another sandbox."
-    );
+    assert_eq!(error.message(), message);
     let details: Value = serde_json::from_slice(error.details()).unwrap();
-    assert_eq!(details["denial"]["reason"], "WorkspaceQuotaExceeded");
-    assert_eq!(details["denial"]["usageBytes"], 12_884_901_888_u64);
-    assert_eq!(details["denial"]["limitBytes"], 10_737_418_240_u64);
+    assert_eq!(
+        details["denial"],
+        json!({"code": "WorkspaceQuotaExceeded", "message": message})
+    );
     assert!(!error.message().contains("private operator note"));
 }
 
 #[tokio::test]
-async fn old_quota_reason_has_no_numbers_and_ordinary_reasons_stay_unchanged() {
+async fn legacy_quota_reason_keeps_its_readable_denial_and_ordinary_reasons_stay_unchanged() {
     let service = wildcard_service();
     service
         .host_path_policy()
@@ -207,11 +224,18 @@ async fn old_quota_reason_has_no_numbers_and_ordinary_reasons_stay_unchanged() {
         .prepare_create(request("/mnt/old"), &caller())
         .unwrap_err();
     denied(&error, Code::PermissionDenied);
-    assert!(error.message().contains("Workspace quota exceeded"));
-    assert!(!error.message().contains("used "));
+    assert_eq!(
+        error.message(),
+        "Workspace quota exceeded for the requested host path. Reduce workspace usage and wait for the quota monitor to clear the block before creating another sandbox."
+    );
     let details: Value = serde_json::from_slice(error.details()).unwrap();
-    assert_eq!(details["denial"]["reason"], "WorkspaceQuotaExceeded");
-    assert!(details["denial"].get("usageBytes").is_none());
+    assert_eq!(
+        details["denial"],
+        json!({
+            "code": "WorkspaceQuotaExceeded",
+            "message": "Workspace quota exceeded for the requested host path. Reduce workspace usage and wait for the quota monitor to clear the block before creating another sandbox."
+        })
+    );
 
     service
         .host_path_policy()
@@ -225,24 +249,96 @@ async fn old_quota_reason_has_no_numbers_and_ordinary_reasons_stay_unchanged() {
 }
 
 #[tokio::test]
-async fn longest_matching_denial_selects_its_reason() {
+async fn longest_matching_denial_selects_its_detail() {
     let service = wildcard_service();
     let mut policy = quota_frame("/mnt/workspaces", "maintenance window");
     policy.entries.push(pb::DeniedHostPath {
         path: "/mnt/workspaces/alice".into(),
-        reason: "workspace quota exceeded (used_bytes=2048, limit_bytes=1024)".into(),
+        reason: "workspace quota exceeded".into(),
         comment: String::new(),
         created_at_unix_millis: 1,
+        denial: Some(pb::DenialDetail {
+            code: "WorkspaceQuotaExceeded".into(),
+            message: "used 2.0 KiB, limit 1.0 KiB".into(),
+        }),
     });
     service.host_path_policy().apply(policy).unwrap();
     let error = service
         .prepare_create(request("/mnt/workspaces/alice/project"), &caller())
         .unwrap_err();
-    assert!(error.message().contains("used 2.0 KiB, limit 1.0 KiB"));
+    assert_eq!(error.message(), "used 2.0 KiB, limit 1.0 KiB");
     let parent = service
         .prepare_create(request("/mnt/workspaces/bob"), &caller())
         .unwrap_err();
     assert_eq!(parent.message(), "host_path is denied by denied_host_paths");
+}
+
+#[tokio::test]
+async fn arbitrary_reason_text_is_never_parsed_into_a_denial() {
+    let service = wildcard_service();
+    service
+        .host_path_policy()
+        .apply(quota_frame(
+            "/mnt/workspaces/alice",
+            "workspace quota exceeded (used_bytes=12884901888, limit_bytes=10737418240)",
+        ))
+        .unwrap();
+    let error = service
+        .prepare_create(request("/mnt/workspaces/alice/project"), &caller())
+        .unwrap_err();
+    assert_eq!(error.message(), "host_path is denied by denied_host_paths");
+    assert!(error.details().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_caller_supplied_denial_is_ignored_as_a_whole() {
+    let service = wildcard_service();
+    for denial in [
+        pb::DenialDetail {
+            code: String::new(),
+            message: "missing code".into(),
+        },
+        pb::DenialDetail {
+            code: "WorkspaceQuotaExceeded".into(),
+            message: String::new(),
+        },
+        pb::DenialDetail {
+            code: "WorkspaceQuotaExceeded".into(),
+            message: "bad\nmessage".into(),
+        },
+    ] {
+        let mut frame = quota_frame("/mnt/workspaces/alice", "workspace quota exceeded");
+        frame.entries[0].denial = Some(denial);
+        service.host_path_policy().apply(frame).unwrap();
+        let error = service
+            .prepare_create(request("/mnt/workspaces/alice/project"), &caller())
+            .unwrap_err();
+        assert_eq!(error.message(), "host_path is denied by denied_host_paths");
+        assert!(error.details().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn overwriting_a_detailed_entry_without_detail_clears_stale_denial() {
+    let service = wildcard_service();
+    service
+        .host_path_policy()
+        .apply(detailed_frame(
+            "/mnt/work",
+            "workspace quota exceeded",
+            "WorkspaceQuotaExceeded",
+            "old detail",
+        ))
+        .unwrap();
+    service
+        .host_path_policy()
+        .apply(quota_frame("/mnt/work", "maintenance window"))
+        .unwrap();
+    let error = service
+        .prepare_create(request("/mnt/work/project"), &caller())
+        .unwrap_err();
+    assert_eq!(error.message(), "host_path is denied by denied_host_paths");
+    assert!(error.details().is_empty());
 }
 
 #[tokio::test]
@@ -346,12 +442,16 @@ async fn a_closed_stream_keeps_the_last_frame_while_a_rejected_one_discards_it()
     // A refused frame is discarded instead of being partly applied: admission
     // returns to fail-open and the next full frame restores the set.
     policy.watch_failed(&Status::data_loss("invalid host path policy entry"));
-    assert!(service
-        .prepare_create(request("/mnt/workspaces/alice"), &caller())
-        .is_ok());
-    assert!(service
-        .metrics()
-        .contains("adx_apiserver_host_path_policy_revision 0\n"));
+    assert!(
+        service
+            .prepare_create(request("/mnt/workspaces/alice"), &caller())
+            .is_ok()
+    );
+    assert!(
+        service
+            .metrics()
+            .contains("adx_apiserver_host_path_policy_revision 0\n")
+    );
     policy.apply(frame(1, 5, &["/mnt/workspaces"])).unwrap();
     denied(
         &service
@@ -368,6 +468,7 @@ const TENANT_KEY: &str = "tenant-denylist-key-000000000000000";
 struct AdminState {
     revision: AtomicU64,
     entries: Mutex<Vec<pb::DeniedHostPath>>,
+    reject_detail: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -414,12 +515,22 @@ macro_rules! coordinator_stub {
                     Some(entry) => {
                         entry.reason = request.reason.clone();
                         entry.comment = request.comment.clone();
+                        entry.denial = if self.0.reject_detail.load(Ordering::SeqCst) {
+                            None
+                        } else {
+                            request.denial.clone()
+                        };
                     }
                     None => entries.push(pb::DeniedHostPath {
                         path: request.path.clone(),
                         reason: request.reason.clone(),
                         comment: request.comment.clone(),
                         created_at_unix_millis: 1_767_168_000_000,
+                        denial: if self.0.reject_detail.load(Ordering::SeqCst) {
+                            None
+                        } else {
+                            request.denial.clone()
+                        },
                     }),
                 }
                 let entry = entries
@@ -716,4 +827,81 @@ async fn capabilities_advertise_the_denylist_contract() {
         .as_array()
         .unwrap()
         .contains(&json!("host-path-denylist-v1")));
+}
+
+#[tokio::test]
+async fn admin_api_stores_and_lists_caller_supplied_denial() {
+    let fixture = AdminFixture::new().await;
+    let denial = json!({
+        "code": "WorkspaceQuotaExceeded",
+        "message": "Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB)."
+    });
+    let (status, body) = fixture
+        .call(
+            "POST",
+            "/api/admin/v1/host-path-denylist",
+            ADMIN_KEY,
+            &json!({
+                "path": "/mnt/workspaces/tenant-a",
+                "reason": "workspace quota exceeded",
+                "comment": "private note",
+                "denial": denial
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["entry"]["denial"], denial);
+    assert_eq!(body["entry"]["comment"], "private note");
+
+    let (status, body) = fixture
+        .call("GET", "/api/admin/v1/host-path-denylist", ADMIN_KEY, "")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"][0]["denial"], denial);
+}
+
+#[tokio::test]
+async fn admin_api_rejects_invalid_denial_and_old_coordinator_drops_detail() {
+    let fixture = AdminFixture::new().await;
+    for denial in [
+        json!({"code": "WorkspaceQuotaExceeded"}),
+        json!({"code": "WorkspaceQuotaExceeded", "message": ""}),
+        json!({"code": "WorkspaceQuotaExceeded", "message": "bad\nmessage"}),
+        json!({"code": "WorkspaceQuotaExceeded", "message": "ok", "extra": 1}),
+    ] {
+        let (status, body) = fixture
+            .call(
+                "POST",
+                "/api/admin/v1/host-path-denylist",
+                ADMIN_KEY,
+                &json!({
+                    "path": "/mnt/workspaces/tenant-a",
+                    "reason": "workspace quota exceeded",
+                    "denial": denial
+                })
+                .to_string(),
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
+    }
+    fixture.state.reject_detail.store(true, Ordering::SeqCst);
+    let (status, body) = fixture
+        .call(
+            "POST",
+            "/api/admin/v1/host-path-denylist",
+            ADMIN_KEY,
+            &json!({
+                "path": "/mnt/workspaces/tenant-a",
+                "reason": "workspace quota exceeded",
+                "denial": {
+                    "code": "WorkspaceQuotaExceeded",
+                    "message": "caller text"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
 }
