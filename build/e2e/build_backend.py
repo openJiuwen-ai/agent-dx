@@ -4,12 +4,12 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -98,11 +98,7 @@ def fetch_pinned_source(source, repository, revision, *, attempts=3, command=run
             if attempt == attempts:
                 raise
             delay = 2 ** (attempt - 1)
-            print(
-                f'sandboxd source fetch attempt {attempt}/{attempts} failed; retrying in {delay}s',
-                file=sys.stderr,
-                flush=True,
-            )
+            logging.warning("sandboxd fetch attempt %d/%d failed; retrying in %ds", attempt, attempts, delay)
             sleeper(delay)
 
 
@@ -112,6 +108,7 @@ def main():
     p.add_argument('--source', type=Path)
     p.add_argument('--redis-cli', type=Path, required=True)
     p.add_argument('--jobs', type=int, default=2)
+    p.add_argument('--candidate-revision', help='Build an explicit sandboxd commit for independent OBS publication')
     a = p.parse_args()
     if platform.system() != 'Linux' or a.jobs < 1:
         raise ValueError('native Linux builder and positive jobs required')
@@ -120,6 +117,11 @@ def main():
         raise ValueError('unsupported architecture')
     target = {'amd64': 'x86_64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-linux-gnu'}[arch]
     pinned = json.loads((ROOT / 'third_party/sandboxd/source.json').read_text())
+    updating = a.candidate_revision and a.candidate_revision != pinned['revision']
+    if updating:
+        if not re.fullmatch(r'[0-9a-f]{40}', a.candidate_revision):
+            raise ValueError('expected a full sandboxd commit SHA')
+        pinned['revision'] = a.candidate_revision
     a.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='adx-sandboxd-build-') as tmp:
         source = a.source.resolve() if a.source else Path(tmp) / 'source'
@@ -130,9 +132,14 @@ def main():
         ):
             raise ValueError('sandboxd source must match the clean pinned revision')
         for file in pinned['files']:
-            if sha(source / file['source']) != file['sha256']:
+            checksum = sha(source / file['source'])
+            if updating:
+                file['sha256'] = checksum
+            elif checksum != file['sha256']:
                 raise ValueError('sandboxd source integrity mismatch')
         env = {**os.environ, 'GOFLAGS': '-p=' + str(a.jobs), 'GOMAXPROCS': str(a.jobs)}
+        if a.candidate_revision:
+            env['GOFLAGS'] += ' -trimpath -buildvcs=false'
         subprocess.run(
             [_executable('make', cwd=source, environment=env), 'RELEASE_GOARCH=' + arch, *SANDBOXD_BUILD_TARGETS],
             cwd=source,
@@ -147,10 +154,10 @@ def main():
             if line and not line.startswith('#') and '=' in line
         )
         url = versions['RUNC_RELEASE_BASE_URL'] + '/v' + versions['RUNC_VERSION'] + '/'
-        if arch == 'amd64':
-            # The verified sandboxd revision already pins this release's digest.
-            expected = versions['RUNC_AMD64_SHA256']
-        else:
+        expected = versions.get(f'RUNC_{arch.upper()}_SHA256')
+        if not expected and (arch == 'amd64' or a.candidate_revision):
+            raise ValueError('missing pinned runc checksum for ' + arch)
+        if not expected:
             checksums = Path(tmp) / 'runc.sha256sum'
             download(url + 'runc.sha256sum', checksums)
             expected = release_checksum(checksums.read_text(), 'runc.' + arch)
@@ -168,7 +175,8 @@ def main():
                     'sandboxd_revision': pinned['revision'],
                     'target': target,
                     'runc_version': versions['RUNC_VERSION'],
-                    'files': files,
+                    'files': dict(sorted(files.items())),
+                    **({'source_files': pinned['files']} if a.candidate_revision else {}),
                 },
                 indent=2,
             )

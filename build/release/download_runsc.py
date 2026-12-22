@@ -31,6 +31,34 @@ ARTIFACTS = {
 }
 
 
+def unpack(archive, payload, machine):
+    payload.mkdir()
+    expected = set(GVISOR_BINARIES)
+    seen = set()
+    with tarfile.open(archive, "r:bz2") as bundle:
+        for member in bundle:
+            path = PurePosixPath(member.name)
+            name = member.name.removeprefix("./")
+            if path.is_absolute() or ".." in path.parts:
+                raise ValueError("unsafe gVisor archive entry: " + member.name)
+            if member.isdir() and name in (".", "", "gvisor-bin", "gvisor-bin/"):
+                continue
+            if not member.isfile() or name not in expected or name in seen:
+                raise ValueError("unsafe or duplicate gVisor archive entry: " + member.name)
+            seen.add(name)
+            destination = payload / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.extractfile(member) as source, destination.open("wb") as dest:
+                shutil.copyfileobj(source, dest)
+            with destination.open("rb") as binary:
+                header = binary.read(20)
+            if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
+                raise ValueError("gVisor architecture mismatch: " + name)
+            destination.chmod(0o755)
+    if seen != expected:
+        raise ValueError("gVisor archive file set mismatch")
+
+
 def download(target, output):
     arch, sha256, digest, machine = ARTIFACTS[target]
     destinations = [output.parent / name for name in ("gvisor-bin", "containerd-shim-runsc-v1")] + [output]
@@ -56,31 +84,7 @@ def download(target, output):
         if hashlib.sha512(data).hexdigest() != digest:
             raise ValueError("gVisor SHA512 mismatch")
         payload = staging / "payload"
-        payload.mkdir()
-        expected = set(GVISOR_BINARIES)
-        seen = set()
-        with tarfile.open(archive, "r:bz2") as bundle:
-            for member in bundle:
-                path = PurePosixPath(member.name)
-                name = member.name.removeprefix("./")
-                if path.is_absolute() or ".." in path.parts:
-                    raise ValueError("unsafe gVisor archive entry: " + member.name)
-                if member.isdir() and name in (".", "", "gvisor-bin", "gvisor-bin/"):
-                    continue
-                if not member.isfile() or name not in expected or name in seen:
-                    raise ValueError("unsafe or duplicate gVisor archive entry: " + member.name)
-                seen.add(name)
-                destination = payload / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with bundle.extractfile(member) as source, destination.open("wb") as dest:
-                    shutil.copyfileobj(source, dest)
-                with destination.open("rb") as binary:
-                    header = binary.read(20)
-                if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
-                    raise ValueError("gVisor architecture mismatch: " + name)
-                destination.chmod(0o755)
-        if seen != expected:
-            raise ValueError("gVisor archive file set mismatch")
+        unpack(archive, payload, machine)
         published = []
         try:
             for destination in destinations:

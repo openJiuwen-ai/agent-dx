@@ -1,6 +1,6 @@
 # ADX Buildkite pipelines
 
-ADX uses four Buildkite pipelines backed by one repository:
+The repository defines the following Buildkite pipelines:
 
 | Buildkite display name | URL slug | Configuration | Responsibility |
 |---|---|---|---|
@@ -8,6 +8,7 @@ ADX uses four Buildkite pipelines backed by one repository:
 | Agent DX Environment SDK | `agent-dx-python-sdk` | `pipeline-sdk.yml` | Environment SDK tests, wheel/sdist, clean install smoke and optional OBS/PyPI publication |
 | agent-dx-admin | `agent-dx-admin` | `pipeline-admin.yml` | Standalone adxadmin UT, wheel/sdist, install smoke and optional PyPI publication |
 | Agent DX Environment Full Test | `agent-dx-full-test` | `pipeline-full.yml` | Compose exact base/SDK candidates and run the eleven-group Kubernetes Full gate |
+| Agent DX Runtime | `agent-dx-runtime` | `pipeline-runtime.yml` | Build sandboxd or mirror AKernel gVisor for both Linux architectures and optionally publish to OBS |
 
 SDK step labels use `Environment SDK` for testing/packaging, OBS upload, PyPI
 publication and Kubernetes acceptance. URL slugs and `sdk-*` step keys remain
@@ -33,6 +34,45 @@ Supervisor process tests use real child fixtures. A successful supervisor status
 request confirms process spawn; graceful-stop tests separately wait for the child
 to report that its TERM handler is installed before sending Stop. This keeps the
 fixture startup race separate from the production termination contract.
+
+## Independent runtime releases
+
+Configure a private, manually triggered pipeline with slug `agent-dx-runtime` and
+the same checkout and `buildkite-agent pipeline upload .buildkite/pipeline.yml`
+bootstrap as Base. Use a trusted ADX revision containing the runtime scripts.
+Do not enable pull request or push triggers. The pipeline requires no ADX build,
+Kubernetes deployment or PyPI credentials.
+
+| Build environment variable | Default | Accepted values |
+|---|---|---|
+| `ADX_RUNTIME_COMPONENT` | `both` | `sandboxd`, `gvisor`, `both` |
+| `ADX_SANDBOXD_REVISION` | Backend revision in `third_party/sandboxd/source.json` | Full lowercase commit SHA from `openJiuwen-ant/sandboxd` |
+| `ADX_GVISOR_RELEASE` | `RELEASE` in `build/release/download_runsc.py` | AKernel tag such as `release-20261012.0-akernel.4` |
+| `ADX_OBS_UPLOAD` | `0` | `0` verifies only, `1` publishes to the ADX release bucket |
+
+For example, set `ADX_RUNTIME_COMPONENT=gvisor` and `ADX_GVISOR_RELEASE=release-20261012.0-akernel.4`
+to check both upstream archives. To publish, start a build with the same
+inputs and `ADX_OBS_UPLOAD=1`. Review the exact commit or tag before publishing.
+
+The sandboxd workers build on native AMD64 and ARM64 with Go 1.25.5, glibc 2.31,
+static libseccomp 2.5.5, the source-selected runc and Redis CLI 7.2.5. They
+transfer the two archives via Buildkite. The gVisor path mirrors the original
+`akernel-dev/gvisor` GitHub Release bytes and checks the upstream SHA512 files.
+Only the upload job mounts `obs-credentials`. It checks every selected archive,
+including file sets and ELF architectures, before writing to
+`agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/`. Each object key
+includes its SHA256. Existing objects are reused after public download and
+digest verification. If interrupted, some objects can already exist. Retry
+with the same inputs. No rolling pointer is updated.
+
+Use `out/buildkite/runtime/runtime-pins.json` only after a successful build
+with `published: true`. A dry run reports proposed URLs. For sandboxd, copy
+the `sandboxd` object to `third_party/sandboxd/artifacts.json` and align
+`source.json` revision and files with `sandboxd_revision` and
+`sandboxd_source_files`, reviewing vendored protocol and license changes.
+For gVisor, update `RELEASE` and both target SHA256/SHA512 pairs in
+`build/release/download_runsc.py`. Review and test those changes separately.
+Publishing leaves the existing ADX pins and Base/nightly builds unchanged.
 
 ## Pipeline controls
 
@@ -741,7 +781,7 @@ The external backend is selected by the target-specific OBS archive pin in
 one archive with bounded HTTPS retries and installs it only after all integrity
 and architecture checks pass. Updating the dependency requires updating the
 source revision, archive URL, byte count and SHA256 together. ADX product binaries
-and SDK are built from the current commit. The current backend bundle is x86_64;
+and SDK are built from the current commit. The backend pins cover AMD64 and ARM64.
 ARM package jobs keep external-runtime acceptance disabled. Explicit maintenance
 rebuilds use `build/e2e/build_backend.py`.
 
