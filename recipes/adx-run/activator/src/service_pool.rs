@@ -97,7 +97,11 @@ impl Activator {
                                 .service_time_ms()
                                 .await
                                 .ok()
-                                .and_then(|t| t.checked_sub(60_000));
+                                .and_then(|t| {
+                                    t.checked_sub(
+                                        u64::from(service.drain_alert_seconds()) * 1000,
+                                    )
+                                });
                         }
                         scan = Some(Arc::new(PoolScan {
                             started: now,

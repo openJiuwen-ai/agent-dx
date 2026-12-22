@@ -72,7 +72,10 @@ pub struct Activator {
     subscription_ready: std::sync::atomic::AtomicBool,
     // Static deployments have no registry and reconcile locally.
     pool_shards: std::sync::RwLock<Option<std::collections::BTreeSet<usize>>>,
+    drain_alert_seconds: u32,
 }
+
+pub(crate) const DEFAULT_DRAIN_ALERT_SECONDS: u32 = 60;
 
 /// Whether the Environment referenced by `current_env_id` is dormant right now:
 /// Paused, Deleted, or absent. Absence counts as dormant: a removed Environment cannot
@@ -116,7 +119,15 @@ impl Activator {
             cache: CacheSettings::default(),
             subscription_ready: std::sync::atomic::AtomicBool::new(true),
             pool_shards: Default::default(),
+            drain_alert_seconds: DEFAULT_DRAIN_ALERT_SECONDS,
         }
+    }
+    pub(crate) fn with_drain_alert_seconds(mut self, seconds: u32) -> Self {
+        self.drain_alert_seconds = seconds;
+        self
+    }
+    pub(crate) fn drain_alert_seconds(&self) -> u32 {
+        self.drain_alert_seconds
     }
     /// Returns Invalid for a zero idle timeout. Capacity zero disables the cache.
     pub fn with_cache(

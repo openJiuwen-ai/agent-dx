@@ -73,11 +73,26 @@ impl AgentState {
         let budget = u32::try_from(u64::from(pool.policy.max_replicas).saturating_sub(allocated))
             .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
         let active = pool.active_members(version);
-        let added = cap.additional(base, concurrency).min(budget);
+        let previous = task_count(pool.control.pending_creates.len())?;
+        let cooled = |last: Option<u64>, secs: u32| {
+            last.is_none_or(|t| now.saturating_sub(t) >= u64::from(secs) * 1000)
+        };
+        // A revoked undispatched plan must not consume the scale-out cooldown;
+        // an empty pool with no pending creation can always cold start.
+        let out =
+            cooled(pool.control.last_scale_out_ms, pool.policy.scale_out_cooldown_seconds)
+                || (base == 0 && active == 0 && previous == 0);
+        let inward =
+            cooled(pool.control.last_scale_in_ms, pool.policy.scale_in_cooldown_seconds);
+        let planned = cap.additional(base, concurrency).min(budget);
+        let added = if out {
+            planned
+        } else {
+            planned.min(previous.saturating_add(base.saturating_sub(active)))
+        };
         let mut target = active.saturating_add(added).max(base);
         let elastic = added.saturating_sub(base.saturating_sub(active));
         let tasks = &mut pool.control.pending_creates;
-        let previous = task_count(tasks.len())?;
         tasks.resize_with(elastic as usize, || {
             format!("pool-{}", uuid::Uuid::new_v4())
         });
@@ -94,9 +109,11 @@ impl AgentState {
                 && cap.queued == 0;
             let before = m.idle_since_ms;
             m.idle_since_ms = idle.then_some(before.unwrap_or(now));
-            let eligible = m
-                .idle_since_ms
-                .is_some_and(|start| now.saturating_sub(start) >= 60_000);
+            let eligible = m.idle_since_ms.is_some_and(|start| {
+                now.saturating_sub(start)
+                    >= u64::from(pool.policy.scale_in_window_seconds) * 1000
+                    && inward
+            });
             let cancel = m.phase == Phase::Starting
                 && m.creation_attempt.is_none()
                 && cap.pending > 0
@@ -130,6 +147,9 @@ impl AgentState {
         let refresh = pool.control.demand_sequence != queue.sequence;
         pool.control.demand_sequence = queue.sequence;
         if changed {
+            if target < active {
+                pool.control.last_scale_in_ms = Some(now);
+            }
             pool.target = target;
             pool.scale_revision = Revision::new().as_str().into();
         }

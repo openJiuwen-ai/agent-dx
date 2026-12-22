@@ -193,6 +193,7 @@ impl AgentState {
         }
         let mut value = put(&key, config)?;
         value.record.previous_revision = expected.clone();
+        let previous_alias_revision = expected.as_ref().map(|r| r.as_str().to_owned());
         let snapshot = AliasSnapshot {
             config: config.clone(),
             revision: value.record.revision.as_str().to_owned(),
@@ -200,7 +201,7 @@ impl AgentState {
         };
         let mut checks = vec![Check { key, expected }];
         let mut writes = vec![value];
-        if let Some(policy) = effective {
+        if let Some(policy) = &effective {
             let version =
                 ServicePoolPolicy::active_version(&config.versions).map_err(Error::Invalid)?;
             if config.rules.iter().any(|rule| rule.version != version) {
@@ -210,7 +211,13 @@ impl AgentState {
             }
             let current = saved_pool.as_ref().map_or(0, |p| p.active_members(version));
             let (draining_by_version, allocated_by_version) = saved_pool
-                .map(|p| (p.draining_by_version, p.allocated_by_version))
+                .as_ref()
+                .map(|p| {
+                    (
+                        p.draining_by_version.clone(),
+                        p.allocated_by_version.clone(),
+                    )
+                })
                 .unwrap_or_default();
             let intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
@@ -221,13 +228,40 @@ impl AgentState {
                 draining_by_version,
                 allocated_by_version,
                 alias_revision: snapshot.revision.clone(),
-                policy,
+                policy: policy.clone(),
             };
             writes.push(put(&pool_key, &intent)?);
             checks.push(Check {
                 key: pool_key,
                 expected: previous_revision.map(|record| record.revision),
             });
+        }
+        if effective.is_some() || saved_pool.is_some() {
+            let audit_key = Key::new(
+                "service-pool-audit",
+                &[
+                    config.tenant.as_str(),
+                    config.template.as_str(),
+                    config.alias.as_str(),
+                    snapshot.revision.as_str(),
+                ],
+            )?;
+            let audit = serde_json::json!({
+                "actor": request.actor.clone().unwrap_or_else(|| config.tenant.clone()),
+                "at_ms": self.store.time_ms().await?,
+                "tenant": config.tenant.clone(),
+                "template": config.template.clone(),
+                "alias": config.alias.clone(),
+                "previous_revision": previous_alias_revision,
+                "revision": snapshot.revision.clone(),
+                "before": saved_pool.as_ref().map(|p| p.policy.clone()),
+                "after": effective.clone(),
+            });
+            checks.push(Check {
+                key: audit_key.clone(),
+                expected: None,
+            });
+            writes.push(put(&audit_key, &audit)?);
         }
         if let Some(op) = operation_key.as_ref() {
             checks.push(Check {
@@ -316,10 +350,11 @@ impl AgentState {
             .update_alias(&AliasUpdate {
                 rules_omitted: false,
                 config: config.clone(),
-                expected_revision: expected.map(|value| value.as_str().to_owned()),
-                service_pool: None,
-                operation_id: None,
-            })
+            expected_revision: expected.map(|value| value.as_str().to_owned()),
+            service_pool: None,
+            operation_id: None,
+            actor: None,
+        })
             .await?;
         Revision::parse(&snapshot.revision)
     }
