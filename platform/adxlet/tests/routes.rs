@@ -60,6 +60,7 @@ fn record() -> EnvironmentRecord {
             generation: 42,
         },
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "i-42".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

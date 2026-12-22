@@ -599,7 +599,7 @@ mod tests {
                 "spec":{"id":id,"tenant_id":"tenant","image":"image","runtime_class":"runsc",
                     "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}},
                 "assignment":{"environment_id":id,"node_id":"node","shard_id":0,"generation":1,"devices":[]},
-                "state":"Running","revision":1,"runtime":{"id":format!("{id}-1"),"ip":"10.0.0.1"},
+                "state":"Running","revision":1,"runtime":{"id":format!("{id}-1"),"ip":"10.0.0.1","control_token_hash":vec![1u8;32]},
                 "resources_held":true,"restart_attempts":0,"restart_pending":false
             })).unwrap()
         };

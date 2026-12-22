@@ -1,6 +1,6 @@
 #[path = "common/authority.rs"]
 mod authority;
-use adx_core::{EnvironmentRecord, EnvironmentSpec, Error, Result};
+use adx_core::{EnvironmentRecord, Error, Result};
 use adxlet::{RuntimeDriver, RuntimeObservation};
 use async_trait::async_trait;
 use std::{
@@ -20,7 +20,7 @@ impl RuntimeDriver for Runtime {
     }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],

@@ -4,7 +4,7 @@
 {{- $tls := dict "ca" "/secrets/ca.pem" "certificate" "/node-identity/tls.pem" "private_key" "/node-identity/tls.key" "server_name" "adx.internal" "peers" (dict "coordinator" "/secrets/coordinator.der" "apiserver" "/secrets/apiserver.der") -}}
 {{- $node := dict "node_id" "${POD_NAME}" "listen" "0.0.0.0:17001" "advertised_address" "${ADX_NODE_HOST}:17001" "proxy_address" "${ADX_NODE_HOST}:18443" "tls" $tls "sandboxd_socket" "/work/sandboxd/sandboxd.sock" "proxy_socket" "/work/proxy/route.sock" "resource_source" (dict "kind" "auto" "disk_path" "/work" "valid_for_seconds" 30) "report_interval_seconds" 5 "rpc_timeout_seconds" 120 "execd_port" 50090 "execd_env" (dict "EXECD_HTTP_TOKEN" $execdToken) "runtime_logs" (dict "directory" "/work/runtime-logs") "metrics_listen" "0.0.0.0:17091" -}}
 {{- if hasKey $n "runtime_control_port" -}}
-{{- $_ := set $node "runtime_control" (dict "listen" (printf "0.0.0.0:%v" $n.runtime_control_port) "advertised_address" (printf "http://${ADX_NODE_HOST}:%v" $n.runtime_control_port) "key_file" "/work/runtime-control.key") -}}
+{{- $_ := set $node "runtime_control" (dict "listen" (printf "0.0.0.0:%v" $n.runtime_control_port) "advertised_address" (printf "http://${ADX_NODE_HOST}:%v" $n.runtime_control_port)) -}}
 {{- end -}}
 {{- if hasKey $n "storage_mounts" }}{{ $_ := set $node "storage_mounts" $n.storage_mounts }}{{ end -}}
 {{- if and (hasKey $n "checkpoint_storage") (dig "checkpoint_storage" "enabled" true $n) }}{{ $_ := set $node "checkpoint_storage" (omit $n.checkpoint_storage "enabled") }}{{ end -}}

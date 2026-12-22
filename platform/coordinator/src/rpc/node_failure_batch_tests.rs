@@ -120,6 +120,7 @@ async fn seed(session: &Session) {
                 state: EnvironmentState::Running,
                 revision: 2,
                 runtime: Runtime {
+                    control_token_hash: Some([1; 32]),
                     id: format!("{name}-{}", assignment.generation),
                     ip: Some("127.0.0.1".parse().unwrap()),
                 },

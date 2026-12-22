@@ -393,6 +393,7 @@ async fn unregister_node_preserves_recovery_context_until_failed_environment_is_
         state: adx_core::EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: format!("held-{}", session.epoch() << 32 | 1),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

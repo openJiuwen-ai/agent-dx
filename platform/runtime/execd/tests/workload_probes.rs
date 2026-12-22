@@ -27,7 +27,7 @@ struct Backend;
 impl RuntimeDriver for Backend {
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -141,6 +141,7 @@ fn start_with_local_workload(config: ProbeConfig, local: bool) -> Process {
         state: EnvironmentState::Starting,
         revision: 1,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "probe-1".into(),
             ip: Some("127.0.0.1".parse().unwrap()),
         },

@@ -6,7 +6,9 @@
 
 每条连接的首帧必须是 Hello，包含完整 RuntimeStatus 和执行凭证。adxlet 在 sandboxd Start/restore 前登记预期身份，故 Ready 可以早于 Start 的返回；重启对账仅为权威目录允许的执行重新登记。未登记执行不能因主动注册而获得归属或资源。
 
-凭证是节点主密钥对 `{environment_id, runtime_id, ownership_generation}` 的 HMAC-SHA256。主密钥持久化在节点 `key_file`，不会注入实例；每个执行只获得自己的派生凭证。普通用户规格不能覆盖控制地址或凭证。主密钥丢失后已有执行不能使用原凭证重连，因此不得作为临时配置目录清理。
+adxlet 在调用后端前为每次新执行生成 32 字节安全随机数，编码为 64 个小写十六进制字符。启动参数只向 Execd 传递本次 Token。控制流按 {environment_id, runtime_id, ownership_generation} 查找预先登记的执行，用恒定时间比较 Hello 中 Token 原文的 SHA-256 摘要和登记值。校验成功前不得替换已有会话。
+
+Runtime.control_token_hash 是 32 字节摘要，与 Running 结果一起持久化。同一执行重连使用原 Token，启动对账从权威执行记录恢复摘要，不需要节点密钥文件。缺少摘要的 Running 记录不能接管。恢复、克隆与冷重启使用新的执行身份和随机 Token。普通用户规格不能覆盖控制地址或凭证。
 
 Hello 验证成功后的 Running 状态就是 Ready 通知。adxlet 等待通知并确认 sandboxd 执行仍在运行，随后应用 Relay 绑定和提交创建结果。创建就绪直接等待状态通知；正常生命周期订阅最新流状态，断流使观测失效并进入重连流程。同一身份的新连接替代旧连接；旧连接的迟到状态、结果和断线清理不能修改新连接。删除/失效清理及暂停确认后端停止后撤销预期身份，迟到重连被拒绝。恢复使用新 Runtime 身份登记，旧执行槽位不会跨恢复累积。
 

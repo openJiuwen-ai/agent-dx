@@ -21,7 +21,7 @@ struct Runtime {
 impl RuntimeDriver for Runtime {
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],

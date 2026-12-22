@@ -175,6 +175,7 @@ async fn measure_lifecycle_admission_with_fixed_cadence_scrapes() {
             state: EnvironmentState::Running,
             revision: 1,
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: adx_core::runtime_id(&id, generation),
                 ip: Some("10.0.0.2".parse().unwrap()),
             },

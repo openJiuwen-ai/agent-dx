@@ -194,14 +194,14 @@ struct SlowBackend(Backend, AtomicUsize);
 impl RuntimeDriver for SlowBackend {
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
         self.1.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(3200)).await;
-        self.0.start(spec, id, generation, devices).await
+        self.0.start(launch, id, generation, devices).await
     }
     async fn is_running(&self, id: &str) -> Result<bool> {
         self.0.is_running(id).await

@@ -25,6 +25,39 @@ async fn claimant(session: &adx_coordinator::storage::Session, id: &str, boot: &
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn invalidated_pending_execution_accepts_its_first_hash_only_on_cleanup() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let claim = claimant(&session, "lost", "boot").await;
+    session.claim(spec("failed"), &claim).await.unwrap();
+    session.claim(spec("deleted"), &claim).await.unwrap();
+    let lost = session.invalidate_node("lost", "boot").await.unwrap();
+
+    for (id, state) in [
+        ("failed", EnvironmentState::Failed),
+        ("deleted", EnvironmentState::Deleted),
+    ] {
+        let mut late = lost.environments[id].result.clone().unwrap();
+        assert_eq!(late.runtime.control_token_hash, None);
+        late.revision += 1;
+        late.runtime.control_token_hash = Some([1; 32]);
+        late.resources_held = true;
+        assert_eq!(session.commit(late.clone()).await, Err(Error::Conflict));
+        late.resources_held = false;
+        late.state = state;
+        assert_eq!(session.commit(late.clone()).await.unwrap(), late);
+        if state == EnvironmentState::Failed {
+            late.revision += 1;
+            late.runtime.control_token_hash = None;
+            assert_eq!(session.commit(late.clone()).await, Err(Error::Conflict));
+            late.runtime.control_token_hash = Some([2; 32]);
+            assert_eq!(session.commit(late).await, Err(Error::Conflict));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn delayed_claim_is_fenced_on_both_sides_of_session_close() {
     for direction in [1, 2] {
         let rig = common::Redis::new().await;

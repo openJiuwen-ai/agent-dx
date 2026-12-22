@@ -365,7 +365,7 @@ async fn image_process_can_inherit_runtime_identity_and_workdir() {
         let driver = fixture.driver().await;
         driver
             .start_with_deadline(
-                &spec("supervisor"),
+                (&spec("supervisor")).into(),
                 "tenant-agent-1",
                 1,
                 &[],
@@ -405,7 +405,7 @@ async fn supervisor_runtime_logs_use_creation_stdio_paths() {
             .unwrap();
         driver
             .start_with_deadline(
-                &spec(class),
+                (&spec(class)).into(),
                 "tenant-agent-1",
                 1,
                 &[],
@@ -457,16 +457,10 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
         let launch = LaunchConfig {
-            env: [
-                (
-                    "ADX_RUNTIME_CONTROL_ADDRESS".into(),
-                    "http://127.0.0.1:19503".into(),
-                ),
-                (
-                    "ADX_RUNTIME_CONTROL_SECRET".into(),
-                    "node-secret-0123456789abcdef0123456789".into(),
-                ),
-            ]
+            env: [(
+                "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+                "http://127.0.0.1:19503".into(),
+            )]
             .into(),
             ..Default::default()
         };
@@ -477,27 +471,34 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
         environment
             .env
             .insert("JIUWENSWARM_ADX_API_TOKEN".into(), "platform-secret".into());
-        driver
-            .start_with_deadline(
-                &environment,
-                "tenant-agent-1",
-                1,
-                &[],
-                Instant::now() + CREATE_BUDGET,
-            )
+        let router = adxlet::runtime_router::RuntimeRouter::new(None, Some(driver)).unwrap();
+        let token = "ab".repeat(32);
+        let launch = adxlet::RuntimeLaunch {
+            spec: &environment,
+            control_token: Some(&token),
+        };
+        let ip = router
+            .start(launch, "tenant-agent-1", 1, &[])
             .await
             .unwrap();
+        assert_eq!(
+            router
+                .start(launch, "tenant-agent-1", 1, &[])
+                .await
+                .unwrap(),
+            ip
+        );
         let calls = fixture.backend.calls.lock().unwrap();
-        let create = &calls
+        let mut creates = calls
             .iter()
-            .find(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes")
-            .unwrap()
-            .2;
-        let exec = &calls
+            .filter(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes");
+        let create = &creates.next().unwrap().2;
+        assert!(creates.next().is_none());
+        let mut execs = calls
             .iter()
-            .find(|(_, p, _)| p.ends_with("/exec_background"))
-            .unwrap()
-            .2;
+            .filter(|(_, p, _)| p.ends_with("/exec_background"));
+        let exec = &execs.next().unwrap().2;
+        assert!(execs.next().is_none());
         let policy_environment = if class == "conch" {
             &create["policy"]["conch"]["env"]
         } else {
@@ -510,7 +511,7 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
             .get("JIUWENSWARM_ADX_API_TOKEN")
             .is_none());
         assert!(policy_environment["ADX_ENVIRONMENT_ID"].is_string());
-        assert!(exec["env"]["ADX_RUNTIME_CONTROL_TOKEN"].is_string());
+        assert_eq!(exec["env"]["ADX_RUNTIME_CONTROL_TOKEN"], token);
         assert_eq!(
             exec["env"]["JIUWENSWARM_ADX_API_TOKEN"],
             json!("platform-secret")
@@ -550,7 +551,7 @@ async fn inherited_workload_overrides_reach_execd_for_both_jiuwenbox_runtimes() 
         wanted.execution.process = Some(serde_json::from_value(process.clone()).unwrap());
         driver
             .start_with_deadline(
-                &wanted,
+                (&wanted).into(),
                 "tenant-agent-1",
                 1,
                 &[],
@@ -600,7 +601,7 @@ async fn native_runtime_response_field_keeps_reconciliation_and_deletion_availab
         let driver = fixture.driver().await;
         driver
             .start_with_deadline(
-                &spec(class),
+                (&spec(class)).into(),
                 "tenant-agent-1",
                 1,
                 &[],
@@ -634,14 +635,14 @@ async fn inventory_keeps_active_deletion_visible_without_blocking_other_runtimes
         fixture.host.process_alive.store(true, Ordering::SeqCst);
         let driver = fixture.driver_with_timeout(Duration::from_secs(5)).await;
         driver
-            .start(&spec(class), "tenant-agent-1", 1, &[])
+            .start((&spec(class)).into(), "tenant-agent-1", 1, &[])
             .await
             .unwrap();
         let mut other = spec(class);
         other.id = "tenant-other".into();
         fixture.backend.release.add_permits(1);
         driver
-            .start(&other, "tenant-other-1", 1, &[])
+            .start((&other).into(), "tenant-other-1", 1, &[])
             .await
             .unwrap();
         fixture.backend.block_delete.store(true, Ordering::SeqCst);
@@ -706,7 +707,7 @@ async fn inventory_keeps_timed_out_creation_tracked_until_its_worker_finishes() 
         let driver = driver.clone();
         tokio::spawn(async move {
             driver
-                .start_with_deadline(&spec("conch"), "tenant-agent-1", 1, &[], deadline)
+                .start_with_deadline((&spec("conch")).into(), "tenant-agent-1", 1, &[], deadline)
                 .await
         })
     };
@@ -733,7 +734,7 @@ async fn inventory_only_reports_failed_deletion_without_starting_a_retry() {
         let fixture = Fixture::new();
         let driver = fixture.driver_with_timeout(Duration::from_secs(5)).await;
         driver
-            .start(&spec(class), "tenant-agent-1", 1, &[])
+            .start((&spec(class)).into(), "tenant-agent-1", 1, &[])
             .await
             .unwrap();
         fixture.backend.reject_delete.store(true, Ordering::SeqCst);
@@ -768,7 +769,7 @@ async fn cancelling_delete_keeps_cleanup_owned_and_retry_waits_for_it() {
     let fixture = Fixture::new();
     let driver = fixture.driver_with_timeout(Duration::from_secs(5)).await;
     driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
         .await
         .unwrap();
     fixture.backend.block_delete.store(true, Ordering::SeqCst);
@@ -816,7 +817,7 @@ async fn cancelling_delete_keeps_cleanup_owned_and_retry_waits_for_it() {
     );
     assert!(driver.inventory().await.unwrap().is_empty());
     assert!(driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
         .await
         .is_err());
 }
@@ -826,7 +827,7 @@ async fn inventory_cannot_clean_creation_that_completed_after_its_snapshot() {
     let fixture = Fixture::new();
     let driver = fixture.driver_with_timeout(Duration::from_secs(5)).await;
     driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
         .await
         .unwrap();
     fixture.backend.entered.acquire().await.unwrap().forget();
@@ -834,7 +835,11 @@ async fn inventory_cannot_clean_creation_that_completed_after_its_snapshot() {
         let driver = driver.clone();
         let mut other = spec("conch");
         other.id = "tenant-other".into();
-        tokio::spawn(async move { driver.start(&other, "tenant-other-1", 1, &[]).await })
+        tokio::spawn(async move {
+            driver
+                .start((&other).into(), "tenant-other-1", 1, &[])
+                .await
+        })
     };
     fixture.backend.entered.acquire().await.unwrap().forget();
     fixture
@@ -886,7 +891,7 @@ async fn periodic_native_cleanup_keeps_other_environment_lifecycle_available() {
         fixture.backend.release.add_permits(1);
         for record in [&first, &other] {
             driver
-                .start(&record.spec, &record.runtime.id, 1, &[])
+                .start((&record.spec).into(), &record.runtime.id, 1, &[])
                 .await
                 .unwrap();
         }
@@ -958,7 +963,7 @@ async fn recovery_reclaims_failed_execution_without_a_retained_controller() {
     authority.cycle(&node).await.unwrap();
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1003,7 +1008,7 @@ async fn backend_epoch_change_is_cleaned_during_session_recovery() {
     let record = running_record("conch");
     driver
         .start_with_deadline(
-            &record.spec,
+            (&record.spec).into(),
             &record.runtime.id,
             1,
             &[],
@@ -1035,7 +1040,7 @@ async fn creates_conch_with_erofs_volume_and_fenced_execd_identity() {
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1089,12 +1094,12 @@ async fn supervisor_uses_native_cgroup_and_same_operation_is_not_replayed() {
     let wanted = spec("supervisor");
     let deadline = Instant::now() + Duration::from_secs(3);
     let ip = driver
-        .start_with_deadline(&wanted, "tenant-agent-1", 1, &[], deadline)
+        .start_with_deadline((&wanted).into(), "tenant-agent-1", 1, &[], deadline)
         .await
         .unwrap();
     assert_eq!(
         driver
-            .start_with_deadline(&wanted, "tenant-agent-1", 1, &[], deadline)
+            .start_with_deadline((&wanted).into(), "tenant-agent-1", 1, &[], deadline)
             .await
             .unwrap(),
         ip
@@ -1118,7 +1123,7 @@ async fn supervisor_uses_native_cgroup_and_same_operation_is_not_replayed() {
     changed.env.insert("changed".into(), "value".into());
     assert!(matches!(
         driver
-            .start_with_deadline(&changed, "tenant-agent-1", 1, &[], deadline)
+            .start_with_deadline((&changed).into(), "tenant-agent-1", 1, &[], deadline)
             .await,
         Err(Error::Conflict)
     ));
@@ -1133,7 +1138,7 @@ async fn deadline_keeps_late_create_owned_and_delete_waits_for_completion() {
     let worker = driver.clone();
     let create = tokio::spawn(async move {
         worker
-            .start_with_deadline(&spec("conch"), "tenant-agent-1", 1, &[], deadline)
+            .start_with_deadline((&spec("conch")).into(), "tenant-agent-1", 1, &[], deadline)
             .await
     });
     fixture.expire_blocked_create(deadline).await;
@@ -1166,7 +1171,7 @@ async fn deadline_keeps_late_create_owned_and_delete_waits_for_completion() {
     assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
     assert!(driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1182,7 +1187,7 @@ async fn jiuwenbox_restart_cleans_conch_via_native_api_and_keeps_mount() {
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1212,7 +1217,7 @@ async fn delete_failure_retains_mount_and_remains_retryable() {
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1234,7 +1239,7 @@ async fn execd_transport_failure_keeps_live_vm_available_to_readiness_policy() {
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1254,7 +1259,9 @@ async fn delete_before_start_fences_current_process_without_local_persistence() 
     let driver = fixture.driver().await;
     driver.remove("tenant-agent-1").await.unwrap();
     assert!(matches!(
-        driver.start(&spec("conch"), "tenant-agent-1", 1, &[]).await,
+        driver
+            .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
+            .await,
         Err(Error::Conflict)
     ));
     assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);
@@ -1267,7 +1274,9 @@ async fn unsupported_limits_fail_before_mount_or_create() {
     let mut wanted = spec("conch");
     wanted.resources.cpu_millis = 500;
     assert!(matches!(
-        driver.start(&wanted, "tenant-agent-1", 1, &[]).await,
+        driver
+            .start((&wanted).into(), "tenant-agent-1", 1, &[])
+            .await,
         Err(Error::Invalid(_))
     ));
     assert_eq!(fixture.host.prepares.load(Ordering::SeqCst), 0);
@@ -1291,7 +1300,7 @@ async fn rejected_create_can_be_cleaned_without_restarting_backend() {
     fixture.backend.reject_create.store(true, Ordering::SeqCst);
     assert!(driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1364,7 +1373,7 @@ async fn erofs_is_mounted_once_and_retained_after_all_generations_are_deleted() 
     for generation in [1, 2] {
         driver
             .start_with_deadline(
-                &spec("conch"),
+                (&spec("conch")).into(),
                 &format!("tenant-agent-{generation}"),
                 generation,
                 &[],
@@ -1386,7 +1395,7 @@ async fn late_physical_runtime_for_deleted_id_is_cleaned_not_adopted() {
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1468,7 +1477,7 @@ async fn driver_has_no_ownership_database_and_retains_shared_mount_after_delete(
     assert!(!fixture.config.state_dir.join("ownership.sqlite").exists());
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1495,6 +1504,7 @@ fn running_record(class: &str) -> EnvironmentRecord {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "tenant-agent-1".into(),
             ip: Some("192.0.2.2".parse().unwrap()),
         },
@@ -1515,7 +1525,7 @@ async fn router_recovers_live_execution_from_authority_without_replaying_create(
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1546,7 +1556,7 @@ async fn unpublished_backend_is_deleted_after_driver_restart() {
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1609,7 +1619,7 @@ async fn policy_updates_use_jiuwenbox_api_and_reject_unsupported_before_mutation
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1704,7 +1714,9 @@ async fn conch_reserved_mount_targets_are_rejected_before_side_effects() {
             create_options: None,
         });
         assert!(matches!(
-            driver.start(&wanted, "tenant-agent-1", 1, &[]).await,
+            driver
+                .start((&wanted).into(), "tenant-agent-1", 1, &[])
+                .await,
             Err(Error::Invalid(_))
         ));
     }
@@ -1727,7 +1739,7 @@ async fn conch_content_id_binding_sends_only_template_id() {
     let driver = fixture.driver().await;
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1781,7 +1793,7 @@ async fn supervisor_tunnel_acl_survives_create_and_routed_policy_update() {
         .insert("EXECD_TUNNEL_WS_PORT".into(), "12345".into());
     driver
         .start_with_deadline(
-            &spec,
+            (&spec).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1825,7 +1837,7 @@ async fn conch_environment_identity_reaches_native_policy() {
     let wanted: EnvironmentSpec = serde_json::from_value(raw).unwrap();
     driver
         .start_with_deadline(
-            &wanted,
+            (&wanted).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1863,7 +1875,7 @@ async fn jiuwenbox_rejects_sandboxd_start_overrides_before_submission() {
             wanted.execution.process_user = process_user;
             assert!(driver
                 .start_with_deadline(
-                    &wanted,
+                    (&wanted).into(),
                     "tenant-agent-1",
                     1,
                     &[],
@@ -1893,7 +1905,7 @@ async fn identity_override_is_not_silently_ignored_by_supervisor() {
     let wanted: EnvironmentSpec = serde_json::from_value(raw).unwrap();
     assert!(driver
         .start_with_deadline(
-            &wanted,
+            (&wanted).into(),
             "tenant-agent-1",
             1,
             &[],
@@ -1929,7 +1941,7 @@ async fn errored_backend_phase_is_a_terminal_failure_and_is_cleaned() {
             .store(true, Ordering::SeqCst);
         let error = driver
             .start_with_deadline(
-                &spec(class),
+                (&spec(class)).into(),
                 "tenant-agent-1",
                 1,
                 &[],
@@ -2019,7 +2031,7 @@ async fn check_creation_uses_policy_environment(class: &str) {
         .insert("RUNTIME_ONLY".into(), "runtime-value".into());
     driver
         .start_with_deadline(
-            &wanted,
+            (&wanted).into(),
             "tenant-agent-7",
             7,
             &[],
@@ -2239,7 +2251,7 @@ async fn native_orphan_collection_serializes_with_creation_of_the_same_backend_i
         async move {
             driver
                 .start_with_deadline(
-                    &spec("conch"),
+                    (&spec("conch")).into(),
                     "tenant-agent-1",
                     1,
                     &[],
@@ -2320,7 +2332,7 @@ async fn native_orphan_cleanup_error_keeps_only_that_backend_id_pending_until_co
     .await
     .unwrap();
     assert!(driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
         .await
         .is_err());
     assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);
@@ -2334,7 +2346,7 @@ async fn native_orphan_cleanup_error_keeps_only_that_backend_id_pending_until_co
     }
     driver
         .start_with_deadline(
-            &spec("conch"),
+            (&spec("conch")).into(),
             "tenant-agent-1",
             1,
             &[],

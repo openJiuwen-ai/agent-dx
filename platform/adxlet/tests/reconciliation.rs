@@ -88,12 +88,13 @@ impl RuntimeDriver for Backend {
     }
     async fn restore(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         path: &std::path::Path,
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         assert_eq!(
             std::fs::read(path.join("state")).unwrap(),
             b"checkpoint data"
@@ -101,12 +102,12 @@ impl RuntimeDriver for Backend {
         if spec.id == "busy" && self.block_restore.load(std::sync::atomic::Ordering::SeqCst) {
             // Backend inventory can expose the successor before Restore replies
             // and before the controller publishes its new runtime view.
-            let result = self.start(spec, id, generation, devices).await;
+            let result = self.start(launch, id, generation, devices).await;
             self.restore_entered.notify_one();
             self.restore_release.notified().await;
             return result;
         }
-        self.start(spec, id, generation, devices).await
+        self.start(launch, id, generation, devices).await
     }
     async fn inventory(&self) -> Result<Vec<RuntimeObservation>> {
         if self
@@ -138,11 +139,12 @@ impl RuntimeDriver for Backend {
     }
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         assert!(
             self.allow_start.load(std::sync::atomic::Ordering::SeqCst),
             "reconciliation must not recreate an image without restart policy"
@@ -312,6 +314,7 @@ fn record(id: &str, state: EnvironmentState) -> EnvironmentRecord {
             2
         },
         runtime: adx_core::Runtime {
+            control_token_hash: (state != EnvironmentState::Pending).then_some([1; 32]),
             id: format!("{id}-7"),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
