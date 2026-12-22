@@ -117,6 +117,8 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 
 受管接口使用 `/api/agent/v2/templates/{name}/versions/{version}/bindings/{binding_id}`，GET/DELETE 对应查询和删除；AgentBinding 由访问流量触发创建。`POST .../{id}/resolve` 接受 `{protocol, port?, bypasscache?}`；`bypasscache` 为布尔值，默认 false。true 强制当前 Activator 读取 Redis AgentBinding 并查询 Environment，跳过 AgentBinding 成功绑定，不绕过不可变模板缓存、租户/service 校验或 generation 隔离。平台刷新失败、不就绪或请求被取消后，本次绑定不作为成功缓存保留；较早的在途响应不能覆盖更新的刷新结果。启用别名收敛时，各 Activator 订阅 Binding 更新并失效已有缓存；传播是异步的，目标失效仍通过 Gateway 发送前 bypass 重试修正。未启用监听时保留请求触发刷新语义。HTTP/SSH 重试固定原 generation；WS 仅在尚未发送后端握手或业务字节时允许一次删除/换代刷新，复用原始 deadline 和初始化参数。
 
+版本和别名下的 Binding DELETE 均可携带 `?expected_generation=<generation>`。传入该条件时，Activator 在每次标记删除的条件写入前校验 generation。代次已变化时返回 409，保留新的 Binding。空值、重复或其他参数返回 400。省略时按当前绑定执行删除。
+
 例如强制刷新 HTTP 目标：
 
 ```json
@@ -126,6 +128,27 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 该参数仅属于 resolve 的 JSON 请求和内部激活请求，不作为 `/agent/http`、`/agent/ws` 的路由 query 参数。HTTP/WS 在业务请求尚未发送时的既有一次目标重试自动携带 bypasscache=true；不会重放结果未知的业务请求。HTTP/WS 通过 [统一入口](#统一-httpws-访问) 触发激活；共享转发使用真实 Environment ID。
 
 `GET /api/agent/v2/templates/{name}/versions/{version}/bindings` 返回 `bindings` 和 `next_page_token`。可传 `page_size`（默认 50，范围 1–100）和 `page_token`；token 绑定认证租户、模板与版本。列表仅返回产品元数据，包含删除中的记录，不查询平台健康状态；并发创建/删除期间不保证分页快照。模板不存在时返回 404。
+
+### 只读目录查询
+
+目录由 Activator 读取现有 Agent 元数据，Console 仅通过 Gateway HTTP API 访问，不直连 Redis。Gateway 与 Activator 必须同时具备目录接口；旧部署的 404 不代表空目录。
+
+| GET 路径（前缀 `/api/agent/v2`） | 筛选条件 | 返回列表字段 |
+| --- | --- | --- |
+| `/templates` | `name`：名称前缀 | `templates` |
+| `/templates/{name}/versions` | `version`：精确数字版本 | `versions` |
+| `/templates/{name}/aliases` | `name`：别名前缀 | `aliases` |
+| `/bindings` | `template`、`ref_kind=versions\|aliases`、`ref`、`binding_id`、`actual_version` | `bindings` |
+
+各接口支持 `page_size`（默认 50，范围 1–100）及 `page_token`，通过 `next_page_token` 获取下一页。游标限定查询范围及筛选，后续页可调整每页条数。空的 `name` 或 `version` 视为未指定该筛选条件。重复或未知参数返回 400。`ref` 需要与 `ref_kind` 配对；`actual_version` 匹配 Binding 当前或 secondary 的实际版本。租户由 `X-ADX-AUTH` 确定，不能用查询参数覆盖。
+
+模板摘要的 `configuration_summary` 提供最新版本的 `cpu_millis`、`memory_mib` 和 `service_count`。目录响应包含 `total`，但指定模板和完整引用的 Binding 索引分页只在首屏已返回全部结果时提供总数。调用方应根据 `next_page_token` 判断是否还有下一页。
+
+同时给出 `template`、`ref_kind` 和 `ref` 时，附带 `binding_id` 可直接读取单条记录，不能同时传入 `page_token`。未指定 ID 和 `actual_version` 时按已有分片索引分页。其余 Binding 查询按最具体的可用前缀枚举记录。跨引用查询完整 `binding_id` 时同时匹配键后缀，同一 ID 可对应多个模板或引用。
+
+范围枚举最多匹配 100,000 个不同键，去重后的键名总长最多 32 MiB。超限返回 400，需缩小查询范围。携带游标翻页时，同一 Activator 可能复用最近 10 秒内同一范围的键名，本页记录仍会重新读取。去掉游标可从首页重新枚举。
+
+目录查询不创建 Environment，不触发激活或恢复。读取失败明确返回错误，不返回部分结果。并发写入期间不承诺跨页快照；运行状态仍通过 Platform 查询。
 
 Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。HTTP CLI 支持方法、Header、文件/stdin 请求体、逐块响应和 stdout AgentBinding 通知；SSH CLI 使用系统 OpenSSH。
 

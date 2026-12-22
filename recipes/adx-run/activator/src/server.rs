@@ -141,6 +141,10 @@ pub fn router_with_readiness(
     Ok(Router::new()
         .route("/internal/adx/v1/templates/publish", post(publish))
         .route("/internal/adx/v1/templates/get", post(template))
+        .route("/internal/adx/v1/templates/list", post(templates_catalog))
+        .route("/internal/adx/v1/versions/list", post(versions_catalog))
+        .route("/internal/adx/v1/aliases/list", post(aliases_catalog))
+        .route("/internal/adx/v1/bindings/catalog", post(bindings_catalog))
         .route("/internal/adx/v1/aliases/get", post(alias))
         .route("/internal/adx/v1/aliases/put", post(update_alias))
         .route("/internal/adx/v1/prewarm/retire", post(retire_golden))
@@ -186,6 +190,30 @@ async fn template(
     Json(r): Json<TemplateRequest>,
 ) -> Response {
     reply(activator.template(&r.tenant, &r.name, &r.version).await)
+}
+async fn templates_catalog(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<CatalogRequest>,
+) -> Response {
+    reply(activator.list_templates(&r).await)
+}
+async fn versions_catalog(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<CatalogRequest>,
+) -> Response {
+    reply(activator.list_versions(&r).await)
+}
+async fn aliases_catalog(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<CatalogRequest>,
+) -> Response {
+    reply(activator.list_aliases(&r).await)
+}
+async fn bindings_catalog(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<BindingCatalog>,
+) -> Response {
+    reply(activator.list_bindings_tenant(&r).await)
 }
 async fn alias(
     Extension(activator): Extension<Arc<Activator>>,
@@ -242,10 +270,14 @@ async fn bindings(
 async fn delete(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
-    Json(r): Json<ScopeRequest>,
+    Json(r): Json<DeleteBindingRequest>,
 ) -> Response {
     p.start_write();
-    reply(activator.delete_binding(&r.scope).await)
+    reply(
+        activator
+            .delete_binding_if_generation(&r.scope, r.expected_generation.as_deref())
+            .await,
+    )
 }
 async fn activate(
     Extension(activator): Extension<Arc<Activator>>,

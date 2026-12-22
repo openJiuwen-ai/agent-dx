@@ -33,7 +33,7 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 | `bindings/resolve` | activation（scope、expected_generation?、bypasscache?、parameters?）、service（protocol、port?） | Activator 选择实际版本并在创建前校验服务，返回 `{target, port}`；热命中不读取 Redis/Platform |
 | `bindings/list` | tenant、template、template_ref、page_size?、page_token? | 有界分页查询产品元数据，不访问 Environment |
 | `bindings/activate` | scope、expected_generation?、bypasscache?、parameters? | 热命中续期返回 AgentBinding 绑定；未命中或显式 bypass 时读取 Redis 并查询/创建 Environment |
-| `bindings/delete` | scope | 平台确认删除或明确返回 NotFound 后条件清理元数据 |
+| `bindings/delete` | scope、expected_generation? | 提供代次时，在标记删除的条件写入中核对，冲突返回 409。平台确认删除或明确返回 NotFound 后条件清理元数据 |
 
 仅可信服务可传入租户 scope；公网租户认证在 Gateway 完成。端点不持有用户流量。普通 Binding 不限制 HTTP/WS/SSH 并发，共享池通过准入事务限制成员并发。`x-adx-deadline-ms` 传递入口绝对期限，创建 Environment 时以剩余期限限制 API Server HTTP 等待。API Server 当前不接受此绝对期限：`createTimeoutSeconds` 使用固定配置，使相同创建操作的重试请求体保持一致；后端可能继续运行到自己的期限。参与调用的主机需要同步时钟。写入响应超时不表示拒绝，调用方复用原身份查询或重试。
 

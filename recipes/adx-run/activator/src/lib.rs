@@ -690,6 +690,47 @@ impl Activator {
         require_independent_binding(scope)?;
         self.state.binding(scope).await?.ok_or(Error::NotFound)
     }
+    pub async fn list_templates(
+        &self,
+        query: &adx_agent_core::activator::CatalogRequest,
+    ) -> Result<adx_agent_core::activator::TemplateSummaryPage> {
+        Ok(self
+            .state
+            .list_templates(&query.tenant, &query.page)
+            .await?)
+    }
+    pub async fn list_versions(
+        &self,
+        query: &adx_agent_core::activator::CatalogRequest,
+    ) -> Result<adx_agent_core::activator::VersionSummaryPage> {
+        let template = query
+            .template
+            .as_deref()
+            .ok_or_else(|| Error::Invalid("template required".into()))?;
+        Ok(self
+            .state
+            .list_versions(&query.tenant, template, &query.page)
+            .await?)
+    }
+    pub async fn list_aliases(
+        &self,
+        query: &adx_agent_core::activator::CatalogRequest,
+    ) -> Result<adx_agent_core::activator::AliasPage> {
+        let template = query
+            .template
+            .as_deref()
+            .ok_or_else(|| Error::Invalid("template required".into()))?;
+        Ok(self
+            .state
+            .list_aliases(&query.tenant, template, &query.page)
+            .await?)
+    }
+    pub async fn list_bindings_tenant(
+        &self,
+        query: &adx_agent_core::activator::BindingCatalog,
+    ) -> Result<adx_agent_core::activator::BindingCatalogPage> {
+        Ok(self.state.list_bindings_tenant(query).await?)
+    }
     pub async fn list_bindings(
         &self,
         query: &adx_agent_core::activator::BindingList,
@@ -994,11 +1035,27 @@ impl Activator {
     }
 
     pub async fn delete_binding(&self, scope: &Scope) -> Result<()> {
+        self.delete_binding_if_generation(scope, None).await
+    }
+    async fn delete_binding_if_generation(
+        &self,
+        scope: &Scope,
+        expected: Option<&str>,
+    ) -> Result<()> {
         require_independent_binding(scope)?;
         scope.validate().map_err(Error::Invalid)?;
         self.invalidate(scope).await;
-        self.binding(scope).await?;
-        let binding = self.state.begin_delete(scope).await?;
+        let generation = match expected {
+            Some(value) => {
+                adx_agent_core::identifier(value, "expected_generation").map_err(Error::Invalid)?;
+                value.to_owned()
+            }
+            None => self.binding(scope).await?.generation,
+        };
+        let binding = self
+            .state
+            .begin_delete_generation(scope, &generation)
+            .await?;
         self.invalidate(scope).await;
         self.cleanup_environment(&binding, &binding.current).await?;
         if let Some(secondary) = &binding.secondary {

@@ -219,6 +219,36 @@ impl ActivatorClient {
 }
 
 impl ActivatorClient {
+    pub async fn list_templates(
+        &self,
+        ctx: &RequestContext,
+        query: &CatalogRequest,
+    ) -> Result<TemplateSummaryPage> {
+        self.request(ctx, "templates/list", query, false, None)
+            .await
+    }
+    pub async fn list_versions(
+        &self,
+        ctx: &RequestContext,
+        query: &CatalogRequest,
+    ) -> Result<VersionSummaryPage> {
+        self.request(ctx, "versions/list", query, false, None).await
+    }
+    pub async fn list_aliases(
+        &self,
+        ctx: &RequestContext,
+        query: &CatalogRequest,
+    ) -> Result<AliasPage> {
+        self.request(ctx, "aliases/list", query, false, None).await
+    }
+    pub async fn list_bindings_tenant(
+        &self,
+        ctx: &RequestContext,
+        query: &BindingCatalog,
+    ) -> Result<BindingCatalogPage> {
+        self.request(ctx, "bindings/catalog", query, false, None)
+            .await
+    }
     pub async fn retire_golden(
         &self,
         ctx: &RequestContext,
@@ -339,10 +369,19 @@ impl ActivatorClient {
         self.request(ctx, "bindings/list", query, false, None).await
     }
     pub async fn delete_binding(&self, ctx: &RequestContext, scope: &Scope) -> Result<()> {
+        self.delete_binding_if_generation(ctx, scope, None).await
+    }
+    pub async fn delete_binding_if_generation(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+        expected_generation: Option<&str>,
+    ) -> Result<()> {
         self.request(
             ctx,
             "bindings/delete",
-            &ScopeRequest {
+            &DeleteBindingRequest {
+                expected_generation: expected_generation.map(str::to_owned),
                 scope: scope.clone(),
             },
             true,
