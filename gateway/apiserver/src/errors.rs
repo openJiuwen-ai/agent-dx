@@ -1,6 +1,19 @@
 use adx_error::{ErrorCode, OperationOutcome, RetryDirective};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tonic::{Code, Status};
+
+/// Optional denial detail attached by the API Server to a typed status. The
+/// details field also carries other status-specific payloads, so only the
+/// `denial` object is read here and unrelated detail JSON stays ignored.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DenialDetail {
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +28,8 @@ pub struct ErrorDetail<'a> {
     pub scheduling_failure: Option<adx_core::scheduling::SchedulingFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<adx_core::observation::CreateStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denial: Option<DenialDetail>,
     pub code: ErrorCode,
     pub retry: RetryDirective,
     pub outcome: OperationOutcome,
@@ -39,6 +54,9 @@ impl<'a> ErrorDetail<'a> {
             .ok()
             .filter(|v| v["code"] == "SNAPSHOT_IN_USE");
         let scheduling_failure = adx_protocol::scheduling_failure(status);
+        let denial = serde_json::from_slice::<serde_json::Value>(status.details())
+            .ok()
+            .and_then(|value| serde_json::from_value::<DenialDetail>(value["denial"].clone()).ok());
         use adx_core::observation::CreateStage;
         let stage = status
             .metadata()
@@ -187,6 +205,7 @@ impl<'a> ErrorDetail<'a> {
             probe_failure,
             scheduling_failure,
             stage,
+            denial,
             code,
             retry,
             outcome,

@@ -8,7 +8,7 @@
 //! exposed revision lets an operator recognize that window.
 use adx_protocol::control as pb;
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     path::Path,
     sync::{PoisonError, RwLock},
 };
@@ -19,15 +19,57 @@ use tonic::{Code, Status};
 pub struct Decision {
     pub revision: u64,
     pub denied: bool,
+    /// True when the most-specific matching entry carries a quota reason.
+    /// `quota` is `None` for the old reason without counters.
+    pub quota_reason: bool,
+    pub quota: Option<QuotaDenial>,
 }
 
-/// One applied policy view. Only the paths are kept: denials are decided by
-/// prefix, and the entry metadata (reason, comment) belongs to the administrator
-/// listing served by the Coordinator.
+/// Quota evidence encoded in the existing denylist `reason`. The fixed text
+/// lets a new API Server explain a denial written by the existing watchdog
+/// without extending the wire protocol. Arbitrary administrator text is never
+/// parsed or returned as user-facing denial detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaDenial {
+    pub usage_bytes: u64,
+    pub limit_bytes: u64,
+}
+
+const QUOTA_REASON: &str = "workspace quota exceeded";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenialCategory {
+    Ordinary,
+    Quota(Option<QuotaDenial>),
+}
+
+fn quota_denial(reason: &str) -> Option<DenialCategory> {
+    if reason == QUOTA_REASON {
+        return Some(DenialCategory::Quota(None));
+    }
+    let values = reason
+        .strip_prefix("workspace quota exceeded (used_bytes=")?
+        .strip_suffix(')')?;
+    let (usage, limit) = values.split_once(", limit_bytes=")?;
+    if usage.is_empty()
+        || limit.is_empty()
+        || !usage.bytes().all(|byte| byte.is_ascii_digit())
+        || !limit.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(DenialCategory::Quota(Some(QuotaDenial {
+        usage_bytes: usage.parse().ok()?,
+        limit_bytes: limit.parse().ok()?,
+    })))
+}
+
+/// One applied policy view. Only the denial category needed for admission is
+/// kept; comments and arbitrary reasons remain in the Coordinator's listing.
 struct Frame {
     epoch: u64,
     revision: u64,
-    entries: BTreeSet<String>,
+    entries: BTreeMap<String, DenialCategory>,
 }
 
 impl Frame {
@@ -35,14 +77,19 @@ impl Frame {
         if frame.epoch == 0 || frame.revision == 0 {
             return Err(Status::data_loss("invalid host path policy version"));
         }
-        let mut entries = BTreeSet::new();
+        let mut entries = BTreeMap::new();
         for entry in frame.entries {
             // The Coordinator already validated this set; re-checking with the same
             // request rule keeps a malformed frame from silently widening the
             // denial (a `*` or `..` entry would match paths no mount could
             // legitimately request).
             if crate::contract::validate_denied_host_path(&entry.path).is_err()
-                || !entries.insert(entry.path)
+                || entries
+                    .insert(
+                        entry.path,
+                        quota_denial(&entry.reason).unwrap_or(DenialCategory::Ordinary),
+                    )
+                    .is_some()
             {
                 return Err(Status::data_loss("invalid host path policy entry"));
             }
@@ -121,9 +168,20 @@ impl HostPathPolicy {
     pub fn decision(&self, host_path: &str) -> Option<Decision> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let frame = state.as_ref()?;
+        let matched = frame
+            .entries
+            .iter()
+            .filter(|(denied, _)| covers(denied, host_path))
+            .max_by_key(|(denied, _)| denied.len());
+        let (quota_reason, quota) = match matched.map(|(_, category)| category) {
+            Some(DenialCategory::Quota(quota)) => (true, *quota),
+            Some(DenialCategory::Ordinary) | None => (false, None),
+        };
         Some(Decision {
             revision: frame.revision,
-            denied: frame.entries.iter().any(|denied| covers(denied, host_path)),
+            denied: matched.is_some(),
+            quota_reason,
+            quota,
         })
     }
 }
@@ -144,6 +202,101 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn quota_frame(entries: &[(&str, &str)]) -> pb::HostPathPolicyFrame {
+        pb::HostPathPolicyFrame {
+            epoch: 3,
+            revision: 1,
+            entries: entries
+                .iter()
+                .map(|(path, reason)| pb::DeniedHostPath {
+                    path: (*path).into(),
+                    reason: (*reason).into(),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn quota_reason_is_parsed_strictly_and_ordinary_reasons_are_not_exposed() {
+        let policy = HostPathPolicy::default();
+        policy
+            .apply(quota_frame(&[
+                (
+                    "/mnt/used",
+                    "workspace quota exceeded (used_bytes=2048, limit_bytes=1024)",
+                ),
+                ("/mnt/old", "workspace quota exceeded"),
+                (
+                    "/mnt/note",
+                    "workspace quota exceeded (used_bytes=1, limit_bytes=1) ops",
+                ),
+                (
+                    "/mnt/negative",
+                    "workspace quota exceeded (used_bytes=-1, limit_bytes=1)",
+                ),
+            ]))
+            .unwrap();
+        let used = policy.decision("/mnt/used").unwrap();
+        assert!(used.quota_reason);
+        assert_eq!(
+            used.quota,
+            Some(QuotaDenial {
+                usage_bytes: 2048,
+                limit_bytes: 1024
+            })
+        );
+        assert!(policy.decision("/mnt/old").unwrap().quota_reason);
+        assert_eq!(policy.decision("/mnt/old").unwrap().quota, None);
+        for path in ["/mnt/note", "/mnt/negative"] {
+            let decision = policy.decision(path).unwrap();
+            assert!(decision.denied);
+            assert!(!decision.quota_reason);
+            assert_eq!(decision.quota, None);
+        }
+    }
+
+    #[test]
+    fn most_specific_matching_entry_selects_the_denial_category() {
+        let policy = HostPathPolicy::default();
+        policy
+            .apply(quota_frame(&[
+                ("/mnt/work", "maintenance"),
+                (
+                    "/mnt/work/a",
+                    "workspace quota exceeded (used_bytes=20, limit_bytes=10)",
+                ),
+            ]))
+            .unwrap();
+        assert!(policy.decision("/mnt/work/a/file").unwrap().quota_reason);
+        assert_eq!(
+            policy.decision("/mnt/work/a/file").unwrap().quota,
+            Some(QuotaDenial {
+                usage_bytes: 20,
+                limit_bytes: 10
+            })
+        );
+        assert!(!policy.decision("/mnt/work/b").unwrap().quota_reason);
+    }
+
+    #[test]
+    fn overwriting_a_quota_entry_without_counters_clears_stale_usage() {
+        let policy = HostPathPolicy::default();
+        policy
+            .apply(quota_frame(&[(
+                "/mnt/work",
+                "workspace quota exceeded (used_bytes=20, limit_bytes=10)",
+            )]))
+            .unwrap();
+        assert!(policy.decision("/mnt/work").unwrap().quota.is_some());
+        policy
+            .apply(quota_frame(&[("/mnt/work", "workspace quota exceeded")]))
+            .unwrap();
+        let decision = policy.decision("/mnt/work").unwrap();
+        assert!(decision.quota_reason);
+        assert_eq!(decision.quota, None);
     }
 
     #[test]

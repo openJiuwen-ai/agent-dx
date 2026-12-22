@@ -293,7 +293,7 @@ Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点�
 创建请求的 Local 挂载源（包括 `create_if_missing` 触发的目录创建）在进入调度前按固定顺序判定：
 
 1. canonical 校验失败返回 `INVALID_ARGUMENT`；
-2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`，message 为 `host_path is denied by denied_host_paths`；
+2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`。普通条目 message 为 `host_path is denied by denied_host_paths`。`reason` 精确为 `workspace quota exceeded` 的条目返回配额提示和 `error.denial.reason=WorkspaceQuotaExceeded`；`reason` 为 `workspace quota exceeded (used_bytes=<N>, limit_bytes=<N>)` 时，message 附带按二进制单位格式化的已用量和限制，`error.denial` 附带精确的 `usageBytes` 和 `limitBytes`。格式不符、数字溢出或没有证据时只返回不带数字的配额提示。多个条目覆盖同一路径时使用最长路径前缀对应的原因；
 3. 不匹配 `allowed_host_paths` 返回 403 `PERMISSION_DENIED / never / not_started`。
 
 黑名单优先于白名单，包括 `allowed_host_paths: ["*"]`；administrator 身份不豁免。判定作用于构建后的 `spec.execution.mounts`，因此覆盖 HTTP 原生创建、E2B `/v2/sandboxes`、Agent Activator 的共同创建路径，以及快照恢复继承和模板渲染产生的挂载。它只作用于创建准入：已运行沙箱不受影响，由运行中盘点与带原因终止处理。
