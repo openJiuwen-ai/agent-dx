@@ -57,4 +57,5 @@ tonic-build = "0.12"
 opentelemetry = { version = "0.31", features = ["trace"] }
 opentelemetry_sdk = { version = "0.31", features = ["trace", "testing"] }
 tokio = { version = "1", features = ["test-util"] }
+tracing-subscriber = { version = "0.3", features = ["json"] }
 tempfile = "3"
