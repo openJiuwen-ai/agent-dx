@@ -498,7 +498,7 @@ Home 排空超时后隔离 runtime 并保留未确认槽，返回 `NODE_TRANSFER
 的占用与隔离状态，清理错误计入停机失败。HIXL 构建的进程级看门狗覆盖 SDK 清理和 C/C++ 退出处理器。
 
 双方默认提供 HIXL 缓冲写能力，仍须协商能力并校验写授权。`auto` 仅在明确不支持且可安全回退时选择下一通道，不因写失败或结果未知而重放正文。显式 HIXL 不回退。
-显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。`O_DIRECT` 仍不支持。
+显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。显式 HIXL 不支持远端 `O_DIRECT`。FUSE 在 `Create` 和 `Open` 遇到不支持的传输请求时返回 `EOPNOTSUPP`，避免内核收到 `ENOSYS` 后改用不带 `O_DIRECT` 的 `mknod` 重试创建，留下空文件。
 默认每次读从 Home 获取当前数据，避免跨节点写入后重用旧字节或 EOF。只有数据不可变、打开期间授权稳定的
 部署才启用 `ownerfs_snapshot_reads`（默认关闭），允许只读句柄使用预读窗口和小文件目录批量。
 Writer 以 `PrepareWriteHixl` 申请 Home 的目标槽，绑定授权、句柄、偏移、长度、写选项及正文摘要。写摘要沿用会话协商的槽校验算法：优先 CRC32C（4 字节小端），否则使用 BLAKE3。Writer 和 Home 分别校验传输前后的有效字节；请求重放指纹只覆盖控制消息。
