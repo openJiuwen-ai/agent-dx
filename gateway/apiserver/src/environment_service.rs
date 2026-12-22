@@ -1,9 +1,8 @@
 //! Environment application service shared by HTTP and in-process callers.
 use crate::{
-    clients::{authorize, Clients},
+    clients::{Clients, authorize},
     contract,
     errors::DenialDetail,
-    host_path_policy::QuotaDenial,
     metrics::Attempt,
     operations::{Kind, Operations},
     ownership::Cache,
@@ -12,7 +11,7 @@ use crate::{
 use adx_observability::trace;
 use adx_protocol::control as pb;
 use adx_transport::deadline::Deadline;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -259,8 +258,8 @@ impl EnvironmentService {
                         policy_revision = decision.revision,
                         "host_path denied by the Coordinator policy"
                     );
-                    if decision.quota_reason {
-                        return Err(quota_denial_status(decision.quota));
+                    if let Some(denial) = decision.denial {
+                        return Err(denial_status(denial));
                     }
                     return Err(Status::permission_denied(
                         "host_path is denied by denied_host_paths",
@@ -336,7 +335,7 @@ impl EnvironmentService {
         let node_id = match resolver.node_id(&owner).await {
             Ok(node_id) => node_id,
             Err(error) => {
-                return self.fall_back_without_affinity(spec, resolver, Some(&owner), error)
+                return self.fall_back_without_affinity(spec, resolver, Some(&owner), error);
             }
         };
         match workspace_affinity::prefer_node(
@@ -934,43 +933,11 @@ pub(super) fn owner_covers_create(
     )
 }
 
-fn quota_denial_status(quota: Option<QuotaDenial>) -> Status {
-    let message = quota.map_or_else(
-        || {
-            "Workspace quota exceeded for the requested host path. Reduce workspace usage and wait for the quota monitor to clear the block before creating another sandbox."
-                .to_owned()
-        },
-        |quota| {
-            format!(
-                "Workspace quota exceeded for the requested host path (used {}, limit {}). Reduce workspace usage and wait for the quota monitor to clear the block before creating another sandbox.",
-                format_bytes(quota.usage_bytes),
-                format_bytes(quota.limit_bytes)
-            )
-        },
-    );
-    let denial = DenialDetail {
-        reason: "WorkspaceQuotaExceeded".to_owned(),
-        usage_bytes: quota.map(|quota| quota.usage_bytes),
-        limit_bytes: quota.map(|quota| quota.limit_bytes),
-    };
+pub(crate) fn denial_status(denial: DenialDetail) -> Status {
+    let message = denial.message.clone();
     match serde_json::to_vec(&serde_json::json!({ "denial": denial })) {
         Ok(details) => Status::with_details(Code::PermissionDenied, message, details.into()),
         Err(_) => Status::internal("denial detail encoding failed"),
-    }
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -990,8 +957,8 @@ mod tests {
         use super::*;
         use crate::{config::Config, http::Api};
         use std::sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
             Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         };
         use tokio::sync::Notify;
         use tonic::{Request, Response};
@@ -1095,9 +1062,11 @@ mod tests {
             completed: Cache::new(1),
         };
         // A retry has taken a shared identity but has not acquired its lock yet.
-        assert!(replays
-            .expire_pending(now, Duration::from_secs(10))
-            .is_empty());
+        assert!(
+            replays
+                .expire_pending(now, Duration::from_secs(10))
+                .is_empty()
+        );
         drop(operation);
         assert_eq!(
             replays.expire_pending(now, Duration::from_secs(10)),
@@ -1127,9 +1096,11 @@ mod tests {
             )]),
             completed: Cache::new(1),
         };
-        assert!(replays
-            .expire_pending(now, Duration::from_secs(10))
-            .is_empty());
+        assert!(
+            replays
+                .expire_pending(now, Duration::from_secs(10))
+                .is_empty()
+        );
         assert_eq!(
             replays.expire_pending(now + Duration::from_secs(10), Duration::from_secs(10)),
             vec![("environment".into(), key)]
@@ -1359,31 +1330,41 @@ mod tests {
             relay_address: "node:9443".into(),
         };
 
-        assert!(!owner_covers_create(
-            &owner(pb::EnvironmentState::Starting as i32, 7, 8, "node-a"),
-            &record
-        )
-        .unwrap());
-        assert!(!owner_covers_create(
-            &owner(pb::EnvironmentState::Running as i32, 6, 20, "node-a"),
-            &record
-        )
-        .unwrap());
-        assert!(!owner_covers_create(
-            &owner(pb::EnvironmentState::Running as i32, 7, 9, "node-b"),
-            &record
-        )
-        .unwrap());
-        assert!(owner_covers_create(
-            &owner(pb::EnvironmentState::Running as i32, 7, 9, "node-a"),
-            &record
-        )
-        .unwrap());
-        assert!(owner_covers_create(
-            &owner(pb::EnvironmentState::Running as i32, 7, 10, "node-a"),
-            &record
-        )
-        .unwrap());
+        assert!(
+            !owner_covers_create(
+                &owner(pb::EnvironmentState::Starting as i32, 7, 8, "node-a"),
+                &record
+            )
+            .unwrap()
+        );
+        assert!(
+            !owner_covers_create(
+                &owner(pb::EnvironmentState::Running as i32, 6, 20, "node-a"),
+                &record
+            )
+            .unwrap()
+        );
+        assert!(
+            !owner_covers_create(
+                &owner(pb::EnvironmentState::Running as i32, 7, 9, "node-b"),
+                &record
+            )
+            .unwrap()
+        );
+        assert!(
+            owner_covers_create(
+                &owner(pb::EnvironmentState::Running as i32, 7, 9, "node-a"),
+                &record
+            )
+            .unwrap()
+        );
+        assert!(
+            owner_covers_create(
+                &owner(pb::EnvironmentState::Running as i32, 7, 10, "node-a"),
+                &record
+            )
+            .unwrap()
+        );
     }
 
     #[test]

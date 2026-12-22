@@ -2534,6 +2534,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             path: request.path,
             reason: request.reason,
             comment: request.comment,
+            denial: request.denial,
         };
         let (entry, revision, created) = self.0.host_path_policy.add(input).map_err(status)?;
         Ok(Response::new(pb::AddDeniedHostPathResponse {

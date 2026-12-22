@@ -2170,6 +2170,8 @@ components:
         requestId: {type: string}
         operationId: {type: string}
         environmentId: {type: string}
+        denial:
+          $ref: "#/components/schemas/DenialDetail"
 
     CreateTenantKeyRequest:
       type: object
@@ -2232,8 +2234,28 @@ components:
         comment:
           type: string
           maxLength: 256
+        denial:
+          $ref: '#/components/schemas/DenialDetail'
       required:
       - path
+      additionalProperties: false
+    DenialDetail:
+      type: object
+      description: Optional caller-supplied denial detail stored and returned verbatim on create rejection.
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: '^[^\u0000-\u001F\u007F-\u009F]+$'
+        message:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          pattern: '^[^\u0000-\u001F\u007F-\u009F]+$'
+      required:
+      - code
+      - message
       additionalProperties: false
     DeniedHostPath:
       type: object
@@ -2249,6 +2271,8 @@ components:
           format: int64
           minimum: 0
           description: When the path first became denied; an overwrite keeps this value.
+        denial:
+          $ref: '#/components/schemas/DenialDetail'
       required:
       - path
       - reason
@@ -2291,6 +2315,9 @@ components:
           reason: workspace quota exceeded
           comment: ops ticket-123
           createdAtUnixMillis: 1767168000000
+          denial:
+            code: WorkspaceQuotaExceeded
+            message: Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB).
         revision: 8
     TenantKeyList:
       type: object
