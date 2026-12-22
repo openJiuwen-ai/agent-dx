@@ -438,6 +438,144 @@ async fn cancelled_schedule_is_cached_without_resubmission_or_runtime_start() {
     assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), calls);
 }
 
+async fn prime_rootfs_failure(fixture: &Fixture) {
+    fixture
+        .state
+        .response_error
+        .store(tonic::Code::FailedPrecondition as usize, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(true, Ordering::SeqCst);
+    fixture
+        .state
+        .response_cacheable
+        .store(true, Ordering::SeqCst);
+    fixture.state.response_generation.store(1, Ordering::SeqCst);
+    fixture.state.pending_response.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .create("bad", "root-failure")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    let mut failed = fixture.state.owners.lock().unwrap()["bad"].clone();
+    {
+        let record = failed.record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Failed as i32;
+        record.revision = 2;
+        record.resources_held = false;
+    }
+    fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .insert("bad".into(), failed.clone());
+    fixture.clients.put_owner(failed).await.unwrap();
+    fixture
+        .state
+        .pending_response
+        .store(false, Ordering::SeqCst);
+    fixture.state.response_error.store(0, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(false, Ordering::SeqCst);
+    fixture
+        .state
+        .response_cacheable
+        .store(false, Ordering::SeqCst);
+    fixture.state.response_generation.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn success_receipt_wins_over_other_environment_failure() {
+    let fixture = Fixture::new().await;
+    let peer = EnvironmentService::new(fixture.clients.clone());
+    let created = peer
+        .create(spec("good"), json!({"name":"good"}), "original", &caller())
+        .await
+        .unwrap();
+    assert_eq!(created["environmentId"], "good");
+    prime_rootfs_failure(&fixture).await;
+
+    let replay = fixture
+        .create("bad", "original")
+        .await
+        .expect("coordinator success receipt must win over another environment failure");
+    assert_eq!(replay["environmentId"], "good");
+}
+
+#[tokio::test]
+async fn unknown_retry_refreshes_authoritative_replacement() {
+    let fixture = Fixture::new().await;
+    fixture
+        .state
+        .response_error
+        .store(tonic::Code::Unavailable as usize, Ordering::SeqCst);
+    fixture.state.pending_response.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fixture.create("bad", "unknown").await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    fixture.state.owners.lock().unwrap().remove("bad");
+    prime_rootfs_failure(&fixture).await;
+    {
+        let mut owners = fixture.state.owners.lock().unwrap();
+        let record = owners.get_mut("bad").unwrap().record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Running as i32;
+        record.resources_held = true;
+        record.assignment.as_mut().unwrap().generation = 2;
+        record.revision = 3;
+        record.creation_request_id = "replacement".into();
+    }
+    let before = fixture.state.lookups.load(Ordering::SeqCst);
+    let replay = fixture
+        .create("bad", "unknown")
+        .await
+        .expect("unknown retry must refresh the authoritative replacement");
+    assert_eq!(replay["environmentId"], "bad");
+    assert_eq!(replay["requestId"], "replacement");
+    assert!(
+        fixture.state.lookups.load(Ordering::SeqCst) > before,
+        "unknown retry must perform an authoritative lookup"
+    );
+}
+
+#[tokio::test]
+async fn terminal_failure_replay_rechecks_replacement_environment() {
+    let fixture = Fixture::new().await;
+    prime_rootfs_failure(&fixture).await;
+    assert_eq!(
+        fixture.create("bad", "retry").await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    let mut running = fixture.state.owners.lock().unwrap()["bad"].clone();
+    {
+        let record = running.record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Running as i32;
+        record.resources_held = true;
+        record.assignment.as_mut().unwrap().generation = 2;
+        record.revision = 3;
+        record.creation_request_id = "replacement".into();
+    }
+    fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .insert("bad".into(), running.clone());
+    fixture.clients.put_owner(running).await.unwrap();
+    let replay = fixture
+        .create("bad", "retry")
+        .await
+        .expect("terminal replay must observe the replacement environment");
+    assert_eq!(replay["requestId"], "replacement");
+}
+
 #[tokio::test]
 async fn create_response_preserves_authoritative_creation_ownership() {
     let fixture = Fixture::new().await;
