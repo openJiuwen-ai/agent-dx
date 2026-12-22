@@ -6,10 +6,12 @@ case "$arch:$(uname -m)" in
   amd64:x86_64)
     platform=x86_64
     bazel_arch=x86_64
+    headers_sha=0100eea9fdf5cc925b9073b47684bba85b531657610e634be8bf90264a32b552
     digest=5b5bab2095065817d3416ca9a0678bd39c10c9ede432dbe8187bfe74de285160 ;;
   arm64:aarch64)
     platform=aarch64
     bazel_arch=arm64
+    headers_sha=969bbddd6e39ba0bedc404a51c7800c134ee8fdcecc8a93b4513a73fde32f149
     digest=41ad5f9e833fcaee7398111343570cb155ca14985abb084b1f0ad2d29eaaec6d ;;
   *) echo "native Linux $arch worker required" >&2; exit 2 ;;
 esac
@@ -19,6 +21,15 @@ out="$PWD/out/buildkite/runtime/$revision"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home" "$out"
+# The release target compiles two BPF objects with host clang. Supply only
+# the pinned headers from libbpf-dev, without installing Debian libraries.
+clang --version
+curl -fsSL --proto '=https' --retry 3 --max-time 180 \
+  "https://deb.debian.org/debian/pool/main/libb/libbpf/libbpf-dev_1.1.2-0+deb12u1_${arch}.deb" -o "$work/libbpf.deb"
+echo "$headers_sha  $work/libbpf.deb" | sha256sum -c -
+dpkg-deb -x "$work/libbpf.deb" "$work/headers"
+include="$work/headers/usr/include"
+test -s "$include/bpf/bpf_helpers.h"
 PYTHONPATH=build/e2e python3 - "$work/source" "$revision" <<'PY'
 from pathlib import Path
 import sys
@@ -43,6 +54,7 @@ RULES
 env -i HOME="$work/home" PATH="$PATH" GOMAXPROCS=4 GOPROXY='https://goproxy.cn|https://proxy.golang.org|direct' \
   "$work/bazel" --batch --host_jvm_args=-Xmx4096m --host_jvm_args=-XX:ActiveProcessorCount=4 \
   build --downloader_config="$work/downloads.cfg" --jobs=4 --config="$platform" -c opt --color=no --curses=no \
+  --action_env=PATH --action_env=CPATH="$include" \
   --repo_env=GOPROXY --repo_env=GOMAXPROCS --action_env=GOMAXPROCS //debian:gvisor-release-tar-bz2
 archive="gvisor-$arch.tar.bz2"
 cp bazel-bin/debian/gvisor.tar.bz2 "$out/$archive"
