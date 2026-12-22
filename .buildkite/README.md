@@ -60,6 +60,10 @@ transfer the two archives via Buildkite. Both native gVisor jobs use Bazel 8.8.1
 to build the optimized `//debian:gvisor-release-tar-bz2` target. Each runs the
 upstream archive verifier and `runsc --version`, then transfers the archive
 and its SHA512 file through Buildkite under the exact source revision.
+The workers fetch source commits from GitHub directly. For public GitHub
+dependency archives, CI tries gh-proxy.com and keeps the upstream URL as a
+fallback. The pinned runc and libseccomp digests and Bazel integrity checks
+apply to either download path.
 Only the upload job mounts `obs-credentials`. It checks every selected archive,
 including file sets and ELF architectures, before writing to
 `agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/`. Each object key

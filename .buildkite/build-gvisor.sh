@@ -34,10 +34,15 @@ curl --fail --location --proto '=https' --retry 3 --max-time 600 \
   "https://releases.bazel.build/$version/release/bazel-$version-linux-$bazel_arch" -o "$work/bazel"
 echo "$digest  $work/bazel" | sha256sum -c -
 chmod +x "$work/bazel"
+# Bazel verifies the BCR integrity or module SHA256 after fetching public archives.
+cat > "$work/downloads.cfg" <<'RULES'
+rewrite (github\.com/[^/]+/[^/]+/(?:archive|releases/download)/.*) gh-proxy.com/https://$1
+rewrite (github\.com/[^/]+/[^/]+/(?:archive|releases/download)/.*) $1
+RULES
 # Same optimized bz2 target as make release-tarball. Only this archive is shipped by ADX.
 env -i HOME="$work/home" PATH="$PATH" GOMAXPROCS=4 GOPROXY='https://goproxy.cn|https://proxy.golang.org|direct' \
   "$work/bazel" --batch --host_jvm_args=-Xmx4096m --host_jvm_args=-XX:ActiveProcessorCount=4 \
-  build --jobs=4 --config="$platform" -c opt --color=no --curses=no \
+  build --downloader_config="$work/downloads.cfg" --jobs=4 --config="$platform" -c opt --color=no --curses=no \
   --repo_env=GOPROXY --repo_env=GOMAXPROCS --action_env=GOMAXPROCS //debian:gvisor-release-tar-bz2
 archive="gvisor-$arch.tar.bz2"
 cp bazel-bin/debian/gvisor.tar.bz2 "$out/$archive"

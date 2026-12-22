@@ -17,7 +17,10 @@ build_static_tool() {
   shift 3
   (
     cd "$work"
-    curl --fail --location --proto '=https' --retry 3 --max-time 300 "$url" -o "$name.tar.gz"
+    if [[ $url != https://github.com/* ]] ||
+       ! curl -fsSL --proto '=https' --connect-timeout 15 --max-time 120 "https://gh-proxy.com/$url" -o "$name.tar.gz"; then
+      curl -fsSL --proto '=https' --retry 3 --max-time 300 "$url" -o "$name.tar.gz"
+    fi
     echo "$digest  $name.tar.gz" | sha256sum -c -
     tar -xzf "$name.tar.gz"
     cd "$name"

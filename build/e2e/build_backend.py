@@ -74,7 +74,7 @@ def download(url, output):
             '--connect-timeout',
             '20',
             '--max-time',
-            '300',
+            '900',
             url,
             '-o',
             str(output),
@@ -161,7 +161,14 @@ def main():
             checksums = Path(tmp) / 'runc.sha256sum'
             download(url + 'runc.sha256sum', checksums)
             expected = release_checksum(checksums.read_text(), 'runc.' + arch)
-        download(url + 'runc.' + arch, a.output / 'runc')
+        binary_url = url + 'runc.' + arch
+        if a.candidate_revision and binary_url.startswith('https://github.com/opencontainers/runc/releases/download/'):
+            try:
+                download('https://gh-proxy.com/' + binary_url, a.output / 'runc')
+            except subprocess.CalledProcessError:
+                download(binary_url, a.output / 'runc')
+        else:
+            download(binary_url, a.output / 'runc')
         if sha(a.output / 'runc') != expected:
             raise ValueError('runc checksum mismatch')
         (a.output / 'runc').chmod(0o755)
