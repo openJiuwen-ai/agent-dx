@@ -20,6 +20,7 @@ fn environment_identity_survives_runtime_replacement() {
             image: "image-a".into(),
             runtime_class: "firecracker".into(),
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),

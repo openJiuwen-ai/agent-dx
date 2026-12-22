@@ -119,6 +119,7 @@ fn start_with_local_workload(config: ProbeConfig, local: bool) -> Process {
             run_policy: None,
             compatibility: None,
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),

@@ -19,7 +19,8 @@ Public HTTP contracts are separate from these internal gRPC protocols:
 | `routes.proto` | Versioned Environment directory and committed route publication | EnvironmentDirectoryService and RouteService |
 | `node.proto` / `adx.node.v1` | Versioned Relay bindings and activity | Node-local UDS services |
 | `runtime_control.proto` / `adx.runtime.v1` | Execd-initiated Ready/state events and node checkpoint commands | Opt-in [bidirectional control stream](runtime-control.md) |
-| `access_control.proto` / `adx.control.v1` | Credential bindings, policies, access grants, the resolved access configuration of an environment and applied-revision reports | `AccessControlService`: publish, grant, watch and report RPCs; the resolved configuration is also carried by `egress_control.proto` |
+| `access_control.proto` / `adx.control.v1` | Credential bindings, policies, access grants, resolved configurations and applied revisions | `AccessControlService` contract for publication, grants, watches and reports. The inline HTTP path does not invoke this service. |
+| `egress_control.proto` / `adx.egress.control.v1` | Install and remove inline HTTP rules and report listener readiness | Node-local Unix-domain socket hosted by Relay. adxlet sends the inline configuration from `environment_types.proto`, not a resolved access-policy frame. |
 | EXECD HTTP | Commands, files, health and tunnels; control when no stream is configured | See [HTTP runtime contract](../http/runtime-control.md) |
 | Management errors | Stable HTTP/gRPC/SDK code, retry and outcome semantics | See [error contract](../http/error-contract.md) |
 

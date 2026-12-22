@@ -169,6 +169,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "adx-egress"
+version = "0.1.0"
+dependencies = [
+ "adx-core",
+ "adx-observability",
+ "adx-protocol",
+ "adx-transport",
+ "async-trait",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "socket2 0.6.5",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tower 0.5.3",
+]
+
+[[package]]
 name = "adx-error"
 version = "0.1.0"
 dependencies = [
@@ -293,6 +313,7 @@ dependencies = [
  "adx-checkpoint-storage",
  "adx-core",
  "adx-discovery",
+ "adx-egress",
  "adx-observability",
  "adx-process",
  "adx-protocol",
@@ -1372,6 +1393,7 @@ version = "0.1.0"
 dependencies = [
  "adx-core",
  "adx-discovery",
+ "adx-egress",
  "adx-observability",
  "adx-process",
  "adx-protocol",
@@ -1408,6 +1430,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "socket2 0.6.5",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

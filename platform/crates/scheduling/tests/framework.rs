@@ -22,6 +22,7 @@ fn request() -> EnvironmentSpec {
         run_policy: None,
         compatibility: None,
         runtime_profile: None,
+        access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),
@@ -86,6 +87,7 @@ fn builtin_profile_exposes_actual_static_registration() {
         [
             "node-available",
             "resource-fit",
+            "inline-access-fit",
             "runtime-fit",
             "device-fit",
             "node-affinity",
@@ -239,4 +241,65 @@ fn high_weights_accumulate_without_wrapping_and_zero_disk_is_supported() {
             Some("n")
         );
     }
+}
+
+#[test]
+fn inline_access_requires_a_capable_runtime_and_cannot_reuse_an_ordinary_placement() {
+    use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
+
+    let framework = Framework::builtin(Placement::Pack);
+    let snapshot = Default::default();
+    let mut spec = request();
+    spec.resources.disk_bytes = 0;
+    let mut node = Node {
+        id: "n".into(),
+        capacity: spec.resources,
+        available: true,
+        labels: Default::default(),
+        devices: vec![],
+        runtime_classes: vec!["runsc".into(), "runc".into()],
+    };
+    let allows = |spec: &EnvironmentSpec, node: &Node| {
+        framework
+            .allows(
+                spec,
+                &Candidate {
+                    node,
+                    available: node.capacity,
+                    devices: &[],
+                    snapshot: &snapshot,
+                    prepared: None,
+                },
+            )
+            .unwrap()
+    };
+    assert!(allows(&spec, &node));
+    assert!(framework.supports_aggregation(&spec, &snapshot));
+    spec.access = Some(Default::default());
+    assert!(!framework.supports_aggregation(&spec, &snapshot));
+    assert!(!allows(&spec, &node));
+    node.labels
+        .insert(NODE_INLINE_ACCESS_LABEL.into(), "v0".into());
+    assert!(!allows(&spec, &node));
+    node.labels.insert(
+        NODE_INLINE_ACCESS_LABEL.into(),
+        NODE_INLINE_ACCESS_V1.into(),
+    );
+    assert!(allows(&spec, &node));
+    spec.runtime_class = "runc".into();
+    assert!(!allows(&spec, &node));
+    node.labels
+        .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:runc".into());
+    assert!(allows(&spec, &node));
+    spec.runtime_class = "runsc".into();
+    assert!(!allows(&spec, &node));
+    node.labels
+        .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:runc,runsc".into());
+    assert!(allows(&spec, &node));
+    spec.runtime_class = "future".into();
+    node.runtime_classes.push("future".into());
+    assert!(!allows(&spec, &node));
+    node.labels
+        .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:future".into());
+    assert!(allows(&spec, &node));
 }

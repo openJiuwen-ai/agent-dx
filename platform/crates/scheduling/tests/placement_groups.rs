@@ -7,6 +7,7 @@ fn request(id: &str) -> EnvironmentSpec {
         run_policy: None,
         compatibility: None,
         runtime_profile: None,
+        access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),

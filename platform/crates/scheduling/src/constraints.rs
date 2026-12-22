@@ -29,6 +29,20 @@ impl Filter for DeviceFit {
         }
     }
 }
+/// Inline access rules run in the node Egress data plane; only nodes that
+/// reported the corresponding capability may host an access-managed Environment.
+pub struct InlineAccessFit;
+impl Filter for InlineAccessFit {
+    fn name(&self) -> &'static str {
+        "inline-access-fit"
+    }
+    fn filter(&self, r: &EnvironmentSpec, c: &Candidate<'_>) -> Result<bool> {
+        if r.access.is_none() {
+            return Ok(true);
+        }
+        Ok(supports_inline_access(&c.node.labels, &r.runtime_class))
+    }
+}
 pub struct RuntimeFit;
 impl Filter for RuntimeFit {
     fn name(&self) -> &'static str {

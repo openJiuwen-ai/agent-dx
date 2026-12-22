@@ -7,12 +7,34 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const EXECD_PROMPT: &str = "__EXECD_PROMPT__ ";
 
+// A descendant may keep the slave PTY open after the shell exits.
+const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct ShellOutput {
+    text: String,
+    closed: bool,
+    drain_deadline: Option<Instant>,
+}
+
+impl ShellOutput {
+    fn draining(&mut self, now: Instant) -> bool {
+        if self.closed {
+            return false;
+        }
+        let deadline = self.drain_deadline.get_or_insert(now + EXIT_DRAIN_TIMEOUT);
+        self.closed = now >= *deadline;
+        !self.closed
+    }
+}
+
 struct Session {
     writer: Box<dyn Write + Send>,
-    output: Arc<Mutex<String>>,
+    output: Arc<Mutex<ShellOutput>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
 }
 
@@ -71,20 +93,24 @@ pub fn bash_init(kw: &BTreeMap<String, Value>) -> Value {
         Ok(w) => w,
         Err(e) => return map_value(vec![("error", Value::from(format!("writer failed: {e}")))]),
     };
-    let output = Arc::new(Mutex::new(String::new()));
+    let output = Arc::new(Mutex::new(ShellOutput::default()));
     let out2 = output.clone();
     std::thread::spawn(move || {
         let mut reader = reader;
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
-                Ok(n) => out2
-                    .lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&buf[..n])),
+                Ok(n) => {
+                    let mut output = out2.lock().unwrap();
+                    if !output.closed {
+                        output.text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                }
             }
         }
+        out2.lock().unwrap().closed = true;
     });
     sessions().lock().unwrap().insert(
         sid,
@@ -111,7 +137,7 @@ pub fn bash_submit(kw: &BTreeMap<String, Value>) -> Value {
             )])
         }
     };
-    session.output.lock().unwrap().clear();
+    session.output.lock().unwrap().text.clear();
     // Command plus sentinel carrying the exit code. __EXECD_DONE_<n>__ distinguishes echoed `$?` from the actual numeric code.
     let line = format!("{command}\necho __EXECD_DONE_$?__\n");
     match session
@@ -137,7 +163,15 @@ pub fn bash_poll(kw: &BTreeMap<String, Value>) -> Value {
             ])
         }
     };
-    let out = session.output.lock().unwrap().clone();
+    let exit = session.child.try_wait();
+    // Sample the bytes and reader completion together. Never wait for the reader
+    // while holding the session table lock.
+    let (out, draining) = {
+        let mut output = session.output.lock().unwrap();
+        let draining = matches!(exit, Ok(Some(_))) && output.draining(Instant::now());
+        (output.text.clone(), draining)
+    };
+    drop(s);
     // Find __EXECD_DONE_<digits>__: skip echoed `echo __EXECD_DONE_$?__` entries where `$?` is non-numeric.
     let marker = "__EXECD_DONE_";
     let mut from = 0;
@@ -157,14 +191,14 @@ pub fn bash_poll(kw: &BTreeMap<String, Value>) -> Value {
         }
         from = pos + marker.len();
     }
-    match session.child.try_wait() {
-        Ok(Some(status)) => map_value(vec![
+    match exit {
+        Ok(Some(status)) if !draining => map_value(vec![
             ("status", Value::from("done")),
             ("stdout", Value::from(out)),
             ("stderr", Value::from("")),
             ("exit_code", Value::from(status.exit_code() as i64)),
         ]),
-        Ok(None) => map_value(vec![("status", Value::from("running"))]),
+        Ok(_) => map_value(vec![("status", Value::from("running"))]),
         Err(error) => map_value(vec![
             ("status", Value::from("error")),
             (
@@ -178,8 +212,12 @@ pub fn bash_poll(kw: &BTreeMap<String, Value>) -> Value {
 /// bash_destroy(session_id) → {error}。
 pub fn bash_destroy(kw: &BTreeMap<String, Value>) -> Value {
     let sid = kw_str(kw, "session_id").unwrap_or_default();
-    if let Some(mut session) = sessions().lock().unwrap().remove(&sid) {
-        let _ = session.child.kill();
+    let removed = sessions().lock().unwrap().remove(&sid);
+    if let Some(mut session) = removed {
+        // portable-pty sends SIGHUP by PID. Poll may already have reaped the shell.
+        if matches!(session.child.try_wait(), Ok(None)) {
+            let _ = session.child.kill();
+        }
     }
     map_value(vec![("error", nil())])
 }
@@ -187,7 +225,6 @@ pub fn bash_destroy(kw: &BTreeMap<String, Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     fn args(values: &[(&str, Value)]) -> BTreeMap<String, Value> {
         values
@@ -254,6 +291,57 @@ mod tests {
     }
 
     #[test]
+    fn exited_shell_waits_for_the_pty_reader() {
+        let sid = "exit-before-output";
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let output = Arc::default();
+        sessions().lock().unwrap().insert(
+            sid.to_owned(),
+            Session {
+                writer: Box::new(std::io::sink()),
+                output: Arc::clone(&output),
+                child: Box::new(child),
+            },
+        );
+        let kw = args(&[("session_id", Value::from(sid))]);
+        let pending = bash_poll(&kw);
+        assert_eq!(
+            field(&pending, "status").and_then(Value::as_str),
+            Some("running")
+        );
+        {
+            let mut output = output.lock().unwrap();
+            output.text.push_str("last bytes");
+            output.closed = true;
+        }
+        let result = bash_poll(&kw);
+        bash_destroy(&kw);
+        assert_eq!(
+            field(&result, "status").and_then(Value::as_str),
+            Some("done")
+        );
+        assert_eq!(
+            field(&result, "stdout").and_then(Value::as_str),
+            Some("last bytes")
+        );
+        assert_eq!(field(&result, "exit_code").and_then(Value::as_i64), Some(7));
+    }
+
+    #[test]
+    fn inherited_pty_does_not_extend_the_drain_deadline_on_each_poll() {
+        let mut output = ShellOutput::default();
+        let exit = Instant::now();
+        assert!(output.draining(exit));
+        assert!(output.draining(exit + EXIT_DRAIN_TIMEOUT / 2));
+        assert!(!output.draining(exit + EXIT_DRAIN_TIMEOUT));
+        assert!(output.closed);
+    }
+
+    #[test]
     fn shell_exit_without_sentinel_returns_terminal_result() {
         let session_id = format!("exit-test-{}", std::process::id());
         let init = bash_init(&args(&[
@@ -264,7 +352,7 @@ mod tests {
 
         let submit = bash_submit(&args(&[
             ("session_id", Value::from(session_id.as_str())),
-            ("command", Value::from("printf shell-exited; exit 7")),
+            ("command", Value::from("printf 'shell-%s' exited; exit 7")),
         ]));
         assert_eq!(field(&submit, "error"), Some(&Value::Nil));
 

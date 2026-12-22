@@ -1,5 +1,5 @@
 //! Runtime-originated recovery points; serialized with all lifecycle work.
-use super::Controller;
+use super::{Controller, EgressTeardown};
 use crate::Durability;
 use adx_core::{runtime::RuntimePhase, Error, Event, RestorePoint, Result};
 use std::{
@@ -44,7 +44,7 @@ impl Controller {
                     Some("uncommitted checkpoint cannot be recovered".into()),
                 )
                 .await;
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             self.transition(Event::Fail)?;
         }
         Ok(())
@@ -145,7 +145,7 @@ impl Controller {
                     Some("uncommitted checkpoint cannot be recovered".into()),
                 )
                 .await?;
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             self.transition(Event::Fail)?;
             self.sync().await?;
             return Err(Error::Unavailable(
@@ -238,7 +238,7 @@ impl Controller {
             services.store.discard_staged(&staged).await?;
             self.capture_preparation = None;
             if abort.is_err() {
-                self.cleanup().await?;
+                self.cleanup(EgressTeardown::Terminal).await?;
                 self.transition(Event::Fail)?;
                 self.sync().await?;
             }
@@ -284,7 +284,7 @@ impl Controller {
                 .cooperation
                 .finish_workload(&self.record, &id, Some(error.to_string()))
                 .await;
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             self.transition(Event::Fail)?;
             self.sync().await?;
             services.store.discard_staged(&staged).await?;

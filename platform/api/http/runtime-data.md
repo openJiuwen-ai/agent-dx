@@ -104,6 +104,9 @@ SDK `commands.run` 的默认／长等待路径和后台命令使用 `process.sta
 `shell.run.timeout` 是 SDK 发送的兼容参数，后端不执行该截止；SDK 约束自己的
 poll 等待。`shell.poll.wait_timeout` 当前不使后端阻塞。cwd 和环境变量由 SDK
 编码到 shell 命令中，持久 shell 会保留其状态；PTY 输出可能含回显与协议标记。
+若 shell 在写出命令结束标记前退出，`shell.poll` 在 PTY 输出尚未读完时返回
+`running`。从首次观察到退出起，最多等待 1 秒。若后台进程仍持有 PTY，
+到期后的轮询返回已收集的输出和 shell 退出码，后续输出不再计入结果。
 `X-ADX-Processing-Timeout-Ms` 和命令执行／等待预算分开。鉴权、路由、唤醒及连接
 准入使用初始处理截止；开始向上游转发后，每个非空请求正文数据帧会刷新等待响应头
 的期限，最后一帧之后后端仍须在该窗口内返回响应头。

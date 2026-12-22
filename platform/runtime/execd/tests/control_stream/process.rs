@@ -90,6 +90,7 @@ fn record() -> EnvironmentRecord {
             id: "i".into(),
             tenant_id: "t".into(),
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),

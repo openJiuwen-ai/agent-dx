@@ -181,6 +181,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
             "bootstrap": {"type": "erofs", "root": "/opt/adx/runtime/rootfs.img", "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
             "env": {"PATH": "/bin:/usr/bin"}
         })).unwrap()),
+        access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),
@@ -344,6 +345,7 @@ fn workspace_quota_failure_roundtrips_with_its_evidence() {
         priority: 0,
         scheduling: Default::default(),
         execution: Default::default(),
+        access: None,
     };
     let record = EnvironmentRecord {
         observation: None,
