@@ -6,6 +6,11 @@ if [[ ${ADX_RUNTIME_COMPONENT:-both} != gvisor ]]; then
     buildkite-agent artifact download "$root/backend-*-linux-$arch.tar.gz" . --step "sandboxd-$arch"
   done
 fi
+if [[ ${ADX_RUNTIME_COMPONENT:-both} != sandboxd ]]; then
+  for arch in amd64 arm64; do
+    buildkite-agent artifact download "$root/*/gvisor-$arch.tar.bz2*" . --step "gvisor-$arch"
+  done
+fi
 set --
 if [[ ${ADX_OBS_UPLOAD:-0} == 1 ]]; then
   source .buildkite/obs-python.sh

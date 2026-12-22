@@ -21,8 +21,11 @@ RELEASE_TAG = re.compile(r"release-[0-9]{8}\.[0-9]+-akernel\.[1-9][0-9]*")
 def artifact_for(target, pin):
     data = json.loads(pin.read_text())
     gvisor = data["gvisor"]
-    tag = gvisor["release"]
-    if data.get("schema_version") != 1 or not RELEASE_TAG.fullmatch(tag):
+    # Existing OBS bundles are indexed by tag. Source builds use the full commit.
+    tag = gvisor.get("release", gvisor["revision"])
+    if data.get("schema_version") != 1 or not re.fullmatch(r"[0-9a-f]{40}", gvisor["revision"]):
+        raise ValueError("invalid gVisor revision or schema")
+    if "release" in gvisor and not RELEASE_TAG.fullmatch(tag):
         raise ValueError("invalid gVisor release or schema")
     artifact = gvisor["artifacts"][target]
     arch, _ = TARGETS[target]

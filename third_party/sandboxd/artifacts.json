@@ -14,6 +14,7 @@
     }
   },
   "gvisor": {
+    "revision": "49590af731d7893e6c7cb33632068e5d4e4cf7fe",
     "release": "release-20261012.0-akernel.4",
     "artifacts": {
       "x86_64-unknown-linux-gnu": {

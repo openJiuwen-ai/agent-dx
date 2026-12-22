@@ -22,7 +22,7 @@ class RuntimePublishTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.revision = "a" * 40
-        self.release = "release-20261012.0-akernel.99"
+        self.gvisor = "b" * 40
         self.current = json.loads(runtime.download_backend.PIN.read_text())
         self.source = json.loads(runtime.download_backend.PIN.with_name("source.json").read_text())
         self.client = Mock()
@@ -40,7 +40,8 @@ class RuntimePublishTests(unittest.TestCase):
                 "files": dict.fromkeys(files, hashlib.sha256(elf).hexdigest()),
             }).encode()
         else:
-            name = f"gvisor-{arch}.tar.bz2"
+            name = f"{self.gvisor}/gvisor-{arch}.tar.bz2"
+            (self.root / self.gvisor).mkdir(exist_ok=True)
             files = dict.fromkeys(runtime.download_runsc.GVISOR_BINARIES, elf)
         path = self.root / name
         with tarfile.open(path, "w:gz" if backend else "w:bz2") as bundle:
@@ -48,6 +49,9 @@ class RuntimePublishTests(unittest.TestCase):
                 entry = tarfile.TarInfo(filename)
                 entry.size = len(data)
                 bundle.addfile(entry, io.BytesIO(data))
+        if not backend:
+            checksum = hashlib.sha512(path.read_bytes()).hexdigest()
+            path.with_suffix(".bz2.sha512").write_text(f"{checksum}  {path.name}\n")
         return path
 
     def test_backend_pin_and_dry_run(self):
@@ -78,43 +82,40 @@ class RuntimePublishTests(unittest.TestCase):
             connect.assert_not_called()
 
     def fetch(self, url, output):
-        if url.endswith(".sha512"):
-            path = self.root / output.name.removesuffix(".sha512")
-            output.write_text(f"{hashlib.sha512(path.read_bytes()).hexdigest()}  {path.name}\n")
-        elif ".obs." in url:
-            shutil.copyfile(self.root / url.split("/")[-1], output)
-        else:
-            self.assertIn(f"/akernel-dev/gvisor/releases/download/{self.release}/", url)
-            arch = "amd64" if "amd64" in url else "arm64"
-            self.archive(arch, 62 if arch == "amd64" else 183, backend=False)
+        self.assertIn(".obs.", url)
+        shutil.copyfile(self.root / self.gvisor / url.split("/")[-1], output)
 
-    def test_gvisor_mirrors_exact_bytes_and_reuses_existing_objects(self):
+    def test_gvisor_uses_built_archives_and_reuses_existing_objects(self):
+        for arch, machine in (("amd64", 62), ("arm64", 183)):
+            self.archive(arch, machine, backend=False)
         self.client.getObjectMetadata.return_value.status = 200
         with patch.object(runtime, "fetch_archive", side_effect=self.fetch), \
                 patch.object(runtime.obs_upload, "configured_obs_client", return_value=self.client):
-            pins = runtime.publish(self.root, None, self.release, upload=True)
+            pins = runtime.publish(self.root, None, self.gvisor, upload=True)
         self.assertEqual(json.loads((self.root / "artifacts.json").read_text()), pins)
         self.assertFalse((self.root / "source.json").exists())
-        self.assertEqual(pins["gvisor"]["release"], self.release)
+        self.assertEqual(pins["gvisor"]["revision"], self.gvisor)
         self.assertEqual(pins["artifacts"], self.current["artifacts"])
         self.assertEqual(pins["sandboxd_revision"], self.current["sandboxd_revision"])
         self.client.putFile.assert_not_called()
         self.client.close.assert_called_once()
         for arch, target in runtime.TARGETS.items():
             pin = pins["gvisor"]["artifacts"][target]
-            path = self.root / f"gvisor-{arch}.tar.bz2"
+            path = self.root / self.gvisor / f"gvisor-{arch}.tar.bz2"
             self.assertEqual(pin["sha512"], hashlib.sha512(path.read_bytes()).hexdigest())
-            self.assertIn(f"/adx/release/gvisor/{self.release}/linux/{arch}/", pin["url"])
+            self.assertIn(f"/adx/release/gvisor/{self.gvisor}/linux/{arch}/", pin["url"])
 
-    def test_upstream_checksum_mismatch_is_fatal(self):
-        def corrupt(url, output):
-            self.fetch(url, output)
-            if url.endswith(".sha512"):
-                output.write_text("0" * 128 + "  gvisor-amd64.tar.bz2\n")
+            self.assertEqual(runtime.download_runsc.artifact_for(target, self.root / "artifacts.json"), pin)
 
-        with patch.object(runtime, "fetch_archive", side_effect=corrupt):
-            with self.assertRaisesRegex(ValueError, "SHA512"):
-                runtime.publish(self.root, None, self.release, upload=False)
+    def test_build_checksum_mismatch_is_fatal(self):
+        path = self.archive("amd64", 62, backend=False)
+        path.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "SHA512"):
+            runtime.publish(self.root, None, self.gvisor, upload=False)
+
+    def test_gvisor_rejects_branch_name(self):
+        with self.assertRaisesRegex(ValueError, "gVisor"):
+            runtime.publish(self.root, None, "develop", upload=False)
 
     def test_upload_requires_matching_public_readback(self):
         for arch, machine in (("amd64", 62), ("arm64", 183)):

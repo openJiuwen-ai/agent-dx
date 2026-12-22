@@ -8,7 +8,7 @@ The repository defines the following Buildkite pipelines:
 | Agent DX Environment SDK | `agent-dx-python-sdk` | `pipeline-sdk.yml` | Environment SDK tests, wheel/sdist, clean install smoke and optional OBS/PyPI publication |
 | agent-dx-admin | `agent-dx-admin` | `pipeline-admin.yml` | Standalone adxadmin UT, wheel/sdist, install smoke and optional PyPI publication |
 | Agent DX Environment Full Test | `agent-dx-full-test` | `pipeline-full.yml` | Compose exact base/SDK candidates and run the eleven-group Kubernetes Full gate |
-| Agent DX Runtime | `agent-dx-runtime` | `pipeline-runtime.yml` | Build sandboxd or mirror AKernel gVisor for both Linux architectures and optionally publish to OBS |
+| Agent DX Runtime | `agent-dx-runtime` | `pipeline-runtime.yml` | Build sandboxd and gVisor from pinned source for both Linux architectures and optionally publish to OBS |
 
 SDK step labels use `Environment SDK` for testing/packaging, OBS upload, PyPI
 publication and Kubernetes acceptance. URL slugs and `sdk-*` step keys remain
@@ -47,17 +47,19 @@ Kubernetes deployment or PyPI credentials.
 |---|---|---|
 | `ADX_RUNTIME_COMPONENT` | `both` | `sandboxd`, `gvisor`, `both` |
 | `ADX_SANDBOXD_REVISION` | `sandboxd_revision` in `third_party/sandboxd/artifacts.json` | Full lowercase commit SHA from `openJiuwen-ant/sandboxd` |
-| `ADX_GVISOR_RELEASE` | `gvisor.release` in the same manifest | AKernel tag such as `release-20261012.0-akernel.4` |
+| `ADX_GVISOR_REVISION` | `gvisor.revision` in the same manifest | Full lowercase commit SHA from `openJiuwen-ant/gvisor` |
 | `ADX_OBS_UPLOAD` | `0` | `0` verifies only, `1` publishes to the ADX release bucket |
 
-For example, set `ADX_RUNTIME_COMPONENT=gvisor` and `ADX_GVISOR_RELEASE=release-20261012.0-akernel.4`
-to check both upstream archives. To publish, start a build with the same
-inputs and `ADX_OBS_UPLOAD=1`. Review the exact commit or tag before publishing.
+For example, set `ADX_RUNTIME_COMPONENT=gvisor` and `ADX_GVISOR_REVISION=49590af731d7893e6c7cb33632068e5d4e4cf7fe`
+to compile and verify both architectures. To publish, start a build with the same
+inputs and `ADX_OBS_UPLOAD=1`. Review the exact commits before publishing.
 
 The sandboxd workers build on native AMD64 and ARM64 with Go 1.25.5, glibc 2.31,
 static libseccomp 2.5.5, the source-selected runc and Redis CLI 7.2.5. They
-transfer the two archives via Buildkite. The gVisor path mirrors the original
-`akernel-dev/gvisor` GitHub Release bytes and checks the upstream SHA512 files.
+transfer the two archives via Buildkite. Both native gVisor jobs use Bazel 8.8.1
+to build the optimized `//debian:gvisor-release-tar-bz2` target. Each runs the
+upstream archive verifier and `runsc --version`, then transfers the archive
+and its SHA512 file through Buildkite under the exact source revision.
 Only the upload job mounts `obs-credentials`. It checks every selected archive,
 including file sets and ELF architectures, before writing to
 `agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/`. Each object key
@@ -68,7 +70,8 @@ with the same inputs. No rolling pointer is updated.
 After verified OBS publication, download `out/buildkite/runtime/artifacts.json`.
 It uses the format of [the checked-in runtime pins](../third_party/sandboxd/artifacts.json).
 The top-level `artifacts` map and `sandboxd_revision` select sandboxd.
-The `gvisor` section selects its release and both target archives.
+The `gvisor` section selects its source revision and both target archives.
+New OBS keys use the full commit in place of the original release tag.
 A single-component build retains the other component from the ADX checkout.
 Sandboxd builds also produce `source.json`, preserving the separate client protocol pin.
 Dry runs put the files under `out/buildkite/runtime/preview/` with proposed URLs only.

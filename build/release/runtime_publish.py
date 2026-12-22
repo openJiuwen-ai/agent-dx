@@ -32,18 +32,12 @@ def verify_backend(archive, target, revision):
         return manifest.get("source_files")
 
 
-def mirror_gvisor(archive, release, target):
-    url = f"https://github.com/akernel-dev/gvisor/releases/download/{release}/{archive.name}"
+def verify_gvisor(archive, target):
     checksum = archive.with_suffix(".bz2.sha512")
-    fetch_archive(url, archive)
-    fetch_archive(url + ".sha512", checksum)
     digest = hashlib.sha512(archive.read_bytes()).hexdigest()
     if checksum.read_text().split() != [digest, archive.name]:
-        raise ValueError("upstream gVisor SHA512 mismatch")
+        raise ValueError("built gVisor SHA512 mismatch")
     _, machine = download_runsc.TARGETS[target]
-    current = json.loads(download_backend.PIN.read_text())["gvisor"]
-    if release == current["release"] and digest != current["artifacts"][target]["sha512"]:
-        raise ValueError("gVisor SHA512 differs from ADX pin")
     with tempfile.TemporaryDirectory(dir=archive.parent) as directory:
         download_runsc.unpack(archive, Path(directory) / "payload", machine)
     return digest
@@ -72,13 +66,13 @@ def object_pin(path, prefix, arch):
     return key, {"url": obs_upload.public_url(ENDPOINT, BUCKET, key), "sha256": digest, "bytes": path.stat().st_size}
 
 
-def publish(root, revision, release, *, upload):
-    if not revision and not release:
+def publish(root, revision, gvisor_revision, *, upload):
+    if not revision and not gvisor_revision:
         raise ValueError("select sandboxd or gVisor")
     if revision and not obs_upload.COMMIT.fullmatch(revision):
         raise ValueError("expected a full sandboxd commit SHA")
-    if release and not download_runsc.RELEASE_TAG.fullmatch(release):
-        raise ValueError("expected an AKernel gVisor release tag")
+    if gvisor_revision and not obs_upload.COMMIT.fullmatch(gvisor_revision):
+        raise ValueError("expected a full gVisor commit SHA")
     pins = json.loads(download_backend.PIN.read_text())
     objects = []
     if revision:
@@ -97,12 +91,12 @@ def publish(root, revision, release, *, upload):
             pins["artifacts"][target] = pin
             objects.append((path, key, pin))
         source.update(revision=revision, files=source_files)
-    if release:
-        pins["gvisor"]["release"] = release
+    if gvisor_revision:
+        pins["gvisor"] = {"revision": gvisor_revision, "artifacts": {}}
         for arch, target in TARGETS.items():
-            path = root / f"gvisor-{arch}.tar.bz2"
-            sha512 = mirror_gvisor(path, release, target)
-            key, pin = object_pin(path, f"gvisor/{release}", arch)
+            path = root / gvisor_revision / f"gvisor-{arch}.tar.bz2"
+            sha512 = verify_gvisor(path, target)
+            key, pin = object_pin(path, f"gvisor/{gvisor_revision}", arch)
             pins["gvisor"]["artifacts"][target] = {"sha512": sha512, **pin}
             objects.append((path, key, pin))
     if upload:
@@ -129,14 +123,14 @@ def main():
     args = parser.parse_args()
     component = os.getenv("ADX_RUNTIME_COMPONENT") or "both"
     revision = None
-    release = None
+    gvisor_revision = None
     current = json.loads(download_backend.PIN.read_text())
     if component in ("sandboxd", "both"):
         revision = os.getenv("ADX_SANDBOXD_REVISION") or current["sandboxd_revision"]
     if component in ("gvisor", "both"):
-        release = os.getenv("ADX_GVISOR_RELEASE") or current["gvisor"]["release"]
+        gvisor_revision = os.getenv("ADX_GVISOR_REVISION") or current["gvisor"]["revision"]
     args.directory.mkdir(parents=True, exist_ok=True)
-    pins = publish(args.directory, revision, release, upload=args.upload)
+    pins = publish(args.directory, revision, gvisor_revision, upload=args.upload)
     LOG.info("%s", json.dumps(pins, indent=2))
 
 

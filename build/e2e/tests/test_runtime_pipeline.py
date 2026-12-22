@@ -36,8 +36,10 @@ class RuntimePipelineTests(unittest.TestCase):
 
     def test_publish_is_opt_in_and_only_publisher_mounts_obs(self):
         builds, final = yaml.safe_load((ROOT / PIPELINE).read_text())["steps"], {}
-        self.assertEqual(builds[2], "wait")
-        for step in builds[:2] + builds[3:]:
+        self.assertEqual(builds[4], "wait")
+        self.assertEqual({s["key"] for s in builds[:4]},
+                         {"sandboxd-amd64", "sandboxd-arm64", "gvisor-amd64", "gvisor-arm64"})
+        for step in builds[:4] + builds[5:]:
             key = step["key"]
             container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
             if key == "runtime-publish":
@@ -48,6 +50,10 @@ class RuntimePipelineTests(unittest.TestCase):
             if key.startswith("sandboxd-"):
                 self.assertEqual(key, "sandboxd-" + step["agents"]["arch"])
                 self.assertEqual(step["if"], 'build.env("ADX_RUNTIME_COMPONENT") != "gvisor"')
+            elif key.startswith("gvisor-"):
+                self.assertEqual(key, "gvisor-" + step["agents"]["arch"])
+                self.assertEqual(step["if"], 'build.env("ADX_RUNTIME_COMPONENT") != "sandboxd"')
+                self.assertIn("build-gvisor.sh", step["command"])
             else:
                 final[key] = step["if"]
         self.assertEqual(final, {

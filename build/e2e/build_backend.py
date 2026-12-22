@@ -98,7 +98,7 @@ def fetch_pinned_source(source, repository, revision, *, attempts=3, command=run
             if attempt == attempts:
                 raise
             delay = 2 ** (attempt - 1)
-            logging.warning("sandboxd fetch attempt %d/%d failed; retrying in %ds", attempt, attempts, delay)
+            logging.warning("%s fetch attempt %d/%d failed; retrying in %ds", repository, attempt, attempts, delay)
             sleeper(delay)
 
 

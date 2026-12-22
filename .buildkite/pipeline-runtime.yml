@@ -9,7 +9,7 @@ steps:
     artifact_paths:
       - out/buildkite/runtime/backend-*-linux-amd64.tar.gz
       - out/buildkite/logs/step-sandboxd-amd64.log
-    plugins:
+    plugins: &native_amd64
       - kubernetes:
           podSpec:
             imagePullSecrets: &registry [{name: swr-pull-secret}]
@@ -29,7 +29,7 @@ steps:
     artifact_paths:
       - out/buildkite/runtime/backend-*-linux-arm64.tar.gz
       - out/buildkite/logs/step-sandboxd-arm64.log
-    plugins:
+    plugins: &native_arm64
       - kubernetes:
           podSpec:
             nodeSelector: {kubernetes.io/arch: arm64}
@@ -37,6 +37,30 @@ steps:
             containers:
               - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:85699f1615b06b46ed214a8a7d689d5b13d5a052d19d498bc1c380ce5c759719
                 resources: *resources
+
+  - label: Build gVisor · Linux AMD64
+    key: gvisor-amd64
+    if: &gvisor 'build.env("ADX_RUNTIME_COMPONENT") != "sandboxd"'
+    agents: *amd64
+    env: *linux
+    command: bash .buildkite/step.sh gvisor-amd64 bash .buildkite/build-gvisor.sh amd64
+    timeout_in_minutes: 60
+    artifact_paths:
+      - out/buildkite/runtime/*/gvisor-amd64.tar.bz2*
+      - out/buildkite/logs/step-gvisor-amd64.log
+    plugins: *native_amd64
+
+  - label: Build gVisor · Linux ARM64
+    key: gvisor-arm64
+    if: *gvisor
+    agents: {queue: default, os: linux, arch: arm64, linux_arch: arm64}
+    env: {BUILDKITE_AGENT_NAME: agent-stack-k8s-arm64}
+    command: bash .buildkite/step.sh gvisor-arm64 bash .buildkite/build-gvisor.sh arm64
+    timeout_in_minutes: 60
+    artifact_paths:
+      - out/buildkite/runtime/*/gvisor-arm64.tar.bz2*
+      - out/buildkite/logs/step-gvisor-arm64.log
+    plugins: *native_arm64
 
   - wait
 
