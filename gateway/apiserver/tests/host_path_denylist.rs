@@ -9,10 +9,10 @@ use adx_apiserver::{
 };
 use adx_protocol::control as pb;
 use http::request as send_http_request;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::{
-    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
 };
 use tonic::{Code, Request, Response, Status};
 
@@ -157,11 +157,9 @@ async fn dynamic_policy_changes_apply_to_later_creates() {
     let service = wildcard_service();
     let policy = service.host_path_policy();
     policy.apply(frame(1, 1, &[])).unwrap();
-    assert!(
-        service
-            .prepare_create(request("/mnt/workspaces/alice"), &caller())
-            .is_ok()
-    );
+    assert!(service
+        .prepare_create(request("/mnt/workspaces/alice"), &caller())
+        .is_ok());
     policy
         .apply(frame(1, 2, &["/mnt/workspaces/alice"]))
         .unwrap();
@@ -174,11 +172,9 @@ async fn dynamic_policy_changes_apply_to_later_creates() {
     // Lifting the entry admits the same request again: the gate follows the set,
     // it does not remember past refusals.
     policy.apply(frame(1, 3, &[])).unwrap();
-    assert!(
-        service
-            .prepare_create(request("/mnt/workspaces/alice"), &caller())
-            .is_ok()
-    );
+    assert!(service
+        .prepare_create(request("/mnt/workspaces/alice"), &caller())
+        .is_ok());
     let metrics = service.metrics();
     assert!(
         metrics.contains("adx_apiserver_host_path_policy_revision 3\n"),
@@ -479,16 +475,12 @@ async fn a_closed_stream_keeps_the_last_frame_while_a_rejected_one_discards_it()
     // A refused frame is discarded instead of being partly applied: admission
     // returns to fail-open and the next full frame restores the set.
     policy.watch_failed(&Status::data_loss("invalid host path policy entry"));
-    assert!(
-        service
-            .prepare_create(request("/mnt/workspaces/alice"), &caller())
-            .is_ok()
-    );
-    assert!(
-        service
-            .metrics()
-            .contains("adx_apiserver_host_path_policy_revision 0\n")
-    );
+    assert!(service
+        .prepare_create(request("/mnt/workspaces/alice"), &caller())
+        .is_ok());
+    assert!(service
+        .metrics()
+        .contains("adx_apiserver_host_path_policy_revision 0\n"));
     policy.apply(frame(1, 5, &["/mnt/workspaces"])).unwrap();
     denied(
         &service

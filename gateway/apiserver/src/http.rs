@@ -4,21 +4,21 @@ use crate::{
     environment_service::EnvironmentService,
     errors::ErrorDetail,
     host_path_lookup::Lookup,
-    operations::{Kind, snapshot_value},
+    operations::{snapshot_value, Kind},
 };
 use adx_observability::trace;
 use adx_protocol::control as pb;
 use adx_transport::request::RequestContext;
 use base64::{
-    Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
 };
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
 use hyper::{
-    Request, Response, StatusCode,
     body::{Frame, Incoming},
+    Request, Response, StatusCode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2333,8 +2333,8 @@ mod error_contract_tests {
             4000
         );
         assert_eq!(
-            resumed["resource"]["allocatable"]["resources"]["NPU/910B"]["vectors"]["values"]["count"]
-                ["vectors"]["cards"]["values"][0],
+            resumed["resource"]["allocatable"]["resources"]["NPU/910B"]["vectors"]["values"]
+                ["count"]["vectors"]["cards"]["values"][0],
             2
         );
     }
@@ -2659,16 +2659,14 @@ mod error_contract_tests {
             assert!(!caller.administrator);
         }
 
-        assert!(
-            authenticate_delegated_service_with_secret(
-                "/api/environment/v1/environments",
-                None,
-                Some(b"dynamic-tenant.1"),
-                Some(token),
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(authenticate_delegated_service_with_secret(
+            "/api/environment/v1/environments",
+            None,
+            Some(b"dynamic-tenant.1"),
+            Some(token),
+        )
+        .unwrap()
+        .is_none());
 
         for bad_path in ["/api/admin/v1/keys", "/api/admin", "/api%2fadmin/v1/keys"] {
             assert_eq!(

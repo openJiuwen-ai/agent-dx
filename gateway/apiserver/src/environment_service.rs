@@ -1,6 +1,6 @@
 //! Environment application service shared by HTTP and in-process callers.
 use crate::{
-    clients::{Clients, authorize},
+    clients::{authorize, Clients},
     contract,
     errors::DenialDetail,
     metrics::Attempt,
@@ -11,7 +11,7 @@ use crate::{
 use adx_observability::trace;
 use adx_protocol::control as pb;
 use adx_transport::deadline::Deadline;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -937,8 +937,8 @@ mod tests {
         use super::*;
         use crate::{config::Config, http::Api};
         use std::sync::{
-            Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
+            Mutex,
         };
         use tokio::sync::Notify;
         use tonic::{Request, Response};
@@ -1042,11 +1042,9 @@ mod tests {
             completed: Cache::new(1),
         };
         // A retry has taken a shared identity but has not acquired its lock yet.
-        assert!(
-            replays
-                .expire_pending(now, Duration::from_secs(10))
-                .is_empty()
-        );
+        assert!(replays
+            .expire_pending(now, Duration::from_secs(10))
+            .is_empty());
         drop(operation);
         assert_eq!(
             replays.expire_pending(now, Duration::from_secs(10)),
@@ -1076,11 +1074,9 @@ mod tests {
             )]),
             completed: Cache::new(1),
         };
-        assert!(
-            replays
-                .expire_pending(now, Duration::from_secs(10))
-                .is_empty()
-        );
+        assert!(replays
+            .expire_pending(now, Duration::from_secs(10))
+            .is_empty());
         assert_eq!(
             replays.expire_pending(now + Duration::from_secs(10), Duration::from_secs(10)),
             vec![("environment".into(), key)]
@@ -1239,41 +1235,31 @@ mod tests {
             relay_address: "node:9443".into(),
         };
 
-        assert!(
-            !owner_covers_create(
-                &owner(pb::EnvironmentState::Starting as i32, 7, 8, "node-a"),
-                &record
-            )
-            .unwrap()
-        );
-        assert!(
-            !owner_covers_create(
-                &owner(pb::EnvironmentState::Running as i32, 6, 20, "node-a"),
-                &record
-            )
-            .unwrap()
-        );
-        assert!(
-            !owner_covers_create(
-                &owner(pb::EnvironmentState::Running as i32, 7, 9, "node-b"),
-                &record
-            )
-            .unwrap()
-        );
-        assert!(
-            owner_covers_create(
-                &owner(pb::EnvironmentState::Running as i32, 7, 9, "node-a"),
-                &record
-            )
-            .unwrap()
-        );
-        assert!(
-            owner_covers_create(
-                &owner(pb::EnvironmentState::Running as i32, 7, 10, "node-a"),
-                &record
-            )
-            .unwrap()
-        );
+        assert!(!owner_covers_create(
+            &owner(pb::EnvironmentState::Starting as i32, 7, 8, "node-a"),
+            &record
+        )
+        .unwrap());
+        assert!(!owner_covers_create(
+            &owner(pb::EnvironmentState::Running as i32, 6, 20, "node-a"),
+            &record
+        )
+        .unwrap());
+        assert!(!owner_covers_create(
+            &owner(pb::EnvironmentState::Running as i32, 7, 9, "node-b"),
+            &record
+        )
+        .unwrap());
+        assert!(owner_covers_create(
+            &owner(pb::EnvironmentState::Running as i32, 7, 9, "node-a"),
+            &record
+        )
+        .unwrap());
+        assert!(owner_covers_create(
+            &owner(pb::EnvironmentState::Running as i32, 7, 10, "node-a"),
+            &record
+        )
+        .unwrap());
     }
 
     #[test]

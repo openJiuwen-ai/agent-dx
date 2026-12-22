@@ -316,11 +316,9 @@ mod tests {
         assert_eq!(detail.code, ErrorCode::DeadlineExceeded);
         assert_eq!(detail.retry, RetryDirective::Never);
         assert_eq!(detail.outcome, OperationOutcome::Terminal);
-        assert!(
-            status
-                .message()
-                .contains("backend preparation/runtime start")
-        );
+        assert!(status
+            .message()
+            .contains("backend preparation/runtime start"));
     }
 
     #[test]
