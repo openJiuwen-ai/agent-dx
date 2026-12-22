@@ -9,7 +9,7 @@ steps:
     artifact_paths:
       - out/buildkite/runtime/backend-*-linux-amd64.tar.gz
       - out/buildkite/logs/step-sandboxd-amd64.log
-    plugins: &native_amd64
+    plugins:
       - kubernetes:
           podSpec:
             imagePullSecrets: &registry [{name: swr-pull-secret}]
@@ -29,7 +29,7 @@ steps:
     artifact_paths:
       - out/buildkite/runtime/backend-*-linux-arm64.tar.gz
       - out/buildkite/logs/step-sandboxd-arm64.log
-    plugins: &native_arm64
+    plugins:
       - kubernetes:
           podSpec:
             nodeSelector: {kubernetes.io/arch: arm64}
@@ -48,7 +48,12 @@ steps:
     artifact_paths:
       - out/buildkite/runtime/*/gvisor-amd64.tar.bz2*
       - out/buildkite/logs/step-gvisor-amd64.log
-    plugins: *native_amd64
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - image: &jammy docker.m.daocloud.io/library/ubuntu@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+                resources: *resources
 
   - label: Build gVisor · Linux ARM64
     key: gvisor-arm64
@@ -60,7 +65,13 @@ steps:
     artifact_paths:
       - out/buildkite/runtime/*/gvisor-arm64.tar.bz2*
       - out/buildkite/logs/step-gvisor-arm64.log
-    plugins: *native_arm64
+    plugins:
+      - kubernetes:
+          podSpec:
+            nodeSelector: {kubernetes.io/arch: arm64}
+            containers:
+              - image: *jammy
+                resources: *resources
 
   - wait
 

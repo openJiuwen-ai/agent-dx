@@ -58,8 +58,8 @@ The sandboxd workers build on native AMD64 and ARM64 with Go 1.25.5, glibc 2.31,
 static libseccomp 2.5.5, the source-selected runc and Redis CLI 7.2.5. They
 transfer the two archives via Buildkite. Both native gVisor jobs use Bazel 8.8.1
 to build the optimized `//debian:gvisor-release-tar-bz2` target. They install
-clang and the opposite architecture's GCC toolchain in the disposable focal
-worker for BPF and systrap helpers, using pinned libbpf headers. Each runs the
+clang, libbpf headers and the opposite architecture's GCC toolchain in a
+disposable Ubuntu 22.04 worker for BPF and systrap helpers. Each runs the
 upstream archive verifier and `runsc --version`, then transfers the archive
 and its SHA512 file through Buildkite under the exact source revision.
 The workers fetch source commits from GitHub directly. For public GitHub
