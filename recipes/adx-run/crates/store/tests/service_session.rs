@@ -1077,6 +1077,47 @@ async fn directed_request_for_existing_session_waits_when_member_unavailable() {
 }
 
 #[tokio::test]
+async fn directed_new_session_rejects_retired_pool_version_before_draining() {
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(Arc::new(
+        AtomicU64::new(10_000),
+    ))));
+    state.publish("tenant", &shared_draft(0)).await.unwrap();
+    ready_pool(&state, "tenant", "prod").await;
+    let old_req = request("tenant", "prod", "existing", "old-0", Some(120));
+    let old_receipt = reserve(&state, &old_req, 1_000_000).await;
+    let old_member = member_for(&state, &old_receipt).await;
+    assert_eq!(old_member.binding.template_ref.name(), "1");
+
+    state.publish("tenant", &shared_draft(0)).await.unwrap();
+    let mut pool = read_pool(&state, "prod").await;
+    pool.config.versions = serde_json::from_value(json!([
+        {"version": "1", "weight": 0},
+        {"version": "2", "weight": 1}
+    ]))
+    .unwrap();
+    pool.policy.max_replicas = 2;
+    apply_pool(&state, pool, "switch").await;
+    // 切版已生效，但 Activator 还没把旧版本成员标记为 Draining
+    let old_still_ready = member_for(&state, &old_receipt).await;
+    assert_eq!(old_still_ready.phase, ServiceMemberPhase::Ready);
+
+    // 新 Session 指定旧版本成员必须被拒绝，不能建立映射
+    let mut fresh_directed = request("tenant", "prod", "fresh", "fresh-0", Some(120));
+    fresh_directed.member_id = Some(old_member.binding.binding_id.clone());
+    assert!(matches!(
+        state.try_admit_service(&fresh_directed, 1_000_000).await,
+        Err(adx_agent_store::Error::Unavailable(_))
+    ));
+    assert!(state.session(&fresh_directed.scope).await.unwrap().is_none());
+
+    // 已有 Session 仍可按旧亲和访问原成员
+    let mut existing_directed = request("tenant", "prod", "existing", "old-1", Some(120));
+    existing_directed.member_id = Some(old_member.binding.binding_id.clone());
+    let reserved = reserve(&state, &existing_directed, 1_000_000).await;
+    assert_eq!(reserved.mapping.version, "1");
+}
+
+#[tokio::test]
 #[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
 async fn full_pool_cutover_and_stopped_waiter_across_redis_clients() {
     for plan_first in [true, false] {

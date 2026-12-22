@@ -235,21 +235,23 @@ impl AgentState {
                     ));
                 }
                 if existing.is_none()
-                    && !directed
-                        .as_ref()
-                        .is_some_and(|(_, _, m)| m.ready_for_admission())
+                    && !directed.as_ref().is_some_and(|(_, _, m)| {
+                        m.ready_for_admission()
+                            && m.binding.template_ref.name() == pool.version.as_str()
+                    })
                 {
-                    return Err(Error::Unavailable("requested member unavailable".into()));
+                    return Err(Error::Unavailable(
+                        "requested member unavailable for new session".into(),
+                    ));
                 }
             }
-            let version = match (&directed, existing) {
-                (Some((_, _, member)), _) if request.member_id.is_some() => {
-                    member.binding.template_ref.name()
-                }
-                (_, Some(session)) => session.mapping.version.as_str(),
-                _ => pool.version.as_str(),
-            }
-            .to_owned();
+            let version = if let Some(session) = existing {
+                session.mapping.version.clone()
+            } else if let (Some((_, _, member)), Some(_)) = (&directed, requested) {
+                member.binding.template_ref.name().to_owned()
+            } else {
+                pool.version.clone()
+            };
             let template = self
                 .template(&scope.tenant, &scope.template, &version)
                 .await?

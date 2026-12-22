@@ -202,6 +202,8 @@ fn session_request(tenant: &str, alias: &str, session: &str, request_id: &str) -
             port: None,
         },
         ttl_seconds: Some(120),
+        member_id: None,
+        transient: false,
         metadata_digest: None,
     }
 }
