@@ -57,6 +57,7 @@ _RECONNECT_DELAY = 1.0
 # Allow the calling thread to enter the next back-to-back update before
 # releasing a pending dial. This is independent of the policy RPC duration.
 _POLICY_COALESCE_SECONDS = 0.005
+_POLICY_WAIT_LIMIT = 0.1
 _PING_INTERVAL = 20.0
 _PING_TIMEOUT = 10.0
 _ROUTE_404_WARNING_THRESHOLD = 5
@@ -331,11 +332,31 @@ class TunnelClient:
         else:
             self._policy_idle.set()
 
-    async def _open_websocket(self, stack: contextlib.AsyncExitStack, connection: Any) -> Any:
-        # A cancelled Upgrade may still reach Execd and replace a newer
-        # connection. Avoid issuing one through an in-progress policy change.
+    async def _wait_for_policy_idle(self) -> None:
         while self._policy_depth:
             await self._policy_idle.wait()
+
+    async def _open_websocket(
+        self,
+        stack: contextlib.AsyncExitStack,
+        connect_url: str,
+        ssl_context: Optional[ssl.SSLContext],
+        headers: dict[str, str],
+    ) -> Any:
+        # websockets 13 creates a coroutine in connect(). Construct it only
+        # once the opening task is running and can immediately await it.
+        connection = ws_client.connect(
+            connect_url,
+            max_size=_CONTROL_WS_MESSAGE_BYTES,
+            # Use JSON application frames for the tunnel heartbeat.
+            # Some gateways don't count WebSocket control frames as
+            # activity and close otherwise healthy idle tunnels.
+            ping_interval=None,
+            ping_timeout=None,
+            close_timeout=5,
+            ssl=ssl_context,
+            additional_headers=headers,
+        )
         return await stack.enter_async_context(connection)
 
     def reconnect(self) -> None:
@@ -499,7 +520,16 @@ class TunnelClient:
             trust_env=False,
             cookies=_NoCookieJar(),
         )
+        policy_redial = False
         while not self._stopping.is_set():
+            if policy_redial and self._policy_depth:
+                # Coalesce consecutive updates without letting a slow policy
+                # RPC hold the tunnel offline. Ordinary retries never wait here.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._wait_for_policy_idle(), _POLICY_WAIT_LIMIT)
+                if self._stopping.is_set():
+                    break
+            policy_redial = False
             connected_at = None
             retired = False
             try:
@@ -518,26 +548,17 @@ class TunnelClient:
                     if token_query_fallback in ("1", "true", "yes"):
                         sep = "&" if "?" in connect_url else "?"
                         connect_url = f"{connect_url}{sep}token={quote(self._token, safe='')}"
-                connection = ws_client.connect(
-                    connect_url,
-                    max_size=_CONTROL_WS_MESSAGE_BYTES,
-                    # Use JSON application frames for the tunnel heartbeat.
-                    # Some gateways don't count WebSocket control frames as
-                    # activity and close otherwise healthy idle tunnels.
-                    ping_interval=None,
-                    ping_timeout=None,
-                    close_timeout=5,
-                    ssl=ssl_context,
-                    additional_headers=_extra_headers,
-                )
                 async with contextlib.AsyncExitStack() as stack:
-                    opening = asyncio.create_task(self._open_websocket(stack, connection))
+                    opening = asyncio.create_task(
+                        self._open_websocket(stack, connect_url, ssl_context, _extra_headers)
+                    )
                     self._opening = opening
                     try:
                         # Child cancellation retires just the stale handshake.
                         # Cancelling the outer loop still propagates through gather.
                         await asyncio.gather(opening, return_exceptions=True)
                         if self._opening is None:
+                            policy_redial = True
                             continue
                         ws = opening.result()
                         if self._stopping.is_set():
@@ -594,6 +615,7 @@ class TunnelClient:
                     failures = 0
                 # Skip one delay without charging the policy change as a failed dial.
                 if retired and not isinstance(e, asyncio.TimeoutError):
+                    policy_redial = True
                     continue
                 failures += 1
                 if failures == 1 or failures % 10 == 0:
@@ -633,6 +655,9 @@ class TunnelClient:
                     await self._close_shared_http_client()
                     return
                 await asyncio.sleep(_RECONNECT_DELAY)
+
+        # Shutdown can also finish the loop during a policy wait or dial.
+        await self._close_shared_http_client()
 
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self, http_ssl_context=None):

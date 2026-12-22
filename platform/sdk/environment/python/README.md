@@ -683,11 +683,12 @@ cannot cut the control route. User priorities must be in `1..UINT32_MAX-1`.
 Enforcement is provided by sandboxd's network policy implementation.
 
 After each acknowledged update, the owning SDK reconnects the reverse tunnel
-asynchronously. It waits for overlapping policy calls to finish and allows
-5 ms for a back-to-back update before dialing. A further acknowledged
-update during a WebSocket handshake retires that attempt and starts a
-new one for the same session. Policy acknowledgement
-does not guarantee that the replacement tunnel is already connected.
+asynchronously. Policy-triggered reconnects allow 5 ms for back-to-back
+updates and wait at most 100 ms in total for overlapping policy calls.
+Ordinary disconnects retain their usual retry schedule. A further acknowledged
+update during a WebSocket handshake retires that attempt and starts a new
+one for the same session. Policy acknowledgement does not guarantee that
+the replacement tunnel is already connected.
 
 To configure concurrent reverse-tunnel requests, pass `tunnel_max_inflight=32`
 with `upstream=` when creating an Environment. The default is 32; the supported

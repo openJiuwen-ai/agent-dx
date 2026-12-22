@@ -862,6 +862,10 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
         async def backoff(seconds):
             delays.append(seconds)
 
+        async def finish_update():
+            delays.append("idle")
+            self._change_policy_depth(-1)
+
         async def pending_upgrade(*_args):
             self.reconnect()
             self.reconnect()
@@ -888,7 +892,9 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
             if ws.event == "stop":
                 self._stopping.set()
                 return
-            if ws.event == "peer":
+            if ws.event in ("busy_peer", "busy_policy"):
+                self._change_policy_depth(1)
+            if ws.event in ("peer", "busy_peer"):
                 return
             if ws.event == "lost":
                 raise ConnectionResetError("connection lost")
@@ -913,6 +919,7 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
 
         with (
             mock.patch.object(tunnel_client.ws_client, "connect", connect),
+            mock.patch.object(self._policy_idle, "wait", finish_update),
             mock.patch.object(self, "_proxy_loop", proxy),
             mock.patch.object(tunnel_client.asyncio, "sleep", backoff),
         ):
@@ -935,6 +942,10 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
         )
         self.assertEqual(await self.reconnect_delays(["duplicate", "peer"]), ["dial", "dial", 1, "dial"])
 
+    async def test_only_policy_redials_wait_before_constructing_the_connection(self):
+        self.assertEqual(await self.reconnect_delays(["busy_peer"]), ["dial", 1, "dial"])
+        self.assertEqual(await self.reconnect_delays(["busy_policy"]), ["dial", "idle", "dial"])
+
     async def test_policy_redial_coalesces_back_to_back_updates(self):
         TunnelClient.__init__(self, "127.0.0.1:1")
         loop = asyncio.get_running_loop()
@@ -945,8 +956,6 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
             releases.put_nowait((delay, callback, delta))
 
         self._loop.call_later.side_effect = schedule
-        stack = mock.Mock(enter_async_context=mock.AsyncMock())
-        connection = object()
 
         async def release_update():
             delay, callback, delta = await asyncio.wait_for(releases.get(), 2)
@@ -954,13 +963,17 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
             callback(delta)
 
         with self.policy_update():
-            task = asyncio.create_task(self._open_websocket(stack, connection))
+            task = asyncio.create_task(self._wait_for_policy_idle())
         with self.policy_update():
             await release_update()
-            stack.enter_async_context.assert_not_called()
+            self.assertFalse(task.done())
         await release_update()
         await asyncio.wait_for(task, 2)
-        stack.enter_async_context.assert_awaited_once_with(connection)
+        self.assertEqual(self._policy_depth, 0)
+
+    async def test_stalled_policy_cannot_block_a_policy_redial(self):
+        with mock.patch.object(tunnel_client, "_POLICY_WAIT_LIMIT", 0):
+            self.assertEqual(await self.reconnect_delays(["busy_policy"]), ["dial", "dial"])
 
     async def test_duplicate_updates_during_upgrade_preserve_dial_backoff(self):
         delays = await asyncio.wait_for(self.reconnect_delays(["failed", "pending", "failed"]), 2)
@@ -1426,6 +1439,8 @@ class TunnelClientTlsTests(unittest.IsolatedAsyncioTestCase):
         http_trust_env_values = []
 
         class _EmptyWebSocket:
+            transport = mock.Mock()
+
             async def send(self, _message):
                 return None
 
@@ -1498,6 +1513,7 @@ class TunnelClientTlsTests(unittest.IsolatedAsyncioTestCase):
             await client._connect_loop("wss://tunnel.example.test/path")
 
         self.assertEqual(connection_count, 3)
+        _EmptyWebSocket.transport.abort.assert_called_once_with()
         create_context.assert_called_once_with(cafile=None)
         create_http_context.assert_called_once_with(verify=True, trust_env=False)
         self.assertEqual(http_client_count, 1)
