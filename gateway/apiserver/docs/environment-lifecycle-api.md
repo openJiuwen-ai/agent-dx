@@ -693,10 +693,16 @@ Adxlet checks the selected runtime on each start and restore. With
 sandboxd without touching the source. A failed preparation fails the operation.
 A legacy backend keeps Adxlet's leaf-only initialization.
 
-If several targets bind the exact same source, one creation request suffices
-regardless of target order. With delegation the first creator supplies the
-new leaf's attributes. sandboxd prepares the source once, then handles each
-target's runsc options independently. With no creator a missing source fails.
+For a delegated directory bind, a non-creating target may use the same source
+with trailing slashes. Adxlet sends the creator's spelling for both targets.
+It does not resolve symlinks, rewrite interior components or grant creation to
+the other target. A missing source with no creator still fails.
+
+sandboxd prepares each shared directory once, in the order of the first
+creation request for each source. To set attributes on a new parent, request
+the parent before its child. A non-creating target for the child may appear
+anywhere. Targets keep their order and independent runsc options. Existing
+directories retain their attributes on retries and restore.
 
 On an [enabled worker](../../../docs/deployment/standalone.md#hostpath),
 sandboxd verifies the exact backing mount and rejects symlinks, nested mounts

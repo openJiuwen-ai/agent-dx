@@ -14,13 +14,16 @@ enum Filesystem {
     Autofs,
 }
 
-pub(super) async fn normalize(request: &mut proto::StartRequest) -> Result<()> {
+pub(super) async fn normalize(
+    request: &mut proto::StartRequest,
+    delegated: HashSet<String>,
+) -> Result<()> {
     if request.runtime != "runsc" || !request.mounts.iter().any(marked) {
         return Ok(());
     }
     let mut mounts = request.mounts.clone();
     request.mounts = tokio::task::spawn_blocking(move || {
-        normalize_mounts(&mut mounts, filesystem)?;
+        normalize_mounts(&mut mounts, &delegated, filesystem)?;
         Ok::<_, Error>(mounts)
     })
     .await
@@ -34,18 +37,9 @@ fn marked(mount: &proto::Mount) -> bool {
 
 fn normalize_mounts(
     mounts: &mut [proto::Mount],
+    delegated: &HashSet<String>,
     mut observe: impl FnMut(&str) -> Result<Filesystem>,
 ) -> Result<()> {
-    // A bind may share a not-yet-created source with a different target.
-    // Let sandboxd observe the verified directory for all exact matches.
-    let delegated: HashSet<_> = mounts
-        .iter()
-        .filter(|mount| mount.create_if_missing && mount.r#type == "bind")
-        .filter_map(|mount| match &mount.source {
-            Some(proto::mount::Source::HostPath(path)) => Some(path.clone()),
-            _ => None,
-        })
-        .collect();
     for mount in mounts.iter_mut().filter(|mount| marked(mount)) {
         let source = match (&*mount.r#type, &mount.source) {
             ("bind", Some(proto::mount::Source::HostPath(path))) => path,
@@ -142,7 +136,7 @@ mod tests {
     fn explicit_semantics_survive_local_and_remote_effective_options() {
         for filesystem in [Filesystem::Other, Filesystem::Remote] {
             let mut mounts = [mount(&["rw", HANDLE_OPTION, HANDLE_OPTION, "nosuid"])];
-            normalize_mounts(&mut mounts, |_| Ok(filesystem)).unwrap();
+            normalize_mounts(&mut mounts, &HashSet::new(), |_| Ok(filesystem)).unwrap();
             // Model the pinned runsc's subsequent NFS/FUSE append.
             let mut effective = mounts[0].options.clone();
             if matches!(filesystem, Filesystem::Remote) {
@@ -163,11 +157,15 @@ mod tests {
     #[test]
     fn unresolved_autofs_and_observation_errors_are_not_treated_as_local() {
         let mut mounts = [mount(&["rw", HANDLE_OPTION])];
-        assert!(normalize_mounts(&mut mounts, |_| Ok(Filesystem::Autofs)).is_err());
-        assert!(normalize_mounts(&mut mounts, |_| Err(Error::Unavailable(
-            "statfs failed".into()
-        )))
-        .is_err());
+        assert!(
+            normalize_mounts(&mut mounts, &HashSet::new(), |_| Ok(Filesystem::Autofs)).is_err()
+        );
+        assert!(
+            normalize_mounts(&mut mounts, &HashSet::new(), |_| Err(Error::Unavailable(
+                "statfs failed".into()
+            )))
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -177,11 +175,11 @@ mod tests {
             mounts: vec![mount(&["rw"])],
             ..Default::default()
         };
-        normalize(&mut request).await.unwrap();
+        normalize(&mut request, HashSet::new()).await.unwrap();
         assert_eq!(request.mounts[0].options, ["rw"]);
         request.runtime = "runc".into();
         request.mounts[0].options.push(HANDLE_OPTION.into());
-        normalize(&mut request).await.unwrap();
+        normalize(&mut request, HashSet::new()).await.unwrap();
         assert_eq!(request.mounts[0].options, ["rw", HANDLE_OPTION]);
     }
 }

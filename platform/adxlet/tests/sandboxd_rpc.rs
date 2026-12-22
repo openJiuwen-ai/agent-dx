@@ -606,7 +606,7 @@ async fn host_path_creation_missing_runtime_cannot_trigger_local_fallback() {
     assert!(server.starts.lock().unwrap().is_empty());
 }
 
-async fn check_shared_host_path(delegate: bool) {
+async fn check_shared_host_path(delegate: bool, suffix: &str) {
     for consumer_first in [false, true] {
         let server = Server {
             host_path_creation: delegate,
@@ -619,6 +619,8 @@ async fn check_shared_host_path(delegate: bool) {
         let mut creator = local_directory(&path);
         creator.create_options = None;
         let mut consumer = creator.clone();
+        let other = format!("{}{suffix}", path.display());
+        consumer.source = adx_core::execution::StorageSource::Local(other.clone()).into();
         consumer.create_if_missing = false;
         consumer.target = "/other".into();
         consumer.options.push("disable_file_handle_sharing".into());
@@ -650,10 +652,12 @@ async fn check_shared_host_path(delegate: bool) {
                 .zip(&environment.execution.mounts)
             {
                 assert_eq!(sent.target, requested.target);
-                assert_eq!(
-                    sent.source,
-                    Some(mount::Source::HostPath(path.display().to_string()))
-                );
+                let expected = if !delegate && !requested.create_if_missing {
+                    other.clone()
+                } else {
+                    path.display().to_string()
+                };
+                assert_eq!(sent.source, Some(mount::Source::HostPath(expected)));
                 assert_eq!(
                     sent.create_if_missing,
                     delegate && requested.create_if_missing
@@ -672,13 +676,79 @@ async fn check_shared_host_path(delegate: bool) {
 
 #[tokio::test]
 async fn host_path_creation_delegates_shared_source_in_either_order() {
-    check_shared_host_path(true).await;
+    for suffix in ["", "/", "//"] {
+        check_shared_host_path(true, suffix).await;
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn host_path_creation_legacy_shared_source_in_either_order() {
-    check_shared_host_path(false).await;
+    for suffix in ["", "/", "//"] {
+        check_shared_host_path(false, suffix).await;
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_preserves_parent_before_child_on_start_and_restore() {
+    for reader_first in [false, true] {
+        let server = Server {
+            host_path_creation: true,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut parent = local_directory(&root.path().join("p"));
+        parent.target = "/parent".into();
+        parent.create_options.as_mut().unwrap().mode = "0700".into();
+        let mut child = local_directory(&root.path().join("p/c"));
+        child.target = "/writer".into();
+        child.create_options = None;
+        let mut reader = child.clone();
+        reader.target = "/reader".into();
+        reader.create_if_missing = false;
+        let mut environment = spec();
+        environment.execution.mounts = vec![parent, child, reader];
+        if reader_first {
+            environment.execution.mounts.rotate_right(1);
+        }
+
+        adapter.start(&environment, "create", 1, &[]).await.unwrap();
+        adapter.remove("create").await.unwrap();
+        server.release.add_permits(1);
+        adapter
+            .restore(&environment, "restore", 2, &[], root.path())
+            .await
+            .unwrap();
+        adapter.remove("restore").await.unwrap();
+        assert!(!root.path().join("p").exists());
+        let starts = server.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        for request in starts.iter() {
+            for (sent, requested) in request.mounts[..3]
+                .iter()
+                .zip(&environment.execution.mounts)
+            {
+                assert_eq!(sent.target, requested.target);
+                assert_eq!(sent.create_if_missing, requested.create_if_missing);
+                let source = if sent.target == "/parent" { "p" } else { "p/c" };
+                assert_eq!(
+                    sent.source,
+                    Some(mount::Source::HostPath(
+                        root.path().join(source).display().to_string()
+                    ))
+                );
+                assert_eq!(
+                    sent.create_options,
+                    (sent.target == "/parent").then_some(HostPathCreateOptions {
+                        uid: 10001,
+                        gid: 10002,
+                        mode: 0o700,
+                    })
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
