@@ -78,6 +78,7 @@ struct Platform {
     calls: Mutex<Vec<&'static str>>,
     pause_timeouts: Mutex<Vec<u64>>,
     created_env: Mutex<Vec<BTreeMap<String, String>>>,
+    created_ids: Mutex<Vec<String>>,
 }
 impl Platform {
     fn log(&self, call: &'static str) {
@@ -124,6 +125,7 @@ impl Environment for Platform {
         request: &CreateEnvironment,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
         self.log("create");
+        self.created_ids.lock().unwrap().push(request.id.clone());
         self.created_env
             .lock()
             .unwrap()
@@ -557,7 +559,8 @@ async fn waiting_activation_reports_not_ready_before_the_deadline() {
         .activate_binding(&activation(&scope("waiting"), None, true), deadline())
         .await
         .unwrap();
-    assert_eq!(ready.binding, binding);
+    assert_eq!(ready.binding.generation, binding.generation);
+    assert_eq!(ready.binding.current, binding.current);
     assert!(ready.ready);
     assert_eq!(fixture.platform.count("create"), 1);
 }
@@ -867,7 +870,10 @@ async fn an_activation_waiting_for_readiness_does_not_follow_a_switched_environm
 async fn an_activation_waiting_for_readiness_reports_a_terminal_environment() {
     for (phase, expected) in [
         (EnvironmentPhase::Failed, "Environment failed"),
-        (EnvironmentPhase::Deleted, "Environment was deleted"),
+        (
+            EnvironmentPhase::Deleted,
+            "Environment deletion is not yet confirmed",
+        ),
     ] {
         let fixture = fixture().await;
         *fixture.platform.created_phase.lock().unwrap() = Some(EnvironmentPhase::Creating);
@@ -911,7 +917,10 @@ async fn terminal_environments_are_reported_the_same_with_and_without_the_cache(
     // hit shares with a cache miss for an Environment Platform reports as deleted.
     for (phase, expected) in [
         (EnvironmentPhase::Failed, "Environment failed"),
-        (EnvironmentPhase::Deleted, "Environment was deleted"),
+        (
+            EnvironmentPhase::Deleted,
+            "Environment deletion is not yet confirmed",
+        ),
     ] {
         fixture.platform.set(&id, phase);
         for bypass_cache in [false, true] {
@@ -942,11 +951,17 @@ async fn terminal_environments_are_reported_the_same_with_and_without_the_cache(
         assert!(!status.ready);
     }
     assert_eq!(fixture.platform.count("resume"), 0);
-    // Without a Platform record, both paths create the Environment again.
+    // Confirmed absence replaces the Environment on both activation paths.
+    let mut current = binding;
     for bypass_cache in [false, true] {
-        fixture.platform.observations.lock().unwrap().remove(&id);
+        fixture
+            .platform
+            .observations
+            .lock()
+            .unwrap()
+            .remove(&current.current.environment_id);
         let before = fixture.platform.count("create");
-        let mut request = activation(&binding.scope, None, true);
+        let mut request = activation(&current.scope, None, true);
         request.bypass_cache = bypass_cache;
         let status = fixture
             .activator
@@ -955,102 +970,358 @@ async fn terminal_environments_are_reported_the_same_with_and_without_the_cache(
             .unwrap();
         assert_eq!(status.runtime_phase, Some(EnvironmentPhase::Running));
         assert!(status.ready);
-        assert_eq!(status.binding, binding);
+        assert_eq!(status.binding.generation, current.generation);
+        assert_ne!(
+            status.binding.current.environment_id,
+            current.current.environment_id
+        );
         assert_eq!(
             fixture.platform.count("create"),
             before + 1,
             "bypass_cache {bypass_cache}"
         );
+        current = status.binding;
     }
 }
 
-/// Platform answers a missing Environment with 404, which is also how the API Server answers
-/// for a deleted one. Through the HTTP adapter an explicit activation then creates the
-/// Environment again under the same identity, whether the Binding was read from the store or
-/// taken from the cache.
+async fn starting_replacement(fixture: &Fixture, name: &str) -> (AgentBinding, String) {
+    let original = activate(fixture, name).await;
+    fixture
+        .platform
+        .observations
+        .lock()
+        .unwrap()
+        .remove(&original.current.environment_id);
+    let prepared = fixture
+        .state
+        .prepare_paused_rebuild(&original)
+        .await
+        .unwrap();
+    let candidate = prepared.secondary.unwrap().environment.environment_id;
+    fixture.platform.set(&candidate, EnvironmentPhase::Creating);
+    (original, candidate)
+}
+
 #[tokio::test]
-async fn an_environment_platform_reports_as_missing_is_created_again_through_the_http_adapter() {
-    use adx_activator::transport::HttpEnvironment;
-    use axum::{
-        http::StatusCode,
-        routing::{get, post},
-        Json, Router,
-    };
-    use base64::Engine;
-    let creates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // The handlers count into copies, so the test can read the counters afterwards.
-    let creates_in_handler = creates.clone();
-    let reads_in_handler = reads.clone();
-    let router = Router::new()
-        .route(
-            "/api/instances",
-            get(move || {
-                let reads = reads_in_handler.clone();
-                async move {
-                    reads.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::NOT_FOUND
-                }
-            }),
-        )
-        .route(
-            "/api/environment/v1/environments",
-            post(move |Json(body): Json<serde_json::Value>| {
-                let creates = creates_in_handler.clone();
-                async move {
-                    creates.fetch_add(1, Ordering::SeqCst);
-                    let observation = serde_json::json!({
-                        "environmentId": format!("adx-{}", body["name"].as_str().unwrap()),
-                        "status": "running",
-                    });
-                    let data =
-                        base64::engine::general_purpose::STANDARD.encode(observation.to_string());
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({"code": 200, "data": data})),
-                    )
-                }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let environment = Arc::new(
-        HttpEnvironment::new(
-            &url,
-            Default::default(),
-            Duration::from_secs(5),
-            None,
-            true,
-            None,
-        )
-        .unwrap(),
+async fn rebuild_activation_honors_wait_ready_and_promotes_only_when_ready() {
+    let fixture = fixture().await;
+    let (original, candidate) = starting_replacement(&fixture, "rebuild-wait").await;
+    let reads = fixture.platform.count("get");
+    let budget = || adx_agent_core::unix_time_millis() + 1_000;
+    let immediate = fixture
+        .activator
+        .activate_binding(&activation(&original.scope, None, false), budget())
+        .await
+        .unwrap();
+    assert!(!immediate.ready);
+    assert_eq!(immediate.runtime_phase, Some(EnvironmentPhase::Creating));
+    assert_eq!(immediate.binding.current, original.current);
+    assert!(fixture.platform.count("get") - reads <= 2);
+
+    let reads = fixture.platform.count("get");
+    let waiting = activation(&original.scope, None, true);
+    assert!(matches!(
+        fixture.activator.activate_binding(&waiting, budget()).await,
+        Err(Error::NotReady(_))
+    ));
+    assert!(fixture.platform.count("get") - reads <= 3);
+    let saved = fixture
+        .state
+        .binding(&original.scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.current, original.current);
+    assert_eq!(
+        saved.secondary.unwrap().environment.environment_id,
+        candidate
     );
-    let state = AgentState::new(Arc::new(MemoryRepository::default()));
-    let activator = Activator::new(state, environment);
-    activator.publish(TENANT, &template()).await.unwrap();
-    let scope = scope("missing");
 
-    // A cache miss: the Binding and its Environment are created.
-    let first = activator
-        .activate_binding(&activation(&scope, None, false), deadline())
+    // Only the second Platform read sees Ready, so this exercises the waiting path.
+    let reads = fixture.platform.count("get");
+    *fixture.platform.creating_gets.lock().unwrap() = 0;
+    *fixture.platform.ready_after_gets.lock().unwrap() = Some(1);
+    let ready = fixture
+        .activator
+        .activate_binding(&waiting, deadline())
         .await
         .unwrap();
-    assert_eq!(first.runtime_phase, Some(EnvironmentPhase::Running));
-    assert_eq!(creates.load(Ordering::SeqCst), 1);
+    assert!(fixture.platform.count("get") - reads >= 2);
+    assert!(ready.ready);
+    assert_eq!(ready.binding.generation, original.generation);
+    assert_eq!(ready.binding.current.environment_id, candidate);
+    assert_eq!(fixture.platform.count("create"), 1);
+}
 
-    // A cache hit: Platform still has no record, so the Environment is created again.
-    let again = activator
-        .activate_binding(&activation(&scope, None, false), deadline())
+#[tokio::test]
+async fn rebuild_wait_rejects_a_deleted_binding_and_preserves_a_new_generation() {
+    let fixture = fixture().await;
+    let (original, candidate) = starting_replacement(&fixture, "rebuild-fence").await;
+    let state = fixture.state.clone();
+    let platform = fixture.platform.clone();
+    let scope = original.scope.clone();
+    let parameters = original.parameters.clone();
+    {
+        let mut hooks = fixture.platform.after_creating_get.lock().unwrap();
+        hooks.push_back(Box::new(|| Box::pin(async {})));
+        hooks.push_back(Box::new(move || {
+            Box::pin(async move {
+                let deleting = state.begin_delete(&scope).await.unwrap();
+                platform.observations.lock().unwrap().remove(&candidate);
+                state.finish_delete(&deleting).await.unwrap();
+                state
+                    .create_binding_for_version(scope, &parameters, false, "1", None)
+                    .await
+                    .unwrap();
+            })
+        }));
+    }
+    assert!(matches!(
+        fixture
+            .activator
+            .activate_binding(&activation(&original.scope, None, true), deadline())
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    let saved = fixture
+        .state
+        .binding(&original.scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(saved.generation, original.generation);
+    assert!(saved.secondary.is_none());
+    assert_eq!(fixture.platform.count("create"), 1);
+}
+
+#[tokio::test]
+async fn rebuild_wait_does_not_replace_a_candidate_that_fails_mid_request() {
+    let fixture = fixture().await;
+    let (original, candidate) = starting_replacement(&fixture, "rebuild-failed").await;
+    let platform = fixture.platform.clone();
+    fixture
+        .platform
+        .after_creating_get
+        .lock()
+        .unwrap()
+        .push_back(Box::new(move || {
+            Box::pin(async move {
+                platform.set(&candidate, EnvironmentPhase::Failed);
+            })
+        }));
+    let result = fixture
+        .activator
+        .activate_binding(
+            &activation(&original.scope, None, true),
+            adx_agent_core::unix_time_millis() + 1_000,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+    let saved = fixture
+        .state
+        .binding(&original.scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.current, original.current);
+    assert_eq!(
+        saved.secondary.unwrap().intent,
+        adx_agent_core::SecondaryIntent::Preparing
+    );
+    assert_eq!(fixture.platform.count("create"), 1);
+    assert_eq!(fixture.platform.count("delete"), 0);
+}
+
+async fn assert_rebuild_wait_replaces_missing_candidate(ready_when_observed: bool) {
+    let fixture = fixture().await;
+    let (original, candidate) = starting_replacement(&fixture, "rebuild-ready-missing").await;
+    let activator = Arc::new(fixture.activator);
+    let background = activator.clone();
+    let scope = original.scope.clone();
+    let platform = fixture.platform.clone();
+    let starting = platform.clone();
+    let running = candidate.clone();
+    let removed = candidate.clone();
+    {
+        let mut hooks = fixture.platform.after_get.lock().unwrap();
+        hooks.push_back(Box::new(move || {
+            Box::pin(async move {
+                let mut record = observation(TENANT, &running, EnvironmentPhase::Running);
+                record.ready = ready_when_observed;
+                starting
+                    .observations
+                    .lock()
+                    .unwrap()
+                    .insert(running, record);
+            })
+        }));
+        hooks.push_back(Box::new(move || {
+            Box::pin(async move {
+                assert_eq!(
+                    platform.stored(&removed).unwrap().phase,
+                    EnvironmentPhase::Running
+                );
+                platform.observations.lock().unwrap().remove(&removed);
+                // Run a background round before the waiting request receives
+                // the observation. It must wait for that read and its acknowledgement.
+                let mut reconcile = Box::pin(background.reconcile_binding(&scope, deadline()));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(reconcile.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            })
+        }));
+    }
+    let mut request = activation(&original.scope, None, true);
+    request.bypass_cache = true;
+    let result = activator.activate_binding(&request, deadline()).await;
+    let ids = fixture.platform.created_ids.lock().unwrap().clone();
+    assert!(
+        !ids.contains(&candidate),
+        "CREATE reused the confirmed candidate: {ids:?}"
+    );
+    let ready = result.unwrap();
+    assert!(ready.ready);
+    assert_eq!(ready.binding.generation, original.generation);
+    assert_eq!(ready.binding.parameters, original.parameters);
+    assert_eq!(ready.binding.current.version, original.current.version);
+    assert_eq!(
+        ids,
+        [
+            original.current.environment_id,
+            ready.binding.current.environment_id
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_wait_never_recreates_a_confirmed_missing_candidate() {
+    assert_rebuild_wait_replaces_missing_candidate(true).await;
+    assert_rebuild_wait_replaces_missing_candidate(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuild_creation_backoff_respects_explicit_activation_wait_mode() {
+    let fixture = fixture().await;
+    let (original, candidate) = starting_replacement(&fixture, "rebuild-deferred").await;
+    fixture.platform.set(&candidate, EnvironmentPhase::Failed);
+    assert!(!fixture
+        .activator
+        .reconcile_binding(&original.scope, deadline())
+        .await
+        .unwrap());
+    let before = fixture
+        .state
+        .binding(&original.scope)
+        .await
+        .unwrap()
+        .unwrap();
+    let successor = before
+        .secondary
+        .as_ref()
+        .unwrap()
+        .environment
+        .environment_id
+        .clone();
+    let calls = fixture.platform.calls();
+    let mut request = activation(&original.scope, None, false);
+    request.bypass_cache = true;
+    let budget = || adx_agent_core::unix_time_millis() + 1_000;
+    let start = tokio::time::Instant::now();
+    let pending = fixture
+        .activator
+        .activate_binding(&request, budget())
         .await
         .unwrap();
-    assert_eq!(again.runtime_phase, Some(EnvironmentPhase::Running));
-    assert_eq!(again.binding, first.binding);
-    assert_eq!(creates.load(Ordering::SeqCst), 2);
-    // Each create follows one read. The cache hit needed one more read to learn that Platform
-    // has no record, which shows that the second request took the cached path.
-    assert_eq!(reads.load(Ordering::SeqCst), 3);
-    task.abort();
+    assert_eq!(tokio::time::Instant::now(), start);
+    assert!(!pending.ready);
+    assert_eq!(pending.runtime_phase, None);
+    assert_eq!(pending.binding, before);
+
+    request.wait_ready = true;
+    assert!(matches!(
+        fixture.activator.activate_binding(&request, budget()).await,
+        Err(Error::NotReady(_))
+    ));
+    assert_eq!(fixture.platform.calls(), calls);
+    assert_eq!(
+        fixture.state.binding(&original.scope).await.unwrap(),
+        Some(before)
+    );
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let ready = fixture
+        .activator
+        .activate_binding(&request, deadline())
+        .await
+        .unwrap();
+    assert!(ready.ready);
+    assert_eq!(ready.binding.current.environment_id, successor);
+    assert_eq!(fixture.platform.count("create"), 2);
+}
+
+#[tokio::test]
+async fn rebuild_wait_preserves_an_unknown_create_outcome() {
+    let fixture = fixture().await;
+    let original = activate(&fixture, "rebuild-unknown").await;
+    fixture
+        .platform
+        .observations
+        .lock()
+        .unwrap()
+        .remove(&original.current.environment_id);
+    fixture
+        .platform
+        .after_create
+        .lock()
+        .unwrap()
+        .push_back(Box::new(|| Box::pin(std::future::pending())));
+    let result = fixture
+        .activator
+        .activate_binding(
+            &activation(&original.scope, None, true),
+            adx_agent_core::unix_time_millis() + 600,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::OutcomeUnknown(_))),
+        "{result:?}"
+    );
+    let saved = fixture
+        .state
+        .binding(&original.scope)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.current, original.current);
+    let secondary = saved.secondary.unwrap();
+    assert_eq!(secondary.intent, adx_agent_core::SecondaryIntent::Preparing);
+    let candidate = secondary.environment.environment_id;
+    assert_eq!(
+        fixture.platform.created_ids.lock().unwrap().as_slice(),
+        [original.current.environment_id.as_str(), candidate.as_str()]
+    );
+
+    // The lost CREATE reply did not confirm the allocation. A retry after an
+    // absent observation must use the same ID until the outcome is known.
+    fixture
+        .platform
+        .observations
+        .lock()
+        .unwrap()
+        .remove(&candidate);
+    let ready = fixture
+        .activator
+        .activate_binding(&activation(&original.scope, None, true), deadline())
+        .await
+        .unwrap();
+    assert_eq!(ready.binding.current.environment_id, candidate);
+    assert_eq!(
+        fixture.platform.created_ids.lock().unwrap().last(),
+        Some(&candidate)
+    );
+    assert_eq!(fixture.platform.count("create"), 3);
 }
 
 /// The request deadline has passed before the resume is submitted. Platform completes a resume
@@ -1673,8 +1944,17 @@ async fn unconfirmed_delete_preserves_deleting_binding_for_bounded_retry() {
     assert_eq!(fixture.platform.count("delete"), 1);
     // The caller retries the same AgentBinding with a sufficient request budget;
     // it must not create a new identity before the platform confirms deletion.
-    fixture.activator.delete_binding(&binding.scope).await.unwrap();
-    assert!(fixture.state.binding(&binding.scope).await.unwrap().is_none());
+    fixture
+        .activator
+        .delete_binding(&binding.scope)
+        .await
+        .unwrap();
+    assert!(fixture
+        .state
+        .binding(&binding.scope)
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(fixture.platform.count("delete"), 2);
 }
 

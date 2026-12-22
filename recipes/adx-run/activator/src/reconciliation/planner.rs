@@ -61,7 +61,10 @@ impl Planner {
         }
         self.owned = owned;
     }
-    pub fn target(&self, scope: &Scope) -> Option<&str> {
+    pub fn target<'a>(&'a self, scope: &'a Scope) -> Option<&'a str> {
+        if let TemplateRef::Version(version) = &scope.template_ref {
+            return Some(version);
+        }
         let (_, policy) = self.policy(&alias_of(scope)?)?;
         Some(policy.selection(&scope.binding_id).0)
     }
@@ -147,12 +150,16 @@ impl Planner {
             match change {
                 RuleChange::Id(binding_id) => {
                     if self.owned.contains(&(config.bucket(&binding_id) % SHARDS)) {
-                        pending.reschedule(Scope {
-                            tenant: config.tenant.clone(),
-                            template: config.template.clone(),
-                            template_ref: reference.clone(),
-                            binding_id,
-                        });
+                        let target = Some(next.selection(&binding_id).0.to_owned());
+                        pending.reschedule(
+                            Scope {
+                                tenant: config.tenant.clone(),
+                                template: config.template.clone(),
+                                template_ref: reference.clone(),
+                                binding_id,
+                            },
+                            target,
+                        );
                     }
                 }
                 RuleChange::Range(a, b) => {
@@ -275,7 +282,8 @@ impl Planner {
                         template_ref: TemplateRef::Alias(key.2.clone()),
                         binding_id: id,
                     };
-                    pending.reschedule(scope);
+                    let target = self.target(&scope).map(str::to_owned);
+                    pending.reschedule(scope, target);
                 }
                 if next != 0 {
                     cursor.offset = next;
@@ -307,16 +315,12 @@ impl Planner {
                         }
                     };
                     let scope = binding.scope;
-                    let desired = match alias_of(&scope) {
-                        Some(key) => {
-                            // Pin the first observed revision before evaluating this alias. Never advance it at EOF.
-                            self.load(state, &key, false, pending).await?;
-                            let Some((_, policy)) = self.policy(&key) else {
-                                continue;
-                            };
-                            policy.selection(&scope.binding_id).0
-                        }
-                        None => scope.template_ref.name(),
+                    if let Some(key) = alias_of(&scope) {
+                        // Pin the first observed revision before evaluating this alias. Never advance it at EOF.
+                        self.load(state, &key, false, pending).await?;
+                    }
+                    let Some(desired) = self.target(&scope) else {
+                        continue;
                     };
                     if binding.phase == BindingPhase::Active
                         && binding.secondary.is_none()
@@ -324,7 +328,8 @@ impl Planner {
                     {
                         continue;
                     }
-                    pending.reschedule(scope);
+                    let target = self.target(&scope).map(str::to_owned);
+                    pending.reschedule(scope, target);
                 }
             }
         }

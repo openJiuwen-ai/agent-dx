@@ -325,11 +325,7 @@ impl HttpEnvironment {
             ));
         }
         let (builder, _) = self.apply_auth(self.client.request(method, url), tenant, || {
-            if read {
-                EnvironmentError::NotFound
-            } else {
-                EnvironmentError::Unavailable("Platform tenant credential is not configured".into())
-            }
+            EnvironmentError::Unavailable("Platform tenant credential is not configured".into())
         })?;
         let mut request = builder.timeout(remaining);
         if !read {
@@ -362,9 +358,6 @@ impl HttpEnvironment {
             }
         })?;
         let status = response.status();
-        if read && status == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
         if response
             .content_length()
             .is_some_and(|n| n > limits::HTTP_JSON_BYTES as u64)
@@ -377,6 +370,24 @@ impl HttpEnvironment {
                 return Err(uncertain());
             }
             body.extend_from_slice(&chunk);
+        }
+        if (read || create) && status == StatusCode::NOT_FOUND {
+            let value: Value = serde_json::from_slice(&body).map_err(|_| uncertain())?;
+            let error = &value["error"];
+            // A proxy/router 404 does not prove the bound Environment is absent.
+            if value["code"] == 404
+                && error["code"] == "NOT_FOUND"
+                && error["retry"] == "never"
+                && error["outcome"] == "terminal"
+                && error["environmentId"] == id
+            {
+                return if read {
+                    Ok(None)
+                } else {
+                    Err(EnvironmentError::NotFound)
+                };
+            }
+            return Err(uncertain());
         }
         if !status.is_success() {
             if create && status == StatusCode::CONFLICT {
@@ -406,7 +417,6 @@ impl HttpEnvironment {
                     EnvironmentError::Conflict("Environment identity/specification conflict".into())
                 }
                 StatusCode::NOT_FOUND if delete => EnvironmentError::NotFound,
-                StatusCode::FORBIDDEN if read => EnvironmentError::NotFound,
                 StatusCode::FORBIDDEN => {
                     EnvironmentError::Unavailable("API Server permission denied".into())
                 }
