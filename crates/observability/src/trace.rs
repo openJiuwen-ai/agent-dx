@@ -58,11 +58,44 @@ pub fn correlation_id<'a>(
         .find(|value| !value.trim().is_empty())
 }
 
+/// OTel Rust 0.31 rejects version 00 traceparents whose flags carry bits
+/// beyond the W3C sampled bit (for example OTel Python's 0x03). Validate the
+/// W3C version 00 shape (four fields, 32/16/2 lowercase hex lengths) before
+/// normalizing flags to bit 0. Malformed version 00 headers are dropped so the
+/// lenient propagator cannot accept them; future versions are left unchanged.
+fn normalize_traceparent(value: &str) -> Option<String> {
+    let mut fields = value.split('-');
+    let version = fields.next()?;
+    if version != "00" {
+        return Some(value.to_owned());
+    }
+    let (Some(trace_id), Some(span_id), Some(flags), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return None;
+    };
+    if !lowercase_hex(trace_id, 32) || !lowercase_hex(span_id, 16) || !lowercase_hex(flags, 2) {
+        return None;
+    }
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    Some(format!("00-{trace_id}-{span_id}-{:02x}", flags & 0x01))
+}
+
+fn lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn extract_context(parent: Option<&str>, state: Option<&str>) -> Context {
     let mut headers = HashMap::new();
     // Only W3C trace fields; never copy baggage, credentials, URLs or request bodies.
-    if let Some(value) = parent.filter(|value| value.len() <= 512) {
-        headers.insert("traceparent".into(), value.into());
+    if let Some(value) = parent
+        .filter(|value| value.len() <= 512)
+        .and_then(normalize_traceparent)
+    {
+        headers.insert("traceparent".into(), value);
     }
     if let Some(value) = state.filter(|value| value.len() <= 512) {
         headers.insert("tracestate".into(), value.into());
@@ -678,7 +711,60 @@ pub fn http_route(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::resource_attributes;
+    use super::{normalize_traceparent, resource_attributes};
+
+    #[test]
+    fn traceparent_flags_are_normalized_to_the_sampled_bit() {
+        let trace = "11111111111111111111111111111111";
+        let span = "2222222222222222";
+        for flags in ["00", "01"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(normalize_traceparent(&value), Some(value));
+        }
+        for flags in ["03", "05", "07", "09", "ff"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(format!("00-{trace}-{span}-01"))
+            );
+        }
+        for flags in ["02", "06", "fe"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(format!("00-{trace}-{span}-00"))
+            );
+        }
+        for malformed in [
+            format!("00-{trace}-{span}"),
+            format!("00-{trace}-{span}-1"),
+            format!("00-{trace}-{span}-001"),
+            format!("00-{trace}-{span}-0z"),
+            format!("00-{trace}-{span}-01-extra"),
+            "00-1-2-03".to_owned(),
+            format!("00-{}-{span}-01", "0".repeat(31)),
+            format!("00-{}-{span}-01", "1".repeat(33)),
+            format!("00-{trace}-{}-01", "2".repeat(15)),
+            format!("00-{trace}-{}-01", "2".repeat(17)),
+            format!("00-{}-{span}-01", "A".repeat(32)),
+            format!("00-{trace}-{}-01", "B".repeat(16)),
+            format!("00-{trace}-{span}-0A"),
+        ] {
+            assert_eq!(
+                normalize_traceparent(&malformed),
+                None,
+                "{malformed} must be rejected"
+            );
+        }
+        assert_eq!(
+            normalize_traceparent("not-a-traceparent"),
+            Some("not-a-traceparent".to_owned())
+        );
+        for version in ["0", "01", "02", "ff"] {
+            let value = format!("{version}-{trace}-{span}-03");
+            assert_eq!(normalize_traceparent(&value), Some(value));
+        }
+    }
 
     #[test]
     fn resource_attributes_carry_service_instance_node_and_environment() {
