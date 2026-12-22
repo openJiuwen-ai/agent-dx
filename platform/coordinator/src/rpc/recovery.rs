@@ -293,7 +293,7 @@ impl CoordinatorRpc {
                 },
             )
             .await?;
-        let work = {
+        let work: Vec<_> = {
             let state = self.0.state.lock().await;
             state.healthy()?;
             if state.session.epoch() != coordinator_epoch
@@ -326,7 +326,7 @@ impl CoordinatorRpc {
                             .and_then(|intent| intent.run_timeout_seconds),
                     ))
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
         let results = stream::iter(work.into_iter().map(|(node, record, timeout)| {
             self.recover_record(
@@ -355,6 +355,9 @@ impl CoordinatorRpc {
     }
     /// Both planned and failure recovery restore the same committed checkpoint;
     /// a planned transfer additionally requires a published Running acknowledgement.
+    // The parameters mirror the node recovery directive: each is set
+    // differently by failure recovery and planned migration.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn recover_record(
         &self,
         node: StoredNode,

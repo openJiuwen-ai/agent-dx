@@ -752,6 +752,12 @@ fn existing_running_response(
         .spec
         .as_ref()
         .ok_or_else(|| Status::data_loss("environment record returned no spec"))?;
+    let requested_access = input.get("access").is_some_and(|value| !value.is_null());
+    if requested_access && confirmed_spec.access.is_none() {
+        return Err(Status::failed_precondition(
+            "environment runtime does not support inline access configuration",
+        ));
+    }
     if record.state == pb::EnvironmentState::Failed as i32 {
         if let Some(failure) = &record.failure {
             let failure: adx_core::RuntimeFailure =
@@ -799,6 +805,20 @@ fn existing_running_response(
         "creationGeneration": (record.creation_generation != 0).then_some(record.creation_generation),
         "newlyCreated": false,
     });
+    if let Some(access) = &confirmed_spec.access {
+        let config: adx_core::inline_access::EnvironmentAccessConfig = access
+            .clone()
+            .try_into()
+            .map_err(|_| Status::data_loss("environment access configuration is invalid"))?;
+        config
+            .validate()
+            .map_err(|_| Status::data_loss("environment access configuration is invalid"))?;
+        response["access"] = json!({
+            "revision": 1,
+            "appliedRevision": 1,
+            "state": "applied",
+        });
+    }
     if input.pointer("/tunnel/enabled").and_then(Value::as_bool) == Some(true) {
         let options = confirmed_spec
             .execution
@@ -1108,6 +1128,77 @@ mod tests {
                 .code(),
             Code::Unavailable
         );
+    }
+
+    #[test]
+    fn managed_access_reports_applied_state_without_header_values() {
+        let access = pb::EnvironmentAccessConfig {
+            inline_policy: Some(pb::InlinePolicy {
+                rules: vec![pb::EgressRule {
+                    r#match: Some(pb::EgressMatch {
+                        scheme: "http".into(),
+                        host: "reports.example.test".into(),
+                        port: Some(80),
+                        method: Some("POST".into()),
+                        path_exact: Some("/v1/reports".into()),
+                    }),
+                    set_request_headers: [("X-API-Key".to_string(), "super-secret".to_string())]
+                        .into_iter()
+                        .collect(),
+                }],
+            }),
+        };
+        let record = pb::EnvironmentRecord {
+            spec: Some(pb::EnvironmentSpec {
+                id: "tenant-worker".into(),
+                tenant_id: "tenant".into(),
+                access: Some(access),
+                ..Default::default()
+            }),
+            creation_request_id: "create-a".into(),
+            state: pb::EnvironmentState::Running as i32,
+            ..Default::default()
+        };
+        let input = json!({"access": {"inlinePolicy": {"rules": []}}});
+        let response = existing_running_response(&input, &record).unwrap();
+        assert_eq!(
+            response["access"],
+            json!({"revision": 1, "appliedRevision": 1, "state": "applied"})
+        );
+        assert!(!response.to_string().contains("super-secret"));
+
+        let managed_default_deny = pb::EnvironmentRecord {
+            spec: Some(pb::EnvironmentSpec {
+                id: "tenant-worker".into(),
+                tenant_id: "tenant".into(),
+                access: Some(pb::EnvironmentAccessConfig {
+                    inline_policy: None,
+                }),
+                ..Default::default()
+            }),
+            creation_request_id: "create-a".into(),
+            state: pb::EnvironmentState::Running as i32,
+            ..Default::default()
+        };
+        let response =
+            existing_running_response(&json!({"access": {}}), &managed_default_deny).unwrap();
+        assert_eq!(response["access"]["state"], "applied");
+
+        let unmanaged_record = pb::EnvironmentRecord {
+            spec: Some(pb::EnvironmentSpec {
+                id: "tenant-worker".into(),
+                tenant_id: "tenant".into(),
+                ..Default::default()
+            }),
+            creation_request_id: "create-a".into(),
+            state: pb::EnvironmentState::Running as i32,
+            ..Default::default()
+        };
+        let unmanaged = existing_running_response(&json!({}), &unmanaged_record).unwrap();
+        assert!(unmanaged.get("access").is_none());
+        let error =
+            existing_running_response(&json!({"access": {}}), &unmanaged_record).unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
     }
 
     #[test]

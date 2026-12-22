@@ -30,21 +30,88 @@ pub struct BatchWindow {
 
 // Keep each symbol name with its signature. These declarations mirror native/hixl.h.
 macro_rules! bridge_api {
-    ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
-        pub(super) struct Api {
+    (
+        $api:ident $(with $field:ident: $extension:ident)*;
+        $(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*
+    ) => {
+        pub(super) struct $api {
+            $(pub(super) $field: Option<$extension>,)*
             $(pub(super) $name: unsafe extern "C" fn($($arg: $ty),*) $(-> $ret)?,)*
         }
 
-        impl Api {
+        impl $api {
             fn resolve(library: &Library) -> Result<Self, libloading::Error> {
                 // SAFETY: the module is supplied by the deployment, and its
                 // ABI version was checked. The loader retains it for process life.
                 unsafe {
-                    Ok(Self { $($name: *library.get(stringify!($name).as_bytes())?,)* })
+                    Ok(Self {
+                        $($name: *library.get(stringify!($name).as_bytes())?,)*
+                        $($field: $extension::resolve(library).ok(),)*
+                    })
                 }
             }
         }
     };
+}
+
+// Mirrors afs_hixl_capabilities_t. Read as bounded byte arrays, not unbounded C strings.
+#[repr(C)]
+pub(super) struct Capabilities {
+    linux_kernel: [u8; 128],
+    hdk: [u8; 128],
+    cann_runtime: [u8; 128],
+    hixl: [u8; 128],
+    reserved: [u8; 128],
+    soc: [u8; 128],
+    auto_connect: u32,
+    client_server_comm: u32,
+    allocator: u32,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            linux_kernel: [0; 128],
+            hdk: [0; 128],
+            cann_runtime: [0; 128],
+            hixl: [0; 128],
+            reserved: [0; 128],
+            soc: [0; 128],
+            auto_connect: 0,
+            client_server_comm: 0,
+            allocator: 0,
+        }
+    }
+}
+
+impl From<&Capabilities> for super::HixlCapabilities {
+    fn from(raw: &Capabilities) -> Self {
+        fn text(field: &[u8]) -> Option<String> {
+            let end = field.iter().position(|byte| *byte == 0)?;
+            let value = std::str::from_utf8(&field[..end]).ok()?;
+            (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic()))
+                .then(|| value.to_owned())
+        }
+        let reported = |code| match code {
+            1 => Some(true),
+            2 => Some(false), // SDK reported zero, including unrecognized feature IDs.
+            _ => None,
+        };
+        Self {
+            linux_kernel: text(&raw.linux_kernel),
+            hdk: text(&raw.hdk),
+            cann_runtime: text(&raw.cann_runtime),
+            hixl: text(&raw.hixl),
+            soc: text(&raw.soc),
+            auto_connect: reported(raw.auto_connect),
+            client_server_comm: reported(raw.client_server_comm),
+            allocator: match raw.allocator {
+                1 => Some("adxl"),
+                2 => Some("acl_vmm"),
+                _ => None,
+            },
+        }
+    }
 }
 
 #[repr(C)]
@@ -71,8 +138,10 @@ impl From<super::FabricMemOptions> for FabricOptions {
     }
 }
 
-bridge_api! {
-    fn afs_hixl_start(
+// Optional ABI 1 allocator for FUSE-compatible receive pages. Never infer this
+// capability from a transport name or pass ACL driver mappings to FUSE.
+bridge_api! { ReplyReceiveApi;
+    fn afs_hixl_start_reply_receives_v1(
         device_id: i32,
         engine_id: *const c_char,
         device_listen_port: u32,
@@ -84,6 +153,28 @@ bridge_api! {
         buffer_pool_size_mib: usize,
         fabric_options: *const FabricOptions,
         link_priority: u32,
+        out_capabilities: *mut Capabilities,
+        out_hccs_domain_id: *mut u64,
+        out: *mut *mut c_void,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+}
+
+bridge_api! { Api with async_read: AsyncReadApi with reply_receives: ReplyReceiveApi;
+    fn afs_hixl_start_v1(
+        device_id: i32,
+        engine_id: *const c_char,
+        device_listen_port: u32,
+        window_bytes: usize,
+        receive_slots: usize,
+        export_slots: usize,
+        transport: u32,
+        buffer_pool_count: usize,
+        buffer_pool_size_mib: usize,
+        fabric_options: *const FabricOptions,
+        link_priority: u32,
+        out_capabilities: *mut Capabilities,
         out_hccs_domain_id: *mut u64,
         out: *mut *mut c_void,
         error: *mut c_char,
@@ -153,6 +244,46 @@ bridge_api! {
     fn afs_hixl_shutdown(runtime: *mut c_void, error: *mut c_char, error_len: usize)
     -> u32;
     fn afs_hixl_destroy(runtime: *mut c_void);
+}
+
+// ABI 1 requires neither symbol. An incomplete pair cannot safely submit a request.
+bridge_api! { AsyncReadApi;
+    fn afs_hixl_submit_read(
+        runtime: *mut c_void,
+        peer: *const c_char,
+        windows: *const BatchWindow,
+        count: usize,
+        timeout_ms: u32,
+        request_id: *mut u64,
+        dispatch_started: *mut u32,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+    fn afs_hixl_poll_read(
+        runtime: *mut c_void,
+        request_id: u64,
+        addresses: *mut u64,
+        count: usize,
+        complete: *mut u32,
+        sdk_transfer_ns: *mut u64,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+}
+
+impl Api {
+    pub(super) fn supports_async_read(&self) -> bool {
+        self.async_read.is_some()
+    }
+
+    pub(super) fn async_read(&self) -> Result<&AsyncReadApi, NativeCallError> {
+        self.async_read.as_ref().ok_or_else(|| {
+            load_error(
+                "async READ requires both afs_hixl_submit_read and afs_hixl_poll_read",
+                false,
+            )
+        })
+    }
 }
 
 struct LoadedModule {
@@ -257,6 +388,33 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    fn probe_distinguishes_a_zero_report_from_a_failed_query() {
+        let mut raw = Capabilities::default();
+        assert_eq!(
+            super::super::HixlCapabilities::from(&raw),
+            Default::default()
+        );
+        raw.hixl[..5].copy_from_slice(b"9.2.0");
+        raw.soc.fill(b'x'); // No terminator: never read past the field.
+        raw.hdk[..4].copy_from_slice(b"25\n5");
+        raw.auto_connect = 1;
+        raw.client_server_comm = 2;
+        raw.allocator = 2;
+        let snapshot = super::super::HixlCapabilities::from(&raw);
+        assert_eq!(snapshot.hixl.as_deref(), Some("9.2.0"));
+        assert_eq!(snapshot.hdk, None);
+        assert_eq!(snapshot.soc, None);
+        assert_eq!(snapshot.auto_connect, Some(true));
+        assert_eq!(snapshot.client_server_comm, Some(false));
+        assert_eq!(snapshot.allocator, Some("acl_vmm"));
+        raw.allocator = 1;
+        assert_eq!(
+            super::super::HixlCapabilities::from(&raw).allocator,
+            Some("adxl")
+        );
+    }
+
+    #[test]
     fn fabric_wire_options_preserve_explicit_zero_and_omit_unset_fields() {
         let options = FabricOptions::from(super::super::FabricMemOptions {
             unfold: Some(super::super::FabricMemUnfold::Host),
@@ -268,6 +426,40 @@ mod tests {
         assert_eq!(options.task_streams, u32::MAX);
         assert_eq!(options.max_capacity_tb, u32::MAX);
         assert_eq!(options.max_transfer_count_per_batch, u32::MAX);
+    }
+
+    #[test]
+    fn async_read_requires_both_symbols_without_changing_abi_one() {
+        let temp = tempfile::tempdir().unwrap();
+        // Only the version probe is called; the remaining stubs test symbol resolution.
+        let base = concat!(
+            "unsigned afs_hixl_module_abi_version(void) { return 1; }\n",
+            "void afs_hixl_start_v1(void) {} void afs_hixl_connect(void) {}\n",
+            "void afs_hixl_disconnect(void) {} void afs_hixl_reserve_export(void) {}\n",
+            "void afs_hixl_release_export(void) {} void afs_hixl_read_sync_batch(void) {}\n",
+            "void afs_hixl_write_batch(void) {} void afs_hixl_release_receives(void) {}\n",
+            "void afs_hixl_shutdown(void) {} void afs_hixl_destroy(void) {}\n",
+        );
+        for (submit, poll) in [(false, false), (true, false), (false, true), (true, true)] {
+            let module = temp.path().join(format!("read-{submit}-{poll}.so"));
+            let mut source = base.to_owned();
+            if submit {
+                source.push_str("void afs_hixl_submit_read(void) {}\n");
+            }
+            if poll {
+                source.push_str("void afs_hixl_poll_read(void) {}\n");
+            }
+            compile(&module, &source, &[]);
+            let loaded = load(module).unwrap_or_else(|error| panic!("{}", error.message));
+            let api = loaded.api.as_ref().unwrap();
+            assert_eq!(api.supports_async_read(), submit && poll);
+            assert!(api.reply_receives.is_none());
+            if !(submit && poll) {
+                let error = api.async_read().err().unwrap();
+                assert!(!error.accepted);
+                assert!(error.message.contains("async READ"));
+            }
+        }
     }
 
     #[test]
@@ -311,6 +503,21 @@ mod tests {
                 .message
                 .contains("ABI version 0 is incompatible with required version 1")
         );
+
+        // A matching number alone cannot validate the startup function's signature.
+        let stale = temp.path().join("stale-start.so");
+        compile(
+            &stale,
+            concat!(
+                "unsigned afs_hixl_module_abi_version(void) { return 1; }",
+                "unsigned afs_hixl_start(void) { return 0; }",
+            ),
+            &[],
+        );
+        let stale = load(stale).unwrap_or_else(|error| panic!("{}", error.message));
+        let error = stale.api.err().unwrap();
+        assert_eq!(error.status, None);
+        assert!(error.message.contains("afs_hixl_start_v1"));
 
         let library = temp.path().join("libafs_test_hixl_dependency.so");
         compile(&library, "unsigned dependency(void) { return 1; }", &[]);

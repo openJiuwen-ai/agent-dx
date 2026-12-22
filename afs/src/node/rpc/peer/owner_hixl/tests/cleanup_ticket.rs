@@ -38,6 +38,41 @@ fn releases(fixture: &Fixture) -> Vec<OwnerReleaseHixlReadRequest> {
 }
 
 #[tokio::test]
+async fn parked_read_is_carried_across_opens_with_eight_admissions() {
+    let mut settings = policy(DataMode::Hixl);
+    settings.sessions_per_home = 8;
+    settings.snapshot_reads = false;
+    let fixture = fixture_parking(
+        settings,
+        true,
+        MemorySource::new(content(), SLOT),
+        SLOT,
+        SLOT,
+        Duration::from_secs(10),
+    )
+    .await;
+    record_releases(&fixture);
+    for i in 0..12 {
+        let file = fixture
+            .with_client(|client| open(&client, libc::O_RDONLY))
+            .await;
+        let Fetched::Window(window) = fetch(&fixture, &file, i * 10).await.unwrap() else {
+            panic!("expected a native read");
+        };
+        let start = (i * 10) as usize;
+        assert_eq!(window.bytes.to_vec(), &content()[start..start + SLOT]);
+        assert_eq!(fixture.exports.active(), 1);
+        fixture
+            .with_client(move |client| client.release(&grant(), file).unwrap())
+            .await;
+    }
+    assert_eq!(fixture.native_read_batches(), 12);
+    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 11);
+    assert!(releases(&fixture).is_empty());
+    assert_eq!(fixture.negotiations(), 1);
+}
+
+#[tokio::test]
 async fn cleanup_preserves_both_the_prior_read_and_the_failed_prepare() {
     let fixture = parking_fixture(Duration::from_secs(3)).await;
     record_releases(&fixture);
@@ -126,7 +161,7 @@ async fn shared_cleanup_recovers_after_prepare_and_release_reply_loss() {
         else {
             panic!("expected a recovered HIXL window with reaped={reaped}");
         };
-        assert_eq!(window.bytes.as_ref(), &content()[SLOT..2 * SLOT]);
+        assert_eq!(window.bytes.to_vec(), &content()[SLOT..2 * SLOT]);
         assert_eq!(releases(&fixture).get(RELEASE_ATTEMPTS), Some(&initial[0]));
         assert_eq!(fixture.native.reads_started.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.home_quarantines(), 0);
@@ -150,15 +185,22 @@ async fn changing_home_generation_drains_both_windows_before_closing_the_shared_
     let file = fixture
         .with_client(|client| open(&client, libc::O_RDONLY))
         .await;
+    let pool = fixture.reader.home_pool("node-a").unwrap();
     for offset in [0, SLOT] {
+        // Occupy the first slot on the second admission to model overlapping
+        // reads. Otherwise its parked ticket can ride on the next Prepare.
+        let _busy = if offset == 0 {
+            None
+        } else {
+            Some(pool.slots[0].lock().await)
+        };
         let Fetched::Window(window) = fetch(&fixture, &file, offset as u64).await.unwrap() else {
             panic!("expected a parked HIXL window at {offset}");
         };
-        assert_eq!(window.bytes.as_ref(), &content()[offset..offset + SLOT]);
+        assert_eq!(window.bytes.to_vec(), &content()[offset..offset + SLOT]);
     }
     assert_eq!(fixture.exports.active(), 2);
     assert_eq!(fixture.negotiations(), 1);
-    let pool = fixture.reader.home_pool("node-a").unwrap();
     let mut tickets = Vec::new();
     for slot in &pool.slots {
         let slot = slot.lock().await;

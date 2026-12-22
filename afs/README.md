@@ -89,28 +89,31 @@ python3 build/ci/run.py afs
 
 SHM 的 memfd、sealing 与原子 CLOEXEC FD 传递实现及对应运行测试只在 Linux 编译。macOS 上返回 `ShmError::Unsupported`，仅检查该不支持契约；这不代表 AFS/FUSE 在 macOS 可运行。
 
-HIXL 为 OwnerFs 提供可选的远端缓冲读。不可变数据可单独启用预读窗口和小文件目录批量。
+HIXL 为 OwnerFs 提供可选的远端缓冲读写。只读快照按窗口渐进顺序读取。共享槽双窗口模式可在首窗返回前预取第二窗。首读和缓存命中都可向 FUSE 返回已校验窗口的共享切片，跨窗口回复按需拼接。
+
+开启 `ownerfs_snapshot_reads` 后，非 FabricMem 模式下若每条 lane 的接收槽能容纳至少两个完整读组（默认 32 MiB 一组，至少 16 槽），Reader 自动共享接收槽。Reader 原地校验并共享单槽切片，跨槽回复按需拼接，保留额度不足时回退到复制。
+
 `cargo build --locked -p afs --bins --features hixl` 在普通 Linux 构建环境中编译支持加载 HIXL 的进程。
-构建原生模块时，按传输模式选择 HIXL/ACL SDK：FabricMem 需要 CANN ≥ 9.0.0；RoCE 直传（`roce:device`）需要 CANN ≥ 9.1.0。在对应的 SDK 环境运行
+所有 HIXL 模式均要求 CANN Runtime 和 HIXL 各自 ≥ 9.2.0，Linux 和 HDK [按模式配套](../docs/deployment/afs.md#hixl-版本与配套要求)。构建原生模块须使用匹配的 9.2.0 及以上版本 SDK 头文件。运行
 `make afs-hixl-module ADX_CANN_PATH=/opt/ascend/cann AFS_HIXL_MODULE=/absolute/path/libafs_hixl.so`
 可单独构建模块。也可用
 `make afs-build ADX_WITH_AFS=1 AFS_WITH_HIXL=1 ADX_CANN_PATH=/opt/ascend/cann`
 一起构建进程和模块。部署 HIXL 时，模块放在 `afs-node` 同目录，或用进程环境变量
-`AFS_HIXL_MODULE` 指定 `libafs_hixl.so` 的绝对路径。启用 Fabric 时，运行时从该主模块的同目录加载 `libafs_hixl_fabric.so`。CANN、HDK（≥ 25.5.0）与设备型号需使用配套组合。
+`AFS_HIXL_MODULE` 指定 `libafs_hixl.so` 的绝对路径。启用 Fabric 时，运行时从该主模块的同目录加载 `libafs_hixl_fabric.so`。请成套更新 Node 和原生模块（ABI v1）。启动后从 `/health` 的 `checks.hixl.lanes[].capabilities` 核对版本和实际分配器，回退原因见[启动探测与诊断](../docs/deployment/afs.md#hixl-启动探测与诊断)。
 `data_mode = "grpc" | "rdma" | "hixl" | "auto"` 选择节点间正文通道，控制面走 gRPC，默认使用 `"grpc"`。
-`"hixl"` 用于 OwnerFs-only Node，要求至少配置一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS、`cluster_nodes` 和显式配置 `[hixl].trusted_peers`，名单中的节点 ID 必须由 `cluster_nodes` 中的 IP 推导。默认按需读取，每次由 Home 校验授权。`"auto"` 仅在设备列表非空时为符合条件的 OwnerFs 缓冲读优先选择 HIXL；设备列表为空时不启用 HIXL。只有这两种配置选中 HIXL 时才加载模块。`"grpc"` 启动无需模块或 CANN 运行库。
-仅为不可变数据且授权在打开期间保持稳定的部署启用 `ownerfs_snapshot_reads`。HIXL 缓冲写需要两端开启 `ownerfs_buffered_writes`，默认关闭。
-Auto 写的 `[hixl].ownerfs_min_write_bytes` 按本次请求的正文长度判断，在申请或复用写槽前选通道。
-默认 `524288` 字节（512 KiB），有效范围 `0..=1048576`；达到阈值才尝试 HIXL，低于阈值沿用普通 RDMA/gRPC 策略。
-`0` 对所有非空缓冲写尝试 HIXL；显式 `data_mode = "hixl"` 不受此写阈值限制。
+`"hixl"` 用于 OwnerFs-only Node，要求至少配置一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS、`cluster_nodes` 和显式配置 `[hixl].trusted_peers`，名单中的节点 ID 必须由 `cluster_nodes` 中的 IP 推导。默认按需读取，每次由 Home 校验授权。`"auto"` 仅在设备列表非空时为符合条件的 OwnerFs 远端缓冲读写优先选择 HIXL；设备列表为空时不启用 HIXL。只有这两种配置选中 HIXL 时才加载模块。`"grpc"` 启动无需模块或 CANN 运行库。
+HIXL 选路不设文件大小或请求长度门槛。`auto` 仅在明确不支持且能安全回退时再选 RDMA、gRPC；显式 `hixl` 不回退。双方默认提供缓冲写能力，仍须协商并校验授权。写失败或提交结果未知时，不换通道重写。
+`ownerfs_snapshot_reads` 默认关闭，仅适用于数据不可变且打开期间授权稳定的部署。关闭时不跨请求缓存读数据。显式 `hixl` 或 `auto` 选中 HIXL 时，开启快照读的只读文件若不超过 4096 字节，可复用 OPEN 回复内联的正文；未命中时走单文件 HIXL。非快照、可写、截断、`O_DIRECT` 和 `O_PATH` 打开不使用该特例。只有大于 4 KiB 且能放入协商单槽（本地上限 4 MiB）的只读快照文件才参与目录批读。首次最多读取 16 个文件，后续按实际命中情况扩批；多次跳读时暂停预取，未命中的文件按已打开句柄读取。普通 gRPC 的 OPEN 预取规则不变。读预算能容纳两个完整读组时，每个打开最多两组在途；只能容纳一组时，最多一组。
 写端推送至 Home 槽位后提交原文件句柄，Home 返回实际写入长度。
-OwnerFs 的 HIXL 传输在设备工作线程调用 `TransferSync`，每批 READ 或 WRITE 提交一次。RoCE 直传注册 Host 缓冲区，启用 `buffer_pool` 时使用中转池；应用写仍以 Home 返回的实际写入长度为准。
+OwnerFs 的 HIXL 传输默认在设备工作线程调用 `TransferSync`。直传可通过 `[hixl].reader_async_depth` 显式启用 `TransferAsync` READ；WRITE 仍同步。应用写以 Home 返回的实际写入长度为准。
+
+RoCE 和 HCCS 中转池仅支持同步传输。无论是否开启共享，所有中转接收槽和导出槽均使用普通页，不向 HIXL 注册。RoCE 和 UB CTP 直传的共享接收槽使用普通页，其余槽使用 ACL Host，均向 HIXL 注册。上述普通页按 2 MiB 虚拟地址对齐，无需配置大页。UB CTP 分别在接收池和导出池内合并注册，每组最多八槽，单槽容量、使用状态和内存预算不变。
 DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 `[hixl].transport` 选择 `"roce"`（默认）、`"hccs"` 或 `"ub-ctp"`；`buffer_pool` 默认 `false`。RoCE 可直传或启用中转池；同一 super-pod 内受支持的 A3 设备可使用 HCCS Buffer Pool 中转或 HCCS FabricMem 直传。A5 使用 UB CTP 直传时，所有设备须位于同一超节点，两端均须显式设置 `data_mode = "hixl"`，并关闭中转池和 FabricMem。两端的链路、内存模式、池开关和启用时的池参数须一致；切换前排空并停止双方 Node，更新配置后再重启。RoCE 启用中转池时，两个 Node 进程都要显式设置 `HCCL_INTRA_ROCE_ENABLE=1`、`HCCL_INTRA_PCIE_ENABLE=0` 和 `HCCL_INTER_HCCS_DISABLE=TRUE`。
-每张卡对每个 Home 复用一条控制会话。开启 `ownerfs_buffered_writes` 时，读和缓冲写共用该会话，各自持有独立票据。`[hixl].ownerfs_sessions_per_home` 限制本节点到同一 Home 跨所有 lane 的在途读写窗口总数，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。后台每个 Home 最多并发预热两条 lane；前台能复用已就绪的 lane，不必等待整组建链。本地命中预热缓存不会延长 Home 会话的有效期。
+每张卡对每个 Home 复用一条控制会话。Reader 的空闲会话复用期限为 20 秒。读和缓冲写共用该会话，各自持有独立票据。`[hixl].ownerfs_sessions_per_home` 限制本节点到同一 Home 跨所有 lane 的在途读写窗口总数，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。后台每个 Home 最多并发预热两条 lane；前台能复用已就绪的 lane，不必等待整组建链。本地命中预热缓存不会延长 Home 会话的有效期。
 每条 lane 的导出槽数仍为 `export_slots_per_session × ownerfs_sessions_per_home`（默认 `32 × 8 = 256`），接收槽独立配置。一个 32 MiB 满读组使用八个 4 MiB 槽，窗口预算不等于实际可并发的满读组数。
 每张卡都使用一个 `[[hixl.devices]]` 条目，最多 16 项，每项只需填写 `device_id`。引擎端口默认为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`，超出端口范围时拒绝配置。引擎 IP 可用 `[hixl].engine_ip` 指定；省略时使用 `advertise_endpoint` 中的字面 IP，仅在未配置 `advertise_endpoint` 时使用 `grpc_listen` 的 IP。启用 HIXL 时，通配监听地址不能作为引擎 IP；关闭时无需为未使用的卡配置可达 IP。每项可用 `engine_id` 覆盖完整引擎地址。Fabric 和 UB CTP 仅使用引擎地址，不支持独立的 SDK 监听端口。其他模式下单卡与多卡使用同一规则：SDK 监听端口默认在引擎端口上加 `10000`，若结果超过 `65535` 则改为减 `10000`；也可逐卡设置 `device_listen_port`。端口冲突会被拒绝。共用参数放在 `[hixl]` 下、首个设备条目之前。
-各 HIXL 模式共用默认容量：每条 lane 使用 4 MiB 窗口、256 个接收槽和 `32 × 8` 个导出槽，合计 2 GiB；启用中转池时另计默认 64 MiB HBM/lane。节点启动前检查全部 lane 的 Host 窗口总量，默认上限为 16 GiB。每条 lane 分配普通 Host 接收槽和导出槽时，优先选择 NPU 的 PCI NUMA 节点。无法确定 PCI 节点时，才用 `sched_getaffinity` 读取实际分配槽的 owner 线程允许使用的 CPU；只有非空掩码中的每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。没有可信节点、已有非默认内存策略或无法设置优先策略时，沿用原策略。
+所有 HIXL 模式的本地接收槽和导出槽均固定为每槽 4 MiB。每条 lane 默认使用 256 个接收槽和 `32 × 8` 个导出槽，合计 2 GiB；启用中转池时另计默认 64 MiB HBM/lane。节点启动前检查全部 lane 的 Host 窗口总量，默认上限为 16 GiB。仅 A3 FabricMem 将每条 lane 的接收池和导出池容量分别向上取整到 1 GiB 的整数倍，按取整后的大小分配、注册并计入 Host 预算，填充空间不增加可用槽数。每条 lane 分配普通 Host 接收槽和导出槽时，优先选择 NPU 的 PCI NUMA 节点。无法确定 PCI 节点时，才用 `sched_getaffinity` 读取实际分配槽的 owner 线程允许使用的 CPU；只有非空掩码中的每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。没有可信节点、已有非默认内存策略或无法设置优先策略时，沿用原策略。
 
 `AFS_HIXL_NUMA` 启动日志报告 `source=pci|worker_cpu|unknown` 和 `policy=preferred|inherited`。节点偏好不保证物理页落点，不需要新增 TOML 配置，也不会自动绑核。
 
@@ -120,7 +123,7 @@ DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 
 ### HCCS FabricMem 直传
 
-两端设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true` 才启用 Fabric。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，AFS 在分配和注册两块 ADXL slab 期间，临时将 lane 的 owner 线程限制在本卡 PCI NUMA 节点与该线程原允许 CPU 的交集，随后恢复；无法确定或设置时沿用原亲和。此举不指定物理页节点，页落点和页型仍由 SDK 管理。软件最低条件为 CANN 9.0.0、HDK 25.5。HDK 25.5.x 必须使用 ADXL；HDK 26.0 起支持直接 ACL VMM 分配和外部注册。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
+两端设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true` 才启用 Fabric。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，AFS 在分配和注册两块 ADXL slab 期间，临时将 lane 的 owner 线程限制在本卡 PCI NUMA 节点与该线程原允许 CPU 的交集，随后恢复；无法确定或设置时沿用原亲和。此举不指定物理页节点，页落点和页型仍由 SDK 管理。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
 
 ## 当前能力边界
 

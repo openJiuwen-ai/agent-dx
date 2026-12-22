@@ -988,6 +988,13 @@ python build/e2e/sdk_smoke.py --endpoint 127.0.0.1:8443 \
   --image registry.example/adx-execd@sha256:DIGEST --output out/e2e/sdk
 ```
 
+For deployments intended to offer inline Access, add `--require-access`. Before
+creating the first instance, the script requires one accepting node with
+`ADX_INLINE_ACCESS` covering `--runtime` (e.g. `v1:runc,runsc`, or legacy `v1` for runsc only) and records `access_node` and `access.ready` in
+`sdk-result.json`. Without the flag no Access lookup is performed. For a
+standalone readiness check or actual HTTP assertions, see the
+[Access P0 procedure](../../docs/testing/relay-process-modes.md#access-p0).
+Readiness is not proof that a specific HTTP request took the proxy path.
 Running this script alone does not establish the full acceptance result.
 
 The formal three-machine inventory and completed-result contract is documented
@@ -1059,3 +1066,13 @@ On the corresponding old custom root use `erofs` to verify the sticky tmp
 directory and EROFS on chown. Run these probes as root only on disposable test
 instances. The probe expects runsc to expose a bind as 9p in mountinfo.
 This case does not run Terminal-Bench or qualify physical cross-node recovery.
+
+## Selective egress fixture
+
+Set `ADX_E2E_EGRESS=1` for `configure.py` on Linux workers with runsc and a
+sandboxd build supporting selective delivery. Set `ADX_E2E_RUNSC_NODE=node2`
+to restrict this setup to node2. The fixture enables bpfnat and the network ACL,
+and uses port 19004 for both sandboxd and Relay. With
+`ADX_E2E_RELAY_MODE=standalone`, only Relay receives the listener settings.
+The default backend pin does not support this fixture. See
+[Relay deployment requirements](../../docs/testing/relay-process-modes.md).

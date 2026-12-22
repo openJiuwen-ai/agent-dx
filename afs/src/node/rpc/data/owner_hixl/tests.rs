@@ -657,6 +657,29 @@ fn prepare_rejects_stale_handles_and_foreign_peers_before_reading() {
 }
 
 #[test]
+fn multi_slot_fallback_reauthorizes_before_reservation_and_replay() {
+    let (service, exports, source) = fixture(SLOT * 2, 4);
+    let session_id = session(&service);
+    let prepare = || prepare_window(&service, session_id, "fallback", 0, (SLOT * 2) as u64);
+    source.deny_reads.store(true, Ordering::SeqCst);
+    assert!(prepare().is_err());
+    assert_eq!(exports.exports.load(Ordering::SeqCst), 0);
+    source.deny_reads.store(false, Ordering::SeqCst);
+    let reply = prepare().unwrap();
+    assert_eq!(reply.slots.len(), 2);
+    source.deny_reads.store(true, Ordering::SeqCst);
+    assert!(prepare().is_err());
+    assert_eq!(exports.exports.load(Ordering::SeqCst), 2);
+    service
+        .release_blocking(
+            "node-b",
+            release_request(&reply, HixlReleaseOutcome::Completed),
+        )
+        .unwrap();
+    assert_eq!(exports.active(), 0);
+}
+
+#[test]
 fn identical_replay_reuses_admitted_slots_and_different_replay_is_rejected() {
     let (service, exports, source) = fixture(SLOT * 2, 4);
     let session_id = session(&service);
@@ -720,20 +743,20 @@ fn completed_release_frees_slots_and_duplicates_hit_the_tombstone() {
 }
 
 #[tokio::test]
-async fn read_only_home_does_not_admit_hixl_writes() {
+async fn home_advertises_buffered_writes_but_still_checks_peer_and_ticket() {
     let (home, exports, _) = fixture(SLOT, 2);
-    let home = home.with_policy(&["node-b".to_owned()], false);
+    let home = home.with_trusted_peers(&["node-b".to_owned()]);
     assert!(home.check_peer("node-b").is_ok());
     assert!(home.check_peer("other-node").is_err());
     let session = home
         .negotiate_blocking("node-b", negotiate_request("root-a"))
         .unwrap();
-    assert!(!session.buffered_write_supported);
+    assert!(session.buffered_write_supported);
     let reply = home
         .prepare_write("node-b".to_owned(), Default::default())
         .await
         .unwrap_err();
-    assert_eq!(reply.code(), tonic::Code::Unimplemented);
+    assert_eq!(reply.code(), tonic::Code::InvalidArgument);
     assert_eq!(exports.active(), 0);
 }
 
@@ -1410,6 +1433,7 @@ fn batch_request(
         lane_id: 0,
         slot_bytes: SLOT as u64,
         max_bytes: (SLOT * max_slots) as u64,
+        max_files: crate::node::rpc::hixl::MAX_OWNER_HIXL_BATCH_FILES,
         min_file_bytes: 500,
         max_file_bytes: SLOT as u64,
         prior_release: None,
@@ -1476,6 +1500,31 @@ fn batch_files(
             )
         })
         .collect()
+}
+
+#[test]
+fn batch_file_limit_bounds_opens_and_is_part_of_replay_identity() {
+    let (service, exports, source) = batch_fixture(8);
+    let session_id = session(&service);
+    let mut request = batch_request(session_id, "limit", "a", 4);
+    for invalid in [0, 1025] {
+        request.max_files = invalid;
+        assert!(
+            service
+                .prepare_batch_blocking("node-b", request.clone())
+                .is_err()
+        );
+    }
+    assert_eq!(exports.active(), 0);
+    request.max_files = 1;
+    let reply = service
+        .prepare_batch_blocking("node-b", request.clone())
+        .unwrap();
+    assert_eq!(reply.files.len(), 1);
+    assert_eq!(reply.next_name, b"b");
+    request.max_files = 2;
+    assert!(service.prepare_batch_blocking("node-b", request).is_err());
+    assert_eq!(source.tree.batch_opens.load(Ordering::SeqCst), 1);
 }
 
 #[test]

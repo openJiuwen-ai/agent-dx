@@ -63,6 +63,14 @@ async fn queued(rpc: &CoordinatorRpc, id: &str, expected: bool) {
 }
 
 async fn register(rpc: &CoordinatorRpc, count: u64) {
+    register_with_labels(rpc, count, Default::default()).await;
+}
+
+async fn register_with_labels(
+    rpc: &CoordinatorRpc,
+    count: u64,
+    labels: std::collections::BTreeMap<String, String>,
+) {
     let node = Node {
         id: "node".into(),
         capacity: adx_core::Resources {
@@ -71,7 +79,7 @@ async fn register(rpc: &CoordinatorRpc, count: u64) {
             disk_bytes: 0,
         },
         available: true,
-        labels: Default::default(),
+        labels,
         devices: vec![],
         runtime_classes: vec!["runsc".into()],
     };
@@ -152,6 +160,35 @@ async fn actor_continues_across_multiple_rounds_after_capacity_notification() {
     }
     assert_eq!(assigned.len(), 130);
     assert_eq!(rpc.0.state.lock().await.scheduler.pending(0).unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn assigned_reservation_carries_the_create_time_access_authority() {
+    let (_redis, rpc) = fixture().await;
+    let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+        "id":"batch-access","tenant_id":"tenant","image":"image",
+        "runtime_class":"runsc","priority":0,
+        "resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0},
+        "access":{"inlinePolicy":{"rules":[{"match":{"scheme":"http","host":"api.example.com","port":80}}]}}
+    }))
+    .unwrap();
+    let request = submit(&rpc, spec.clone(), Duration::from_secs(4));
+    queued(&rpc, "batch-access", true).await;
+    register_with_labels(
+        &rpc,
+        1,
+        [(
+            adx_core::scheduling::NODE_INLINE_ACCESS_LABEL.into(),
+            adx_core::scheduling::NODE_INLINE_ACCESS_V1.into(),
+        )]
+        .into(),
+    )
+    .await;
+    let (_, plan) = request.await.unwrap().unwrap();
+    let stored = plan.unwrap().stored;
+    assert_eq!(stored.spec.access, spec.access);
+    assert!(stored.spec.access.is_some());
 }
 
 #[tokio::test]

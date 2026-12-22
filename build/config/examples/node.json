@@ -57,6 +57,7 @@
   },
   "metrics_listen": "127.0.0.1:19091",
   "runtime_ready_timeout_seconds": 120,
+  "egress": {},
   "runtime_profile": {
     "rootfs": {
       "runtime_class": "runsc",

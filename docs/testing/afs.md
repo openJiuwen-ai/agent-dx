@@ -1393,25 +1393,18 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 组件测试也覆盖重启后同号会话拒绝旧 Close、默认按需读在同一 fd 上看到远端覆盖和追加，以及写等待者超时后迟到的设备完成不能触发 Commit。RoCE、HCCS、多 lane 和 FUSE 真挂载各需独立 Linux 运行证据。组件测试验证软件契约。HIXL 回归还覆盖释放 RPC 短暂失败后的重试、禁用快照读时的 Auto OPEN、批量目录路径失效、Commit 响应超时后回收回执，以及关闭文件时有界地清理写槽。
 
 无 CANN 的 Linux 环境可以用 `cargo test --locked -p afs-transport --features hixl` 检查模块加载错误和软件路径。
-有 SDK 且已准备 CANN 运行库时，运行
+准备好与 CANN Runtime 和 HIXL 配套的 SDK 头文件（均 ≥ 9.2.0）及运行库后，运行
 `make afs-test ADX_WITH_AFS=1 AFS_WITH_HIXL=1 ADX_CANN_PATH=/opt/ascend/cann`
 构建模块并运行 native bridge 和停机夹具，无需设备。
+`hixl_native_bridge` 覆盖五种模式的[启动检查](../deployment/afs.md#hixl-启动探测与诊断)：CANN Runtime 或 HIXL 版本已知低于 9.2.0 时拒绝初始化，版本信息缺失或无法解析时仅告警。能力查询返回 0 不单独触发回退。`node_health_contract` 检查各 lane 的能力快照和回退信息。
+
+用原生桥夹具分别核对共享开启和关闭时的槽分配与注册：RoCE 和 HCCS 中转的所有接收槽和导出槽均使用普通页，不向 HIXL 注册，且仅允许同步传输。RoCE 和 UB CTP 直传的共享接收槽使用普通页，其余槽使用 ACL Host，均须注册。检查普通页的实际虚拟地址按 2 MiB 对齐。原生 ABI 仍校验传入的槽长度；小槽用于独立测试，不是 AFS 配置选项。夹具不验证设备侧映射或传输带宽。
 对普通 Host 的接收槽和导出槽核对这些契约：PCI 节点可用时优先使用 PCI；PCI 节点不可用时，`sched_getaffinity` 读取的是实际分配槽的 owner 线程，且只有非空掩码中的每个允许 CPU 都能确认属于同一个 NUMA 节点时才采用 CPU 回退；没有可信节点、已有非默认策略或无法设置优先策略时沿用原策略。还应核对临时策略在分配及首次触页后恢复，包括分配失败的路径。
 
 普通 Host 单卡真机验收时，用 `npu-smi info` 核对所选 NPU 的 PCI 地址，并用对应的 `numa_node` 核对 `AFS_HIXL_NUMA` 的 `source=pci`。核对 `source=worker_cpu` 时，确认 PCI 节点不可用，并检查实际分配槽的 owner 线程（`/proc/<pid>/task/<tid>/status` 的 `Cpus_allowed_list`）允许的全部 CPU 是否同属日志所示节点；无可信节点时预期 `source=unknown node=-1`。另核对 `policy=preferred|inherited`。普通 Host 无需修改 TOML，也不会自动绑核。
 
 日志报告节点来源和首个接收槽的分配策略，不保证实际页落点。另用槽地址对应的 `/proc/<pid>/numa_maps` 核对页数；若 `/dev/davinci_manager` 映射未报告页数且 `move_pages` 查询返回 `-EFAULT`，将实际落点记为未知。
 
-写路径的硬件验收应分别在 HCCS 和 RoCE 双机上执行同一文件的顺序写、短写、追加、读回和 fsync。断链时检查目标槽隔离，Commit 回包丢失时以同一票据确认文件只追加一次。记录两端 SDK、设备型号、实际写入字节和读回摘要。
+FabricMem 的原生夹具检查 ADXL 分配和注册期间的临时 CPU 亲和、失败时的掩码恢复，以及 ACL VMM 不改变亲和的行为。
 
-**A3 FabricMem 双机验证**
-
-ADXL 临时 CPU 亲和的行为以 native bridge fixture 核对：注入 PCI NUMA 拓扑及 owner 线程允许掩码，确认应用的掩码恰好是二者的交集，并覆盖接收和导出两块 slab 的分配、首次清零与注册。检查初始化成功及中途失败均恢复原掩码，恢复失败导致启动失败。缺少拓扑或原掩码、交集为空及设置失败时，检查初始化沿用原亲和；ACL VMM 不进入该临时亲和范围。检查 `AFS_HIXL_NUMA` 的 `source=sdk-managed|acl-vmm`、`cpu_affinity=local|inherited` 和 `pci_node`（PCI 节点未知或 ACL VMM 为 `-1`）。
-
-该亲和行为仍待 A3 真机核查。用 `npu-smi info` 和 sysfs 确认所选 NPU 的 PCI 地址、NUMA 节点及节点 CPU 列表，核对初始化前 owner 线程的 `Cpus_allowed_list`。在交集非空的 ADXL 场景核对 `source=sdk-managed cpu_affinity=local` 及 `pci_node`，并在初始化期间和结束后分别观察 owner 线程的掩码是否收窄及恢复；在交集为空的场景核对 `cpu_affinity=inherited`。`local` 是绑核记录，仅凭 fixture 或该日志不能判定物理页落点或吞吐变化。
-
-在同一 super-pod 的两台 A3 上交换 Home 与访问端，确认双方协商使用 FabricMem，且测试期间无正文传输回退。按文件偏移生成不同数据，校验远端读取内容，并在 Home 独立读回远端写入的数据。停机前确认双方槽位均已排空，停机后确认挂载已卸载、节点进程已退出。
-
-**RoCE 遗留事项（待双机真机验证）**
-
-- 断链恢复和停机：建连后中断链路，等待 SDK 心跳摘除 peer，再分别验证同端点重新协商后的首次读，以及不重连直接停机时的资源释放。检查本地已连接记录是否掩盖 SDK 的 `NOT_CONNECTED`。涉及未确认完成的读仍须隔离槽位。
+写路径检查顺序写、短写、追加、读回和 fsync。断链时检查目标槽隔离，Commit 回包丢失时以同一票据确认文件只追加一次。

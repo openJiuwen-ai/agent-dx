@@ -95,6 +95,7 @@ case "$component" in
     envd_args=(--output "$output/envd-build" --jobs "$jobs")
     if [[ -n "${ADX_ENVD_SOURCE:-}" ]]; then envd_args+=(--source "$ADX_ENVD_SOURCE"); else envd_args+=(--obs-source); fi
     python3 build/e2b/build_envd.py "${envd_args[@]}"
+    cp "$output/envd-build/envd" "$output/adx-envd"
     cp "$output/envd-build/manifest.json" "$output/envd-manifest.json"
     cp "$output/envd-build/LICENSE" "$output/envd-LICENSE"
     rootfs_args+=(--envd-binary "$output/envd-build/envd")

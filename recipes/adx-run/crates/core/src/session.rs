@@ -111,6 +111,7 @@ pub struct Receipt {
     pub phase: ReceiptPhase,
     pub updated_unix_ms: u64,
     pub lease_until_unix_ms: u64,
+    pub forwarding_unix_ms: Option<u64>,
 }
 
 #[derive(Debug)]

@@ -1,5 +1,6 @@
 use afs_transport::hixl::{
-    EngineInfo, ExportWindow, HixlErrorKind, HixlPhase, ReadTransport, RuntimeOptions, RuntimeState,
+    EngineInfo, ExportWindow, HixlErrorKind, HixlPhase, ReadTransport, RuntimeOptions,
+    RuntimeState, WINDOW_BYTES,
 };
 
 #[test]
@@ -13,13 +14,13 @@ fn hixl_public_contract_is_available_without_native_feature() {
     assert!(ReadTransport::HccsFabric.is_fabric_mem());
     assert!(!ReadTransport::Hccs.is_fabric_mem());
     assert!(!ReadTransport::Roce.is_hccs());
-    assert_eq!(options.window_bytes, 4 * 1024 * 1024);
+    assert_eq!(WINDOW_BYTES, 4 * 1024 * 1024);
     assert_eq!(options.receive_slots, 256);
     assert_eq!(options.export_slots, 256);
     let info = EngineInfo {
         engine_id: options.engine_id.clone(),
         generation: 1,
-        window_bytes: options.window_bytes,
+        window_bytes: WINDOW_BYTES,
         transport: options.transport,
         buffer_pool_count: 0,
         buffer_pool_size_mib: 0,

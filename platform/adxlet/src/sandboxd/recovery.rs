@@ -3,7 +3,10 @@
 //! runsc validates checkpoint CPU requirements when restoring; host release strings
 //! and CPU model equality cannot establish runtime compatibility.
 use crate::{execd_history::VerifiedTree, RuntimeRootfsIdentity};
-use adx_core::{Error, Result};
+use adx_core::{
+    runtime_profile::{Bootstrap, RuntimeProfile},
+    Error, Result,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -51,21 +54,28 @@ pub(super) fn profiles(
     Ok(profiles)
 }
 
-pub(super) fn verify_init(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<()> {
-    let dir = bootstrap.runtime_dir().ok_or(Error::Conflict)?.join("init");
-    let (binary, _) = tree_binary(dir, &["adx-init"])?;
-    binary_digest(&binary, std::env::consts::ARCH)?;
+pub(super) fn bind_digest(bootstrap: &Bootstrap, dir: &str, name: &str) -> Result<String> {
+    let root = bootstrap.runtime_dir().ok_or(Error::Conflict)?.join(dir);
+    let (binary, _) = tree_binary(root, &[name])?;
+    binary_digest(&binary, std::env::consts::ARCH)
+}
+
+// Restored envd processes skip the launch-time file check.
+pub(super) fn verify_envd(profile: &RuntimeProfile) -> Result<()> {
+    let digest = bind_digest(&profile.bootstrap, "envd", "envd")?;
+    let expected = profile.env.get("ADX_ENVD_SHA256");
+    if !expected.is_some_and(|sha| sha.eq_ignore_ascii_case(&digest)) {
+        return Err(Error::Invalid("envd digest mismatch".into()));
+    }
     Ok(())
 }
 
 /// Called at node preparation and at capture/restore, never on ordinary Create.
-pub(crate) fn verify_execd(bootstrap: &adx_core::runtime_profile::Bootstrap) -> Result<String> {
+pub(crate) fn verify_execd(bootstrap: &Bootstrap) -> Result<String> {
     measure_execd(bootstrap).map(|tree| tree.digest)
 }
 
-pub(crate) fn measure_execd(
-    bootstrap: &adx_core::runtime_profile::Bootstrap,
-) -> Result<VerifiedTree> {
+pub(crate) fn measure_execd(bootstrap: &Bootstrap) -> Result<VerifiedTree> {
     let (path, _) = execd_file(bootstrap)?;
     let (digest, info) = measure_binary(&path, std::env::consts::ARCH)?;
     if Some(digest.as_str()) != bootstrap.execd_digest() {
@@ -74,9 +84,7 @@ pub(crate) fn measure_execd(
     Ok(VerifiedTree::new(digest, &info))
 }
 
-pub(crate) fn execd_file(
-    bootstrap: &adx_core::runtime_profile::Bootstrap,
-) -> Result<(PathBuf, std::fs::Metadata)> {
+pub(crate) fn execd_file(bootstrap: &Bootstrap) -> Result<(PathBuf, std::fs::Metadata)> {
     tree_binary(
         PathBuf::from(&bootstrap.root),
         &["usr", "local", "bin", "adx-execd"],
@@ -229,6 +237,38 @@ mod tests {
             driver.recovery_profile(&spec, None),
             Err(Error::Unavailable(_))
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a root-owned bind tree; run build/release/tests/execd_history.sh"]
+    fn recovery_requires_the_pinned_envd_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("envd");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("envd");
+        std::fs::copy("/bin/true", &file).unwrap();
+        for path in [&dir, &file] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let profile = serde_json::from_value(serde_json::json!({
+            "rootfs":{"runtime_class":"runsc", "type":"local", "path":"/root.img"},
+            "bootstrap":{"type":"bind", "root":root.path().join("execd").join("a".repeat(64)),
+                "target":"/__adx", "entrypoint":["/__adx_init/adx-init"]},
+            "env":{"ADX_ENVD_PATH":"/__adx/usr/local/bin/envd",
+                   "ADX_ENVD_SHA256":binary_digest(&file, std::env::consts::ARCH).unwrap()}
+        }))
+        .unwrap();
+        verify_envd(&profile).unwrap();
+        std::fs::copy("/bin/false", &file).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(verify_envd(&profile)
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        std::fs::remove_file(file).unwrap();
+        assert!(verify_envd(&profile).is_err());
     }
 
     #[test]

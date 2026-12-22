@@ -73,6 +73,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
         Ok(Response::new(state.owner.clone()))
     }
 }, [
+    get_capabilities(GetCapabilitiesRequest) -> GetCapabilitiesResponse,
     get_environment_control(GetEnvironmentControlRequest) -> EnvironmentControlRecord,
     batch_get_environment_control(BatchGetEnvironmentControlRequest) -> BatchGetEnvironmentControlResponse,
     update_environment_control(UpdateEnvironmentControlRequest) -> EnvironmentControlRecord,

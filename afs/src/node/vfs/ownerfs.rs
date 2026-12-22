@@ -50,6 +50,7 @@ pub mod files;
 /// Largest read-only file that can return its contents with OPEN.
 pub(crate) const OPEN_PREFETCH_LIMIT: u64 = 4096;
 pub(crate) mod fuse_policy;
+mod hixl_read;
 mod mount_manager;
 mod native_home;
 /// ext4 project-quota 内核封装；`pub(crate)` 供 Node 装配注入配额设置。
@@ -57,6 +58,7 @@ pub(crate) mod quota;
 pub mod remote;
 pub mod root;
 
+pub(crate) use hixl_read::HixlReadWindow;
 pub(crate) use native_home::HomeExportAuthority;
 #[cfg(test)]
 pub(crate) use native_home::{

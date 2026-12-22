@@ -6,9 +6,12 @@ source /etc/os-release
 
 for command in autoconf automake libtoolize pkg-config musl-gcc readelf curl busybox clang \
   rustc cargo rustup rustfmt clippy-driver go protoc protoc-gen-go protoc-gen-go-grpc \
-  mkfs.erofs fsck.erofs redis-server redis-cli python3 strace; do
+  mkfs.erofs fsck.erofs redis-server redis-cli python3 strace make node npm; do
   command -v "$command" >/dev/null || { echo "missing build command: $command" >&2; exit 1; }
 done
+
+node --version | grep -Fx 'v22.24.0'
+npm --version | grep -Fx '10.9.9'
 
 pkg-config --exists libibverbs
 # Use the same single include argument as bindgen in this image. Check the

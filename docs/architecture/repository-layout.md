@@ -96,6 +96,7 @@ agent-dx/
 │   │   ├── src/                   # contract、http、clients、operations
 │   │   ├── tests/                 # HTTP 契约与校验
 │   │   └── docs/                  # Environment HTTP 支持范围
+│   ├── egress/                    # 节点本地 Egress 数据面 adx-egress：选择性引流接入、静态规则裁决、HTTP 转发与控制契约服务端
 │   └── src/
 │       ├── common/                # Gateway 内部监听、路由与数据面协议
 │       ├── ingress/               # 环境路由订阅、认证、连接池、IngressExtension、反向代理与文件接入

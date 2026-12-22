@@ -584,6 +584,58 @@ own cluster ratios. The SDK sends the supplied fields unchanged; it does not
 apply the cluster ratios. Snapshot restores retain their captured resources.
 See the [create contract](../../../api/http/environment-create.md).
 
+## Inline egress access
+
+`Access` and `Rule` configure static egress rules for one Environment at creation
+time. Omit `access` to keep the existing ACL. Empty Access is invalid. Only
+the selected HTTP endpoints are constrained; the network must already permit
+them. Use non-secret headers and a runtime advertising selective delivery with sandboxd DNS. For example, pass `runtime="runc"` on a node reporting `ADX_INLINE_ACCESS=v1:runc,runsc`. The server checks the selected runtime separately from the SDK protocol check. Resolve the domain
+inside the sandbox before connecting and refresh it when its TTL expires.
+Without a live learned IPv4 address, new connections follow the network ACL
+alone, which can mean direct delivery under default ALLOW. No node alias is
+required:
+
+```python
+from adx_environment import Access, Environment, Rule
+
+access = Access(rules=[
+    Rule.http(
+        "reports.example.test",
+        method="POST",
+        path_exact="/v1/reports",
+        set_request_headers={"X-Report-Source": "build-agent"},
+    ),
+])
+environment = Environment(image="example/builder:latest", runtime="runsc", access=access)
+clone = Environment.create(snapshot_id, name="worker-2", access=access)
+```
+
+`Rule.http(host, *, port=80, method=None, path_exact=None, set_request_headers=None)`
+stores the rule as `{scheme: "http", host, port}` plus the supplied optional fields;
+`host` must be an exact domain and `path_exact` must start with `/`, exclude
+query strings and stay within 1024 printable bytes. `method` must be an uppercase
+HTTP method. Header names are case-insensitively unique, control headers are
+rejected, and values must be non-empty printable ASCII without newlines.
+Rules that can match the same request must set identical headers. `Rule` and
+`Access` omit header values from `repr` and from validation errors.
+
+Both `Environment(...)` and `Environment.create(snapshot_id, ...)` use the same
+serialization and capability check. When `access` is not `None`, the SDK first
+queries `/api/environment/v1/capabilities`; if the server lacks
+`inline-access-v1` (or returns 404/405/501), create fails before sending with
+`EnvironmentError(code="UNSUPPORTED", retry="never", outcome="not_started")`.
+Configuring access requires an administrator API key; the server returns
+`PERMISSION_DENIED` otherwise. Omitting `access` never sends the field.
+
+Rules and header values persist for the Environment lifetime, survive pause and
+resume, and are applied again before the runtime becomes ready. Creating from a
+snapshot does not inherit the source Environment's access rules or header values;
+pass `access=` explicitly to configure the new Environment. The create result
+reports only the applied state (`revision`, `appliedRevision`, `state`); header
+values are never returned, logged or placed in errors. See
+[Inline access](../../../../gateway/apiserver/docs/environment-lifecycle-api.md#inline-access)
+and [Egress data plane hosting](../../../../docs/testing/relay-process-modes.md#内联访问规则与请求头).
+
 ## Rootfs and mounts
 
 `rootfs=S3Config(...)` starts from an S3-compatible EROFS root filesystem.

@@ -48,7 +48,8 @@ class PublicSdkSurfaceTests(unittest.TestCase):
                 exports = ast.literal_eval(node.value)
                 break
         self.assertIsNotNone(exports, '__all__ assignment is missing')
-        self.assertEqual(len(exports), 54)
+        self.assertEqual(len(exports), 56)
+        self.assertTrue({'Access', 'Rule'}.issubset(exports))
         self.assertTrue(
             {
                 'Environment', 'CommandHandle', 'PtySession', 'PausePolicy', 'EnvironmentFailure', 'resources'

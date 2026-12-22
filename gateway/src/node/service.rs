@@ -2,6 +2,7 @@
 use super::{bind_route_control, serve_health, ActivityTracker, Relay};
 use crate::common::{listener::accept_with_backoff, protocol::GatewayPolicy};
 use crate::config::{IngressNodeSecurityMode, RelayConfig};
+use crate::egress_host::EgressHost;
 use std::{future::Future, path::PathBuf, sync::Arc};
 use tokio::{
     net::{TcpListener, UnixListener},
@@ -19,6 +20,9 @@ pub struct RelayService {
     gateway: Arc<Relay>,
     tracker: Arc<ActivityTracker>,
     tls: Option<Arc<TlsAcceptor>>,
+    /// The Egress data plane hosted by this process. It shares the
+    /// service's lifetime: the process stops when either stops.
+    egress: Option<EgressHost>,
 }
 impl RelayService {
     /// Bind every listener before the owner advertises readiness. Bindings start
@@ -68,7 +72,14 @@ impl RelayService {
             gateway,
             tracker,
             tls,
+            egress: None,
         })
+    }
+    /// Host the given Egress data plane next to Relay. The data plane is
+    /// bound already; take it before `serve`.
+    pub fn with_egress(mut self, egress: EgressHost) -> Self {
+        self.egress = Some(egress);
+        self
     }
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         self.listener.local_addr()
@@ -85,10 +96,22 @@ impl RelayService {
             gateway,
             tracker,
             tls,
+            egress,
         } = self;
         let (stop, stopped) = watch::channel(false);
         let health_stopping = stopped.clone();
         let mut services = JoinSet::<Result<(), ServiceError>>::new();
+        if let Some(egress) = egress {
+            let mut egress_stop = stop.subscribe();
+            services.spawn(async move {
+                egress
+                    .run(async move {
+                        let _ = egress_stop.changed().await;
+                    })
+                    .await?;
+                Ok(())
+            });
+        }
         let route_gateway = gateway.clone();
         let mut route_stop = stopped.clone();
         services.spawn(async move {

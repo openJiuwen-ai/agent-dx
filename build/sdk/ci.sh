@@ -48,6 +48,10 @@ version = importlib.metadata.version('adx-environment')
 candidate = json.load(open('/workspace/out/buildkite/sdk/sdk-candidate.json'))
 assert version == candidate['version'], (version, candidate['version'])
 assert adx_environment.__file__ and '/workspace/' not in adx_environment.__file__
+assert 'inline-access-v1' in adx_environment.SDK_CAPABILITIES
+rule = adx_environment.Rule.http('reports.example.test', set_request_headers={'X-Source': 'build'})
+policy = adx_environment.Access(rules=[rule]).to_dict()
+assert policy['inlinePolicy']['rules'][0]['setRequestHeaders'] == {'X-Source': 'build'}
 print(version, adx_environment.__file__)
 PY
 )

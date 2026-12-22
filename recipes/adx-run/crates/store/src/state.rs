@@ -40,6 +40,19 @@ pub struct PublishedTemplate {
     execution_image: Option<String>,
 }
 impl PublishedTemplate {
+    pub(crate) fn decode(record: Record) -> Result<Self> {
+        let mut value = record.value;
+        let image = value
+            .as_object_mut()
+            .and_then(|fields| fields.remove(EXECUTION_IMAGE_FIELD))
+            .unwrap_or(Value::Null);
+        let corrupt = |e: serde_json::Error| Error::Corrupt(e.to_string());
+        Ok(Self {
+            template: serde_json::from_value(value).map_err(corrupt)?,
+            execution_image: serde_json::from_value(image).map_err(corrupt)?,
+        })
+    }
+
     pub fn effective_image(&self) -> &str {
         self.execution_image
             .as_deref()
@@ -67,6 +80,7 @@ pub struct AgentState {
     pub(crate) waiters: Arc<Mutex<crate::waiting::LocalWaiters>>,
     pub(crate) store: Arc<dyn Repository>,
     templates: Arc<Mutex<BoundedCache<Key, TemplateCell>>>,
+    pub(crate) catalog_window: Arc<Mutex<Option<crate::catalog::CatalogWindow>>>,
     pub(crate) candidate_cursors: Arc<Mutex<CandidateCursors>>,
 }
 pub(crate) fn binding_key(scope: &Scope) -> Result<Key> {
@@ -119,6 +133,7 @@ impl AgentState {
             pool_wake: tokio::sync::broadcast::channel(1024).0,
             queue_limits: Default::default(),
             waiters: Default::default(),
+            catalog_window: Default::default(),
             candidate_cursors: Arc::new(Mutex::new(BoundedCache::new(1024))),
             templates: Arc::new(Mutex::new(BoundedCache::new(TEMPLATE_CACHE_ENTRIES))),
         }
@@ -340,17 +355,8 @@ impl AgentState {
         // empty, so a later publication or recovered repository can be observed immediately.
         match cell
             .get_or_try_init(|| async {
-                let mut record = self.store.get(&key).await.map_err(Some)?.ok_or(None)?;
-                let image = record
-                    .value
-                    .as_object_mut()
-                    .and_then(|fields| fields.remove(EXECUTION_IMAGE_FIELD))
-                    .unwrap_or(Value::Null);
-                Ok(PublishedTemplate {
-                    template: record.decode().map_err(Some)?,
-                    execution_image: serde_json::from_value(image)
-                        .map_err(|error| Some(Error::Corrupt(error.to_string())))?,
-                })
+                let record = self.store.get(&key).await.map_err(Some)?.ok_or(None)?;
+                PublishedTemplate::decode(record).map_err(Some)
             })
             .await
         {
@@ -626,12 +632,20 @@ impl AgentState {
         }
     }
     pub async fn begin_delete(&self, scope: &Scope) -> Result<AgentBinding> {
-        let key = binding_key(scope)?;
         let generation = self
             .binding(scope)
             .await?
             .ok_or_else(|| Error::Conflict("binding missing".into()))?
             .generation;
+        self.begin_delete_generation(scope, &generation).await
+    }
+    /// Check the caller's generation on every CAS attempt, including deletion retries.
+    pub async fn begin_delete_generation(
+        &self,
+        scope: &Scope,
+        generation: &str,
+    ) -> Result<AgentBinding> {
+        let key = binding_key(scope)?;
         for _ in 0..limits::CAS_ATTEMPTS {
             let record = self
                 .store

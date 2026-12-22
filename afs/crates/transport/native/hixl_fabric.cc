@@ -195,6 +195,9 @@ uint32_t Provider::allocate(size_t bytes, void **address, char *error, size_t ca
         return fail(hixl::PARAM_INVALID, error, cap, "invalid FabricMem allocation");
     }
     *address = nullptr;
+    if (bytes % kAllocationAlignment != 0) {
+        return fail(hixl::PARAM_INVALID, error, cap, "FabricMem allocation requires a multiple of 1 GiB");
+    }
 #ifdef AFS_HIXL_HAVE_ACL_FABRIC_VMM
     if (vmm_) { return allocate_vmm(bytes, address, error, cap); }
 #endif
@@ -244,9 +247,6 @@ uint32_t Provider::release_mapping(Mapping &mapping, char *error, size_t cap) {
 }
 
 uint32_t Provider::allocate_vmm(size_t bytes, void **address, char *error, size_t cap) {
-    if (bytes % kAllocationAlignment != 0) {
-        return fail(hixl::PARAM_INVALID, error, cap, "ACL FabricMem allocation requires a multiple of 2 MiB");
-    }
     // Allocate tracking metadata before calling ACL; no allocation may throw
     // once the first vendor resource is acquired.
     try {

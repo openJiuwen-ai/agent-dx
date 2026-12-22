@@ -3,6 +3,7 @@
         aclInit;
         aclFinalize;
         aclrtGetLogicDevIdByUserDevId;
+        aclrtGetSocName;
         aclrtSetDevice;
         aclrtResetDevice;
         aclrtSetCurrentContext;

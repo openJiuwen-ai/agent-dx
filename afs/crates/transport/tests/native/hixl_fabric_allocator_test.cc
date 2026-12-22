@@ -153,6 +153,8 @@ int main(int argc, char **argv) {
     if (opened != hixl::SUCCESS) { std::fprintf(stderr, "%s\n", error); }
     assert(opened == hixl::SUCCESS);
     void *address = nullptr;
+    assert(provider.allocate(128U * 1024U * 1024U, &address, error, sizeof(error)) == hixl::PARAM_INVALID);
+    assert(address == nullptr && calls.empty());
     const auto status = provider.allocate(extent, &address, error, sizeof(error));
 #ifdef AFS_HIXL_HAVE_ACL_FABRIC_VMM
     if (is("adxl-success")) {

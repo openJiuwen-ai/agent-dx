@@ -248,7 +248,14 @@ async fn capability_failure_preserves_runtime_admission_and_withdraws_storage() 
         },
     )]);
     publish_capabilities(&node, &updates, mounts, Ok(vec!["runc".into()])).unwrap();
+    updates
+        .send_modify(|snapshot| snapshot.selective_egress = vec!["runc".into(), "absent".into()]);
     samples.borrow().apply(&mut fixture.registration);
+    let label = adx_core::scheduling::NODE_INLINE_ACCESS_LABEL;
+    assert_eq!(fixture.registration.labels[label], "v1:runc");
+    updates.send_modify(|snapshot| snapshot.selective_egress.clear());
+    samples.borrow().apply(&mut fixture.registration);
+    assert!(!fixture.registration.labels.contains_key(label));
     fixture.cycle(&node).await.unwrap();
     assert!(node.accepting_allocations());
     assert!(fixture.registration.storage_mounts.contains_key("shared"));

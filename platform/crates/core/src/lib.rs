@@ -3,6 +3,7 @@
 pub mod access_control;
 pub mod checkpoint;
 pub mod egress_ca;
+pub mod inline_access;
 pub mod lifecycle;
 pub mod runtime_profile;
 pub mod snapshot_preparation;
@@ -20,6 +21,7 @@ pub mod probes;
 pub mod redis_url;
 pub mod runtime;
 pub mod scheduling;
+pub mod secret_storage;
 pub mod volumes;
 
 use scheduling::{DeviceAllocation, DeviceLedger, DeviceRequest};
@@ -244,6 +246,11 @@ impl Resources {
 pub struct EnvironmentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envd: Option<envd::EnvdServiceConfig>,
+    /// Static inline egress access configuration. Presence marks the
+    /// environment egress-managed for its whole lifetime; it travels with
+    /// the spec through checkpoint and resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<inline_access::EnvironmentAccessConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_policy: Option<environment_control::RunPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -286,6 +293,17 @@ impl EnvironmentSpec {
         (bootstrap.r#type == "bind").then_some(bootstrap)
     }
 
+    /// Keep the packaged path in the profile. Only runsc splits the guest mount.
+    pub fn envd_bind(&self) -> Option<&runtime_profile::RuntimeProfile> {
+        self.envd.as_ref()?;
+        self.runtime_profile.as_ref().filter(|p| {
+            self.runtime_class == "runsc"
+                && p.bootstrap.r#type == "bind"
+                && p.env.get("ADX_ENVD_PATH").map(String::as_str)
+                    == Some("/__adx/usr/local/bin/envd")
+        })
+    }
+
     /// Required guest services configured for this execution. Service-specific
     /// readiness and version checks belong to the runtime service owner.
     pub fn required_services(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -294,8 +312,10 @@ impl EnvironmentSpec {
 
     pub fn validate(&self) -> Result<()> {
         if let Some(envd) = &self.envd {
-            envd.validate()?;
             envd.validate_execution(&self.execution)?;
+        }
+        if let Some(access) = &self.access {
+            access.validate()?;
         }
         if let Some(compatibility) = &self.compatibility {
             compatibility.validate()?;
@@ -318,16 +338,21 @@ impl EnvironmentSpec {
                 if self.runtime_class != environment.rootfs.runtime_class {
                     return Err(Error::Invalid("Execd bind runtime mismatch".into()));
                 }
-                if self.custom_rootfs() && self.required_services().next().is_some() {
+                let envd = self.envd_bind().is_some();
+                if self.custom_rootfs() && self.required_services().next().is_some() && !envd {
                     return Err(Error::Invalid(
                         "Execd-only bind cannot supply additional guest services".into(),
                     ));
                 }
                 if self.execution.mounts.iter().any(|mount| {
                     let path = std::path::Path::new(&mount.target);
-                    ["/__adx", "/__adx_init"].iter().any(|target| {
-                        path.starts_with(target) || std::path::Path::new(target).starts_with(path)
-                    })
+                    ["/__adx", "/__adx_init"]
+                        .into_iter()
+                        .chain(envd.then_some("/__envd"))
+                        .any(|target| {
+                            path.starts_with(target)
+                                || std::path::Path::new(target).starts_with(path)
+                        })
                 }) {
                     return Err(Error::Invalid(
                         "mount conflicts with a platform bootstrap directory".into(),
