@@ -883,8 +883,8 @@ class Mount:
 
     ``host_path`` refers to a path visible to the worker (including a mounted
     shared filesystem such as MooseFS). ADX does not mount the filesystem itself.
-    Local bind mounts support ``rw`` and optional leaf-directory creation;
-    image/S3 sources remain read-only.
+    Local binds support ``rw`` and optional directory creation. Only verified
+    worker roots allow missing parents. Image/S3 sources remain read-only.
     """
 
     target: str

@@ -17,6 +17,7 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 struct Server {
+    runtime_snapshot: Option<Result<ListAvailableRuntimesResponse, Status>>,
     requests: Arc<Mutex<Vec<String>>>,
     starts: Arc<Mutex<Vec<StartRequest>>>,
     network_updates: Arc<Mutex<Vec<SetNetworkPolicyRequest>>>,
@@ -25,6 +26,7 @@ struct Server {
     pending: Arc<Mutex<bool>>,
     advertise_pending: bool,
     selective_class: Option<String>,
+    host_path_creation: bool,
     xpu: Arc<Mutex<Vec<XpuAllocation>>>,
     entered: Arc<Semaphore>,
     release: Arc<Semaphore>,
@@ -33,7 +35,7 @@ struct Server {
     transport_error: bool,
     transport_error_after_start: bool,
     invalid_argument: bool,
-    unsettled_error: Option<tonic::Code>,
+    unsettled_error: Arc<Mutex<Option<tonic::Code>>>,
     settled_error: Option<tonic::Code>,
     settled_error_after_start: bool,
     retain_after_delete: bool,
@@ -46,6 +48,7 @@ struct Server {
 impl Default for Server {
     fn default() -> Self {
         Self {
+            runtime_snapshot: None,
             requests: Arc::default(),
             starts: Arc::default(),
             network_updates: Arc::default(),
@@ -54,6 +57,7 @@ impl Default for Server {
             pending: Arc::default(),
             advertise_pending: false,
             selective_class: None,
+            host_path_creation: false,
             xpu: Arc::default(),
             entered: Arc::new(Semaphore::new(0)),
             release: Arc::new(Semaphore::new(1)),
@@ -62,7 +66,7 @@ impl Default for Server {
             transport_error: false,
             transport_error_after_start: false,
             invalid_argument: false,
-            unsettled_error: None,
+            unsettled_error: Arc::default(),
             settled_error: None,
             settled_error_after_start: false,
             retain_after_delete: false,
@@ -104,7 +108,7 @@ impl sandbox_service_server::SandboxService for Server {
         if self.invalid_argument {
             return Err(Status::invalid_argument("invalid start request"));
         }
-        if let Some(code) = self.unsettled_error {
+        if let Some(code) = *self.unsettled_error.lock().unwrap() {
             return Err(Status::new(
                 code,
                 "runtime start failed without settlement proof",
@@ -256,10 +260,14 @@ impl sandbox_service_server::SandboxService for Server {
         {
             return Err(Status::unavailable("environment service not ready"));
         }
+        if let Some(response) = &self.runtime_snapshot {
+            return response.clone().map(Response::new);
+        }
         let mut runtimes = vec![RuntimeInfo {
             runtime_class: "runsc".into(),
             supports_checkpoint_restore: true,
             selective_egress_v1: false,
+            supports_host_path_creation: self.host_path_creation,
             checkpoint_handoff_path: "/run/backend/checkpoint".into(),
             restore_env_path: "/run/backend/environment".into(),
         }];
@@ -510,6 +518,412 @@ async fn sandboxd_start_options_cross_rpc_with_root_presence_intact() {
         assert_eq!(starts[0].prefer_image_path, prefer.unwrap_or(false));
         assert_eq!(starts[0].process_user, user);
         assert_eq!(starts[0].envs["PATH"], "/caller/bin");
+    }
+}
+
+fn local_directory(path: &std::path::Path) -> adx_core::execution::Mount {
+    adx_core::execution::Mount {
+        kind: "bind".into(),
+        target: "/workspace".into(),
+        options: vec!["ro".into()],
+        source: adx_core::execution::StorageSource::Local(path.display().to_string()).into(),
+        create_if_missing: true,
+        create_options: Some(adx_core::execution::CreateOptions {
+            uid: 10001,
+            gid: 10002,
+            mode: "0750".into(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_delegates_start_and_restore_without_touching_the_source() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("absent/leaf");
+    let mut environment = spec();
+    let mut mount = local_directory(&path);
+    mount.options.push("disable_file_handle_sharing".into());
+    environment.execution.mounts.push(mount);
+    adapter.start(&environment, "create", 1, &[]).await.unwrap();
+    adapter.remove("create").await.unwrap();
+    server.release.add_permits(1);
+    adapter
+        .restore(&environment, "restore", 2, &[], root.path())
+        .await
+        .unwrap();
+    adapter.remove("restore").await.unwrap();
+    assert!(!root.path().join("absent").exists());
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1].checkpoint_info.is_some());
+    for request in starts.iter() {
+        let mount = &request.mounts[0];
+        assert_eq!(
+            mount.source,
+            Some(mount::Source::HostPath(path.display().to_string()))
+        );
+        assert!(mount.create_if_missing);
+        assert_eq!(
+            mount.create_options,
+            Some(HostPathCreateOptions {
+                uid: 10001,
+                gid: 10002,
+                mode: 0o750
+            })
+        );
+        assert_eq!(
+            mount.options,
+            ["ro", "disable_file_handle_sharing", "rbind"]
+        );
+        assert!(request.mounts[1..]
+            .iter()
+            .all(|m| !m.create_if_missing && m.create_options.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_missing_runtime_cannot_trigger_local_fallback() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("leaf");
+    let mut environment = spec();
+    environment.runtime_class = "runc".into();
+    let mut mount = local_directory(&path);
+    mount.create_options = None;
+    environment.execution.mounts.push(mount);
+    let result = adapter.start(&environment, "missing", 1, &[]).await;
+    assert!(!path.exists());
+    assert!(matches!(result, Err(adx_core::Error::Unavailable(_))));
+    assert!(server.starts.lock().unwrap().is_empty());
+}
+
+async fn check_shared_host_path(delegate: bool, suffix: &str) {
+    for consumer_first in [false, true] {
+        let server = Server {
+            host_path_creation: delegate,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("leaf");
+        let mut environment = spec();
+        let mut creator = local_directory(&path);
+        creator.create_options = None;
+        let mut consumer = creator.clone();
+        let other = format!("{}{suffix}", path.display());
+        consumer.source = adx_core::execution::StorageSource::Local(other.clone()).into();
+        consumer.create_if_missing = false;
+        consumer.target = "/other".into();
+        consumer.options.push("disable_file_handle_sharing".into());
+        environment.execution.mounts = vec![creator, consumer];
+        if consumer_first {
+            environment.execution.mounts.reverse();
+        }
+        for (index, id) in ["create", "restore"].into_iter().enumerate() {
+            if index == 0 {
+                adapter.start(&environment, id, 1, &[]).await.unwrap();
+            } else {
+                server.release.add_permits(1);
+                adapter
+                    .restore(&environment, id, 2, &[], root.path())
+                    .await
+                    .unwrap();
+            }
+            adapter.remove(id).await.unwrap();
+            assert_eq!(path.exists(), !delegate);
+            if !delegate {
+                std::fs::remove_dir(&path).unwrap();
+            }
+            let starts = server.starts.lock().unwrap();
+            assert_eq!(starts.len(), index + 1);
+            let request = &starts[index];
+            assert_eq!(request.checkpoint_info.is_some(), index == 1);
+            for (sent, requested) in request.mounts[..2]
+                .iter()
+                .zip(&environment.execution.mounts)
+            {
+                assert_eq!(sent.target, requested.target);
+                let expected = if !delegate && !requested.create_if_missing {
+                    other.clone()
+                } else {
+                    path.display().to_string()
+                };
+                assert_eq!(sent.source, Some(mount::Source::HostPath(expected)));
+                assert_eq!(
+                    sent.create_if_missing,
+                    delegate && requested.create_if_missing
+                );
+                assert!(sent.create_options.is_none());
+                assert_eq!(
+                    sent.options
+                        .iter()
+                        .any(|o| o == "disable_file_handle_sharing"),
+                    sent.target == "/other"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_delegates_shared_source_in_either_order() {
+    for suffix in ["", "/", "//"] {
+        check_shared_host_path(true, suffix).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn host_path_creation_legacy_shared_source_in_either_order() {
+    for suffix in ["", "/", "//"] {
+        check_shared_host_path(false, suffix).await;
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_preserves_parent_before_child_on_start_and_restore() {
+    for reader_first in [false, true] {
+        let server = Server {
+            host_path_creation: true,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut parent = local_directory(&root.path().join("p"));
+        parent.target = "/parent".into();
+        parent.create_options.as_mut().unwrap().mode = "0700".into();
+        let mut child = local_directory(&root.path().join("p/c"));
+        child.target = "/writer".into();
+        child.create_options = None;
+        let mut reader = child.clone();
+        reader.target = "/reader".into();
+        reader.create_if_missing = false;
+        let mut environment = spec();
+        environment.execution.mounts = vec![parent, child, reader];
+        if reader_first {
+            environment.execution.mounts.rotate_right(1);
+        }
+
+        adapter.start(&environment, "create", 1, &[]).await.unwrap();
+        adapter.remove("create").await.unwrap();
+        server.release.add_permits(1);
+        adapter
+            .restore(&environment, "restore", 2, &[], root.path())
+            .await
+            .unwrap();
+        adapter.remove("restore").await.unwrap();
+        assert!(!root.path().join("p").exists());
+        let starts = server.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        for request in starts.iter() {
+            for (sent, requested) in request.mounts[..3]
+                .iter()
+                .zip(&environment.execution.mounts)
+            {
+                assert_eq!(sent.target, requested.target);
+                assert_eq!(sent.create_if_missing, requested.create_if_missing);
+                let source = if sent.target == "/parent" { "p" } else { "p/c" };
+                assert_eq!(
+                    sent.source,
+                    Some(mount::Source::HostPath(
+                        root.path().join(source).display().to_string()
+                    ))
+                );
+                assert_eq!(
+                    sent.create_options,
+                    (sent.target == "/parent").then_some(HostPathCreateOptions {
+                        uid: 10001,
+                        gid: 10002,
+                        mode: 0o700,
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_requires_an_exact_source_match() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut consumer = local_directory(&root.path().join("leaf-other"));
+    consumer.create_if_missing = false;
+    consumer.create_options = None;
+    consumer.options.push("disable_file_handle_sharing".into());
+    let mut environment = spec();
+    environment.execution.mounts.push(consumer);
+    let mut unrelated = local_directory(&root.path().join("leaf"));
+    unrelated.target = "/other".into();
+    for id in ["missing", "unrelated"] {
+        if id == "unrelated" {
+            environment.execution.mounts.push(unrelated.clone());
+        }
+        assert!(matches!(
+            adapter.start(&environment, id, 1, &[]).await,
+            Err(adx_core::Error::Unavailable(_))
+        ));
+        assert!(server.starts.lock().unwrap().is_empty());
+        assert!(!root.path().join("leaf-other").exists());
+        assert!(!root.path().join("leaf").exists());
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_rejection_never_falls_back_or_retries() {
+    let server = Server {
+        host_path_creation: true,
+        settled_error: Some(tonic::Code::FailedPrecondition),
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("leaf");
+    let mut environment = spec();
+    let mut creator = local_directory(&path);
+    creator.create_options = None;
+    environment.execution.mounts.push(creator);
+    server.release.add_permits(1);
+    let result = adapter.start(&environment, "rejected", 1, &[]).await;
+    assert!(matches!(
+        result,
+        Err(adx_core::Error::BackendFailure {
+            code: adx_core::BackendFailureCode::FailedPrecondition,
+            ..
+        })
+    ));
+    assert!(!path.exists());
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].mounts[0].create_if_missing);
+}
+
+#[tokio::test]
+async fn host_path_creation_restore_without_settlement_reconciles_before_a_new_execution() {
+    let server = Server {
+        host_path_creation: true,
+        unsettled_error: Arc::new(Mutex::new(Some(tonic::Code::FailedPrecondition))),
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let leaf = root.path().join("leaf");
+    let mut environment = spec();
+    environment.execution.mounts.push(local_directory(&leaf));
+    let restore = |id, generation| adapter.restore(&environment, id, generation, &[], root.path());
+
+    server.release.add_permits(2);
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::BackendFailure {
+            code: adx_core::BackendFailureCode::FailedPrecondition,
+            ..
+        })
+    ));
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::Unavailable(message)) if message.contains("requires reconciliation")
+    ));
+    assert_eq!(server.starts.lock().unwrap().len(), 1);
+    assert!(!leaf.exists());
+
+    adapter.remove("rejected").await.unwrap();
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.starts_with("list:")));
+    *server.unsettled_error.lock().unwrap() = None;
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::Conflict)
+    ));
+    assert_eq!(server.starts.lock().unwrap().len(), 1);
+    restore("recovered", 2).await.unwrap();
+    adapter.remove("recovered").await.unwrap();
+    assert!(!leaf.exists());
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert!(starts
+        .iter()
+        .all(|s| s.checkpoint_info.is_some() && s.mounts[0].create_if_missing));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn host_path_creation_legacy_worker_keeps_leaf_only_and_sends_no_intent() {
+    use std::os::unix::fs::MetadataExt;
+
+    for runtime_snapshot in [
+        None,
+        Some(Ok(ListAvailableRuntimesResponse {
+            runtime_classes: vec!["runsc".into()],
+            ..Default::default()
+        })),
+        Some(Err(Status::unimplemented("legacy runtime discovery"))),
+    ] {
+        let server = Server {
+            runtime_snapshot,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let owner = root.path().metadata().unwrap();
+        let mut environment = spec();
+        environment
+            .execution
+            .mounts
+            .push(local_directory(&root.path().join("absent/leaf")));
+        assert!(adapter.start(&environment, "nested", 1, &[]).await.is_err());
+        assert!(!root.path().join("absent").exists());
+        assert!(server.starts.lock().unwrap().is_empty());
+
+        let leaf = root.path().join("leaf");
+        let mut mount = local_directory(&leaf);
+        let options = mount.create_options.as_mut().unwrap();
+        options.uid = owner.uid();
+        options.gid = owner.gid();
+        environment.execution.mounts[0] = mount;
+        adapter.start(&environment, "leaf", 1, &[]).await.unwrap();
+        adapter.remove("leaf").await.unwrap();
+        let before = leaf.metadata().unwrap();
+        assert!(before.is_dir());
+        assert_eq!(
+            (before.uid(), before.gid(), before.mode() & 0o777),
+            (owner.uid(), owner.gid(), 0o750)
+        );
+
+        environment.execution.mounts[0]
+            .create_options
+            .as_mut()
+            .unwrap()
+            .mode = "0700".into();
+        server.release.add_permits(1);
+        adapter.start(&environment, "retry", 2, &[]).await.unwrap();
+        let after = leaf.metadata().unwrap();
+        assert_eq!(
+            (after.ino(), after.uid(), after.gid(), after.mode()),
+            (before.ino(), before.uid(), before.gid(), before.mode())
+        );
+        let starts = server.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        for request in starts.iter() {
+            assert!(!request.mounts[0].create_if_missing);
+            assert!(request.mounts[0].create_options.is_none());
+        }
     }
 }
 
@@ -1239,7 +1653,7 @@ async fn every_start_error_is_failed_and_absence_allows_cleanup() {
         // Every failed create is terminal for this execution identity.
         // A definite rejection needs no late-result cleanup retry.
         let (adapter, _server) = connect(Server {
-            unsettled_error: Some(code),
+            unsettled_error: Arc::new(Mutex::new(Some(code))),
             ..Default::default()
         })
         .await;
@@ -2012,7 +2426,7 @@ async fn backend_start_errors_preserve_non_timeout_status_and_message() {
         tonic::Code::DeadlineExceeded,
     ] {
         let (adapter, _server) = connect(Server {
-            unsettled_error: Some(code),
+            unsettled_error: Arc::new(Mutex::new(Some(code))),
             ..Default::default()
         })
         .await;

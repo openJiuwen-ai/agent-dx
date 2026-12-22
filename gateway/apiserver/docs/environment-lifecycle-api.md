@@ -678,48 +678,52 @@ multiple sandboxes accessing the same directory.
 
 
 For runsc host/Volume bind mounts, callers may explicitly request
-`options: ["rw", "disable_file_handle_sharing"]`. ADXlet temporarily normalizes
-only this requested option in the node-to-sandboxd request: one copy for local
-sources, no input copy for NFS/FUSE where the pinned runsc automatically adds it.
-The persisted spec is unchanged. This workaround is removable once runsc's
-automatic append is idempotent; it is not enabled for unmarked mounts or other
-runtimes. Failure to observe a prepared source, including unresolved autofs,
-fails creation/restore rather than guessing its filesystem type.
+`options: ["rw", "disable_file_handle_sharing"]`. The component preparing the source normalizes
+this option once for runsc. Adxlet handles existing and legacy mounts.
+For delegated creation sandboxd observes the opened directory, keeping one
+copy locally and letting runsc supply its automatic copy on NFS/FUSE. An
+unresolved autofs source fails the operation. The persisted spec is unchanged.
 
-`create_if_missing` is an optional boolean on each mount (default `false`). It is
-accepted only for Local bind sources; other sources/types return InvalidArgument.
-Activator forwards it with the rendered path. Environment storage and RPC retain
-it, and adxlet applies it before both sandbox start and restore; sandboxd receives
-the resulting ordinary Local mount. No node directory policy is required.
+`create_if_missing` is an optional boolean for Local directory binds. False
+or omitted grants no creation permission. Invalid types or source combinations
+return InvalidArgument. The API Server checks path syntax, the denylist and
+`allowed_host_paths` before scheduling. The Environment spec retains the flag.
+Adxlet checks the selected runtime on each start and restore. With
+`supports_host_path_creation` it forwards the intent and creation options to
+sandboxd without touching the source. A failed preparation fails the operation.
+A legacy backend keeps Adxlet's leaf-only initialization.
 
-When enabled, only the final source directory is created (mode 0755 subject to the
-node umask, owned by the node process). Its parents must already exist. All source
-components are opened without following symlinks. Existing directories and their
-ownership are preserved; existing regular files are rejected. I/O failures prevent
-runtime creation. This flag is permission to recreate a missing directory on a
-later request; it is not a data-loss detector or an exclusive-access lock. Deployment
-must provision the shared parent, verify SFS before admission, and restrict Local
-mount APIs to trusted callers. No data is deleted when the sandbox is deleted.
+For a delegated directory bind, a non-creating target may use the same source
+with trailing slashes. Adxlet sends the creator's spelling for both targets.
+It does not resolve symlinks, rewrite interior components or grant creation to
+the other target. A missing source with no creator still fails.
 
+sandboxd prepares each shared directory once, in the order of the first
+creation request for each source. To set attributes on a new parent, request
+the parent before its child. A non-creating target for the child may appear
+anywhere. Targets keep their order and independent runsc options. Existing
+directories retain their attributes on retries and restore.
+
+On an [enabled worker](../../../docs/deployment/standalone.md#hostpath),
+sandboxd verifies the exact backing mount and rejects symlinks, nested mounts
+and non-directory components even when creation is disabled. With the flag
+enabled it creates missing directories below that root, never the root itself. Outside
+configured roots the parent must already exist. New parents and default leaves
+use 0755 subject to the creating process's umask and filesystem inheritance.
+Existing directories retain their data, ownership and permissions. Deletion
+leaves the data in place. Creation can recreate a missing directory on restore
+but cannot recover lost data or coordinate application writers.
 
 Local mounts with `create_if_missing: true` may also specify
 `"create_options":{"uid":10001,"gid":10001,"mode":"0700"}`. All three fields
-are required: uid/gid are integers from 0 through 4294967294, and mode is a
-four-digit octal string from `0000` through `0777`. Invalid attributes or
-`create_options` without `create_if_missing: true` return InvalidArgument (HTTP 400).
-The options pass through Environment storage and RPC to adxlet. Only newly created
-directories receive these attributes; existing data, ownership and permissions
-remain unchanged. Without these options, the default creation behavior above
-is preserved. The node creates the final directory directly and sets ownership
-and permissions through its descriptor only when this call created it. Concurrent
-mkdir calls that find an existing directory reuse it without changing attributes.
-Creation and attribute initialization are not atomic: concurrent first use or a
-process interruption can observe incomplete attributes. Permission or filesystem
-errors fail this start/restore attempt and leave the directory for operator repair;
-existing directories are never automatically repaired, removed or renamed. No
-fallback to more permissive access is applied. The shared filesystem must permit
-ownership and permission changes, with no renameat2 requirement. A node release
-supporting these options is required before templates use them; this behavior has local component coverage, not a runsc/SFS end-to-end claim.
+are required. UID and GID range from 0 through 4294967294. Mode is a four-digit
+octal string from `0000` through `0777`. Invalid attributes or options without
+creation return InvalidArgument (HTTP 400). These attributes apply exclusively
+to a newly created leaf. Under a verified root sandboxd publishes the
+initialized directory with `renameat2(RENAME_NOREPLACE)`, preserving a concurrent
+winner. The filesystem must support that operation and ownership changes.
+Legacy and unconfigured leaf-only paths initialize in place, so an interrupted
+initialization there may require operator repair.
 
 Instance summaries include runtime_id, sandbox_ip, node_id, generation and node_ip from the current assignment and runtime. These fields describe observed placement; they do not include execution environment variables or credentials.
 

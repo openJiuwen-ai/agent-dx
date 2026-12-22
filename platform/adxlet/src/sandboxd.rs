@@ -6,7 +6,7 @@ use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
 use adx_core::{EnvironmentSpec, Error, Result, UnsupportedCapability};
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -407,12 +407,23 @@ impl Sandboxd {
             .list_available_runtimes(self.request(proto::ListAvailableRuntimesRequest {}))
             .await
         {
-            Ok(r) => Ok(r
-                .into_inner()
-                .runtimes
-                .into_iter()
-                .find(|r| r.runtime_class == runtime)),
-            Err(e) if e.code() == Code::Unimplemented => Ok(None),
+            Ok(r) => {
+                let snapshot = r.into_inner();
+                // Older servers can list classes without capability records.
+                // A missing class is different from an advertised legacy runtime.
+                Ok(snapshot
+                    .runtimes
+                    .into_iter()
+                    .find(|r| r.runtime_class == runtime)
+                    .or_else(|| {
+                        snapshot
+                            .runtime_classes
+                            .iter()
+                            .any(|name| name == runtime)
+                            .then(proto::RuntimeInfo::default)
+                    }))
+            }
+            Err(e) if e.code() == Code::Unimplemented => Ok(Some(proto::RuntimeInfo::default())),
             Err(e) => Err(unavailable(e)),
         }
     }
@@ -476,6 +487,15 @@ impl Sandboxd {
                 "sandboxd selective egress is unavailable".into(),
             ));
         }
+        if capabilities.is_none() && spec.execution.mounts.iter().any(|m| m.create_if_missing) {
+            return Err(Error::Unavailable(format!(
+                "sandboxd runtime {} is unavailable for HostPath creation",
+                spec.runtime_class
+            )));
+        }
+        let delegate_creation = capabilities
+            .as_ref()
+            .is_some_and(|info| info.supports_host_path_creation);
         if let Some(info) = capabilities {
             if info.supports_checkpoint_restore {
                 config.env.insert(
@@ -488,8 +508,19 @@ impl Sandboxd {
             }
         }
         let mut request = start_request(spec, runtime_id, generation, devices, &config)?;
-        crate::managed_mounts::prepare(spec).await?;
-        runsc_mounts::normalize(&mut request).await?;
+        let delegated = if delegate_creation {
+            align_delegated_host_paths(&mut request.mounts)
+        } else {
+            // Legacy sandboxd only accepts prepared sources. Never retry a failed
+            // delegated operation locally: the worker may have rejected its backing mount.
+            crate::managed_mounts::prepare(spec).await?;
+            for mount in &mut request.mounts {
+                mount.create_if_missing = false;
+                mount.create_options = None;
+            }
+            HashSet::new()
+        };
+        runsc_mounts::normalize(&mut request, delegated).await?;
         Ok(self.request(request))
     }
 
@@ -1024,6 +1055,7 @@ pub(crate) fn build_start_request(
                 } else {
                     proto::mount::Source::HostPath(e.bootstrap.root.clone())
                 }),
+                ..Default::default()
             }]
         }));
     }
@@ -1039,6 +1071,7 @@ pub(crate) fn build_start_request(
                     runtime.join(name).display().to_string(),
                 )),
                 options: vec!["ro".into(), "bind".into()],
+                ..Default::default()
             });
         };
         mount("init", "/__adx_init");
@@ -1066,6 +1099,7 @@ pub(crate) fn build_start_request(
             .map(str::to_owned)
             .collect(),
             source: Some(proto::mount::Source::HostPath("devpts".into())),
+            ..Default::default()
         });
     }
     let image_process_config = environment.map_or(
@@ -1266,6 +1300,35 @@ fn environment_rootfs(value: &adx_core::execution::Rootfs) -> Result<proto::Root
     })
 }
 
+// A creator names a validated directory. Only for that directory may a
+// consumer drop trailing slashes. Keep file binds and interior components
+// untouched, and use the same spelling for runsc inspection and the RPC.
+fn align_delegated_host_paths(mounts: &mut [proto::Mount]) -> HashSet<String> {
+    let delegated: HashSet<_> = mounts
+        .iter()
+        .filter(|mount| mount.create_if_missing && mount.r#type == "bind")
+        .filter_map(|mount| match &mount.source {
+            Some(proto::mount::Source::HostPath(path)) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    if delegated.is_empty() {
+        return delegated;
+    }
+    for mount in mounts
+        .iter_mut()
+        .filter(|m| !m.create_if_missing && m.r#type == "bind")
+    {
+        if let Some(proto::mount::Source::HostPath(path)) = &mut mount.source {
+            let directory = path.trim_end_matches('/');
+            if directory.len() != path.len() && delegated.contains(directory) {
+                path.truncate(directory.len());
+            }
+        }
+    }
+    delegated
+}
+
 fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount> {
     use adx_core::execution::StorageSource;
     let inline = value.source.inline()?;
@@ -1288,6 +1351,15 @@ fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount>
         target: value.target.clone(),
         options,
         source: Some(source),
+        create_if_missing: value.create_if_missing,
+        create_options: match &value.create_options {
+            Some(options) => Some(proto::HostPathCreateOptions {
+                uid: options.uid,
+                gid: options.gid,
+                mode: options.mode_bits()?,
+            }),
+            None => None,
+        },
     })
 }
 
@@ -2157,6 +2229,30 @@ fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn only_consumers_of_the_delegated_directory_drop_trailing_slashes() {
+        let bind = |path: &str| proto::Mount {
+            r#type: "bind".into(),
+            source: Some(proto::mount::Source::HostPath(path.into())),
+            ..Default::default()
+        };
+        let mut mounts = [
+            bind("/data/leaf/"),
+            bind("/data/leaf"),
+            bind("/data//leaf/"),
+            bind("/data/other/../leaf/"),
+            bind("/data/leaf/child/"),
+            bind("/data/file/"),
+            bind("/data/leaf/"),
+        ];
+        mounts[1].create_if_missing = true;
+        mounts[6].r#type = "tmpfs".into();
+        let mut expected = mounts.clone();
+        expected[0] = bind("/data/leaf");
+        align_delegated_host_paths(&mut mounts);
+        assert_eq!(mounts, expected);
+    }
 
     fn selective_spec() -> EnvironmentSpec {
         let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
