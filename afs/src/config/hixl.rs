@@ -8,10 +8,10 @@ use super::{
     AuthMode, DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_WINDOWS_PER_HOME, Role,
     invalid,
 };
-use crate::node::storage::MAX_TRANSFER_BYTES;
 use afs_error::Result;
 use afs_transport::hixl::{
     FabricMemOptions, FabricMemUnfold, GroupHostBudget, MAX_DIRECT_REGISTRATIONS,
+    MAX_READER_ASYNC_DEPTH, WINDOW_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -79,14 +79,11 @@ pub struct HixlConfig {
     pub engine_ip: Option<IpAddr>,
     /// First engine port; each device adds its local device ID.
     pub engine_base_port: u16,
-    pub window_bytes: usize,
     pub receive_slots: usize,
+    /// Maximum in-flight direct Reader submissions per lane; zero keeps reads synchronous.
+    pub reader_async_depth: usize,
     /// Export slots per configured session, multiplied per device lane.
     pub export_slots_per_session: usize,
-    /// Idle peer control-session reuse limit, 1..=20000 ms. Sources close a
-    /// session after 30 s without activity, so a reader never reuses one past
-    /// 20 s.
-    pub session_idle_ms: u64,
     /// Relay through device memory instead of registering Host slots directly.
     pub buffer_pool: bool,
     /// Use Host Fabric windows over HCCS, without a Device relay pool.
@@ -101,41 +98,24 @@ pub struct HixlConfig {
     /// Total Host window pool budget across all HIXL lanes on this Node.
     pub node_host_pool_budget_bytes: u64,
     /// Target upper bound for one OwnerFs read-ahead window. The negotiated
-    /// capacity is `min(local window_bytes, Home window_bytes) * shared slots`,
+    /// capacity is `min(4 MiB, advertised Home slot size) * shared slots`,
     /// so a smaller Home window shortens prepares below this value. Defaults to
     /// 32 MiB, eight 4 MiB windows, so the next prepare overlaps the current
     /// one; the comparison is recorded in the deployment guide.
     pub ownerfs_read_group_bytes: usize,
-    /// 1 fetches windows on demand; 2 also prefetches the next window. Defaults
-    /// to 2 so the next prepare overlaps the consumption of the current window;
-    /// the comparison is recorded in the deployment guide.
-    pub ownerfs_read_group_max_inflight: usize,
     /// Process budget for cached and prefetching OwnerFs windows and resident
-    /// directory batches. Defaults to 1 GiB, which holds sixteen 32 MiB
+    /// directory batches. Defaults to 1 GiB, which holds thirty-two 32 MiB
     /// batches, so several directories can be read concurrently.
     pub ownerfs_read_group_host_budget_bytes: u64,
-    /// Auto only enables windows for files at least this large at open.
-    pub ownerfs_min_file_bytes: u64,
-    /// Minimum size of one buffered write for Auto to try HIXL (inclusive).
-    pub ownerfs_min_write_bytes: usize,
-    /// Allow buffered HIXL writes on both ingress and Home.
-    pub ownerfs_buffered_writes: bool,
     /// Enable cross-request caching only for immutable, long-lived read grants.
     pub ownerfs_snapshot_reads: bool,
-    /// Nodes explicitly trusted to share this runtime's registered HIXL slots.
+    /// Nodes explicitly trusted to share this runtime's HIXL slots.
     pub trusted_peers: Vec<String>,
     /// Total in-flight OwnerFs read and buffered write windows per Home across
     /// all lanes. Defaults to 8 and sizes each lane's export pool.
     pub ownerfs_sessions_per_home: usize,
-    /// Serves read-only opens of small files from directory batches: one Home
-    /// prepare packs a run of files of one directory into the export slots.
-    pub ownerfs_batch_read: bool,
-    /// Largest file a directory batch packs, 4097..=4 MiB; above
-    /// `window_bytes` the slot size applies, since files never span slots.
-    pub ownerfs_batch_max_file_bytes: u64,
 }
 
-const MAX_OWNERFS_HIXL_MIN_FILE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 /// Maximum number of receive or total export slots on a lane.
 pub(crate) const MAX_OWNERFS_HIXL_SLOTS_PER_POOL: usize =
     afs_transport::hixl::MAX_HOST_SLOTS_PER_POOL;
@@ -143,10 +123,6 @@ pub(crate) const MAX_OWNERFS_HIXL_SLOTS_PER_POOL: usize =
 /// Maximum number of control sessions a Home accepts per peer.
 #[cfg(feature = "ownerfs")]
 pub(crate) const MAX_OWNERFS_HIXL_SESSIONS_PER_HOME: usize = 32;
-
-/// Files up to the OwnerFs OPEN prefetch limit arrive inside the OPEN reply.
-const MIN_OWNERFS_HIXL_BATCH_FILE_BYTES: u64 = 4096 + 1;
-const MAX_OWNERFS_HIXL_BATCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Default for HixlConfig {
     fn default() -> Self {
@@ -157,10 +133,9 @@ impl Default for HixlConfig {
             devices: Vec::new(),
             engine_ip: None,
             engine_base_port: 20_000,
-            window_bytes: afs_transport::hixl::DEFAULT_WINDOW_BYTES,
             receive_slots: afs_transport::hixl::DEFAULT_RECEIVE_SLOTS,
+            reader_async_depth: 0,
             export_slots_per_session: 32,
-            session_idle_ms: 20_000,
             buffer_pool: false,
             fabric_mem: false,
             fabric_mem_unfold: None,
@@ -172,16 +147,10 @@ impl Default for HixlConfig {
             buffer_pool_size_mib: 8,
             node_host_pool_budget_bytes: budget.host_bytes,
             ownerfs_read_group_bytes: 32 * 1024 * 1024,
-            ownerfs_read_group_max_inflight: 2,
             ownerfs_read_group_host_budget_bytes: 1024 * 1024 * 1024,
-            ownerfs_min_file_bytes: 1024 * 1024,
-            ownerfs_min_write_bytes: 512 * 1024,
-            ownerfs_buffered_writes: false,
             ownerfs_snapshot_reads: false,
             trusted_peers: Vec::new(),
             ownerfs_sessions_per_home: 8,
-            ownerfs_batch_read: true,
-            ownerfs_batch_max_file_bytes: MAX_OWNERFS_HIXL_BATCH_FILE_BYTES,
         }
     }
 }
@@ -268,6 +237,24 @@ impl HixlConfig {
         Ok(())
     }
 
+    /// Keep room for a full read group while retaining another snapshot group.
+    pub(crate) fn reader_shared_slots(&self) -> bool {
+        self.ownerfs_snapshot_reads
+            && !self.fabric_mem
+            && self.receive_slots / 2 >= self.ownerfs_read_group_bytes.div_ceil(WINDOW_BYTES)
+    }
+
+    /// A second window is useful only if both windows fit in the cache budget.
+    pub(crate) fn read_group_max_inflight(&self) -> usize {
+        if u64::try_from(self.ownerfs_read_group_bytes)
+            .is_ok_and(|bytes| bytes <= self.ownerfs_read_group_host_budget_bytes / 2)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
     fn checked_host_pool_slots(&self) -> Result<usize> {
         if !(1..=MAX_OWNERFS_HIXL_WINDOWS_PER_HOME).contains(&self.ownerfs_sessions_per_home) {
             return Err(invalid(format!(
@@ -279,6 +266,18 @@ impl HixlConfig {
                 "hixl.receive_slots must be in 1..={MAX_OWNERFS_HIXL_SLOTS_PER_POOL} per lane (got {})",
                 self.receive_slots
             )));
+        }
+        if self.reader_async_depth > MAX_READER_ASYNC_DEPTH.min(self.receive_slots) {
+            return Err(invalid(format!(
+                "hixl.reader_async_depth must be in 0..={MAX_READER_ASYNC_DEPTH} and not exceed receive_slots"
+            )));
+        }
+        if self.reader_async_depth != 0
+            && (self.buffer_pool || (self.transport == HixlTransport::Hccs && !self.fabric_mem))
+        {
+            return Err(invalid(
+                "hixl.reader_async_depth requires direct RoCE, UB CTP or HCCS FabricMem",
+            ));
         }
         let export_slots = self
             .export_slots_per_session
@@ -329,28 +328,20 @@ impl HixlConfig {
                 "HIXL transport hccs requires either fabric_mem or buffer_pool",
             ));
         }
-        if self.ownerfs_min_write_bytes > MAX_TRANSFER_BYTES {
-            return Err(invalid(format!(
-                "hixl.ownerfs_min_write_bytes must be in 0..={MAX_TRANSFER_BYTES}"
-            )));
-        }
         let lanes = self.devices.len();
         let buffer_pool_bytes = self
             .buffer_pool_count
             .checked_mul(self.buffer_pool_size_mib)
             .and_then(|mib| mib.checked_mul(2))
             .and_then(|pools| pools.checked_mul(1024 * 1024));
-        if self.window_bytes == 0
-            || self.window_bytes > 4 * 1024 * 1024
-            || !(1..=20_000).contains(&self.session_idle_ms)
-            || self.buffer_pool_count == 0
+        if self.buffer_pool_count == 0
             || self.buffer_pool_count > 64
             || self.buffer_pool_size_mib == 0
             || self.buffer_pool_size_mib > 64
             || buffer_pool_bytes.is_none_or(|bytes| bytes > 512 * 1024 * 1024)
         {
             return Err(invalid(
-                "HIXL requires nonzero windows up to 4 MiB, 1..=64 HBM buffer-pool count and size, <=512 MiB HBM per lane, and session_idle_ms in 1..=20000",
+                "HIXL requires 1..=64 HBM buffer-pool count and size, <=512 MiB HBM per lane",
             ));
         }
         let enabled = self.enabled(data_mode, ownerfs);
@@ -396,33 +387,17 @@ impl HixlConfig {
         let slot_capacity = self
             .receive_slots
             .min(self.export_slots_per_session)
-            .checked_mul(self.window_bytes);
-        let inflight_bytes = u64::try_from(self.ownerfs_read_group_bytes)
-            .ok()
-            .and_then(|bytes| {
-                u64::try_from(self.ownerfs_read_group_max_inflight)
-                    .ok()
-                    .and_then(|inflight| bytes.checked_mul(inflight))
-            });
-        if self.ownerfs_read_group_bytes < self.window_bytes
+            .checked_mul(WINDOW_BYTES);
+        if self.ownerfs_read_group_bytes < WINDOW_BYTES
             || self.ownerfs_read_group_bytes > MAX_OWNERFS_HIXL_READ_GROUP_BYTES
-            || !self
-                .ownerfs_read_group_bytes
-                .is_multiple_of(self.window_bytes)
+            || !self.ownerfs_read_group_bytes.is_multiple_of(WINDOW_BYTES)
             || slot_capacity.is_none_or(|capacity| self.ownerfs_read_group_bytes > capacity)
-            || !(1..=2).contains(&self.ownerfs_read_group_max_inflight)
-            || inflight_bytes.is_none_or(|bytes| self.ownerfs_read_group_host_budget_bytes < bytes)
-            || self.ownerfs_min_file_bytes > MAX_OWNERFS_HIXL_MIN_FILE_BYTES
+            || u64::try_from(self.ownerfs_read_group_bytes)
+                .ok()
+                .is_none_or(|bytes| self.ownerfs_read_group_host_budget_bytes < bytes)
         {
             return Err(invalid(
-                "hixl.ownerfs_read_group_bytes must be a multiple of window_bytes up to 128 MiB and min(receive_slots, export_slots_per_session) windows, ownerfs_read_group_max_inflight must be 1 or 2, ownerfs_read_group_host_budget_bytes must cover every in-flight window, and ownerfs_min_file_bytes must be <= 1 TiB",
-            ));
-        }
-        if !(MIN_OWNERFS_HIXL_BATCH_FILE_BYTES..=MAX_OWNERFS_HIXL_BATCH_FILE_BYTES)
-            .contains(&self.ownerfs_batch_max_file_bytes)
-        {
-            return Err(invalid(
-                "hixl.ownerfs_batch_max_file_bytes must be 4097..=4194304",
+                "hixl.ownerfs_read_group_bytes must be a multiple of 4 MiB up to 128 MiB, fit both slot pools and be covered by ownerfs_read_group_host_budget_bytes",
             ));
         }
         Ok(())
@@ -547,8 +522,9 @@ impl HixlConfig {
             device_id: device.device_id,
             engine_id: device.engine_id.clone(),
             device_listen_port: device.device_listen_port,
-            window_bytes: self.window_bytes,
             receive_slots: self.receive_slots,
+            reader_async_depth: self.reader_async_depth,
+            reader_shared_slots: self.reader_shared_slots(),
             export_slots,
             transport: match self.transport {
                 HixlTransport::Roce => afs_transport::hixl::ReadTransport::Roce,
@@ -624,7 +600,8 @@ pub(super) fn validate(role: Role, cfg: &super::Config) -> Result<()> {
 #[cfg(test)]
 mod hixl_config_tests {
     use super::super::FileConfig;
-    use super::{DataMode, HixlConfig, HixlDeployment, HixlDeviceConfig, Role};
+    use super::{DataMode, HixlConfig, HixlDeployment, HixlDeviceConfig, HixlTransport, Role};
+    use afs_transport::hixl::WINDOW_BYTES;
 
     fn ownerfs_deployment() -> HixlDeployment {
         HixlDeployment {
@@ -661,17 +638,57 @@ mod hixl_config_tests {
     }
 
     #[test]
-    fn auto_write_threshold_defaults_to_512_kib_and_accepts_the_full_request_range() {
-        assert_eq!(HixlConfig::default().ownerfs_min_write_bytes, 512 * 1024);
-        for size in [0, 512 * 1024, 1024 * 1024, 1024 * 1024 + 1] {
-            let config = HixlConfig {
-                ownerfs_min_write_bytes: size,
+    fn snapshot_sharing_requires_two_full_groups_without_fabric_mem() {
+        for (transport, buffer_pool, fabric_mem) in [
+            (HixlTransport::Roce, false, false),
+            (HixlTransport::UbCtp, false, false),
+            (HixlTransport::Roce, true, false),
+            (HixlTransport::Hccs, true, false),
+            (HixlTransport::Hccs, false, true),
+        ] {
+            let mut config = HixlConfig {
+                transport,
+                buffer_pool,
+                fabric_mem,
+                ownerfs_read_group_bytes: 8 * WINDOW_BYTES,
+                receive_slots: 16,
                 ..ownerfs_config()
             };
-            assert_eq!(
-                config.validate(Role::Node, ownerfs_deployment()).is_ok(),
-                size <= 1024 * 1024
-            );
+            assert!(!config.reader_shared_slots());
+            config.ownerfs_snapshot_reads = true;
+            for (budget_mib, depth) in [(32, 1), (64, 2)] {
+                config.ownerfs_read_group_host_budget_bytes = budget_mib * 1024 * 1024;
+                assert_eq!(config.read_group_max_inflight(), depth);
+                for slots in 8..=15 {
+                    config.receive_slots = slots;
+                    assert!(!config.reader_shared_slots());
+                }
+                for slots in [16, 24] {
+                    config.receive_slots = slots;
+                    assert_eq!(config.reader_shared_slots(), !fabric_mem);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_group_depth_depends_on_the_number_of_whole_groups_in_budget() {
+        let mut config = HixlConfig {
+            ownerfs_read_group_bytes: 4 * WINDOW_BYTES,
+            ..ownerfs_config()
+        };
+        let group = u64::try_from(config.ownerfs_read_group_bytes).unwrap();
+        config.ownerfs_read_group_host_budget_bytes = group - 1;
+        assert!(config.validate(Role::Node, ownerfs_deployment()).is_err());
+        for (budget, depth) in [
+            (group, 1),
+            (2 * group - 1, 1),
+            (2 * group, 2),
+            (3 * group, 2),
+        ] {
+            config.ownerfs_read_group_host_budget_bytes = budget;
+            config.validate(Role::Node, ownerfs_deployment()).unwrap();
+            assert_eq!(config.read_group_max_inflight(), depth);
         }
     }
 
@@ -759,36 +776,11 @@ mod hixl_config_tests {
                 receive_slots: 2,
                 ..auto.clone()
             },
-            HixlConfig {
-                ownerfs_read_group_max_inflight: 3,
-                ..auto.clone()
-            },
-            HixlConfig {
-                ownerfs_read_group_max_inflight: 2,
-                ownerfs_read_group_host_budget_bytes: 16 * 1024 * 1024,
-                ..auto.clone()
-            },
-            HixlConfig {
-                ownerfs_min_file_bytes: 2 * 1024 * 1024 * 1024 * 1024,
-                ..auto.clone()
-            },
-            HixlConfig {
-                ownerfs_batch_max_file_bytes: 4096,
-                ..auto.clone()
-            },
-            HixlConfig {
-                ownerfs_batch_max_file_bytes: 4 * 1024 * 1024 + 1,
-                ..auto.clone()
-            },
         ];
         for config in cases {
             assert!(config.validate(Role::Node, ownerfs).is_err());
         }
-        let prefetch = HixlConfig {
-            ownerfs_read_group_max_inflight: 2,
-            ..auto
-        };
-        assert!(prefetch.validate(Role::Node, ownerfs).is_ok());
+        assert!(auto.validate(Role::Node, ownerfs).is_ok());
     }
 
     #[test]
@@ -910,24 +902,22 @@ mod hixl_config_tests {
         let config = HixlConfig::default();
         assert!(!config.enabled(DataMode::Auto, true));
         assert_eq!(config.ownerfs_read_group_bytes, 32 * 1024 * 1024);
-        assert_eq!(config.ownerfs_read_group_max_inflight, 2);
+        assert_eq!(config.read_group_max_inflight(), 2);
         assert_eq!(
             config.ownerfs_read_group_host_budget_bytes,
             1024 * 1024 * 1024
         );
-        assert!(config.ownerfs_batch_read);
-        assert_eq!(config.ownerfs_batch_max_file_bytes, 4 * 1024 * 1024);
+        assert!(!config.reader_shared_slots());
         let parsed: HixlConfig = toml::from_str(
             r#"
                 devices = [{ device_id = 0, engine_id = "127.0.0.1:7920" }]
                 ownerfs_read_group_bytes = 33554432
-                ownerfs_read_group_max_inflight = 2
-                ownerfs_batch_read = false
-                ownerfs_batch_max_file_bytes = 1048576
+                ownerfs_read_group_host_budget_bytes = 33554432
             "#,
         )
         .unwrap();
         assert!(parsed.enabled(DataMode::Auto, true));
+        assert_eq!(parsed.read_group_max_inflight(), 1);
         assert_eq!(parsed.ownerfs_read_group_bytes, 32 * 1024 * 1024);
         assert!(parsed.validate(Role::Node, ownerfs_deployment()).is_ok());
     }
@@ -972,20 +962,6 @@ mod hixl_config_tests {
     }
 
     #[test]
-    fn session_idle_stays_below_the_source_session_ttl() {
-        assert_eq!(HixlConfig::default().session_idle_ms, 20_000);
-        for (idle_ms, valid) in [(0, false), (1, true), (20_000, true), (20_001, false)] {
-            let mut config = valid_multi_device_config();
-            config.session_idle_ms = idle_ms;
-            assert_eq!(
-                validate_hixl_disabled(&config).is_ok(),
-                valid,
-                "session_idle_ms = {idle_ms}"
-            );
-        }
-    }
-
-    #[test]
     fn device_options_keep_configured_order_and_copy_shared_runtime_budgets() {
         let config = valid_multi_device_config();
         let options = config.runtime_options_per_device().unwrap();
@@ -995,7 +971,6 @@ mod hixl_config_tests {
         assert_eq!(options[0].engine_id, "127.0.0.1:7920");
         assert_eq!(options[1].device_id, 4);
         assert_eq!(options[1].engine_id, "127.0.0.1:7921");
-        assert_eq!(options[0].window_bytes, options[1].window_bytes);
         assert_eq!(options[0].receive_slots, options[1].receive_slots);
         assert_eq!(options[0].export_slots, options[1].export_slots);
         assert_eq!(options[0].buffer_pool_count, options[1].buffer_pool_count);
@@ -1051,7 +1026,6 @@ mod hixl_config_tests {
         let mut config = valid_multi_device_config();
         config.receive_slots = 8;
         config.export_slots_per_session = 4;
-        config.window_bytes = 4 * 1024 * 1024;
         config.devices = (0..16)
             .map(|device_id| HixlDeviceConfig {
                 device_id,

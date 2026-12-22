@@ -4,14 +4,17 @@ mod export;
 mod metrics;
 
 use afs_transport::hixl::{
-    EngineInfo, HixlError, HixlErrorKind, HixlReadOutcome, HixlRuntime, HixlRuntimeGroup,
+    EngineInfo, HixlError, HixlErrorKind, HixlReadOutcome, HixlReadTiming, HixlRuntime,
+    HixlRuntimeGroup,
 };
 pub(crate) use export::{ExportProvider, PendingExport, runtime_export_provider};
 pub use metrics::HixlMetrics;
 pub(crate) use metrics::{Operation, observe_optional};
+use prost::bytes::Bytes;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub(crate) fn runtime_error(error: HixlError) -> afs_error::Error {
     let code = match error.kind {
@@ -45,6 +48,14 @@ pub(crate) trait TransferLane: Send + Sync {
         output: Vec<u8>,
         deadline: Instant,
     ) -> Result<HixlReadOutcome, HixlError>;
+
+    /// Keeps the completed direct slots alive instead of copying their payload.
+    fn read_pinned(
+        self: Arc<Self>,
+        peer: &str,
+        windows: &[(u64, usize)],
+        deadline: Instant,
+    ) -> Result<(Vec<Bytes>, HixlReadTiming), HixlError>;
 
     /// Completes a native WRITE into the peer's still-reserved windows.
     fn write_batch(
@@ -114,6 +125,16 @@ impl TransferLane for HixlRuntime {
         deadline: Instant,
     ) -> Result<HixlReadOutcome, HixlError> {
         self.read_batch_timed_into(peer, windows, output, deadline)
+    }
+
+    fn read_pinned(
+        self: Arc<Self>,
+        peer: &str,
+        windows: &[(u64, usize)],
+        deadline: Instant,
+    ) -> Result<(Vec<Bytes>, HixlReadTiming), HixlError> {
+        let (slots, timing) = self.read_pinned_batch(peer, windows, deadline)?;
+        Ok((slots.into_iter().map(Bytes::from_owner).collect(), timing))
     }
 
     fn write_batch(
@@ -236,17 +257,30 @@ async fn quarantine_lane(runtime: &Arc<dyn TransferRuntime>, lane: usize) {
     let _ = tokio::task::spawn_blocking(move || runtime.quarantine_lane(lane)).await;
 }
 
+/// The native slot owners must drop before returning either admission permit.
+pub(crate) enum ReadBody {
+    Copied(Vec<u8>),
+    Pinned {
+        parts: Vec<Bytes>,
+        receive: OwnedSemaphorePermit,
+        retention: OwnedSemaphorePermit,
+    },
+}
+
 /// The caller must let the owned operation finish if it stops waiting.
 /// Native completion is reported separately from checksum validation.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_batch(
     runtime: &Arc<dyn TransferRuntime>,
+    receive_permits: &[Arc<tokio::sync::Semaphore>],
+    retention: Option<Arc<tokio::sync::Semaphore>>,
     metrics: Option<&HixlMetrics>,
     lane_id: usize,
     engine: String,
     slots: Vec<ReadWindow>,
     checksum: SlotChecksum,
     deadline: Instant,
-) -> Result<Vec<u8>, ReadFailure> {
+) -> Result<ReadBody, ReadFailure> {
     let bad_length = || ReadFailure::before_submit(protocol_error("HIXL read length overflow"));
     let windows = slots
         .iter()
@@ -263,18 +297,96 @@ pub(crate) async fn read_batch(
     let native = runtime
         .lane(lane_id)
         .ok_or_else(|| ReadFailure::before_submit(protocol_error("HIXL local lane disappeared")))?;
-    let buffer = native
-        .prepare_read_batch_buffer(read)
-        .map_err(|error| ReadFailure::before_submit(runtime_error(error)))?;
+    // Charge only the descriptors actually returned by Home. Waiting here
+    // never blocks the ACL owner that must process completed slot releases.
+    let permits = receive_permits.get(lane_id).ok_or_else(|| {
+        ReadFailure::before_submit(protocol_error("HIXL receive pool disappeared"))
+    })?;
+    let count = u32::try_from(windows.len()).map_err(|_| bad_length())?;
+    let started = Instant::now();
+    let acquired =
+        tokio::time::timeout_at(deadline.into(), permits.clone().acquire_many_owned(count)).await;
+    observe_optional(
+        metrics,
+        Operation::ReceiveSlotWait,
+        started.elapsed(),
+        matches!(acquired, Ok(Ok(_))),
+    );
+    let permit = acquired
+        .map_err(|_| {
+            ReadFailure::before_submit(afs_error::Error::coded(
+                afs_error::CLIENT_DEADLINE_EXCEEDED,
+                "HIXL receive slot admission timed out",
+            ))
+        })?
+        .map_err(|_| ReadFailure::before_submit(protocol_error("HIXL receive pool closed")))?;
+    enum TransferError {
+        Native(HixlError),
+        Completed(HixlError),
+    }
+    enum Target {
+        Retain(Arc<tokio::sync::Semaphore>),
+        Copy(Vec<u8>),
+    }
+    let target = match retention {
+        Some(retention) => Target::Retain(retention),
+        None => Target::Copy(
+            native
+                .prepare_read_batch_buffer(read)
+                .map_err(|error| ReadFailure::before_submit(runtime_error(error)))?,
+        ),
+    };
     let started = Instant::now();
     let transfer = tokio::task::spawn_blocking(move || {
-        native.read_batch_timed_into(&engine, &windows, buffer, deadline)
+        // Detached waiters must not release admission while DMA is active.
+        match target {
+            Target::Retain(pool) => {
+                let (parts, mut timing) = native
+                    .clone()
+                    .read_pinned(&engine, &windows, deadline)
+                    .map_err(TransferError::Native)?;
+                // As with push replies, only completed batches compete for cache space.
+                // Never wait for an old reply to drop while holding receive admission.
+                let Ok(retention) = pool.try_acquire_many_owned(count) else {
+                    let mut output = native
+                        .prepare_read_batch_buffer(read)
+                        .map_err(TransferError::Completed)?;
+                    let copy_started = Instant::now();
+                    for part in &parts {
+                        output.extend_from_slice(part);
+                    }
+                    timing.output_copy = Some(copy_started.elapsed());
+                    drop(parts);
+                    drop(permit);
+                    return Ok((ReadBody::Copied(output), timing));
+                };
+                Ok((
+                    ReadBody::Pinned {
+                        parts,
+                        receive: permit,
+                        retention,
+                    },
+                    timing,
+                ))
+            }
+            Target::Copy(buffer) => {
+                let outcome = native
+                    .read_batch_timed_into(&engine, &windows, buffer, deadline)
+                    .map_err(TransferError::Native)?;
+                drop(permit);
+                Ok::<_, TransferError>((ReadBody::Copied(outcome.bytes), outcome.timing))
+            }
+        }
     })
     .await;
     let elapsed = started.elapsed();
-    let outcome = match transfer {
+    let (body, timing) = match transfer {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => {
+        Ok(Err(TransferError::Completed(error))) => {
+            observe_optional(metrics, Operation::Read, elapsed, false);
+            return Err(ReadFailure::after_completion(runtime_error(error)));
+        }
+        Ok(Err(TransferError::Native(error))) => {
             observe_optional(metrics, Operation::Read, elapsed, false);
             let uncertain = uncertain_read(&error);
             let completion = if error.read_may_be_in_flight {
@@ -305,14 +417,25 @@ pub(crate) async fn read_batch(
     observe_optional(metrics, Operation::Read, elapsed, true);
     if let Some(metrics) = metrics {
         metrics.observe_lane_read(lane_id, elapsed, true);
-        metrics.observe_read_timing(&outcome.timing);
+        metrics.observe_read_timing(&timing);
         metrics.observe_native_batch(slots.len(), read);
     }
     let started = Instant::now();
     let (bytes, validated) = tokio::task::spawn_blocking(move || {
-        let bytes = outcome.bytes;
-        let validated = bytes.len() == read && validate_slots(&slots, &bytes, checksum);
-        (bytes, validated)
+        let validated = match &body {
+            ReadBody::Copied(bytes) => {
+                bytes.len() == read && validate_slots(&slots, bytes, checksum)
+            }
+            ReadBody::Pinned { parts, .. } => {
+                parts.len() == slots.len()
+                    && validate_ranges(parts.len(), |i| {
+                        let slot = &slots[i];
+                        let part = &parts[i];
+                        part.len() as u64 == slot.length && checksum.matches(part, &slot.checksum)
+                    })
+            }
+        };
+        (body, validated)
     })
     .await
     .map_err(|error| ReadFailure::after_completion(worker_error(error)))?;
@@ -350,22 +473,25 @@ fn validate_slots(slots: &[ReadWindow], bytes: &[u8], checksum: SlotChecksum) ->
     if offset != bytes.len() {
         return false;
     }
+    validate_ranges(ranges.len(), |i| checksum.matches(ranges[i].0, ranges[i].1))
+}
+
+fn validate_ranges(count: usize, matches: impl Fn(usize) -> bool + Sync) -> bool {
     let valid = AtomicBool::new(true);
     let check = |index: usize| {
-        let (data, expected) = ranges[index];
-        if !checksum.matches(data, expected) {
+        if !matches(index) {
             valid.store(false, Ordering::Release);
         }
     };
     match validation_pool() {
-        Some(pool) if ranges.len() > 1 => pool.install(|| {
+        Some(pool) if count > 1 => pool.install(|| {
             rayon_core::scope(|scope| {
-                for index in 0..ranges.len() {
+                for index in 0..count {
                     scope.spawn(move |_| check(index));
                 }
             });
         }),
-        _ => (0..ranges.len()).for_each(check),
+        _ => (0..count).for_each(check),
     }
     valid.load(Ordering::Acquire)
 }

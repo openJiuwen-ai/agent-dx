@@ -89,7 +89,7 @@ async fn a_writer_uses_the_same_wire_while_another_window_is_reading() {
     let Fetched::Window(window) = read_task.await.unwrap().unwrap() else {
         panic!("the original read must complete through HIXL");
     };
-    assert_eq!(window.bytes.as_ref(), &content()[..1000]);
+    assert_eq!(window.bytes.to_vec(), &content()[..1000]);
     fixture.wait_released().await;
     assert_eq!(fixture.home_quarantines(), 0);
 }
@@ -132,4 +132,38 @@ async fn a_lost_lane_commit_recovers_the_original_append_receipt() {
         *fixture.source.data.lock().unwrap(),
         [content(), b"on".to_vec()].concat()
     );
+}
+
+#[tokio::test]
+async fn matching_writer_reuses_successor_across_eight_admissions() {
+    let mut settings = policy(DataMode::Hixl);
+    settings.sessions_per_home = 8;
+    let fixture = fixture_parking(
+        settings,
+        true,
+        MemorySource::new(content(), SLOT),
+        SLOT,
+        SLOT,
+        Duration::from_secs(10),
+    )
+    .await;
+    fixture
+        .with_client(|client| {
+            let a = open(&client, libc::O_WRONLY);
+            let b = open(&client, libc::O_WRONLY);
+            for i in 0..8 {
+                let writer = if i % 2 == 0 { &a } else { &b };
+                assert_eq!(client.write(&grant(), writer, i, &[i as u8]).unwrap(), 1);
+            }
+            client.release(&grant(), a).unwrap();
+            client.release(&grant(), b).unwrap();
+        })
+        .await;
+    assert_eq!(fixture.write_prepares.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.native_writes(), 8);
+    assert_eq!(
+        &fixture.source.data.lock().unwrap()[..8],
+        &[0, 1, 2, 3, 4, 5, 6, 7]
+    );
+    fixture.wait_released().await;
 }

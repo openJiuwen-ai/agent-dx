@@ -205,7 +205,7 @@ impl<'a> PauseFirstRead<'a> {
 
 impl Drop for PauseFirstRead<'_> {
     fn drop(&mut self) {
-        self.0.hold_read_at.store(0, Ordering::SeqCst);
+        self.0.resume_read();
     }
 }
 
@@ -537,6 +537,88 @@ async fn expired_lost_release_quarantines_only_its_export_lane() {
     assert_eq!(fixture.grpc_reads(), 0);
 }
 
+#[tokio::test]
+async fn draining_lane_waits_for_a_busy_slot_then_rotates_before_admission() {
+    let fixture = fixture(lane_policy(), true).await;
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let acquire = || {
+        fixture.reader.acquire(
+            "node-a",
+            &client,
+            &access,
+            Instant::now() + Duration::from_secs(3),
+        )
+    };
+    let held = acquire().await.unwrap().unwrap();
+    let old = held.session.reply.session_id;
+    // The next scan starts at idle slot 1. A failed Release has fenced the
+    // grant, but slot 0 still owns its lease while cleanup is in progress.
+    held.session.release_fenced.store(true, Ordering::Release);
+    let next = acquire();
+    tokio::pin!(next);
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
+    drop(held);
+    let fresh = next.await.unwrap().unwrap();
+    assert_ne!(fresh.session.reply.session_id, old);
+    assert_eq!(operations(&fixture.registry, "close"), 1);
+    assert_eq!(fixture.negotiations(), 2);
+    assert_eq!(fixture.grpc_reads(), 0);
+}
+
+#[tokio::test]
+async fn draining_lane_obeys_admission_deadline_without_closing_a_live_grant() {
+    let fixture = fixture(lane_policy(), true).await;
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let acquire = |timeout| {
+        fixture
+            .reader
+            .acquire("node-a", &client, &access, Instant::now() + timeout)
+    };
+    let held = acquire(Duration::from_secs(3)).await.unwrap().unwrap();
+    held.session.poisoned.store(true, Ordering::Release);
+    let error = acquire(Duration::from_millis(30)).await.err().unwrap();
+    assert_eq!(error.code(), afs_error::CLIENT_DEADLINE_EXCEEDED);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
+    assert_eq!(fixture.negotiations(), 1);
+    drop(held);
+}
+
+#[tokio::test]
+async fn unresolved_dma_never_waits_for_or_rotates_a_fenced_lane() {
+    let fixture = fixture(lane_policy(), true).await;
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let acquire = || {
+        fixture.reader.acquire(
+            "node-a",
+            &client,
+            &access,
+            Instant::now() + Duration::from_secs(3),
+        )
+    };
+    let held = acquire().await.unwrap().unwrap();
+    held.session.unresolved_io.store(true, Ordering::Release);
+    // Scan once from the free slot and once from the occupied slot. Neither
+    // scan may queue behind an operation whose DMA completion is unknown.
+    for _ in 0..2 {
+        let error = tokio::time::timeout(Duration::from_millis(250), acquire())
+            .await
+            .expect("unresolved DMA cannot recover by waiting for a lease")
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNAVAILABLE);
+    }
+    drop(held);
+    let error = acquire().await.err().unwrap();
+    assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNAVAILABLE);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
+    assert_eq!(fixture.negotiations(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recoverable_prepare_error_keeps_the_single_lane_usable_on_the_same_home_generation() {
     let fixture = fixture(lane_policy(), true).await;
@@ -783,7 +865,7 @@ async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_b
     let Fetched::Window(window) = fixture.reader.clone().fetch(request, None).await.unwrap() else {
         panic!("expected native body")
     };
-    assert_eq!(window.bytes.as_ref(), &content()[..READ_BYTES]);
+    assert_eq!(window.bytes.to_vec(), &content()[..READ_BYTES]);
     assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.connects(), 0);
     assert_eq!(fixture.negotiations(), 2);
@@ -933,7 +1015,7 @@ async fn stalled_foreground_release_leaves_time_for_secondary_read() {
         panic!("expected native body");
     };
     eprintln!("foreground read completed in {:?}", started.elapsed());
-    assert_eq!(window.bytes.as_ref(), &content()[SLOT..SLOT + READ_BYTES]);
+    assert_eq!(window.bytes.to_vec(), &content()[SLOT..SLOT + READ_BYTES]);
     assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.grpc_reads(), 0);
     assert!(

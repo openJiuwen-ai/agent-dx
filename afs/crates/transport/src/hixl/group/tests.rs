@@ -1,4 +1,5 @@
 use super::{GroupHostBudget, HixlErrorKind, ReadTransport, RuntimeOptions};
+use crate::hixl::WINDOW_BYTES;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -88,17 +89,8 @@ fn group_options_reject_duplicate_devices_engines_and_listener_ports() {
 }
 
 #[test]
-fn group_options_require_matching_window_transport_and_pool_dimensions() {
+fn group_options_require_matching_transport_and_pool_dimensions() {
     let first = options(0, 27000);
-
-    let mut different_window = options(1, 27001);
-    different_window.window_bytes /= 2;
-    assert_eq!(
-        validate_group_options(&[first.clone(), different_window])
-            .unwrap_err()
-            .kind,
-        HixlErrorKind::InvalidArgument
-    );
 
     let mut pooled_roce = options(1, 27001);
     pooled_roce.buffer_pool = true;
@@ -210,21 +202,32 @@ fn default_host_budget_rejects_a_512_gib_fabric_group() {
 }
 
 #[test]
-fn fabric_budget_charges_two_separately_aligned_slabs() {
-    let lane = RuntimeOptions {
-        window_bytes: 1,
-        receive_slots: 1,
-        export_slots: 1,
-        transport: ReadTransport::HccsFabric,
-        ..RuntimeOptions::default()
-    };
-    let mut budget = GroupHostBudget {
-        host_bytes: 4 * MIB,
-    };
-    budget.validate(std::slice::from_ref(&lane)).unwrap();
-    budget.host_bytes -= 1;
-    let error = budget.validate(&[lane]).unwrap_err();
-    assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+fn fabric_budget_rounds_each_pool_independently_without_charging_other_transports() {
+    for (receive_slots, export_slots, gib) in
+        [(32, 136, 2), (256, 256, 2), (257, 1, 3), (1, 257, 3)]
+    {
+        let lane = RuntimeOptions {
+            receive_slots,
+            export_slots,
+            transport: ReadTransport::HccsFabric,
+            ..RuntimeOptions::default()
+        };
+        let mut budget = GroupHostBudget {
+            host_bytes: gib * GIB,
+        };
+        budget.validate(std::slice::from_ref(&lane)).unwrap();
+        budget.host_bytes -= 1;
+        let error = budget.validate(std::slice::from_ref(&lane)).unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+        let direct = RuntimeOptions {
+            transport: ReadTransport::Roce,
+            ..lane
+        };
+        assert_eq!(
+            direct.host_pool_bytes(),
+            Some((receive_slots + export_slots) as u64 * WINDOW_BYTES as u64)
+        );
+    }
 }
 
 #[test]
@@ -241,17 +244,27 @@ fn unchecked_dimensions_cannot_overflow_host_accounting() {
         host_bytes: u64::MAX,
     };
     let lane = RuntimeOptions {
-        window_bytes: usize::MAX / 2 + 1,
-        receive_slots: 1,
+        // Exactly 2^63 bytes: doubling the pool, lane or group must overflow.
+        receive_slots: (usize::MAX / 2 + 1) / WINDOW_BYTES,
         export_slots: 0,
         ..RuntimeOptions::default()
     };
     budget.validate(std::slice::from_ref(&lane)).unwrap();
-    let huge_pool = RuntimeOptions {
-        receive_slots: 2,
+    let padded = RuntimeOptions {
+        receive_slots: usize::MAX / WINDOW_BYTES,
+        transport: ReadTransport::HccsFabric,
         ..lane.clone()
     };
-    for lanes in [vec![huge_pool], vec![lane.clone(), lane]] {
+    assert_eq!(padded.host_pool_bytes(), None);
+    let huge_pool = RuntimeOptions {
+        receive_slots: 2 * lane.receive_slots,
+        ..lane.clone()
+    };
+    let huge_lane = RuntimeOptions {
+        export_slots: lane.receive_slots,
+        ..lane.clone()
+    };
+    for lanes in [vec![huge_pool], vec![huge_lane], vec![lane.clone(), lane]] {
         let error = budget.validate(&lanes).unwrap_err();
         assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
         assert!(error.message.contains("Host") && error.message.contains("overflows"));
@@ -273,7 +286,7 @@ fn disabled_runtime_enforces_the_budget_before_reporting_unsupported() {
 #[cfg(feature = "hixl")]
 mod lifecycle {
     use super::super::*;
-    use crate::hixl::Command;
+    use crate::hixl::{Command, WINDOW_BYTES};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, RwLock, mpsc};
 
@@ -306,12 +319,12 @@ mod lifecycle {
         domain: Option<u64>,
         shutdown: impl FnMut() -> Result<(), HixlError> + Send + 'static,
     ) -> Arc<HixlRuntime> {
-        let host_bytes = options.window_bytes * (options.receive_slots + options.export_slots);
+        let host_bytes = WINDOW_BYTES * (options.receive_slots + options.export_slots);
         let (buffer_pool_count, buffer_pool_size_mib) = options.buffer_pool_dims();
         let info = EngineInfo {
             engine_id: options.engine_id.clone(),
             generation: 1 + options.device_id as u64,
-            window_bytes: options.window_bytes,
+            window_bytes: WINDOW_BYTES,
             transport: options.transport,
             buffer_pool_count,
             buffer_pool_size_mib,

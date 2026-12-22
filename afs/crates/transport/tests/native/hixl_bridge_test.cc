@@ -18,6 +18,7 @@
 #include <set>
 #include <string>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <thread>
 #include <vector>
@@ -28,8 +29,17 @@ static_assert(sizeof(afs_hixl_batch_window_t) == 3 * sizeof(uint64_t),
 namespace {
 afs_hixl_capabilities_t injected{};
 size_t allocations = 0;
+bool check_reply_pages = false;
+size_t reply_length = 4096;
+constexpr size_t kReplyAlignment = 2U * 1024U * 1024U;
+bool fail_second_page = false;
+void *reply_pages[2] = {};
+size_t page_attempts = 0;
+size_t page_frees = 0;
 bool device_roce = false;
 bool ub_ctp_mode = false;
+bool grouped_ub = false;
+std::vector<hixl::MemDesc> ub_ranges;
 uint32_t ub_priority = 0;
 bool ub_null_handle = false;
 bool ub_disconnect_error = false;
@@ -43,6 +53,12 @@ std::set<uintptr_t> registered_addresses;
 size_t registrations = 0;
 bool retain_failed_start = false;
 bool relay_mode = false;
+std::set<uintptr_t> relay_pages;
+std::map<hixl::TransferReq, const std::vector<hixl::TransferOpDesc> *> async_requests;
+size_t async_submits = 0;
+size_t async_polls = 0;
+uintptr_t ready_address = 0;
+std::string async_fault;
 bool fabric_mode = false;
 bool fail_host_initialize = false;
 bool reject_device_roce = false;
@@ -74,6 +90,7 @@ bool fabric_throw_free = false;
 bool fabric_free_unknown = false;
 bool fabric_connected = false;
 std::set<std::string> fabric_live_peers;
+constexpr size_t kGiB = 1024U * 1024U * 1024U;
 std::map<uintptr_t, size_t> fabric_allocations;
 std::map<uintptr_t, size_t> fabric_registrations;
 std::vector<uintptr_t> fabric_bases;
@@ -234,7 +251,60 @@ extern "C" aclError aclrtGetDeviceInfo(uint32_t, aclrtDevAttr attr, int64_t *val
     if (fail_domain) { return 1; }
     *value = domain_id; return ACL_SUCCESS;
 }
+// Track ordinary pages separately from the fake ACL allocator, including rollback.
+extern "C" int __real_posix_memalign(void **, size_t, size_t);
+extern "C" void __real_free(void *);
+extern "C" int __wrap_posix_memalign(void **address, size_t alignment, size_t length) {
+    if (relay_mode) {
+        assert(alignment == kReplyAlignment);
+        if (++page_attempts == 2 && fail_second_page) { return ENOMEM; }
+        const int status = __real_posix_memalign(address, alignment, length);
+        assert(status == 0 && *address != nullptr);
+        const auto base = reinterpret_cast<uintptr_t>(*address);
+        assert(base % kReplyAlignment == 0 && relay_pages.insert(base).second);
+        if (numa_pci_root != nullptr) { host_alloc_policies.push_back(current_policy); }
+        ++allocations;
+        return status;
+    }
+    if (!check_reply_pages) { return __real_posix_memalign(address, alignment, length); }
+    assert(alignment == kReplyAlignment && length == reply_length && page_attempts < 2);
+    const size_t index = page_attempts++;
+    if (fail_second_page && index == 1) { return ENOMEM; }
+    const int status = __real_posix_memalign(address, alignment, length);
+    assert(status == 0);
+    reply_pages[index] = *address;
+    std::memset(*address, 0xa5, length);
+    return status;
+}
+// Zero full anonymous slabs lazily so fault-injection cases do not dirty GiBs of RAM.
+extern "C" void *__real_memset(void *, int, size_t);
+extern "C" void *__wrap_memset(void *address, int value, size_t bytes) {
+    if (bytes >= kGiB && fabric_mode && fabric_allocations.count(reinterpret_cast<uintptr_t>(address))) {
+        assert(value == 0 && bytes == fabric_allocations.at(reinterpret_cast<uintptr_t>(address)));
+        assert(madvise(address, bytes, MADV_DONTNEED) == 0);
+        return address;
+    }
+    return __real_memset(address, value, bytes);
+}
+extern "C" void __wrap_free(void *address) {
+    if (relay_mode && relay_pages.erase(reinterpret_cast<uintptr_t>(address))) {
+        --allocations;
+        ++page_frees;
+    }
+    if (check_reply_pages && address != nullptr) {
+        for (auto &page : reply_pages) {
+            if (page != address) { continue; }
+            assert(registered_addresses.count(reinterpret_cast<uintptr_t>(address)) == 0);
+            assert(!ub_ctp_mode || finalizations == 1);
+            page = nullptr;
+            ++page_frees;
+        }
+    }
+    __real_free(address);
+}
+
 extern "C" aclError aclrtMallocHost(void **address, size_t length) {
+    assert(!relay_mode);
     if (numa_pci_root != nullptr) {
         host_alloc_policies.push_back(current_policy);
     }
@@ -248,7 +318,13 @@ extern "C" aclError aclrtMallocHost(void **address, size_t length) {
     ++allocations;
     return ACL_SUCCESS;
 }
-extern "C" aclError aclrtFreeHost(void *address) { std::free(address); --allocations; return ACL_SUCCESS; }
+extern "C" aclError aclrtFreeHost(void *address) {
+    assert(!relay_mode);
+    assert(address != reply_pages[0] && address != reply_pages[1]);
+    std::free(address);
+    --allocations;
+    return ACL_SUCCESS;
+}
 
 void afs_hixl_capabilities::probe_versions(afs_hixl_capabilities_t &out) noexcept {
     out = injected;
@@ -275,10 +351,11 @@ uint32_t Provider::allocate(size_t bytes, void **address, char *, size_t) {
     *address = nullptr;
     assert_fabric_slab_affinity();
     if (++fabric_alloc_attempts == fabric_fail_alloc_at) { return hixl::RESOURCE_EXHAUSTED; }
-    assert(bytes == kAllocationAlignment);
-    *address = std::aligned_alloc(kAllocationAlignment, bytes);
-    assert(*address != nullptr);
-    std::memset(*address, 0xa5, bytes);
+    assert(bytes == kGiB);
+    *address = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(*address != MAP_FAILED);
+    auto *data = static_cast<unsigned char *>(*address);
+    data[0] = data[bytes - 1] = 0xa5;
     const auto base = reinterpret_cast<uintptr_t>(*address);
     assert(fabric_allocations.emplace(base, bytes).second);
     fabric_bases.push_back(base);
@@ -296,8 +373,8 @@ uint32_t Provider::free(void *address, char *, size_t) {
     if (fabric_throw_free) { throw std::runtime_error("uncertain Fabric free"); }
     if (fabric_fail_free) { return hixl::FAILED; }
     if (fabric_free_unknown) { return kOwnershipUnknown; }
+    assert(munmap(address, fabric_allocations.at(base)) == 0);
     fabric_allocations.erase(base);
-    std::free(address);
     return hixl::SUCCESS;
 }
 }
@@ -365,7 +442,7 @@ Status Hixl::Initialize(const AscendString &, const std::map<AscendString, Ascen
 void Hixl::Finalize() {
     if (ub_ctp_mode && ub_disconnects > 0) {
         assert(ub_live_peers.empty() && registered_addresses.empty());
-        assert(allocations == 2 && "UB Host storage must survive server channel teardown");
+        assert(allocations == (grouped_ub ? 4U : 2U) && "UB Host storage must survive server channel teardown");
     }
     assert(fabric_allocations.empty() && fabric_registrations.empty());
     ++finalizations;
@@ -373,7 +450,14 @@ void Hixl::Finalize() {
 Status Hixl::RegisterMem(const MemDesc &desc, MemType type, MemHandle &handle) {
     assert(current_policy == initial_policy && "HIXL RegisterMem must not inherit the slot allocation policy");
     ++registrations;
+    if (grouped_ub) { ub_ranges.push_back(desc); }
     assert(!relay_mode);
+    if (check_reply_pages && registrations <= 2) {
+        assert(desc.addr == reinterpret_cast<uintptr_t>(reply_pages[registrations - 1]));
+        assert(desc.addr % kReplyAlignment == 0 && desc.len == reply_length);
+        const auto *bytes = reinterpret_cast<const unsigned char *>(desc.addr);
+        for (size_t i = 0; i < desc.len; ++i) { assert(bytes[i] == 0); }
+    }
     if (retain_failed_start && registrations == 2) { return UNSUPPORTED; }
     if (ub_null_handle && registrations == 2) { handle = nullptr; return SUCCESS; }
     assert(type == MEM_HOST); assert(desc.addr != 0);
@@ -382,7 +466,7 @@ Status Hixl::RegisterMem(const MemDesc &desc, MemType type, MemHandle &handle) {
         assert_fabric_slab_affinity();
         assert(fabric_allocations.at(desc.addr) == desc.len);
         const auto *bytes = reinterpret_cast<const unsigned char *>(desc.addr);
-        for (size_t i = 0; i < desc.len; ++i) { assert(bytes[i] == 0); }
+        assert(bytes[0] == 0 && bytes[desc.len - 1] == 0);
         if (fabric_fail_register && registrations == 2) { return UNSUPPORTED; }
         assert(fabric_registrations.emplace(desc.addr, desc.len).second);
         if (fabric_throw_register && registrations == 2) { throw std::runtime_error("uncertain Fabric registration"); }
@@ -392,6 +476,9 @@ Status Hixl::RegisterMem(const MemDesc &desc, MemType type, MemHandle &handle) {
     handle = reinterpret_cast<void *>(desc.addr); return SUCCESS;
 }
 Status Hixl::DeregisterMem(MemHandle handle) {
+    if (check_reply_pages && !ub_ctp_mode) {
+        assert(registered_addresses.erase(reinterpret_cast<uintptr_t>(handle)) == 1);
+    }
     if (ub_ctp_mode) {
         assert(ub_live_peers.empty());
         ++ub_deregistrations;
@@ -435,6 +522,41 @@ Status Hixl::Disconnect(const AscendString &peer, int32_t timeout) {
     }
     return SUCCESS;
 }
+Status Hixl::TransferAsync(const AscendString &, TransferOp operation, const std::vector<TransferOpDesc> &ops,
+                           const TransferArgs &, TransferReq &req) {
+    assert(operation == READ && !relay_mode && !ops.empty());
+    if (!fabric_mode) {
+        assert(device_roce || ub_ctp_mode);
+        for (const auto &op : ops) { assert(registered_addresses.count(op.local_addr) == 1); }
+    }
+    ++async_submits;
+    // Retain the vector itself, not a copy: the bridge must own it until completion.
+    req = const_cast<void *>(static_cast<const void *>(&ops));
+    assert(async_requests.emplace(req, &ops).second);
+    if (async_fault == "submit-exception") { throw std::runtime_error("uncertain async submit"); }
+    if (async_fault == "submit-error") { return FAILED; }
+    if (async_fault == "submit-timeout") { std::this_thread::sleep_for(std::chrono::milliseconds(150)); }
+    return SUCCESS;
+}
+Status Hixl::GetTransferStatus(const TransferReq &req, TransferStatus &status) {
+    ++async_polls;
+    const auto *ops = async_requests.at(req);
+    if (async_fault == "poll-exception") { throw std::runtime_error("uncertain async poll"); }
+    if (async_fault == "poll-error") { return NOT_CONNECTED; }
+    if (async_fault == "transfer-failed") { status = TransferStatus::FAILED; return SUCCESS; }
+    if (async_fault == "sdk-timeout") { status = TransferStatus::TIMEOUT; return SUCCESS; }
+    if (async_fault == "waiting-timeout") { std::this_thread::sleep_for(std::chrono::milliseconds(150)); }
+    if (ops->front().local_addr != ready_address) {
+        status = TransferStatus::WAITING;
+        return SUCCESS;
+    }
+    for (const auto &op : *ops) {
+        std::memcpy(reinterpret_cast<void *>(op.local_addr), reinterpret_cast<const void *>(op.remote_addr), op.len);
+    }
+    assert(async_requests.erase(req) == 1);
+    status = TransferStatus::COMPLETED;
+    return SUCCESS;
+}
 Status Hixl::TransferSync(const AscendString &, TransferOp operation, const std::vector<TransferOpDesc> &ops, int32_t timeout) {
     assert(operation == (write_mode ? WRITE : READ)); assert(!ops.empty());
     assert(timeout > 0 && timeout <= 123);
@@ -448,6 +570,19 @@ Status Hixl::TransferSync(const AscendString &, TransferOp operation, const std:
             assert(op.local_addr - fabric_bases.at(0) == op.remote_addr - fabric_bases.at(1));
             assert(inside(fabric_bases.at(1), op.remote_addr));
             continue;
+        }
+        if (grouped_ub) {
+            const auto inside = [&](const MemDesc &range, uintptr_t address) {
+                return address >= range.addr && address - range.addr <= range.len &&
+                       op.len <= range.len - (address - range.addr);
+            };
+            assert(inside(ub_ranges.at(0), op.local_addr) || inside(ub_ranges.at(1), op.local_addr));
+            assert(inside(ub_ranges.at(2), op.remote_addr) || inside(ub_ranges.at(3), op.remote_addr));
+            continue;
+        }
+        if (relay_mode) {
+            assert(registrations == 0 && relay_pages.count(op.local_addr) == 1);
+            if (write_mode) { assert(relay_pages.count(op.remote_addr) == 1); }
         }
         assert(registered_addresses.count(op.local_addr) == (relay_mode ? 0 : 1));
         if (write_mode) { assert(registered_addresses.count(op.remote_addr) == (relay_mode ? 0 : 1)); }
@@ -516,6 +651,153 @@ static uint32_t read_sync_one(void *runtime, uint64_t slot_id, const char *peer,
                           sdk_transfer_ns, output_copy_ns, error, error_len);
 }
 
+static void test_fabric_async(void *runtime, const char *peer, const std::string &fault) {
+    char error[256] = {};
+    const uint64_t ids[]{0, 1, 2};
+    static const uint8_t remote[3][4]{{1, 1, 1, 1}, {2, 2, 2, 2}, {3, 3, 3, 3}};
+    const auto remote_address = [](size_t index) { return reinterpret_cast<uintptr_t>(remote[index]); };
+    afs_hixl_batch_window_t early[]{{0, remote_address(0), 4}, {2, remote_address(2), 4}};
+    const afs_hixl_batch_window_t late{1, remote_address(1), 4};
+    uint64_t first = 999, second = 0, addresses[]{999, 999}, sdk_ns = 999;
+    uint32_t started = 99, complete = 99;
+    const auto submit = [&](const afs_hixl_batch_window_t *windows, size_t count, uint32_t ms, uint64_t &id) {
+        return afs_hixl_submit_read(runtime, peer, windows, count, ms, &id, &started, error, sizeof(error));
+    };
+    const auto poll = [&](uint64_t id, size_t count) {
+        return afs_hixl_poll_read(runtime, id, addresses, count, &complete, &sdk_ns, error, sizeof(error));
+    };
+    assert(submit(early, 2, 0, first) == hixl::PARAM_INVALID && first == 0 && started == 0);
+    assert(submit(early, 0, 123, first) == hixl::PARAM_INVALID && first == 0 && started == 0);
+    const afs_hixl_batch_window_t duplicate[]{early[0], early[0]};
+    assert(submit(duplicate, 2, 123, first) == hixl::PARAM_INVALID && first == 0 && started == 0);
+    const afs_hixl_batch_window_t invalid_slot{3, remote_address(0), 4};
+    assert(submit(&invalid_slot, 1, 123, first) == hixl::PARAM_INVALID && first == 0 && started == 0);
+    assert(setenv("AFS_HIXL_TEST_FAIL_BEFORE_DISPATCH", "1", 1) == 0);
+    assert(submit(early, 2, 123, first) == hixl::FAILED && first == 0 && started == 0);
+    assert(unsetenv("AFS_HIXL_TEST_FAIL_BEFORE_DISPATCH") == 0);
+    assert(setenv("AFS_HIXL_TEST_DELAY_BEFORE_DISPATCH", "1", 1) == 0);
+    assert(submit(early, 2, 1, first) == hixl::TIMEOUT && first == 0 && started == 0);
+    assert(unsetenv("AFS_HIXL_TEST_DELAY_BEFORE_DISPATCH") == 0);
+    assert(async_submits == 0);
+
+    async_fault = fault;
+    const uint32_t timeout = fault == "submit-timeout" || fault == "waiting-timeout" ? 100 : 5000;
+    const auto submitted = submit(early, 2, timeout, first);
+    assert(started == 1 && async_submits == 1 && async_requests.size() == 1);
+    if (fault == "submit-error" || fault == "submit-exception") {
+        assert(submitted == hixl::FAILED && first == 0);
+    } else {
+        assert(submitted == hixl::SUCCESS && first != 0);
+        assert(afs_hixl_release_receives(runtime, ids, 1, error, sizeof(error)) != hixl::SUCCESS);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
+        afs_hixl_destroy(runtime);
+        if (!fault.empty()) {
+            afs_hixl_window_t exported{};
+            assert(afs_hixl_reserve_export(runtime, 0, 1, 4, &exported, error, sizeof(error)) == hixl::SUCCESS);
+            assert(submit(&late, 1, 5000, second) == hixl::SUCCESS && second > first);
+            assert(async_requests.size() == 2);
+            const auto expected = fault.find("timeout") != std::string::npos ? hixl::TIMEOUT :
+                fault == "poll-error" ? hixl::NOT_CONNECTED : hixl::FAILED;
+            assert(poll(first, 2) == expected && complete == 0 && sdk_ns == 0);
+            assert(addresses[0] == 999 && addresses[1] == 999);
+            const size_t polls = async_polls;
+            assert(poll(first, 2) != hixl::SUCCESS && async_polls == polls);
+            assert(poll(second, 1) != hixl::SUCCESS && async_polls == polls);
+            assert(async_requests.size() == 2);
+        }
+    }
+    if (!fault.empty()) {
+        assert(afs_hixl_release_receives(runtime, ids, 3, error, sizeof(error)) != hixl::SUCCESS);
+        assert(afs_hixl_release_export(runtime, 0, 1, error, sizeof(error)) != hixl::SUCCESS);
+        assert(submit(&late, 1, 123, second) != hixl::SUCCESS && started == 0);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+        afs_hixl_destroy(runtime);
+        const size_t dispatched = submitted == hixl::SUCCESS ? 2 : 1;
+        assert(async_submits == dispatched && async_requests.size() == dispatched && fabric_disconnect_calls == 0);
+        assert(fabric_allocations.size() == 2 && fabric_registrations.size() == 2 && finalizations == 0);
+        return;
+    }
+
+    assert(submit(early, 2, 123, second) == hixl::RESOURCE_EXHAUSTED && second == 0 && started == 0);
+    assert(submit(&late, 1, 5000, second) == hixl::SUCCESS && second > first && started == 1);
+    assert(async_requests.size() == 2);
+    early[0] = {};
+    assert(poll(0, 2) == hixl::PARAM_INVALID && complete == 0 && sdk_ns == 0 && async_polls == 0);
+    assert(poll(first, 1) == hixl::PARAM_INVALID && async_polls == 0);
+    assert(poll(first, 2) == hixl::SUCCESS && complete == 0 && sdk_ns == 0);
+    assert(addresses[0] == 999 && addresses[1] == 999);
+    assert(poll(second, 1) == hixl::SUCCESS && complete == 0);
+    ready_address = fabric_bases.at(0) + 4;
+    assert(poll(second, 1) == hixl::SUCCESS && complete == 1 && sdk_ns > 0);
+    assert(addresses[0] == ready_address && addresses[1] == 999);
+    assert(*reinterpret_cast<const uint8_t *>(addresses[0]) == 2);
+    const size_t polls = async_polls;
+    assert(poll(second, 1) == hixl::PARAM_INVALID && complete == 0 && async_polls == polls);
+    const uint64_t mixed[]{1, 0};
+    assert(afs_hixl_release_receives(runtime, mixed, 2, error, sizeof(error)) != hixl::SUCCESS);
+    assert(submit(&late, 1, 123, second) == hixl::RESOURCE_EXHAUSTED);
+    assert(afs_hixl_release_receives(runtime, ids + 1, 1, error, sizeof(error)) == hixl::SUCCESS);
+    ready_address = fabric_bases.at(0);
+    assert(poll(first, 2) == hixl::SUCCESS && complete == 1 && sdk_ns > 0);
+    assert(addresses[0] == ready_address && addresses[1] == ready_address + 8);
+    assert(*reinterpret_cast<const uint8_t *>(addresses[0]) == 1);
+    assert(*reinterpret_cast<const uint8_t *>(addresses[1]) == 3);
+    const uint64_t completed[]{0, 2};
+    assert(afs_hixl_release_receives(runtime, completed, 2, error, sizeof(error)) == hixl::SUCCESS);
+    assert(async_requests.empty());
+    // Completion is proof of drain even if submission itself consumed the budget.
+    async_fault = "submit-timeout";
+    ready_address = fabric_bases.at(0) + 4;
+    assert(submit(&late, 1, 100, second) == hixl::SUCCESS && started == 1);
+    assert(poll(second, 1) == hixl::SUCCESS && complete == 1 && addresses[0] == ready_address);
+    assert(afs_hixl_release_receives(runtime, ids + 1, 1, error, sizeof(error)) == hixl::SUCCESS);
+    assert(async_requests.empty());
+    assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+    afs_hixl_destroy(runtime);
+    assert(fabric_allocations.empty() && fabric_registrations.empty() && finalizations == 1);
+}
+
+static void test_host_async_read(void *runtime, const char *peer, bool timeout) {
+    char error[256]{};
+    static const uint8_t remote[]{1, 2, 3, 4};
+    const afs_hixl_batch_window_t window{0, reinterpret_cast<uintptr_t>(remote), sizeof(remote)};
+    uint64_t id = 999, address = 999, sdk_ns = 999;
+    uint32_t started = 99, complete = 99;
+    const auto submit = afs_hixl_submit_read(runtime, peer, &window, 1, timeout ? 100 : 5000,
+                                             &id, &started, error, sizeof(error));
+    const auto poll = [&] {
+        return afs_hixl_poll_read(runtime, id, &address, 1, &complete, &sdk_ns, error, sizeof(error));
+    };
+    if (relay_mode) {
+        assert(submit == hixl::UNSUPPORTED && id == 0 && started == 0);
+        assert(poll() == hixl::UNSUPPORTED && complete == 0 && sdk_ns == 0 && address == 999);
+        assert(async_submits == 0 && async_polls == 0);
+        return;
+    }
+    assert(submit == hixl::SUCCESS && id != 0 && started == 1 && async_requests.size() == 1);
+    if (ub_ctp_mode) {
+        assert(afs_hixl_disconnect(runtime, peer, 123, error, sizeof(error)) == hixl::RESOURCE_EXHAUSTED);
+        assert(ub_disconnects == 0 && ub_live_peers.count(peer) == 1);
+    }
+    assert(afs_hixl_release_receives(runtime, &window.slot_id, 1, error, sizeof(error)) != hixl::SUCCESS);
+    assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
+    if (timeout) {
+        async_fault = "waiting-timeout";
+        assert(poll() == hixl::TIMEOUT && complete == 0 && sdk_ns == 0 && address == 999);
+        assert(poll() != hixl::SUCCESS && async_polls == 1);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+        afs_hixl_destroy(runtime);
+        assert(async_requests.size() == 1 && allocations == 2 && finalizations == 0 && ub_disconnects == 0);
+        return;
+    }
+    assert(poll() == hixl::SUCCESS && complete == 0 && sdk_ns == 0 && address == 999);
+    ready_address = async_requests.begin()->second->front().local_addr;
+    assert(poll() == hixl::SUCCESS && complete == 1 && sdk_ns > 0 && address == ready_address);
+    assert(std::memcmp(reinterpret_cast<const void *>(address), remote, sizeof(remote)) == 0);
+    assert(afs_hixl_release_receives(runtime, &window.slot_id, 1, error, sizeof(error)) == hixl::SUCCESS);
+    assert(async_requests.empty());
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     rlimit no_core{0, 0}; assert(setrlimit(RLIMIT_CORE, &no_core) == 0);
@@ -548,6 +830,15 @@ int main(int argc, char **argv) {
         assert(std::strstr(error, old_runtime ? "CANN Runtime" : "roce:device Initialize failed"));
         assert(engine_init_calls == (old_runtime ? 0U : 1U) && registrations == 0);
         assert(runtime == nullptr && device_resets[3] == 1 && acl_finalize_calls == 1);
+        return 0;
+    }
+    if (scenario == "reply-sdk-floor") {
+        std::strcpy(injected.hixl, "9.1.0");
+        const auto status = afs_hixl_start_reply_receives_v1(0, "127.0.0.1:7920", 0, 4, 1, 1,
+            AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
+        assert(status == hixl::UNSUPPORTED && !runtime && !engine_init_calls && !page_attempts);
+        assert(std::strcmp(caps.hixl, "9.1.0") == 0 && std::strstr(error, "HIXL"));
+        assert(acl_init_calls == 1 && acl_finalize_calls == 1);
         return 0;
     }
     if (scenario == "sdk-floor" || scenario == "sdk-floor-cleanup-failure") {
@@ -620,6 +911,107 @@ int main(int argc, char **argv) {
     }
     if (scenario == "fabric-vmm-backport") { std::strcpy(injected.hdk, "25.5.1"); }
 
+    if (scenario.rfind("ub-group-", 0) == 0) {
+        ub_ctp_mode = grouped_ub = true;
+        soc_name = "Ascend950DT_9574";
+        constexpr size_t bytes = 4U * 1024U * 1024U;
+        const bool shared = scenario == "ub-group-shared";
+        if (scenario == "ub-group-rollback") { fail_host_alloc_at = 3; }
+        const auto entry = shared ? afs_hixl_start_reply_receives_v1 : afs_hixl_start_v1;
+        const auto status = entry(0, "127.0.0.1:7920", 0, bytes, 9, 10, AFS_HIXL_TRANSPORT_UB_CTP,
+                                  0, 0, nullptr, AFS_HIXL_LINK_DEFAULT, &caps, &actual_domain, &runtime, error, sizeof(error));
+        if (fail_host_alloc_at) {
+            assert(status != 0 && runtime == nullptr && registrations == 2 && ub_deregistrations == 2);
+            assert(!allocations && registered_addresses.empty() && finalizations == 1);
+            return 0;
+        }
+        assert(status == 0 && registrations == 4 && allocations == (shared ? 2U : 4U));
+        assert(ub_ranges[0].len == 8 * bytes && ub_ranges[1].len == bytes);
+        assert(ub_ranges[2].len == 8 * bytes && ub_ranges[3].len == 2 * bytes);
+        if (shared) {
+            assert(ub_ranges[0].addr % kReplyAlignment == 0 && ub_ranges[1].addr % kReplyAlignment == 0);
+        }
+        afs_hixl_window_t first{}, last{}, tail{};
+        assert(afs_hixl_reserve_export(runtime, 0, 1, bytes, &first, error, sizeof(error)) == 0);
+        assert(afs_hixl_reserve_export(runtime, 7, 1, bytes, &last, error, sizeof(error)) == 0);
+        assert(afs_hixl_reserve_export(runtime, 9, 1, bytes, &tail, error, sizeof(error)) == 0);
+        assert(first.address == ub_ranges[2].addr && last.address == first.address + 7 * bytes);
+        assert(tail.address == ub_ranges[3].addr + bytes);
+        assert(*reinterpret_cast<uint8_t *>(tail.address + bytes - 1) == 0);
+        if (!shared) {
+            constexpr char peer[] = "127.0.0.1:7921";
+            assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == 0);
+            uint8_t payload[] = {3, 9};
+            afs_hixl_batch_window_t windows[] = {{7, last.address, 1}, {8, tail.address, 1}};
+            uint32_t dispatched = 0;
+            batch_mode = write_mode = true;
+            assert(afs_hixl_write_batch(runtime, peer, windows, 2, payload, 2, 123, &dispatched, error, sizeof(error)) == 0);
+            assert(*reinterpret_cast<uint8_t *>(last.address) == 3 && *reinterpret_cast<uint8_t *>(tail.address) == 9);
+            assert(*reinterpret_cast<uint8_t *>(first.address) == 0);
+        }
+        for (auto slot : {0U, 7U, 9U}) {
+            assert(afs_hixl_release_export(runtime, slot, 1, error, sizeof(error)) == 0);
+        }
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == 0);
+        afs_hixl_destroy(runtime);
+        assert(!allocations && registered_addresses.empty() && ub_deregistrations == 4 && finalizations == 1);
+        return 0;
+    }
+    if (scenario.rfind("reply-", 0) == 0) {
+        assert(afs_hixl_module_abi_version() == 1);
+        check_reply_pages = scenario != "reply-legacy";
+        if (scenario == "reply-ub-2m") { reply_length = 2U * 1024U * 1024U; }
+        if (scenario == "reply-ub-4m" || scenario == "reply-roce-4m") {
+            reply_length = 4U * 1024U * 1024U;
+        }
+        const auto entry = check_reply_pages ? afs_hixl_start_reply_receives_v1 : afs_hixl_start_v1;
+        const auto start = [&](uint32_t transport, size_t pool) {
+            return entry(0, "127.0.0.1:7920", 0, reply_length, 2, 1, transport, pool, pool, nullptr,
+                         AFS_HIXL_LINK_DEFAULT, &caps, &actual_domain, &runtime, error, sizeof(error));
+        };
+        if (scenario == "reply-invalid") {
+            assert(start(AFS_HIXL_TRANSPORT_HCCS_FABRIC, 0) == hixl::PARAM_INVALID);
+            assert(start(AFS_HIXL_TRANSPORT_HCCS, 0) == hixl::PARAM_INVALID);
+            assert(start(AFS_HIXL_TRANSPORT_UB_CTP, 1) == hixl::PARAM_INVALID);
+            assert(setenv("HCCL_INTRA_ROCE_ENABLE", "1", 1) == 0);
+            assert(setenv("HCCL_INTRA_PCIE_ENABLE", "0", 1) == 0);
+            assert(setenv("HCCL_INTER_HCCS_DISABLE", "TRUE", 1) == 0);
+            assert(start(AFS_HIXL_TRANSPORT_ROCE, 65) == hixl::PARAM_INVALID);
+            assert(!runtime && !allocations && !page_attempts && !registrations && !fabric_opens);
+            return 0;
+        }
+        ub_ctp_mode = scenario.rfind("reply-roce", 0) != 0;
+        soc_name = "Ascend950DT_9574";
+        fail_second_page = scenario == "reply-roce-alloc";
+        if (scenario == "reply-export-alloc") { fail_host_alloc_at = 1; }
+        ub_null_handle = scenario == "reply-register";
+        ub_deregister_error = scenario == "reply-deregister";
+        const auto status = start(ub_ctp_mode ? AFS_HIXL_TRANSPORT_UB_CTP : AFS_HIXL_TRANSPORT_ROCE, 0);
+        if (fail_second_page || fail_host_alloc_at) {
+            if (fail_second_page) { assert(status == hixl::RESOURCE_EXHAUSTED); }
+            assert(status != hixl::SUCCESS && !runtime && !allocations && finalizations == 1);
+            assert(page_attempts == 2 && page_frees == (fail_second_page ? 1U : 2U));
+            assert(registered_addresses.empty());
+            return 0;
+        }
+        assert(runtime != nullptr && page_attempts == (check_reply_pages ? 2U : 0U));
+        if (ub_null_handle) {
+            assert(status != hixl::SUCCESS && registrations == 2 && !allocations);
+        } else {
+            assert(status == hixl::SUCCESS && registrations == 3);
+            assert(allocations == (check_reply_pages ? 1U : 3U));
+        }
+        if (ub_null_handle || ub_deregister_error) {
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            afs_hixl_destroy(runtime);
+            assert(!page_frees && !finalizations && allocations == (ub_null_handle ? 0U : 1U));
+            return 0;
+        }
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+        afs_hixl_destroy(runtime);
+        assert(page_frees == page_attempts && !allocations && registered_addresses.empty() && finalizations == 1);
+        return 0;
+    }
     if (scenario.rfind("ub-", 0) == 0) {
         ub_ctp_mode = true;
         injected.client_server_comm = AFS_HIXL_CAP_REPORTED_ZERO;
@@ -690,6 +1082,13 @@ int main(int argc, char **argv) {
         }
         constexpr char peer[] = "127.0.0.1:7921";
         assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == hixl::SUCCESS);
+        if (scenario == "ub-async-read-timeout") {
+            test_host_async_read(runtime, peer, true);
+            return 0;
+        }
+        if (scenario == "ub-roundtrip" || scenario == "ub-async-completed") {
+            test_host_async_read(runtime, peer, false);
+        }
         if (scenario == "ub-roundtrip" || scenario == "ub-read-timeout" || scenario == "ub-write-timeout") {
             constexpr uint8_t payload[]{0x01, 0x80, 0xff, 0x00, 0xa5};
             afs_hixl_window_t exported{};
@@ -798,7 +1197,7 @@ int main(int argc, char **argv) {
         const uint32_t port = scenario == "fabric-listen-port" ? 27666 : 0;
         const size_t pool = scenario == "fabric-invalid-pool" ? 4 : 0;
         // The 4096-slot case exceeds the direct registration ceiling; it still
-        // uses just two small, rounded slabs and doesn't need large test memory.
+        // uses only two registrations and does not expose the slab padding.
         const size_t slots = scenario == "fabric-capacity" ? 4096 : 3;
         const auto unset = AFS_HIXL_FABRIC_OPTION_UNSET;
         afs_hixl_fabric_options_t tuning{unset, unset, unset, unset, unset};
@@ -902,6 +1301,11 @@ int main(int argc, char **argv) {
             return 0;
         }
         assert(afs_hixl_connect(runtime, peer, 123, error, sizeof(error)) == hixl::SUCCESS);
+        const std::string async_prefix = "fabric-async-";
+        if (scenario == "fabric-async" || scenario.find(async_prefix) == 0) {
+            test_fabric_async(runtime, peer, scenario == "fabric-async" ? "" : scenario.substr(async_prefix.size()));
+            return 0;
+        }
         if (scenario == "fabric-peer-already-disconnected") {
             assert(afs_hixl_connect(runtime, "127.0.0.1:7922", 123, error, sizeof(error)) == hixl::SUCCESS);
             // The SDK has already dropped the first peer, but AFS still remembers it.
@@ -920,6 +1324,7 @@ int main(int argc, char **argv) {
         if (round_trip || pinned_drain || write_timeout) {
             const auto slot = slots - 1;
             afs_hixl_window_t window{};
+            assert(afs_hixl_reserve_export(runtime, slots, 1, 4, &window, error, sizeof(error)) == hixl::PARAM_INVALID);
             assert(afs_hixl_reserve_export(runtime, slot, 1, 4, &window, error, sizeof(error)) == hixl::SUCCESS);
             assert(window.address == fabric_bases.at(1) + 4 * slot && window.length == 4);
             const afs_hixl_batch_window_t batch_window{slot, window.address, 4};
@@ -960,6 +1365,10 @@ int main(int argc, char **argv) {
                 assert(fabric_disconnect_calls == 0 && fabric_deregister_attempts == 0);
                 assert(afs_hixl_release_receives(runtime, &batch_window.slot_id, 1, error, sizeof(error)) == hixl::SUCCESS);
             }
+        }
+        if (pinned_drain) {
+            test_fabric_async(runtime, peer, "");
+            return 0;
         }
         fabric_disconnect_timeout = scenario == "fabric-disconnect-timeout";
         fabric_deregister_timeout = scenario == "fabric-deregister-timeout";
@@ -1104,8 +1513,10 @@ int main(int argc, char **argv) {
     if (scenario == "hccs-roce-conflict") { assert(setenv("HCCL_INTRA_ROCE_ENABLE", "1", 1) == 0); }
     if (scenario == "hccs-inter-roce-conflict") { assert(setenv("HCCL_INTER_HCCS_DISABLE", "TRUE", 1) == 0); }
     if (scenario == "hccs-completed") { assert(setenv("HCCL_INTER_HCCS_DISABLE", "FALSE", 1) == 0); }
+    const auto entry = scenario.find("-shared-") != std::string::npos
+        ? afs_hixl_start_reply_receives_v1 : afs_hixl_start_v1;
     auto start = [&](size_t count = 4, size_t size_mib = 8) {
-        return afs_hixl_start_v1(0, "127.0.0.1:7920", expected_listen_port, 4, 1, 1,
+        return entry(0, "127.0.0.1:7920", expected_listen_port, 4, 1, 1,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
             relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
     };
@@ -1198,15 +1609,23 @@ int main(int argc, char **argv) {
         assert(allocations == 0);
         return 0;
     }
+    if (scenario.find("-shared-export-alloc") != std::string::npos) {
+        fail_second_page = true;
+        assert(start() == hixl::RESOURCE_EXHAUSTED);
+        assert(!runtime && page_attempts == 2 && page_frees == 1 && relay_pages.empty());
+        assert(registrations == 0 && finalizations == 1 && acl_finalize_calls == 1);
+        return 0;
+    }
     if (scenario == "hccs-large-host-pool-alloc-failure") {
         // Relay does not register Host slots, so it can try a pool beyond
         // the direct SDK limit without allocating the full pool in this test.
-        fail_host_alloc_at = 2;
+        fail_second_page = true;
         assert(afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4 * 1024 * 1024, 2001, 2000,
             AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error)) != 0);
         assert(runtime == nullptr && allocations == 0 && acl_init_calls == 1);
         assert(registrations == 0 && acl_finalize_calls == 1);
-        assert(std::strstr(error, "aclrtMallocHost") != nullptr);
+        assert(std::strstr(error, "posix_memalign") != nullptr);
+        assert(page_attempts == 2 && page_frees == 1 && relay_pages.empty());
         return 0;
     }
     if (scenario == "roce-host-pool-limit" || scenario == "large-host-pool-alloc-failure") {
@@ -1223,6 +1642,8 @@ int main(int argc, char **argv) {
             assert(std::strstr(error, "aclrtMallocHost") != nullptr);
             return 0;
         }
+        assert(start_pool(0, 1, 1) == hixl::PARAM_INVALID);
+        assert(start_pool(4U * 1024U * 1024U + 1, 1, 1) == hixl::PARAM_INVALID);
         assert(start_pool(4, 2000, 2001) == hixl::RESOURCE_EXHAUSTED);
         assert(runtime == nullptr && allocations == 0 && acl_init_calls == 0);
         if (std::numeric_limits<size_t>::max() > std::numeric_limits<uint32_t>::max()) {
@@ -1360,7 +1781,7 @@ int main(int argc, char **argv) {
         write_mode = true;
         batch_mode = true;
         constexpr char peer[] = "127.0.0.1:7921";
-        assert(afs_hixl_start_v1(0, "127.0.0.1:7920", 0, 4, 2, 2,
+        assert(entry(0, "127.0.0.1:7920", 0, 4, 2, 2,
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
             relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error)) == 0);
         assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == 0);
@@ -1392,6 +1813,7 @@ int main(int argc, char **argv) {
             assert(afs_hixl_release_export(runtime, 1, 1, error, sizeof(error)) == 0);
             assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == 0);
             afs_hixl_destroy(runtime);
+            if (relay_mode) { assert(page_frees == 4 && relay_pages.empty()); }
         } else {
             throw_sync = scenario.find("-write-exception") != std::string::npos;
             sync_status = scenario.find("-timeout") != std::string::npos ? hixl::TIMEOUT : hixl::FAILED;
@@ -1488,6 +1910,15 @@ int main(int argc, char **argv) {
         return 0;
     }
     assert(afs_hixl_connect(runtime, "127.0.0.1:7921", 1000, error, sizeof(error)) == 0);
+    if (scenario == "roce-async-read-timeout") {
+        test_host_async_read(runtime, "127.0.0.1:7921", true);
+        return 0;
+    }
+    if (scenario.find("-shared-completed") != std::string::npos ||
+        scenario == "roce-completed" || scenario == "roce-pool-completed" || scenario == "hccs-completed" ||
+        scenario == "roce-async-completed" || scenario == "roce-pool-async-refusal" || scenario == "hccs-async-refusal") {
+        test_host_async_read(runtime, "127.0.0.1:7921", false);
+    }
     char source[4] = {'r', 'e', 'a', 'd'};
     uint32_t dispatch_started = 0;
     if (scenario == "roce-pre-dispatch-bad-alloc" || scenario == "hccs-pre-dispatch-bad-alloc") {
