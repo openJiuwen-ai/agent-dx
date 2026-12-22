@@ -28,6 +28,82 @@ use tonic::{Request, Response, Status};
 include!("support/create_fixture.rs");
 
 #[tokio::test]
+async fn workspace_lookup_consumes_the_http_create_budget() {
+    use adx_transport::deadline::Deadline;
+    let fixture = Fixture::new().await;
+    let afs = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = fixture.clients.config.clone();
+    config.allowed_host_paths = vec!["*".into()];
+    config.workspace_affinity = Some(
+        serde_json::from_value(json!({
+            "root":"/public", "endpoints":[format!("http://{}", afs.local_addr().unwrap())],
+            "timeout_seconds":90, "on_error":"fail_open"
+        }))
+        .unwrap(),
+    );
+    let api = Api::new(Clients::new(config).unwrap()).unwrap();
+    for (path, accept, expire) in [
+        ("/public/alice", "application/json", false),
+        ("/data/alice", "text/event-stream", false),
+        ("/etc/ssl", "application/json", true),
+        ("/public/bob", "text/event-stream", true),
+    ] {
+        let body = json!({
+            "image":"tools:1", "createTimeoutSeconds":61, "scheduleTimeoutSeconds":1,
+            "mounts":[{"type":"bind","host_path":path,"target":"/work"}]
+        })
+        .to_string();
+        let headers = [
+            ("Authorization", format!("Bearer {}", "k".repeat(32))),
+            ("Content-Type", "application/json".into()),
+            ("Accept", accept.to_owned()),
+        ];
+        let create = http::request(
+            api.clone(),
+            "POST",
+            "/api/environment/v1/environments",
+            &headers,
+            &body,
+        );
+        tokio::pin!(create);
+        let mut socket = tokio::select! {
+            socket = afs.accept() => socket.unwrap().0,
+            response = &mut create => panic!("lookup skipped: {response:?}"),
+        };
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        let latest = Deadline::after(Duration::from_secs(61))
+            .unwrap()
+            .unix_millis();
+        if expire {
+            // Keep AFS blocked past the create budget, before its own 90s timeout.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(62)).await;
+            tokio::time::resume();
+        } else {
+            socket
+                .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        let response = tokio::time::timeout(Duration::from_secs(3), create)
+            .await
+            .unwrap();
+        let deadlines = &mut *fixture.state.deadlines.lock().unwrap();
+        if expire {
+            assert_eq!(response.status(), 504);
+            assert!(deadlines.is_empty(), "expired create reached Coordinator");
+        } else {
+            assert_eq!(response.status(), 200, "{:?}", response.body());
+            assert!(
+                deadlines.pop().unwrap() <= latest,
+                "lookup extended create deadline"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn inline_access_rejects_duplicate_exact_header_keys_at_http_boundary() {
     let fixture = Fixture::new().await;
     let headers = [
