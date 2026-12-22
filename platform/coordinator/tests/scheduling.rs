@@ -413,3 +413,40 @@ fn queued_volume_request_uses_a_newly_accessible_node_on_another_shard() {
     assert_eq!(assigned.shard_id, 0);
     assert!(coordinator.pending_requests().is_empty());
 }
+
+#[test]
+fn vm_bootstrap_matches_the_drive_on_mixed_version_nodes() {
+    for runtime in ["kata", "firecracker", "firecracker-pvm"] {
+        for image in ["", "app:v1"] {
+            let mut c = Coordinator::new(1, Placement::Pack).unwrap();
+            for id in ["legacy", "a", "b"] {
+                let mut n = node(id, 4);
+                n.runtime_classes = vec![runtime.into()];
+                n.labels
+                    .insert("ADX_RECOVERY_EXECD_BIND".into(), "/opt/execd".into());
+                if id != "legacy" {
+                    n.labels
+                        .insert("ADX_RECOVERY_VM_BOOTSTRAP".into(), format!("/{id}.img"));
+                }
+                c.register(n).unwrap();
+            }
+            for id in ["a", "b"] {
+                let mut r = spec(id, "t", 0);
+                r.image = image.into();
+                r.runtime_class = runtime.into();
+                r.runtime_profile = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "rootfs":{"runtime_class":runtime,"type":"local","path":"/root.img"},
+                        "bootstrap":{"type":"erofs","root":format!("/{id}.img"),"target":"/__adx",
+                            "entrypoint":["/__adx/usr/local/bin/adx-execd"]}
+                    }))
+                    .unwrap(),
+                );
+                c.submit(r).unwrap();
+            }
+            for id in ["a", "b"] {
+                assert_eq!(c.schedule(0).unwrap().unwrap().node_id, id);
+            }
+        }
+    }
+}

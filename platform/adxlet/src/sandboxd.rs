@@ -47,7 +47,15 @@ pub struct Config {
 
 impl Config {
     pub(crate) fn add_execd_labels(&self, labels: &mut BTreeMap<String, String>) {
-        if let Some(bootstrap) = self.runtime_profile.as_ref().map(|p| &p.bootstrap) {
+        if let Some(profile) = &self.runtime_profile {
+            let bootstrap = &profile.bootstrap;
+            if let Some(path) = profile
+                .vm_bootstrap
+                .as_ref()
+                .or_else(|| (bootstrap.r#type == "erofs").then_some(&bootstrap.root))
+            {
+                labels.insert(adx_core::checkpoint::VM_BOOTSTRAP.into(), path.clone());
+            }
             if let Some(digest) = bootstrap.execd_digest() {
                 labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
                 labels.insert(RECOVERY_EXECD_SHA256.into(), digest.into());
@@ -289,7 +297,10 @@ impl Sandboxd {
                 let bootstrap = &e.bootstrap;
                 let separate = (bootstrap.r#type == "erofs" && bootstrap.root != e.rootfs.path)
                     .then_some(&bootstrap.root);
-                for path in std::iter::once(&e.rootfs.path).chain(separate) {
+                for path in std::iter::once(&e.rootfs.path)
+                    .chain(separate)
+                    .chain(&e.vm_bootstrap)
+                {
                     let metadata = std::fs::metadata(path).map_err(|error| {
                         Error::Invalid(format!("runtime artifact {path}: {error}"))
                     })?;
@@ -2229,6 +2240,32 @@ fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn vm_bootstrap_advertises_the_selected_drive_alongside_bind() {
+        let tree = format!("/opt/runtime/execd/{}", "a".repeat(64));
+        let mut config = Config {
+            runtime_profile: Some(serde_json::from_value(serde_json::json!({
+                "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
+                "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]},
+                "vm_bootstrap":"/boot.img"
+            })).unwrap()),
+            ..Default::default()
+        };
+        let mut labels = BTreeMap::new();
+        config.add_execd_labels(&mut labels);
+        assert_eq!(labels[RECOVERY_EXECD_BIND], tree);
+        assert_eq!(labels[adx_core::checkpoint::VM_BOOTSTRAP], "/boot.img");
+        config
+            .runtime_profile
+            .as_mut()
+            .unwrap()
+            .select_runtime("kata");
+        labels.clear();
+        config.add_execd_labels(&mut labels);
+        assert!(!labels.contains_key(RECOVERY_EXECD_BIND));
+        assert_eq!(labels[adx_core::checkpoint::VM_BOOTSTRAP], "/boot.img");
+    }
 
     #[test]
     fn only_consumers_of_the_delegated_directory_drop_trailing_slashes() {

@@ -49,7 +49,10 @@ policy requires `maxAttempts` from 1 through 4294967295, a positive
 `initialBackoffSeconds`, and `maxBackoffSeconds >= initialBackoffSeconds`.
 
 Rootfs values overlay the deployment Runtime Environment. Omitted fields inherit
-the deployment default; `runtime` and `readonly` replace only those fields, while
+the deployment default. The runtime also selects the deployment-owned launcher.
+On standard local bind deployments, `kata`, `firecracker` and `firecracker-pvm`
+use the configured read-only EROFS drive at `/__adx`. Requests cannot supply
+the drive path or mount over this directory. The `readonly` option applies to the rootfs, while
 an explicit Image, S3 or Local source replaces the source. Adxlet still
 requires the deployment-owned source, bootstrap and environment to match the
 local node when no source replacement was requested.

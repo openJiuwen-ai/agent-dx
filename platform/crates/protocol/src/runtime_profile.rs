@@ -42,6 +42,7 @@ impl TryFrom<pb::RuntimeProfile> for RuntimeProfile {
                 image: r.image,
                 readonly: r.readonly,
             },
+            vm_bootstrap: None,
             bootstrap: Bootstrap {
                 r#type: b.r#type,
                 root: b.root,
@@ -75,6 +76,7 @@ mod tests {
                 image: String::new(),
                 readonly: false,
             },
+            vm_bootstrap: None,
             bootstrap: Bootstrap {
                 r#type: "bind".into(),
                 root: format!("/runtime/execd/{}", "a".repeat(64)),

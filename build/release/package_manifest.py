@@ -236,9 +236,9 @@ def install_runtime(prefix: Path, package: Path, files: dict) -> None:
     runtime = prefix / "runtime"
     if runtime.resolve() != runtime:
         raise ValueError("invalid runtime directory")
-    image = files["runtime/adx-runtime-rootfs.img"]
-    artifacts = {"runtime/adx-init": runtime / "init/adx-init",
-                 "runtime/adx-runtime-rootfs.img": runtime / (image + ".erofs")}
+    artifacts = {"runtime/adx-init": runtime / "init/adx-init"}
+    for name in ("runtime/adx-runtime-rootfs.img", "runtime/adx-bootstrap.img"):
+        artifacts[name] = runtime / (files[name] + ".erofs")
     if ENVD_BINARY in files:
         artifacts[ENVD_BINARY] = runtime / "envd/envd"
     for name, path in artifacts.items():

@@ -53,6 +53,14 @@ impl Filter for RuntimeFit {
             return Ok(false);
         }
         let labels = &c.node.labels;
+        if let Some(drive) = r.vm_bootstrap() {
+            // Older standalone EROFS nodes have no drive label. A bind-only
+            // node, however, cannot service a VM without the second drive.
+            return Ok(match labels.get(adx_core::checkpoint::VM_BOOTSTRAP) {
+                Some(path) => path == drive,
+                None => !labels.contains_key(adx_core::checkpoint::RECOVERY_EXECD_BIND),
+            });
+        }
         Ok(match r.execd_bind() {
             Some(bind) => {
                 bind.matches_execd(labels)

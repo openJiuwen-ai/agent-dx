@@ -1140,3 +1140,37 @@ fn termination_evidence_is_retained_verbatim() {
     assert_eq!(quota.usage_bytes, 1_154_483_189_186);
     assert_eq!(quota.sampled_at_unix_millis, 1_767_168_000_000);
 }
+
+#[test]
+fn vm_bootstrap_selects_the_deployment_drive_before_rpc() {
+    let drive = "/opt/adx/runtime/bootstrap.erofs";
+    let profile = serde_json::from_value(json!({
+        "rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/root.img"},
+        "bootstrap":{"type":"bind","target":"/__adx","root":format!("/opt/execd/{}", "a".repeat(64)),
+            "entrypoint":["/__adx_init/adx-init"]},
+        "vm_bootstrap": drive
+    })).unwrap();
+    for runtime in ["kata", "firecracker", "firecracker-pvm"] {
+        for body in [
+            json!({"rootfs":{"runtime":runtime}}),
+            json!({"image":"app:v1","runtime":runtime}),
+        ] {
+            let message = adx_apiserver::contract::create_spec_with_environment(
+                body,
+                &caller(),
+                Some(&profile),
+            )
+            .unwrap();
+            let spec: adx_core::EnvironmentSpec = message.try_into().unwrap();
+            spec.validate().unwrap();
+            assert_eq!(spec.runtime_class, runtime);
+            let selected = spec.runtime_profile.unwrap();
+            assert_eq!(selected.bootstrap.r#type, "erofs");
+            assert_eq!(selected.bootstrap.root, drive);
+            assert_eq!(
+                selected.bootstrap.entrypoint,
+                [adx_core::runtime_profile::EXECD_ENTRY]
+            );
+        }
+    }
+}

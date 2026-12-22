@@ -75,9 +75,18 @@ class PackageTests(unittest.TestCase):
             image = package / "runtime/adx-runtime-rootfs.img"
             init.write_bytes(b"init")
             image.write_bytes(b"guest")
-            files = {str(p.relative_to(package)): pkg.sha(p) for p in [init, image]}
+            bootstrap = package / "runtime/adx-bootstrap.img"
+            bootstrap.write_bytes(b"boot-a")
+            files = {str(p.relative_to(package)): pkg.sha(p) for p in [init, image, bootstrap]}
             install_runtime(prefix, package, files)
             install_runtime(prefix, package, files)
+            first = prefix / "runtime" / (pkg.sha(bootstrap) + ".erofs")
+            self.assertEqual(first.stat().st_mode & 0o7777, 0o444)
+            bootstrap.write_bytes(b"boot-b")
+            files["runtime/adx-bootstrap.img"] = pkg.sha(bootstrap)
+            install_runtime(prefix, package, files)
+            self.assertEqual(first.read_bytes(), b"boot-a")
+            self.assertEqual((prefix / "runtime" / (pkg.sha(bootstrap) + ".erofs")).read_bytes(), b"boot-b")
             self.assertFalse((prefix / "runtime/envd").exists())
             envd = package / "bin/runtime/envd/envd"
             envd.parent.mkdir(parents=True)
