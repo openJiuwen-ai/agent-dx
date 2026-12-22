@@ -31,7 +31,7 @@ struct Backend {
     retirements: AtomicUsize,
     proxy: watch::Sender<u64>,
     proxy_streams: AtomicU64,
-    reported_proxy_revision: AtomicU64,
+    applied_proxy_revision: watch::Sender<u64>,
     idle_prepared_revision: AtomicU64,
 }
 impl Default for Backend {
@@ -48,7 +48,7 @@ impl Default for Backend {
             retirements: AtomicUsize::new(0),
             proxy: watch::channel(1).0,
             proxy_streams: AtomicU64::new(0),
-            reported_proxy_revision: AtomicU64::new(0),
+            applied_proxy_revision: watch::channel(0).0,
             idle_prepared_revision: AtomicU64::new(0),
         }
     }
@@ -159,6 +159,10 @@ impl Routes for Backend {
         _: &EnvironmentRecord,
         previous: Option<(String, u64, u64)>,
     ) -> Result<(String, u64, u64)> {
+        // The next subscription carries the revision the controller has applied.
+        if let Some((_, revision, _)) = &previous {
+            self.applied_proxy_revision.send_replace(*revision);
+        }
         let mut changes = self.proxy.subscribe();
         loop {
             let current = (
@@ -167,8 +171,6 @@ impl Routes for Backend {
                 self.proxy_streams.load(Ordering::SeqCst),
             );
             if previous.as_ref() != Some(&current) {
-                self.reported_proxy_revision
-                    .store(current.1, Ordering::SeqCst);
                 return Ok(current);
             }
             changes.changed().await.unwrap();
