@@ -1412,6 +1412,17 @@ impl Adxlet {
             return;
         }
         let assignment = &result.record.assignment;
+        if self
+            .environments
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(&assignment.environment_id)
+            .is_some_and(|(_, owner, handle)| {
+                owner == assignment && handle.checkpoint_cleanup_pending()
+            })
+        {
+            return;
+        }
         self.remember_retired_with_fence(
             assignment,
             Some(result.clone()),
@@ -1613,11 +1624,23 @@ impl Adxlet {
                     && !record.resources_held
                     && durability == Some(Durability::Published)
                 {
-                    self.release_published_controller(&OperationResult {
-                        newly_created: false,
-                        record,
-                        durability: Durability::Published,
-                    });
+                    if handle.checkpoint_cleanup_pending() {
+                        let manager = self.clone();
+                        let budget = self.services.operation_timeout;
+                        pending.spawn(async move {
+                            if let Ok(Ok(Some(result))) =
+                                tokio::time::timeout(budget, handle.tick()).await
+                            {
+                                manager.release_published_controller(&result);
+                            }
+                        });
+                    } else {
+                        self.release_published_controller(&OperationResult {
+                            newly_created: false,
+                            record,
+                            durability: Durability::Published,
+                        });
+                    }
                     continue;
                 }
                 if record.state != EnvironmentState::Running {

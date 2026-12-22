@@ -575,3 +575,115 @@ async fn recovery_discards_queued_old_rounds_without_holding_the_node_gate() {
     assert!(node.authority_tasks.lock().unwrap().is_empty());
     assert!(node.live_reconciliation.lock().await.received.is_none());
 }
+
+async fn published_cache_cleanup_from_sampling(revoke_owner: bool) {
+    use crate::checkpoint::{CheckpointAccess, ObjectCheckpointStore};
+    use object_store::{ObjectStore, ObjectStoreExt};
+    let root = tempfile::tempdir().unwrap();
+    let hooks = Arc::new(Hooks::default());
+    let remote: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let store = Arc::new(
+        ObjectCheckpointStore::new(
+            "shared".into(),
+            remote.clone(),
+            "test".into(),
+            root.path().into(),
+            64 * 1024 * 1024,
+        )
+        .unwrap(),
+    );
+    let capture = store.begin_capture().await.unwrap();
+    std::fs::write(capture.join("memory"), b"retained memory").unwrap();
+    let artifact = store.seal(&capture).await.unwrap();
+    let node = Adxlet::new(
+        "n".into(),
+        hooks.clone(),
+        hooks.clone(),
+        hooks.clone(),
+        hooks.clone(),
+    )
+    .with_checkpointing(store.clone(), hooks)
+    .unwrap();
+    let mut record = pending_record();
+    record.state = EnvironmentState::Paused;
+    record.revision = 1;
+    record.resources_held = false;
+    record.checkpoint = Some(adx_core::RestorePoint {
+        id: "pause".into(),
+        artifact: artifact.clone(),
+        source_runtime_id: record.runtime.id.clone(),
+        recovery_profile: Default::default(),
+        expires_at_unix_seconds: None,
+        origin: None,
+    });
+    let handle = node.adopt_record(&record, false).unwrap().unwrap();
+    handle
+        .check_authority(AuthorityCheck {
+            record: Some(record.clone()),
+            references: None,
+            recover: false,
+        })
+        .await
+        .unwrap();
+    let pin = store.prepare_restore(&artifact).await.unwrap();
+    assert_eq!(handle.delete().await, Err(Error::Conflict));
+    node.sample_metrics().await.unwrap();
+    drop(handle);
+    if revoke_owner {
+        let basis = node
+            .comparison_basis(std::time::Duration::from_secs(1))
+            .await;
+        let references = [(
+            (artifact.storage.clone(), artifact.location.clone()),
+            artifact.clone(),
+        )]
+        .into_iter()
+        .collect();
+        let outcome = node
+            .compare_retained(
+                basis,
+                vec![],
+                vec![],
+                references,
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, ReconciliationOutcome::Incomplete(Error::Conflict)),
+            "owner retirement must not discard pinned local cache cleanup"
+        );
+    }
+    drop(pin);
+    // This is the production monitoring entry point; no direct handle sync or
+    // test-only monitor_environments call may be needed to finish retirement.
+    node.sample_metrics().await.unwrap();
+    for path in [
+        root.path().join("staging").join(&artifact.location),
+        root.path().join("cache").join(&artifact.location),
+        root.path()
+            .join("cache-index")
+            .join(format!("{}.json", artifact.location)),
+    ] {
+        assert!(
+            !path.exists(),
+            "production sampling must release retired node cache below quota"
+        );
+    }
+    assert!(node.environments.lock().unwrap().is_empty());
+    let key = object_store::path::Path::from(format!("test/{}/manifest.json", artifact.location));
+    assert!(
+        remote.head(&key).await.is_ok(),
+        "shared retention belongs to Coordinator"
+    );
+}
+
+#[tokio::test]
+async fn published_cache_cleanup_retries_from_sampling() {
+    published_cache_cleanup_from_sampling(false).await;
+}
+
+#[tokio::test]
+async fn referenced_cache_cleanup_survives_owner_retirement() {
+    published_cache_cleanup_from_sampling(true).await;
+}

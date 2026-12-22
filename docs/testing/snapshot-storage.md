@@ -138,6 +138,10 @@ Meta 校验固定源版本、同 namespace、源/目标范围及完整布局；�
 Coordinator 的 S3 身份需要 prefix 下的 List/Delete；共享文件系统身份需要目录访问与删除权限。
 缺少回收器时删除保持待完成并报告错误，不转交给源节点删除共享数据。
 
+Environment 的 Deleted 结果发布后，节点释放该执行遗留的共享 checkpoint 本机 staging、缓存和索引，
+不依赖缓存达到配额；journal-only 结果和活跃恢复文件 pin 继续保护本机副本，释放失败后可重试。
+节点 release 不删除共享对象，且保留原清理负载用于删除重放。
+
 Environment 删除后，已登记共享制品继续由 registry/引用/holds 和 Coordinator ArtifactReclaimer 回收，不重复加入 outbox；节点 release() 只释放本地目录或缓存。本地或确实未登记制品的最小 pending 与 Deleted 退役原子提交，公开 DELETE 与对象最终删除分开。源节点不可达、部分删除或 ACK 丢失时保留待办，完整确认后 HDEL；源节点永久丢失不因TTL自动成功。删除重试仅保留600秒摘要回执，不保留永久cleanup/artifact fence。S3非空scope必须与实际bucket/endpoint/prefix等配置目标一致。完整合同见 [Failed Environment GC](failed-environment-gc.md#deleted-后的持久对象清理)。
 
 ## 文件接口与流程
