@@ -98,6 +98,29 @@ fn policy(weight: u64) -> AliasConfig {
 }
 
 #[test]
+fn target_resolves_fixed_versions_and_loaded_aliases() {
+    let mut plan = Planner::default();
+    let mut scope = Scope {
+        tenant: "t".into(),
+        template: "app".into(),
+        template_ref: TemplateRef::Version("7".into()),
+        binding_id: "alice".into(),
+    };
+    assert_eq!(plan.target(&scope), Some("7"));
+    scope.template_ref = TemplateRef::Alias("production".into());
+    assert_eq!(plan.target(&scope), None);
+    plan.observe(
+        policy(100),
+        Revision::new(),
+        None,
+        false,
+        &mut Pending::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.target(&scope), Some("2"));
+}
+
+#[test]
 fn each_changed_bucket_has_one_reader_and_only_new_shards_are_scanned() {
     let members: Vec<_> = ["a", "b", "c", "d"]
         .iter()
@@ -347,19 +370,19 @@ fn binding_notifications_preserve_retry_deadlines_without_blocking_scans() {
     let now = Instant::now();
     let later = now + Duration::from_secs(60);
     for i in 0..10_500 {
-        pending.retry(scope(i), later, RebuildBackoff::default());
+        pending.retry(scope(i), later, Some("1".into()));
     }
-    pending.retry(scope(10_500), now, RebuildBackoff::default());
+    pending.retry(scope(10_500), now, Some("1".into()));
     pending.promote(now);
     assert!(pending.can_scan());
     assert_eq!(pending.ready, BTreeSet::from([scope(10_500)]));
     // A Binding write can arrive on either side of worker completion.
     pending.push(scope(10_501));
-    pending.retry(scope(10_501), later, RebuildBackoff::default());
+    pending.retry(scope(10_501), later, Some("1".into()));
     pending.push(scope(1));
     pending.promote(now);
     assert_eq!(pending.ready, BTreeSet::from([scope(10_500)]));
-    pending.reschedule(scope(1));
+    pending.reschedule(scope(1), Some("2".into()));
     assert!(pending.ready.remove(&scope(1)));
     pending.retain(|s| s != &scope(2));
     pending.promote(later);
@@ -539,4 +562,214 @@ async fn corrupt_bucket_members_do_not_hide_healthy_bindings() {
             .collect::<Vec<_>>(),
         vec!["healthy"]
     );
+}
+
+async fn preparation_fresh_read_keeps_the_demand_lifecycle(recreate: bool) {
+    use adx_agent_core::{environment::*, TemplateDraft, TemplateRef, TemplateVersion};
+    use adx_agent_store::{Index, MemoryRepository, Repository, Transaction};
+    use std::sync::atomic::AtomicUsize;
+    #[derive(Default)]
+    struct GatedStore {
+        inner: MemoryRepository,
+        reads_until_pause: AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl Repository for GatedStore {
+        async fn get(&self, key: &Key) -> adx_agent_store::Result<Option<Record>> {
+            if key.as_str().starts_with("binding:")
+                && self
+                    .reads_until_pause
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    == Ok(1)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.get(key).await
+        }
+        async fn commit(&self, tx: &Transaction) -> adx_agent_store::Result<bool> {
+            self.inner.commit(tx).await
+        }
+        async fn page(
+            &self,
+            index: &Index,
+            after: Option<&str>,
+            limit: usize,
+        ) -> adx_agent_store::Result<Vec<(String, Record)>> {
+            self.inner.page(index, after, limit).await
+        }
+    }
+    #[derive(Default)]
+    struct NoPlatform(AtomicUsize);
+    #[async_trait::async_trait]
+    impl Environment for NoPlatform {
+        async fn create(
+            &self,
+            _: &CreateEnvironment,
+        ) -> std::result::Result<EnvironmentObservation, EnvironmentError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(EnvironmentError::Unavailable(
+                "unexpected Platform create".into(),
+            ))
+        }
+        async fn get(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> std::result::Result<Option<EnvironmentObservation>, EnvironmentError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(EnvironmentError::Unavailable(
+                "unexpected Platform get".into(),
+            ))
+        }
+        async fn delete(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> std::result::Result<EnvironmentObservation, EnvironmentError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(EnvironmentError::Unavailable(
+                "unexpected Platform delete".into(),
+            ))
+        }
+    }
+    let repo = Arc::new(GatedStore::default());
+    let state = AgentState::new(repo.clone());
+    for version in ["1", "2"] {
+        let template: TemplateVersion = serde_json::from_value(serde_json::json!({
+            "name":"app","version":version,"image":format!("app:{version}"),
+            "isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":128},
+            "service":[{"protocol":"http","port":8080}]
+        }))
+        .unwrap();
+        state
+            .publish("tenant", &TemplateDraft::from(&template))
+            .await
+            .unwrap();
+    }
+    let mut alias = AliasConfig {
+        rules: vec![],
+        tenant: "tenant".into(),
+        template: "app".into(),
+        alias: "production".into(),
+        seed: "stable".into(),
+        versions: vec![VersionWeight {
+            version: "1".into(),
+            weight: 1,
+        }],
+    };
+    let revision = state.put_alias(&alias, None).await.unwrap();
+    let scope = Scope {
+        tenant: "tenant".into(),
+        template: "app".into(),
+        template_ref: TemplateRef::Alias("production".into()),
+        binding_id: "fresh-read".into(),
+    };
+    let original = state.create_binding(scope.clone()).await.unwrap();
+    let prepared = state.prepare_paused_rebuild(&original).await.unwrap();
+    let platform = Arc::new(NoPlatform::default());
+    let activator = Arc::new(Activator::new(state.clone(), platform.clone()));
+    repo.reads_until_pause.store(2, Ordering::SeqCst);
+    let entered = repo.entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let mut pending = tokio::spawn({
+        let scope = scope.clone();
+        let generation = original.generation.clone();
+        async move {
+            activator
+                .reconcile_step(
+                    &scope,
+                    adx_agent_core::unix_time_millis() + 60_000,
+                    &mut RebuildBackoff::default(),
+                    true,
+                    Some(&generation),
+                )
+                .await
+                .map_err(ReconcileFailure::into_agent)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("preparation did not reach its second Binding read");
+    if recreate {
+        let deleting = state.begin_delete(&scope).await.unwrap();
+        state.finish_delete(&deleting).await.unwrap();
+        state.create_binding(scope.clone()).await.unwrap();
+        alias.versions[0].version = "2".into();
+        state.put_alias(&alias, Some(&revision)).await.unwrap();
+    } else {
+        state.switch_current(&prepared).await.unwrap();
+    }
+    let fresh = state.binding(&scope).await.unwrap().unwrap();
+    repo.release.notify_one();
+    let completed = tokio::time::timeout(Duration::from_secs(5), &mut pending).await;
+    if completed.is_err() {
+        pending.abort();
+        let _ = pending.await;
+    }
+    let after = state.binding(&scope).await.unwrap().unwrap();
+    let operations = platform.0.load(Ordering::SeqCst);
+    eprintln!("preparation fresh-read recreate={recreate} completed={} operations={operations} before={fresh:?} after={after:?}", completed.is_ok());
+    assert_eq!(after, fresh, "stale preparation changed the fresh Binding");
+    assert_eq!(operations, 0, "stale preparation reached Platform");
+    let result = completed
+        .expect("stale preparation did not reject or defer promptly")
+        .unwrap();
+    if recreate {
+        assert!(matches!(result, Err(Error::Conflict(_))));
+    } else {
+        assert!(matches!(result, Ok(ReconcileStep::Continue)));
+    }
+    // Ordinary background preparation remains able to advance the new lifecycle.
+    let background = state.prepare_binding(&scope).await.unwrap();
+    if recreate {
+        assert_eq!(background.secondary.unwrap().environment.version, "2");
+    } else {
+        assert_eq!(background, fresh);
+    }
+}
+
+#[tokio::test]
+async fn demand_generation_fence_covers_preparation_fresh_read() {
+    preparation_fresh_read_keeps_the_demand_lifecycle(true).await;
+}
+
+#[tokio::test]
+async fn demand_preparation_fresh_retiring_skips_cleanup() {
+    preparation_fresh_read_keeps_the_demand_lifecycle(false).await;
+}
+
+#[test]
+fn alias_scan_preserves_retry_for_an_already_attempted_target() {
+    for scan_before_completion in [true, false] {
+        let scope = Scope {
+            tenant: "t".into(),
+            template: "app".into(),
+            template_ref: TemplateRef::Alias("production".into()),
+            binding_id: "a".into(),
+        };
+        let mut pending = Pending::default();
+        let now = Instant::now();
+        let due = now + Duration::from_secs(5);
+        // A scan and a worker result for target 2 can arrive in either order.
+        if scan_before_completion {
+            pending.reschedule(scope.clone(), Some("2".into()));
+        }
+        pending.retry(scope.clone(), due, Some("2".into()));
+        if !scan_before_completion {
+            pending.reschedule(scope.clone(), Some("2".into()));
+        }
+        pending.promote(now + Duration::from_secs(4));
+        assert!(pending.ready.is_empty());
+        assert_eq!(pending.delayed.len(), 1);
+        pending.reschedule(scope.clone(), Some("3".into()));
+        assert!(pending.ready.remove(&scope));
+        assert!(pending.delayed.is_empty());
+        pending.retry(scope.clone(), due, Some("3".into()));
+        pending.promote(due);
+        assert_eq!(pending.ready, BTreeSet::from([scope]));
+    }
 }

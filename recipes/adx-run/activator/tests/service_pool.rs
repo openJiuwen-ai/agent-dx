@@ -10,7 +10,7 @@ use adx_agent_core::{
 use adx_agent_store::{AgentState, MemoryRepository, ServiceMember, ServiceMemberPhase};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -22,9 +22,11 @@ struct Platform {
     records: Mutex<BTreeMap<String, EnvironmentObservation>>,
     attempts: Mutex<Vec<String>>,
     lose_reply: AtomicBool,
+    terminal_create: Mutex<Option<String>>,
     omit_runtime_on_create: AtomicBool,
     lose_delete_reply: AtomicBool,
     deletions: Mutex<Vec<String>>,
+    volume_owners: Mutex<BTreeSet<String>>,
 }
 
 impl Platform {
@@ -35,10 +37,33 @@ impl Platform {
 
 #[async_trait::async_trait]
 impl Environment for Platform {
+    async fn ensure_volume(
+        &self,
+        _: &str,
+        owner: &str,
+        spec: &adx_agent_core::volumes::VolumeSpec,
+    ) -> Result<adx_agent_core::volumes::VolumeRef, EnvironmentError> {
+        self.volume_owners.lock().unwrap().insert(owner.into());
+        Ok(adx_agent_core::volumes::VolumeRef {
+            id: spec.id.clone(),
+            uid: "fixed-uid".into(),
+        })
+    }
+
+    async fn release_volumes(&self, _: &str, owner: &str) -> Result<(), EnvironmentError> {
+        self.volume_owners.lock().unwrap().remove(owner);
+        Ok(())
+    }
+
     async fn create(
         &self,
         request: &CreateEnvironment,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
+        if self.terminal_create.lock().unwrap().as_deref() == Some(&request.id) {
+            return Err(EnvironmentError::Conflict(
+                adx_error::CREATE_TERMINAL_MESSAGE.into(),
+            ));
+        }
         self.attempts.lock().unwrap().push(request.id.clone());
         let mut value = self
             .records
@@ -220,7 +245,15 @@ async fn pool_reuses_stable_id_and_admits_ready_runtime_without_gateway() {
     let platform = Arc::new(Platform::default());
     let a = Activator::new(state.clone(), platform.clone());
     let b = Activator::new(state.clone(), platform.clone());
-    let draft = shared_draft(0);
+    let mut draft = shared_draft(0);
+    draft.volumes = serde_json::from_value(json!([{
+        "id":"workspace", "source":{"type":"directory","storage_domain":"sfs","path":"shared"}
+    }]))
+    .unwrap();
+    draft.mounts = serde_json::from_value(json!([{
+        "type":"bind","volume_id":"workspace","target":"/workspace","options":["rw"]
+    }]))
+    .unwrap();
     state.publish("tenant", &draft).await.unwrap();
     a.reconcile_service_pools().await.unwrap();
     assert!(platform.attempts.lock().unwrap().is_empty());
@@ -241,6 +274,14 @@ async fn pool_reuses_stable_id_and_admits_ready_runtime_without_gateway() {
         .chain(&beta_members)
         .map(|(_, member)| member)
         .collect();
+    assert_eq!(platform.attempts.lock().unwrap().len(), 3);
+    assert_eq!(
+        *platform.volume_owners.lock().unwrap(),
+        members
+            .iter()
+            .map(|member| member.environment_id.clone())
+            .collect()
+    );
     for member in &members {
         assert_eq!(member.phase, ServiceMemberPhase::Starting);
         platform
@@ -388,23 +429,14 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
     assert_eq!(old.runtime_id.is_some(), observed_runtime);
 
     assert_eq!(old.creation_attempt, Some(0));
+    platform.records.lock().unwrap().remove(&old.environment_id);
     if !observed_runtime {
-        // A retry can be scheduled without ever sending its Create request.
-        let binding = state.binding(&old.binding).await.unwrap().unwrap();
-        let deferred = state
-            .defer_creation(
-                &binding,
-                &binding.current,
-                &Default::default(),
-                true,
-                adx_agent_core::unix_time_millis(),
-            )
-            .await
-            .unwrap();
+        *platform.terminal_create.lock().unwrap() = Some(old.environment_id.clone());
+        service.reconcile_service_pools().await.unwrap();
+        let deferred = state.binding(&old.binding).await.unwrap().unwrap();
         assert_eq!(deferred.creation_attempts[&old.environment_id].number, 1);
     }
 
-    platform.records.lock().unwrap().remove(&old.environment_id);
     update.operation_id = Some("switch-after-failed-start".into());
     update.config.versions[0].version = "2".into();
     service.update_alias(&update).await.unwrap();

@@ -287,6 +287,7 @@ async fn list_actual_version_includes_secondary_once_and_keeps_historical_versio
         binding.current.version = if id == "both" { "1" } else { "2" }.into();
         if id != "unmatched" {
             binding.secondary = Some(adx_agent_core::SecondaryEnv {
+                replacement_environment_id: None,
                 environment: adx_agent_core::EnvironmentRef::new("1".into(), format!("old-{id}")),
                 intent: adx_agent_core::SecondaryIntent::Retiring,
             });

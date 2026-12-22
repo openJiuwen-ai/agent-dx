@@ -57,7 +57,7 @@ AgentBinding 缓存按完整 scope 保存已确认的 Target（含 generation、
 
 `bindings/resolve` 和原始激活的全热请求均使用同一绑定缓存；resolve 在 Activator 校验协议/端口并返回确定的端口，Redis 和 Environment API 均为零次。未命中或 bypass 先取消旧成功标记，再读取 Redis；平台返回身份一致的 Running/ready 或 Pausing/Paused/Resuming，且元数据复核通过后才填充。失败或取消不恢复旧成功标记，较早在途结果不能覆盖后发刷新。删除入口主动失效本副本缓存；启用 registration 时通过 Redis Binding 通知失效其他副本缓存，传播期间允许短暂陈旧；未启用时保留按请求刷新。TTL 管理闲置数据，不保证实时状态一致，删除过程中请求允许成功或失败。
 
-`bypasscache` 默认为 false；true 跳过 AgentBinding 成功绑定，不绕过不可变模板、认证或身份校验，不强制重建 Environment。已有 Running Environment 通过 GET 复用，平台确认不存在时才按原身份 CREATE。HTTP/WS 既有的一次发送前目标重试强制 bypass，并固定 generation；同名重建返回 Conflict，不切换生命周期。SSH 没有新增自动重试。Platform/Environment API 不变。
+`bypasscache` 默认为 false；true 跳过 AgentBinding 成功绑定，不绕过不可变模板、认证或身份校验，不强制重建 Environment。已有 Running Environment 通过 GET 复用；未确认的首次创建继续原 Environment ID，已确认创建成功的 current 经认证查询缺失后，以新 Environment ID 按需重建。HTTP/WS 既有的一次发送前目标重试强制 bypass，并固定 generation；同名重建返回 Conflict，不切换生命周期。SSH 没有新增自动重试。Platform/Environment API 不变。
 
 ### 内存容量
 
@@ -79,10 +79,10 @@ incarnation 在进程生命周期内保持稳定：初始化重试复用同一�
 
 ## Environment HTTP 适配契约
 
-- 创建：`POST /api/environment/v1/environments`，将 `adx-<generation>` 拆为 namespace/name，保留镜像、隔离 runtime、资源、业务 env、模板 service 端口、渲染后的 mounts、模板 lifecycle、`init_timeout_seconds`、`readiness_probe` 和 `inheritEntrypoint=true`。Activator 将模板和部署出站规则合并到 `network`。模板 readiness 支持 HTTP、TCP 或 exec 单动作，Activator 映射为公共 Environment 的 `readinessProbe`；runtime profile 由 API Server 注入。显式启动覆盖与保留环境变量在提交前拒绝。
-- 查询：`GET /api/instances?instance_id=<id>`，检查单条记录的 ID，Running 才标记 ready。没有返回的 runtime ID 不合成；404 表示当前不可见，不能确认已删除。
+- 创建：`POST /api/environment/v1/environments`，将 `adx-<uuid>` 拆为 namespace/name，保留镜像、隔离 runtime、资源、业务 env、模板 service 端口、渲染后的 mounts、模板 lifecycle、`init_timeout_seconds`、`readiness_probe` 和 `inheritEntrypoint=true`。Activator 将模板和部署出站规则合并到 `network`。模板 readiness 支持 HTTP、TCP 或 exec 单动作，Activator 映射为公共 Environment 的 `readinessProbe`；runtime profile 由 API Server 注入。显式启动覆盖与保留环境变量在提交前拒绝。
+- 查询：`GET /api/instances?instance_id=<id>`，检查单条记录的 ID，Running 才标记 ready。没有返回的 runtime ID 不合成；仅 HTTP 404、结构化 `NOT_FOUND / never / terminal` 和匹配的 `error.environmentId` 才表示缺失；空响应、代理错误、损坏或身份不符均返回查询失败。
 - 删除：`DELETE /api/environment/v1/environments/<id>`，API Server 确认成功返回 Deleted；明确 HTTP 404 返回 NotFound，Activator 对这两种结果均按 generation 条件清理 Binding 及其 parameters。断连、超时或不完整响应保留 OutcomeUnknown，不清理绑定。
-- 删除使用由动作、tenant 和 Environment ID 确定的 `X-Request-Id`；创建还包含持久化的尝试序号，仅在确定分配前取消，或 CREATE 明确终态且再次确认 Env 不存在后推进；同一组 Activator 副本须使用一致的创建规格、网络配置与 `request_timeout_seconds`，未完成操作期间改变请求体会被 API Server 的幂等校验拒绝。禁止重定向及自动重放。HTTP 400/409 映射 Invalid/Conflict，查询 403 映射 NotFound；创建/删除 403 和所有 401 表示上游鉴权不可用，不触发删除收尾。读响应丢失为 Unavailable，写响应丢失为 OutcomeUnknown。
+- 删除使用由动作、tenant 和 Environment ID 确定的 `X-Request-Id`；创建还包含持久化的尝试序号，在确认分配前排队取消，或当前分配的精确终态 CREATE 回复并再次确认缺失后推进；同一组 Activator 副本须使用一致的创建规格、网络配置与 `request_timeout_seconds`，未完成操作期间改变请求体会被 API Server 的幂等校验拒绝。禁止重定向及自动重放。HTTP 400/409 映射 Invalid/Conflict，查询 403 和本地缺少凭据返回错误，不能作为不存在；创建/删除 403 和所有 401 表示上游鉴权不可用，不触发删除收尾。读响应丢失为 Unavailable，写响应丢失为 OutcomeUnknown。
 
 旧配置中的 `ADX_ENVIRONMENT_SERVICE_TOKEN` 已移除；Activator 默认使用 `ADX_ACTIVATOR_SERVICE_TOKEN` 通过 `x-adx-agent-authorization` + `x-adx-tenant` 委托调用 API Server 管理地址（也可选配 `environment_api_key_envs` 显式按租户指定 Key）。Ingress 不再提供 `/api/environment/v2/instances`。
 
@@ -216,29 +216,43 @@ ADX_AGENT_TEST_REDIS_URL=redis://127.0.0.1:6379/0 \
 
 Pause 返回 Invalid 或 Conflict 后，Activator 重新查询候选。已 Paused 就提交切换。仍为 Running 时保留候选，按普通错误处理，Conflict 可重试，Invalid 记录阻塞并等待变更或恢复扫描。过渡中的候选留待下一轮检查。
 
-候选进入 Failed、Deleted，或 Pause 被拒后确认候选已不存在时，Activator 先将候选标记为 Retiring。确认环境已删除或不存在、释放关联资源后才清除 secondary。清理遇到临时故障时继续处理同一个候选。期间 current 继续服务。
+候选进入 Failed、Deleted，或 Pause 被拒后确认候选已不存在时，Activator 先将候选标记为 Retiring，并在同一次提交中预留后继 Environment ID。后继沿用候选已固定的版本、镜像和快照选择；如果有快照，先为后继取得引用，再清理旧候选。确认旧环境已删除或不存在、释放其关联资源后，secondary 才替换为 Preparing 后继。删除结果未知时保留清理进度，不启动后继；清理遇到临时故障时继续处理同一个候选。期间 current 继续服务。
 
-同一 Binding generation 连续重建同一目标版本时，后台从失败候选清理完成起依次等待 5、10、20、40、60 秒，后续每次等待 60 秒。重试清理只算一次候选失败。等待期间释放 Worker，Binding 通知和仍选中同一版本的策略更新都保留原截止时间。切换成功、目标版本变化、Binding 删除或更换 generation 后清除退避。重建退避仅保存在负责分片的 Activator 内存中，重启、订阅重连或分片移交后重新计数。
+同一 Binding generation 连续重建同一目标版本时，后台从失败候选清理完成起依次等待 5、10、20、40、60 秒，后续每次等待 60 秒，已保存的 Preparing 后继也遵守该等待。重试清理只算一次候选失败。等待期间释放 Worker，Binding 通知和仍选中同一版本的策略更新都保留原截止时间。切换成功、目标版本变化、Binding 删除或更换 generation 后清除退避。同一 Activator 实例中的按需请求与后台协调共享这份退避。退避仅保存在该实例内存中，进程重启重新计数，订阅重连保留。分片归属变化只清理失去归属且没有在途使用的退避槽位，不统一重置所有退避。
 
 ### 创建排队取消与退避
 
-`HttpEnvironment` 适配器保留 Platform 的 `adx_core::scheduling::SchedulingFailure`，映射为 `EnvironmentError::SchedulingCancelled`。确定排队取消允许发起下一次创建尝试；HTTP 必须同时为504且包含 `DEADLINE_EXCEEDED / never / not_started / schedulingFailure`。HTTP 模式还支持下述已结束创建的重试。普通超时、响应丢失、单独的 Env 不存在、损坏诊断和任意业务启动失败均不构成推进尝试的依据。Platform 的排队超时保持原行为；API Server 的完成缓存仍保留600秒，成功重放会检查现有本地 Env 目录：当前 Running Env 返回其信息及创建 requestId；确认不存在或执行终止返回已有终态错误。
+`HttpEnvironment` 适配器保留 Platform 的 `adx_core::scheduling::SchedulingFailure`，映射为 `EnvironmentError::SchedulingCancelled`。确定排队取消允许发起下一次创建尝试；HTTP 必须同时为504且包含 `DEADLINE_EXCEEDED / never / not_started / schedulingFailure`。普通超时、响应丢失、单独的 Env 不存在、损坏诊断和任意业务启动失败均不构成推进尝试的依据。Platform 的排队超时保持原行为；API Server 的完成缓存仍保留600秒，成功重放会检查现有本地 Env 目录：当前 Running Env 返回其信息及创建 requestId；确认不存在或执行终止返回已有终态错误。
 
-Activator 将每个仍被 Binding 引用的 Env 的当前尝试序号、下次检查时间和退避秒数保存在 `creation_attempts`。收到确定取消后按 Binding generation、活动引用和原尝试元数据做 revision CAS，仅推进一次序号；同一个 Env ID、版本、规格及 Volume UID 不变。序号0保持原 Request ID，后续 Request ID由tenant、Env ID和序号派生；多副本及进程重启复用同一尝试身份。结果未知继续查询或重放原身份，不能通过新序号续开未知操作的预算。
+Activator 将每个仍被 Binding 引用的 Env 的当前尝试序号、下次检查时间和退避秒数保存在 `creation_attempts`。收到确定取消，或当前分配的精确终态 CREATE 回复并再次确认缺失后，按 Binding generation、活动引用和原尝试元数据做 revision CAS，仅推进一次序号；同一个 Env ID、版本、规格及 Volume UID 不变。序号0保持原 Request ID，后续 Request ID由tenant、Env ID和序号派生；多副本及进程重启复用同一尝试身份。结果未知继续查询或重放原身份，不能通过新序号续开未知操作的预算。单独的终态 CREATE 回复或单独的普通 GET 缺失均不授权推进尝试；已保存成功确认的原 Environment 经认证查询不存在后，改用新的 Environment ID，见[按需重建](#已删除-environment-的按需重建)。
 
 确认取消后，退避为5、10、20、40、60秒并在60秒封顶。后台将对象放回待处理队列，等待期间不占worker；Alias 变化、成员变化或进程重启可能提前唤醒检查，但持久化的下次创建时间仍生效。每轮先查询候选 Env；已有 Pending/Starting、重启恢复、Paused或Failed 执行均直接观察，不再 CREATE。候选不存在且达到检查时间后，统一查询旧current Env，不区分无卷、共享卷或独占卷模板：旧Env仍在运行、启动、暂停中、恢复或失败时只延后检查，不发创建请求、不推进尝试序号；旧Env已Paused/Deleted或查询不存在时才提交候选创建。这项升级策略在候选第一次创建前即生效，也适用于后续重试；Binding首次激活current不检查旧Env。Running仅表示旧Env尚未暂停，不证明有活跃连接；该检查不主动pause旧Env，也不构成查询与创建之间的原子排空保证。仅查询不存在不授权改变Request ID，结果未知仍保留原尝试身份。
 
-Activator不读取卷occupancy；卷的实际占用、释放与准入始终由Platform判定。重试前仍按既有流程ensure并固定Volume UID，不新增卷管理接口。
+Activator不读取卷occupancy；卷的实际占用、释放与准入始终由Platform判定。独立 Binding 仅对尚未保存 UID 的卷调用既有 Ensure，并以 Binding generation 持有 owner；已有 UID 的卷直接填入 mount，由 Platform 固定引用和执行授权校验。共享池成员沿用原有 Environment owner 流程。
 
-### 已删除 Env 的请求触发重试
+## 已删除 Environment 的按需重建
 
-HTTP 模式复用线上既有 CREATE 错误协议：409 的 `message` 必须精确为 `environment create has a terminal result; query its failure`，且 `error` 为 `CONFLICT / never / not_started`，`environmentId`、`requestId` 必须与本次 CREATE 相符。此时再次查询原 Env；只有确认仍不存在，才通过已有 `creation_attempts` 的 CAS 推进序号并保存退避，返回 `CreationDeferred`。后续请求在退避结束后沿用原 Env ID、Binding generation、模板版本、参数和 Volume UID，以新序号派生 Request ID。多个副本复用同一次 CAS 结果，不建立新 Env 引用或 secondary，不清理 SFS。
+新建 Binding 从首次 Ensure 开始持有代际卷 owner。已有实验 Binding 按[停机升级与回退](../deploy/README.md#停机升级与回退)清理重建，不隐式迁移卷关联或补造创建确认。
 
-创建序号用于派生唯一 Request ID，覆盖此前已确认取消及删除恢复的尝试；成功后不清零，也不作为 Env 生命周期内的恢复次数上限。每次终态确认最多通过 CAS 推进一次并返回 `CreationDeferred`，后续请求仍受持久化退避和单请求 deadline 约束。退避秒数也跨删除事件累积，成功不归零：同一 Env 引用后续恢复继续按5、10、20、40、60秒封顶推进，不会每次删除都从5秒开始；只有引用退役并清除创建尝试元数据后才重置。正在删除的 Binding、当前仍存在的 Env、普通409、身份不符及未知结果不会推进序号。没有新增健康扫描或后台同版本重建控制器。API Server 仅为 CREATE 保留同一条精确的 FailedPrecondition 终态原因；Activator 再执行相同的当前 Env 确认及 CAS，不新增错误协议或字段。
+Environment 使用普通 UUID，复用 API Server 现有 600 秒完成缓存及平台删除回执；它们不提供跨服务重启的全局创建围栏。`creation_attempts` 的 `acknowledged` 只记录成功 CREATE 或身份匹配的 Running/合法 Pause 观察，不复制 Platform 生命周期。保存过成功确认的 current 经认证 GET 确认不存在时，下次访问复用同一 Binding generation、版本、参数和固定卷 UID，准备新 Environment ID；适用于 Platform 已完成回收或手工删除的执行。TTL 判断与 Resume 仲裁由 Platform 负责，recipe 不因快照过期自行认定 Environment 不存在。普通 Pause/Resume 保持原 ID，仍存在的 Failed 执行由 Platform 处理。
 
-API Server 在重放 CREATE 成功缓存前校验现有本地 Env 目录，Activator 直接使用已确认的 CREATE 成功响应，不再增加成功后的 GET。该 Activator 行为需要配套 API Server 的成功缓存校验修复；终态 409 后确认原 Env 不存在的 GET 仍保留。
+首次创建结果未知且未观察到确认运行时，继续原 ID/Request ID，不因普通 404、Conflict 或超时更换身份。当前首次分配收到精确终态 CREATE 回应且再次认证查询缺失时，复用已有创建尝试退避，以原 Environment ID 和下一次 Request ID 继续。未确认的候选仅在收到匹配 Environment ID/Request ID 的既有 cached-terminal 409 后，再次认证查询不存在，才准备后继。鉴权、凭据和传输失败均不作为不存在。若回复丢失且原运行记录、原请求完成结果均不可用，则继续原身份查询或重试；不保证此时自动换新 ID，也不额外隔离迟到的旧 CREATE。Volume Ensure 结果未知时同样保留原 Binding 身份；不新增跨服务迟到请求围栏。
 
-Alias目标变化会先退役原候选；清理完成时同时移除该候选的创建尝试元数据，不改Binding generation。此机制不会改变业务请求对current的解析、主动暂停旧Env或保留休眠状态的既有灰度行为。
+同一 Activator 进程内，按需请求和后台协调共用按 Binding scope 串行的候选失败退避，
+以 generation 和目标版本区分，首次清理完成后等待 5 秒，连续失败最多等待 60 秒。
+排队和退避都受当前请求 deadline 约束；其他 Binding 不等待该 scope 的平台 I/O。
+该退避仍为进程内状态，不提供跨副本或重启后的统一重试时钟。
+另一 Activator 可以在原副本等待期间推进同一候选；多个副本仍通过 Binding CAS 和
+Platform 幂等创建复用同一 Environment 身份，不保证跨副本统一的最短重试间隔。
+固定版本与 Alias 使用实际目标版本决定是否提前唤醒；仅目标变化时绕过已排定的后台重试。
+新 current 已可服务时，旧 Retiring 清理失败保留待办并继续重试，不阻止返回新 current。
+正常删除集中释放一次 Binding generation owner；迟到的旧代 Ensure 仍执行代际补偿。
+
+重建复用 Preparing/Retiring、幂等创建及 Ready 后 CAS 切换，并发和中断沿用已保存的候选。创建尝试在并发期间已变化时，先校验原 generation 和活动引用，再重新查询；同一候选已由其他副本切换为 current 时复用该结果，不把正常进度变化当作平台业务冲突。快照引用交接阶段的同代引用推进同样重新读取，删除、换代及平台业务拒绝仍直接返回。候选已得到成功确认，或收到上述精确终态回复，并经认证查询不存在时，才在 Retiring 引用中预留后继 ID，清理后转为 Preparing；后继保留候选已固定的版本及镜像或 Golden 决议，不重新选择 Golden。固定 Golden 先取得后继引用，再释放原候选引用；后继提升或取消与当前别名修订在同一 Binding CAS 中仲裁，取消的后继先进入已有 Retiring 再清理，不凭旧的别名查询直接删除；请求中断或重启继续同一预留 ID，删除 Binding 或切换目标会同时清理预留引用。未确认或查询失败保留原身份。候选固定原版本、参数、Golden 决议和卷 UID；固定 Golden 不可用时不能降级镜像。首次创建把卷 owner 与 Binding generation 关联；Environment 替换不释放它，删除 Binding 时释放。重建不再调用 Ensure 或追加 owner，只挂载已保存的 UID；卷缺失或 UID 不符由 Platform 的固定引用与挂载授权拒绝，不作为 Binding CAS 冲突重试，也不创建空卷替代。SFS→OBS 卷归档恢复属于 #120，本实现不提供。
+
+成功缓存保持原热路径，不逐请求查询生命周期；过期、显式刷新或转发失败后的 bypass 才回源。后台收敛继续已有候选，不为稳定 Binding 额外扫描登记。
+
+跨版本升级中，Alias目标变化会先退役原候选；清理完成时同时移除该候选的创建尝试元数据，不改Binding generation。同版本按需重建先沿用已保存的候选完成恢复。此机制不会改变业务请求对current的解析、主动暂停旧Env或保留休眠状态的既有灰度行为。
 
 ### 共享别名成员就绪
 

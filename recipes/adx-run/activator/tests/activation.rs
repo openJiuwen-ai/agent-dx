@@ -719,18 +719,25 @@ async fn late_candidate_creation_after_target_change_is_cleaned_using_its_saved_
     let revision = state.put_alias(&config, Some(&revision)).await.unwrap();
     let gate = Arc::new(tokio::sync::Notify::new());
     *platform.create_gate.lock().unwrap() = Some(gate.clone());
+    let entered = platform.create_entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
     let task = {
         let activator = activator.clone();
         let scope = scope.clone();
         tokio::spawn(async move { activator.reconcile_binding(&scope, deadline).await })
     };
-    platform.create_entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("candidate Create did not reach its publication barrier");
     let prepared = state.binding(&scope).await.unwrap().unwrap();
     let candidate = prepared.secondary.unwrap().environment.environment_id;
     config.versions[0].version = "1".into();
     state.put_alias(&config, Some(&revision)).await.unwrap();
-    // Another owner observes the latest config, deletes the absent candidate and clears its reference.
-    activator.reconcile_binding(&scope, deadline).await.unwrap();
+    // A different Activator process owns its own scope queue. It can retire the
+    // candidate while the old owner's accepted Create remains in flight.
+    let peer = Activator::new(state.clone(), platform.clone());
+    peer.reconcile_binding(&scope, deadline).await.unwrap();
     assert!(state
         .binding(&scope)
         .await

@@ -407,7 +407,7 @@ impl Activator {
             creation::definitions(&published.template, &binding.parameters, &execution.mounts)?;
         self.activate_environment(
             &binding,
-            &binding.current,
+            (&binding.current, None),
             execution,
             &volumes,
             deadline,
