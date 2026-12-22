@@ -25,6 +25,7 @@ struct Server {
     pending: Arc<Mutex<bool>>,
     advertise_pending: bool,
     selective_class: Option<String>,
+    host_path_creation: bool,
     xpu: Arc<Mutex<Vec<XpuAllocation>>>,
     entered: Arc<Semaphore>,
     release: Arc<Semaphore>,
@@ -54,6 +55,7 @@ impl Default for Server {
             pending: Arc::default(),
             advertise_pending: false,
             selective_class: None,
+            host_path_creation: false,
             xpu: Arc::default(),
             entered: Arc::new(Semaphore::new(0)),
             release: Arc::new(Semaphore::new(1)),
@@ -260,6 +262,7 @@ impl sandbox_service_server::SandboxService for Server {
             runtime_class: "runsc".into(),
             supports_checkpoint_restore: true,
             selective_egress_v1: false,
+            supports_host_path_creation: self.host_path_creation,
             checkpoint_handoff_path: "/run/backend/checkpoint".into(),
             restore_env_path: "/run/backend/environment".into(),
         }];
@@ -511,6 +514,113 @@ async fn sandboxd_start_options_cross_rpc_with_root_presence_intact() {
         assert_eq!(starts[0].process_user, user);
         assert_eq!(starts[0].envs["PATH"], "/caller/bin");
     }
+}
+
+fn local_directory(path: &std::path::Path) -> adx_core::execution::Mount {
+    adx_core::execution::Mount {
+        kind: "bind".into(),
+        target: "/workspace".into(),
+        options: vec!["ro".into()],
+        source: adx_core::execution::StorageSource::Local(path.display().to_string()).into(),
+        create_if_missing: true,
+        create_options: Some(adx_core::execution::CreateOptions {
+            uid: 10001,
+            gid: 10002,
+            mode: "0750".into(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_delegates_start_and_restore_without_touching_the_source() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("absent/leaf");
+    let mut environment = spec();
+    let mut mount = local_directory(&path);
+    mount.options.push("disable_file_handle_sharing".into());
+    environment.execution.mounts.push(mount);
+    adapter.start(&environment, "create", 1, &[]).await.unwrap();
+    adapter.remove("create").await.unwrap();
+    server.release.add_permits(1);
+    adapter
+        .restore(&environment, "restore", 2, &[], root.path())
+        .await
+        .unwrap();
+    adapter.remove("restore").await.unwrap();
+    assert!(!root.path().join("absent").exists());
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1].checkpoint_info.is_some());
+    for request in starts.iter() {
+        let mount = &request.mounts[0];
+        assert_eq!(
+            mount.source,
+            Some(mount::Source::HostPath(path.display().to_string()))
+        );
+        assert!(mount.create_if_missing);
+        assert_eq!(
+            mount.create_options,
+            Some(HostPathCreateOptions {
+                uid: 10001,
+                gid: 10002,
+                mode: 0o750
+            })
+        );
+        assert_eq!(
+            mount.options,
+            ["ro", "disable_file_handle_sharing", "rbind"]
+        );
+        assert!(request.mounts[1..]
+            .iter()
+            .all(|m| !m.create_if_missing && m.create_options.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_missing_runtime_cannot_trigger_local_fallback() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("leaf");
+    let mut environment = spec();
+    environment.runtime_class = "runc".into();
+    let mut mount = local_directory(&path);
+    mount.create_options = None;
+    environment.execution.mounts.push(mount);
+    let result = adapter.start(&environment, "missing", 1, &[]).await;
+    assert!(!path.exists());
+    assert!(matches!(result, Err(adx_core::Error::Unavailable(_))));
+    assert!(server.starts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_path_creation_legacy_worker_keeps_leaf_only_and_sends_no_intent() {
+    let server = Server::default();
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut environment = spec();
+    let mut mount = local_directory(&root.path().join("absent/leaf"));
+    mount.create_options = None;
+    environment.execution.mounts.push(mount);
+    assert!(adapter.start(&environment, "nested", 1, &[]).await.is_err());
+    assert!(!root.path().join("absent").exists());
+    assert!(server.starts.lock().unwrap().is_empty());
+    let leaf = root.path().join("leaf");
+    environment.execution.mounts[0].source =
+        adx_core::execution::StorageSource::Local(leaf.display().to_string()).into();
+    adapter.start(&environment, "leaf", 1, &[]).await.unwrap();
+    assert!(leaf.is_dir());
+    let starts = server.starts.lock().unwrap();
+    assert!(!starts[0].mounts[0].create_if_missing);
+    assert!(starts[0].mounts[0].create_options.is_none());
 }
 
 #[test]

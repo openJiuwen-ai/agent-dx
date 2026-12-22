@@ -28,7 +28,8 @@ pub(super) async fn normalize(request: &mut proto::StartRequest) -> Result<()> {
 }
 
 fn marked(mount: &proto::Mount) -> bool {
-    mount.options.iter().any(|option| option == HANDLE_OPTION)
+    // A delegated source may not exist yet. sandboxd observes the verified directory.
+    !mount.create_if_missing && mount.options.iter().any(|option| option == HANDLE_OPTION)
 }
 
 fn normalize_mounts(
@@ -120,6 +121,7 @@ mod tests {
             target: "/workspace".into(),
             source: Some(proto::mount::Source::HostPath("/users/alice".into())),
             options: options.iter().map(|option| (*option).into()).collect(),
+            ..Default::default()
         }
     }
 

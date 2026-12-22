@@ -407,12 +407,23 @@ impl Sandboxd {
             .list_available_runtimes(self.request(proto::ListAvailableRuntimesRequest {}))
             .await
         {
-            Ok(r) => Ok(r
-                .into_inner()
-                .runtimes
-                .into_iter()
-                .find(|r| r.runtime_class == runtime)),
-            Err(e) if e.code() == Code::Unimplemented => Ok(None),
+            Ok(r) => {
+                let snapshot = r.into_inner();
+                // Older servers can list classes without capability records.
+                // A missing class is different from an advertised legacy runtime.
+                Ok(snapshot
+                    .runtimes
+                    .into_iter()
+                    .find(|r| r.runtime_class == runtime)
+                    .or_else(|| {
+                        snapshot
+                            .runtime_classes
+                            .iter()
+                            .any(|name| name == runtime)
+                            .then(proto::RuntimeInfo::default)
+                    }))
+            }
+            Err(e) if e.code() == Code::Unimplemented => Ok(Some(proto::RuntimeInfo::default())),
             Err(e) => Err(unavailable(e)),
         }
     }
@@ -476,6 +487,15 @@ impl Sandboxd {
                 "sandboxd selective egress is unavailable".into(),
             ));
         }
+        if capabilities.is_none() && spec.execution.mounts.iter().any(|m| m.create_if_missing) {
+            return Err(Error::Unavailable(format!(
+                "sandboxd runtime {} is unavailable for HostPath creation",
+                spec.runtime_class
+            )));
+        }
+        let delegate_creation = capabilities
+            .as_ref()
+            .is_some_and(|info| info.supports_host_path_creation);
         if let Some(info) = capabilities {
             if info.supports_checkpoint_restore {
                 config.env.insert(
@@ -488,7 +508,15 @@ impl Sandboxd {
             }
         }
         let mut request = start_request(spec, runtime_id, generation, devices, &config)?;
-        crate::managed_mounts::prepare(spec).await?;
+        if !delegate_creation {
+            // Legacy sandboxd only accepts prepared sources. Never retry a failed
+            // delegated operation locally: the worker may have rejected its backing mount.
+            crate::managed_mounts::prepare(spec).await?;
+            for mount in &mut request.mounts {
+                mount.create_if_missing = false;
+                mount.create_options = None;
+            }
+        }
         runsc_mounts::normalize(&mut request).await?;
         Ok(self.request(request))
     }
@@ -1024,6 +1052,7 @@ pub(crate) fn build_start_request(
                 } else {
                     proto::mount::Source::HostPath(e.bootstrap.root.clone())
                 }),
+                ..Default::default()
             }]
         }));
     }
@@ -1039,6 +1068,7 @@ pub(crate) fn build_start_request(
                     runtime.join(name).display().to_string(),
                 )),
                 options: vec!["ro".into(), "bind".into()],
+                ..Default::default()
             });
         };
         mount("init", "/__adx_init");
@@ -1066,6 +1096,7 @@ pub(crate) fn build_start_request(
             .map(str::to_owned)
             .collect(),
             source: Some(proto::mount::Source::HostPath("devpts".into())),
+            ..Default::default()
         });
     }
     let image_process_config = environment.map_or(
@@ -1288,6 +1319,15 @@ fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount>
         target: value.target.clone(),
         options,
         source: Some(source),
+        create_if_missing: value.create_if_missing,
+        create_options: match &value.create_options {
+            Some(options) => Some(proto::HostPathCreateOptions {
+                uid: options.uid,
+                gid: options.gid,
+                mode: options.mode_bits()?,
+            }),
+            None => None,
+        },
     })
 }
 

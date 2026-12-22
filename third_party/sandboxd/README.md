@@ -9,7 +9,10 @@
 - License: Apache-2.0; source and license copied verbatim.
 
 Adxlet generates its client from the additive protocol pinned in
-`source.json.client_protocol` (2ced639c3d49).
+`source.json.client_protocol` (inclusionAI/sandboxd at `8e4938e76597`).
+An advertised `RuntimeInfo.supports_host_path_creation` delegates Local bind
+creation on start and restore. Older servers keep the Adxlet leaf-only path.
+See [worker storage setup](../../docs/deployment/standalone.md#hostpath).
 The top-level revision and files still verify the existing backend bundle.
 That bundle supports ordinary ACLs, not selective delivery. For Access,
 use a sandboxd build supporting the requested runtime and backend, enable network ACLs, and set
