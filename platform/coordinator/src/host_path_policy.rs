@@ -461,6 +461,42 @@ mod tests {
     }
 
     #[test]
+    fn denial_detail_bounds_are_utf8_bytes_not_characters() {
+        let policy = HostPathPolicy::new(7);
+        for (code, message) in [
+            ("界".repeat(85), "界".repeat(341)),
+            ("a".repeat(256), "a".repeat(1024)),
+        ] {
+            let detail = pb::DenialDetail { code, message };
+            assert!(policy
+                .add(DeniedHostPathInput {
+                    path: "/mnt/w".into(),
+                    reason: "workspace quota exceeded".into(),
+                    comment: String::new(),
+                    denial: Some(detail.clone()),
+                })
+                .is_ok());
+        }
+
+        for (code, message) in [
+            ("界".repeat(86), "界".repeat(341)),
+            ("界".repeat(85), "界".repeat(342)),
+            ("a".repeat(257), "a".repeat(1024)),
+            ("a".repeat(256), "a".repeat(1025)),
+        ] {
+            assert!(matches!(
+                policy.add(DeniedHostPathInput {
+                    path: "/mnt/w".into(),
+                    reason: "workspace quota exceeded".into(),
+                    comment: String::new(),
+                    denial: Some(pb::DenialDetail { code, message }),
+                }),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
     fn frames_carry_the_epoch_and_are_ordered_by_path() {
         let policy = HostPathPolicy::new(42);
         policy.add(input("/mnt/b")).unwrap();

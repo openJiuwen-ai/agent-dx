@@ -319,6 +319,43 @@ async fn malformed_caller_supplied_denial_is_ignored_as_a_whole() {
 }
 
 #[tokio::test]
+async fn policy_frame_denial_bounds_are_utf8_bytes_not_characters() {
+    let service = wildcard_service();
+    {
+        let (code, message) = ("界".repeat(85), "界".repeat(341));
+        let mut frame = quota_frame("/mnt/workspaces/alice", "workspace quota exceeded");
+        frame.entries[0].denial = Some(pb::DenialDetail {
+            code: code.clone(),
+            message: message.clone(),
+        });
+        service.host_path_policy().apply(frame).unwrap();
+        let error = service
+            .prepare_create(request("/mnt/workspaces/alice/project"), &caller())
+            .unwrap_err();
+        assert_eq!(error.message(), message);
+        let details: Value = serde_json::from_slice(error.details()).unwrap();
+        assert_eq!(details["denial"]["code"], code);
+        assert_eq!(details["denial"]["message"], message);
+    }
+
+    for (code, message) in [
+        ("界".repeat(86), "界".repeat(341)),
+        ("界".repeat(85), "界".repeat(342)),
+        ("a".repeat(257), "ok".into()),
+        ("WorkspaceQuotaExceeded".into(), "a".repeat(1025)),
+    ] {
+        let mut frame = quota_frame("/mnt/workspaces/alice", "workspace quota exceeded");
+        frame.entries[0].denial = Some(pb::DenialDetail { code, message });
+        service.host_path_policy().apply(frame).unwrap();
+        let error = service
+            .prepare_create(request("/mnt/workspaces/alice/project"), &caller())
+            .unwrap_err();
+        assert_eq!(error.message(), "host_path is denied by denied_host_paths");
+        assert!(error.details().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn overwriting_a_detailed_entry_without_detail_clears_stale_denial() {
     let service = wildcard_service();
     service
@@ -904,4 +941,45 @@ async fn admin_api_rejects_invalid_denial_and_old_coordinator_drops_detail() {
         .await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+}
+
+#[tokio::test]
+async fn admin_api_denial_bounds_are_utf8_bytes_not_characters() {
+    let fixture = AdminFixture::new().await;
+    let post = |code: String, message: String| {
+        let fixture = &fixture;
+        async move {
+            fixture
+                .call(
+                    "POST",
+                    "/api/admin/v1/host-path-denylist",
+                    ADMIN_KEY,
+                    &json!({
+                        "path": "/mnt/workspaces/tenant-a",
+                        "denial": {"code": code, "message": message}
+                    })
+                    .to_string(),
+                )
+                .await
+        }
+    };
+
+    for (code, message) in [
+        ("界".repeat(85), "界".repeat(341)),
+        ("a".repeat(256), "a".repeat(1024)),
+    ] {
+        let (status, body) = post(code, message).await;
+        assert!(status == 200 || status == 201, "{body}");
+    }
+
+    for (code, message) in [
+        ("界".repeat(86), "界".repeat(341)),
+        ("界".repeat(85), "界".repeat(342)),
+        ("a".repeat(257), "a".repeat(1024)),
+        ("a".repeat(256), "a".repeat(1025)),
+    ] {
+        let (status, body) = post(code, message).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "INVALID_ARGUMENT", "{body}");
+    }
 }
