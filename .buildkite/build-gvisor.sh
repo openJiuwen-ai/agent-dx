@@ -4,11 +4,13 @@ set -euo pipefail
 arch=${1:?expected native architecture}
 case "$arch:$(uname -m)" in
   amd64:x86_64)
+    cross=arm64
     platform=x86_64
     bazel_arch=x86_64
     headers_sha=0100eea9fdf5cc925b9073b47684bba85b531657610e634be8bf90264a32b552
     digest=5b5bab2095065817d3416ca9a0678bd39c10c9ede432dbe8187bfe74de285160 ;;
   arm64:aarch64)
+    cross=amd64
     platform=aarch64
     bazel_arch=arm64
     headers_sha=969bbddd6e39ba0bedc404a51c7800c134ee8fdcecc8a93b4513a73fde32f149
@@ -23,9 +25,10 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home" "$out"
 # The release target compiles two BPF objects with host clang. Supply only
 # the pinned headers from libbpf-dev, without installing Debian libraries.
-# Existing ADX image digests predate clang in Dockerfile.ci. Install only in
-# the disposable worker while those images are still in use.
-if ! command -v clang >/dev/null || ! command -v bzip2 >/dev/null; then
+# arch_genrule builds systrap helpers for both CPUs even on a native worker.
+# Install the missing toolchain inside this job only.
+if ! command -v clang >/dev/null || ! command -v bzip2 >/dev/null ||
+   ! command -v aarch64-linux-gnu-gcc >/dev/null || ! command -v x86_64-linux-gnu-gcc >/dev/null; then
   repo=ubuntu
   if [[ $arch == arm64 ]]; then repo=ubuntu-ports; fi
   for suite in focal focal-updates; do
@@ -34,8 +37,11 @@ if ! command -v clang >/dev/null || ! command -v bzip2 >/dev/null; then
   apt_options=(-o "Dir::Etc::sourcelist=$work/build.list" -o Dir::Etc::sourceparts=-
     -o Acquire::Retries=3 -o Acquire::ForceIPv4=true -o Acquire::https::Timeout=30)
   apt-get "${apt_options[@]}" update
-  DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" install -y --no-install-recommends clang bzip2
+  DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" install -y --no-install-recommends \
+    clang bzip2 "crossbuild-essential-$cross"
 fi
+aarch64-linux-gnu-gcc -dumpmachine
+x86_64-linux-gnu-gcc -dumpmachine
 clang --version
 curl -fsSL --proto '=https' --retry 3 --max-time 180 \
   "https://deb.debian.org/debian/pool/main/libb/libbpf/libbpf-dev_1.1.2-0+deb12u1_${arch}.deb" -o "$work/libbpf.deb"
