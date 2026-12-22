@@ -1132,26 +1132,21 @@ async fn copy_exact_bytes<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut remaining: u64,
 ) -> Result<()> {
     while remaining > 0 {
-        if !buf.is_empty() {
-            let take = usize::try_from(remaining).map_or(buf.len(), |limit| limit.min(buf.len()));
-            if take == 0 {
-                break;
+        if buf.is_empty() {
+            // Reuse the framing buffer across chunks. Limit each read to this
+            // body even when a pipelined request is already in the socket.
+            let want = remaining.min(32 * 1024);
+            buf.reserve(want as usize);
+            if progress((&mut *rd).take(want).read_buf(buf)).await? == 0 {
+                return Err(Error::Unavailable(
+                    "connection closed before body completed".into(),
+                ));
             }
-            progress(wr.write_all(&buf[..take])).await?;
-            buf.drain(..take);
-            remaining -= take as u64;
-            continue;
         }
-        let want = usize::try_from(remaining).map_or(8192, |limit| limit.min(8192));
-        let mut tmp = [0u8; 8192];
-        let n = progress(rd.read(&mut tmp[..want])).await?;
-        if n == 0 {
-            return Err(Error::Unavailable(
-                "upstream closed before response body completed".into(),
-            ));
-        }
-        progress(wr.write_all(&tmp[..n])).await?;
-        remaining -= n as u64;
+        let take = usize::try_from(remaining).map_or(buf.len(), |limit| limit.min(buf.len()));
+        progress(wr.write_all(&buf[..take])).await?;
+        buf.drain(..take);
+        remaining -= take as u64;
     }
     Ok(())
 }
