@@ -1398,6 +1398,7 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 构建模块并运行 native bridge 和停机夹具，无需设备。
 `hixl_native_bridge` 覆盖五种模式的[启动检查](../deployment/afs.md#hixl-启动探测与诊断)：CANN Runtime 或 HIXL 版本已知低于 9.2.0 时拒绝初始化，版本信息缺失或无法解析时仅告警。能力查询返回 0 不单独触发回退。`node_health_contract` 检查各 lane 的能力快照和回退信息。
 
+用原生桥夹具分别核对共享开启和关闭时的槽分配与注册：RoCE 和 HCCS 中转的所有接收槽和导出槽均使用普通页，不向 HIXL 注册，且仅允许同步传输。RoCE 和 UB CTP 直传的共享接收槽使用普通页，其余槽使用 ACL Host，均须注册。检查普通页的实际虚拟地址按 2 MiB 对齐。原生 ABI 仍校验传入的槽长度；小槽用于独立测试，不是 AFS 配置选项。夹具不验证设备侧映射或传输带宽。
 对普通 Host 的接收槽和导出槽核对这些契约：PCI 节点可用时优先使用 PCI；PCI 节点不可用时，`sched_getaffinity` 读取的是实际分配槽的 owner 线程，且只有非空掩码中的每个允许 CPU 都能确认属于同一个 NUMA 节点时才采用 CPU 回退；没有可信节点、已有非默认策略或无法设置优先策略时沿用原策略。还应核对临时策略在分配及首次触页后恢复，包括分配失败的路径。
 
 普通 Host 单卡真机验收时，用 `npu-smi info` 核对所选 NPU 的 PCI 地址，并用对应的 `numa_node` 核对 `AFS_HIXL_NUMA` 的 `source=pci`。核对 `source=worker_cpu` 时，确认 PCI 节点不可用，并检查实际分配槽的 owner 线程（`/proc/<pid>/task/<tid>/status` 的 `Cpus_allowed_list`）允许的全部 CPU 是否同属日志所示节点；无可信节点时预期 `source=unknown node=-1`。另核对 `policy=preferred|inherited`。普通 Host 无需修改 TOML，也不会自动绑核。

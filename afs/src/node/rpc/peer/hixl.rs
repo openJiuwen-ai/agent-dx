@@ -8,7 +8,7 @@ use crate::config::MAX_OWNERFS_HIXL_SLOTS_PER_POOL;
 use crate::node::data_plane::hixl::{TransferRuntime, runtime_error};
 use crate::node::rpc::hixl::{TransportParameters, transport_parameters};
 use afs_protocol::node_data::HixlLane;
-use afs_transport::hixl::EngineInfo;
+use afs_transport::hixl::{EngineInfo, WINDOW_BYTES};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -37,8 +37,7 @@ pub(super) fn lane_is_valid(
     };
     usize::try_from(lane.lane_id).ok() == Some(index)
         && lane.engine_generation != 0
-        && lane.window_bytes != 0
-        && lane.window_bytes <= 4 * 1024 * 1024
+        && (1..=WINDOW_BYTES as u64).contains(&lane.window_bytes)
         && usize::try_from(lane.export_slots)
             .is_ok_and(|slots| (1..=MAX_OWNERFS_HIXL_SLOTS_PER_POOL).contains(&slots))
         && endpoint.port() != 0
@@ -103,7 +102,7 @@ pub(super) fn bind_engine(
 
 #[cfg(test)]
 mod tests {
-    use super::{HashSet, HixlLane, lane_is_valid};
+    use super::{HashSet, HixlLane, WINDOW_BYTES, lane_is_valid};
 
     #[test]
     fn advertised_export_pool_must_fit_supported_slot_bounds() {
@@ -111,9 +110,16 @@ mod tests {
             lane_id: 0,
             engine_id: "127.0.0.1:7920".to_owned(),
             engine_generation: 1,
-            window_bytes: 4 * 1024 * 1024,
+            window_bytes: WINDOW_BYTES as u64,
             export_slots: 4096,
         };
+        assert!(lane_is_valid(&lane, 0, &mut HashSet::new()));
+        for bytes in [0, WINDOW_BYTES as u64 + 1, u64::MAX] {
+            lane.window_bytes = bytes;
+            assert!(!lane_is_valid(&lane, 0, &mut HashSet::new()));
+        }
+        // A smaller peer can still negotiate shorter transfer segments.
+        lane.window_bytes = WINDOW_BYTES as u64 / 2;
         assert!(lane_is_valid(&lane, 0, &mut HashSet::new()));
         for invalid in [0, 4097, u32::MAX] {
             lane.export_slots = invalid;

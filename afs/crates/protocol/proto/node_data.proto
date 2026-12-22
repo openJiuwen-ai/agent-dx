@@ -887,6 +887,8 @@ message OwnerPrepareBatchHixlRequest {
   uint64 max_file_bytes = 10;
   // Same as OwnerPrepareReadHixlRequest.prior_release.
   OwnerReleaseHixlReadRequest prior_release = 11;
+  // Bound speculative file opens independently of the negotiated slot size.
+  uint32 max_files = 12;
 }
 
 // One packed file. Its bytes are slots[slot_index][offset_in_slot ..][..size],

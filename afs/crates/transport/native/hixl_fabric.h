@@ -7,7 +7,8 @@
 namespace afs_hixl_fabric {
 // Private sentinel: a vendor call or rollback left uncertain ownership.
 constexpr uint32_t kOwnershipUnknown = UINT32_MAX;
-constexpr size_t kAllocationAlignment = 2U * 1024U * 1024U;
+// Round each slab's length independently, not its base address or logical slots.
+constexpr size_t kAllocationAlignment = 1024U * 1024U * 1024U;
 
 // Wire keys are stable even in installed SDK headers that omit the constants.
 inline constexpr char kEnableFabricMem[] = "EnableUseFabricMem";

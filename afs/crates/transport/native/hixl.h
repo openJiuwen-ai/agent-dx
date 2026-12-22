@@ -32,7 +32,7 @@ typedef struct afs_hixl_batch_window {
 
 #define AFS_HIXL_MAX_BATCH_WINDOWS 64U
 
-/* Bridge status for a permanently retained Fabric or UB CTP generation. No operation,
+/* Bridge status for a permanently retained Fabric, UB CTP or async READ generation. No operation,
  * including shutdown, may retry SDK work on this generation. */
 #define AFS_HIXL_QUARANTINED UINT32_MAX
 
@@ -83,27 +83,56 @@ typedef struct afs_hixl_fabric_options {
  * On success, out_hccs_domain_id holds the ACL super-pod ID for HCCS and UB CTP.
  * Pool dimensions are both zero for direct RoCE and HCCS FabricMem, or both
  * positive for relay. HCCS FabricMem requires device_listen_port = 0.
+ * FabricMem rounds each receive and export allocation and registration up to
+ * a multiple of 1 GiB. Padding is never exposed as additional slots.
+ * Both entry points use unregistered ordinary Host pages for all RoCE and
+ * HCCS BufferPool receive and export slots. Ordinary pages use 2 MiB virtual
+ * address alignment without requiring huge pages.
+ * AFS passes 4 MiB per slot. Both ABI entry points validate window_bytes.
+ * UB CTP may register up to eight such slots together within each pool.
+ * Returned addresses still identify independent, non-overlapping slots.
  * fabric_options must be NULL outside FabricMem. NULL keeps all SDK defaults.
  * RoCE relay requires HCCL_INTRA_ROCE_ENABLE=1,
  * HCCL_INTRA_PCIE_ENABLE=0 and HCCL_INTER_HCCS_DISABLE=TRUE before SDK startup.
  * On failure, a non-null out_runtime marks retained resources after incomplete
  * cleanup. It is quarantined and must never permit an unsupported fallback. */
 uint32_t afs_hixl_start_v1(int32_t device_id,
-                        const char *engine_id,
-                        uint32_t device_listen_port,
-                        size_t window_bytes,
-                        size_t receive_slots,
-                        size_t export_slots,
-                        uint32_t transport,
-                        size_t buffer_pool_count,
-                        size_t buffer_pool_size_mib,
-                        const afs_hixl_fabric_options_t *fabric_options,
-                        uint32_t link_priority,
-                        afs_hixl_capabilities_t *out_capabilities,
-                        uint64_t *out_hccs_domain_id,
-                        void **out_runtime,
-                        char *error,
-                        size_t error_len);
+                           const char *engine_id,
+                           uint32_t device_listen_port,
+                           size_t window_bytes,
+                           size_t receive_slots,
+                           size_t export_slots,
+                           uint32_t transport,
+                           size_t buffer_pool_count,
+                           size_t buffer_pool_size_mib,
+                           const afs_hixl_fabric_options_t *fabric_options,
+                           uint32_t link_priority,
+                           afs_hixl_capabilities_t *out_capabilities,
+                           uint64_t *out_hccs_domain_id,
+                           void **out_runtime,
+                           char *error,
+                           size_t error_len);
+
+/* Optional ABI 1 entry point. Supports both BufferPool relays, not FabricMem.
+ * Direct RoCE and UB CTP register ordinary Host pages for receives here;
+ * afs_hixl_start_v1 uses registered ACL Host receives for those direct transports.
+ * Both entry points use registered ACL Host exports for direct RoCE and UB CTP. */
+uint32_t afs_hixl_start_reply_receives_v1(int32_t device_id,
+                                          const char *engine_id,
+                                          uint32_t device_listen_port,
+                                          size_t window_bytes,
+                                          size_t receive_slots,
+                                          size_t export_slots,
+                                          uint32_t transport,
+                                          size_t buffer_pool_count,
+                                          size_t buffer_pool_size_mib,
+                                          const afs_hixl_fabric_options_t *fabric_options,
+                                          uint32_t link_priority,
+                                          afs_hixl_capabilities_t *out_capabilities,
+                                          uint64_t *out_hccs_domain_id,
+                                          void **out_runtime,
+                                          char *error,
+                                          size_t error_len);
 
 /* AFS_HIXL_QUARANTINED means the Fabric or UB CTP connection outcome was uncertain or
  * the generation was already quarantined. Other failures do not carry this
@@ -114,7 +143,8 @@ uint32_t afs_hixl_connect(void *runtime,
                           char *error,
                           size_t error_len);
 
-/* UB CTP only. An absent peer is already closed. Any SDK failure retains
+/* UB CTP only. An absent peer is already closed. Pending READs on this peer
+ * return RESOURCE_EXHAUSTED without entering the SDK. Any SDK failure retains
  * the peer and generation and returns AFS_HIXL_QUARANTINED. */
 uint32_t afs_hixl_disconnect(void *runtime,
                              const char *peer,
@@ -156,6 +186,35 @@ uint32_t afs_hixl_read_sync_batch(void *runtime,
                                   char *error,
                                   size_t error_len);
 
+/* Optional ABI 1 extension for async READ on the same owner thread. Direct
+ * RoCE, UB CTP and HCCS FabricMem are supported; BufferPool relay is refused.
+ * Submit copies the descriptors and owns the SDK request. A successful submit
+ * returns a nonzero runtime-local ID; dispatch_started is set at SDK entry
+ * even on failure. timeout_ms is one deadline including submit and polling.
+ * Poll requires the submitted count. SUCCESS with complete == 0 leaves
+ * addresses untouched. SUCCESS with complete == 1 consumes the ID and returns
+ * addresses in descriptor order, pinned until afs_hixl_release_receives.
+ * An uncertain SDK outcome (including timeout while waiting) retains the
+ * request and quarantines the runtime. No cancel or cleanup is permitted. */
+uint32_t afs_hixl_submit_read(void *runtime,
+                              const char *peer,
+                              const afs_hixl_batch_window_t *windows,
+                              size_t count,
+                              uint32_t timeout_ms,
+                              uint64_t *request_id,
+                              uint32_t *dispatch_started,
+                              char *error,
+                              size_t error_len);
+
+uint32_t afs_hixl_poll_read(void *runtime,
+                            uint64_t request_id,
+                            uint64_t *addresses,
+                            size_t count,
+                            uint32_t *complete,
+                            uint64_t *sdk_transfer_ns,
+                            char *error,
+                            size_t error_len);
+
 /* Copies `bytes` into native Host slots, submits one WRITE and waits for
  * completion. Rust payload storage is never used by DMA. On failure after
  * dispatch_started is set, the slots and engine are retained. */
@@ -178,7 +237,7 @@ uint32_t afs_hixl_release_receives(void *runtime,
                                    char *error,
                                    size_t error_len);
 
-/* AFS_HIXL_QUARANTINED permanently blocks Fabric or UB CTP cleanup. Other failures may
+/* AFS_HIXL_QUARANTINED permanently blocks cleanup. Other failures may
  * be retried after pending work drains or a retryable cleanup error clears. */
 uint32_t afs_hixl_shutdown(void *runtime, char *error, size_t error_len);
 

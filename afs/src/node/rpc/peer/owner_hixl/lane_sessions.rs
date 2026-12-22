@@ -21,6 +21,13 @@ pub(super) struct LaneSessions {
 type Wire = Arc<HomeSession>;
 type WireSlot = Mutex<Option<Wire>>;
 
+enum LaneAdmission {
+    Ready(Wire),
+    Unsupported,
+    /// A recoverable rotation is waiting for the old grant's last holder.
+    Draining,
+}
+
 // Per Home: make progress past a slow lane without sending a cold grant for
 // every device at once. Foreground demand can still negotiate other lanes.
 const MAX_PREWARM_LANES: usize = 2;
@@ -47,6 +54,56 @@ impl LaneSessions {
     }
 }
 
+impl HomePool {
+    /// Keep lane rotation intact, but prefer a free slot on that lane whose
+    /// ticket the next request can consume. Never wait or move a ticket: the
+    /// normal admission path still validates the wire, generation and grant.
+    fn reusable_slot(
+        &self,
+        start: usize,
+        access: &RootAccess,
+        purpose: LeaseUse<'_>,
+    ) -> Option<(usize, tokio::sync::OwnedMutexGuard<HomeSlot>)> {
+        let stride = self.lanes.wires.len();
+        if self.slots.len() == stride || matches!(purpose, LeaseUse::Write(None)) {
+            return None;
+        }
+        let lane = start % stride;
+        let current = self.lanes.wires[lane].try_lock().ok()?;
+        let active = current.as_ref()?;
+        if must_rotate(active, access, matches!(purpose, LeaseUse::Write(Some(_)))) {
+            return None;
+        }
+        // Both locks are non-blocking. A busy slot must not delay a different
+        // admission, and a queued FIFO handoff is never retried through here.
+        for index in (lane..self.slots.len()).step_by(stride) {
+            let Ok(slot) = self.slots[index].clone().try_lock_owned() else {
+                continue;
+            };
+            if slot.cleanup.is_some()
+                || !slot
+                    .session
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, active))
+            {
+                continue;
+            }
+            let reusable = match purpose {
+                LeaseUse::Read => slot.parked.is_some() && slot.scheduled_release.is_some(),
+                LeaseUse::Write(Some(handle)) => slot
+                    .write_window
+                    .as_ref()
+                    .is_some_and(|window| window.can_reuse(access, handle)),
+                LeaseUse::Write(None) => false,
+            };
+            if reusable {
+                return Some((index, slot));
+            }
+        }
+        None
+    }
+}
+
 impl OwnerHixlReader {
     // A validated successor already owns a credit on this grant.
     #[allow(clippy::too_many_arguments)]
@@ -59,24 +116,27 @@ impl OwnerHixlReader {
         access: &RootAccess,
         deadline: Instant,
         has_successor: bool,
-    ) -> Result<Option<Arc<HomeSession>>> {
+    ) -> Result<LaneAdmission> {
         if let Some(active) = current.as_ref() {
             let has_leases_or_tickets = Arc::strong_count(active) > 1;
             // An authorization change does not reset the native lane or prove
             // DMA completion. Leave the wire fenced; its slots may still replay
             // cleanup on the original grant without freeing unknown DMA memory.
             if active.unresolved_io.load(Ordering::Acquire) {
-                return Err(lane_unavailable());
+                return Err(afs_error::Error::coded(
+                    afs_error::NODE_TRANSFER_UNAVAILABLE,
+                    "OwnerFs HIXL lane is fenced by unresolved DMA",
+                ));
             }
             if !must_rotate(active, access, has_successor)
                 && (active.home_idle() < self.policy.session_idle || has_leases_or_tickets)
             {
-                return Ok(Some(active.clone()));
+                return Ok(LaneAdmission::Ready(active.clone()));
             }
             // Recoverable poison and a change of Home authorization both
             // require draining all slots and in-flight recovery before Close.
             if has_leases_or_tickets {
-                return Err(lane_unavailable());
+                return Ok(LaneAdmission::Draining);
             }
             if !active.retired.load(Ordering::Acquire) {
                 let started = Instant::now();
@@ -88,11 +148,11 @@ impl OwnerHixlReader {
             *current = None;
         }
         let Some(session) = self.establish(home, client, access, deadline, lane).await? else {
-            return Ok(None);
+            return Ok(LaneAdmission::Unsupported);
         };
         let session = Arc::new(session);
         *current = Some(session.clone());
-        Ok(Some(session))
+        Ok(LaneAdmission::Ready(session))
     }
 
     pub(super) async fn warm_lanes(
@@ -130,8 +190,11 @@ impl OwnerHixlReader {
         let mut first_error = None;
         while let Some((lane, result)) = active.next().await {
             match result {
-                Ok(Some(_)) => (),
-                Ok(None) => {
+                Ok(LaneAdmission::Ready(_)) => (),
+                Ok(LaneAdmission::Draining) => {
+                    first_error.get_or_insert_with(lane_draining);
+                }
+                Ok(LaneAdmission::Unsupported) => {
                     pool.remember_unsupported(&access.home_session_id);
                     supported = false;
                 }
@@ -165,7 +228,13 @@ impl OwnerHixlReader {
         let mut start = lanes.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
         let mut failed_wires = vec![false; lanes.wires.len()];
         let mut last_error = None;
-        let mut ready = None;
+        let mut ready = pool
+            .reusable_slot(start, access, purpose)
+            .and_then(|(index, slot)| {
+                let wire = lanes.wires[index % lanes.wires.len()].try_lock().ok()?;
+                start = index;
+                Some((slot, wire))
+            });
         loop {
             let mut busy = FuturesUnordered::new();
             for offset in 0..pool.slots.len() {
@@ -239,8 +308,15 @@ impl OwnerHixlReader {
                     .lane_session(current, lane, home, client, access, deadline, has_successor)
                     .await
                 {
-                    Ok(Some(session)) => session,
-                    Ok(None) => {
+                    Ok(LaneAdmission::Ready(session)) => session,
+                    Ok(LaneAdmission::Draining) => {
+                        // Do not mark this wire failed: a later slot in the scan
+                        // may own the last lease. Let the normal FIFO handoff wait
+                        // for it within the original deadline, after trying other lanes.
+                        last_error.get_or_insert_with(lane_draining);
+                        continue;
+                    }
+                    Ok(LaneAdmission::Unsupported) => {
                         pool.remember_unsupported(&access.home_session_id);
                         return Ok(None);
                     }
@@ -274,7 +350,9 @@ impl OwnerHixlReader {
                     _permit: permit,
                 }));
             }
-            if !busy.is_empty() {
+            // A waiter may have been queued before we discovered its wire was
+            // fenced. Waiting cannot resolve unknown DMA or a failed handshake.
+            if !busy.is_empty() && !failed_wires.iter().all(|failed| *failed) {
                 // Keep the FIFO handoff. Dropping these guards and trying the same
                 // locks again lets competing waiters hand them around until timeout.
                 if let Some((index, slot, wire)) =
@@ -364,10 +442,10 @@ fn drain_budget(deadline: Instant, alternate: bool) -> Result<Duration> {
     Ok(if alternate { budget / 2 } else { budget })
 }
 
-fn lane_unavailable() -> afs_error::Error {
+fn lane_draining() -> afs_error::Error {
     afs_error::Error::coded(
         afs_error::NODE_TRANSFER_UNAVAILABLE,
-        "OwnerFs HIXL lane is fenced or draining",
+        "OwnerFs HIXL lane is draining outstanding leases or tickets",
     )
 }
 
