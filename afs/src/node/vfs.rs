@@ -318,6 +318,21 @@ pub trait Backend: Send + Sync {
         self.open(ctx, inode, flags)
     }
 
+    /// Return a per-handle read hint when OPEN also installs cached data.
+    fn open_with_read_hint(
+        &self,
+        ctx: &types::RequestContext,
+        inode: types::BackendInode,
+        flags: i32,
+        options: types::OpenOptions,
+    ) -> Result<types::OpenedFile> {
+        self.open_with_options(ctx, inode, flags, options)
+            .map(|handle| types::OpenedFile {
+                handle,
+                has_open_body: false,
+            })
+    }
+
     /// 返回写入调用者缓冲区的实际字节数；EOF 可返回 0，不补齐短读。
     fn read(
         &self,

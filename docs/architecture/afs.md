@@ -1190,6 +1190,14 @@ DFS的版本复用与read-ahead设置不覆盖OwnerFs策略。read-ahead是向�
 bind 与远端访问共享底层文件，新打开的可见性及权限仍需按支持范围验证；
 图示不承诺已有 FD/mmap 即时撤权或跨节点锁一致性。
 
+普通 OwnerFs 挂载通过 gRPC 只读打开远端文件时，Home 可随 OPEN 返回不超过 4 KiB 的全文。
+Access 只在当前句柄内复用这份数据，重新打开仍向 Home 获取最新内容。
+Access 在 OPEN 缓存正文成功时随句柄返回标记，FUSE 无需再次查询缓存。
+只有带标记的句柄才尝试快路径，大文件和未缓存的小文件直接交给工作线程。
+FUSE 接收线程默认在读取时重新检查句柄、会话、授权和缓存。命中时直接回复，不等工作线程调度。
+同一句柄已有请求排队、锁竞争或缓存未命中时，仍按原顺序交给工作线程处理。
+在 Access 设置 `ownerfs_fuse_read_cache_fast_path = false` 可关闭直接回复，保留 OPEN 预取。
+
 应用通过 FUSE 调用 `copy_file_range` 时，Access 检查两个打开句柄是否属于同一远端 Home 会话。
 符合条件时，Access 通过目标文件的 OwnerFiles 客户端发送一次 `CopyFileRange`，携带两组根授权、
 句柄和偏移量，以及本次复制长度。Home 分别校验源读、目标写权限及句柄绑定，使用已打开的

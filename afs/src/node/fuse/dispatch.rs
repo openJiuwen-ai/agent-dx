@@ -55,22 +55,42 @@ impl Drop for FuseCompletionInner {
     }
 }
 
-// Unlike an owned worker callback, a borrowed callback runs on the receiver.
-// Keep its FIFO slot active until that callback finishes, including unwinding.
-struct BorrowedAdmission<'a> {
+// Keep the receiver's FIFO slot until reply (including unwinding) or
+// transfer it to a worker without admitting the same request twice.
+pub(super) struct BorrowedAdmission<'a> {
     dispatch: &'a FuseDispatch,
-    key: u64,
+    turn: Option<FuseTurn>,
+}
+
+impl<'a> BorrowedAdmission<'a> {
+    fn new(dispatch: &'a FuseDispatch, key: u64) -> Self {
+        Self {
+            dispatch,
+            turn: Some(FuseTurn {
+                key,
+                access: FuseAccess::Exclusive,
+            }),
+        }
+    }
+
+    pub(super) fn submit(mut self, job: impl FnOnce() + Send + 'static) {
+        let shared = &self.dispatch.shared;
+        let job = FuseJob::Owned(Box::new(job));
+        let mut queue = shared
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Even during shutdown this job is already counted by close_and_drain.
+        queue.ready.push_back((self.turn.take(), job));
+        shared.ready.notify_one();
+    }
 }
 
 impl Drop for BorrowedAdmission<'_> {
     fn drop(&mut self) {
-        FuseDispatch::finish(
-            &self.dispatch.shared,
-            Some(FuseTurn {
-                key: self.key,
-                access: FuseAccess::Exclusive,
-            }),
-        );
+        if self.turn.is_some() {
+            FuseDispatch::finish(&self.dispatch.shared, self.turn.take());
+        }
     }
 }
 
@@ -523,6 +543,17 @@ impl FuseDispatch {
         }
     }
 
+    pub(super) fn try_inline(&self, key: u64) -> Option<BorrowedAdmission<'_>> {
+        let mut queue = self.shared.queue.try_lock().ok()?;
+        if queue.closed || queue.jobs >= self.capacity || queue.active.contains_key(&key) {
+            return None;
+        }
+        // Waiting jobs always have an active predecessor under this lock.
+        queue.active.insert(key, FuseActive::Exclusive);
+        queue.jobs += 1;
+        Some(BorrowedAdmission::new(self, key))
+    }
+
     /// Wait for this handle's FIFO turn, then execute without owning or copying
     /// its input. Only a bounded wakeup marker crosses to a worker. This blocks
     /// the receive callback, but holds no queue/state lock during backend I/O.
@@ -555,10 +586,7 @@ impl FuseDispatch {
         if let std::collections::hash_map::Entry::Vacant(entry) = queue.active.entry(key) {
             entry.insert(FuseActive::Exclusive);
             drop(queue);
-            let admission = BorrowedAdmission {
-                dispatch: self,
-                key,
-            };
+            let admission = BorrowedAdmission::new(self, key);
             job();
             drop(admission);
             return;
@@ -570,10 +598,7 @@ impl FuseDispatch {
             .or_default()
             .push_back((FuseAccess::Exclusive, FuseJob::Borrowed(turn.clone())));
         drop(queue);
-        let admission = BorrowedAdmission {
-            dispatch: self,
-            key,
-        };
+        let admission = BorrowedAdmission::new(self, key);
         let (started, wake) = &*turn;
         let mut started = started.lock().expect("borrowed FUSE turn mutex poisoned");
         while !*started {

@@ -14,9 +14,9 @@ use super::OwnerFs;
 use crate::node::fuse::{
     FuseExecOptions, FuseMountOptions, FuseRequestMetrics, MountedFuse, mount_with_policy,
     open_reply_flags,
-    policy::{FuseMountFeatures, FuseMountPolicy},
+    policy::{FuseMountFeatures, FuseMountPolicy, InlineReadCache},
 };
-use crate::node::vfs::types::BackendInode;
+use crate::node::vfs::types::{BackendInode, FileHandle, ReadRequest};
 
 pub(crate) const OUTLET_FUSE_LABEL: &str = "ownerfs-outlet";
 
@@ -51,7 +51,29 @@ pub(crate) fn mount_legacy_outlet(
     )
 }
 
-pub(crate) struct OwnerFsFusePolicy(pub(crate) Arc<OwnerFs>);
+struct OwnerFsFusePolicy {
+    ownerfs: Arc<OwnerFs>,
+    read_cache_fast_path: bool,
+}
+
+impl OwnerFsFusePolicy {
+    fn new(ownerfs: Arc<OwnerFs>, options: FuseMountOptions) -> Self {
+        Self {
+            ownerfs,
+            read_cache_fast_path: options.ownerfs_read_cache_fast_path,
+        }
+    }
+}
+
+impl InlineReadCache for OwnerFs {
+    fn try_read_cached(
+        &self,
+        handle: FileHandle,
+        read: ReadRequest,
+    ) -> Result<Option<prost::bytes::Bytes>> {
+        self.require_local()?.try_read_cached(handle, read)
+    }
+}
 
 impl FuseMountPolicy for OwnerFsFusePolicy {
     fn label(&self) -> &'static str {
@@ -59,31 +81,35 @@ impl FuseMountPolicy for OwnerFsFusePolicy {
     }
 
     fn remember_inode(&self, ino: u64) {
-        self.0.remember_fuse_inode(ino);
+        self.ownerfs.remember_fuse_inode(ino);
     }
 
     fn inline_local(&self, inode: BackendInode) -> bool {
-        self.0.is_local_inode(inode)
+        self.ownerfs.is_local_inode(inode)
+    }
+
+    fn inline_read_cache(&self, offset: u64) -> Option<&dyn InlineReadCache> {
+        (self.read_cache_fast_path && offset < super::OPEN_PREFETCH_LIMIT)
+            .then_some(self.ownerfs.as_ref())
     }
 
     fn with_cache_policy(&self, inode: BackendInode, reply: &mut dyn FnMut(Duration, bool)) {
-        self.0.with_fuse_cache_policy(inode, reply);
+        self.ownerfs.with_fuse_cache_policy(inode, reply);
     }
 
     fn reply_opened(&self, inode: BackendInode, fh: u64, reply: ReplyOpen) -> Option<ReplyOpen> {
-        self.0.with_fuse_cache_policy(inode, |_, private| {
+        self.ownerfs.with_fuse_cache_policy(inode, |_, private| {
             reply.opened(FuseFileHandle(fh), open_reply_flags(!private));
         });
         None
     }
 
     fn on_mounted(&self, notifier: Notifier) {
-        self.0.register_fuse_notifier(notifier);
+        self.ownerfs.register_fuse_notifier(notifier);
     }
 }
 
-/// OwnerFs consumes only the shared execution settings; DFS-only settings
-/// are neither validated nor applied.
+/// OwnerFs validates shared execution settings and ignores DFS-only settings.
 fn ownerfs_mount_plan(options: FuseMountOptions) -> Result<(FuseExecOptions, FuseMountFeatures)> {
     Ok((options.exec.validate()?, FuseMountFeatures::default()))
 }
@@ -119,7 +145,7 @@ fn mount_ownerfs_inner(
     mount_with_policy(
         ownerfs.clone(),
         path,
-        Arc::new(OwnerFsFusePolicy(ownerfs)),
+        Arc::new(OwnerFsFusePolicy::new(ownerfs, options)),
         features,
         exec,
         metrics,
@@ -135,6 +161,49 @@ mod tests {
     #[test]
     fn outlet_namespace_retries_with_caller_groups() {
         assert!(OutletFusePolicy.resends_denied_with_groups());
+    }
+
+    #[test]
+    fn ownerfs_fuse_read_cache_fast_path_defaults_on_and_respects_cli() {
+        use crate::config::{Cli, Config, Role};
+        use clap::Parser;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let resolve = |settings: &str, args: &[&str]| {
+            std::fs::write(file.path(), format!("auth_mode='plain'\n{settings}")).unwrap();
+            let cli = Cli::parse_from(
+                [
+                    "afs-node",
+                    "--fs",
+                    "ownerfs",
+                    "--config",
+                    file.path().to_str().unwrap(),
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            );
+            let config = Config::resolve(Role::Node, cli).unwrap();
+            let options = FuseMountOptions::from(&config);
+            let policy = OwnerFsFusePolicy::new(Arc::new(OwnerFs::new()), options);
+            assert!(
+                policy
+                    .inline_read_cache(super::super::OPEN_PREFETCH_LIMIT)
+                    .is_none()
+            );
+            policy.inline_read_cache(0).is_some()
+        };
+        assert!(FuseMountOptions::default().ownerfs_read_cache_fast_path);
+        assert!(resolve("", &[]));
+        let off = "ownerfs_fuse_read_cache_fast_path=false";
+        assert!(!resolve(off, &[]));
+        assert!(resolve(
+            off,
+            &["--ownerfs-fuse-read-cache-fast-path", "true"]
+        ));
+        assert!(!resolve(
+            "",
+            &["--ownerfs-fuse-read-cache-fast-path", "false"]
+        ));
     }
 
     #[test]

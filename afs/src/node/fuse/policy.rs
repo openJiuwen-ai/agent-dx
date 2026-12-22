@@ -16,6 +16,16 @@ use crate::node::{
 /// Kernel entry/attribute TTL used when a policy has no cache of its own.
 pub(crate) const UNCACHED_TTL: Duration = Duration::ZERO;
 
+/// Receive-thread lookup. Never wait for a business lock or demand I/O.
+/// A miss leaves the full request for the worker holding the same FIFO turn.
+pub(crate) trait InlineReadCache {
+    fn try_read_cached(
+        &self,
+        handle: crate::node::vfs::types::FileHandle,
+        read: crate::node::vfs::types::ReadRequest,
+    ) -> afs_error::Result<Option<prost::bytes::Bytes>>;
+}
+
 /// Backend-specific FUSE decisions for one mounted session.
 ///
 /// Implementations must be cheap and must not block on the network: they run
@@ -38,6 +48,10 @@ pub(crate) trait FuseMountPolicy: Send + Sync + 'static {
     /// thread because it has no network wait.
     fn inline_local(&self, _inode: BackendInode) -> bool {
         false
+    }
+
+    fn inline_read_cache(&self, _offset: u64) -> Option<&dyn InlineReadCache> {
+        None
     }
 
     /// Calls `reply(ttl, private)` exactly once. `private` means the kernel may
