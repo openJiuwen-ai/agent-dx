@@ -33,6 +33,12 @@ make data-plane-gateway-ut
 cargo build --locked -p data-plane-gateway --all-features --release
 ```
 
+The Gateway UT gate runs the Egress unit tests and control socket tests as
+`egress_unit` and `egress_control`. These targets share their source files with
+`adx-egress`. To run just that package, use `cargo test --locked -p adx-egress`.
+The Linux transparent listener test is ignored by default and requires
+`CAP_NET_RAW` or `CAP_NET_ADMIN`.
+
 Root targets stage host-native binaries in `target/` (or `CARGO_TARGET_DIR`). Optional Linux static builds use `gateway/scripts/build-static-linux.sh` and `build/images/Dockerfile.gateway-static`; these require a Linux builder and are not part of the native migration checks. The source adx split-wheel/Buildkite/image harness is recorded in the migration manifest; it depended on the old full control-plane tree.
 
 The node never resolves DNS, accepts a user API Key, or chooses an arbitrary target
