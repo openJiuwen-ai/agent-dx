@@ -2225,14 +2225,23 @@ components:
       properties:
         path:
           type: string
-          description: Canonical absolute directory; wildcards, `/`, traversal and control characters are rejected.
+          description: >-
+            Canonical absolute directory; wildcards, `/`, traversal and control characters are rejected.
+            The runtime limit is 4096 UTF-8 bytes. JSON Schema `maxLength` counts Unicode code points,
+            so it is only an approximate character bound and cannot by itself enforce the byte limit.
           pattern: '^/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+(?:/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+)*$'
           maxLength: 4096
         reason:
           type: string
+          description: >-
+            The runtime limit is 256 UTF-8 bytes, retaining the historical byte-based validation.
+            JSON Schema `maxLength` counts Unicode code points, so it is only an approximate character bound.
           maxLength: 256
         comment:
           type: string
+          description: >-
+            The runtime limit is 256 UTF-8 bytes, retaining the historical byte-based validation.
+            JSON Schema `maxLength` counts Unicode code points, so it is only an approximate character bound.
           maxLength: 256
         denial:
           $ref: '#/components/schemas/DenialDetail'
@@ -2241,7 +2250,12 @@ components:
       additionalProperties: false
     DenialDetail:
       type: object
-      description: Optional caller-supplied denial detail stored and returned verbatim on create rejection.
+      description: >-
+        Optional caller-supplied denial detail stored and returned verbatim on create rejection.
+        The runtime bounds are UTF-8 byte limits: `code` is at most 256 bytes and `message` at most
+        1024 bytes, both non-empty and without control characters. JSON Schema `maxLength` counts
+        Unicode code points, so these `maxLength` values are only approximate character bounds;
+        clients must enforce the byte limits to avoid a server-side 400 response.
       properties:
         code:
           type: string
