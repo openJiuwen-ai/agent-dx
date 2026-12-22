@@ -959,7 +959,7 @@ class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient)
 
         async def release_update():
             delay, callback, delta = await asyncio.wait_for(releases.get(), 2)
-            self.assertEqual(delay, tunnel_client._POLICY_COALESCE_SECONDS)
+            self.assertEqual(delay, 0.005)
             callback(delta)
 
         with self.policy_update():
