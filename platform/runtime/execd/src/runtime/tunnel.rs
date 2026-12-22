@@ -48,6 +48,10 @@ use tokio_tungstenite::tungstenite::protocol::{
 
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HELLO_WAIT: Duration = Duration::from_millis(250);
+// Allow a delayed resume Hello to reconcile a lost cancellation, but keep
+// silent V1 takeover within the first second of an otherwise idle connection.
+const RESUME_HELLO_WAIT: Duration = Duration::from_secs(1);
 /// Legacy V1 in-flight HTTP requests keep the historical bounded replay TTL.
 /// Resumable V2 uses the configured HTTP timeout instead.
 const PENDING_REQUEST_TTL: Duration = Duration::from_secs(120);
@@ -858,11 +862,9 @@ struct State {
     /// Recently closed response ids absorb the peer's already-granted window
     /// without turning a single downstream cancellation into a tunnel reset.
     terminated_streams: Mutex<HashMap<(u64, String), Instant>>,
-    /// Resumable V2 session that still needs a V2 Hello reconciliation on the
-    /// next reconnect (live requests at disconnect, offline cancellation, or
-    /// unconfirmed reconciliation errors). Cleared once the session is idle and
-    /// confirmed clean or replaced.
-    pending_reconcile_session: Mutex<Option<(String, Instant)>>,
+    /// An Error may have been lost between the relay and the SDK. This hint
+    /// only changes the next handshake budget; Hello carries the actual IDs.
+    unconfirmed_cancel: AtomicBool,
     /// Monotonic identity of the active TunnelClient connection.
     active_generation: AtomicU64,
     /// Generation that already timed out negotiation or explicitly selected V1.
@@ -887,7 +889,7 @@ impl Default for State {
             response_streams: Mutex::new(HashMap::new()),
             stream_credits: Mutex::new(HashMap::new()),
             terminated_streams: Mutex::new(HashMap::new()),
-            pending_reconcile_session: Mutex::new(None),
+            unconfirmed_cancel: AtomicBool::new(false),
             active_generation: AtomicU64::new(0),
             legacy_generation: AtomicU64::new(0),
             negotiated: Mutex::new(None),
@@ -1087,26 +1089,9 @@ impl State {
         cancellations
     }
 
-    fn mark_session_needs_reconcile(&self, session_id: &str) {
-        *self.pending_reconcile_session.lock().unwrap() =
-            Some((session_id.to_string(), Instant::now()));
-    }
-
-    fn clear_pending_reconcile_session(&self, session_id: Option<&str>) {
-        let mut pending = self.pending_reconcile_session.lock().unwrap();
-        match session_id {
-            None => *pending = None,
-            Some(target) => {
-                if pending.as_ref().is_some_and(|(sid, _)| sid == target) {
-                    *pending = None;
-                }
-            }
-        }
-    }
-
-    fn clear_pending_reconcile_if_idle(&self, session_id: &str) {
-        if self.live_session_http_ids(session_id).is_empty() {
-            self.clear_pending_reconcile_session(Some(session_id));
+    fn clear_cancel_if_idle(&self) {
+        if self.unconfirmed_cancel.load(Ordering::Acquire) && !self.has_live_resumable_state() {
+            self.unconfirmed_cancel.store(false, Ordering::Release);
         }
     }
 
@@ -1128,19 +1113,15 @@ impl State {
         let active_generation = {
             let negotiated = self.negotiated.lock().unwrap();
             let active_gen = self.active_generation.load(Ordering::Acquire);
-            match negotiated
+            let active = negotiated
                 .as_ref()
-                .filter(|conn| conn.generation == active_gen)
-            {
-                Some(conn) if conn.session_id.as_deref() == Some(session_id) => {
-                    Some(conn.generation)
-                }
-                Some(conn) if conn.session_id.is_some() => return,
-                _ => {
-                    self.mark_session_needs_reconcile(session_id);
-                    None
-                }
+                .filter(|conn| conn.generation == active_gen);
+            if active.is_some_and(|conn| conn.session_id.as_deref() != Some(session_id)) {
+                return;
             }
+            // A successful local write does not imply that the SDK received it.
+            self.unconfirmed_cancel.store(true, Ordering::Release);
+            active.map(|conn| conn.generation)
         };
         if let Some(generation) = active_generation {
             self.remember_terminated_stream(generation, &id);
@@ -1183,17 +1164,7 @@ impl State {
     }
 
     fn expects_v2_hello(&self) -> bool {
-        if self.has_live_resumable_state() {
-            return true;
-        }
-        let mut pending = self.pending_reconcile_session.lock().unwrap();
-        if let Some((_, since)) = pending.as_ref() {
-            if since.elapsed() <= self.http_timeout {
-                return true;
-            }
-            *pending = None;
-        }
-        false
+        self.unconfirmed_cancel.load(Ordering::Acquire) || self.has_live_resumable_state()
     }
 
     fn has_live_resumable_state(&self) -> bool {
@@ -1217,37 +1188,34 @@ impl State {
     }
 
     fn select_legacy_if_unnegotiated(&self, generation: u64) -> bool {
-        if self.expects_v2_hello() {
-            return false;
-        }
-        if self.active_client_generation() != Some(generation) {
-            return false;
-        }
         let negotiated = self.negotiated.lock().unwrap();
-        if negotiated
-            .as_ref()
-            .is_some_and(|connection| connection.generation == generation)
+        if self.active_client_generation() != Some(generation)
+            || negotiated.is_some()
+            || self.legacy_generation.load(Ordering::Acquire) == generation
+            || self.has_live_resumable_state()
         {
             return false;
         }
-        self.legacy_generation.swap(generation, Ordering::AcqRel) != generation
+        self.unconfirmed_cancel.store(false, Ordering::Release);
+        self.legacy_generation.store(generation, Ordering::Release);
+        true
     }
 
     async fn wait_for_protocol(&self) -> ConnectionProtocol {
-        let resume_hello_deadline =
-            tokio::time::Instant::now() + WS_CONNECT_TIMEOUT.min(self.http_timeout);
+        // The HTTP response timeout starts only after protocol selection.
+        let deadline = tokio::time::Instant::now() + WS_CONNECT_TIMEOUT;
         loop {
-            // Register before inspecting state so a concurrent hello or
-            // disconnect cannot notify between the last check and awaiting.
+            // Only the connection chooses the protocol. Register before checking
+            // so a concurrent Hello, fallback or disconnect cannot be missed.
             let notified = self.protocol_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let Some(generation) = self.active_client_generation() else {
                 return ConnectionProtocol::Disconnected;
             };
-            if let Some((candidate, protocol, session_id)) = self.active_negotiated() {
+            if let Some((generation, protocol, session_id)) = self.active_negotiated() {
                 return ConnectionProtocol::Streaming {
-                    generation: candidate,
+                    generation,
                     protocol,
                     session_id,
                 };
@@ -1255,27 +1223,8 @@ impl State {
             if self.legacy_generation.load(Ordering::Acquire) == generation {
                 return ConnectionProtocol::Legacy { generation };
             }
-            if self.expects_v2_hello() {
-                let remaining =
-                    resume_hello_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero()
-                    || tokio::time::timeout(remaining, notified.as_mut())
-                        .await
-                        .is_err()
-                {
-                    return ConnectionProtocol::Disconnected;
-                }
-                continue;
-            }
-            if tokio::time::timeout(Duration::from_millis(250), notified.as_mut())
-                .await
-                .is_ok()
-            {
-                continue;
-            }
-            if self.select_legacy_if_unnegotiated(generation) {
-                self.protocol_notify.notify_waiters();
-                return ConnectionProtocol::Legacy { generation };
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return ConnectionProtocol::Disconnected;
             }
         }
     }
@@ -1356,19 +1305,9 @@ impl State {
         if !was_active {
             return;
         }
-        let disconnected_session = self
-            .negotiated
-            .lock()
-            .unwrap()
-            .take()
-            .and_then(|conn| conn.session_id);
+        *self.negotiated.lock().unwrap() = None;
         self.disconnect_streams_for_generation(generation, message);
         self.close_ws_for_generation(generation, message);
-        if let Some(session_id) = disconnected_session {
-            if !self.live_session_http_ids(&session_id).is_empty() {
-                self.mark_session_needs_reconcile(&session_id);
-            }
-        }
         self.protocol_notify.notify_waiters();
     }
 
@@ -1471,7 +1410,6 @@ impl State {
             .lock()
             .unwrap()
             .retain(|_, cached| cached.session_id.as_deref() != Some(session_id));
-        self.clear_pending_reconcile_session(Some(session_id));
     }
 
     fn resumable_session_ids(&self) -> HashSet<String> {
@@ -1497,9 +1435,6 @@ impl State {
                 .values()
                 .filter_map(|credits| credits.session_id.clone()),
         );
-        if let Some((session_id, _)) = self.pending_reconcile_session.lock().unwrap().as_ref() {
-            sessions.insert(session_id.clone());
-        }
         sessions
     }
 
@@ -1755,7 +1690,8 @@ struct DownstreamStreamGuard {
 
 impl Drop for DownstreamStreamGuard {
     fn drop(&mut self) {
-        if let Some(sink) = self.state.response_streams.lock().unwrap().remove(&self.id) {
+        let sink = self.state.response_streams.lock().unwrap().remove(&self.id);
+        if let Some(sink) = sink {
             self.state.notify_downstream_cancel(
                 self.generation,
                 sink.session_id.as_deref(),
@@ -2022,23 +1958,13 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
         )),
         shutdown: shutdown_tx,
     });
-    let previous_session = state
-        .negotiated
-        .lock()
-        .unwrap()
-        .take()
-        .and_then(|conn| conn.session_id);
+    *state.negotiated.lock().unwrap() = None;
     state.legacy_generation.store(0, Ordering::Release);
     if let Some(previous) = replaced {
         previous.data_permits.close();
         let _ = previous.shutdown.send(());
         state.disconnect_streams_for_generation(previous.generation, "tunnel client replaced");
         state.close_ws_for_generation(previous.generation, "tunnel client replaced");
-        if let Some(session_id) = previous_session {
-            if !state.live_session_http_ids(&session_id).is_empty() {
-                state.mark_session_needs_reconcile(&session_id);
-            }
-        }
     }
     let _connection_guard = ActiveConnectionGuard {
         state: state.clone(),
@@ -2062,18 +1988,21 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
             },
         )
         .map_err(|_| "failed to queue tunnel hello".to_string())?;
-    // V1 has no hello response. Select it only after the negotiation window
-    // when this tunnel has no resumable V2 state waiting to be reconciled.
-    if !state.expects_v2_hello() {
-        let fallback_state = state.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if fallback_state.select_legacy_if_unnegotiated(generation) {
-                fallback_state.protocol_notify.notify_waiters();
-                resend_pending_requests(&fallback_state, generation, None);
-            }
-        });
-    }
+    // One deadline per connection, shared by all waiting Port B requests.
+    // Never downgrade live resumable streams on silence alone.
+    let hello_wait = if state.expects_v2_hello() {
+        RESUME_HELLO_WAIT
+    } else {
+        HELLO_WAIT
+    };
+    let fallback_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(hello_wait).await;
+        if fallback_state.select_legacy_if_unnegotiated(generation) {
+            fallback_state.protocol_notify.notify_waiters();
+            resend_pending_requests(&fallback_state, generation, None);
+        }
+    });
 
     // Outbound pump: frames queued by Port B -> client WS.
     // Priority control frames (Pong heartbeats) preempt queued bulk binary
@@ -2294,18 +2223,14 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                             },
                         );
                     }
-                    if !cancellations.is_empty()
-                        || !state.live_session_http_ids(session_id).is_empty()
-                    {
-                        state.mark_session_needs_reconcile(session_id);
-                    } else {
-                        state.clear_pending_reconcile_session(Some(session_id));
-                    }
+                    state
+                        .unconfirmed_cancel
+                        .store(!cancellations.is_empty(), Ordering::Release);
                 } else {
                     for stale in state.resumable_session_ids() {
                         state.fail_resumable_session(&stale, "tunnel client session was replaced");
                     }
-                    state.clear_pending_reconcile_session(None);
+                    state.unconfirmed_cancel.store(false, Ordering::Release);
                     if !was_legacy {
                         // A request already sent after the V1 fallback remains valid
                         // when a late hello upgrades subsequent traffic.
@@ -2350,7 +2275,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                 for stale in state.resumable_session_ids() {
                     state.fail_resumable_session(&stale, "tunnel client switched to protocol v1");
                 }
-                state.clear_pending_reconcile_session(None);
+                state.unconfirmed_cancel.store(false, Ordering::Release);
                 state.legacy_generation.swap(generation, Ordering::AcqRel) != generation
             };
             if should_resend {
@@ -2378,11 +2303,8 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                         .sender
                         .send(Err("response headers exceed tunnel limit".into()));
                 } else if pending.generation.is_none() || pending.generation == Some(generation) {
-                    let session_id = pending.session_id.clone();
                     let _ = pending.sender.send(Ok(TunnelResponse::Legacy(frame)));
-                    if let Some(session_id) = session_id.as_deref() {
-                        state.clear_pending_reconcile_if_idle(session_id);
-                    }
+                    state.clear_cancel_if_idle();
                 } else {
                     let _ = pending
                         .sender
@@ -2538,7 +2460,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                             message: message.into(),
                         },
                     );
-                } else if let Some(session_id) = sink.session_id.as_deref() {
+                } else if sink.session_id.is_some() {
                     let _ = state.send_to_generation(
                         generation,
                         &Frame::Window {
@@ -2548,7 +2470,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                             complete: true,
                         },
                     );
-                    state.clear_pending_reconcile_if_idle(session_id);
+                    state.clear_cancel_if_idle();
                 }
                 state.remember_terminated_stream(generation, id);
             }
@@ -2732,8 +2654,8 @@ async fn dispatch_binary_from_client(
                                 message: "response content length mismatch".into(),
                             },
                         );
-                    } else if let Some(session_id) = sink.session_id.as_deref() {
-                        state.clear_pending_reconcile_if_idle(session_id);
+                    } else if sink.session_id.is_some() {
+                        state.clear_cancel_if_idle();
                     }
                     state.remember_terminated_stream(generation, &id);
                 }
@@ -4184,6 +4106,14 @@ mod tests {
             "response={response:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_http_timeout_does_not_preempt_silent_v1_handshake() {
+        let (ws_port, http_port) =
+            spawn_test_server_with_http_timeout(Duration::from_millis(100)).await;
+        let mut v1 = connect_client(ws_port).await;
+        complete_get_on_ws(&mut v1, http_port, "/short-timeout", b"ok").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6562,8 +6492,48 @@ mod tests {
         )
         .await;
         disconnect_ws(resumed, &state).await;
-        // Clean completion clears pending_reconcile_session so a silent V1 can connect next.
+        // Clean completion clears the cancellation hint so a silent V1 can connect next.
         assert!(!state.expects_v2_hello());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_before_disconnect_delayed_hello_reconciles_lost_error() {
+        let state = Arc::new(State::with_max_inflight(1));
+        let (ws_port, http_port) = spawn_test_server_with_state(state.clone()).await;
+        let session = "b0112233-4455-4677-8899-aabbccddeeff";
+        let mut relay =
+            connect_resumable_v2_client_with_active_ids(ws_port, session, 1, Some(Vec::new()))
+                .await;
+        let (downstream, id) = open_streaming_response(&mut relay, http_port, "/online").await;
+        drop(downstream);
+        // Execd wrote the cancellation, but the relay dropped it before the SDK saw it.
+        assert!(
+            matches!(expect_frame(&mut relay, "online cancellation").await,
+            Frame::Error { id: canceled, .. } if canceled == id)
+        );
+        disconnect_ws(relay, &state).await;
+        assert_delayed_hello_reconciles_before_two_gets(
+            ws_port, http_port, session, &id, "/first", "/second",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_before_silent_v1_takeover_does_not_block_new_requests() {
+        let state = Arc::new(State::with_max_inflight(1));
+        let (ws_port, http_port) = spawn_test_server_with_state(state.clone()).await;
+        setup_disconnected_cancelled_stream(
+            ws_port,
+            http_port,
+            &state,
+            "b1112233-4455-4677-8899-aabbccddeeff",
+            "/offline",
+            0,
+        )
+        .await;
+        let mut v1 = connect_client(ws_port).await;
+        complete_get_on_ws(&mut v1, http_port, "/takeover", b"ok").await;
+        complete_get_on_ws(&mut v1, http_port, "/next", b"ok").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

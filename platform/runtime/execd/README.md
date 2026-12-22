@@ -15,6 +15,15 @@ can replace the active connection. Restore refreshes this identity for the new
 listener generation. Binary file downloads close the HTTP connection after the
 body, matching their response header; chunked tar downloads stay reusable.
 
+On reconnect, a V2 TunnelClient reports retained HTTP request IDs in Hello.
+Execd queues cancellations for missing IDs before admitting new requests.
+Both peers must support `active_http_ids` to recover lost cancellations.
+An explicit V1 Hello selects V1 immediately. For silent V1 peers, Execd
+normally waits 250 ms. If a cancellation may still be outstanding, it waits
+up to one second for a delayed Hello before allowing V1 takeover. Silence
+alone cannot downgrade live V2 streams. A Hello arriving after fallback
+cannot reorder a request already sent to the peer.
+
 PTY sessions send the final output, `exited` status and WebSocket Close in that
 order. Execd reads through the peer's Close reply before releasing TCP, including
 control frames that arrive after the child exits. This prevents unread input from
