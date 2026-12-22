@@ -25,7 +25,16 @@ Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use t
 - Platform Environment (`adx_core::EnvironmentSpec` / `EnvironmentRecord`) owns execution identity and lifecycle. AgentBinding (`adx_agent_core::AgentBinding`) owns product metadata and binds to a public Environment; do not merge the two state machines. `RuntimeProfile` only configures rootfs/bootstrap.
 - Process names: `adx-coordinator`, `adxlet`, `adx-apiserver`, `adx-ingress`, `adx-relay`, `adx-execd`.
 
-- The system is not yet launched. Only explicitly confirmed compatibility interfaces require backward compatibility; other changes update callers and storage directly without legacy aliases or migrations.
+## Development and review principles
+
+- Compare current behavior with the acceptance criteria. Distinguish a bug fix from a requirement change or optional optimization. Reuse existing mechanisms and split unrelated work. Justify new state, caches, locks, protocols and defensive checks.
+- Preserve existing behavior when a feature is disabled. Document intentional changes and the versions that must interoperate. Check affected contracts during upgrades, mixed-version operation and rollback.
+  - Check Redis metadata reads and writes, Coordinator–adxlet RPCs and protocols between Ingress, Relay and Execd.
+  - Check SDK–API Server requests and responses and the SDK–Execd Tunnel protocol.
+  - Avoid aliases and migrations for unpublished prototypes.
+- Keep locks local to the state they protect and release them before I/O or expensive work. Check retry and recovery behavior, authorization boundaries and sensitive data in diagnostics.
+- Reuse test fixtures and parameterize cases that differ only in inputs and expected results. Explain changes to existing test conditions or assertions against the intended contract.
+- Provide reproduction steps and results for bugs, and before/after measurements for performance changes. For affected unit and system tests outside CI, record the revision, environment, command and result. List any tests not run.
 
 ## Builds and tests
 
