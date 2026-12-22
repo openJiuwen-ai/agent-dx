@@ -362,7 +362,11 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
         first_closed = asyncio.Event()
 
         def handle_request(request):
-            stream = MultiChunkStream(20, first_closed) if request.url.path == "/first-stream" else ChunkedStream([b"fresh-ok"])
+            stream = (
+                MultiChunkStream(20, first_closed)
+                if request.url.path == "/first-stream"
+                else ChunkedStream([b"fresh-ok"])
+            )
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
 
         TunnelClient.__init__(self, "127.0.0.1:1", max_inflight=1, ping_interval=1000.0, ping_timeout=0.1)
@@ -521,7 +525,14 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
             self.task = asyncio.create_task(self._proxy_loop(self.peer))
             rid2 = str(uuid.uuid4())
             self.peer.feed(
-                {"type": "http_req_begin", "id": rid2, "method": "GET", "path": "/other", "headers": [], "content_length": 0}
+                {
+                    "type": "http_req_begin",
+                    "id": rid2,
+                    "method": "GET",
+                    "path": "/other",
+                    "headers": [],
+                    "content_length": 0,
+                }
             )
             self.assertEqual((await asyncio.wait_for(self.peer.outgoing.get(), 1))["type"], "window")
             self.peer.feed({"type": "http_req_end", "id": rid2})
@@ -531,7 +542,10 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
             self.assertIn(rid1, self._resume_state["response_credits"])
             self._feed_get(rid1, "/first")
             _, replayed_tail = await self._drain_stream_response(rid1, ack_offset=5)
-            self.assertEqual((replayed_tail.request_id, replayed_tail.offset, replayed_tail.payload), (rid1, 5, b"tail!"))
+            self.assertEqual(
+                (replayed_tail.request_id, replayed_tail.offset, replayed_tail.payload),
+                (rid1, 5, b"tail!"),
+            )
             await asyncio.sleep(0)
             self.assertNotIn(rid1, self._resume_state["response_credits"])
 
@@ -577,7 +591,15 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
             await ws.send(json.dumps(hello_frame(max_inflight=1, stream_window_frames=16)))
 
             if attempt == 1:
-                await ws.send(json.dumps({"type": "http_req", "id": first_rid, "method": "GET", "path": "/first-stream", "headers": [], "body": ""}))
+                req_frame = {
+                    "type": "http_req",
+                    "id": first_rid,
+                    "method": "GET",
+                    "path": "/first-stream",
+                    "headers": [],
+                    "body": "",
+                }
+                await ws.send(json.dumps(req_frame))
                 begin = json.loads(await ws.recv())
                 assert (begin["type"], begin["id"]) == ("http_resp_begin", first_rid)
                 await ws.send(json.dumps({"type": "window", "id": first_rid, "credits": 16, "ack_offset": 0}))
@@ -594,13 +616,28 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
             if attempt == 3:
                 await ws.send(json.dumps({"type": "error", "id": first_rid, "message": "downstream response closed"}))
                 for rid, path in ((second_rid, "/next-1"), (third_rid, "/next-2")):
-                    await ws.send(json.dumps({"type": "http_req", "id": rid, "method": "GET", "path": path, "headers": [], "body": ""}))
+                    req_frame = {
+                        "type": "http_req",
+                        "id": rid,
+                        "method": "GET",
+                        "path": path,
+                        "headers": [],
+                        "body": "",
+                    }
+                    await ws.send(json.dumps(req_frame))
                     begin = json.loads(await ws.recv())
                     assert (begin["type"], begin["id"]) == ("http_resp_begin", rid), f"unexpected {begin}"
                     await ws.send(json.dumps({"type": "window", "id": rid, "credits": 4, "ack_offset": 0}))
                     env = BinaryEnvelope.decode(await ws.recv())
                     assert json.loads(await ws.recv()) == {"type": "http_resp_end", "id": rid}
-                    await ws.send(json.dumps({"type": "window", "id": rid, "credits": 0, "ack_offset": len(env.payload), "complete": True}))
+                    done_win = {
+                        "type": "window",
+                        "id": rid,
+                        "credits": 0,
+                        "ack_offset": len(env.payload),
+                        "complete": True,
+                    }
+                    await ws.send(json.dumps(done_win))
                     results.append((rid, begin["status"], env.payload))
                 done_event.set()
                 await ws.wait_closed()
