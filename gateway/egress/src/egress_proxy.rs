@@ -15,12 +15,11 @@
 //! arbitrary endpoint to receive configured header values. A managed client
 //! connection is reusable: each HTTP/1.1 request on it is parsed, adjudicated
 //! and composed independently, and its exact body bytes are framed before the
-//! next request can begin. The upstream leg uses one connection per request
-//! with `Connection: close`; the proxy strips hop-by-hop response headers and
-//! honors response framing before keeping the client connection alive.
+//! next request can begin. Only a completely framed, healthy HTTP/1.1
+//! upstream socket can be leased to another request in the same binding.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +31,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::egress_engine::{Decision, EgressRequest};
 use crate::egress_manager::EgressManager;
+use crate::egress_pool::{Lookups, IDLE};
 use crate::egress_source::{SourceMapping, SourceResolver};
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::timeout;
 
 fn io_error(error: std::io::Error) -> Error {
     Error::Unavailable(error.to_string())
@@ -56,10 +58,20 @@ pub struct SystemHostResolver;
 #[async_trait::async_trait]
 impl HostResolver for SystemHostResolver {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>> {
-        let resolved = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| Error::Unavailable("host resolution failed".into()))?;
-        let addresses: Vec<IpAddr> = resolved.map(|address| address.ip()).collect();
+        // The OS resolver cannot be cancelled. Keep its permit in the worker
+        // until getaddrinfo actually returns, even if every waiter times out.
+        static SLOTS: Semaphore = Semaphore::const_new(64);
+        let permit = SLOTS.acquire().await.expect("static DNS semaphore");
+        let host = host.to_owned();
+        let addresses: Vec<IpAddr> = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.map(|addr| addr.ip()).collect())
+        })
+        .await
+        .map_err(|_| Error::Unavailable("resolver worker failed".into()))?
+        .map_err(io_error)?;
         if addresses.is_empty() {
             return Err(Error::Unavailable(
                 "host resolution returned no addresses".into(),
@@ -85,8 +97,12 @@ pub struct EgressProxy {
     resolver: Arc<dyn HostResolver>,
     internal: Arc<Vec<SocketAddr>>,
     head_read_timeout: Duration,
+    dns: Lookups,
+    idle_budget: Arc<Semaphore>,
 }
 
+const MAX_CLIENTS: usize = 2048;
+const MAX_IDLE_TOTAL: usize = 1024;
 const DEFAULT_HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl EgressProxy {
@@ -102,6 +118,8 @@ impl EgressProxy {
             resolver: Arc::new(SystemHostResolver),
             internal: Arc::new(Vec::new()),
             head_read_timeout: DEFAULT_HEAD_READ_TIMEOUT,
+            dns: Lookups::new(),
+            idle_budget: Arc::new(Semaphore::new(MAX_IDLE_TOTAL)),
         }
     }
 
@@ -125,13 +143,30 @@ impl EgressProxy {
     /// Serve accepted connections from a pre-bound listener.
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
         let proxy = Arc::new(self);
+        let mut clients = tokio::task::JoinSet::new();
+        let mut sweep = tokio::time::interval(IDLE);
         loop {
-            let (stream, peer) =
-                adx_transport::listener::accept_with_backoff(&listener, "egress").await;
-            let proxy = proxy.clone();
-            tokio::spawn(async move {
-                let _ = handle(proxy, stream, peer).await;
-            });
+            tokio::select! {
+                Some(result) = clients.join_next(), if !clients.is_empty() => {
+                    if let Err(error) = result {
+                        adx_observability::warn!(%error, "egress client task failed");
+                    }
+                }
+                _ = sweep.tick() => {
+                    proxy.manager.expire_idle().await;
+                    adx_observability::debug!(event = "egress_connections", clients = clients.len(),
+                        idle_upstreams = MAX_IDLE_TOTAL - proxy.idle_budget.available_permits());
+                }
+                // Leave the queue in the bounded TCP backlog at capacity.
+                (stream, peer) = adx_transport::listener::accept_with_backoff(&listener, "egress"), if clients.len() < MAX_CLIENTS => {
+                    let proxy = proxy.clone();
+                    clients.spawn(async move {
+                        if let Err(error) = handle(proxy, stream, peer).await {
+                            adx_observability::warn!(%error, "egress exchange failed");
+                        }
+                    });
+                }
+            }
         }
     }
 }
@@ -152,8 +187,7 @@ async fn handle(proxy: Arc<EgressProxy>, stream: TcpStream, peer: SocketAddr) ->
 
 /// Serve multiple HTTP/1.1 requests on one managed client connection. Every
 /// request cycle repeats the source-mapping check, rule adjudication and
-/// destination checks; no authorization, header value or upstream connection
-/// is carried over from the previous request.
+/// destination checks before leasing a transport. Never reuse a decision.
 async fn handle_managed(
     proxy: &Arc<EgressProxy>,
     mut client_rd: OwnedReadHalf,
@@ -218,11 +252,12 @@ async fn handle_managed(
             method: parsed.method.clone(),
             path: parsed.path.clone(),
         };
-        let authorization = match proxy
-            .manager
-            .authorize(&mapping.environment_id, &request)
-            .await
-        {
+        let Some((pool, mut revoked, decision)) =
+            proxy.manager.binding(&mapping, peer.ip(), &request).await
+        else {
+            return deny_and_close(&mut client_rd, &mut client_wr, 451, "unmapped source").await;
+        };
+        let authorization = match decision {
             Decision::Allow(authorization) => authorization,
             Decision::Deny(_) => {
                 reject_request(
@@ -254,23 +289,21 @@ async fn handle_managed(
             .await?;
             return Ok(());
         }
-        let resolved = match proxy
-            .resolver
-            .resolve(&parsed.host, upstream_addr.port())
-            .await
-        {
-            Ok(addresses) => addresses,
-            Err(_) => {
-                reject_request(
-                    &mut client_rd,
-                    &mut client_wr,
-                    &mapping.environment_id,
-                    "host_unresolved",
-                    403,
-                    "egress denied",
-                )
-                .await?;
-                return Ok(());
+        let resolve =
+            proxy
+                .dns
+                .resolve(proxy.resolver.as_ref(), &parsed.host, upstream_addr.port());
+        let resolved = tokio::select! {
+            biased;
+            _ = revoked.changed() => return Ok(()),
+            result = timeout(Duration::from_secs(10), resolve) => match result {
+                Ok(Ok(addresses)) => addresses,
+                failure => {
+                    let reason = if failure.is_err() { "dns_timeout" } else { "host_unresolved" };
+                    reject_request(&mut client_rd, &mut client_wr, &mapping.environment_id,
+                        reason, 403, "egress denied").await?;
+                    return Ok(());
+                }
             }
         };
         if !resolved
@@ -322,49 +355,87 @@ async fn handle_managed(
         let head_request = parsed.method == "HEAD";
         let client_request_close = parsed.connection_close;
 
-        let upstream = match TcpStream::connect(upstream_addr).await {
-            Ok(upstream) => upstream,
-            Err(_) => {
-                reject_request(
+        let transfer = async {
+            let Ok(Ok(_slot)) = timeout(Duration::from_secs(2), pool.active.acquire()).await else {
+                return reject_request(
                     &mut client_rd,
                     &mut client_wr,
                     &mapping.environment_id,
-                    "",
-                    502,
-                    "upstream unreachable",
+                    "capacity",
+                    503,
+                    "egress busy",
                 )
-                .await?;
-                return Ok(());
-            }
-        };
-        match forward_exchange(
-            client_rd,
-            &mut client_wr,
-            upstream,
-            ExchangeInput {
-                outgoing_head,
-                body: parsed.body,
-                buffered: &mut buf,
-                head_request,
-                client_request_close,
-            },
-        )
-        .await
-        {
-            Ok((rd, keep_alive)) => {
-                client_rd = rd;
-                if !keep_alive {
-                    let _ = client_wr.shutdown().await;
-                    drain_reader(&mut client_rd).await;
-                    return Ok(());
+                .await
+                .map(|_| false);
+            };
+            let idle = pool.take(&parsed.host, upstream_addr);
+            adx_observability::debug!(event = "egress_upstream", reused = idle.is_some());
+            let mut upstream = if let Some(stream) = idle {
+                stream
+            } else {
+                match connect(upstream_addr).await {
+                    Ok(s) => s,
+                    Err(error) => {
+                        adx_observability::warn!(kind=?error.kind(), errno=?error.raw_os_error(), "egress connect failed");
+                        return reject_request(
+                            &mut client_rd,
+                            &mut client_wr,
+                            &mapping.environment_id,
+                            "",
+                            502,
+                            "upstream unreachable",
+                        )
+                        .await
+                        .map(|_| false);
+                    }
                 }
+            };
+            // Do not retry after handing bytes to a socket, even on a stale idle connection.
+            let outcome = forward_exchange(
+                &mut client_rd,
+                &mut client_wr,
+                &mut upstream,
+                ExchangeInput {
+                    outgoing_head,
+                    body: parsed.body,
+                    buffered: &mut buf,
+                    head_request,
+                    client_request_close,
+                },
+            )
+            .await?;
+            if outcome.reusable {
+                pool.put(parsed.host, upstream_addr, upstream, &proxy.idle_budget);
             }
-            Err(_) => {
-                let _ = client_wr.shutdown().await;
-                return Ok(());
-            }
+            Ok(outcome.keep_client)
+        };
+        let keep = tokio::select! {
+            biased;
+            _ = revoked.changed() => return Ok(()),
+            result = transfer => result?,
+        };
+        if !keep {
+            let _ = client_wr.shutdown().await;
+            drain_reader(&mut client_rd).await;
+            return Ok(());
         }
     }
+}
+
+async fn connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = timeout(Duration::from_secs(10), TcpStream::connect(addr)).await??;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+// A progress deadline, not a total exchange deadline. Long-lived SSE and
+// uploads may run indefinitely while bytes continue to flow.
+const IO_IDLE: Duration = Duration::from_secs(600);
+async fn progress<T>(io: impl std::future::Future<Output = std::io::Result<T>>) -> Result<T> {
+    timeout(IO_IDLE, io)
+        .await
+        .map_err(|_| Error::Unavailable("egress I/O idle timeout".into()))?
+        .map_err(io_error)
 }
 
 async fn reject_request<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -392,7 +463,7 @@ fn log_denied(environment_id: &str, reason: &'static str) {
 }
 
 async fn relay_internal(mut stream: TcpStream, upstream_addr: SocketAddr) -> Result<()> {
-    let mut upstream = TcpStream::connect(upstream_addr).await.map_err(io_error)?;
+    let mut upstream = connect(upstream_addr).await.map_err(io_error)?;
     tokio::io::copy_bidirectional(&mut stream, &mut upstream)
         .await
         .map_err(io_error)?;
@@ -571,55 +642,65 @@ struct ExchangeInput<'a> {
     client_request_close: bool,
 }
 
-/// Read exactly one body, leaving any pipelined request for fresh authorization.
+struct ExchangeOutcome {
+    keep_client: bool,
+    reusable: bool,
+}
+
+/// Read exactly one body, leaving pipelined bytes for fresh authorization.
 async fn forward_exchange(
-    mut client_rd: OwnedReadHalf,
+    client_rd: &mut OwnedReadHalf,
     client_wr: &mut OwnedWriteHalf,
-    upstream: TcpStream,
+    upstream: &mut TcpStream,
     input: ExchangeInput<'_>,
-) -> Result<(OwnedReadHalf, bool)> {
-    let (mut up_rd, mut up_wr) = upstream.into_split();
-    up_wr
-        .write_all(&input.outgoing_head)
-        .await
-        .map_err(io_error)?;
-    let keep_alive = {
+) -> Result<ExchangeOutcome> {
+    let (mut up_rd, mut up_wr) = upstream.split();
+    progress(up_wr.write_all(&input.outgoing_head)).await?;
+    let mut response_buf = Vec::with_capacity(2048);
+    let uploaded = Notify::new();
+    let response = relay_upstream_response(
+        &mut up_rd,
+        &mut response_buf,
+        client_wr,
+        input.head_request,
+        input.client_request_close,
+        &uploaded,
+    );
+    tokio::pin!(response);
+    {
         let upload = async {
             match input.body {
                 RequestBody::Length(length) => {
-                    copy_exact_bytes(&mut client_rd, input.buffered, &mut up_wr, length).await?;
+                    copy_exact_bytes(client_rd, input.buffered, &mut up_wr, length).await
                 }
                 RequestBody::Chunked => {
-                    relay_chunked(&mut client_rd, input.buffered, &mut up_wr, true).await?;
+                    relay_chunked(client_rd, input.buffered, &mut up_wr, true).await
                 }
             }
-            up_wr.shutdown().await.map_err(io_error)
         };
-        let mut response_buf = Vec::with_capacity(2048);
-        let response = relay_upstream_response(
-            &mut up_rd,
-            &mut response_buf,
-            client_wr,
-            input.head_request,
-            input.client_request_close,
-        );
-        tokio::pin!(upload, response);
-        // An early final response must not leave a detached upload reading
-        // the next request. Informational responses may arrive during upload.
+        tokio::pin!(upload);
         tokio::select! {
-            result = &mut upload => {
-                result?;
-                response.await?
-            }
+            biased;
+            result = &mut upload => { result?; uploaded.notify_one(); },
             result = &mut response => {
-                let keep_alive = result?;
-                tokio::time::timeout(BODY_UPLOAD_FINISH_GRACE, upload).await
+                let mut outcome = result?;
+                outcome.reusable = false;
+                timeout(BODY_UPLOAD_FINISH_GRACE, upload).await
                     .map_err(|_| Error::Unavailable("upstream completed before client request body".into()))??;
-                keep_alive
+                return Ok(outcome);
             }
         }
-    };
-    Ok((client_rd, keep_alive))
+    }
+    // A reset cancels a silent exchange. FIN alone can be a legal half-close;
+    // leave pipelined bytes untouched and keep serving that response.
+    let mut byte = [0u8; 1];
+    tokio::select! {
+        result = &mut response => result,
+        peek = client_rd.peek(&mut byte) => {
+            peek.map_err(io_error)?;
+            response.await
+        }
+    }
 }
 
 async fn read_head_into<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>) -> Result<HeadRead> {
@@ -658,6 +739,7 @@ enum ResponseFraming {
 }
 
 struct ParsedResponse {
+    persistent: bool,
     status: u16,
     reason: String,
     content_length: Option<u64>,
@@ -669,14 +751,16 @@ struct ParsedResponse {
 /// forwarded and skipped until the final response head; body framing is parsed
 /// so the client connection can be kept alive only when its boundary is known.
 async fn relay_upstream_response(
-    up_rd: &mut OwnedReadHalf,
+    up_rd: &mut tokio::net::tcp::ReadHalf<'_>,
     response_buf: &mut Vec<u8>,
     client_wr: &mut OwnedWriteHalf,
     head_request: bool,
     client_request_close: bool,
-) -> Result<bool> {
+    uploaded: &Notify,
+) -> Result<ExchangeOutcome> {
+    let mut complete_upload = false;
     loop {
-        read_response_head_into(up_rd, response_buf).await?;
+        read_response_head_into(up_rd, response_buf, uploaded, &mut complete_upload).await?;
         let head_end = find_head_end(response_buf)
             .map(|end| end + 4)
             .ok_or_else(|| Error::Invalid("no terminator in upstream response head".into()))?;
@@ -688,7 +772,7 @@ async fn relay_upstream_response(
         }
         if (100..200).contains(&parsed.status) {
             let interim = normalize_response_head(&response_buf[..head_end], &parsed, false, true)?;
-            client_wr.write_all(&interim).await.map_err(io_error)?;
+            progress(client_wr.write_all(&interim)).await?;
             client_wr.flush().await.map_err(io_error)?;
             response_buf.drain(..head_end);
             continue;
@@ -697,7 +781,7 @@ async fn relay_upstream_response(
         let close_client = client_request_close || matches!(framing, ResponseFraming::UntilClose);
         let normalized =
             normalize_response_head(&response_buf[..head_end], &parsed, close_client, false)?;
-        client_wr.write_all(&normalized).await.map_err(io_error)?;
+        progress(client_wr.write_all(&normalized)).await?;
         client_wr.flush().await.map_err(io_error)?;
         response_buf.drain(..head_end);
         match framing {
@@ -713,7 +797,14 @@ async fn relay_upstream_response(
             }
         }
         client_wr.flush().await.map_err(io_error)?;
-        return Ok(!close_client);
+        return Ok(ExchangeOutcome {
+            keep_client: !close_client,
+            // An early final response may leave request bytes unread at the server.
+            reusable: complete_upload
+                && parsed.persistent
+                && !matches!(framing, ResponseFraming::UntilClose)
+                && response_buf.is_empty(),
+        });
     }
 }
 
@@ -732,6 +823,8 @@ fn response_framing(parsed: &ParsedResponse, head_request: bool) -> ResponseFram
 async fn read_response_head_into<R: AsyncRead + Unpin>(
     rd: &mut R,
     buf: &mut Vec<u8>,
+    uploaded: &Notify,
+    complete_upload: &mut bool,
 ) -> Result<()> {
     loop {
         if let Some(end) = find_head_end(buf) {
@@ -748,7 +841,20 @@ async fn read_response_head_into<R: AsyncRead + Unpin>(
             ));
         }
         let mut tmp = [0u8; 2048];
-        let n = rd.read(&mut tmp).await.map_err(io_error)?;
+        // A server may legitimately wait for the whole upload. During that
+        // time the upload's own I/O deadlines apply, including for slow bodies.
+        let n = if *complete_upload {
+            progress(rd.read(&mut tmp)).await?
+        } else {
+            tokio::select! {
+                biased;
+                _ = uploaded.notified() => {
+                    *complete_upload = true;
+                    continue;
+                }
+                result = rd.read(&mut tmp) => result.map_err(io_error)?,
+            }
+        };
         if n == 0 {
             return Err(Error::Unavailable(
                 "upstream closed before the response head".into(),
@@ -925,6 +1031,8 @@ fn parse_response_head(head: &[u8]) -> Result<ParsedResponse> {
         ));
     }
     Ok(ParsedResponse {
+        persistent: version == "HTTP/1.1"
+            && !connection_tokens.iter().any(|token| token == "close"),
         status,
         reason,
         content_length,
@@ -979,16 +1087,16 @@ async fn relay_until_eof<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     wr: &mut W,
 ) -> Result<()> {
     if !buf.is_empty() {
-        wr.write_all(buf).await.map_err(io_error)?;
+        progress(wr.write_all(buf)).await?;
         buf.clear();
     }
     let mut tmp = [0u8; 8192];
     loop {
-        let n = rd.read(&mut tmp).await.map_err(io_error)?;
+        let n = progress(rd.read(&mut tmp)).await?;
         if n == 0 {
             return Ok(());
         }
-        wr.write_all(&tmp[..n]).await.map_err(io_error)?;
+        progress(wr.write_all(&tmp[..n])).await?;
     }
 }
 
@@ -1006,7 +1114,7 @@ async fn read_exact_bytes<R: AsyncRead + Unpin>(
             filled += take;
             continue;
         }
-        let n = rd.read(&mut out[filled..]).await.map_err(io_error)?;
+        let n = progress(rd.read(&mut out[filled..])).await?;
         if n == 0 {
             return Err(Error::Unavailable(
                 "upstream closed before response body completed".into(),
@@ -1029,20 +1137,20 @@ async fn copy_exact_bytes<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             if take == 0 {
                 break;
             }
-            wr.write_all(&buf[..take]).await.map_err(io_error)?;
+            progress(wr.write_all(&buf[..take])).await?;
             buf.drain(..take);
             remaining -= take as u64;
             continue;
         }
         let want = usize::try_from(remaining).map_or(8192, |limit| limit.min(8192));
         let mut tmp = [0u8; 8192];
-        let n = rd.read(&mut tmp[..want]).await.map_err(io_error)?;
+        let n = progress(rd.read(&mut tmp[..want])).await?;
         if n == 0 {
             return Err(Error::Unavailable(
                 "upstream closed before response body completed".into(),
             ));
         }
-        wr.write_all(&tmp[..n]).await.map_err(io_error)?;
+        progress(wr.write_all(&tmp[..n])).await?;
         remaining -= n as u64;
     }
     Ok(())
@@ -1066,7 +1174,7 @@ async fn read_crlf_line<R: AsyncRead + Unpin>(
             return Err(Error::Invalid("chunk framing line exceeds limit".into()));
         }
         let mut tmp = [0u8; 2048];
-        let n = rd.read(&mut tmp).await.map_err(io_error)?;
+        let n = progress(rd.read(&mut tmp)).await?;
         if n == 0 {
             return Err(Error::Unavailable(
                 "upstream closed during chunked response body".into(),
@@ -1106,13 +1214,13 @@ async fn relay_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             if read_crlf_line(rd, buf, 8192).await? != b"\r\n" {
                 return Err(Error::Invalid("request trailers are unsupported".into()));
             }
-            return wr.write_all(b"0\r\n\r\n").await.map_err(io_error);
+            return progress(wr.write_all(b"0\r\n\r\n")).await;
         }
-        wr.write_all(&line).await.map_err(io_error)?;
+        progress(wr.write_all(&line)).await?;
         if size == 0 {
             loop {
                 let trailer = read_crlf_line(rd, buf, 8192).await?;
-                wr.write_all(&trailer).await.map_err(io_error)?;
+                progress(wr.write_all(&trailer)).await?;
                 if trailer == b"\r\n" {
                     return Ok(());
                 }
@@ -1124,7 +1232,7 @@ async fn relay_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if crlf != *b"\r\n" {
             return Err(Error::Invalid("chunk data not terminated by CRLF".into()));
         }
-        wr.write_all(b"\r\n").await.map_err(io_error)?;
+        progress(wr.write_all(b"\r\n")).await?;
     }
 }
 
@@ -1378,8 +1486,7 @@ fn parse_request_head(buf: &[u8]) -> std::result::Result<ParsedRequest, Protocol
 ///   lines case-insensitively and is written once with the configured value;
 /// - omitted or empty configured headers leave request headers unchanged;
 /// - unconfigured ordinary headers are preserved;
-/// - `Connection: close` is forced for the per-request upstream connection,
-///   while the client connection stays reusable for its own next request.
+/// - connection persistence is negotiated independently on each leg.
 ///
 /// Any validation or UTF-8 failure returns `Err`, and the caller refuses the
 /// whole request without forwarding and without falling back to the client's
@@ -1429,7 +1536,6 @@ fn compose_forward_head(
     for (name, value) in headers {
         out.extend_from_slice(&header_line(name, value.as_bytes()));
     }
-    out.extend_from_slice(&header_line("Connection", b"close"));
     out.extend_from_slice(b"\r\n");
     Ok(out)
 }
@@ -1530,8 +1636,22 @@ mod tests {
             for response in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
-                stream.read_to_end(&mut request).await.unwrap();
+                // Frame the request without waiting for a TCP half-close.
+                read_head_into(&mut stream, &mut request).await.unwrap();
+                let parsed = parse_request_head(&request).unwrap();
+                loop {
+                    let body = &request[parsed.head_end..];
+                    let done = match parsed.body {
+                        RequestBody::Length(n) => body.len() as u64 >= n,
+                        RequestBody::Chunked => chunked_body_end(body).is_some(),
+                    };
+                    if done {
+                        break;
+                    }
+                    assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+                }
                 requests.push(String::from_utf8_lossy(&request).to_string());
+                let response = response.replacen("\r\n", "\r\nConnection: close\r\n", 1);
                 stream.write_all(response.as_bytes()).await.unwrap();
                 stream.shutdown().await.unwrap();
             }
@@ -1758,7 +1878,7 @@ mod tests {
         assert_eq!(request.matches("X-Report-Source:").count(), 1);
         assert!(request.contains("X-Report-Source: build-agent\r\n"));
         assert!(request.contains("X-Keep: yes\r\n"));
-        assert!(request.contains("Connection: close\r\n"));
+        assert!(!request.contains("Connection: close\r\n"));
         proxy_handle.abort();
     }
 
@@ -2485,5 +2605,224 @@ mod tests {
         let sources = SourceRegistry::new();
         let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let _ = test_proxy(&sources, &manager, addr, resolver());
+    }
+    async fn persistent_fixture() -> (
+        Arc<EgressManager>,
+        SourceRegistry,
+        TcpListener,
+        SocketAddr,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let manager = Arc::new(EgressManager::new());
+        let sources = SourceRegistry::new();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = server.local_addr().unwrap();
+        install(
+            &manager,
+            &sources,
+            config(vec![rule("example.test", upstream.port(), None, None, &[])]),
+        )
+        .await;
+        let (address, task) = proxy_for(&sources, &manager, upstream, resolver()).await;
+        (manager, sources, server, address, task)
+    }
+
+    #[tokio::test]
+    async fn lifecycle_reuses_only_framed_responses_across_requests() {
+        let (_manager, _sources, server, addr, task) = persistent_fixture().await;
+        let port = server.local_addr().unwrap().port();
+        let mut client = TestClient::connect(addr).await;
+        let request = format!("GET /ok HTTP/1.1\r\nHost: example.test:{port}\r\n\r\n");
+        client.write(request.as_bytes()).await;
+        let (mut peer, _) = server.accept().await.unwrap();
+        for i in 0..2 {
+            if i == 1 {
+                client.write(request.as_bytes()).await;
+            }
+            let mut head = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), read_head_into(&mut peer, &mut head))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(head.starts_with(b"GET /ok "), "lost the pooled upstream");
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            assert!(client.read_response().await.ends_with(b"ok"));
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_drop_cancels_silent_response() {
+        let (manager, sources, server, addr, task) = persistent_fixture().await;
+        let port = server.local_addr().unwrap().port();
+        let mut client = TestClient::connect(addr).await;
+        client
+            .write(format!("GET /events HTTP/1.1\r\nHost: example.test:{port}\r\n\r\n").as_bytes())
+            .await;
+        let (mut peer, _) = server.accept().await.unwrap();
+        read_head_into(&mut peer, &mut Vec::new()).await.unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\na")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        read_head_into(&mut client.stream, &mut response)
+            .await
+            .unwrap();
+        if response.ends_with(b"\r\n\r\n") {
+            client.stream.read_u8().await.unwrap();
+        }
+        manager.drop_entry("env-1", &sources).await;
+        client.expect_eof().await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_half_close_still_delivers_response_and_server_close_retires_socket() {
+        let (_manager, _sources, server, addr, task) = persistent_fixture().await;
+        let port = server.local_addr().unwrap().port();
+        let request = format!("GET /ok HTTP/1.1\r\nHost: example.test:{port}\r\n\r\n");
+        for response in [
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+            "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        ] {
+            let mut client = TestClient::connect(addr).await;
+            client.write(request.as_bytes()).await;
+            client.stream.shutdown().await.unwrap();
+            let (mut peer, _) = timeout(Duration::from_secs(2), server.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            read_head_into(&mut peer, &mut Vec::new()).await.unwrap();
+            peer.write_all(response.as_bytes()).await.unwrap();
+            assert!(client.read_response().await.ends_with(b"ok"));
+            let mut byte = [0];
+            assert_eq!(
+                timeout(Duration::from_secs(2), peer.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_saturated_binding_fails_without_connecting() {
+        let (manager, sources, server, addr, task) = persistent_fixture().await;
+        let port = server.local_addr().unwrap().port();
+        let ip = "127.0.0.1".parse().unwrap();
+        let request = EgressRequest {
+            host: "example.test".into(),
+            port,
+            method: "GET".into(),
+            path: "/".into(),
+        };
+        let (pool, _, _) = manager
+            .binding(&sources.resolve(ip).unwrap(), ip, &request)
+            .await
+            .unwrap();
+        let _all = pool
+            .active
+            .acquire_many(pool.active.available_permits() as u32)
+            .await
+            .unwrap();
+        let mut client = TestClient::connect(addr).await;
+        client
+            .write(format!("GET / HTTP/1.1\r\nHost: example.test:{port}\r\n\r\n").as_bytes())
+            .await;
+        let mut head = Vec::new();
+        timeout(
+            Duration::from_secs(5),
+            read_head_into(&mut client.stream, &mut head),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(head.starts_with(b"HTTP/1.1 503 "));
+        assert!(timeout(Duration::from_millis(20), server.accept())
+            .await
+            .is_err());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_idle_transport_cannot_bypass_a_dns_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Rotate(AtomicBool);
+
+        #[async_trait::async_trait]
+        impl HostResolver for Rotate {
+            async fn resolve(&self, _: &str, _: u16) -> Result<Vec<IpAddr>> {
+                let last = if self.0.swap(true, Ordering::Relaxed) {
+                    2
+                } else {
+                    1
+                };
+                Ok(vec![IpAddr::from([127, 0, 0, last])])
+            }
+        }
+
+        let manager = Arc::new(EgressManager::new());
+        let sources = SourceRegistry::new();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let port = address.port();
+        install(
+            &manager,
+            &sources,
+            config(vec![rule("example.test", port, None, None, &[])]),
+        )
+        .await;
+        let (addr, task) = proxy_for(
+            &sources,
+            &manager,
+            address,
+            Arc::new(Rotate(AtomicBool::new(false))),
+        )
+        .await;
+        let mut client = TestClient::connect(addr).await;
+        let request = format!("GET /ok HTTP/1.1\r\nHost: example.test:{port}\r\n\r\n");
+        client.write(request.as_bytes()).await;
+        let (mut peer, _) = server.accept().await.unwrap();
+        read_head_into(&mut peer, &mut Vec::new()).await.unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        assert!(client.read_response().await.ends_with(b"ok"));
+        client.write(request.as_bytes()).await;
+        assert!(client.read_response().await.starts_with(b"HTTP/1.1 403 "));
+        manager.drop_runtime("rt-1", &sources).await;
+        assert_eq!(
+            timeout(Duration::from_secs(2), peer.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_stalled_response_expires() {
+        let (_sender, mut reader) = tokio::io::duplex(1);
+        let start = tokio::time::Instant::now();
+        let uploaded = Notify::new();
+        let upload = async {
+            tokio::time::sleep(IO_IDLE + Duration::from_secs(1)).await;
+            uploaded.notify_one();
+        };
+        let mut buf = Vec::new();
+        let mut done = false;
+        let (_, response) = tokio::join!(
+            upload,
+            read_response_head_into(&mut reader, &mut buf, &uploaded, &mut done)
+        );
+        assert!(done);
+        let error = response.unwrap_err();
+        assert!(error.to_string().contains("idle timeout"));
+        assert!(start.elapsed() >= IO_IDLE * 2);
     }
 }

@@ -41,6 +41,15 @@ impl SourceRegistry {
         runtime_id: impl Into<String>,
         environment_id: impl Into<String>,
     ) {
+        self.replace_source(source_ip, runtime_id, environment_id);
+    }
+
+    pub(crate) fn replace_source(
+        &self,
+        source_ip: IpAddr,
+        runtime_id: impl Into<String>,
+        environment_id: impl Into<String>,
+    ) -> Option<SourceMapping> {
         let mapping = SourceMapping {
             runtime_id: runtime_id.into(),
             environment_id: environment_id.into(),
@@ -53,11 +62,13 @@ impl SourceRegistry {
         {
             index.by_ip.remove(&old_ip);
         }
-        if let Some(previous) = index.by_ip.insert(source_ip, mapping) {
+        let displaced = index.by_ip.insert(source_ip, mapping);
+        if let Some(previous) = &displaced {
             // IP reuse transfers ownership. Late teardown of the previous
             // environment must leave this address alone.
             index.by_environment.remove(&previous.environment_id);
         }
+        displaced
     }
 
     pub fn forget_environment(&self, environment_id: &str) {
