@@ -1502,6 +1502,31 @@ components:
         Worker filesystem symlinks and deployment-policy mounts are outside this
         lexical request check.
       required: [type, target]
+      examples:
+        - type: bind
+          target: /app/logs
+          options: [rw]
+          host_path: /mnt/workload-logs/demo/run-001
+          create_if_missing: true
+          create_options: {uid: 10001, gid: 10002, mode: "0750"}
+      allOf:
+        - if:
+            required: [create_if_missing]
+            properties: {create_if_missing: {const: true}}
+          then:
+            properties:
+              type: {const: bind}
+              host_path: {minLength: 2}
+              hostPath: {minLength: 2}
+              image_url: false
+              s3_config: false
+            oneOf:
+              - required: [host_path]
+              - required: [hostPath]
+        - if: {required: [create_options]}
+          then:
+            required: [create_if_missing]
+            properties: {create_if_missing: {const: true}}
       properties:
         type: {type: string, enum: [bind, erofs, tmpfs]}
         target: {type: string, pattern: "^/"}
@@ -1514,6 +1539,21 @@ components:
           type: string
           pattern: "^/"
           description: Accepted spelling of host_path with identical authorization.
+        create_if_missing:
+          type: boolean
+          default: false
+          description: >-
+            Create a missing Local bind directory. Missing parents require
+            a capable worker with a matching verified storage root.
+        create_options:
+          type: object
+          description: Ownership and permissions for a newly created leaf only.
+          additionalProperties: false
+          required: [uid, gid, mode]
+          properties:
+            uid: {type: integer, minimum: 0, maximum: 4294967294}
+            gid: {type: integer, minimum: 0, maximum: 4294967294}
+            mode: {type: string, pattern: '^0[0-7]{3}$'}
         image_url: {type: string}
         s3_config: {$ref: "#/components/schemas/S3Source"}
     DataPlanePolicy:

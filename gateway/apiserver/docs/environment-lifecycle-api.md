@@ -685,7 +685,7 @@ copy locally and letting runsc supply its automatic copy on NFS/FUSE. An
 unresolved autofs source fails the operation. The persisted spec is unchanged.
 
 `create_if_missing` is an optional boolean for Local directory binds. False
-or omitted requires an existing source. Invalid types or source combinations
+or omitted grants no creation permission. Invalid types or source combinations
 return InvalidArgument. The API Server checks path syntax, the denylist and
 `allowed_host_paths` before scheduling. The Environment spec retains the flag.
 Adxlet checks the selected runtime on each start and restore. With
@@ -693,10 +693,15 @@ Adxlet checks the selected runtime on each start and restore. With
 sandboxd without touching the source. A failed preparation fails the operation.
 A legacy backend keeps Adxlet's leaf-only initialization.
 
+If several targets bind the exact same source, one creation request suffices
+regardless of target order. With delegation the first creator supplies the
+new leaf's attributes. sandboxd prepares the source once, then handles each
+target's runsc options independently. With no creator a missing source fails.
+
 On an [enabled worker](../../../docs/deployment/standalone.md#hostpath),
-sandboxd verifies the exact backing mount. With the flag enabled it creates
-missing directories below that root, rejecting symlinks, nested mounts and
-non-directory components. It never creates the configured root. Outside
+sandboxd verifies the exact backing mount and rejects symlinks, nested mounts
+and non-directory components even when creation is disabled. With the flag
+enabled it creates missing directories below that root, never the root itself. Outside
 configured roots the parent must already exist. New parents and default leaves
 use 0755 subject to the creating process's umask and filesystem inheritance.
 Existing directories retain their data, ownership and permissions. Deletion

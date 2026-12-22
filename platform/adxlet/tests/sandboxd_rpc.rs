@@ -17,6 +17,7 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 struct Server {
+    runtime_snapshot: Option<Result<ListAvailableRuntimesResponse, Status>>,
     requests: Arc<Mutex<Vec<String>>>,
     starts: Arc<Mutex<Vec<StartRequest>>>,
     network_updates: Arc<Mutex<Vec<SetNetworkPolicyRequest>>>,
@@ -47,6 +48,7 @@ struct Server {
 impl Default for Server {
     fn default() -> Self {
         Self {
+            runtime_snapshot: None,
             requests: Arc::default(),
             starts: Arc::default(),
             network_updates: Arc::default(),
@@ -257,6 +259,9 @@ impl sandbox_service_server::SandboxService for Server {
             .is_ok()
         {
             return Err(Status::unavailable("environment service not ready"));
+        }
+        if let Some(response) = &self.runtime_snapshot {
+            return response.clone().map(Response::new);
         }
         let mut runtimes = vec![RuntimeInfo {
             runtime_class: "runsc".into(),
@@ -601,26 +606,203 @@ async fn host_path_creation_missing_runtime_cannot_trigger_local_fallback() {
     assert!(server.starts.lock().unwrap().is_empty());
 }
 
+async fn check_shared_host_path(delegate: bool) {
+    for consumer_first in [false, true] {
+        let server = Server {
+            host_path_creation: delegate,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("leaf");
+        let mut environment = spec();
+        let mut creator = local_directory(&path);
+        creator.create_options = None;
+        let mut consumer = creator.clone();
+        consumer.create_if_missing = false;
+        consumer.target = "/other".into();
+        consumer.options.push("disable_file_handle_sharing".into());
+        environment.execution.mounts = vec![creator, consumer];
+        if consumer_first {
+            environment.execution.mounts.reverse();
+        }
+        for (index, id) in ["create", "restore"].into_iter().enumerate() {
+            if index == 0 {
+                adapter.start(&environment, id, 1, &[]).await.unwrap();
+            } else {
+                server.release.add_permits(1);
+                adapter
+                    .restore(&environment, id, 2, &[], root.path())
+                    .await
+                    .unwrap();
+            }
+            adapter.remove(id).await.unwrap();
+            assert_eq!(path.exists(), !delegate);
+            if !delegate {
+                std::fs::remove_dir(&path).unwrap();
+            }
+            let starts = server.starts.lock().unwrap();
+            assert_eq!(starts.len(), index + 1);
+            let request = &starts[index];
+            assert_eq!(request.checkpoint_info.is_some(), index == 1);
+            for (sent, requested) in request.mounts[..2]
+                .iter()
+                .zip(&environment.execution.mounts)
+            {
+                assert_eq!(sent.target, requested.target);
+                assert_eq!(
+                    sent.source,
+                    Some(mount::Source::HostPath(path.display().to_string()))
+                );
+                assert_eq!(
+                    sent.create_if_missing,
+                    delegate && requested.create_if_missing
+                );
+                assert!(sent.create_options.is_none());
+                assert_eq!(
+                    sent.options
+                        .iter()
+                        .any(|o| o == "disable_file_handle_sharing"),
+                    sent.target == "/other"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
-async fn host_path_creation_legacy_worker_keeps_leaf_only_and_sends_no_intent() {
-    let server = Server::default();
+async fn host_path_creation_delegates_shared_source_in_either_order() {
+    check_shared_host_path(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn host_path_creation_legacy_shared_source_in_either_order() {
+    check_shared_host_path(false).await;
+}
+
+#[tokio::test]
+async fn host_path_creation_requires_an_exact_source_match() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
     let (adapter, _harness) = connect(server.clone()).await;
     let root = tempfile::tempdir().unwrap();
+    let mut consumer = local_directory(&root.path().join("leaf-other"));
+    consumer.create_if_missing = false;
+    consumer.create_options = None;
+    consumer.options.push("disable_file_handle_sharing".into());
     let mut environment = spec();
-    let mut mount = local_directory(&root.path().join("absent/leaf"));
-    mount.create_options = None;
-    environment.execution.mounts.push(mount);
-    assert!(adapter.start(&environment, "nested", 1, &[]).await.is_err());
-    assert!(!root.path().join("absent").exists());
-    assert!(server.starts.lock().unwrap().is_empty());
-    let leaf = root.path().join("leaf");
-    environment.execution.mounts[0].source =
-        adx_core::execution::StorageSource::Local(leaf.display().to_string()).into();
-    adapter.start(&environment, "leaf", 1, &[]).await.unwrap();
-    assert!(leaf.is_dir());
+    environment.execution.mounts.push(consumer);
+    let mut unrelated = local_directory(&root.path().join("leaf"));
+    unrelated.target = "/other".into();
+    for id in ["missing", "unrelated"] {
+        if id == "unrelated" {
+            environment.execution.mounts.push(unrelated.clone());
+        }
+        assert!(matches!(
+            adapter.start(&environment, id, 1, &[]).await,
+            Err(adx_core::Error::Unavailable(_))
+        ));
+        assert!(server.starts.lock().unwrap().is_empty());
+        assert!(!root.path().join("leaf-other").exists());
+        assert!(!root.path().join("leaf").exists());
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_rejection_never_falls_back_or_retries() {
+    let server = Server {
+        host_path_creation: true,
+        settled_error: Some(tonic::Code::FailedPrecondition),
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("leaf");
+    let mut environment = spec();
+    let mut creator = local_directory(&path);
+    creator.create_options = None;
+    environment.execution.mounts.push(creator);
+    server.release.add_permits(1);
+    let result = adapter.start(&environment, "rejected", 1, &[]).await;
+    assert!(matches!(
+        result,
+        Err(adx_core::Error::BackendFailure {
+            code: adx_core::BackendFailureCode::FailedPrecondition,
+            ..
+        })
+    ));
+    assert!(!path.exists());
     let starts = server.starts.lock().unwrap();
-    assert!(!starts[0].mounts[0].create_if_missing);
-    assert!(starts[0].mounts[0].create_options.is_none());
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].mounts[0].create_if_missing);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn host_path_creation_legacy_worker_keeps_leaf_only_and_sends_no_intent() {
+    use std::os::unix::fs::MetadataExt;
+
+    for runtime_snapshot in [
+        None,
+        Some(Ok(ListAvailableRuntimesResponse {
+            runtime_classes: vec!["runsc".into()],
+            ..Default::default()
+        })),
+        Some(Err(Status::unimplemented("legacy runtime discovery"))),
+    ] {
+        let server = Server {
+            runtime_snapshot,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let owner = root.path().metadata().unwrap();
+        let mut environment = spec();
+        environment
+            .execution
+            .mounts
+            .push(local_directory(&root.path().join("absent/leaf")));
+        assert!(adapter.start(&environment, "nested", 1, &[]).await.is_err());
+        assert!(!root.path().join("absent").exists());
+        assert!(server.starts.lock().unwrap().is_empty());
+
+        let leaf = root.path().join("leaf");
+        let mut mount = local_directory(&leaf);
+        let options = mount.create_options.as_mut().unwrap();
+        options.uid = owner.uid();
+        options.gid = owner.gid();
+        environment.execution.mounts[0] = mount;
+        adapter.start(&environment, "leaf", 1, &[]).await.unwrap();
+        adapter.remove("leaf").await.unwrap();
+        let before = leaf.metadata().unwrap();
+        assert!(before.is_dir());
+        assert_eq!(
+            (before.uid(), before.gid(), before.mode() & 0o777),
+            (owner.uid(), owner.gid(), 0o750)
+        );
+
+        environment.execution.mounts[0]
+            .create_options
+            .as_mut()
+            .unwrap()
+            .mode = "0700".into();
+        server.release.add_permits(1);
+        adapter.start(&environment, "retry", 2, &[]).await.unwrap();
+        let after = leaf.metadata().unwrap();
+        assert_eq!(
+            (after.ino(), after.uid(), after.gid(), after.mode()),
+            (before.ino(), before.uid(), before.gid(), before.mode())
+        );
+        let starts = server.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        for request in starts.iter() {
+            assert!(!request.mounts[0].create_if_missing);
+            assert!(request.mounts[0].create_options.is_none());
+        }
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Node-local handling of explicitly requested runsc file-handle semantics.
 use super::{proto, unavailable};
 use adx_core::{Error, Result};
+use std::collections::HashSet;
 
 const HANDLE_OPTION: &str = "disable_file_handle_sharing";
 
@@ -28,14 +29,23 @@ pub(super) async fn normalize(request: &mut proto::StartRequest) -> Result<()> {
 }
 
 fn marked(mount: &proto::Mount) -> bool {
-    // A delegated source may not exist yet. sandboxd observes the verified directory.
-    !mount.create_if_missing && mount.options.iter().any(|option| option == HANDLE_OPTION)
+    mount.options.iter().any(|option| option == HANDLE_OPTION)
 }
 
 fn normalize_mounts(
     mounts: &mut [proto::Mount],
     mut observe: impl FnMut(&str) -> Result<Filesystem>,
 ) -> Result<()> {
+    // A bind may share a not-yet-created source with a different target.
+    // Let sandboxd observe the verified directory for all exact matches.
+    let delegated: HashSet<_> = mounts
+        .iter()
+        .filter(|mount| mount.create_if_missing && mount.r#type == "bind")
+        .filter_map(|mount| match &mount.source {
+            Some(proto::mount::Source::HostPath(path)) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
     for mount in mounts.iter_mut().filter(|mount| marked(mount)) {
         let source = match (&*mount.r#type, &mount.source) {
             ("bind", Some(proto::mount::Source::HostPath(path))) => path,
@@ -45,6 +55,9 @@ fn normalize_mounts(
                 )))
             }
         };
+        if delegated.contains(source) {
+            continue;
+        }
         let filesystem = observe(source)?;
         if matches!(filesystem, Filesystem::Autofs) {
             return Err(Error::Unavailable(format!(
