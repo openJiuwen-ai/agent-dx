@@ -1003,7 +1003,6 @@ class TunnelClient:
 
         def handle_http_req(client, frame: dict):
             rid = frame.get("id", "")
-            cleanup_completed()
             if rid and rid in response_credits:
                 return asyncio.ensure_future(send_frame(response_credits[rid]["begin_frame"]))
             if rid and rid in completed:
@@ -1031,6 +1030,11 @@ class TunnelClient:
                 uuid.UUID(rid)
             except ValueError as exc:
                 raise ProtocolError("streaming request id must be a UUID string") from exc
+            # An upload stays registered while its response waits for credits.
+            # Replay the response headers if the peer missed them before disconnect.
+            if rid in response_credits:
+                await send_frame(response_credits[rid]["begin_frame"])
+                return None
             if rid in stream_requests:
                 request_state = stream_requests[rid]
                 await send_frame(
@@ -1045,9 +1049,6 @@ class TunnelClient:
                     }
                 )
                 return request_state["task"]
-            if rid in response_credits:
-                await send_frame(response_credits[rid]["begin_frame"])
-                return None
             content_length = frame.get("content_length")
             if content_length is not None:
                 if not isinstance(content_length, int) or content_length < 0:

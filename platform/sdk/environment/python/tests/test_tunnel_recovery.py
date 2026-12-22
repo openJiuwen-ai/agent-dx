@@ -267,6 +267,32 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                 self.assertEqual(transport.body, bytes(range(16)))
                 self.assertEqual(transport.calls, 1)
 
+    async def test_replayed_upload_resends_lost_response_begin(self):
+        await self._restart_peer(close_http=True)
+        transport = GatedUpload()
+        transport.release.set()
+        self._http_client = httpx.AsyncClient(transport=transport)
+        self.task = asyncio.create_task(self._proxy_loop(self.peer))
+        rid = str(uuid.uuid4())
+        begin = {"type": "http_req_begin", "id": rid, "method": "POST", "path": "/upload", "content_length": 1}
+        self.peer.feed(begin)
+        self.assertEqual((await asyncio.wait_for(self.peer.outgoing.get(), 1))["type"], "window")
+        self.peer.feed(BinaryEnvelope(
+            request_id=rid, kind=BinaryKind.HTTP_REQUEST_DATA, payload=b"x", offset=0, end_of_body=True,
+        ).encode())
+        # Drop the initial response headers before granting response credits.
+        self.assertEqual((await asyncio.wait_for(self.peer.outgoing.get(), 1))["type"], "window")
+        first = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+        self.assertEqual(first["type"], "http_resp_begin")
+        await self._restart_peer()
+        self.task = asyncio.create_task(self._proxy_loop(self.peer))
+        self.peer.feed(begin)
+        replay, data = await self._drain_stream_response(rid)
+        self.assertEqual(replay, first)
+        self.assertEqual(data.payload, b"ok")
+        self.assertEqual(transport.body, b"x")
+        self.assertEqual(transport.calls, 1)
+
     async def test_failed_stream_releases_response_state(self):
         await self.peer.close()
         await asyncio.wait_for(self.task, 1)
