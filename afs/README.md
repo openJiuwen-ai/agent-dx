@@ -103,7 +103,7 @@ HIXL 为 OwnerFs 提供可选的远端缓冲读。不可变数据可单独启用
 Auto 写的 `[hixl].ownerfs_min_write_bytes` 按本次请求的正文长度判断，在申请或复用写槽前选通道。
 默认 `524288` 字节（512 KiB），有效范围 `0..=1048576`；达到阈值才尝试 HIXL，低于阈值沿用普通 RDMA/gRPC 策略。
 `0` 对所有非空缓冲写尝试 HIXL；显式 `data_mode = "hixl"` 不受此写阈值限制。
-写端推送至 Home 槽位后提交原文件句柄，Home 返回实际写入长度。
+启用并协商成功后，显式 HIXL 支持远端创建普通文件：创建走 gRPC 控制面，缓冲读写走 HIXL。写端推送至 Home 槽位后提交原文件句柄，Home 返回实际写入长度。
 OwnerFs 的 HIXL 传输在设备工作线程调用 `TransferSync`，每批 READ 或 WRITE 提交一次。RoCE 直传注册 Host 缓冲区，启用 `buffer_pool` 时使用中转池；应用写仍以 Home 返回的实际写入长度为准。
 DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 `[hixl].transport` 选择 `"roce"`（默认）、`"hccs"` 或 `"ub-ctp"`；`buffer_pool` 默认 `false`。RoCE 可直传或启用中转池；同一 super-pod 内受支持的 A3 设备可使用 HCCS Buffer Pool 中转或 HCCS FabricMem 直传。A5 使用 UB CTP 直传时，所有设备须位于同一超节点，两端均须显式设置 `data_mode = "hixl"`，并关闭中转池和 FabricMem。两端的链路、内存模式、池开关和启用时的池参数须一致；切换前排空并停止双方 Node，更新配置后再重启。RoCE 启用中转池时，两个 Node 进程都要显式设置 `HCCL_INTRA_ROCE_ENABLE=1`、`HCCL_INTRA_PCIE_ENABLE=0` 和 `HCCL_INTER_HCCS_DISABLE=TRUE`。

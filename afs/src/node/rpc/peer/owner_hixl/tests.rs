@@ -21,8 +21,9 @@ use crate::node::rpc::peer::{
 use crate::node::vfs::ownerfs::remote::RemoteFiles;
 use crate::node::vfs::ownerfs::root::{RootId, RootRight};
 use afs_protocol::node_data::{
-    OwnerFileAttr, OwnerFileKind, OwnerOpenReply, OwnerOpenRequest, OwnerReadReply,
-    OwnerReadRequest, OwnerWriteReply, OwnerWriteRequest, owner_files_server::OwnerFilesServer,
+    OwnerCreateReply, OwnerCreateRequest, OwnerFileAttr, OwnerFileKind, OwnerOpenReply,
+    OwnerOpenRequest, OwnerReadReply, OwnerReadRequest, OwnerWriteReply, OwnerWriteRequest,
+    owner_files_server::OwnerFilesServer,
 };
 use afs_transport::hixl::{
     EngineInfo, HixlError, HixlErrorKind, HixlPhase, HixlReadOutcome, HixlReadTiming,
@@ -243,6 +244,35 @@ impl OwnerFilesHandler for FileHandler {
             afs_error::CLIENT_DEADLINE_EXCEEDED,
             "copy still running on Home",
         ))
+    }
+
+    fn create(
+        &self,
+        peer: &str,
+        request: OwnerCreateRequest,
+    ) -> afs_error::Result<OwnerCreateReply> {
+        assert_eq!(request.path, b".git/index.lock");
+        let exclusive = (libc::O_CREAT | libc::O_EXCL) as u32;
+        assert_eq!(request.flags & exclusive, exclusive);
+        assert_eq!(request.expected_parent.unwrap().opaque, b"parent");
+        assert_eq!(request.access, Some(root_access(&grant())));
+        assert_eq!(request.mode, 0o600);
+        assert!(request.caller.is_some());
+        // Reuse the fixture's handle allocator and file attributes.
+        let opened = self.open(
+            peer,
+            OwnerOpenRequest {
+                path: request.path,
+                flags: request.flags,
+                disable_prefetch: true,
+                ..Default::default()
+            },
+        )?;
+        Ok(OwnerCreateReply {
+            handle: opened.handle,
+            attr: opened.attr,
+            owner_session_id: opened.owner_session_id,
+        })
     }
 
     fn open(&self, peer: &str, request: OwnerOpenRequest) -> afs_error::Result<OwnerOpenReply> {
