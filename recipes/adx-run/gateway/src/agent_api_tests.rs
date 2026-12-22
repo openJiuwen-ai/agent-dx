@@ -158,6 +158,7 @@ async fn fixture() -> (Arc<Ingress>, Arc<dyn Environment>) {
     let (gateway, backend, _) = fixture_with_routes().await;
     (gateway, backend)
 }
+
 async fn fixture_with_routes() -> (Arc<Ingress>, Arc<dyn Environment>, Arc<RouteStore>) {
     fixture_with_backend(Arc::new(Backend::default())).await
 }
@@ -434,6 +435,66 @@ async fn managed_binding_management_and_protocol_forwarding() {
     assert_eq!(response.status(), StatusCode::OK);
     let published = json(response).await;
     assert_eq!(published["template"]["version"], "1");
+    for (uri, credential, field, total) in [
+        ("/api/agent/v2/templates?name=de", "tenant", "templates", 1),
+        ("/api/agent/v2/templates?name=", "tenant", "templates", 1),
+        (
+            "/api/agent/v2/templates/demo/versions?version=",
+            "tenant",
+            "versions",
+            1,
+        ),
+        ("/api/agent/v2/templates?name=de", "other", "templates", 0),
+        (
+            "/api/agent/v2/templates/demo/versions?version=1",
+            "tenant",
+            "versions",
+            1,
+        ),
+        (
+            "/api/agent/v2/templates/demo/aliases",
+            "tenant",
+            "aliases",
+            0,
+        ),
+        ("/api/agent/v2/bindings", "tenant", "bindings", 0),
+    ] {
+        let response = sender
+            .send_request(request(
+                "GET",
+                uri,
+                credential,
+                "catalog",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let page = json(response).await;
+        assert_eq!(page["total"], total);
+        assert_eq!(page[field].as_array().unwrap().len(), total as usize);
+    }
+    for uri in [
+        "/api/agent/v2/templates?tenant=other",
+        "/api/agent/v2/templates?page_size=0",
+        "/api/agent/v2/templates?name=&name=de",
+        "/api/agent/v2/templates?page_size=1&page_size=2",
+        "/api/agent/v2/templates/demo/versions?version=01",
+        "/api/agent/v2/bindings?ref_kind=invalid",
+    ] {
+        let response = sender
+            .send_request(request(
+                "GET",
+                uri,
+                "tenant",
+                "invalid-catalog",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        json(response).await;
+    }
     let path = "/api/agent/v2/templates/demo/versions/1/bindings/env";
     let mut traffic = Request::builder()
         .uri("/agent/http/path?target=urn:adx:template:demo:1&port=8080")
@@ -577,10 +638,34 @@ async fn managed_binding_management_and_protocol_forwarding() {
     prepare_agent_data(&ext, &gateway, &mut pending, IngressSecurity::Tls)
         .await
         .unwrap();
+    for (query, expected) in [
+        ("expected_generation=stale", StatusCode::CONFLICT),
+        ("expected_generation=", StatusCode::BAD_REQUEST),
+        (
+            "expected_generation=a&expected_generation=b",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = sender
+            .send_request(request(
+                "DELETE",
+                &format!("{path}?{query}"),
+                "tenant",
+                "guarded-delete",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        json(response).await;
+    }
     let response = sender
         .send_request(request(
             "DELETE",
-            path,
+            &format!(
+                "{path}?expected_generation={}",
+                binding["generation"].as_str().unwrap()
+            ),
             "tenant",
             "delete",
             serde_json::json!({}),

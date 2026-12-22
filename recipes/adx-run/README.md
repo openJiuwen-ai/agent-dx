@@ -35,6 +35,7 @@
 
 | 要了解的内容 | 文档 |
 | --- | --- |
+| 管理台登录、模板与别名配置、Binding 和环境状态查询 | [Agent 管理台](console/README.md) |
 | 认证、模板和绑定管理、HTTP、WebSocket 与 SSH 接入 | [接口与配置参考](reference.md) |
 | 镜像入口、Golden Snapshot、挂载、受管卷和自动暂停 | [模板与运行环境配置](reference.md#镜像启动与-environment-配置) |
 | Helm 安装、多租户与 TLS | [部署说明](deploy/README.md#helm-部署)、[多租户部署](deploy/README.md#多租户部署)、[TLS 部署](deploy/README.md#tls-部署) |
