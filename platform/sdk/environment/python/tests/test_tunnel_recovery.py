@@ -91,6 +91,19 @@ class ChunkedStream(httpx.AsyncByteStream):
             yield chunk
 
 
+class MultiChunkStream(httpx.AsyncByteStream):
+    def __init__(self, chunk_total, closed_event):
+        self.chunk_total = chunk_total
+        self.closed_event = closed_event
+
+    async def __aiter__(self):
+        for idx in range(self.chunk_total):
+            yield f"chunk-{idx:02d}\n".encode()
+
+    async def aclose(self):
+        self.closed_event.set()
+
+
 class StreamingUploadTransport(httpx.AsyncBaseTransport):
     def __init__(self):
         self.received = bytearray()
@@ -278,10 +291,41 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                     break
             self.assertNotIn(request_id, self._resume_state["response_credits"])
 
-    async def test_heartbeat_shares_single_ping_timeout_budget_for_send_and_pong(self):
-        """Ping send and Pong wait must share one ping_timeout budget when no Pong arrives."""
+    async def _restart_peer(
+        self,
+        *,
+        peer=None,
+        hello=None,
+        max_inflight=16,
+        stream_window_frames=16,
+        close_http=False,
+    ):
         await self.peer.close()
         await asyncio.wait_for(self.task, 1)
+        if close_http:
+            await self._close_shared_http_client()
+        self.peer = peer or Peer()
+        self._ws = self.peer
+        self._resume_state["ws_ready"].set()
+        self.peer.feed(hello or hello_frame(max_inflight=max_inflight, stream_window_frames=stream_window_frames))
+
+    def _feed_get(self, rid, path):
+        self.peer.feed({"type": "http_req", "id": rid, "method": "GET", "path": path, "headers": [], "body": ""})
+
+    async def _drain_stream_response(self, rid, *, window_credits=4, ack_offset=0):
+        begin = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+        self.assertEqual((begin["type"], begin["id"]), ("http_resp_begin", rid))
+        self.peer.feed({"type": "window", "id": rid, "credits": window_credits, "ack_offset": ack_offset})
+        data = await self.next_data()
+        end = await asyncio.wait_for(self.peer.outgoing.get(), 1)
+        self.assertEqual(end, {"type": "http_resp_end", "id": rid})
+        self.peer.feed(
+            {"type": "window", "id": rid, "credits": 0, "ack_offset": ack_offset + len(data.payload), "complete": True}
+        )
+        return begin, data
+
+    async def test_heartbeat_shares_single_ping_timeout_budget_for_send_and_pong(self):
+        """Ping send and Pong wait must share one ping_timeout budget when no Pong arrives."""
 
         class SlowPingPeer(Peer):
             def __init__(self):
@@ -297,12 +341,9 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                     return
                 await self.outgoing.put(frame)
 
-        self.peer = SlowPingPeer()
-        self._ws = self.peer
         self._ping_interval = 0.02
         self._ping_timeout = 0.1
-        self.peer.feed(hello_frame(max_inflight=16))
-        self._resume_state["ws_ready"].set()
+        await self._restart_peer(peer=SlowPingPeer())
         self.task = asyncio.create_task(self._proxy_loop(self.peer))
 
         with self.assertRaises(asyncio.TimeoutError):
@@ -320,30 +361,9 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
 
         first_closed = asyncio.Event()
 
-        class MultiChunkStream(httpx.AsyncByteStream):
-            def __init__(self, chunk_total, closed_event):
-                self.chunk_total = chunk_total
-                self.closed_event = closed_event
-
-            async def __aiter__(self):
-                for idx in range(self.chunk_total):
-                    yield f"chunk-{idx:02d}\n".encode()
-
-            async def aclose(self):
-                self.closed_event.set()
-
         def handle_request(request):
-            if request.url.path == "/first-stream":
-                return httpx.Response(
-                    200,
-                    headers={"Content-Type": "text/event-stream"},
-                    stream=MultiChunkStream(20, first_closed),
-                )
-            return httpx.Response(
-                200,
-                headers={"Content-Type": "text/event-stream"},
-                stream=ChunkedStream([b"fresh-ok"]),
-            )
+            stream = MultiChunkStream(20, first_closed) if request.url.path == "/first-stream" else ChunkedStream([b"fresh-ok"])
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
 
         TunnelClient.__init__(self, "127.0.0.1:1", max_inflight=1, ping_interval=1000.0, ping_timeout=0.1)
         self._http_client = httpx.AsyncClient(
@@ -356,65 +376,34 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
         self.task = asyncio.create_task(self._proxy_loop(self.peer))
 
         first_rid = str(uuid.uuid4())
-        self.peer.feed(
-            {
-                "type": "http_req",
-                "id": first_rid,
-                "method": "GET",
-                "path": "/first-stream",
-                "headers": [],
-                "body": "",
-            }
-        )
+        self._feed_get(first_rid, "/first-stream")
         first_begin = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-        self.assertEqual(first_begin["type"], "http_resp_begin")
-        self.assertEqual(first_begin["id"], first_rid)
+        self.assertEqual((first_begin["type"], first_begin["id"]), ("http_resp_begin", first_rid))
 
-        # Grant initial 16 credits and drain all 16 chunks so chunk 17 blocks waiting for credits.
+        # Exhaust all 16 initial credits so chunk 17 blocks waiting for credits, then disconnect.
         self.peer.feed({"type": "window", "id": first_rid, "credits": 16, "ack_offset": 0})
         for _ in range(16):
-            envelope = await self.next_data()
-            self.assertEqual(envelope.request_id, first_rid)
+            self.assertEqual((await self.next_data()).request_id, first_rid)
         await asyncio.sleep(0.02)
-
-        # Disconnect WS while more chunks are still pending upstream.
         await self.peer.close()
         await asyncio.wait_for(self.task, 1)
         self.assertIn(first_rid, self._resume_state["response_credits"])
         self.assertEqual(len(self._resume_state["http_tasks"]), 1)
 
-        # Reconnect same session: Execd replays Frame::Error for the cancelled stream
-        # immediately before the very first new request arrives under max_inflight=1.
+        # Reconnect: Execd emits Frame::Error ahead of the first new request under max_inflight=1.
         self.peer = Peer()
         self._ws = self.peer
         self._resume_state["ws_ready"].set()
         self.peer.feed(hello_frame(max_inflight=1, stream_window_frames=16))
         self.peer.feed({"type": "error", "id": first_rid, "message": "downstream response closed"})
         second_rid = str(uuid.uuid4())
-        self.peer.feed(
-            {
-                "type": "http_req",
-                "id": second_rid,
-                "method": "GET",
-                "path": "/next",
-                "headers": [],
-                "body": "",
-            }
-        )
+        self._feed_get(second_rid, "/next")
         self.task = asyncio.create_task(self._proxy_loop(self.peer))
 
         await asyncio.wait_for(first_closed.wait(), 1)
-        second_begin = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-        self.assertEqual(second_begin["type"], "http_resp_begin", f"expected http_resp_begin, got {second_begin}")
-        self.assertEqual(second_begin["id"], second_rid)
+        second_begin, second_data = await self._drain_stream_response(second_rid)
         self.assertEqual(second_begin["status"], 200)
-
-        self.peer.feed({"type": "window", "id": second_rid, "credits": 4, "ack_offset": 0})
-        second_data = await self.next_data()
         self.assertEqual((second_data.request_id, second_data.payload), (second_rid, b"fresh-ok"))
-        second_end = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-        self.assertEqual(second_end, {"type": "http_resp_end", "id": second_rid})
-        self.peer.feed({"type": "window", "id": second_rid, "credits": 0, "ack_offset": 8, "complete": True})
         await asyncio.sleep(0)
         self.assertNotIn(first_rid, self._resume_state["response_credits"])
         self.assertNotIn(first_rid, self._resume_state["inflight"])
@@ -422,22 +411,14 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
 
     async def test_slow_continuous_upload_beyond_360s_succeeds(self):
         """Continuous 1 KiB/s uploads lasting >360s must not hit an artificial deadline."""
-        await self.peer.close()
-        await asyncio.wait_for(self.task, 1)
-        await self._close_shared_http_client()
-
         clock = FakeClock(start=1000.0)
         fake_time = SimpleNamespace(monotonic=clock.monotonic, time=clock.wall)
         transport = StreamingUploadTransport()
-        self._http_client = httpx.AsyncClient(transport=transport)
         self._ping_interval = 1000.0
-        self.peer = Peer()
-        self._ws = self.peer
-        self._resume_state["ws_ready"].set()
-        self.peer.feed(hello_frame(max_inflight=16, stream_window_frames=4))
+        await self._restart_peer(max_inflight=16, stream_window_frames=4, close_http=True)
+        self._http_client = httpx.AsyncClient(transport=transport)
 
-        chunk_count = 400
-        chunk_bytes = 1024
+        chunk_count, chunk_bytes = 400, 1024
         with mock.patch.object(tunnel_client, "time", fake_time):
             self.task = asyncio.create_task(self._proxy_loop(self.peer))
             request_id = str(uuid.uuid4())
@@ -463,12 +444,11 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                     if frame.get("type") == "window":
                         window_credits += frame["credits"]
                 clock.advance(1.0)
-                payload = bytes([index % 251]) * chunk_bytes
                 self.peer.feed(
                     BinaryEnvelope(
                         request_id=request_id,
                         kind=BinaryKind.HTTP_REQUEST_DATA,
-                        payload=payload,
+                        payload=bytes([index % 251]) * chunk_bytes,
                         offset=index * chunk_bytes,
                         end_of_body=(index == chunk_count - 1),
                     ).encode()
@@ -497,10 +477,6 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
 
     async def test_ended_response_survives_301s_disconnect_and_interleaved_request(self):
         """Ended responses with unacked tail chunks must survive a 301s gap and interleaved traffic."""
-        await self.peer.close()
-        await asyncio.wait_for(self.task, 1)
-        await self._close_shared_http_client()
-
         clock = FakeClock(start=1000.0)
         fake_time = SimpleNamespace(monotonic=clock.monotonic, time=clock.wall)
         release_tail = asyncio.Event()
@@ -512,32 +488,18 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                 yield b"tail!"
 
         def handle_request(request):
-            if request.url.path == "/first":
-                return httpx.Response(200, stream=TwoChunkStream())
-            return httpx.Response(200, stream=ChunkedStream([b"other"]))
+            stream = TwoChunkStream() if request.url.path == "/first" else ChunkedStream([b"other"])
+            return httpx.Response(200, stream=stream)
 
-        self._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
         self._ping_interval = 1000.0
-        self.peer = Peer()
-        self._ws = self.peer
-        self._resume_state["ws_ready"].set()
-        self.peer.feed(hello_frame(max_inflight=1))
+        await self._restart_peer(max_inflight=1, close_http=True)
+        self._http_client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
 
         with mock.patch.object(tunnel_client, "time", fake_time):
             self.task = asyncio.create_task(self._proxy_loop(self.peer))
             rid1 = str(uuid.uuid4())
-            self.peer.feed(
-                {
-                    "type": "http_req",
-                    "id": rid1,
-                    "method": "GET",
-                    "path": "/first",
-                    "headers": [],
-                    "body": "",
-                }
-            )
-            begin1 = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-            self.assertEqual(begin1["type"], "http_resp_begin")
+            self._feed_get(rid1, "/first")
+            self.assertEqual((await asyncio.wait_for(self.peer.outgoing.get(), 1))["type"], "http_resp_begin")
             self.peer.feed({"type": "window", "id": rid1, "credits": 2, "ack_offset": 0})
             head_frame = await self.next_data()
             self.assertEqual((head_frame.offset, head_frame.payload), (0, b"head-"))
@@ -548,90 +510,39 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
             release_tail.set()
             tail_sent = await self.next_data()
             self.assertEqual((tail_sent.offset, tail_sent.payload), (5, b"tail!"))
-            end_sent = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-            self.assertEqual(end_sent, {"type": "http_resp_end", "id": rid1})
-            await self.peer.close()
-            await asyncio.wait_for(self.task, 1)
-
+            self.assertEqual(await asyncio.wait_for(self.peer.outgoing.get(), 1), {"type": "http_resp_end", "id": rid1})
+            clock.advance(301.0)
+            await self._restart_peer(max_inflight=1)
             state1 = self._resume_state["response_credits"][rid1]
             self.assertTrue(state1["ended"])
             self.assertEqual(state1["unacked"], [(5, b"tail!")])
 
-            # Advance past 300s and reconnect; serve an interleaved request first.
-            clock.advance(301.0)
-            self.peer = Peer()
-            self._ws = self.peer
-            self._resume_state["ws_ready"].set()
-            self.peer.feed(hello_frame(max_inflight=1))
+            # Serve an interleaved request first, then replay rid1's unacked tail.
             self.task = asyncio.create_task(self._proxy_loop(self.peer))
-
             rid2 = str(uuid.uuid4())
             self.peer.feed(
-                {
-                    "type": "http_req_begin",
-                    "id": rid2,
-                    "method": "GET",
-                    "path": "/other",
-                    "headers": [],
-                    "content_length": 0,
-                }
+                {"type": "http_req_begin", "id": rid2, "method": "GET", "path": "/other", "headers": [], "content_length": 0}
             )
-            win2 = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-            self.assertEqual(win2["type"], "window")
+            self.assertEqual((await asyncio.wait_for(self.peer.outgoing.get(), 1))["type"], "window")
             self.peer.feed({"type": "http_req_end", "id": rid2})
-            begin2 = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-            self.assertEqual(begin2["type"], "http_resp_begin")
-            self.peer.feed({"type": "window", "id": rid2, "credits": 4, "ack_offset": 0})
-            other_data = await self.next_data()
+            _, other_data = await self._drain_stream_response(rid2)
             self.assertEqual(other_data.payload, b"other")
-            end2 = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-            self.assertEqual(end2, {"type": "http_resp_end", "id": rid2})
-            self.peer.feed(
-                {"type": "window", "id": rid2, "credits": 0, "ack_offset": 5, "complete": True}
-            )
 
-            # Original stream's unacked tail chunk and HttpRespEnd must still replay cleanly.
             self.assertIn(rid1, self._resume_state["response_credits"])
-            self.peer.feed(
-                {
-                    "type": "http_req",
-                    "id": rid1,
-                    "method": "GET",
-                    "path": "/first",
-                    "headers": [],
-                    "body": "",
-                }
-            )
-            replayed_begin = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-            self.assertEqual(replayed_begin["type"], "http_resp_begin")
-            self.assertEqual(replayed_begin["id"], rid1)
-            self.peer.feed({"type": "window", "id": rid1, "credits": 4, "ack_offset": 5})
-            replayed_tail = await self.next_data()
-            self.assertEqual(
-                (replayed_tail.request_id, replayed_tail.offset, replayed_tail.payload),
-                (rid1, 5, b"tail!"),
-            )
-            replayed_end = await asyncio.wait_for(self.peer.outgoing.get(), 1)
-            self.assertEqual(replayed_end, {"type": "http_resp_end", "id": rid1})
-            self.peer.feed(
-                {"type": "window", "id": rid1, "credits": 0, "ack_offset": 10, "complete": True}
-            )
+            self._feed_get(rid1, "/first")
+            _, replayed_tail = await self._drain_stream_response(rid1, ack_offset=5)
+            self.assertEqual((replayed_tail.request_id, replayed_tail.offset, replayed_tail.payload), (rid1, 5, b"tail!"))
             await asyncio.sleep(0)
             self.assertNotIn(rid1, self._resume_state["response_credits"])
 
     async def test_active_http_ids_tracks_retained_inflight_and_excludes_completed(self):
         """Hello active_http_ids includes inflight, stream_requests, and response_credits only."""
-        rid_inflight = str(uuid.uuid4())
-        rid_upload = str(uuid.uuid4())
+        rid_inflight, rid_upload, rid_completed = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         rid_response, _ = self.seed_response(1)
-        rid_completed = str(uuid.uuid4())
         self._resume_state["inflight"][rid_inflight] = object()
         self._resume_state["stream_requests"][rid_upload] = {"task": object()}
         self._resume_state["completed"][rid_completed] = ({"type": "http_resp", "id": rid_completed}, time.monotonic())
-        self.assertEqual(
-            self._active_http_ids(),
-            sorted([rid_inflight, rid_upload, rid_response]),
-        )
+        self.assertEqual(self._active_http_ids(), sorted([rid_inflight, rid_upload, rid_response]))
         self.assertNotIn(rid_completed, self._active_http_ids())
 
     async def test_reconnect_hello_redeclares_active_http_ids_after_dropped_error(self):
@@ -644,36 +555,17 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
 
         first_closed = threading.Event()
 
-        class MultiChunkStream(httpx.AsyncByteStream):
-            def __init__(self, chunk_total, closed_event):
-                self.chunk_total = chunk_total
-                self.closed_event = closed_event
-
-            async def __aiter__(self):
-                for idx in range(self.chunk_total):
-                    yield f"chunk-{idx:02d}\n".encode()
-
-            async def aclose(self):
-                self.closed_event.set()
-
         def handle_request(request):
-            if request.url.path == "/first-stream":
-                return httpx.Response(
-                    200,
-                    headers={"Content-Type": "text/event-stream"},
-                    stream=MultiChunkStream(20, first_closed),
-                )
-            return httpx.Response(
-                200,
-                headers={"Content-Type": "text/event-stream"},
-                stream=ChunkedStream([f"ok:{request.url.path}".encode()]),
+            stream = (
+                MultiChunkStream(20, first_closed)
+                if request.url.path == "/first-stream"
+                else ChunkedStream([f"ok:{request.url.path}".encode()])
             )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=stream)
 
         hellos: list[dict] = []
         results: list[tuple[str, int, bytes]] = []
-        first_rid = str(uuid.uuid4())
-        second_rid = str(uuid.uuid4())
-        third_rid = str(uuid.uuid4())
+        first_rid, second_rid, third_rid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
         done_event = asyncio.Event()
         connection_index = 0
 
@@ -681,75 +573,34 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
             nonlocal connection_index
             connection_index += 1
             attempt = connection_index
-            client_hello = json.loads(await ws.recv())
-            hellos.append(client_hello)
+            hellos.append(json.loads(await ws.recv()))
             await ws.send(json.dumps(hello_frame(max_inflight=1, stream_window_frames=16)))
 
             if attempt == 1:
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "http_req",
-                            "id": first_rid,
-                            "method": "GET",
-                            "path": "/first-stream",
-                            "headers": [],
-                            "body": "",
-                        }
-                    )
-                )
+                await ws.send(json.dumps({"type": "http_req", "id": first_rid, "method": "GET", "path": "/first-stream", "headers": [], "body": ""}))
                 begin = json.loads(await ws.recv())
-                assert begin["type"] == "http_resp_begin" and begin["id"] == first_rid
+                assert (begin["type"], begin["id"]) == ("http_resp_begin", first_rid)
                 await ws.send(json.dumps({"type": "window", "id": first_rid, "credits": 16, "ack_offset": 0}))
                 for _ in range(16):
-                    raw = await ws.recv()
-                    assert isinstance(raw, bytes)
-                # Drop connection while chunk 17 is still blocked waiting for credits.
+                    assert isinstance(await ws.recv(), bytes)
                 await ws.close()
                 return
 
             if attempt == 2:
-                # Simulate relay dropping Execd's replayed Error before forwarding to SDK.
+                # Simulate relay dropping Execd's Error before forwarding to SDK.
                 await ws.close()
                 return
 
             if attempt == 3:
-                # SDK re-advertised first_rid in active_http_ids; peer sends Error before new requests.
-                await ws.send(
-                    json.dumps({"type": "error", "id": first_rid, "message": "downstream response closed"})
-                )
+                await ws.send(json.dumps({"type": "error", "id": first_rid, "message": "downstream response closed"}))
                 for rid, path in ((second_rid, "/next-1"), (third_rid, "/next-2")):
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "http_req",
-                                "id": rid,
-                                "method": "GET",
-                                "path": path,
-                                "headers": [],
-                                "body": "",
-                            }
-                        )
-                    )
+                    await ws.send(json.dumps({"type": "http_req", "id": rid, "method": "GET", "path": path, "headers": [], "body": ""}))
                     begin = json.loads(await ws.recv())
-                    assert begin["type"] == "http_resp_begin" and begin["id"] == rid, f"unexpected {begin}"
+                    assert (begin["type"], begin["id"]) == ("http_resp_begin", rid), f"unexpected {begin}"
                     await ws.send(json.dumps({"type": "window", "id": rid, "credits": 4, "ack_offset": 0}))
-                    data_raw = await ws.recv()
-                    assert isinstance(data_raw, bytes)
-                    env = BinaryEnvelope.decode(data_raw)
-                    end = json.loads(await ws.recv())
-                    assert end == {"type": "http_resp_end", "id": rid}
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "window",
-                                "id": rid,
-                                "credits": 0,
-                                "ack_offset": len(env.payload),
-                                "complete": True,
-                            }
-                        )
-                    )
+                    env = BinaryEnvelope.decode(await ws.recv())
+                    assert json.loads(await ws.recv()) == {"type": "http_resp_end", "id": rid}
+                    await ws.send(json.dumps({"type": "window", "id": rid, "credits": 0, "ack_offset": len(env.payload), "complete": True}))
                     results.append((rid, begin["status"], env.payload))
                 done_event.set()
                 await ws.wait_closed()
@@ -782,10 +633,7 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
         self.assertEqual(hellos[1]["active_http_ids"], [first_rid])
         self.assertEqual(hellos[2]["session_id"], hellos[0]["session_id"])
         self.assertEqual(hellos[2]["active_http_ids"], [first_rid])
-        self.assertEqual(
-            results,
-            [(second_rid, 200, b"ok:/next-1"), (third_rid, 200, b"ok:/next-2")],
-        )
+        self.assertEqual(results, [(second_rid, 200, b"ok:/next-1"), (third_rid, 200, b"ok:/next-2")])
 
 
 if __name__ == "__main__":
