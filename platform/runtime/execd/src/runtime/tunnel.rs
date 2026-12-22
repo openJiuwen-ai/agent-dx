@@ -473,44 +473,9 @@ struct PendingCancellation {
     created_at: Instant,
 }
 
-struct PendingCancellationDelivery {
-    state: Arc<State>,
-    generation: u64,
-    session_id: String,
-    id: String,
-    message: String,
-    delivered: bool,
-}
-
-impl PendingCancellationDelivery {
-    fn mark_delivered(&mut self) {
-        self.delivered = true;
-    }
-}
-
-impl Drop for PendingCancellationDelivery {
-    fn drop(&mut self) {
-        if self.delivered {
-            return;
-        }
-        self.state.requeue_undelivered_cancellation(
-            self.generation,
-            &self.session_id,
-            std::mem::take(&mut self.id),
-            std::mem::take(&mut self.message),
-        );
-    }
-}
-
-enum SendOutboundError {
-    Full(OutboundMessage),
-    Disconnected(OutboundMessage),
-}
-
 struct OutboundMessage {
     message: Message,
     _data_permit: Option<OwnedSemaphorePermit>,
-    pending_cancel: Option<Box<PendingCancellationDelivery>>,
 }
 
 struct NegotiatedConnection {
@@ -600,6 +565,8 @@ enum Frame {
         resume: bool,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_http_ids: Option<Vec<String>>,
     },
     #[serde(rename = "http_req")]
     HttpReq {
@@ -900,6 +867,10 @@ struct State {
     active_generation: AtomicU64,
     /// Generation that already timed out negotiation and selected V1 fallback.
     legacy_generation: AtomicU64,
+    /// Once this tunnel has negotiated a resumable V2 session, subsequent
+    /// reconnects wait for the peer's V2 Hello rather than falling back to V1
+    /// after 250ms and racing new Port B requests ahead of cancellation Errors.
+    resumable_session_seen: AtomicBool,
     /// V2 limits and permits negotiated for the active connection.
     negotiated: Mutex<Option<NegotiatedConnection>>,
     protocol_notify: Notify,
@@ -923,6 +894,7 @@ impl Default for State {
             pending_cancellations: Mutex::new(HashMap::new()),
             active_generation: AtomicU64::new(0),
             legacy_generation: AtomicU64::new(0),
+            resumable_session_seen: AtomicBool::new(false),
             negotiated: Mutex::new(None),
             protocol_notify: Notify::new(),
             http_permits: Arc::new(Semaphore::new(DEFAULT_MAX_INFLIGHT)),
@@ -949,57 +921,21 @@ impl State {
         }
     }
 
-    fn send_outbound_for_generation(
-        &self,
-        generation: u64,
-        outbound: OutboundMessage,
-    ) -> Result<(), SendOutboundError> {
+    fn send_message_for_generation(&self, generation: u64, message: Message) -> Result<(), ()> {
         let guard = self.active_client.lock().unwrap();
-        let result = match guard
+        match guard
             .as_ref()
             .filter(|client| client.generation == generation)
         {
-            Some(client) => match client.sender.try_send(outbound) {
-                Ok(()) => Ok(()),
-                Err(mpsc::error::TrySendError::Full(outbound)) => {
-                    Err(SendOutboundError::Full(outbound))
-                }
-                Err(mpsc::error::TrySendError::Closed(outbound)) => {
-                    Err(SendOutboundError::Disconnected(outbound))
-                }
-            },
-            None => Err(SendOutboundError::Disconnected(outbound)),
-        };
-        drop(guard);
-        result
-    }
-
-    async fn send_outbound_for_generation_wait(
-        &self,
-        generation: u64,
-        outbound: OutboundMessage,
-    ) -> Result<(), ()> {
-        let sender = self
-            .active_client
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|client| client.generation == generation)
-            .map(|client| client.sender.clone())
-            .ok_or(())?;
-        sender.send(outbound).await.map_err(|_| ())
-    }
-
-    fn send_message_for_generation(&self, generation: u64, message: Message) -> Result<(), ()> {
-        self.send_outbound_for_generation(
-            generation,
-            OutboundMessage {
-                message,
-                _data_permit: None,
-                pending_cancel: None,
-            },
-        )
-        .map_err(|_| ())
+            Some(client) => client
+                .sender
+                .try_send(OutboundMessage {
+                    message,
+                    _data_permit: None,
+                })
+                .map_err(|_| ()),
+            None => Err(()),
+        }
     }
 
     async fn send_data_message_for_generation_wait(
@@ -1024,7 +960,6 @@ impl State {
             sender.send(OutboundMessage {
                 message,
                 _data_permit: Some(permit),
-                pending_cancel: None,
             }),
         )
         .await
@@ -1074,7 +1009,6 @@ impl State {
             .send(OutboundMessage {
                 message,
                 _data_permit: None,
-                pending_cancel: None,
             })
             .await
             .map_err(|_| ())
@@ -1157,95 +1091,69 @@ impl State {
             .collect()
     }
 
-    fn send_resumable_cancel_to_generation(
-        self: &Arc<Self>,
-        generation: u64,
-        session_id: &str,
-        id: String,
-        message: String,
-    ) {
-        let frame = Frame::Error {
-            id: id.clone(),
-            message: message.clone(),
-        };
-        let Ok(wire_message) = control_message(
-            &frame,
-            self.legacy_generation.load(Ordering::Acquire) == generation,
-        ) else {
-            return;
-        };
-        let outbound = OutboundMessage {
-            message: wire_message,
-            _data_permit: None,
-            pending_cancel: Some(Box::new(PendingCancellationDelivery {
-                state: self.clone(),
-                generation,
-                session_id: session_id.to_string(),
-                id,
-                message,
-                delivered: false,
-            })),
-        };
-        match self.send_outbound_for_generation(generation, outbound) {
-            Ok(()) => {}
-            Err(SendOutboundError::Full(outbound)) => {
-                let state = self.clone();
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(1),
-                            state.send_outbound_for_generation_wait(generation, outbound),
-                        )
-                        .await;
-                    });
-                }
-            }
-            Err(SendOutboundError::Disconnected(_outbound)) => {}
-        }
+    fn live_session_http_ids(&self, session_id: &str) -> HashSet<String> {
+        let mut live = HashSet::new();
+        live.extend(
+            self.pending_http
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, pending)| pending.session_id.as_deref() == Some(session_id))
+                .map(|(id, _)| id.clone()),
+        );
+        live.extend(
+            self.response_streams
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, sink)| sink.session_id.as_deref() == Some(session_id))
+                .map(|(id, _)| id.clone()),
+        );
+        live.extend(
+            self.stream_credits
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, credits)| credits.session_id.as_deref() == Some(session_id))
+                .map(|(id, _)| id.clone()),
+        );
+        live
     }
 
-    fn requeue_undelivered_cancellation(
-        self: &Arc<Self>,
-        failed_generation: u64,
+    /// Reconcile a resumed session's peer-retained HTTP requests against execd's
+    /// live session state. Any ID the peer still tracks that execd no longer
+    /// serves gets a `Frame::Error` (idempotent across repeated disconnects).
+    /// Older peers that omit `active_http_ids` fall back to draining recorded
+    /// cancellations.
+    fn reconcile_resumable_session_cancellations(
+        &self,
         session_id: &str,
-        id: String,
-        message: String,
-    ) {
-        let retry_generation = {
-            let mut pending = self.pending_cancellations.lock().unwrap();
-            let active_gen = self.active_generation.load(Ordering::Acquire);
-            let negotiated = self.negotiated.lock().unwrap();
-            match negotiated
-                .as_ref()
-                .filter(|conn| conn.generation == active_gen)
-            {
-                Some(conn)
-                    if conn.session_id.as_deref() == Some(session_id)
-                        && conn.generation != failed_generation =>
-                {
-                    Some(conn.generation)
-                }
-                Some(conn)
-                    if conn.session_id.is_some()
-                        && conn.session_id.as_deref() != Some(session_id) =>
-                {
-                    None
-                }
-                _ => {
-                    Self::insert_pending_cancellation_locked(
-                        &mut pending,
-                        session_id,
-                        id.clone(),
-                        message.clone(),
-                    );
-                    None
-                }
-            }
+        client_active_http_ids: Option<&[String]>,
+    ) -> Vec<(String, String)> {
+        let recorded = self.take_pending_cancellations(session_id);
+        let Some(client_ids) = client_active_http_ids else {
+            return recorded;
         };
-        if let Some(generation) = retry_generation {
-            self.remember_terminated_stream(generation, &id);
-            self.send_resumable_cancel_to_generation(generation, session_id, id, message);
+        let recorded_by_id: HashMap<String, String> = recorded.into_iter().collect();
+        let live_ids = self.live_session_http_ids(session_id);
+        let mut seen = HashSet::new();
+        let mut cancellations = Vec::new();
+        for id in client_ids {
+            if id.is_empty() || !seen.insert(id.as_str()) {
+                continue;
+            }
+            if seen.len() > PENDING_CANCELLATION_LIMIT {
+                break;
+            }
+            if !live_ids.contains(id) {
+                let message = recorded_by_id
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "downstream response closed".to_string());
+                cancellations.push((id.clone(), message));
+            }
         }
+        cancellations
     }
 
     fn notify_downstream_cancel(
@@ -1264,9 +1172,8 @@ impl State {
             return;
         };
         let active_generation = {
-            let mut pending = self.pending_cancellations.lock().unwrap();
-            let active_gen = self.active_generation.load(Ordering::Acquire);
             let negotiated = self.negotiated.lock().unwrap();
+            let active_gen = self.active_generation.load(Ordering::Acquire);
             match negotiated
                 .as_ref()
                 .filter(|conn| conn.generation == active_gen)
@@ -1276,6 +1183,7 @@ impl State {
                 }
                 Some(conn) if conn.session_id.is_some() => return,
                 _ => {
+                    let mut pending = self.pending_cancellations.lock().unwrap();
                     Self::insert_pending_cancellation_locked(
                         &mut pending,
                         session_id,
@@ -1288,12 +1196,7 @@ impl State {
         };
         if let Some(generation) = active_generation {
             self.remember_terminated_stream(generation, &id);
-            self.send_resumable_cancel_to_generation(
-                generation,
-                session_id,
-                id,
-                message.to_string(),
-            );
+            self.send_error_eventually(generation, id, message);
         }
     }
 
@@ -1305,27 +1208,40 @@ impl State {
             .map(|client| client.generation)
     }
 
-    fn active_protocol(&self) -> Option<(u64, NegotiatedProtocol)> {
+    fn active_negotiated(&self) -> Option<(u64, NegotiatedProtocol, Option<String>)> {
         let generation = self.active_generation.load(Ordering::Acquire);
         self.negotiated
             .lock()
             .unwrap()
             .as_ref()
             .filter(|connection| connection.generation == generation)
-            .map(|connection| (generation, connection.protocol))
+            .map(|connection| {
+                (
+                    generation,
+                    connection.protocol,
+                    connection.session_id.clone(),
+                )
+            })
+    }
+
+    fn active_protocol(&self) -> Option<(u64, NegotiatedProtocol)> {
+        self.active_negotiated()
+            .map(|(generation, protocol, _)| (generation, protocol))
     }
 
     fn active_session_id(&self) -> Option<String> {
-        let generation = self.active_generation.load(Ordering::Acquire);
-        self.negotiated
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|connection| connection.generation == generation)
-            .and_then(|connection| connection.session_id.clone())
+        self.active_negotiated()
+            .and_then(|(_, _, session_id)| session_id)
+    }
+
+    fn expects_v2_hello(&self) -> bool {
+        self.resumable_session_seen.load(Ordering::Acquire)
     }
 
     fn select_legacy_if_unnegotiated(&self, generation: u64) -> bool {
+        if self.expects_v2_hello() {
+            return false;
+        }
         if self.active_client_generation() != Some(generation) {
             return false;
         }
@@ -1341,46 +1257,64 @@ impl State {
     }
 
     async fn wait_for_protocol(&self) -> ConnectionProtocol {
-        // Register before inspecting state so a concurrent hello cannot notify
-        // between the last check and creation of the waiter.
-        let notified = self.protocol_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let Some(generation) = self.active_client_generation() else {
-            return ConnectionProtocol::Disconnected;
-        };
-        if let Some((candidate, protocol)) = self.active_protocol() {
-            return ConnectionProtocol::Streaming {
-                generation: candidate,
-                protocol,
-                session_id: self.active_session_id(),
+        let resume_hello_deadline =
+            tokio::time::Instant::now() + WS_CONNECT_TIMEOUT.min(self.http_timeout);
+        loop {
+            // Register before inspecting state so a concurrent hello or
+            // disconnect cannot notify between the last check and awaiting.
+            let notified = self.protocol_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let Some(generation) = self.active_client_generation() else {
+                return ConnectionProtocol::Disconnected;
             };
-        }
-        if self.legacy_generation.load(Ordering::Acquire) == generation {
-            return ConnectionProtocol::Legacy { generation };
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(250), notified.as_mut()).await;
-        if self.active_client_generation() != Some(generation) {
-            return ConnectionProtocol::Disconnected;
-        }
-        if let Some((candidate, protocol)) = self.active_protocol() {
-            return ConnectionProtocol::Streaming {
-                generation: candidate,
-                protocol,
-                session_id: self.active_session_id(),
-            };
-        }
-        if self.select_legacy_if_unnegotiated(generation) {
-            self.protocol_notify.notify_waiters();
-            ConnectionProtocol::Legacy { generation }
-        } else if let Some((candidate, protocol)) = self.active_protocol() {
-            ConnectionProtocol::Streaming {
-                generation: candidate,
-                protocol,
-                session_id: self.active_session_id(),
+            if let Some((candidate, protocol, session_id)) = self.active_negotiated() {
+                return ConnectionProtocol::Streaming {
+                    generation: candidate,
+                    protocol,
+                    session_id,
+                };
             }
-        } else {
-            ConnectionProtocol::Disconnected
+            if self.legacy_generation.load(Ordering::Acquire) == generation {
+                return ConnectionProtocol::Legacy { generation };
+            }
+            if self.expects_v2_hello() {
+                let remaining =
+                    resume_hello_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return ConnectionProtocol::Disconnected;
+                }
+                if tokio::time::timeout(remaining, notified.as_mut())
+                    .await
+                    .is_err()
+                {
+                    return ConnectionProtocol::Disconnected;
+                }
+                continue;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified.as_mut()).await;
+            if self.active_client_generation() != Some(generation) {
+                return ConnectionProtocol::Disconnected;
+            }
+            if let Some((candidate, protocol, session_id)) = self.active_negotiated() {
+                return ConnectionProtocol::Streaming {
+                    generation: candidate,
+                    protocol,
+                    session_id,
+                };
+            }
+            if self.select_legacy_if_unnegotiated(generation) {
+                self.protocol_notify.notify_waiters();
+                return ConnectionProtocol::Legacy { generation };
+            }
+            if let Some((candidate, protocol, session_id)) = self.active_negotiated() {
+                return ConnectionProtocol::Streaming {
+                    generation: candidate,
+                    protocol,
+                    session_id,
+                };
+            }
+            return ConnectionProtocol::Disconnected;
         }
     }
 
@@ -2143,20 +2077,22 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
                 max_ws_message_size: configured_max_ws_message_bytes(),
                 resume: true,
                 session_id: None,
+                active_http_ids: None,
             },
         )
         .map_err(|_| "failed to queue tunnel hello".to_string())?;
-    // V1 has no hello response. Select it only after the negotiation window;
-    // cached small requests are replayed at that point, never while mode is
-    // unknown and never as oversized single JSON frames.
-    let fallback_state = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if fallback_state.select_legacy_if_unnegotiated(generation) {
-            fallback_state.protocol_notify.notify_waiters();
-            resend_pending_requests(&fallback_state, generation, None);
-        }
-    });
+    // V1 has no hello response. Select it only after the negotiation window
+    // when this tunnel has not already negotiated a resumable V2 session.
+    if !state.expects_v2_hello() {
+        let fallback_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if fallback_state.select_legacy_if_unnegotiated(generation) {
+                fallback_state.protocol_notify.notify_waiters();
+                resend_pending_requests(&fallback_state, generation, None);
+            }
+        });
+    }
 
     // Outbound pump: frames queued by Port B -> client WS.
     // Priority control frames (Pong heartbeats) preempt queued bulk binary
@@ -2166,22 +2102,17 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
             let OutboundMessage {
                 message,
                 _data_permit,
-                mut pending_cancel,
             } = tokio::select! {
                 biased;
                 Some(m) = priority_rx.recv() => OutboundMessage {
                     message: m,
                     _data_permit: None,
-                    pending_cancel: None,
                 },
                 Some(m) = rx.recv() => m,
                 else => break,
             };
             if sink.send(message).await.is_err() {
                 break;
-            }
-            if let Some(delivery) = pending_cancel.as_mut() {
-                delivery.mark_delivered();
             }
         }
     });
@@ -2289,6 +2220,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
             max_ws_message_size,
             resume,
             session_id,
+            active_http_ids,
         } if configured_protocol_version() >= TUNNEL_PROTOCOL_VERSION
             && *protocol_version >= TUNNEL_PROTOCOL_VERSION
             && *max_stream_chunk >= MIN_STREAM_CHUNK_BYTES
@@ -2327,8 +2259,12 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                 max_ws_message_size: (*max_ws_message_size).min(configured_max_ws_message_bytes()),
                 resumable: negotiated_session.is_some(),
             };
+            let was_legacy = state.legacy_generation.load(Ordering::Acquire) == generation;
             {
-                let negotiated = state.negotiated.lock().unwrap();
+                let mut negotiated = state.negotiated.lock().unwrap();
+                if state.active_generation.load(Ordering::Acquire) != generation {
+                    return;
+                }
                 if let Some(existing) = negotiated.as_ref() {
                     if existing.generation == generation {
                         if existing.protocol != protocol {
@@ -2339,26 +2275,44 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                         return;
                     }
                 }
-            }
-            let was_legacy = state.legacy_generation.load(Ordering::Acquire) == generation;
-            if let Some(session_id) = negotiated_session.as_deref() {
-                // Replay cancellations recorded while disconnected before publishing
-                // `negotiated` so Frame::Error is queued ahead of any new Port B
-                // request that could otherwise collide with max_inflight=1.
-                for (id, message) in state.take_pending_cancellations(session_id) {
-                    state.remember_terminated_stream(generation, &id);
-                    state.send_resumable_cancel_to_generation(generation, session_id, id, message);
-                }
-            }
-            {
-                let mut negotiated = state.negotiated.lock().unwrap();
-                if state.active_generation.load(Ordering::Acquire) != generation {
-                    return;
-                }
-                if let Some(existing) = negotiated.as_ref() {
-                    if existing.generation == generation {
-                        return;
+                if let Some(session_id) = negotiated_session.as_deref() {
+                    state.resumable_session_seen.store(true, Ordering::Release);
+                    for stale in state.resumable_session_ids() {
+                        if stale != session_id {
+                            state.fail_resumable_session(
+                                &stale,
+                                "tunnel client session was replaced",
+                            );
+                        }
                     }
+                    // Reconcile the peer's retained HTTP request IDs against
+                    // execd's live state BEFORE publishing `negotiated`, so
+                    // cancellation Frame::Errors and surviving stream resume
+                    // frames are always queued ahead of any new Port B HttpReq.
+                    for (id, message) in state.reconcile_resumable_session_cancellations(
+                        session_id,
+                        active_http_ids.as_deref(),
+                    ) {
+                        state.remember_terminated_stream(generation, &id);
+                        state.send_error_eventually(generation, id, &message);
+                    }
+                    let response_windows = state.rebind_resumable_session(session_id, generation);
+                    resend_pending_requests(state, generation, Some(session_id));
+                    for (id, credits, ack_offset) in response_windows {
+                        let _ = state.send_to_generation(
+                            generation,
+                            &Frame::Window {
+                                id,
+                                credits,
+                                ack_offset: Some(ack_offset),
+                                complete: false,
+                            },
+                        );
+                    }
+                } else if !was_legacy {
+                    // A request already sent after the V1 fallback remains valid
+                    // when a late hello upgrades subsequent traffic.
+                    resend_pending_requests(state, generation, None);
                 }
                 *negotiated = Some(NegotiatedConnection {
                     generation,
@@ -2367,35 +2321,6 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                     http: Arc::new(Semaphore::new(protocol.max_inflight)),
                     websocket: Arc::new(Semaphore::new(protocol.max_inflight)),
                 });
-            }
-            if let Some(session_id) = negotiated_session.as_deref() {
-                for stale in state.resumable_session_ids() {
-                    if stale != session_id {
-                        state.fail_resumable_session(&stale, "tunnel client session was replaced");
-                    }
-                }
-                // Drain any cancellation recorded while `negotiated` was still None.
-                for (id, message) in state.take_pending_cancellations(session_id) {
-                    state.remember_terminated_stream(generation, &id);
-                    state.send_resumable_cancel_to_generation(generation, session_id, id, message);
-                }
-                let response_windows = state.rebind_resumable_session(session_id, generation);
-                resend_pending_requests(state, generation, Some(session_id));
-                for (id, credits, ack_offset) in response_windows {
-                    let _ = state.send_to_generation(
-                        generation,
-                        &Frame::Window {
-                            id,
-                            credits,
-                            ack_offset: Some(ack_offset),
-                            complete: false,
-                        },
-                    );
-                }
-            } else if !was_legacy {
-                // A request already sent after the V1 fallback remains valid
-                // when a late hello upgrades subsequent traffic.
-                resend_pending_requests(state, generation, None);
             }
             state.protocol_notify.notify_waiters();
             execd_info!(
@@ -4126,6 +4051,7 @@ mod tests {
                     max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
                     resume: true,
                     session_id: Some(session_id.to_string()),
+                    active_http_ids: None,
                 }
                 .to_msg(),
             )
@@ -4151,6 +4077,7 @@ mod tests {
                     max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
                     resume: false,
                     session_id: None,
+                    active_http_ids: None,
                 }
                 .to_msg(),
             )
@@ -4441,6 +4368,7 @@ mod tests {
             max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
             resume: false,
             session_id: None,
+            active_http_ids: None,
         };
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&frame).unwrap()).unwrap();
@@ -4451,6 +4379,7 @@ mod tests {
         assert_eq!(value["stream_window_frames"], 16);
         assert_eq!(value["max_body_size"], 536870912);
         assert_eq!(value["max_ws_message_size"], 8388608);
+        assert!(value.get("active_http_ids").is_none());
     }
 
     #[test]
@@ -4999,6 +4928,7 @@ mod tests {
                     max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
                     resume: false,
                     session_id: None,
+                    active_http_ids: None,
                 }
                 .to_msg(),
             )
@@ -5858,7 +5788,6 @@ mod tests {
             .try_send(OutboundMessage {
                 message: Message::Binary(vec![0u8; 8]),
                 _data_permit: None,
-                pending_cancel: None,
             })
             .unwrap();
         *state.active_client.lock().unwrap() = Some(ActiveClient {
@@ -5910,13 +5839,10 @@ mod tests {
     }
 
     async fn recv_outbound_frame(rx: &mut mpsc::Receiver<OutboundMessage>) -> Frame {
-        let mut msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .expect("expected outbound frame")
             .expect("outbound channel open");
-        if let Some(delivery) = msg.pending_cancel.as_mut() {
-            delivery.mark_delivered();
-        }
         match msg.message {
             Message::Text(raw) => serde_json::from_str(&raw).unwrap(),
             other => panic!("expected text control frame, got {other:?}"),
@@ -6232,10 +6158,11 @@ mod tests {
         (ws_port, http_port)
     }
 
-    async fn connect_resumable_v2_client_with_max_inflight(
+    async fn connect_resumable_v2_client_with_active_ids(
         ws_port: u16,
         session_id: &str,
         max_inflight: usize,
+        active_http_ids: Option<Vec<String>>,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
         let mut client = connect_client(ws_port).await;
         client
@@ -6249,6 +6176,7 @@ mod tests {
                     max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
                     resume: true,
                     session_id: Some(session_id.to_string()),
+                    active_http_ids,
                 }
                 .to_msg(),
             )
@@ -6256,6 +6184,14 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         client
+    }
+
+    async fn connect_resumable_v2_client_with_max_inflight(
+        ws_port: u16,
+        session_id: &str,
+        max_inflight: usize,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+        connect_resumable_v2_client_with_active_ids(ws_port, session_id, max_inflight, None).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6547,51 +6483,566 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn pending_cancellation_requeues_if_resumed_connection_drops_before_delivery() {
-        let state = Arc::new(State::default());
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumable_active_http_ids_reconciles_again_after_relay_drops_replayed_error() {
+        let state = Arc::new(State::with_max_inflight(1));
+        let (ws_port, http_port) = spawn_test_server_with_state(state.clone()).await;
         let session_id = "90112233-4455-4677-8899-aabbccddeeff";
-        let req_id = make_id();
-        state.notify_downstream_cancel(
-            1,
-            Some(session_id),
-            req_id.clone(),
-            "downstream response closed",
-        );
+        let mut first =
+            connect_resumable_v2_client_with_active_ids(ws_port, session_id, 1, Some(Vec::new()))
+                .await;
 
-        // Generation 2 resumes, queues Frame::Error, then drops before flushing it.
-        let gen2_rx = install_test_client(&state, 2);
-        let hello = Frame::Hello {
-            protocol_version: TUNNEL_PROTOCOL_VERSION,
-            max_stream_chunk: DEFAULT_STREAM_CHUNK_BYTES,
-            max_inflight: 1,
-            stream_window_frames: DEFAULT_STREAM_WINDOW_FRAMES,
-            max_body_size: MAX_HTTP_BODY_BYTES,
-            max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
-            resume: true,
-            session_id: Some(session_id.to_string()),
+        let mut downstream = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        downstream
+            .write_all(
+                b"GET /stream-relay-drop HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let first_req_id = match next_frame(&mut first).await {
+            Frame::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/stream-relay-drop");
+                id
+            }
+            other => panic!("expected HttpReq, got {other:?}"),
         };
-        dispatch_from_client(hello.clone(), &state, 2).await;
-        state.deactivate_generation(2, "tunnel client disconnected");
-        drop(gen2_rx);
+        first
+            .send(
+                Frame::HttpRespBegin {
+                    id: first_req_id.clone(),
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    content_length: None,
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(next_frame(&mut first).await, Frame::Window { .. }));
 
-        assert!(state
-            .pending_cancellations
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .is_some_and(|entries| entries.contains_key(&req_id)));
+        // Exhaust all 16 initial window credits while keeping the stream open.
+        let mut offset = 0u64;
+        for index in 0..DEFAULT_STREAM_WINDOW_FRAMES {
+            let chunk = format!("chunk-{index:02}\n");
+            first
+                .send(
+                    BinaryEnvelope {
+                        id: first_req_id.clone(),
+                        kind: BinaryKind::HttpResponse,
+                        payload: Bytes::copy_from_slice(chunk.as_bytes()),
+                        end_of_body: false,
+                        offset: Some(offset),
+                    }
+                    .encode(DEFAULT_STREAM_CHUNK_BYTES)
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            offset += chunk.len() as u64;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state
+                .response_streams
+                .lock()
+                .unwrap()
+                .get(&first_req_id)
+                .is_none_or(|sink| sink.received < offset as usize)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("execd should receive all 16 initial chunks");
 
-        // Generation 3 resumes and receives the requeued Frame::Error.
-        let mut gen3_rx = install_test_client(&state, 3);
-        dispatch_from_client(hello, &state, 3).await;
-        match recv_outbound_frame(&mut gen3_rx).await {
+        // Disconnect WS, then cancel downstream while disconnected.
+        first.close(None).await.unwrap();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.active_client_generation().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("gen 1 should deactivate");
+        drop(downstream);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state
+                .response_streams
+                .lock()
+                .unwrap()
+                .contains_key(&first_req_id)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("downstream stream should cancel while disconnected");
+
+        // Reconnect #1 (Gen 2): relay receives execd's Frame::Error (so execd's
+        // sink.send succeeded and pending_cancellations is drained), then drops
+        // the connection BEFORE forwarding Frame::Error to the SDK!
+        let mut relay_dropped = connect_resumable_v2_client_with_active_ids(
+            ws_port,
+            session_id,
+            1,
+            Some(vec![first_req_id.clone()]),
+        )
+        .await;
+        match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut relay_dropped))
+            .await
+            .expect("gen 2 should receive Frame::Error before relay drop")
+        {
             Frame::Error { id, message } => {
-                assert_eq!(id, req_id);
+                assert_eq!(id, first_req_id);
                 assert_eq!(message, "downstream response closed");
             }
-            other => panic!("expected requeued Frame::Error on gen 3, got {other:?}"),
+            other => panic!("expected Frame::Error on gen 2, got {other:?}"),
         }
         assert!(state.pending_cancellations.lock().unwrap().is_empty());
+        relay_dropped.close(None).await.unwrap();
+        drop(relay_dropped);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.active_client_generation().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("gen 2 should deactivate");
+
+        // Reconnect #2 (Gen 3): SDK never saw Frame::Error, so it advertises
+        // `first_req_id` in active_http_ids again. Execd must reconcile again
+        // and send Frame::Error even though pending_cancellations is empty.
+        let mut resumed = connect_resumable_v2_client_with_active_ids(
+            ws_port,
+            session_id,
+            1,
+            Some(vec![first_req_id.clone()]),
+        )
+        .await;
+        match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut resumed))
+            .await
+            .expect("gen 3 must re-emit Frame::Error via active_http_ids reconciliation")
+        {
+            Frame::Error { id, message } => {
+                assert_eq!(id, first_req_id);
+                assert_eq!(message, "downstream response closed");
+            }
+            other => panic!("expected re-emitted Frame::Error on gen 3, got {other:?}"),
+        }
+
+        // Send 2 consecutive new requests under max_inflight=1; both must get 200.
+        for (path, payload) in [
+            ("/after-relay-drop-1", b"ok1"),
+            ("/after-relay-drop-2", b"ok2"),
+        ] {
+            let req_task = tokio::spawn(async move { http_get(http_port, path).await });
+            let req_id = match next_frame(&mut resumed).await {
+                Frame::HttpReq {
+                    id, path: req_path, ..
+                } => {
+                    assert_eq!(req_path, path);
+                    id
+                }
+                other => panic!("expected HttpReq for {path}, got {other:?}"),
+            };
+            resumed
+                .send(
+                    Frame::HttpResp {
+                        id: req_id,
+                        status: 200,
+                        headers: vec![("content-type".into(), "text/plain".into())],
+                        body: b64().encode(payload),
+                    }
+                    .to_msg(),
+                )
+                .await
+                .unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(2), req_task)
+                .await
+                .expect("request should finish")
+                .unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 200")
+                    && resp.ends_with(std::str::from_utf8(payload).unwrap()),
+                "path={path} resp={resp:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumable_delayed_hello_waits_for_reconciliation_before_sending_new_requests() {
+        let state = Arc::new(State::with_max_inflight(1));
+        let (ws_port, http_port) = spawn_test_server_with_state(state.clone()).await;
+        let session_id = "a0112233-4455-4677-8899-aabbccddeeff";
+        let mut first =
+            connect_resumable_v2_client_with_active_ids(ws_port, session_id, 1, Some(Vec::new()))
+                .await;
+
+        let mut downstream = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        downstream
+            .write_all(
+                b"GET /stream-delayed-hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let first_req_id = match next_frame(&mut first).await {
+            Frame::HttpReq { id, .. } => id,
+            other => panic!("expected HttpReq, got {other:?}"),
+        };
+        first
+            .send(
+                Frame::HttpRespBegin {
+                    id: first_req_id.clone(),
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    content_length: None,
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(next_frame(&mut first).await, Frame::Window { .. }));
+
+        first.close(None).await.unwrap();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.active_client_generation().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("gen 1 should deactivate");
+        drop(downstream);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state
+                .response_streams
+                .lock()
+                .unwrap()
+                .contains_key(&first_req_id)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("downstream stream should cancel while disconnected");
+
+        // Reconnect WS and read server Hello, but delay client Hello by 400ms
+        // (> 250ms legacy V1 fallback) while a new Port B request is waiting.
+        let mut resumed = connect_client(ws_port).await;
+        let first_new_req =
+            tokio::spawn(async move { http_get(http_port, "/after-delayed-hello-1").await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), next_message(&mut resumed))
+                .await
+                .is_err(),
+            "execd must not fall back to V1 and send HttpReq before delayed resume Hello arrives"
+        );
+
+        resumed
+            .send(
+                Frame::Hello {
+                    protocol_version: TUNNEL_PROTOCOL_VERSION,
+                    max_stream_chunk: DEFAULT_STREAM_CHUNK_BYTES,
+                    max_inflight: 1,
+                    stream_window_frames: DEFAULT_STREAM_WINDOW_FRAMES,
+                    max_body_size: MAX_HTTP_BODY_BYTES,
+                    max_ws_message_size: DEFAULT_MAX_WS_MESSAGE_BYTES,
+                    resume: true,
+                    session_id: Some(session_id.to_string()),
+                    active_http_ids: Some(vec![first_req_id.clone()]),
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+
+        // Frame::Error for the cancelled stream MUST arrive BEFORE the new HttpReq.
+        match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut resumed))
+            .await
+            .expect("expected Frame::Error immediately after delayed Hello")
+        {
+            Frame::Error { id, message } => {
+                assert_eq!(id, first_req_id);
+                assert_eq!(message, "downstream response closed");
+            }
+            other => panic!("expected Frame::Error before HttpReq, got {other:?}"),
+        }
+        let next_req_id =
+            match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut resumed))
+                .await
+                .expect("expected waiting HttpReq after Frame::Error")
+            {
+                Frame::HttpReq { id, path, .. } => {
+                    assert_eq!(path, "/after-delayed-hello-1");
+                    id
+                }
+                other => panic!("expected HttpReq after Frame::Error, got {other:?}"),
+            };
+        resumed
+            .send(
+                Frame::HttpResp {
+                    id: next_req_id,
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b64().encode(b"first-ok"),
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        let resp1 = tokio::time::timeout(Duration::from_secs(2), first_new_req)
+            .await
+            .expect("first new request should complete")
+            .unwrap();
+        assert!(
+            resp1.starts_with("HTTP/1.1 200") && resp1.ends_with("first-ok"),
+            "resp1={resp1:?}"
+        );
+
+        // Second request must also succeed cleanly.
+        let second_new_req =
+            tokio::spawn(async move { http_get(http_port, "/after-delayed-hello-2").await });
+        let second_req_id = match next_frame(&mut resumed).await {
+            Frame::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/after-delayed-hello-2");
+                id
+            }
+            other => panic!("expected second HttpReq, got {other:?}"),
+        };
+        resumed
+            .send(
+                Frame::HttpResp {
+                    id: second_req_id,
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b64().encode(b"second-ok"),
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        let resp2 = tokio::time::timeout(Duration::from_secs(2), second_new_req)
+            .await
+            .expect("second new request should complete")
+            .unwrap();
+        assert!(
+            resp2.starts_with("HTTP/1.1 200") && resp2.ends_with("second-ok"),
+            "resp2={resp2:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumable_reconciliation_cancels_only_missing_ids_and_preserves_live_streams() {
+        let state = Arc::new(State::with_max_inflight(4));
+        let (ws_port, http_port) = spawn_test_server_with_state(state.clone()).await;
+        let session_id = "b0112233-4455-4677-8899-aabbccddeeff";
+        let mut first =
+            connect_resumable_v2_client_with_active_ids(ws_port, session_id, 4, Some(Vec::new()))
+                .await;
+
+        // Request A: live streaming response that stays open across reconnect.
+        let req_a_task = tokio::spawn(async move { http_get(http_port, "/stream-a").await });
+        let id_a = match next_frame(&mut first).await {
+            Frame::HttpReq { id, path, .. } => {
+                assert_eq!(path, "/stream-a");
+                id
+            }
+            other => panic!("expected HttpReq A, got {other:?}"),
+        };
+        first
+            .send(
+                Frame::HttpRespBegin {
+                    id: id_a.clone(),
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    content_length: None,
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(next_frame(&mut first).await, Frame::Window { .. }));
+        first
+            .send(
+                BinaryEnvelope {
+                    id: id_a.clone(),
+                    kind: BinaryKind::HttpResponse,
+                    payload: Bytes::from_static(b"a1"),
+                    end_of_body: false,
+                    offset: Some(0),
+                }
+                .encode(DEFAULT_STREAM_CHUNK_BYTES)
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Request B: streaming response whose downstream cancels while disconnected.
+        let mut downstream_b = TcpStream::connect(("127.0.0.1", http_port)).await.unwrap();
+        downstream_b
+            .write_all(b"GET /stream-b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let id_b = loop {
+            match next_frame(&mut first).await {
+                Frame::HttpReq { id, path, .. } => {
+                    assert_eq!(path, "/stream-b");
+                    break id;
+                }
+                Frame::Window { id, .. } if id == id_a => continue,
+                other => panic!("expected HttpReq B, got {other:?}"),
+            }
+        };
+        first
+            .send(
+                Frame::HttpRespBegin {
+                    id: id_b.clone(),
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    content_length: None,
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+        loop {
+            match next_frame(&mut first).await {
+                Frame::Window { id, .. } if id == id_b => break,
+                Frame::Window { id, .. } if id == id_a => continue,
+                other => panic!("expected Window for B, got {other:?}"),
+            }
+        }
+
+        // Request C: pending request (before HttpRespBegin) that stays open across reconnect.
+        let req_c_task = tokio::spawn(async move { http_get(http_port, "/pending-c").await });
+        let id_c = loop {
+            match next_frame(&mut first).await {
+                Frame::HttpReq { id, path, .. } => {
+                    assert_eq!(path, "/pending-c");
+                    break id;
+                }
+                Frame::Window { .. } => continue,
+                other => panic!("expected HttpReq C, got {other:?}"),
+            }
+        };
+
+        // Wait until execd has recorded A's chunk before disconnecting.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state
+                .response_streams
+                .lock()
+                .unwrap()
+                .get(&id_a)
+                .is_none_or(|sink| sink.received < 2)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("execd should record chunk a1");
+
+        // Disconnect WS and cancel ONLY B while disconnected.
+        first.close(None).await.unwrap();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.active_client_generation().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("gen 1 should deactivate");
+        drop(downstream_b);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.response_streams.lock().unwrap().contains_key(&id_b) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("B should cancel while disconnected");
+
+        // Reconnect declaring A, B, C active. Execd must emit Error(B), replay
+        // HttpReq(C), and send Window(A), preserving both A and C.
+        let mut resumed = connect_resumable_v2_client_with_active_ids(
+            ws_port,
+            session_id,
+            4,
+            Some(vec![id_a.clone(), id_b.clone(), id_c.clone()]),
+        )
+        .await;
+        let mut saw_error_b = false;
+        let mut saw_replay_c = false;
+        let mut saw_window_a = false;
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(2), next_frame(&mut resumed))
+                .await
+                .expect("expected reconciliation/resume frame")
+            {
+                Frame::Error { id, .. } => {
+                    assert_eq!(id, id_b, "only B should be cancelled");
+                    saw_error_b = true;
+                }
+                Frame::HttpReq { id, path, .. } => {
+                    assert_eq!(id, id_c);
+                    assert_eq!(path, "/pending-c");
+                    saw_replay_c = true;
+                }
+                Frame::Window { id, ack_offset, .. } => {
+                    assert_eq!(id, id_a);
+                    assert_eq!(ack_offset, Some(2));
+                    saw_window_a = true;
+                }
+                other => panic!("unexpected frame on resume: {other:?}"),
+            }
+        }
+        assert!(saw_error_b && saw_replay_c && saw_window_a);
+
+        // Complete A and C and confirm both long-lived requests succeed.
+        resumed
+            .send(
+                BinaryEnvelope {
+                    id: id_a.clone(),
+                    kind: BinaryKind::HttpResponse,
+                    payload: Bytes::from_static(b"a2"),
+                    end_of_body: false,
+                    offset: Some(2),
+                }
+                .encode(DEFAULT_STREAM_CHUNK_BYTES)
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        resumed
+            .send(Frame::HttpRespEnd { id: id_a }.to_msg())
+            .await
+            .unwrap();
+        resumed
+            .send(
+                Frame::HttpResp {
+                    id: id_c,
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b64().encode(b"c-ok"),
+                }
+                .to_msg(),
+            )
+            .await
+            .unwrap();
+
+        let resp_a = tokio::time::timeout(Duration::from_secs(2), req_a_task)
+            .await
+            .expect("A should finish")
+            .unwrap();
+        let resp_c = tokio::time::timeout(Duration::from_secs(2), req_c_task)
+            .await
+            .expect("C should finish")
+            .unwrap();
+        assert!(
+            resp_a.starts_with("HTTP/1.1 200") && resp_a.contains("a1") && resp_a.contains("a2"),
+            "resp_a={resp_a:?}"
+        );
+        assert!(
+            resp_c.starts_with("HTTP/1.1 200") && resp_c.ends_with("c-ok"),
+            "resp_c={resp_c:?}"
+        );
     }
 }

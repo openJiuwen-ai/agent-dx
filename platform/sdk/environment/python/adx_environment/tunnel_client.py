@@ -393,6 +393,18 @@ class TunnelClient:
             self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             self._loop.close()
 
+    def _active_http_ids(self) -> list[str]:
+        """Return retained in-flight/streaming HTTP request IDs for resume reconciliation."""
+        resume_state = self._resume_state
+        if resume_state is None:
+            return []
+        active_ids = (
+            set(resume_state["inflight"])
+            | set(resume_state["stream_requests"])
+            | set(resume_state["response_credits"])
+        )
+        return sorted(rid for rid in active_ids if isinstance(rid, str) and rid)
+
     async def _close_shared_http_client(self) -> None:
         if self._http_client is None:
             return
@@ -473,6 +485,7 @@ class TunnelClient:
                                 max_ws_message_size=self._max_ws_message_size,
                                 resumable=True,
                                 session_id=self._session_id,
+                                active_http_ids=self._active_http_ids(),
                             )
                         )
                     )
@@ -1541,6 +1554,7 @@ class TunnelClient:
                     response_state = response_credits.pop(rid, None)
                     if response_state is not None:
                         _close_response_flow(response_state)
+                        remember_terminated(rid)
                     completed.pop(rid, None)
                     request_state = stream_requests.pop(rid, None)
                     if request_state is not None:

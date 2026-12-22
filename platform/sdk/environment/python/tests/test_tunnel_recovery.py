@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import time
 import unittest
 import uuid
@@ -617,6 +618,174 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
             )
             await asyncio.sleep(0)
             self.assertNotIn(rid1, self._resume_state["response_credits"])
+
+    async def test_active_http_ids_tracks_retained_inflight_and_excludes_completed(self):
+        """Hello active_http_ids includes inflight, stream_requests, and response_credits only."""
+        rid_inflight = str(uuid.uuid4())
+        rid_upload = str(uuid.uuid4())
+        rid_response, _ = self.seed_response(1)
+        rid_completed = str(uuid.uuid4())
+        self._resume_state["inflight"][rid_inflight] = object()
+        self._resume_state["stream_requests"][rid_upload] = {"task": object()}
+        self._resume_state["completed"][rid_completed] = ({"type": "http_resp", "id": rid_completed}, time.monotonic())
+        self.assertEqual(
+            self._active_http_ids(),
+            sorted([rid_inflight, rid_upload, rid_response]),
+        )
+        self.assertNotIn(rid_completed, self._active_http_ids())
+
+    async def test_reconnect_hello_redeclares_active_http_ids_after_dropped_error(self):
+        """If a relay drops Error before SDK sees it, next reconnect advertises active_http_ids again."""
+        from websockets.asyncio.server import serve
+
+        await self.peer.close()
+        await asyncio.wait_for(self.task, 1)
+        await self._close_shared_http_client()
+
+        first_closed = threading.Event()
+
+        class MultiChunkStream(httpx.AsyncByteStream):
+            def __init__(self, chunk_total, closed_event):
+                self.chunk_total = chunk_total
+                self.closed_event = closed_event
+
+            async def __aiter__(self):
+                for idx in range(self.chunk_total):
+                    yield f"chunk-{idx:02d}\n".encode()
+
+            async def aclose(self):
+                self.closed_event.set()
+
+        def handle_request(request):
+            if request.url.path == "/first-stream":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/event-stream"},
+                    stream=MultiChunkStream(20, first_closed),
+                )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=ChunkedStream([f"ok:{request.url.path}".encode()]),
+            )
+
+        hellos: list[dict] = []
+        results: list[tuple[str, int, bytes]] = []
+        first_rid = str(uuid.uuid4())
+        second_rid = str(uuid.uuid4())
+        third_rid = str(uuid.uuid4())
+        done_event = asyncio.Event()
+        connection_index = 0
+
+        async def peer_handler(ws):
+            nonlocal connection_index
+            connection_index += 1
+            attempt = connection_index
+            client_hello = json.loads(await ws.recv())
+            hellos.append(client_hello)
+            await ws.send(json.dumps(hello_frame(max_inflight=1, stream_window_frames=16)))
+
+            if attempt == 1:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "http_req",
+                            "id": first_rid,
+                            "method": "GET",
+                            "path": "/first-stream",
+                            "headers": [],
+                            "body": "",
+                        }
+                    )
+                )
+                begin = json.loads(await ws.recv())
+                assert begin["type"] == "http_resp_begin" and begin["id"] == first_rid
+                await ws.send(json.dumps({"type": "window", "id": first_rid, "credits": 16, "ack_offset": 0}))
+                for _ in range(16):
+                    raw = await ws.recv()
+                    assert isinstance(raw, bytes)
+                # Drop connection while chunk 17 is still blocked waiting for credits.
+                await ws.close()
+                return
+
+            if attempt == 2:
+                # Simulate relay dropping Execd's replayed Error before forwarding to SDK.
+                await ws.close()
+                return
+
+            if attempt == 3:
+                # SDK re-advertised first_rid in active_http_ids; peer sends Error before new requests.
+                await ws.send(
+                    json.dumps({"type": "error", "id": first_rid, "message": "downstream response closed"})
+                )
+                for rid, path in ((second_rid, "/next-1"), (third_rid, "/next-2")):
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "http_req",
+                                "id": rid,
+                                "method": "GET",
+                                "path": path,
+                                "headers": [],
+                                "body": "",
+                            }
+                        )
+                    )
+                    begin = json.loads(await ws.recv())
+                    assert begin["type"] == "http_resp_begin" and begin["id"] == rid, f"unexpected {begin}"
+                    await ws.send(json.dumps({"type": "window", "id": rid, "credits": 4, "ack_offset": 0}))
+                    data_raw = await ws.recv()
+                    assert isinstance(data_raw, bytes)
+                    env = BinaryEnvelope.decode(data_raw)
+                    end = json.loads(await ws.recv())
+                    assert end == {"type": "http_resp_end", "id": rid}
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "window",
+                                "id": rid,
+                                "credits": 0,
+                                "ack_offset": len(env.payload),
+                                "complete": True,
+                            }
+                        )
+                    )
+                    results.append((rid, begin["status"], env.payload))
+                done_event.set()
+                await ws.wait_closed()
+
+        client = TunnelClient("127.0.0.1:1", max_inflight=1, ping_interval=3600.0, ping_timeout=10.0)
+        original_async_client = tunnel_client.httpx.AsyncClient
+
+        def make_mock_client(*_args, **_kwargs):
+            return original_async_client(
+                transport=httpx.MockTransport(handle_request),
+                limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+            )
+
+        with (
+            mock.patch.object(tunnel_client, "_RECONNECT_DELAY", 0.02),
+            mock.patch.object(tunnel_client.httpx, "AsyncClient", side_effect=make_mock_client),
+        ):
+            async with serve(peer_handler, "127.0.0.1", 0, ping_interval=None) as server:
+                url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+                try:
+                    self.assertTrue(await asyncio.to_thread(client.start, url, 5))
+                    await asyncio.wait_for(done_event.wait(), 5)
+                    self.assertTrue(await asyncio.to_thread(first_closed.wait, 2))
+                finally:
+                    await asyncio.to_thread(client.stop)
+
+        self.assertGreaterEqual(len(hellos), 3)
+        self.assertEqual(hellos[0]["active_http_ids"], [])
+        self.assertEqual(hellos[1]["session_id"], hellos[0]["session_id"])
+        self.assertEqual(hellos[1]["active_http_ids"], [first_rid])
+        self.assertEqual(hellos[2]["session_id"], hellos[0]["session_id"])
+        self.assertEqual(hellos[2]["active_http_ids"], [first_rid])
+        self.assertEqual(
+            results,
+            [(second_rid, 200, b"ok:/next-1"), (third_rid, 200, b"ok:/next-2")],
+        )
 
 
 if __name__ == "__main__":
