@@ -73,7 +73,7 @@ WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求
 
 准入等待预算依次使用别名配置、实际模板版本的 `admission_wait_timeout_ms` 或默认 2000 ms，并受总期限约束。已绑定成员暂不可用时，请求进入同一队列，受相同的等待预算和队列上限约束。等待原成员恢复期间保留亲和，不计入新会话扩容需求。成员恢复或旧映射安全解除后，仍沿用首次入队的截止时间和排队顺序。没有就绪成员时，新会话可以排队等待冷启动。默认每个会话最多等待 32 个请求，每池最多 1000 个。队列已满返回 429 和 `admission_queue_full`。容量超时且确认未准入时返回 429、`RESOURCE_EXHAUSTED`、`admission_wait_timeout` 和 `outcome=not_started`。请求总期限或路由查证超时返回 503。关闭中的会话和重复请求 ID 返回 409。已排队请求在截止前重试时，如果原等待记录已被撤销或清理，也返回 409，避免旧请求进入新映射。
 
-网关向 Harness 透传 `X-Request-Id`，未给出时生成 UUID。准入后仅向已绑定的运行代次发送请求。转发结果未知时通过原请求 ID 核对业务结果，不自动重放。
+网关向 Harness 透传 `X-Request-Id`，未给出时生成 UUID。准入后仅向已绑定的运行代次发送请求。转发结果未知时通过原请求 ID 查询收据并核对业务结果，不自动重放。
 
 客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。有效 TTL 为正且 Session 没有其他在途或排队请求时，开始空闲计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
@@ -131,11 +131,17 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 
 ### 共享池管理
 
-共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池状态查询与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询该租户的池状态。
+共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池状态、成员分页和会话查询与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询该租户的池与会话。
 
 | 操作 | 路径和参数 |
 | --- | --- |
 | 查看池状态 | `GET /`，返回 `pool.scale_revision`、目标数量、已占用服务名额 `committed_slots`、可服务实例数 `serving_members`、待清理数 `cleanup_pending`、状态计数、准入压力和 Ready 缺口 |
+| 分页看成员 | `GET /members?page_size=50`，`page_size` 默认 50、范围 1–100；继续使用返回的 `next_page_token` |
+| 查看会话和收据 | `GET /sessions/{sessionId}` 或 `GET /sessions/{sessionId}/requests/{requestId}` |
+
+成员列表的 `page_token` 是不透明游标，绑定认证租户、模板和别名，不能跨池复用。仅 `/members` 接受查询参数；非法 `page_size`、非法或跨作用域 `page_token`，以及其他池管理查询携带查询参数均返回 400。并发成员变化期间不保证分页快照一致。不存在的池、Session 或请求收据返回 404；Session 解绑后查询会话返回 404，已结算的请求收据在保留期内仍可通过收据路径独立查询。
+
+请求收据查询返回当前 `phase`、`forwarding_unix_ms` 和 `updated_unix_ms` 等字段。`forwarding_unix_ms` 是请求首次从 `reserved` 进入 `forwarding` 时的 Store 时间，之后续租和结算均保留该值；没有进入转发的请求可能因无可用路由直接结算，此时 `phase` 为 `completed` 且 `forwarding_unix_ms` 为 `null`。`completed` 仅表示收据已结算，`forwarding_unix_ms` 非空只说明入口曾进入转发阶段，不证明 Harness 已接收或执行业务请求。
 
 切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。权重归零或已移除版本的目标数为零。池满时仍保留新版本的预留目标，旧成员隔离并排空后释放服务名额。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。
 
