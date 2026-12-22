@@ -137,8 +137,9 @@ window, EXECD can no longer distinguish the ID from one never submitted.
 Adxlet supplies `ADX_ENVIRONMENT_ID`, `ADX_RUNTIME_ID` and `ADX_OWNERSHIP_GENERATION` through sandboxd. When the node configures `runtime_control`, Execd initiates a bidirectional gRPC stream using the node-injected `ADX_RUNTIME_CONTROL_ADDRESS` and execution-scoped `ADX_RUNTIME_CONTROL_TOKEN`. It sends readiness, probe failure and checkpoint state, and receives Status/Prepare/Abort/Finish commands. Otherwise runtime cooperation uses the HTTP listener. Both transports share the same control state machine. See the [stream contract](../../api/proto/runtime-control.md), [HTTP contract](../../api/http/runtime-control.md), and [node configuration](../../../docs/deployment/runtime-control-stream.md).
 
 Execd preserves the application variable `ADX_TOKEN` in managed workload,
-command and PTY environments. Other `ADX_` variables remain reserved and are
-filtered from those child environments and rejected as command overrides.
+command and PTY environments. It filters all other `ADX_*` variables and all
+`EXECD_*` and `RRT_*` variables from these environments on startup and restore.
+Command overrides using reserved keys are rejected.
 This exception is independent of API Server and Ingress HTTP token validation.
 
 Checkpoint restore validates the new execution identity, refreshes child environment and HTTP credentials, retires inherited connections, replaces the HTTP listening socket after its previous accept task exits, and rearms tunnel listeners. The HTTP socket is bound afresh so neither its checkpoint-era readiness state nor its pending accept backlog is reused; Node readiness waits for the restored HTTP control endpoint. Missing or stale restored identity leaves the runtime unavailable. Backend handoff uses `/proc/gvisor/checkpoint` or `ADX_CHECKPOINT_HANDOFF_FILE`; the restored environment comes from `/proc/gvisor/spec_environ` or `ADX_ENV_FILE`. The checkpointed process environment must also carry the same `EXECD_UMASK` as the restored environment; because a running process keeps its checkpointed mask, a changed value rejects the restore.

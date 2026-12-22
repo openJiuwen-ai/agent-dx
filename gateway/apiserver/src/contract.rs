@@ -933,11 +933,10 @@ pub fn create_spec_with_oversubscription(
         return Err(invalid("resources cannot be negative"));
     }
     let policy = affinities(r.affinities, r.labels)?;
-    if r.env.keys().any(|k| {
-        (k.starts_with("ADX_") && k != "ADX_TOKEN")
-            || k == "EXECD_HTTP_TOKEN"
-            || k.starts_with("EXECD_TUNNEL_")
-    }) {
+    if r.env
+        .keys()
+        .any(|key| adx_core::execution::is_reserved_env_key(key))
+    {
         return Err(invalid("reserved environment key"));
     }
     let restart = r

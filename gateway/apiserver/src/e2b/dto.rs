@@ -229,8 +229,8 @@ impl CreateRequest {
         }
         if self
             .env_vars
-            .iter()
-            .any(|(key, _)| key.starts_with("ADX_") || key.starts_with("EXECD_"))
+            .keys()
+            .any(|key| adx_core::execution::has_runtime_env_prefix(key))
         {
             return Err(ValidationError::invalid("reserved environment variable"));
         }
@@ -645,6 +645,9 @@ mod tests {
             ("A\0", "v"),
             ("A", "v\0"),
             ("ADX_ENVD_PATH", "/untrusted"),
+            ("ADX_TOKEN", "v"),
+            ("EXECD_SAMPLE", "v"),
+            ("RRT_SAMPLE", "v"),
         ] {
             let request: CreateRequest =
                 serde_json::from_value(json!({"envVars": BTreeMap::from([(key, value)])})).unwrap();

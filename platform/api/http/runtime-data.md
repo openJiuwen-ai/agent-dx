@@ -92,6 +92,8 @@ SDK `commands.run` 的默认／长等待路径和后台命令使用 `process.sta
 有效别名掩盖错误。保留现有别名选取顺序：`cmd`／`command`、`cwd`／`working_dir`、
 `envs`／`env`。命令省略或为空字符串仍执行空命令；cwd、envs 及其别名允许 null，
 环境变量对象的值必须全部为字符串。timeout 不接受 null、布尔值或数字字符串。
+`process.exec` 和 `process.start` 禁止覆盖 `ADX_`、`EXECD_`、`RRT_` 前缀的保留变量，
+应用变量 `ADX_TOKEN` 除外。
 合法请求的非零退出码、启动失败与执行超时仍使用原有命令结果，不作为参数类型错误。
 
 `process.start.timeout` 省略或零不设置执行截止；正值到期终止进程组。

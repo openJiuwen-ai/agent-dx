@@ -11,6 +11,10 @@ On sandboxd, an explicitly selected rootfs skips the built-in profile's
 override. For an OCI image with no request or node override, sandboxd uses
 the image's `PATH` if present and otherwise its runtime template.
 
+The public `env` map rejects keys prefixed with `ADX_`, `EXECD_` or `RRT_`,
+except for the application variable `ADX_TOKEN`. Platform settings are injected
+after validation. E2B `envVars` reserves all three prefixes without exception.
+
 `preferImagePath=true` asks sandboxd to prefer an OCI image's `PATH` over the
 request's value; when the image has no `PATH`, the request remains the fallback.
 Omitted or `false` preserves the fresh-create behavior above. `processUser` takes
