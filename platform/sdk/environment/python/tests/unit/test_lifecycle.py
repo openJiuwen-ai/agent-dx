@@ -2,7 +2,7 @@ import gc
 import inspect
 import os
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import adx_environment
 from adx_environment import ConnectionConfig, Environment
@@ -532,7 +532,7 @@ class LifecycleTests(unittest.TestCase):
         client.update_network_policy.return_value = {"success": outcome == "success"}
         if outcome == "transport-error":
             client.update_network_policy.side_effect = OSError("connection lost")
-        tunnel = Mock()
+        tunnel = MagicMock()
         tunnel.start.return_value = True
         events = Mock()
         events.attach_mock(client.update_network_policy, "update")
@@ -551,6 +551,8 @@ class LifecycleTests(unittest.TestCase):
                 with self.assertRaises(error):
                     environment.update_network_policy(None)
                 self.assertEqual(events.mock_calls, [call.update("environment-1", {})])
+            tunnel.policy_update.assert_called_once_with()
+            tunnel.policy_update.return_value.__exit__.assert_called_once()
 
 
 if __name__ == "__main__":
