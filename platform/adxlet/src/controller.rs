@@ -546,6 +546,7 @@ fn spawn_controller(
         pause_publication_pending: false,
         retired: false,
         authority_fenced,
+        authority_recovery_due: None,
         recovery_pending: false,
         obsolete_checkpoints,
         idle: None,
@@ -745,9 +746,13 @@ fn spawn_controller(
                 reply,
                 trace,
             } = envelope;
-            let trace = match &command {
-                Command::CheckAuthority(check, _) => controller.authority_trace(check),
-                _ => trace,
+            let (trace, authority_reason) = match &command {
+                Command::CheckAuthority(check, _) => {
+                    let reason = controller.authority_trace_reason(check);
+                    let trace = reason.is_some().then(|| controller.authority_trace());
+                    (trace, reason)
+                }
+                _ => (trace, None),
             };
             if let Some(trace) = &trace {
                 trace.attribute("environment.id", controller.record.spec.id.clone());
@@ -757,7 +762,7 @@ fn spawn_controller(
             let retry_count = controller.record.restart_attempts.to_string();
             // Keep the large command future out of the actor's tracing wrappers.
             // Commands still execute serially within this task.
-            let dispatch = Box::pin(controller.dispatch(command, reply));
+            let dispatch = Box::pin(controller.dispatch(command, reply, authority_reason));
             if let Some(trace) = trace {
                 let work = trace.scope(|| {
                     adx_observability::trace::with_current_context(async {
@@ -798,7 +803,12 @@ fn spawn_controller(
 }
 
 impl Controller {
-    async fn dispatch(&mut self, command: Command, reply: Reply) {
+    async fn dispatch(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        authority_reason: Option<(&'static str, Option<&'static str>)>,
+    ) {
         let command = match command {
             Command::RestoreTimer(entry, saved_at, ack) => {
                 let _ = ack.send(self.restore_handoff_timer(&entry, saved_at));
@@ -838,11 +848,48 @@ impl Controller {
             Command::CheckAuthority(mut check, ack) => {
                 check.recover |= self.recovery_pending;
                 let recovering = check.recover;
+                let had_pending_diagnostic = self.authority_recovery_due.is_some();
+                let was_unclean = self.authority_fenced
+                    || self.recovery_pending
+                    || self.retired
+                    || had_pending_diagnostic;
+                // Healthy cycles keep the original fast path and avoid cloning
+                // the full record or emitting diagnostics.
+                let before_record = authority_reason.is_some().then(|| self.record.clone());
+                let before_durability = self.durability;
+                let before_retired = self.retired;
                 let authority = check.record.clone();
                 self.authority_fenced = true;
                 let result = self.check_authority(*check).await;
-                if result.is_err() {
+                let changed_diff = before_record
+                    .as_ref()
+                    .and_then(|before| authority::first_record_diff(before, &self.record));
+                let durability_changed = before_durability != self.durability;
+                let retired_changed = before_retired != self.retired;
+                let changed = changed_diff.is_some() || durability_changed || retired_changed;
+                let recovered = authority::reconciliation_recovered(&result, was_unclean);
+                let (reason_label, reason_diff) = authority_reason.unwrap_or(("stable", None));
+                let changed_field = changed_diff
+                    .or_else(|| durability_changed.then_some("durability"))
+                    .or_else(|| retired_changed.then_some("retired"))
+                    .unwrap_or("");
+                if let Err(error) = &result {
                     adx_observability::trace::error();
+                    adx_observability::warn!(
+                        event = "environment_authority_reconciliation",
+                        environment_id = %self.record.spec.id,
+                        outcome = "error",
+                        reason = reason_label,
+                        diff = reason_diff.unwrap_or(""),
+                        state = ?self.record.state,
+                        revision = self.record.revision,
+                        durability = ?self.durability,
+                        changed,
+                        changed_fields = changed_field,
+                        recovered = false,
+                        error = %adx_core::observation::bounded_detail(&error.to_string()),
+                        "Environment authority reconciliation failed"
+                    );
                     if let Some(authority) = authority {
                         let route = if self.record.assignment == authority.assignment
                             && self.record.revision >= authority.revision
@@ -866,6 +913,27 @@ impl Controller {
                             adx_observability::warn!(environment_id=%route.spec.id, %error, "environment route recovery deferred");
                         }
                     }
+                } else if changed || recovered {
+                    let (log_reason, log_diff) = if recovered && authority_reason.is_none() {
+                        self.authority_recovery_due
+                            .unwrap_or((reason_label, reason_diff))
+                    } else {
+                        (reason_label, reason_diff)
+                    };
+                    adx_observability::info!(
+                        event = "environment_authority_reconciliation",
+                        environment_id = %self.record.spec.id,
+                        outcome = if recovered { "recovered" } else { "changed" },
+                        reason = log_reason,
+                        diff = changed_diff.or(log_diff).unwrap_or(""),
+                        state = ?self.record.state,
+                        revision = self.record.revision,
+                        durability = ?self.durability,
+                        changed,
+                        changed_fields = changed_field,
+                        recovered,
+                        "Environment authority reconciliation updated"
+                    );
                 }
                 self.authority_fenced = result.is_err();
                 // Retry suspended Running bindings and preserve takeover recovery.
@@ -873,6 +941,14 @@ impl Controller {
                 self.recovery_pending = (recovering
                     && (result.is_err() || matches!(&result, Ok(AuthorityResult::Stale))))
                     || (self.record.state == EnvironmentState::Running && result.is_err());
+                self.authority_recovery_due = match &result {
+                    Err(_) => Some((reason_label, reason_diff.or(changed_diff))),
+                    Ok(AuthorityResult::Current | AuthorityResult::Retired) => None,
+                    Ok(AuthorityResult::Stale) if was_unclean => self
+                        .authority_recovery_due
+                        .or(Some((reason_label, reason_diff))),
+                    Ok(AuthorityResult::Stale) => None,
+                };
                 self.publish_view();
                 let _ = ack.send(result);
                 return;
@@ -1213,6 +1289,8 @@ struct Controller {
     pause_publication_pending: bool,
     retired: bool,
     authority_fenced: bool,
+    // Latest unresolved reconciliation diagnostic, preserved across stale catalogs.
+    authority_recovery_due: Option<(&'static str, Option<&'static str>)>,
     // Retrying full recovery must not consume a fresh claim fenced only by comparison.
     recovery_pending: bool,
     obsolete_checkpoints: Vec<adx_core::CheckpointArtifact>,

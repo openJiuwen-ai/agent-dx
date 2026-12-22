@@ -15,7 +15,12 @@ use opentelemetry_sdk::{
     Resource,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, future::Future, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Attribute values are bounded so request bodies or user paths cannot inflate spans.
 pub const MAX_ATTRIBUTE_BYTES: usize = 1024;
@@ -145,6 +150,52 @@ pub fn derived_trace_id(correlation: &str) -> String {
     derived_ids(correlation).0.to_string()
 }
 
+static SUPPRESSED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_unsampled_context() -> Context {
+    let sequence = SUPPRESSED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let seed = format!("{}-{nanos}-{sequence}", std::process::id());
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut trace_bytes = [0u8; 16];
+    trace_bytes.copy_from_slice(&digest[..16]);
+    if trace_bytes.iter().all(|byte| *byte == 0) {
+        trace_bytes[15] = 1;
+    }
+    let mut span_bytes = [0u8; 8];
+    span_bytes.copy_from_slice(&digest[16..24]);
+    if span_bytes.iter().all(|byte| *byte == 0) {
+        span_bytes[7] = 1;
+    }
+    Context::new().with_remote_span_context(SpanContext::new(
+        TraceId::from_bytes(trace_bytes),
+        SpanId::from_bytes(span_bytes),
+        TraceFlags::default(),
+        true,
+        TraceState::default(),
+    ))
+}
+
+fn unsampled_context(parent: &Context) -> Context {
+    if !parent.has_active_span() {
+        return fresh_unsampled_context();
+    }
+    let parent_span = parent.span();
+    let span_context = parent_span.span_context();
+    if !span_context.is_valid() {
+        return fresh_unsampled_context();
+    }
+    Context::new().with_remote_span_context(SpanContext::new(
+        span_context.trace_id(),
+        span_context.span_id(),
+        TraceFlags::default(),
+        true,
+        span_context.trace_state().clone(),
+    ))
+}
+
 pub struct Trace {
     context: Context,
 }
@@ -219,6 +270,12 @@ impl Trace {
     }
     pub fn child(name: &'static str) -> Self {
         Self::start(name, Context::current(), SpanKind::Internal)
+    }
+    /// Root-style span for a telemetry-silent flow. Descendants inherit the
+    /// unsampled parent context and stay non-recording without becoming roots.
+    pub fn suppressed_child(name: &'static str) -> Self {
+        let context = unsampled_context(&Context::current());
+        Self::start(name, context, SpanKind::Internal)
     }
     /// Client-side span that continues the current trace.
     pub fn client(name: &'static str) -> Self {
