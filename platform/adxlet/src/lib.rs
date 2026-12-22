@@ -150,6 +150,8 @@ pub struct RuntimeRootfsIdentity {
 }
 
 /// Inputs scoped to one Start/Restore. Forward the entire launch through adapters.
+/// Replaying the same execution must reuse the original token. Drivers may return
+/// a cached address without updating the credentials of the running Execd.
 /// Only callers without a control endpoint may omit the token. Never persist it in the spec.
 #[derive(Clone, Copy)]
 pub struct RuntimeLaunch<'a> {

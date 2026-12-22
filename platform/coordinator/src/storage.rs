@@ -759,7 +759,17 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
         if previous.runtime.id == r.runtime.id
             && previous.runtime.control_token_hash != r.runtime.control_token_hash
         {
-            return Err(Error::Conflict);
+            // Invalidation can precede the first publication. The release checks
+            // above still apply when cleanup reports the execution's first hash.
+            let late_cleanup = old.invalidated
+                && previous.runtime.control_token_hash.is_none()
+                && matches!(
+                    r.state,
+                    EnvironmentState::Failed | EnvironmentState::Deleted
+                );
+            if !late_cleanup {
+                return Err(Error::Conflict);
+            }
         }
         let restarting = previous.state == EnvironmentState::Failed
             && previous.restart_pending

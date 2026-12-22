@@ -1675,7 +1675,8 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
 async fn router_forwards_control_tokens_on_direct_start_and_restore() {
     let spec = spec();
     let server = Server::default();
-    server.release.add_permits(1);
+    // Let unexpected duplicate requests reach the count assertion without blocking.
+    server.release.add_permits(3);
     let (adapter, _harness) = connect_with_env(
         server.clone(),
         HashMap::from([(
@@ -1691,16 +1692,24 @@ async fn router_forwards_control_tokens_on_direct_start_and_restore() {
         spec: &spec,
         control_token: Some(&first),
     };
-    router.start(launch, "i-1", 1, &[]).await.unwrap();
+    let ip = router.start(launch, "i-1", 1, &[]).await.unwrap();
+    assert_eq!(router.start(launch, "i-1", 1, &[]).await.unwrap(), ip);
     let checkpoint = tempfile::tempdir().unwrap();
     let restored = adxlet::RuntimeLaunch {
         spec: &spec,
         control_token: Some(&second),
     };
-    router
+    let restored_ip = router
         .restore(restored, "i-2", 2, &[], checkpoint.path())
         .await
         .unwrap();
+    assert_eq!(
+        router
+            .restore(restored, "i-2", 2, &[], checkpoint.path())
+            .await
+            .unwrap(),
+        restored_ip
+    );
     let requests = server.starts.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].envs["ADX_RUNTIME_CONTROL_TOKEN"], first);

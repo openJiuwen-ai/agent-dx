@@ -485,29 +485,33 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
             .env
             .insert("JIUWENSWARM_ADX_API_TOKEN".into(), "platform-secret".into());
         let router = adxlet::runtime_router::RuntimeRouter::new(None, Some(driver)).unwrap();
-        router
-            .start(
-                adxlet::RuntimeLaunch {
-                    spec: &environment,
-                    control_token: Some(&"ab".repeat(32)),
-                },
-                "tenant-agent-1",
-                1,
-                &[],
-            )
+        let token = "ab".repeat(32);
+        let launch = adxlet::RuntimeLaunch {
+            spec: &environment,
+            control_token: Some(&token),
+        };
+        let ip = router
+            .start(launch, "tenant-agent-1", 1, &[])
             .await
             .unwrap();
+        assert_eq!(
+            router
+                .start(launch, "tenant-agent-1", 1, &[])
+                .await
+                .unwrap(),
+            ip
+        );
         let calls = fixture.backend.calls.lock().unwrap();
-        let create = &calls
+        let mut creates = calls
             .iter()
-            .find(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes")
-            .unwrap()
-            .2;
-        let exec = &calls
+            .filter(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes");
+        let create = &creates.next().unwrap().2;
+        assert!(creates.next().is_none());
+        let mut execs = calls
             .iter()
-            .find(|(_, p, _)| p.ends_with("/exec_background"))
-            .unwrap()
-            .2;
+            .filter(|(_, p, _)| p.ends_with("/exec_background"));
+        let exec = &execs.next().unwrap().2;
+        assert!(execs.next().is_none());
         let policy_environment = if class == "conch" {
             &create["policy"]["conch"]["env"]
         } else {
@@ -520,7 +524,7 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
             .get("JIUWENSWARM_ADX_API_TOKEN")
             .is_none());
         assert!(policy_environment["ADX_ENVIRONMENT_ID"].is_string());
-        assert_eq!(exec["env"]["ADX_RUNTIME_CONTROL_TOKEN"], "ab".repeat(32));
+        assert_eq!(exec["env"]["ADX_RUNTIME_CONTROL_TOKEN"], token);
         assert_eq!(
             exec["env"]["JIUWENSWARM_ADX_API_TOKEN"],
             json!("platform-secret")
