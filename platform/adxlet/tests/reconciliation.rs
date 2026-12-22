@@ -178,6 +178,10 @@ impl RuntimeDriver for Backend {
 }
 #[async_trait]
 impl Readiness for Backend {
+    async fn check_data_plane(&self, _: &EnvironmentRecord) -> Result<()> {
+        Ok(())
+    }
+
     async fn wait_ready(&self, record: &EnvironmentRecord) -> Result<()> {
         self.recovery_fault(&record.spec.id, "readiness")?;
         self.readiness_calls

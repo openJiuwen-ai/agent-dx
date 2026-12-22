@@ -57,6 +57,7 @@ tonic-build = "0.12"
 
 [dev-dependencies]
 adx-egress = { path = "../../gateway/egress" }
+data-plane-gateway = { path = "../../gateway", features = ["mock-e2e"] }
 opentelemetry = { version = "0.31", features = ["trace"] }
 opentelemetry_sdk = { version = "0.31", features = ["trace", "testing"] }
 tokio = { version = "1", features = ["test-util"] }

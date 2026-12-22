@@ -70,6 +70,7 @@ struct RouteKey {
 
 struct RouteBinding {
     quiescing: bool,
+    runtime_unavailable: bool,
     environment_ip: IpAddr,
     revision_tx: watch::Sender<u64>,
 }
@@ -83,29 +84,18 @@ impl Relay {
         revision: u64,
         close: bool,
     ) -> io::Result<bool> {
-        let key = RouteKey {
-            instance_id: instance.into(),
-            workload_id: runtime.into(),
-        };
-        let mut routes = self
-            .route_shard(&key)
-            .write()
-            .map_err(|_| io::Error::other("route registry unavailable"))?;
-        let binding = routes
-            .get_mut(&key)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "binding missing"))?;
-        if !close {
-            binding.quiescing = false;
-            return Ok(false);
-        }
-        let (current, active) = self
-            .instance_activity(instance)
-            .ok_or_else(|| io::Error::other("activity unavailable"))?;
-        if current != revision || active != 0 {
-            return Ok(false);
-        }
-        binding.quiescing = true;
-        Ok(true)
+        self.update_admission(instance, runtime, |binding| {
+            if close {
+                let (current, active) = self
+                    .instance_activity(instance)
+                    .ok_or_else(|| io::Error::other("activity unavailable"))?;
+                if current != revision || active != 0 {
+                    return Ok(false);
+                }
+            }
+            binding.quiescing = close;
+            Ok(close)
+        })
     }
     /// Close new CONNECT admission without cancelling accepted streams. The
     /// caller must observe zero activity before retiring or checkpointing.
@@ -113,6 +103,30 @@ impl Relay {
         if self.activity.is_none() {
             return Err(io::Error::other("activity unavailable"));
         }
+        self.update_admission(instance, runtime, |binding| {
+            binding.quiescing = true;
+            Ok(())
+        })
+    }
+
+    pub(super) fn set_runtime_unavailable(
+        &self,
+        instance: &str,
+        runtime: &str,
+        unavailable: bool,
+    ) -> io::Result<()> {
+        self.update_admission(instance, runtime, |binding| {
+            binding.runtime_unavailable = unavailable;
+            Ok(())
+        })
+    }
+
+    fn update_admission<T>(
+        &self,
+        instance: &str,
+        runtime: &str,
+        update: impl FnOnce(&mut RouteBinding) -> io::Result<T>,
+    ) -> io::Result<T> {
         let key = RouteKey {
             instance_id: instance.into(),
             workload_id: runtime.into(),
@@ -124,8 +138,7 @@ impl Relay {
         let binding = routes
             .get_mut(&key)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "binding missing"))?;
-        binding.quiescing = true;
-        Ok(())
+        update(binding)
     }
 
     pub fn new(policy: GatewayPolicy) -> Self {
@@ -268,6 +281,17 @@ impl Relay {
         workload_id: String,
         environment_ip: IpAddr,
     ) {
+        self.activate_route_with_availability(instance_id, workload_id, environment_ip, false)
+            .await;
+    }
+
+    pub(super) async fn activate_route_with_availability(
+        &self,
+        instance_id: String,
+        workload_id: String,
+        environment_ip: IpAddr,
+        runtime_unavailable: bool,
+    ) {
         if let Some(tracker) = &self.activity {
             tracker.register(&instance_id);
         }
@@ -288,6 +312,7 @@ impl Relay {
             key,
             RouteBinding {
                 quiescing: false,
+                runtime_unavailable,
                 environment_ip,
                 revision_tx,
             },
@@ -496,6 +521,10 @@ impl Relay {
                 send_error(&mut respond, StatusCode::CONFLICT);
                 return;
             };
+            if binding.environment_ip == target.target_ip && binding.runtime_unavailable {
+                send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE);
+                return;
+            }
             if binding.environment_ip != target.target_ip || binding.quiescing {
                 if binding.quiescing && !passive {
                     if let Some(tracker) = &self.activity {

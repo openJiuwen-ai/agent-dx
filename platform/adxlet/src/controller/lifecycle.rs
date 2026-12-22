@@ -700,21 +700,25 @@ impl Controller {
         }
         self.capture_preparation = None;
         self.transition(Event::Pause)?;
-        let retired = self
-            .services
-            .routes
-            .retire(&self.record)
-            .await
-            .and_then(|()| {
-                if tokio::time::Instant::now() >= deadline {
-                    Err(Error::Unavailable(
-                        "pause deadline exceeded before checkpoint".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            });
-        if let Err(error) = retired {
+        // Before capture, a failed detach can roll back to this execution. A
+        // suspension preserves any runtime gate when that happens.
+        let preserve_gate =
+            self.services.routes.runtime_admission(&self.record).await == Some(true);
+        let detached = if preserve_gate {
+            self.services.routes.suspend(&self.record).await
+        } else {
+            self.services.routes.retire(&self.record).await
+        };
+        let detached = detached.and_then(|()| {
+            if tokio::time::Instant::now() >= deadline {
+                Err(Error::Unavailable(
+                    "pause deadline exceeded before checkpoint".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = detached {
             let abort = services
                 .cooperation
                 .abort_unstarted(&self.record, &request.operation_id)

@@ -90,6 +90,16 @@ requests across full sync and proxy restart. Adxlet detects proxy restarts
 and replays its in-memory binding catalog; after its own restart it first obtains
 the authoritative Coordinator catalog.
 
+`SetEnvironmentAdmission` can close new CONNECT streams for a runtime whose
+availability cannot be verified. It checks the Environment, runtime, ownership
+generation, Relay session, synchronization epoch and admission revision. This
+gate is independent of planned quiesce and preserves accepted streams. Relay
+preserves a closed gate for the same execution before serving a replaced catalog.
+A live takeover transfers
+the gate for an unchanged live execution. A binding installed during takeover
+stays closed until the new controller verifies readiness. A client opening a new
+CONNECT on a closed execution receives HTTP 503.
+
 `NodeActivityService.ReportSnapshot` sends complete snapshots to Adxlet at
 `adxlet.sock`. Each report carries a registered proxy session ID and a
 strictly increasing sequence. The receiver rejects foreign sessions and

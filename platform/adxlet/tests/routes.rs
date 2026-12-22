@@ -86,6 +86,7 @@ fn active(generation: u64, revision: u64) -> UpdateBindingRequest {
         environment_id: "i".into(),
         ownership_generation: generation,
         binding_revision: revision,
+        runtime_unavailable: false,
         binding: Some(Binding::Active(RuntimeTarget {
             runtime_id: format!("i-{generation}"),
             ip: "10.0.0.2".into(),
@@ -165,6 +166,7 @@ async fn superseded_execution_cleanup_preserves_the_new_owners_binding() {
     routes.begin_reconcile().await.unwrap();
     routes.seed_recovery(&current).await.unwrap();
     routes.finish_reconcile().await.unwrap();
+    routes.complete_reconcile().await.unwrap();
     routes
         .retire(&record())
         .await
@@ -572,6 +574,10 @@ async fn startup_snapshot_gates_traffic_and_proxy_restart_replays_local_catalog(
     adapter.finish_reconcile().await.unwrap();
     adapter.complete_reconcile().await.unwrap();
     assert!(proxy.ready());
+    adapter
+        .set_runtime_unavailable(&record(), true)
+        .await
+        .unwrap();
     let old = handler.inspect().await;
     assert_eq!(old.sync_epoch, before.sync_epoch + 1);
     assert_ne!(old.controller_session_id, before.controller_session_id);
@@ -596,10 +602,16 @@ async fn startup_snapshot_gates_traffic_and_proxy_restart_replays_local_catalog(
     assert!(!replacement.ready());
     adapter.ensure_synced().await.unwrap();
     assert!(replacement.ready());
+    assert_eq!(adapter.runtime_admission(&record()).await, Some(true));
     assert_eq!(
         new.apply(delayed).await.unwrap_err().code(),
         tonic::Code::FailedPrecondition
     );
+    adapter
+        .set_runtime_unavailable(&record(), false)
+        .await
+        .unwrap();
+    assert_eq!(adapter.runtime_admission(&record()).await, Some(false));
     adapter.retire(&record()).await.unwrap();
 }
 #[tokio::test]

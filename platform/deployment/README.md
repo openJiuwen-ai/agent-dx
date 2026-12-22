@@ -61,8 +61,12 @@ adxctl --config /etc/adx/deployment.yaml upgrade-adxlet query --task-id release
 ```
 
 Apply requires exactly one of `--binary` and `--binary-url`, with standalone
-adxlet and Relay processes. Fetch and rollback pinning finish before stopping
-the old adxlet. Apply is asynchronous; reuse the same task and attempt when
+adxlet and Relay processes. Roll out the release that introduces runtime
+admission with matched adxlet and Relay binaries. Subsequent adxlet-only
+replacements require a Relay that advertises runtime admission support. A
+rollback to an adxlet without that support requires a paired node rollout when
+live bindings still have closed runtime admission gates.
+Fetch and rollback pinning finish before stopping the old adxlet. Apply is asynchronous; reuse the same task and attempt when
 recovering a lost response or unknown outcome. A process upgrade changes the
 running adxlet. With a nonempty `ADX_POD_UID`, the successful version is also
 recorded in `upgrade-adxlet/task.json` for supervisor restarts within that Pod.

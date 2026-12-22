@@ -421,12 +421,32 @@ pub trait Readiness: Send + Sync {
             Ok(())
         }
     }
+    /// Actively verify the same execution's Execd endpoint from this node.
+    async fn check_data_plane(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.wait_ready(record).await
+    }
     /// Runtime execution and the platform runtime service must both be ready.
     async fn wait_ready(&self, record: &EnvironmentRecord) -> Result<()>;
 }
 
 #[async_trait]
 pub trait Routes: Send + Sync {
+    /// Control new CONNECT admission for an unavailable execution.
+    async fn set_runtime_unavailable(
+        &self,
+        _record: &EnvironmentRecord,
+        _closed: bool,
+    ) -> Result<()> {
+        Err(Error::Unavailable(
+            "runtime admission is unsupported".into(),
+        ))
+    }
+    /// Whether runtime admission is closed for this execution. A closed gate
+    /// remains observable while its binding is suspended.
+    async fn runtime_admission(&self, _record: &EnvironmentRecord) -> Option<bool> {
+        None
+    }
+
     /// Close new business streams and wait for already accepted streams to end.
     /// A caller-supplied deadline bounds the wait; failure may leave admission
     /// closed, so callers retaining a Running execution must reopen it.
