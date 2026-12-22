@@ -35,7 +35,7 @@ struct Server {
     transport_error: bool,
     transport_error_after_start: bool,
     invalid_argument: bool,
-    unsettled_error: Option<tonic::Code>,
+    unsettled_error: Arc<Mutex<Option<tonic::Code>>>,
     settled_error: Option<tonic::Code>,
     settled_error_after_start: bool,
     retain_after_delete: bool,
@@ -66,7 +66,7 @@ impl Default for Server {
             transport_error: false,
             transport_error_after_start: false,
             invalid_argument: false,
-            unsettled_error: None,
+            unsettled_error: Arc::default(),
             settled_error: None,
             settled_error_after_start: false,
             retain_after_delete: false,
@@ -108,7 +108,7 @@ impl sandbox_service_server::SandboxService for Server {
         if self.invalid_argument {
             return Err(Status::invalid_argument("invalid start request"));
         }
-        if let Some(code) = self.unsettled_error {
+        if let Some(code) = *self.unsettled_error.lock().unwrap() {
             return Err(Status::new(
                 code,
                 "runtime start failed without settlement proof",
@@ -738,6 +738,58 @@ async fn host_path_creation_rejection_never_falls_back_or_retries() {
     let starts = server.starts.lock().unwrap();
     assert_eq!(starts.len(), 1);
     assert!(starts[0].mounts[0].create_if_missing);
+}
+
+#[tokio::test]
+async fn host_path_creation_restore_without_settlement_reconciles_before_a_new_execution() {
+    let server = Server {
+        host_path_creation: true,
+        unsettled_error: Arc::new(Mutex::new(Some(tonic::Code::FailedPrecondition))),
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let leaf = root.path().join("leaf");
+    let mut environment = spec();
+    environment.execution.mounts.push(local_directory(&leaf));
+    let restore = |id, generation| adapter.restore(&environment, id, generation, &[], root.path());
+
+    server.release.add_permits(2);
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::BackendFailure {
+            code: adx_core::BackendFailureCode::FailedPrecondition,
+            ..
+        })
+    ));
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::Unavailable(message)) if message.contains("requires reconciliation")
+    ));
+    assert_eq!(server.starts.lock().unwrap().len(), 1);
+    assert!(!leaf.exists());
+
+    adapter.remove("rejected").await.unwrap();
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.starts_with("list:")));
+    *server.unsettled_error.lock().unwrap() = None;
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::Conflict)
+    ));
+    assert_eq!(server.starts.lock().unwrap().len(), 1);
+    restore("recovered", 2).await.unwrap();
+    adapter.remove("recovered").await.unwrap();
+    assert!(!leaf.exists());
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert!(starts
+        .iter()
+        .all(|s| s.checkpoint_info.is_some() && s.mounts[0].create_if_missing));
 }
 
 #[cfg(target_os = "linux")]
@@ -1531,7 +1583,7 @@ async fn every_start_error_is_failed_and_absence_allows_cleanup() {
         // Every failed create is terminal for this execution identity.
         // A definite rejection needs no late-result cleanup retry.
         let (adapter, _server) = connect(Server {
-            unsettled_error: Some(code),
+            unsettled_error: Arc::new(Mutex::new(Some(code))),
             ..Default::default()
         })
         .await;
@@ -2304,7 +2356,7 @@ async fn backend_start_errors_preserve_non_timeout_status_and_message() {
         tonic::Code::DeadlineExceeded,
     ] {
         let (adapter, _server) = connect(Server {
-            unsettled_error: Some(code),
+            unsettled_error: Arc::new(Mutex::new(Some(code))),
             ..Default::default()
         })
         .await;
