@@ -26,7 +26,7 @@ import ssl
 import threading
 import time
 import uuid
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -54,6 +54,10 @@ from .tunnel_protocol import (
 logger = logging.getLogger(__name__)
 
 _RECONNECT_DELAY = 1.0
+# Allow the calling thread to enter the next back-to-back update before
+# releasing a pending dial. This is independent of the policy RPC duration.
+_POLICY_COALESCE_SECONDS = 0.005
+_POLICY_WAIT_LIMIT = 0.1
 _PING_INTERVAL = 20.0
 _PING_TIMEOUT = 10.0
 _ROUTE_404_WARNING_THRESHOLD = 5
@@ -274,6 +278,9 @@ class TunnelClient:
         self._thread: Optional[threading.Thread] = None
         self._connected = threading.Event()
         self._stopping = threading.Event()
+        self._policy_depth = 0
+        self._policy_idle = asyncio.Event()
+        self._opening: Optional[asyncio.Task[Any]] = None
         self._ws: Any = None
         self._policy_reconnect_ws: Any = None
         self._session_id = str(uuid.uuid4())
@@ -289,6 +296,9 @@ class TunnelClient:
         """
         self._stopping.clear()
         self._connected.clear()
+        # A stopped loop discards pending policy-release timers.
+        self._policy_depth = 0
+        self._policy_idle = asyncio.Event()
         self._thread = threading.Thread(
             target=self._run_loop,
             args=(tunnel_ws_url,),
@@ -298,37 +308,117 @@ class TunnelClient:
         self._thread.start()
         return self._connected.wait(timeout=timeout)
 
+    @contextlib.contextmanager
+    def policy_update(self) -> Iterator[None]:
+        """Hold redials while policy RPCs are replacing the network path."""
+        loop = self._loop
+
+        if loop is None or not loop.is_running():
+            yield
+            return
+
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(self._change_policy_depth, 1)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(loop.call_later, _POLICY_COALESCE_SECONDS, self._change_policy_depth, -1)
+
+    def _change_policy_depth(self, delta: int) -> None:
+        self._policy_depth += delta
+        if self._policy_depth:
+            self._policy_idle.clear()
+        else:
+            self._policy_idle.set()
+
+    async def _wait_for_policy_idle(self) -> None:
+        while self._policy_depth:
+            await self._policy_idle.wait()
+
+    async def _open_websocket(
+        self,
+        stack: contextlib.AsyncExitStack,
+        connect_url: str,
+        ssl_context: Optional[ssl.SSLContext],
+        headers: dict[str, str],
+    ) -> Any:
+        # websockets 13 creates a coroutine in connect(). Construct it only
+        # once the opening task is running and can immediately await it.
+        connection = ws_client.connect(
+            connect_url,
+            max_size=_CONTROL_WS_MESSAGE_BYTES,
+            # Use JSON application frames for the tunnel heartbeat.
+            # Some gateways don't count WebSocket control frames as
+            # activity and close otherwise healthy idle tunnels.
+            ping_interval=None,
+            ping_timeout=None,
+            close_timeout=5,
+            ssl=ssl_context,
+            additional_headers=headers,
+        )
+        return await stack.enter_async_context(connection)
+
     def reconnect(self) -> None:
-        """Retire the active WS and let the existing loop reconnect it.
+        """Retire the active WS or pending handshake in the existing loop.
 
         Keep the session and resumable requests. Aborting the transport avoids
         waiting for a close handshake on a path invalidated by a policy change.
         """
-        loop, ws = self._loop, self._ws
-        if loop is None or ws is None:
+        loop, opening, ws = self._loop, self._opening, self._ws
+        if loop is None or (opening is None and ws is None):
             return
         if not loop.is_running() or self._stopping.is_set():
             return
 
         def retire() -> None:
-            if self._stopping.is_set() or self._policy_reconnect_ws is ws:
+            if self._stopping.is_set():
+                return
+            if opening is not None:
+                if self._opening is opening:
+                    # A later policy can invalidate the path before the WS
+                    # upgrade completes. Only interrupt this attempt.
+                    self._cancel_opening()
+                    return
+                if not opening.done() or opening.cancelled() or opening.exception() is not None:
+                    return
+                # The upgrade finished before this callback ran.
+                target = opening.result()
+            else:
+                target = ws
+            if self._policy_reconnect_ws is target:
                 return
             # The peer or heartbeat may already have started closing this socket.
-            active = self._ws is ws and self._connected.is_set()
-            if active and ws.state is State.OPEN and not ws.transport.is_closing():
-                self._policy_reconnect_ws = ws
-            ws.transport.abort()
+            active = self._ws is target and self._connected.is_set()
+            if active and target.state is State.OPEN and not target.transport.is_closing():
+                self._policy_reconnect_ws = target
+            target.transport.abort()
 
         try:
             loop.call_soon_threadsafe(retire)
         except RuntimeError:
             logger.debug("tunnel reconnect skipped during shutdown", exc_info=True)
 
+    def _cancel_opening(self) -> None:
+        opening = self._opening
+        if opening is None:
+            return
+        if opening.cancel():
+            self._opening = None
+        elif not opening.cancelled() and opening.exception() is None:
+            # The result is ready but the reconnect loop hasn't taken it yet.
+            opening.result().transport.abort()
+            self._opening = None
+
     def stop(self) -> None:
         """Signal the tunnel client to stop and wait for the thread."""
         self._stopping.set()
-        if self._loop is not None and self._loop.is_running() and self._ws is not None:
-            fut = asyncio.run_coroutine_threadsafe(self._ws.close(), self._loop)
+        if self._opening is not None and self._loop is not None:
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._cancel_opening)
+        ws = self._ws
+        if self._loop is not None and self._loop.is_running() and ws is not None:
+            fut = asyncio.run_coroutine_threadsafe(ws.close(), self._loop)
             try:
                 fut.result(timeout=2)
             except Exception:
@@ -442,7 +532,16 @@ class TunnelClient:
             trust_env=False,
             cookies=_NoCookieJar(),
         )
+        policy_redial = False
         while not self._stopping.is_set():
+            if policy_redial and self._policy_depth:
+                # Coalesce consecutive updates without letting a slow policy
+                # RPC hold the tunnel offline. Ordinary retries never wait here.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._wait_for_policy_idle(), _POLICY_WAIT_LIMIT)
+                if self._stopping.is_set():
+                    break
+            policy_redial = False
             connected_at = None
             retired = False
             try:
@@ -461,19 +560,25 @@ class TunnelClient:
                     if token_query_fallback in ("1", "true", "yes"):
                         sep = "&" if "?" in connect_url else "?"
                         connect_url = f"{connect_url}{sep}token={quote(self._token, safe='')}"
-                async with ws_client.connect(
-                    connect_url,
-                    max_size=_CONTROL_WS_MESSAGE_BYTES,
-                    # Use JSON application frames for the tunnel heartbeat.
-                    # Some gateways don't count WebSocket control frames as
-                    # activity and close otherwise healthy idle tunnels.
-                    ping_interval=None,
-                    ping_timeout=None,
-                    close_timeout=5,
-                    ssl=ssl_context,
-                    additional_headers=_extra_headers,
-                ) as ws:
-                    self._ws = ws
+                async with contextlib.AsyncExitStack() as stack:
+                    opening = asyncio.create_task(
+                        self._open_websocket(stack, connect_url, ssl_context, _extra_headers)
+                    )
+                    self._opening = opening
+                    try:
+                        # Child cancellation retires just the stale handshake.
+                        # Cancelling the outer loop still propagates through gather.
+                        await asyncio.gather(opening, return_exceptions=True)
+                        if self._opening is None:
+                            policy_redial = True
+                            continue
+                        ws = opening.result()
+                        if self._stopping.is_set():
+                            ws.transport.abort()
+                            continue
+                        self._ws = ws
+                    finally:
+                        self._opening = None
                     await ws.send(
                         json.dumps(
                             hello_frame(
@@ -523,6 +628,7 @@ class TunnelClient:
                     failures = 0
                 # Skip one delay without charging the policy change as a failed dial.
                 if retired and not isinstance(e, asyncio.TimeoutError):
+                    policy_redial = True
                     continue
                 failures += 1
                 if failures == 1 or failures % 10 == 0:
@@ -562,6 +668,9 @@ class TunnelClient:
                     await self._close_shared_http_client()
                     return
                 await asyncio.sleep(_RECONNECT_DELAY)
+
+        # Shutdown can also finish the loop during a policy wait or dial.
+        await self._close_shared_http_client()
 
     @contextlib.asynccontextmanager
     async def _borrow_http_client(self, http_ssl_context=None):
