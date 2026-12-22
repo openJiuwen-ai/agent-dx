@@ -83,6 +83,18 @@ def download(url, output):
     )
 
 
+def runtime_repository(component):
+    """Resolve release inputs before passing a remote URL to git or logging it."""
+    key = f'ADX_{component.upper()}_REPOSITORY'
+    repository = os.getenv(key)
+    if not repository:
+        pins = json.loads((ROOT / 'third_party/sandboxd/artifacts.json').read_text())
+        repository = pins['sandboxd_repository'] if component == 'sandboxd' else pins['gvisor']['repository']
+    if not re.fullmatch(r'https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*', repository):
+        raise ValueError(f'{key} must be a GitHub HTTPS repository URL without credentials')
+    return repository
+
+
 def fetch_pinned_source(source, repository, revision, *, attempts=3, command=run, sleeper=time.sleep):
     if attempts < 1:
         raise ValueError('positive fetch attempts required')
@@ -118,7 +130,8 @@ def main():
     target = {'amd64': 'x86_64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-linux-gnu'}[arch]
     pinned = json.loads((ROOT / 'third_party/sandboxd/source.json').read_text())
     updating = a.candidate_revision and a.candidate_revision != pinned['revision']
-    if updating:
+    if a.candidate_revision:
+        pinned['repository'] = runtime_repository('sandboxd')
         if not re.fullmatch(r'[0-9a-f]{40}', a.candidate_revision):
             raise ValueError('expected a full sandboxd commit SHA')
         pinned['revision'] = a.candidate_revision
@@ -131,6 +144,10 @@ def main():
             ['git', '-C', source, 'status', '--porcelain']
         ):
             raise ValueError('sandboxd source must match the clean pinned revision')
+        if a.candidate_revision:
+            if run(['git', '-C', source, 'remote', 'get-url', 'origin']) != pinned['repository']:
+                raise ValueError('sandboxd repository mismatch')
+            logging.info("Building %s@%s", pinned['repository'], pinned['revision'])
         for file in pinned['files']:
             checksum = sha(source / file['source'])
             if updating:
@@ -179,6 +196,7 @@ def main():
         (a.output / 'manifest.json').write_text(
             json.dumps(
                 {
+                    'sandboxd_repository': pinned['repository'],
                     'sandboxd_revision': pinned['revision'],
                     'target': target,
                     'runc_version': versions['RUNC_VERSION'],
@@ -192,4 +210,5 @@ def main():
 
 
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(message)s')
     main()

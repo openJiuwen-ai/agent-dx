@@ -14,6 +14,7 @@ import obs_upload
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e"))
 import download_backend
+from build_backend import runtime_repository
 from download_backend import fetch_archive
 from verify_backend import verify_revision
 
@@ -23,16 +24,20 @@ ENDPOINT = obs_upload.DEFAULT_ENDPOINT
 LOG = logging.getLogger(__name__)
 
 
-def verify_backend(archive, target, revision):
+def verify_backend(archive, target, revision, repository):
     with tempfile.TemporaryDirectory(dir=archive.parent) as directory:
         payload = Path(directory)
         download_backend.unpack(archive, payload)
         manifest = verify_revision(payload, target, revision)
+        if manifest.get("sandboxd_repository") != repository:
+            raise ValueError("sandboxd repository mismatch")
         download_backend.verify_elf(payload, target)
         return manifest.get("source_files")
 
 
-def verify_gvisor(archive, target):
+def verify_gvisor(archive, target, repository, revision):
+    if archive.with_suffix(".bz2.source").read_text().strip() != f"{repository}@{revision}":
+        raise ValueError("gVisor source mismatch")
     checksum = archive.with_suffix(".bz2.sha512")
     digest = hashlib.sha512(archive.read_bytes()).hexdigest()
     if checksum.read_text().split() != [digest, archive.name]:
@@ -77,11 +82,13 @@ def publish(root, revision, gvisor_revision, *, upload):
     objects = []
     if revision:
         source = json.loads(download_backend.PIN.with_name("source.json").read_text())
+        repository = runtime_repository("sandboxd")
+        pins["sandboxd_repository"] = repository
         pins["sandboxd_revision"] = revision
         source_files = []
         for arch, target in TARGETS.items():
             path = root / f"backend-{revision[:12]}-linux-{arch}.tar.gz"
-            files = verify_backend(path, target, revision)
+            files = verify_backend(path, target, revision, repository)
             if files is None and revision == source["revision"]:
                 files = source["files"]
             if not files or (source_files and source_files != files):
@@ -90,12 +97,13 @@ def publish(root, revision, gvisor_revision, *, upload):
             key, pin = object_pin(path, f"sandboxd-{revision}", arch)
             pins["artifacts"][target] = pin
             objects.append((path, key, pin))
-        source.update(revision=revision, files=source_files)
+        source.update(repository=repository, revision=revision, files=source_files)
     if gvisor_revision:
-        pins["gvisor"] = {"revision": gvisor_revision, "artifacts": {}}
+        repository = runtime_repository("gvisor")
+        pins["gvisor"] = {"repository": repository, "revision": gvisor_revision, "artifacts": {}}
         for arch, target in TARGETS.items():
             path = root / gvisor_revision / f"gvisor-{arch}.tar.bz2"
-            sha512 = verify_gvisor(path, target)
+            sha512 = verify_gvisor(path, target, repository, gvisor_revision)
             key, pin = object_pin(path, f"gvisor/{gvisor_revision}", arch)
             pins["gvisor"]["artifacts"][target] = {"sha512": sha512, **pin}
             objects.append((path, key, pin))

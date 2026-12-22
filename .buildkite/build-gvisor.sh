@@ -41,12 +41,13 @@ mkdir -p "$work/home" "$out"
 PYTHONPATH=build/e2e python3 - "$work/source" "$revision" <<'PY'
 from pathlib import Path
 import sys
-from build_backend import fetch_pinned_source
-fetch_pinned_source(Path(sys.argv[1]), 'https://github.com/openJiuwen-ant/gvisor.git', sys.argv[2])
+from build_backend import fetch_pinned_source, runtime_repository
+fetch_pinned_source(Path(sys.argv[1]), runtime_repository('gvisor'), sys.argv[2])
 PY
 cd "$work/source"
 [[ $(git rev-parse HEAD) == "$revision" && -z $(git status --porcelain) ]]
-echo "Building openJiuwen-ant/gvisor@$revision for $arch"
+repository=$(git remote get-url origin)
+echo "Building $repository@$revision for $arch"
 version=$(cat .bazelversion)
 [[ $version == 8.8.1 ]] || { echo "Unpinned Bazel version $version" >&2; exit 1; }
 curl --fail --location --proto '=https' --retry 3 --max-time 600 \
@@ -68,3 +69,4 @@ archive="gvisor-$arch.tar.bz2"
 cp bazel-bin/debian/gvisor.tar.bz2 "$out/$archive"
 env -i HOME="$work/home" PATH="$PATH" bash tools/akernel-release-archive.sh verify "$arch" "$out/$archive" --run
 (cd "$out" && sha512sum "$archive" > "$archive.sha512")
+printf '%s@%s\n' "$repository" "$revision" > "$out/$archive.source"

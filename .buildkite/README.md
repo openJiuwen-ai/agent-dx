@@ -46,13 +46,28 @@ Kubernetes deployment or PyPI credentials.
 | Build environment variable | Default | Accepted values |
 |---|---|---|
 | `ADX_RUNTIME_COMPONENT` | `both` | `sandboxd`, `gvisor`, `both` |
-| `ADX_SANDBOXD_REVISION` | `sandboxd_revision` in `third_party/sandboxd/artifacts.json` | Full lowercase commit SHA from `openJiuwen-ant/sandboxd` |
-| `ADX_GVISOR_REVISION` | `gvisor.revision` in the same manifest | Full lowercase commit SHA from `openJiuwen-ant/gvisor` |
+| `ADX_SANDBOXD_REPOSITORY` | `sandboxd_repository` in `third_party/sandboxd/artifacts.json` | Public GitHub HTTPS repository URL |
+| `ADX_SANDBOXD_REVISION` | `sandboxd_revision` | Full lowercase commit SHA |
+| `ADX_GVISOR_REPOSITORY` | `gvisor.repository` | Public GitHub HTTPS repository URL |
+| `ADX_GVISOR_REVISION` | `gvisor.revision` | Full lowercase commit SHA |
 | `ADX_OBS_UPLOAD` | `0` | `0` verifies only, `1` publishes to the ADX release bucket |
 
-For example, set `ADX_RUNTIME_COMPONENT=gvisor` and `ADX_GVISOR_REVISION=49590af731d7893e6c7cb33632068e5d4e4cf7fe`
-to compile and verify both architectures. To publish, start a build with the same
-inputs and `ADX_OBS_UPLOAD=1`. Review the exact commits before publishing.
+Set the following environment variables on a new Buildkite build to verify both
+components. The Buildkite branch and commit select the ADX pipeline code.
+Each omitted repository or commit defaults independently to the checked-in
+manifest. To build a fork, use its HTTPS URL and the exact commit to fetch.
+Only use trusted commits. Repository URLs are logged and must contain no credentials.
+
+```sh
+ADX_RUNTIME_COMPONENT=both
+ADX_SANDBOXD_REPOSITORY=https://github.com/openJiuwen-ant/sandboxd.git
+ADX_SANDBOXD_REVISION=69e38e113025fd88722c758c70da8d9c6ab5015e
+ADX_GVISOR_REPOSITORY=https://github.com/openJiuwen-ant/gvisor.git
+ADX_GVISOR_REVISION=49590af731d7893e6c7cb33632068e5d4e4cf7fe
+ADX_OBS_UPLOAD=0
+```
+
+To publish, start a build with the same source inputs and `ADX_OBS_UPLOAD=1`.
 
 The sandboxd workers build on native AMD64 and ARM64 with Go 1.25.5, glibc 2.31,
 static libseccomp 2.5.5, the source-selected runc and Redis CLI 7.2.5. They
@@ -61,7 +76,9 @@ to build the optimized `//debian:gvisor-release-tar-bz2` target. They install
 clang, libbpf headers and the opposite architecture's GCC toolchain in a
 disposable Ubuntu 22.04 worker for BPF and systrap helpers. Each runs the
 upstream archive verifier and `runsc --version`, then transfers the archive
-and its SHA512 file through Buildkite under the exact source revision.
+with its SHA512 and `.source` files through Buildkite. Verification checks
+each architecture's repository and commit against the requested inputs using
+the sandboxd archive manifest and the gVisor `.source` file before OBS upload.
 The workers fetch source commits from GitHub directly. For public GitHub
 dependency archives, CI tries gh-proxy.com and keeps the upstream URL as a
 fallback. The pinned runc and libseccomp digests and Bazel integrity checks
@@ -75,15 +92,15 @@ with the same inputs. No rolling pointer is updated.
 
 After verified OBS publication, download `out/buildkite/runtime/artifacts.json`.
 It uses the format of [the checked-in runtime pins](../third_party/sandboxd/artifacts.json).
-The top-level `artifacts` map and `sandboxd_revision` select sandboxd.
-The `gvisor` section selects its source revision and both target archives.
+The top-level `sandboxd_repository`, `sandboxd_revision` and `artifacts` select sandboxd.
+The `gvisor` section contains its `repository`, `revision` and both target archives.
 New OBS keys use the full commit in place of the original release tag.
 A single-component build retains the other component from the ADX checkout.
 Sandboxd builds also produce `source.json`, preserving the separate client protocol pin.
 Dry runs put the files under `out/buildkite/runtime/preview/` with proposed URLs only.
 
 Review the generated files against the latest `third_party/sandboxd/` before adoption.
-Apply only the selected component's changes, keeping the sandboxd source revision
+Apply only the selected component's changes, keeping the sandboxd source repository, revision
 and file hashes in sync and checking vendored license and protocol changes.
 Publishing leaves Base and nightly builds on their checked-in versions.
 

@@ -43,6 +43,7 @@ build_static_tool libseccomp-2.5.5 \
 mkdir "$work/home"
 env -i HOME="$work/home" PATH="$PATH" GOROOT=/usr/local/go GOTOOLCHAIN=local \
   GOPROXY='https://goproxy.cn|https://proxy.golang.org|direct' \
+  ADX_SANDBOXD_REPOSITORY="${ADX_SANDBOXD_REPOSITORY:-}" \
   PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" CGO_CFLAGS="-I$prefix/include" CGO_LDFLAGS="-L$prefix/lib" \
   python3 build/e2e/build_backend.py --candidate-revision "$revision" --jobs 4 \
   --redis-cli /usr/local/bin/redis-cli --output "$work/backend"
