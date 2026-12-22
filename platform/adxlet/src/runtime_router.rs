@@ -115,13 +115,13 @@ impl RuntimeDriver for RuntimeRouter {
     }
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
     ) -> Result<IpAddr> {
-        self.class(&spec.runtime_class)?
-            .start(spec, id, generation, devices)
+        self.class(&launch.spec.runtime_class)?
+            .start(launch, id, generation, devices)
             .await
     }
     async fn restart_with_execd(
@@ -280,14 +280,14 @@ impl RuntimeDriver for RuntimeRouter {
     }
     async fn restore(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         path: &Path,
     ) -> Result<IpAddr> {
-        self.class(&spec.runtime_class)?
-            .restore(spec, id, generation, devices, path)
+        self.class(&launch.spec.runtime_class)?
+            .restore(launch, id, generation, devices, path)
             .await
     }
     async fn restore_from(

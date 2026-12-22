@@ -126,7 +126,7 @@ struct Backend;
 impl RuntimeDriver for Backend {
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -211,7 +211,7 @@ struct ManagedRuntime {
 impl RuntimeDriver for ManagedRuntime {
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],

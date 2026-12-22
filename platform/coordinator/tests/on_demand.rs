@@ -143,11 +143,12 @@ impl RuntimeDriver for Backend {
     }
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         runtime: &str,
         generation: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         self.running.lock().unwrap().insert(
             runtime.into(),
             adxlet::RuntimeObservation {
@@ -220,7 +221,7 @@ impl RuntimeDriver for Backend {
             );
         }
         self.restored.fetch_add(1, Ordering::SeqCst);
-        let ip = self.start(spec, runtime, generation, devices).await?;
+        let ip = self.start(launch, runtime, generation, devices).await?;
         self.restore_entered.notify_one();
         let gate = self.restore_gate.lock().unwrap().clone();
         if let Some(gate) = gate {

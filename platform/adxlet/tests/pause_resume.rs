@@ -161,7 +161,7 @@ impl RuntimeDriver for Backend {
     }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         id: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -261,11 +261,11 @@ impl RuntimeDriver for Backend {
                 assert_eq!(spec.id, "clone");
             }
         }
-        self.restore(spec, id, generation, devices, path).await
+        self.restore(launch, id, generation, devices, path).await
     }
     async fn restore(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         id: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],

@@ -441,10 +441,13 @@ impl pb::runtime_control_service_server::RuntimeControlService for RuntimeContro
             ));
         }
         let identity = status.identity.clone();
+        // Do not disclose which executions are registered to unauthenticated peers.
         let slot = self
             .slot(&identity)
-            .map_err(|_| Status::failed_precondition("execution is not expected on this node"))?;
-        verify_token(&slot.control_token_hash, &hello.token)
+            .and_then(|slot| {
+                verify_token(&slot.control_token_hash, &hello.token)?;
+                Ok(slot)
+            })
             .map_err(|_| Status::unauthenticated("invalid execution credential"))?;
         let session_id = self
             .0

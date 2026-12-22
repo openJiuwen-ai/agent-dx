@@ -73,11 +73,11 @@ impl RuntimeDriver for Backend {
         _: tokio::time::Instant,
     ) -> Result<std::net::IpAddr> {
         *self.token.lock().unwrap() = launch.control_token.unwrap().to_owned();
-        self.start(launch.spec, id, generation, devices).await
+        self.start(launch, id, generation, devices).await
     }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],

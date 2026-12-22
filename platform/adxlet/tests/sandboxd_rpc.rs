@@ -344,7 +344,13 @@ async fn running_runsc_retains_input_after_restore_acknowledgement() {
     source.runtime_class = "runsc".into();
     let checkpoint = tempfile::tempdir().unwrap();
     adapter
-        .restore(&source, "background-restore", 1, &[], checkpoint.path())
+        .restore(
+            (&source).into(),
+            "background-restore",
+            1,
+            &[],
+            checkpoint.path(),
+        )
         .await
         .unwrap();
     // Start may acknowledge before background page loading has finished.
@@ -386,7 +392,7 @@ async fn sandboxd_create_maps_numeric_tool_user_and_group() {
     environment.execution.group = Some("1000".into());
 
     adapter
-        .start(&environment, "tool-environment", 1, &[])
+        .start((&environment).into(), "tool-environment", 1, &[])
         .await
         .unwrap();
 
@@ -409,7 +415,7 @@ async fn sandboxd_create_maps_numeric_tool_user_and_group() {
 fn kata_start_prepares_guest_pty_without_privileged_guest_capabilities() {
     let mut spec = spec();
     spec.runtime_class = "kata".into();
-    let request = start_request(&spec, "i-1", 1, &[], &Config::default()).unwrap();
+    let request = start_request((&spec).into(), "i-1", 1, &[], &Config::default()).unwrap();
     let pts = request
         .mounts
         .iter()
@@ -454,7 +460,7 @@ async fn sandboxd_start_options_cross_rpc_with_root_presence_intact() {
         environment.execution = serde_json::from_value(options).unwrap();
         environment.env.insert("PATH".into(), "/caller/bin".into());
         adapter
-            .start(&environment, "start-options", 1, &[])
+            .start((&environment).into(), "start-options", 1, &[])
             .await
             .unwrap();
         let starts = server.starts.lock().unwrap();
@@ -475,7 +481,7 @@ fn local_bind_mount_includes_the_oci_bind_flag() {
         options: vec!["rw".into(), "nosuid".into()],
         source: adx_core::execution::StorageSource::Local("/shared/workspace".into()).into(),
     });
-    let request = start_request(&spec, "i-1", 1, &[], &Config::default()).unwrap();
+    let request = start_request((&spec).into(), "i-1", 1, &[], &Config::default()).unwrap();
     let mount = request
         .mounts
         .iter()
@@ -516,14 +522,20 @@ async fn explicit_runsc_handle_option_is_normalized_for_create_and_restore_only(
         });
     let original = environment.execution.mounts[0].options.clone();
     adapter
-        .start(&environment, "handle-create", 1, &[])
+        .start((&environment).into(), "handle-create", 1, &[])
         .await
         .unwrap();
     adapter.remove("handle-create").await.unwrap();
     server.release.add_permits(1);
     let checkpoint = tempfile::tempdir().unwrap();
     adapter
-        .restore(&environment, "handle-restore", 2, &[], checkpoint.path())
+        .restore(
+            (&environment).into(),
+            "handle-restore",
+            2,
+            &[],
+            checkpoint.path(),
+        )
         .await
         .unwrap();
     adapter.remove("handle-restore").await.unwrap();
@@ -569,7 +581,7 @@ async fn explicit_runsc_handle_option_rejects_unavailable_source_before_rpc() {
             .into(),
         });
     assert!(adapter
-        .start(&environment, "handle-unavailable", 1, &[])
+        .start((&environment).into(), "handle-unavailable", 1, &[])
         .await
         .is_err());
     assert!(server.starts.lock().unwrap().is_empty());
@@ -587,7 +599,7 @@ fn kata_start_preserves_explicit_terminal_mount() {
         options: vec!["rbind".into()],
         source: adx_core::execution::StorageSource::Local("/runtime/pts".into()).into(),
     });
-    let request = start_request(&spec, "i-1", 1, &[], &Config::default()).unwrap();
+    let request = start_request((&spec).into(), "i-1", 1, &[], &Config::default()).unwrap();
     let mounts: Vec<_> = request
         .mounts
         .iter()
@@ -606,7 +618,7 @@ fn other_runtimes_keep_their_terminal_preparation() {
     for runtime in ["runsc", "runc", "firecracker"] {
         let mut spec = spec();
         spec.runtime_class = runtime.into();
-        let request = start_request(&spec, "i-1", 1, &[], &Config::default()).unwrap();
+        let request = start_request((&spec).into(), "i-1", 1, &[], &Config::default()).unwrap();
         assert!(!request
             .mounts
             .iter()
@@ -657,7 +669,7 @@ fn start_maps_public_environment_contract_to_backend_protocol() {
         extra_config: "runtime-option=true".into(),
         ..Default::default()
     };
-    let request = start_request(&spec, "i-1", 1, &[], &Config::default()).unwrap();
+    let request = start_request((&spec).into(), "i-1", 1, &[], &Config::default()).unwrap();
     let rootfs = request.rootfs.unwrap();
     assert_eq!(rootfs.r#type, RootfsSrcType::Image as i32);
     assert_eq!(
@@ -710,7 +722,7 @@ fn start_maps_s3_rootfs_credentials() {
             access_key_secret: "secret".into(),
         }),
     });
-    let rootfs = start_request(&spec, "i-1", 1, &[], &Config::default())
+    let rootfs = start_request((&spec).into(), "i-1", 1, &[], &Config::default())
         .unwrap()
         .rootfs
         .unwrap();
@@ -727,7 +739,10 @@ async fn dynamic_network_policy_uses_generated_backend_identity_and_can_clear() 
     use adx_core::execution as model;
     let server = Server::default();
     let (adapter, _harness) = connect(server.clone()).await;
-    adapter.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     let policy = model::NetworkPolicy {
         traffic: Some(model::TrafficPolicy {
             ingress_default_action: model::NetworkAction::Deny,
@@ -777,7 +792,7 @@ async fn deleted_id_not_found_confirms_absence() {
     let (adapter, _server) = connect(server.clone()).await;
     assert_eq!(
         adapter
-            .start(&spec(), "i-1", 1, &[])
+            .start((&spec()).into(), "i-1", 1, &[])
             .await
             .unwrap()
             .to_string(),
@@ -804,7 +819,7 @@ async fn cleanup_waits_for_start_after_caller_cancellation() {
     let (adapter, _server) = connect(server.clone()).await;
     let start = {
         let adapter = adapter.clone();
-        tokio::spawn(async move { adapter.start(&spec(), "i-1", 1, &[]).await })
+        tokio::spawn(async move { adapter.start((&spec()).into(), "i-1", 1, &[]).await })
     };
     server.entered.acquire().await.unwrap().forget();
     start.abort();
@@ -841,7 +856,10 @@ async fn settled_start_errors_release_resources_after_confirmed_cleanup() {
                 ..Default::default()
             };
             let (adapter, _server) = connect(server.clone()).await;
-            assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+            assert!(adapter
+                .start((&spec()).into(), "i-1", 1, &[])
+                .await
+                .is_err());
             adapter.remove("i-1").await.unwrap();
             assert!(!*server.running.lock().unwrap());
             assert_eq!(server.starts.lock().unwrap().len(), 1);
@@ -864,10 +882,19 @@ async fn ambiguous_start_keeps_cleanup_pending_without_repeating_start() {
         ..Default::default()
     };
     let (adapter, _server) = connect(server.clone()).await;
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     adapter.remove("i-1").await.unwrap();
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     assert_eq!(
         *server.requests.lock().unwrap(),
         vec!["start:", "list:", "list:"]
@@ -881,13 +908,19 @@ async fn late_backend_of_failed_start_is_deleted_not_adopted() {
         ..Default::default()
     };
     let (adapter, _server) = connect(server.clone()).await;
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     adapter.remove("i-1").await.unwrap();
     *server.running.lock().unwrap() = true;
     // Targeted cleanup retries discover and remove the late execution.
     adapter.remove("i-1").await.unwrap();
     assert!(!*server.running.lock().unwrap());
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     assert_eq!(server.starts.lock().unwrap().len(), 1);
     assert!(server
         .requests
@@ -1082,7 +1115,10 @@ async fn transport_failure_can_clean_an_execution_discovered_by_labels() {
         ..Default::default()
     };
     let (adapter, _server) = connect(server.clone()).await;
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
 
     adapter.remove("i-1").await.unwrap();
 
@@ -1105,7 +1141,10 @@ async fn malformed_ip_can_be_cleaned_after_completed_start() {
         ..Default::default()
     })
     .await;
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     adapter.remove("i-1").await.unwrap();
 }
 
@@ -1116,7 +1155,10 @@ async fn delete_ack_without_absence_is_not_success() {
         ..Default::default()
     })
     .await;
-    adapter.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     assert!(adapter.remove("i-1").await.is_err());
 }
 
@@ -1150,7 +1192,10 @@ async fn concrete_gpu_and_npu_cards_reach_the_pinned_backend_protocol() {
             model: "x".into(),
         },
     ];
-    adapter.start(&spec, "i-1", 1, &cards).await.unwrap();
+    adapter
+        .start((&spec).into(), "i-1", 1, &cards)
+        .await
+        .unwrap();
     assert_eq!(
         *server.xpu.lock().unwrap(),
         vec![
@@ -1173,7 +1218,10 @@ async fn rejected_start_can_be_cleaned_without_uncertain_outcome() {
         ..Default::default()
     })
     .await;
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     adapter.remove("i-1").await.unwrap();
 }
 
@@ -1192,10 +1240,16 @@ async fn every_start_error_is_failed_and_absence_allows_cleanup() {
             ..Default::default()
         })
         .await;
-        assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+        assert!(adapter
+            .start((&spec()).into(), "i-1", 1, &[])
+            .await
+            .is_err());
         adapter.remove("i-1").await.unwrap();
         assert!(
-            adapter.start(&spec(), "i-1", 1, &[]).await.is_err(),
+            adapter
+                .start((&spec()).into(), "i-1", 1, &[])
+                .await
+                .is_err(),
             "status {code:?}"
         );
     }
@@ -1205,7 +1259,10 @@ async fn every_start_error_is_failed_and_absence_allows_cleanup() {
 async fn restart_recovers_generated_backend_id_from_labels() {
     let server = Server::default();
     let (adapter, harness) = connect(server.clone()).await;
-    adapter.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     drop(adapter);
     let restored = Sandboxd::connect(
         harness._directory.path().join("rpc.sock"),
@@ -1237,7 +1294,10 @@ async fn restart_recovers_generated_backend_id_from_labels() {
 async fn daemon_reconnect_adopts_preserved_runtime_without_second_start() {
     let server = Server::default();
     let (adapter, mut harness) = connect(server.clone()).await;
-    adapter.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     assert_eq!(
         server
             .requests
@@ -1296,7 +1356,10 @@ async fn daemon_reconnect_adopts_preserved_runtime_without_second_start() {
 async fn cleanup_after_restart_finds_uncommitted_runtime_by_labels() {
     let server = Server::default();
     let (adapter, harness) = connect(server.clone()).await;
-    adapter.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     let restored = Sandboxd::connect(
         harness._directory.path().join("rpc.sock"),
         Config::default(),
@@ -1317,7 +1380,10 @@ async fn checkpoint_uses_physical_id_and_restore_generates_new_backend_id_with_f
     source.execution.prefer_image_path = Some(true);
     source.execution.user = Some("1001".into());
     source.execution.group = Some("1002".into());
-    adapter.start(&source, "i-1", 1, &[]).await.unwrap();
+    adapter
+        .start((&source).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     let checkpoint = tempfile::tempdir().unwrap();
     adapter
         .checkpoint("i-1", checkpoint.path(), Duration::from_secs(60))
@@ -1334,7 +1400,7 @@ async fn checkpoint_uses_physical_id_and_restore_generates_new_backend_id_with_f
     target.execution.prefer_image_path = Some(false);
     target.execution.process_user = Some(adx_core::execution::ProcessUser { uid: 0, gid: 0 });
     adapter
-        .restore(&target, "i-1-r5", 1, &[], checkpoint.path())
+        .restore((&target).into(), "i-1-r5", 1, &[], checkpoint.path())
         .await
         .unwrap();
     assert!(adapter.is_running("i-1-r5").await.unwrap());
@@ -1412,7 +1478,10 @@ async fn node_startup_waits_when_sandboxd_socket_appears_late() {
 async fn workload_checkpoint_keeps_backend_running() {
     let server = Server::default();
     let (adapter, _harness) = connect(server.clone()).await;
-    adapter.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     let checkpoint = tempfile::tempdir().unwrap();
     adapter
         .checkpoint_running("i-1", checkpoint.path(), Duration::from_secs(60))
@@ -1444,7 +1513,7 @@ async fn stateless_policy_allows_execd_and_published_port_replies() {
     spec.execution.ports = vec![8080];
     let server = Server::default();
     let (adapter, _harness) = connect(server.clone()).await;
-    adapter.start(&spec, "i-1", 1, &[]).await.unwrap();
+    adapter.start((&spec).into(), "i-1", 1, &[]).await.unwrap();
     adapter
         .set_network_policy("i-1", Some(&policy), &[8080], None)
         .await
@@ -1591,7 +1660,7 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
             "only Execd and the control endpoint are allowed"
         );
     }
-    let request = start_request(&spec, "i-1", 1, &[], &Config::default()).unwrap();
+    let request = start_request((&spec).into(), "i-1", 1, &[], &Config::default()).unwrap();
     assert!(!request
         .network_policy
         .unwrap()
@@ -1600,6 +1669,42 @@ async fn assert_blocked_control_endpoint(mode: adx_core::execution::TrafficMode)
         .rules
         .iter()
         .any(|r| r.direction == NetworkDirection::Both as i32 && r.sandbox_port_range.is_none()));
+}
+
+#[tokio::test]
+async fn router_forwards_control_tokens_on_direct_start_and_restore() {
+    let spec = spec();
+    let server = Server::default();
+    server.release.add_permits(1);
+    let (adapter, _harness) = connect_with_env(
+        server.clone(),
+        HashMap::from([(
+            "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+            "http://10.0.0.1:19003".into(),
+        )]),
+    )
+    .await;
+    let router = adxlet::runtime_router::RuntimeRouter::new(Some(adapter), None).unwrap();
+    let first = "07".repeat(32);
+    let second = "ab".repeat(32);
+    let launch = adxlet::RuntimeLaunch {
+        spec: &spec,
+        control_token: Some(&first),
+    };
+    router.start(launch, "i-1", 1, &[]).await.unwrap();
+    let checkpoint = tempfile::tempdir().unwrap();
+    let restored = adxlet::RuntimeLaunch {
+        spec: &spec,
+        control_token: Some(&second),
+    };
+    router
+        .restore(restored, "i-2", 2, &[], checkpoint.path())
+        .await
+        .unwrap();
+    let requests = server.starts.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].envs["ADX_RUNTIME_CONTROL_TOKEN"], first);
+    assert_eq!(requests[1].envs["ADX_RUNTIME_CONTROL_TOKEN"], second);
 }
 
 #[tokio::test]
@@ -1722,7 +1827,7 @@ async fn stateful_policy_keeps_execd_replies_independent_of_conntrack_generation
     spec.execution.network = Some(policy.clone());
     let server = Server::default();
     let (adapter, _harness) = connect(server.clone()).await;
-    adapter.start(&spec, "i-1", 1, &[]).await.unwrap();
+    adapter.start((&spec).into(), "i-1", 1, &[]).await.unwrap();
     adapter
         .set_network_policy("i-1", Some(&policy), &[], None)
         .await
@@ -1775,7 +1880,7 @@ async fn exited_backend_uses_wait_reason_before_deletion_and_not_exit_code_alone
             ..Default::default()
         };
         let (adapter, _guard) = connect(server.clone()).await;
-        RuntimeDriver::start(&adapter, &spec(), "i-1", 1, &[])
+        RuntimeDriver::start(&adapter, (&spec()).into(), "i-1", 1, &[])
             .await
             .unwrap();
         assert!(adapter.observe("i-1").await.unwrap().running);
@@ -1809,10 +1914,10 @@ fn constructor_cwd_is_owned_by_spec_and_does_not_change_execd_process_cwd() {
     config
         .env
         .insert("ADX_ENVIRONMENT_CWD".into(), "/deployment".into());
-    let omitted = start_request(&spec, "i-1", 1, &[], &config).unwrap();
+    let omitted = start_request((&spec).into(), "i-1", 1, &[], &config).unwrap();
     assert!(!omitted.envs.contains_key("ADX_ENVIRONMENT_CWD"));
     spec.execution.cwd = Some("/workspace/nested".into());
-    let request = start_request(&spec, "i-1", 1, &[], &config).unwrap();
+    let request = start_request((&spec).into(), "i-1", 1, &[], &config).unwrap();
     assert_eq!(request.envs["ADX_ENVIRONMENT_CWD"], "/workspace/nested");
     assert_eq!(request.cwd, "/");
 }
@@ -2025,7 +2130,10 @@ async fn public_authority_cycle_collects_sandboxd_orphan_without_local_controlle
     let mut authority = authority::Fixture::new().await;
     authority.cycle(&node).await.unwrap();
     // An external successful create has no corresponding node controller/catalog entry.
-    creator.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    creator
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     assert!(*server.running.lock().unwrap());
     authority.cycle(&node).await.unwrap();
     assert!(!*server.running.lock().unwrap());
@@ -2058,7 +2166,10 @@ async fn public_authority_cycle_reaps_transport_lost_create_after_empty_scan() {
     .await
     .unwrap();
     let node = authority::manager(Arc::new(adapter));
-    assert!(creator.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(creator
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     let mut authority = authority::Fixture::new().await;
     authority.cycle(&node).await.unwrap();
     // The first complete inventory was empty; the failed create materializes later.
@@ -2094,7 +2205,7 @@ async fn blocked_tunnel_listeners_are_trusted_and_never_add_an_egress_exception(
             .insert("EXECD_TUNNEL_WS_PORT".into(), "12345".into());
         let server = Server::default();
         let (adapter, _harness) = connect(server.clone()).await;
-        adapter.start(&spec, "i-1", 1, &[]).await.unwrap();
+        adapter.start((&spec).into(), "i-1", 1, &[]).await.unwrap();
         let router = adxlet::runtime_router::RuntimeRouter::new(Some(adapter), None).unwrap();
         router
             .set_network_policy("i-1", Some(&policy), &[], Some(http_port))
@@ -2133,7 +2244,7 @@ async fn blocked_tunnel_listeners_are_trusted_and_never_add_an_egress_exception(
     let mut spec = spec();
     spec.env
         .insert("EXECD_TUNNEL_WS_PORT".into(), "12345".into());
-    let request = start_request(&spec, "i-1", 1, &[], &Config::default()).unwrap();
+    let request = start_request((&spec).into(), "i-1", 1, &[], &Config::default()).unwrap();
     assert!(!request.envs.contains_key("EXECD_TUNNEL_WS_PORT"));
 }
 
@@ -2145,10 +2256,16 @@ async fn unknown_start_cleanup_retries_when_backend_delete_leaves_runtime() {
         ..Default::default()
     };
     let (adapter, _server) = connect(server.clone()).await;
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     assert!(adapter.remove("i-1").await.is_err());
     assert!(*server.running.lock().unwrap());
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     assert_eq!(server.starts.lock().unwrap().len(), 1);
 }
 
@@ -2230,7 +2347,7 @@ async fn restart_inventory_reclaims_late_start_after_initial_empty_scan() {
         ..Default::default()
     };
     let (old, harness) = connect(server.clone()).await;
-    assert!(old.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(old.start((&spec()).into(), "i-1", 1, &[]).await.is_err());
     drop(old);
     let restored = Sandboxd::connect(
         harness._directory.path().join("rpc.sock"),
@@ -2255,13 +2372,16 @@ async fn main_backend_unknown_start_empty_scan_allows_later_cleanup() {
         ..Default::default()
     };
     let (adapter, _server) = connect(server.clone()).await;
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     adapter.remove("i-1").await.unwrap();
     *server.running.lock().unwrap() = true;
     adapter.remove("i-1").await.unwrap();
     assert!(!*server.running.lock().unwrap());
     assert!(matches!(
-        adapter.start(&spec(), "i-1", 1, &[]).await,
+        adapter.start((&spec()).into(), "i-1", 1, &[]).await,
         Err(adx_core::Error::Conflict)
     ));
     assert_eq!(server.starts.lock().unwrap().len(), 1);
@@ -2274,7 +2394,10 @@ async fn main_backend_lost_response_cleans_by_physical_id() {
         ..Default::default()
     };
     let (adapter, _server) = connect(server.clone()).await;
-    assert!(adapter.start(&spec(), "i-1", 1, &[]).await.is_err());
+    assert!(adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .is_err());
     adapter.remove("i-1").await.unwrap();
     assert!(!*server.running.lock().unwrap());
     assert!(server
@@ -2299,7 +2422,10 @@ async fn periodic_inventory_failure_preserves_admission_and_retries_cleanup() {
     let node = authority::manager(Arc::new(adapter));
     let mut authority = authority::Fixture::new().await;
     authority.cycle(&node).await.unwrap();
-    creator.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    creator
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     server.list_unavailable.store(true, Ordering::SeqCst);
     assert!(authority.cycle(&node).await.is_err());
     assert!(node.accepting_allocations());
@@ -2326,7 +2452,10 @@ async fn periodic_catalog_failure_preserves_orphan_until_fresh_authority() {
     let node = authority::manager(Arc::new(adapter));
     let mut authority = authority::Fixture::new().await;
     authority.cycle(&node).await.unwrap();
-    creator.start(&spec(), "i-1", 1, &[]).await.unwrap();
+    creator
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
     authority
         .authority
         .unavailable
@@ -2411,7 +2540,7 @@ fn independent_peer_aliases_accept_equivalent_domain_spellings() {
                 )]),
                 ..Default::default()
             };
-            let request = start_request(&environment, "alias", 1, &[], &config).unwrap();
+            let request = start_request((&environment).into(), "alias", 1, &[], &config).unwrap();
             let rule = &request.network_policy.unwrap().traffic.unwrap().rules[0];
             let peer = rule.peer.as_ref().unwrap();
             assert_eq!(peer.cidr, "10.88.4.1/32");
@@ -2439,7 +2568,7 @@ fn source_bounded_execd_replies_survive_policy_replacement() {
         platform_ingress_sources: Some(vec!["10.88.4.1/32".parse().unwrap()]),
         ..Default::default()
     };
-    let request = start_request(&environment, "bounded", 1, &[], &config).unwrap();
+    let request = start_request((&environment).into(), "bounded", 1, &[], &config).unwrap();
     let traffic = request.network_policy.unwrap().traffic.unwrap();
     for rule in &traffic.rules {
         let ports = rule.sandbox_port_range.as_ref().unwrap();
@@ -2522,7 +2651,7 @@ async fn execd_bind_create_restore_and_session_measurements() {
         .unwrap()
         .select_runtime("supervisor");
     assert!(matches!(
-        mixed.start(&wanted, "i-1", 1, &[]).await,
+        mixed.start((&wanted).into(), "i-1", 1, &[]).await,
         Err(adx_core::Error::Conflict)
     ));
 
@@ -2533,13 +2662,13 @@ async fn execd_bind_create_restore_and_session_measurements() {
     assert_eq!(profile["ADX_RECOVERY_OCI_ROOTFS"], environment.image);
     assert!(!profile.contains_key("ADX_RECOVERY_ROOTFS_PATH"));
     adapter
-        .start(&environment, "bind-create", 1, &[])
+        .start((&environment).into(), "bind-create", 1, &[])
         .await
         .unwrap();
     adapter.remove("bind-create").await.unwrap();
     server.release.add_permits(1);
     adapter
-        .restore(&environment, "bind-restore", 2, &[], tmp.path())
+        .restore((&environment).into(), "bind-restore", 2, &[], tmp.path())
         .await
         .unwrap();
     adapter.remove("bind-restore").await.unwrap();
@@ -2624,8 +2753,14 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
     let mut old = current.clone();
     old.runtime_profile.as_mut().unwrap().bootstrap.root = history.display().to_string();
     assert_eq!(adapter.recovery_labels()["ADX_RECOVERY_EXECD_SHA256"], b);
-    assert!(adapter.start(&old, "reject", 1, &[]).await.is_err());
-    adapter.start(&current, "new", 1, &[]).await.unwrap();
+    assert!(adapter
+        .start((&old).into(), "reject", 1, &[])
+        .await
+        .is_err());
+    adapter
+        .start((&current).into(), "new", 1, &[])
+        .await
+        .unwrap();
     adapter.remove("new").await.unwrap();
     server.release.add_permits(1);
     old.lifecycle.restart = Some(adx_core::lifecycle::RestartPolicy {
@@ -2633,7 +2768,10 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
         initial_backoff_seconds: 1,
         max_backoff_seconds: 1,
     });
-    let ip = adapter.restore(&old, "i-2", 2, &[], &root).await.unwrap();
+    let ip = adapter
+        .restore((&old).into(), "i-2", 2, &[], &root)
+        .await
+        .unwrap();
     let measured = adapter.recovery_profile(&old, None).unwrap();
     assert_eq!(measured["ADX_RECOVERY_EXECD_SHA256"], a);
     assert_eq!(

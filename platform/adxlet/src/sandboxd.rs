@@ -791,14 +791,13 @@ impl Sandboxd {
     }
 }
 
-pub fn start_request<'a>(
-    launch: impl Into<crate::RuntimeLaunch<'a>>,
+pub fn start_request(
+    launch: crate::RuntimeLaunch<'_>,
     runtime_id: &str,
     ownership_generation: u64,
     devices: &[adx_core::scheduling::DeviceAllocation],
     config: &Config,
 ) -> Result<proto::StartRequest> {
-    let launch = launch.into();
     let spec = launch.spec;
     let mut request = build_start_request(
         launch,
@@ -1643,13 +1642,13 @@ impl RuntimeDriver for Sandboxd {
     }
     async fn restore(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         path: &Path,
     ) -> Result<IpAddr> {
-        self.restore_from(spec.into(), runtime_id, generation, devices, path, None)
+        self.restore_from(launch, runtime_id, generation, devices, path, None)
             .await
     }
     async fn restore_from(
@@ -1767,19 +1766,13 @@ impl RuntimeDriver for Sandboxd {
     }
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         runtime_id: &str,
         ownership_generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<IpAddr> {
         let request = self
-            .execution_request(
-                spec.into(),
-                runtime_id,
-                ownership_generation,
-                devices,
-                false,
-            )
+            .execution_request(launch, runtime_id, ownership_generation, devices, false)
             .await?;
         self.execute_start(runtime_id, request, None).await
     }
@@ -2027,7 +2020,7 @@ mod tests {
             },
         };
         let request = start_request(
-            &spec,
+            (&spec).into(),
             "local-workload-1",
             1,
             &[],
@@ -2093,7 +2086,7 @@ mod tests {
             runtime_profile: Some(profile),
             ..Config::default()
         };
-        let native = start_request(&spec, "compat-switch-1", 1, &[], &config).unwrap();
+        let native = start_request((&spec).into(), "compat-switch-1", 1, &[], &config).unwrap();
         assert!(!native.envs.contains_key("ADX_ENVD_PATH"));
         assert!(!native.envs.contains_key("ADX_ENVD_ACCESS_TOKEN"));
         assert!(!native.envs.contains_key("ADX_ENVD_FREEZE_ON_CHECKPOINT"));
@@ -2104,7 +2097,7 @@ mod tests {
             gateway_auth: false,
             ingress_sources: Vec::new(),
         });
-        let compatible = start_request(&spec, "compat-switch-2", 2, &[], &config).unwrap();
+        let compatible = start_request((&spec).into(), "compat-switch-2", 2, &[], &config).unwrap();
         assert_eq!(compatible.envs["ADX_ENVD_PATH"], "/usr/local/bin/envd");
         assert_eq!(compatible.envs["ADX_ENVD_VERSION"], "0.9.0");
         assert!(spec.compatibility.is_none());
@@ -2112,7 +2105,14 @@ mod tests {
         assert_eq!(compatible.envs["ADX_ENVD_FREEZE_ON_CHECKPOINT"], "false");
         assert!(!compatible.envs.contains_key("ADX_ENVD_GATEWAY_AUTH"));
         spec.runtime_profile = None;
-        assert!(start_request(&spec, "missing-profile-1", 1, &[], &Config::default()).is_err());
+        assert!(start_request(
+            (&spec).into(),
+            "missing-profile-1",
+            1,
+            &[],
+            &Config::default()
+        )
+        .is_err());
         let directory = tempfile::tempdir().unwrap();
         let mut profile = config.runtime_profile.unwrap();
         profile.rootfs.path = directory.path().join("root.img").to_string_lossy().into();
@@ -2203,7 +2203,8 @@ mod tests {
             priority: 0,
             execution: Default::default(),
         };
-        let default_request = start_request(&spec, "i-7", 7, &[], &Config::default()).unwrap();
+        let default_request =
+            start_request((&spec).into(), "i-7", 7, &[], &Config::default()).unwrap();
         assert!(!default_request.envs.contains_key("EXECD_HTTP_ONLY"));
         assert!(
             default_request.ports.is_empty(),
@@ -2217,33 +2218,36 @@ mod tests {
             ]),
             ..Config::default()
         };
-        let request = start_request(&spec, "i-7", 7, &[], &config).unwrap();
+        let request = start_request((&spec).into(), "i-7", 7, &[], &config).unwrap();
         assert!(!request.envs.contains_key("ADX_RESTORE_ORIGIN"));
         assert_eq!(request.envs["ADX_ENVIRONMENT_ID"], "i");
         assert_eq!(request.envs["ADX_RUNTIME_ID"], "i-7");
         assert_eq!(request.envs["ADX_OWNERSHIP_GENERATION"], "7");
         assert_eq!(request.envs["USER_ENV"], "kept");
         assert_eq!(request.envs["USER_VALUE"], "preserved");
-        assert!(start_request(&spec, "i-7", 0, &[], &config).is_err());
+        assert!(start_request((&spec).into(), "i-7", 0, &[], &config).is_err());
         let deployment_default = Config {
             env: HashMap::from([("ADX_TUNNEL_HTTP_TIMEOUT".into(), "900".into())]),
             ..Config::default()
         };
         let mut tunneled = spec.clone();
         tunneled.execution.tunnel_http_port = Some(8766);
-        let inherited = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        let inherited =
+            start_request((&tunneled).into(), "i-7", 7, &[], &deployment_default).unwrap();
         assert_eq!(inherited.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "900");
         tunneled.execution.tunnel_http_timeout_seconds = Some(3600);
-        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        let explicit =
+            start_request((&tunneled).into(), "i-7", 7, &[], &deployment_default).unwrap();
         assert_eq!(explicit.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "3600");
         tunneled.execution.tunnel_max_inflight = Some(32);
-        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        let explicit =
+            start_request((&tunneled).into(), "i-7", 7, &[], &deployment_default).unwrap();
         assert_eq!(explicit.envs["ADX_TUNNEL_MAX_INFLIGHT"], "32");
         tunneled.execution.tunnel_max_inflight = Some(65);
-        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
+        assert!(start_request((&tunneled).into(), "i-7", 7, &[], &deployment_default).is_err());
         tunneled.execution.tunnel_max_inflight = Some(32);
         tunneled.execution.tunnel_http_timeout_seconds = Some(0);
-        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
+        assert!(start_request((&tunneled).into(), "i-7", 7, &[], &deployment_default).is_err());
         assert!(request.sandbox_id.is_empty());
         assert_eq!(request.labels["adx.runtime_id"], "i-7");
         assert_eq!(request.labels["adx.generation"], "7");
@@ -2440,7 +2444,7 @@ mod tests {
             .insert("ADX_RUNTIME_CONTROL_SECRET".into(), "user-secret".into());
         spec.env
             .insert("ADX_RUNTIME_CONTROL_TOKEN".into(), "user-token".into());
-        let request = start_request(&spec, "i-7", 7, &[], &Config::default()).unwrap();
+        let request = start_request((&spec).into(), "i-7", 7, &[], &Config::default()).unwrap();
         assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_ADDRESS"));
         assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_TOKEN"));
         assert!(!request.envs.contains_key("ADX_RUNTIME_CONTROL_SECRET"));
@@ -2451,7 +2455,7 @@ mod tests {
             )]),
             ..Config::default()
         };
-        assert!(start_request(&spec, "i-7", 7, &[], &config).is_err());
+        assert!(start_request((&spec).into(), "i-7", 7, &[], &config).is_err());
         let token = "af".repeat(32);
         let launch = crate::RuntimeLaunch {
             spec: &spec,
@@ -2507,14 +2511,14 @@ mod tests {
         config
             .env
             .insert(adx_core::probes::CONFIG_ENV.into(), "spoofed".into());
-        let request = start_request(&workload, "i-7", 7, &[], &config).unwrap();
+        let request = start_request((&workload).into(), "i-7", 7, &[], &config).unwrap();
         let probes: adx_core::probes::ProbeConfig =
             serde_json::from_str(&request.envs[adx_core::probes::CONFIG_ENV]).unwrap();
         assert_eq!(probes.init_timeout_seconds, 120);
         assert_eq!(probes.readiness, workload.execution.readiness_probe);
         let mut plain = workload;
         plain.execution.readiness_probe = None;
-        let without_probes = start_request(&plain, "i-8", 8, &[], &config).unwrap();
+        let without_probes = start_request((&plain).into(), "i-8", 8, &[], &config).unwrap();
         assert!(!without_probes
             .envs
             .contains_key(adx_core::probes::CONFIG_ENV));

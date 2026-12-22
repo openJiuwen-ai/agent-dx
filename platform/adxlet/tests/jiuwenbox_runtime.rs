@@ -484,8 +484,9 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
         environment
             .env
             .insert("JIUWENSWARM_ADX_API_TOKEN".into(), "platform-secret".into());
-        driver
-            .start_with_deadline(
+        let router = adxlet::runtime_router::RuntimeRouter::new(None, Some(driver)).unwrap();
+        router
+            .start(
                 adxlet::RuntimeLaunch {
                     spec: &environment,
                     control_token: Some(&"ab".repeat(32)),
@@ -493,7 +494,6 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
                 "tenant-agent-1",
                 1,
                 &[],
-                Instant::now() + CREATE_BUDGET,
             )
             .await
             .unwrap();
@@ -638,14 +638,14 @@ async fn inventory_keeps_active_deletion_visible_without_blocking_other_runtimes
         fixture.host.process_alive.store(true, Ordering::SeqCst);
         let driver = fixture.driver_with_timeout(Duration::from_secs(5)).await;
         driver
-            .start(&spec(class), "tenant-agent-1", 1, &[])
+            .start((&spec(class)).into(), "tenant-agent-1", 1, &[])
             .await
             .unwrap();
         let mut other = spec(class);
         other.id = "tenant-other".into();
         fixture.backend.release.add_permits(1);
         driver
-            .start(&other, "tenant-other-1", 1, &[])
+            .start((&other).into(), "tenant-other-1", 1, &[])
             .await
             .unwrap();
         fixture.backend.block_delete.store(true, Ordering::SeqCst);
@@ -737,7 +737,7 @@ async fn inventory_only_reports_failed_deletion_without_starting_a_retry() {
         let fixture = Fixture::new();
         let driver = fixture.driver_with_timeout(Duration::from_secs(5)).await;
         driver
-            .start(&spec(class), "tenant-agent-1", 1, &[])
+            .start((&spec(class)).into(), "tenant-agent-1", 1, &[])
             .await
             .unwrap();
         fixture.backend.reject_delete.store(true, Ordering::SeqCst);
@@ -772,7 +772,7 @@ async fn cancelling_delete_keeps_cleanup_owned_and_retry_waits_for_it() {
     let fixture = Fixture::new();
     let driver = fixture.driver_with_timeout(Duration::from_secs(5)).await;
     driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
         .await
         .unwrap();
     fixture.backend.block_delete.store(true, Ordering::SeqCst);
@@ -820,7 +820,7 @@ async fn cancelling_delete_keeps_cleanup_owned_and_retry_waits_for_it() {
     );
     assert!(driver.inventory().await.unwrap().is_empty());
     assert!(driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
         .await
         .is_err());
 }
@@ -830,7 +830,7 @@ async fn inventory_cannot_clean_creation_that_completed_after_its_snapshot() {
     let fixture = Fixture::new();
     let driver = fixture.driver_with_timeout(Duration::from_secs(5)).await;
     driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
         .await
         .unwrap();
     fixture.backend.entered.acquire().await.unwrap().forget();
@@ -838,7 +838,11 @@ async fn inventory_cannot_clean_creation_that_completed_after_its_snapshot() {
         let driver = driver.clone();
         let mut other = spec("conch");
         other.id = "tenant-other".into();
-        tokio::spawn(async move { driver.start(&other, "tenant-other-1", 1, &[]).await })
+        tokio::spawn(async move {
+            driver
+                .start((&other).into(), "tenant-other-1", 1, &[])
+                .await
+        })
     };
     fixture.backend.entered.acquire().await.unwrap().forget();
     fixture
@@ -890,7 +894,7 @@ async fn periodic_native_cleanup_keeps_other_environment_lifecycle_available() {
         fixture.backend.release.add_permits(1);
         for record in [&first, &other] {
             driver
-                .start(&record.spec, &record.runtime.id, 1, &[])
+                .start((&record.spec).into(), &record.runtime.id, 1, &[])
                 .await
                 .unwrap();
         }
@@ -1066,8 +1070,14 @@ async fn jiuwenbox_bind_mounts_the_deployed_tree_without_erofs_or_init() {
         wanted.runtime_profile = Some(profile);
         let mut wrong = wanted.clone();
         wrong.runtime_profile.as_mut().unwrap().bootstrap.root = format!("/else/execd/{digest}");
-        assert!(router.start(&wrong, id, generation, &[]).await.is_err());
-        router.start(&wanted, id, generation, &[]).await.unwrap();
+        assert!(router
+            .start((&wrong).into(), id, generation, &[])
+            .await
+            .is_err());
+        router
+            .start((&wanted).into(), id, generation, &[])
+            .await
+            .unwrap();
         {
             let calls = fixture.backend.calls.lock().unwrap();
             let body = &calls
@@ -1321,7 +1331,9 @@ async fn delete_before_start_fences_current_process_without_local_persistence() 
     let driver = fixture.driver().await;
     driver.remove("tenant-agent-1").await.unwrap();
     assert!(matches!(
-        driver.start(&spec("conch"), "tenant-agent-1", 1, &[]).await,
+        driver
+            .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
+            .await,
         Err(Error::Conflict)
     ));
     assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);
@@ -1334,7 +1346,9 @@ async fn unsupported_limits_fail_before_mount_or_create() {
     let mut wanted = spec("conch");
     wanted.resources.cpu_millis = 500;
     assert!(matches!(
-        driver.start(&wanted, "tenant-agent-1", 1, &[]).await,
+        driver
+            .start((&wanted).into(), "tenant-agent-1", 1, &[])
+            .await,
         Err(Error::Invalid(_))
     ));
     assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);
@@ -1774,7 +1788,9 @@ async fn conch_reserved_mount_targets_are_rejected_before_side_effects() {
             create_options: None,
         });
         assert!(matches!(
-            driver.start(&wanted, "tenant-agent-1", 1, &[]).await,
+            driver
+                .start((&wanted).into(), "tenant-agent-1", 1, &[])
+                .await,
             Err(Error::Invalid(_))
         ));
     }
@@ -2390,7 +2406,7 @@ async fn native_orphan_cleanup_error_keeps_only_that_backend_id_pending_until_co
     .await
     .unwrap();
     assert!(driver
-        .start(&spec("conch"), "tenant-agent-1", 1, &[])
+        .start((&spec("conch")).into(), "tenant-agent-1", 1, &[])
         .await
         .is_err());
     assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);

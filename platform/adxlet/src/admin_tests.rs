@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Readiness, Routes, RuntimeDriver, StateSink};
-use adx_core::{EnvironmentRecord, EnvironmentSpec};
+use adx_core::EnvironmentRecord;
 use adx_protocol::relay::node_admin_service_server::NodeAdminService;
 use async_trait::async_trait;
 use std::{
@@ -34,7 +34,7 @@ pub(crate) struct Hooks {
 impl RuntimeDriver for Hooks {
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: crate::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],

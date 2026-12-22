@@ -217,11 +217,12 @@ impl RuntimeDriver for Backend {
 
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         _: &[DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         // Observe real Redis at the instant the execution boundary is crossed.
         match self.session.get(&spec.id).await {
             Ok(allocation) => {
@@ -348,11 +349,11 @@ impl RuntimeDriver for Backend {
                     environment_id: spec.id.clone()
                 }));
         }
-        self.restore(spec, id, generation, devices, path).await
+        self.restore(launch, id, generation, devices, path).await
     }
     async fn restore(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
@@ -362,7 +363,7 @@ impl RuntimeDriver for Backend {
             std::fs::read(path.join("memory")).unwrap(),
             b"saved runtime state"
         );
-        self.start(spec, id, generation, devices).await
+        self.start(launch, id, generation, devices).await
     }
     async fn is_running(&self, id: &str) -> Result<bool> {
         Ok(self.running.lock().unwrap().contains(id))
@@ -3947,7 +3948,7 @@ impl RuntimeDriver for RecoveryBackend {
     }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[DeviceAllocation],
@@ -3977,7 +3978,7 @@ impl RuntimeDriver for RecoveryBackend {
             std::fs::read(path.join("memory")).unwrap(),
             b"saved runtime state"
         );
-        self.0.start(spec, id, generation, devices).await
+        self.0.start(launch, id, generation, devices).await
     }
 }
 #[tokio::test]

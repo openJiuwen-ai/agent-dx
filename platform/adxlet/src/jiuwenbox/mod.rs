@@ -1005,13 +1005,13 @@ impl RuntimeDriver for Jiuwenbox {
     }
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
     ) -> Result<IpAddr> {
         self.start_with_deadline(
-            spec.into(),
+            launch,
             id,
             generation,
             devices,

@@ -23,11 +23,12 @@ struct Backend {
 impl RuntimeDriver for Backend {
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         self.actual.lock().unwrap().push(RuntimeObservation {
             environment_id: spec.id.clone(),
             tenant_id: spec.tenant_id.clone(),
