@@ -176,6 +176,7 @@ pub struct EnvironmentHandle {
     demand: Arc<std::sync::atomic::AtomicU64>,
     current: tokio::sync::watch::Receiver<(EnvironmentRecord, Option<Durability>)>,
     cleanup_pending: Arc<std::sync::atomic::AtomicBool>,
+    checkpoint_cleanup_pending: Arc<std::sync::atomic::AtomicBool>,
     metrics_registration: crate::metrics::Registration,
 }
 
@@ -215,6 +216,11 @@ impl EnvironmentHandle {
     pub(crate) fn view(&self) -> (EnvironmentRecord, Option<Durability>) {
         self.current.borrow().clone()
     }
+    pub(crate) fn checkpoint_cleanup_pending(&self) -> bool {
+        self.checkpoint_cleanup_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn retained_runtime_id(&self) -> Option<String> {
         let view = self.current.borrow();
         let record = &view.0;
@@ -539,6 +545,12 @@ fn spawn_controller(
     let (observed, current) = tokio::sync::watch::channel((record.clone(), durability));
     let demand = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let cleanup_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checkpoint_cleanup_pending = Arc::new(std::sync::atomic::AtomicBool::new(
+        record.state == EnvironmentState::Deleted
+            && obsolete_checkpoints
+                .iter()
+                .any(|artifact| artifact.storage != "local"),
+    ));
     let metrics_registration = services.metrics.register(&record.spec.id);
     let mut controller = Controller {
         execd_pin: services
@@ -572,6 +584,7 @@ fn spawn_controller(
         observed,
         metrics_registration: metrics_registration.clone(),
         cleanup_pending: cleanup_pending.clone(),
+        checkpoint_cleanup_pending: checkpoint_cleanup_pending.clone(),
         demand: demand.clone(),
         observed_demand: 0,
         auto_pause_guard: None,
@@ -810,6 +823,7 @@ fn spawn_controller(
         demand,
         current,
         cleanup_pending,
+        checkpoint_cleanup_pending,
         metrics_registration,
     }
 }
@@ -994,7 +1008,14 @@ impl Controller {
                 return;
             }
             Command::Tick(ack) => {
-                let result = if self.retired || self.authority_fenced {
+                // Revoked authority still permits releasing a stopped execution's
+                // node-private cache. It never grants execution or publication.
+                let cache_cleanup = self.record.state == EnvironmentState::Deleted
+                    && self.durability == Some(Durability::Published)
+                    && self
+                        .checkpoint_cleanup_pending
+                        .load(std::sync::atomic::Ordering::Acquire);
+                let result = if (self.retired || self.authority_fenced) && !cache_cleanup {
                     Err(Error::Conflict)
                 } else {
                     self.tick().await
@@ -1241,6 +1262,7 @@ struct Controller {
     observed: tokio::sync::watch::Sender<(EnvironmentRecord, Option<Durability>)>,
     metrics_registration: crate::metrics::Registration,
     cleanup_pending: Arc<std::sync::atomic::AtomicBool>,
+    checkpoint_cleanup_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for Controller {
@@ -1488,6 +1510,14 @@ impl Controller {
         }
     }
     async fn discard_execution(&mut self, references: Option<&CheckpointReferences>) -> Result<()> {
+        // Global references protect shared objects, not retired node-private
+        // copies. Complete this pending release before consuming its payload.
+        if self
+            .checkpoint_cleanup_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.clean_obsolete_checkpoints().await?;
+        }
         if !self.retired {
             self.cleanup(EgressTeardown::Terminal).await?;
             // Stop accepting serial operations before deleting retired artifacts.
@@ -1736,6 +1766,17 @@ impl Controller {
     }
 
     async fn sync(&mut self) -> Result<OperationResult> {
+        // Publish the local retirement hold before a Deleted view can become
+        // Published. It protects cache work without retaining a stopped runtime.
+        if self.record.state == EnvironmentState::Deleted
+            && self
+                .obsolete_checkpoints
+                .iter()
+                .any(|artifact| artifact.storage != "local")
+        {
+            self.checkpoint_cleanup_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         if matches!(
             self.record.state,
             EnvironmentState::Pending
@@ -1804,7 +1845,20 @@ impl Controller {
             // Coordinator has atomically retained the cleanup task with the
             // Deleted record. Shared objects stay in the existing registry;
             // the outbox retains local or unregistered objects until collection.
-            self.obsolete_checkpoints.clear();
+            // Shared reclamation does not visit node-private cache copies.
+            // Replay may run without a checkpoint backend after node restart;
+            // startup reconciles those copies once storage is configured again.
+            if let Some(services) = &self.services.checkpoint {
+                for artifact in &self.obsolete_checkpoints {
+                    if artifact.storage != "local" {
+                        services.store.release(artifact).await?;
+                    }
+                }
+            }
+            // Retain the exact cleanup payload for idempotent deletion replay,
+            // including after a partial cache-release failure.
+            self.checkpoint_cleanup_pending
+                .store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         }
         if let (Some(cp), Some(services)) = (&self.record.checkpoint, &self.services.checkpoint) {

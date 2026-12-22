@@ -30,6 +30,14 @@ impl Controller {
         if self.durability == Some(crate::Durability::Journaled) && !failed_cleanup {
             self.sync().await?;
         }
+        if self.record.state == EnvironmentState::Deleted
+            && self.durability == Some(crate::Durability::Published)
+            && self
+                .checkpoint_cleanup_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.clean_obsolete_checkpoints().await?;
+        }
         if self.record.state == EnvironmentState::Running {
             // A quiesced route left behind by a failed pause recovers
             // here: the monitoring tick retries the reopen even after
