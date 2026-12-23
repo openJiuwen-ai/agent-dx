@@ -13,7 +13,7 @@ import httpx
 
 from ._cli_resources import resource_report
 from ._cli_terminal import interactive
-from ._transport import EnvironmentClient, _certificate_rejected
+from ._transport import EnvironmentClient, _certificate_rejected, validate_environment_id
 from .types import ConnectionConfig
 
 
@@ -116,8 +116,8 @@ def _parser():
 
 
 def _validate_id(value):
-    if (not isinstance(value, str) or not value.strip() or not value.isprintable()
-            or value in (".", "..") or value.startswith("-") or "/" in value or "\\" in value):
+    validate_environment_id(value)
+    if value.startswith("-"):
         raise ValueError("invalid environment ID")
     return value
 
@@ -210,8 +210,9 @@ def _exec_result(result):
             return 1
     stdout = result.get("stdout", "")
     stderr = result.get("stderr", "")
-    if (type(code) is not int or not -1 <= code <= 255
-            or not isinstance(stdout, str) or not isinstance(stderr, str)):
+    if type(code) is not int or not -1 <= code <= 255:
+        raise ValueError("invalid process.exec exit code")
+    if not isinstance(stdout, str) or not isinstance(stderr, str):
         raise ValueError("invalid process.exec response")
     sys.stdout.write(stdout)
     sys.stderr.write(stderr)
@@ -223,8 +224,9 @@ def _entries(result):
     if not isinstance(entries, list) or result.get("error"):
         raise ValueError("invalid file.list response")
     for entry in entries:
-        if (not isinstance(entry, dict) or not isinstance(entry.get("permissions"), str)
-                or type(entry.get("size")) is not int or not isinstance(entry.get("name"), str)):
+        if not isinstance(entry, dict) or not isinstance(entry.get("permissions"), str):
+            raise ValueError("invalid file.list entry")
+        if type(entry.get("size")) is not int or not isinstance(entry.get("name"), str):
             raise ValueError("invalid file.list entry")
     return entries
 

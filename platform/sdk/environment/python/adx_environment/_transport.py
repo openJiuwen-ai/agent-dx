@@ -289,12 +289,18 @@ def _may_have_started(error: BaseException) -> bool:
     return not isinstance(error, _DIRECT_SAFE_FALLBACK_ERRORS)
 
 
+def validate_environment_id(value: str) -> str:
+    """Validate a single path component without changing the environment ID."""
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError("invalid environment ID")
+    if value in (".", "..") or "/" in value or "\\" in value:
+        raise ValueError("invalid environment ID")
+    return value
+
+
 def _id_segment(environment_id: str) -> str:
     """Preserve the exact ID as one path segment, including literal percent signs."""
-    if (not isinstance(environment_id, str) or not environment_id.strip() or not environment_id.isprintable()
-            or environment_id in (".", "..") or "/" in environment_id or "\\" in environment_id):
-        raise ValueError("invalid environment ID")
-    return quote(environment_id, safe="")
+    return quote(validate_environment_id(environment_id), safe="")
 
 
 class EnvironmentClient:

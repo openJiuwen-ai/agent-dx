@@ -12,7 +12,7 @@ import certifi
 import httpx
 
 from adx_environment import cli
-from adx_environment._transport import EnvironmentError
+from adx_environment._transport import EnvironmentError as SDKEnvironmentError
 from adx_environment._pty_transport import _build_pty_uri
 from adx_environment.pty import _ssl_context
 
@@ -111,7 +111,7 @@ class HttpTests(unittest.TestCase):
                     with httpx.Client(transport=httpx.MockTransport(post)) as http, \
                             patch("adx_environment._transport.acquire_shared_http_client", return_value=http), \
                             patch("adx_environment._transport.time.sleep"), \
-                            self.assertRaises(EnvironmentError) as caught:
+                            self.assertRaises(SDKEnvironmentError) as caught:
                         operation(cli.EnvironmentClient(verify_tls=True))
                     error = caught.exception
                     self.assertIn("certificate verify failed", str(error))
@@ -143,21 +143,31 @@ class HttpTests(unittest.TestCase):
     def test_c03_pty_context_observes_ca_and_restores_environment_on_error(self):
         ca = certifi.where()
         os.environ["SSL_CERT_FILE"] = "previous.pem"
-        with self.assertRaisesRegex(RuntimeError, "stop"), cli._cli_context(ca):
+
+        def check_trust(config, env_id, command):
+            self.assertEqual((env_id, command), ("id", ["true"]))
             self.assertEqual(os.environ["SSL_CERT_FILE"], ca)
-            trusted = _ssl_context(True, True)
+            trusted = _ssl_context(config.use_tls, config.verify_tls)
             self.assertEqual(trusted.verify_mode, ssl.CERT_REQUIRED)
             self.assertTrue(trusted.check_hostname)
             expected = ssl.create_default_context(cafile=ca).get_ca_certs(binary_form=True)
             self.assertTrue(expected)
             self.assertTrue(set(expected).issubset(trusted.get_ca_certs(binary_form=True)))
-            self.assertEqual(_ssl_context(True, False).verify_mode, ssl.CERT_NONE)
             raise RuntimeError("stop")
+
+        with patch.object(cli, "interactive", side_effect=check_trust) as terminal, \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cli.main(["--ca-file", ca, "exec", "-it", "id", "true"]), 1)
+            terminal.assert_called_once()
+            self.assertIn("stop", err.getvalue())
         self.assertEqual(os.environ["SSL_CERT_FILE"], "previous.pem")
         del os.environ["SSL_CERT_FILE"]
-        with cli._cli_context("selected.pem"):
-            self.assertEqual(os.environ["SSL_CERT_FILE"], "selected.pem")
-        self.assertNotIn("SSL_CERT_FILE", os.environ)
+        with patch.object(cli, "interactive", return_value=0) as terminal:
+            self.assertEqual(cli.main(["--ca-file", ca, "exec", "-it", "id"]), 0)
+            self.assertNotIn("SSL_CERT_FILE", os.environ)
+            self.assertEqual(cli.main(["--no-verify-tls", "exec", "-it", "id"]), 0)
+            config = terminal.call_args.args[0]
+            self.assertEqual(_ssl_context(config.use_tls, config.verify_tls).verify_mode, ssl.CERT_NONE)
 
     def test_l01_d03_exact_id_round_trip(self):
         ids = ["default-a", "default-a?part", "default-a#part", "default-a%2Fb", "default-my env", "default-测试",
