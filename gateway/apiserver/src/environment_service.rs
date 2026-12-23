@@ -2,6 +2,7 @@
 use crate::{
     clients::{authorize, Clients},
     contract,
+    errors::DenialDetail,
     metrics::Attempt,
     operations::{Kind, Operations},
     ownership::Cache,
@@ -257,6 +258,9 @@ impl EnvironmentService {
                         policy_revision = decision.revision,
                         "host_path denied by the Coordinator policy"
                     );
+                    if let Some(denial) = decision.denial {
+                        return Err(denial_status(denial));
+                    }
                     return Err(Status::permission_denied(
                         "host_path is denied by denied_host_paths",
                     ));
@@ -331,7 +335,7 @@ impl EnvironmentService {
         let node_id = match resolver.node_id(&owner).await {
             Ok(node_id) => node_id,
             Err(error) => {
-                return self.fall_back_without_affinity(spec, resolver, Some(&owner), error)
+                return self.fall_back_without_affinity(spec, resolver, Some(&owner), error);
             }
         };
         match workspace_affinity::prefer_node(
@@ -927,6 +931,14 @@ pub(super) fn owner_covers_create(
             && cached.revision >= created.revision
             && cached.state == pb::EnvironmentState::Running as i32,
     )
+}
+
+pub(crate) fn denial_status(denial: DenialDetail) -> Status {
+    let message = denial.message.clone();
+    match serde_json::to_vec(&serde_json::json!({ "denial": denial })) {
+        Ok(details) => Status::with_details(Code::PermissionDenied, message, details.into()),
+        Err(_) => Status::internal("denial detail encoding failed"),
+    }
 }
 
 fn map_create_owner_error(error: Status) -> Status {

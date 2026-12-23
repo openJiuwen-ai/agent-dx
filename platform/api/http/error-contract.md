@@ -293,7 +293,7 @@ Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点�
 创建请求的 Local 挂载源（包括 `create_if_missing` 触发的目录创建）在进入调度前按固定顺序判定：
 
 1. canonical 校验失败返回 `INVALID_ARGUMENT`；
-2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`，message 为 `host_path is denied by denied_host_paths`；
+2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`。普通条目 message 为 `host_path is denied by denied_host_paths`，不带 `error.denial`。条目带有调用方写入的 `denial: {code, message}` 时，ADX 原样保存并下发，创建拒绝的顶层 `message` 复制 `denial.message`，`error.denial` 返回同一对 `code` 和 `message`。ADX 不解析 `reason` 或 `denial.message`；两者只做通用非空、长度上限（`code` 256 个 UTF-8 字节、`message` 1024 个 UTF-8 字节）和控制字符校验。管理员通过管理接口写入非法 `denial` 时返回 400 `INVALID_ARGUMENT`；API Server 从策略帧读取显式 `denial` 时，如果该详情不合法，只忽略该详情，路径仍按黑名单拒绝并返回通用 `host_path is denied by denied_host_paths` 文案，不回退到旧配额提示。多个条目覆盖同一路径时使用最长路径前缀对应的 `denial`。为兼容旧 watchdog，精确等于 `workspace quota exceeded` 且没有显式 `denial` 的条目继续返回固定配额提示和 `error.denial.code=WorkspaceQuotaExceeded`，不解析括号或数字；
 3. 不匹配 `allowed_host_paths` 返回 403 `PERMISSION_DENIED / never / not_started`。
 
 黑名单优先于白名单，包括 `allowed_host_paths: ["*"]`；administrator 身份不豁免。判定作用于构建后的 `spec.execution.mounts`，因此覆盖 HTTP 原生创建、E2B `/v2/sandboxes`、Agent Activator 的共同创建路径，以及快照恢复继承和模板渲染产生的挂载。它只作用于创建准入：已运行沙箱不受影响，由运行中盘点与带原因终止处理。
@@ -305,6 +305,7 @@ Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点�
 - 首帧未到（Coordinator 刚启动或 watch 不可达）时 **fail-open**：视为空集合放行，`adx_apiserver_host_path_policy_revision` 为 0，创建拒绝日志携带判定所用帧 revision，运维据此识别该窗口。窗口内新增条目不生效，由监控服务的"盘点 + 带原因终止"兜底。
 - 首帧到达后断流沿用最后已知帧；帧损坏或同 epoch 的 revision 回退时丢弃缓存，等待重连重发全量。
 - 每次变更写入审计日志（动作、path、reason、操作者租户、revision），不含凭据。
+- `denial` 是可选调用方文本，管理员 `comment` 仍只作为内部备注保存和列出，不出现在创建拒绝响应中。写入时如果 Coordinator 不识别该字段并丢弃它，API Server 返回确定性的 400 `INVALID_ARGUMENT`，调用方可回退到不带 `denial` 的最小请求。`DenialDetail` 的 `code` 和 `message` 分别按 256 和 1024 个 UTF-8 字节校验；OpenAPI 的 `maxLength` 按 Unicode 码点计数，仅能作为字符数近似约束，不能代替字节校验。`path`、`reason` 和 `comment` 继续保留历史字节语义：`path` 最多 4096 个 UTF-8 字节，`reason` 和 `comment` 各最多 256 个 UTF-8 字节；它们的 `maxLength` 同样不表达 UTF-8 字节上限。
 
 ### 配额终止与自动恢复
 

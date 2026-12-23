@@ -29,21 +29,23 @@ const MAX_TEXT_BYTES: usize = 256;
 
 /// One denied host path. `path` denies itself and every component-level
 /// descendant at create admission.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeniedHostPath {
     pub path: String,
     pub reason: String,
     pub comment: String,
     pub created_at_unix_millis: u64,
+    pub denial: Option<pb::DenialDetail>,
 }
 
 /// Administrator input for one entry. The creation time is assigned here, so a
 /// caller cannot backdate an entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeniedHostPathInput {
     pub path: String,
     pub reason: String,
     pub comment: String,
+    pub denial: Option<pb::DenialDetail>,
 }
 
 impl DeniedHostPathInput {
@@ -53,7 +55,11 @@ impl DeniedHostPathInput {
     fn validate(&self) -> Result<()> {
         validate_path(&self.path)?;
         validate_text(&self.reason)?;
-        validate_text(&self.comment)
+        validate_text(&self.comment)?;
+        if let Some(denial) = &self.denial {
+            validate_denial(denial)?;
+        }
+        Ok(())
     }
 }
 
@@ -64,6 +70,7 @@ impl From<&DeniedHostPath> for pb::DeniedHostPath {
             reason: entry.reason.clone(),
             comment: entry.comment.clone(),
             created_at_unix_millis: entry.created_at_unix_millis,
+            denial: entry.denial.clone(),
         }
     }
 }
@@ -93,6 +100,30 @@ fn validate_text(value: &str) -> Result<()> {
     if value.chars().any(char::is_control) {
         return Err(Error::Invalid(
             "denied host path text contains a control character".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_denial(denial: &pb::DenialDetail) -> Result<()> {
+    if denial.code.is_empty() || denial.code.len() > 256 {
+        return Err(Error::Invalid(
+            "denial code must be non-empty and at most 256 bytes".into(),
+        ));
+    }
+    if denial.code.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "denial code contains a control character".into(),
+        ));
+    }
+    if denial.message.is_empty() || denial.message.len() > 1024 {
+        return Err(Error::Invalid(
+            "denial message must be non-empty and at most 1024 bytes".into(),
+        ));
+    }
+    if denial.message.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "denial message contains a control character".into(),
         ));
     }
     Ok(())
@@ -206,6 +237,7 @@ impl HostPathPolicy {
             reason: input.reason,
             comment: input.comment,
             created_at_unix_millis,
+            denial: input.denial,
         });
         self.publish(&state);
         Ok((entry, state.revision, created))
@@ -249,6 +281,7 @@ mod tests {
             path: path.into(),
             reason: "workspace quota exceeded".into(),
             comment: String::new(),
+            denial: None,
         }
     }
 
@@ -334,6 +367,7 @@ mod tests {
                 path: "/mnt/w".into(),
                 reason: "x".repeat(MAX_TEXT_BYTES + 1),
                 comment: String::new(),
+                denial: None,
             }),
             Err(Error::Invalid(_))
         ));
@@ -344,6 +378,7 @@ mod tests {
                         path: "/mnt/w".into(),
                         reason: text.into(),
                         comment: String::new(),
+                        denial: None,
                     }),
                     Err(Error::Invalid(_))
                 ),
@@ -355,6 +390,7 @@ mod tests {
                         path: "/mnt/w".into(),
                         reason: String::new(),
                         comment: text.into(),
+                        denial: None,
                     }),
                     Err(Error::Invalid(_))
                 ),
@@ -363,6 +399,101 @@ mod tests {
         }
         assert!(matches!(policy.remove("relative"), Err(Error::Invalid(_))));
         assert_eq!(policy.list(), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn denial_detail_is_stored_published_and_validated() {
+        let policy = HostPathPolicy::new(7);
+        let detail = pb::DenialDetail {
+            code: "WorkspaceQuotaExceeded".into(),
+            message: "Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB).".into(),
+        };
+        let (entry, _, _) = policy
+            .add(DeniedHostPathInput {
+                path: "/mnt/w".into(),
+                reason: "workspace quota exceeded".into(),
+                comment: String::new(),
+                denial: Some(detail.clone()),
+            })
+            .unwrap();
+        assert_eq!(entry.denial, Some(detail.clone()));
+        let (frame, _) = policy.subscribe();
+        assert_eq!(frame.entries[0].denial, Some(detail));
+
+        for invalid in [
+            pb::DenialDetail {
+                code: String::new(),
+                message: "missing code".into(),
+            },
+            pb::DenialDetail {
+                code: "WorkspaceQuotaExceeded".into(),
+                message: String::new(),
+            },
+            pb::DenialDetail {
+                code: "WorkspaceQuotaExceeded".into(),
+                message: "line\nbreak".into(),
+            },
+            pb::DenialDetail {
+                code: "x".repeat(257),
+                message: "ok".into(),
+            },
+        ] {
+            assert!(matches!(
+                policy.add(DeniedHostPathInput {
+                    path: "/mnt/w".into(),
+                    reason: "workspace quota exceeded".into(),
+                    comment: String::new(),
+                    denial: Some(invalid),
+                }),
+                Err(Error::Invalid(_))
+            ));
+        }
+
+        policy
+            .add(DeniedHostPathInput {
+                path: "/mnt/w".into(),
+                reason: "maintenance".into(),
+                comment: String::new(),
+                denial: None,
+            })
+            .unwrap();
+        assert_eq!(policy.list().0[0].denial, None);
+    }
+
+    #[test]
+    fn denial_detail_bounds_are_utf8_bytes_not_characters() {
+        let policy = HostPathPolicy::new(7);
+        for (code, message) in [
+            ("界".repeat(85), "界".repeat(341)),
+            ("a".repeat(256), "a".repeat(1024)),
+        ] {
+            let detail = pb::DenialDetail { code, message };
+            assert!(policy
+                .add(DeniedHostPathInput {
+                    path: "/mnt/w".into(),
+                    reason: "workspace quota exceeded".into(),
+                    comment: String::new(),
+                    denial: Some(detail.clone()),
+                })
+                .is_ok());
+        }
+
+        for (code, message) in [
+            ("界".repeat(86), "界".repeat(341)),
+            ("界".repeat(85), "界".repeat(342)),
+            ("a".repeat(257), "a".repeat(1024)),
+            ("a".repeat(256), "a".repeat(1025)),
+        ] {
+            assert!(matches!(
+                policy.add(DeniedHostPathInput {
+                    path: "/mnt/w".into(),
+                    reason: "workspace quota exceeded".into(),
+                    comment: String::new(),
+                    denial: Some(pb::DenialDetail { code, message }),
+                }),
+                Err(Error::Invalid(_))
+            ));
+        }
     }
 
     #[test]

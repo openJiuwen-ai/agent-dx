@@ -331,7 +331,7 @@ impl Api {
                     None,
                     None,
                     false,
-                )
+                );
             }
         };
         let method = request.method().as_str().to_string();
@@ -1062,7 +1062,8 @@ impl Api {
     ) -> Result<(u16, Value), Status> {
         let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
             self.clients.coordinator().await?,
-        );
+        )
+        .max_decoding_message_size(64 * 1024 * 1024);
         match method {
             "POST" => {
                 #[derive(serde::Deserialize)]
@@ -1073,10 +1074,29 @@ impl Api {
                     reason: String,
                     #[serde(default)]
                     comment: String,
+                    #[serde(default)]
+                    denial: Option<DenialInput>,
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct DenialInput {
+                    code: String,
+                    message: String,
                 }
                 let input: Input = serde_json::from_value(body)
                     .map_err(|_| Status::invalid_argument("invalid denied host path request"))?;
                 contract::validate_denied_host_path(&input.path)?;
+                let denial = input
+                    .denial
+                    .map(|denial| {
+                        contract::validate_denial(&denial.code, &denial.message).map(|_| {
+                            pb::DenialDetail {
+                                code: denial.code,
+                                message: denial.message,
+                            }
+                        })
+                    })
+                    .transpose()?;
                 let result = self
                     .clients
                     .rpc(
@@ -1086,6 +1106,7 @@ impl Api {
                             path: input.path.clone(),
                             reason: input.reason.clone(),
                             comment: input.comment.clone(),
+                            denial: denial.clone(),
                         })),
                     )
                     .await?;
@@ -1093,6 +1114,11 @@ impl Api {
                     .entry
                     .filter(|entry| entry.path == input.path)
                     .ok_or_else(|| Status::data_loss("invalid denied host path response"))?;
+                if denial.is_some() && entry.denial != denial {
+                    return Err(Status::invalid_argument(
+                        "Coordinator does not support denial detail",
+                    ));
+                }
                 adx_observability::info!(
                     action = "add_denied_host_path",
                     host_path = %entry.path,
@@ -1255,12 +1281,16 @@ fn key_value(key: &pb::TenantKey) -> Value {
     })
 }
 fn denied_host_path_value(entry: &pb::DeniedHostPath) -> Value {
-    json!({
+    let mut value = json!({
         "path": entry.path,
         "reason": entry.reason,
         "comment": entry.comment,
         "createdAtUnixMillis": entry.created_at_unix_millis,
-    })
+    });
+    if let Some(denial) = &entry.denial {
+        value["denial"] = json!({"code": denial.code, "message": denial.message});
+    }
+    value
 }
 fn snapshot_kind(query: &HashMap<String, String>) -> Result<Option<pb::SnapshotKind>, Status> {
     match query.get("kind").map(String::as_str) {
@@ -2011,6 +2041,27 @@ mod error_contract_tests {
                 .to_bytes(),
         )
         .expect("JSON error body")
+    }
+
+    #[tokio::test]
+    async fn denial_detail_is_exposed_in_message_and_error_denial() {
+        let message =
+            "Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB).";
+        let status = crate::environment_service::denial_status(crate::errors::DenialDetail {
+            code: "WorkspaceQuotaExceeded".into(),
+            message: message.into(),
+        });
+        let response = error_response(status, "req-1", None, None, false);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = error_body(response).await;
+        assert_eq!(body["message"], message);
+        assert_eq!(body["error"]["code"], "PERMISSION_DENIED");
+        assert_eq!(body["error"]["retry"], "never");
+        assert_eq!(body["error"]["outcome"], "not_started");
+        assert_eq!(
+            body["error"]["denial"],
+            json!({"code": "WorkspaceQuotaExceeded", "message": message})
+        );
     }
 
     #[test]
