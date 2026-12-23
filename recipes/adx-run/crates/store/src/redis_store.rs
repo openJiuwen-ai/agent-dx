@@ -275,7 +275,16 @@ impl RedisRepository {
                             .set_response_timeout(Some(self.timeout)),
                     )
                     .await
-                    .map_err(|_| Error::Unavailable("Redis reconnect failed".into()))?;
+                    .map_err(|error| {
+                        tracing::warn!(
+                            endpoint = %self.client.get_connection_info().addr(),
+                            kind = ?error.kind(),
+                            timeout = error.is_timeout(),
+                            refused = error.is_connection_refusal(),
+                            "Redis reconnect failed"
+                        );
+                        Error::Unavailable("Redis reconnect failed".into())
+                    })?;
                 state.generation = state.generation.wrapping_add(1);
                 state.connection = Some(connection);
             }
