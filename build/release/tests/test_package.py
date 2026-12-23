@@ -2,6 +2,7 @@ import json
 import os
 import importlib.util
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -80,13 +81,28 @@ class PackageTests(unittest.TestCase):
             files = {str(p.relative_to(package)): pkg.sha(p) for p in [init, image, bootstrap]}
             install_runtime(prefix, package, files)
             install_runtime(prefix, package, files)
-            first = prefix / "runtime" / (pkg.sha(bootstrap) + ".erofs")
+            drives = prefix / "runtime/execd/bootstrap"
+            first = drives / (pkg.sha(bootstrap) + ".erofs")
             self.assertEqual(first.stat().st_mode & 0o7777, 0o444)
             bootstrap.write_bytes(b"boot-b")
             files["runtime/adx-bootstrap.img"] = pkg.sha(bootstrap)
             install_runtime(prefix, package, files)
             self.assertEqual(first.read_bytes(), b"boot-a")
-            self.assertEqual((prefix / "runtime" / (pkg.sha(bootstrap) + ".erofs")).read_bytes(), b"boot-b")
+            second = drives / (pkg.sha(bootstrap) + ".erofs")
+            self.assertEqual(second.read_bytes(), b"boot-b")
+            # AKernel copies the Execd tree, not the release's runtime/*.erofs.
+            node = prefix / "node"
+            shutil.copytree(prefix / "runtime/execd", node / "runtime/execd")
+            for artifact in (first, second, tree / "usr/local/bin/adx-execd"):
+                copied = node / artifact.relative_to(prefix)
+                self.assertEqual(copied.read_bytes(), artifact.read_bytes())
+                self.assertEqual(copied.stat().st_mode, artifact.stat().st_mode)
+            self.assertFalse(list((node / "runtime").glob("*.erofs")))
+            copied_drives = node / "runtime/execd/bootstrap"
+            copied_drives.rename(node / "saved-drives")
+            copied_drives.symlink_to(drives)
+            with self.assertRaisesRegex(ValueError, "invalid runtime directory"):
+                install_runtime(node, package, files)
             self.assertFalse((prefix / "runtime/envd").exists())
             envd = package / "bin/runtime/envd/envd"
             envd.parent.mkdir(parents=True)

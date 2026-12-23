@@ -1059,7 +1059,8 @@ impl Deployment {
                     && manifest["files"].get("runtime/adx-bootstrap.img").is_some()
                 {
                     profile.vm_bootstrap = Some(
-                        runtime_dir(&self.package_dir)
+                        Path::new(&boot.root)
+                            .join("bootstrap")
                             .join(format!("{}.erofs", digest("runtime/adx-bootstrap.img")?))
                             .display()
                             .to_string(),

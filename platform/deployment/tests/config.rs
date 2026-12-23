@@ -1375,7 +1375,7 @@ fn common_environment_is_rendered_to_node_and_api() {
     let mut expected = deployment.runtime_profile.clone();
     expected.as_mut().unwrap().vm_bootstrap = Some(
         root.path()
-            .join(format!("runtime/{}.erofs", "d".repeat(64)))
+            .join(format!("runtime/execd/bootstrap/{}.erofs", "d".repeat(64)))
             .display()
             .to_string(),
     );
