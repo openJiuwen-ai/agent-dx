@@ -1390,7 +1390,7 @@ cargo test --locked -p afs --lib node::data_plane
 cargo test --locked -p afs --test config_contract --test node_health_contract
 ```
 
-组件测试也覆盖重启后同号会话拒绝旧 Close、默认按需读在同一 fd 上看到远端覆盖和追加，以及写等待者超时后迟到的设备完成不能触发 Commit。RoCE、HCCS、多 lane 和 FUSE 真挂载各需独立 Linux 运行证据。组件测试验证软件契约。HIXL 回归还覆盖释放 RPC 短暂失败后的重试、禁用快照读时的 Auto OPEN、批量目录路径失效、Commit 响应超时后回收回执，以及关闭文件时有界地清理写槽。
+组件测试也覆盖重启后同号会话拒绝旧 Close、默认按需读在同一 fd 上看到远端覆盖和追加，以及写等待者超时后迟到的设备完成不能触发 Commit。RoCE、HCCS、多 lane 和 FUSE 真挂载各需独立 Linux 运行证据。组件测试验证软件契约。HIXL 回归还覆盖释放 RPC 短暂失败后的重试、禁用快照读时的 Auto OPEN、批量目录路径失效、Commit 响应超时后回收回执，以及关闭文件时有界地清理写槽。排队写入测试覆盖 64 KiB 及以下的借用输入、64 KiB + 1 B 和 1 MiB 的共享输入，核对共享地址和最后一个引用释放时的预算归还；超时测试核对传输收到原输入地址，并验证迟到完成不提交文件。单槽回归在同一句柄两次写入之间打开另一个可写句柄，检查原句柄只需一次 Prepare。双阻塞线程测试暂停一次追加，再派发相同 Commit，核对恢复查询仍能及时返回、两次 Commit 取得相同回执且文件只追加一次。Home 快照复用测试先注入校验失败，再写入更短的正文，核对缓冲区复用和实际文件内容。后继窗口测试连续写入不同正文，再注入传输损坏，检查 Home 拒绝错误正文且文件内容不变；丢回执测试核对多次 Commit 尝试只产生一次 Writer `write_commit` 观测。HTTP/2 帧测试核对 Commit 正文字节及其 `END_STREAM` 标记。
 
 无 CANN 的 Linux 环境可以用 `cargo test --locked -p afs-transport --features hixl` 检查模块加载错误和软件路径。
 准备好与 CANN Runtime 和 HIXL 配套的 SDK 头文件（均 ≥ 9.2.0）及运行库后，运行

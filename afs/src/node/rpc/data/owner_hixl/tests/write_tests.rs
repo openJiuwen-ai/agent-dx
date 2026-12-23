@@ -673,6 +673,93 @@ async fn successor_reuses_slot_and_preserves_exact_commit_receipts() {
     assert_eq!(exports.quarantines.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn duplicate_commit_waits_for_the_receipt_without_occupying_a_worker() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (home, exports, source) = fixture(0, 1);
+        source.append_writes.store(true, Ordering::SeqCst);
+        let slot = prepare(&home, request(session(&home), b"once")).await;
+        exports.write(slot.slots[0].address, b"once");
+        let finish = commit(&slot);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = source.pause_next_write(entered.clone());
+        let start = || {
+            let home = home.clone();
+            let finish = finish.clone();
+            tokio::spawn(async move { home.commit_write("node-b".into(), finish).await })
+        };
+        let first = start();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .unwrap();
+        // Poll the duplicate through submission before queuing recovery on the
+        // last worker. It must wait for the receipt, not for a second file write.
+        let duplicate = home.commit_write("node-b".into(), finish.clone());
+        tokio::pin!(duplicate);
+        tokio::select! {
+            biased;
+            result = &mut duplicate => panic!("early receipt: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let pending = tokio::time::timeout(
+            Duration::from_secs(1),
+            home.abort_write("node-b".into(), recover(&finish)),
+        )
+        .await;
+        resume.send(()).unwrap();
+        assert_eq!(
+            pending.unwrap().unwrap_err().code(),
+            tonic::Code::DeadlineExceeded
+        );
+        let reply = first.await.unwrap().unwrap().into_inner();
+        assert_eq!(reply.written, 4);
+        assert_eq!(duplicate.await.unwrap().into_inner(), reply);
+        assert_eq!(*source.data.lock().unwrap(), b"once");
+        assert_eq!(exports.active(), 0);
+    });
+}
+
+#[tokio::test]
+async fn commit_reuses_empty_snapshot_storage_after_checksum_failure() {
+    let (service, exports, source) = fixture(0, 1);
+    let session_id = session(&service);
+    let mut first = request(session_id, &vec![1; SLOT]);
+    first.write_id = "bad".into();
+    let prepared = prepare(&service, first).await;
+    exports.write(prepared.slots[0].address, &vec![2; SLOT]);
+    let error = service
+        .commit_write("node-b".into(), commit(&prepared))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        status_to_error(error).code(),
+        afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_CHECKSUM
+    );
+    let allocation = {
+        let registry = service.lock_registry().unwrap();
+        assert!(registry.write_scratch.is_empty());
+        assert_eq!(registry.write_scratch.capacity(), SLOT);
+        registry.write_scratch.as_ptr() as usize
+    };
+    let next = prepare(&service, request(session_id, b"new")).await;
+    exports.write(next.slots[0].address, b"new");
+    let reply = service
+        .commit_write("node-b".into(), commit(&next))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.written, 3);
+    assert_eq!(*source.data.lock().unwrap(), b"new");
+    let registry = service.lock_registry().unwrap();
+    assert!(registry.write_scratch.is_empty());
+    assert_eq!(registry.write_scratch.as_ptr() as usize, allocation);
+}
+
 #[tokio::test]
 async fn negotiated_crc32c_detects_corruption_against_known_vector() {
     let (service, exports, source) = fixture(0, 1);

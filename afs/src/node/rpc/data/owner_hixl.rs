@@ -1932,6 +1932,8 @@ pub(crate) use super::hixl::unsupported_status;
 
 #[derive(Default)]
 struct Registry {
+    // At most one idle private snapshot per Home, independent of session count.
+    write_scratch: Vec<u8>,
     // Native mappings survive Close, session rotation, and idle expiry. Only the
     // authenticated reader that owns this link can acknowledge its Disconnect.
     inbound: HashMap<u64, (String, String, u32, u64)>,

@@ -5,14 +5,13 @@ use super::batch::{
     batch_reservation,
 };
 use super::{
-    FetchRequest, Fetched, OwnerHixlReader, ReadOutcome, WindowBytes, protocol_error, remaining,
-    unsupported_read,
+    ControlClient, FetchRequest, Fetched, OwnerHixlReader, ReadOutcome, WindowBytes,
+    protocol_error, remaining, unsupported_read,
 };
 use crate::config::DataMode;
 use crate::node::rpc::peer::{OwnerRuntime, root_access};
 use crate::node::vfs::ownerfs::{OPEN_PREFETCH_LIMIT, files::RemoteFile, root::RootGrant};
 use crate::node::vfs::types::FileAttributes;
-use afs_protocol::node_data::owner_files_client::OwnerFilesClient;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -20,7 +19,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 use tokio::sync::oneshot;
-use tonic::transport::Channel;
 
 /// A verified window owned by one open.
 struct CachedWindow {
@@ -209,7 +207,7 @@ impl OwnerReadSession {
     pub(in crate::node::rpc::peer) fn warm(
         &self,
         runtime: &OwnerRuntime,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         grant: &RootGrant,
     ) {
         if let Some(handle) = runtime.handle() {
@@ -294,12 +292,15 @@ impl OwnerReadSession {
         );
     }
 
-    pub(in crate::node::rpc::peer) fn released(&self, handle: &[u8]) {
-        self.writers
+    /// Forget the open immediately and report whether it can own write windows.
+    pub(in crate::node::rpc::peer) fn released(&self, handle: &[u8]) -> bool {
+        let writer = self
+            .writers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(handle);
         self.opens().remove(handle);
+        writer
     }
 
     fn cache_allowed(&self, file: &RemoteFile) -> bool {
@@ -330,7 +331,7 @@ impl OwnerReadSession {
     pub(in crate::node::rpc::peer) fn slice_window(
         &self,
         runtime: &OwnerRuntime,
-        client: impl Fn() -> Option<OwnerFilesClient<Channel>>,
+        client: impl Fn() -> Option<ControlClient>,
         grant: &RootGrant,
         file: &RemoteFile,
         offset: u64,
@@ -396,7 +397,7 @@ impl OwnerReadSession {
     pub(in crate::node::rpc::peer) fn read(
         &self,
         runtime: &OwnerRuntime,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         grant: &RootGrant,
         file: &RemoteFile,
         offset: u64,
@@ -733,7 +734,7 @@ impl OwnerReadSession {
     fn batch_slice(
         &self,
         handle: Option<&tokio::runtime::Handle>,
-        client: Option<&OwnerFilesClient<Channel>>,
+        client: Option<&ControlClient>,
         grant: &RootGrant,
         entry: &OpenEntry,
         route: &BatchRoute,
@@ -812,7 +813,7 @@ impl OwnerReadSession {
     fn start_batch(
         &self,
         handle: &tokio::runtime::Handle,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         grant: &RootGrant,
         route: &BatchRoute,
         anchor: Vec<u8>,
@@ -901,7 +902,7 @@ impl OwnerReadSession {
         state: &mut WindowState,
         grant: &RootGrant,
         file: &RemoteFile,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         epoch: u64,
     ) {
         let Some(window) = &state.window else {
@@ -932,7 +933,7 @@ impl OwnerReadSession {
         entry: &Arc<OpenEntry>,
         grant: &RootGrant,
         file: &RemoteFile,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         epoch: u64,
         offset: u64,
         previous: usize,

@@ -1894,10 +1894,28 @@ impl RemoteFiles for OwnerPeerClient {
         data: &[u8],
         options: WriteOptions,
     ) -> afs_error::Result<usize> {
+        self.write_input(
+            grant,
+            file,
+            offset,
+            crate::node::vfs::WriteInput::Borrowed(data),
+            options,
+        )
+    }
+
+    fn write_input(
+        &self,
+        grant: &RootGrant,
+        file: &RemoteFile,
+        offset: u64,
+        input: crate::node::vfs::WriteInput<'_>,
+        options: WriteOptions,
+    ) -> afs_error::Result<usize> {
+        let data = input.as_ref();
         validate_length(data.len()).map_err(|error| error.0)?;
         let started = std::time::Instant::now();
         let result = (|| -> PeerResult<usize> {
-            if let Some(written) = self.try_hixl_write(grant, file, offset, data, options)? {
+            if let Some(written) = self.try_hixl_write(grant, file, offset, input, options)? {
                 return Ok(written);
             }
             if !data.is_empty() && self.ordinary_backend() == Backend::Rdma {
@@ -1998,16 +2016,19 @@ impl RemoteFiles for OwnerPeerClient {
             .map_err(|_| protocol_error("OwnerFiles prefetch cache lock poisoned"))?
             .entries
             .remove(&file.handle);
-        self.body_released(&file.handle);
         // All writes and explicit sync/flush calls have already received their
         // own result before this cleanup request. A FUSE RELEASE is not a
         // durability barrier; waiting for its RPC only adds close latency.
-        self.submit_release(OwnerRelease::File(OwnerReleaseRequest {
-            access: Some(root_access(grant)),
-            handle: Some(OwnerHandle {
-                opaque: file.handle,
-            }),
-        }))
+        let writer = self.body_released(&file.handle);
+        self.submit_release(OwnerRelease::File {
+            request: OwnerReleaseRequest {
+                access: Some(root_access(grant)),
+                handle: Some(OwnerHandle {
+                    opaque: file.handle,
+                }),
+            },
+            writer,
+        })
     }
 
     fn opendir(
@@ -2101,7 +2122,10 @@ impl RemoteFiles for OwnerPeerClient {
 /// Retrying is safe: the Home answers a repeated close as a stale handle.
 #[cfg(feature = "ownerfs")]
 enum OwnerRelease {
-    File(OwnerReleaseRequest),
+    File {
+        request: OwnerReleaseRequest,
+        writer: Option<Arc<owner_hixl::OwnerReadSession>>,
+    },
     Directory(OwnerReleaseDirRequest),
 }
 
@@ -2109,14 +2133,14 @@ enum OwnerRelease {
 impl OwnerRelease {
     fn method(&self) -> &'static str {
         match self {
-            Self::File(_) => "release",
+            Self::File { .. } => "release",
             Self::Directory(_) => "release_dir",
         }
     }
 
     async fn send(&self, client: &mut owner_unary::Client) -> Result<(), tonic::Status> {
         match self {
-            Self::File(request) => client
+            Self::File { request, .. } => client
                 .release(request_with_current_context(request.clone()))
                 .await
                 .map(|_| ()),
@@ -2156,6 +2180,16 @@ async fn release_with_retry(
     metrics: Option<super::OwnerRpcMetrics>,
     timeout: Duration,
 ) -> PeerResult<()> {
+    // Return the unused grant once, before any Home close attempt. This is
+    // part of the bounded release job, including the queue-full inline path.
+    if let OwnerRelease::File {
+        request: file,
+        writer: Some(session),
+    } = &request
+        && let Some(handle) = &file.handle
+    {
+        session.release_write_window(&handle.opaque).await;
+    }
     let close = async {
         let mut index = 0;
         let mut backoff = RELEASE_INITIAL_BACKOFF;

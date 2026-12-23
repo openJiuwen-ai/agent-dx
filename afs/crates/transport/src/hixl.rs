@@ -1745,9 +1745,9 @@ enum Command {
     WriteBatch {
         peer: String,
         windows: Vec<(u64, usize)>,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
         deadline: Instant,
-        reply: SyncSender<Result<(), HixlError>>,
+        reply: tokio::sync::oneshot::Sender<Result<(), HixlError>>,
     },
     RecycleReceives {
         slots: Vec<usize>,
@@ -2187,11 +2187,12 @@ impl HixlRuntime {
     /// known. An uncertain error sets `read_may_be_in_flight` and fences
     /// the local generation. The caller must quarantine the peer exports in that case.
     /// Success reports transport completion only.
-    pub fn write_batch(
+    /// Dropping the future after submission does not cancel the write.
+    pub async fn write_batch(
         &self,
-        peer: &str,
-        windows: &[(u64, usize)],
-        bytes: Vec<u8>,
+        peer: String,
+        windows: Vec<(u64, usize)>,
+        bytes: bytes::Bytes,
         deadline: Instant,
     ) -> Result<(), HixlError> {
         #[cfg(not(feature = "hixl"))]
@@ -2204,18 +2205,20 @@ impl HixlRuntime {
         }
         #[cfg(feature = "hixl")]
         {
-            let (reply, receiver) = mpsc::sync_channel(1);
+            let (reply, receiver) = tokio::sync::oneshot::channel();
             self.send(
                 Command::WriteBatch {
-                    peer: peer.to_owned(),
-                    windows: windows.to_vec(),
+                    peer,
+                    windows,
                     bytes,
                     deadline,
                     reply,
                 },
                 HixlPhase::WriteBatch,
             )?;
-            recv_reply(receiver, HixlPhase::WriteBatch)
+            receiver
+                .await
+                .map_err(|error| lost_owner_reply(HixlPhase::WriteBatch, error))?
         }
     }
 
@@ -2347,20 +2350,22 @@ fn recv_reply<T>(
     receiver: Receiver<Result<T, HixlError>>,
     phase: HixlPhase,
 ) -> Result<T, HixlError> {
-    match receiver.recv() {
-        Ok(result) => result,
-        Err(error) => {
-            let mut failure = HixlError::new(
-                phase,
-                HixlErrorKind::EnginePoisoned,
-                None,
-                format!("HIXL ACL owner dropped the operation reply: {error}"),
-            );
-            failure.read_may_be_in_flight =
-                matches!(phase, HixlPhase::CompleteRead | HixlPhase::WriteBatch);
-            Err(failure)
-        }
-    }
+    receiver
+        .recv()
+        .map_err(|error| lost_owner_reply(phase, error))?
+}
+
+#[cfg(feature = "hixl")]
+fn lost_owner_reply(phase: HixlPhase, error: impl fmt::Display) -> HixlError {
+    let mut failure = HixlError::new(
+        phase,
+        HixlErrorKind::EnginePoisoned,
+        None,
+        format!("HIXL ACL owner dropped the operation reply: {error}"),
+    );
+    failure.read_may_be_in_flight =
+        matches!(phase, HixlPhase::CompleteRead | HixlPhase::WriteBatch);
+    failure
 }
 
 #[cfg(feature = "hixl")]

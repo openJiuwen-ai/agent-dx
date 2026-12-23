@@ -1,17 +1,15 @@
 //! Reads and writes multiplex one control session per lane. A request slot owns its
 //! pending read release or write window; the lane wire owns the control grant.
 use super::{
-    HomeLease, HomePool, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader, ParkedFlush, RootAccess,
-    protocol_error, remaining,
+    ControlClient, HomeLease, HomePool, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader,
+    ParkedFlush, RootAccess, protocol_error, remaining,
 };
 use afs_error::Result;
-use afs_protocol::node_data::owner_files_client::OwnerFilesClient;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit};
-use tonic::transport::Channel;
 
 pub(super) struct LaneSessions {
     next: AtomicUsize,
@@ -55,6 +53,21 @@ impl LaneSessions {
 }
 
 impl HomePool {
+    // Open checks capability only. Taking a body slot would drain another
+    // handle's grant (or a pending read release) before any write is issued.
+    pub(super) fn can_open_writer(&self, access: &RootAccess, idle: Duration) -> bool {
+        !self.unsupported(&access.home_session_id)
+            && self.lanes.wires.iter().any(|wire| {
+                wire.try_lock().is_ok_and(|current| {
+                    current.as_ref().is_some_and(|session| {
+                        session.reply.buffered_write_supported
+                            && !must_rotate(session, access, false)
+                            && session.home_idle() < idle
+                    })
+                })
+            })
+    }
+
     /// Keep lane rotation intact, but prefer a free slot on that lane whose
     /// ticket the next request can consume. Never wait or move a ticket: the
     /// normal admission path still validates the wire, generation and grant.
@@ -112,7 +125,7 @@ impl OwnerHixlReader {
         mut current: MutexGuard<'_, Option<Wire>>,
         lane: usize,
         home: &str,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         access: &RootAccess,
         deadline: Instant,
         has_successor: bool,
@@ -158,7 +171,7 @@ impl OwnerHixlReader {
     pub(super) async fn warm_lanes(
         &self,
         home: &str,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         access: &RootAccess,
         deadline: Instant,
     ) -> Result<bool> {
@@ -218,7 +231,7 @@ impl OwnerHixlReader {
         &self,
         pool: Arc<HomePool>,
         home: &str,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         access: &RootAccess,
         deadline: Instant,
         permit: OwnedSemaphorePermit,
@@ -460,8 +473,8 @@ fn admission_timeout() -> afs_error::Error {
 mod tests {
     use super::super::write_budget::MAX_SESSION_WRITE_TICKETS;
     use super::{HomeSession, LaneSessions, RootAccess, must_rotate};
+    use crate::node::rpc::peer::owner_unary;
     use afs_protocol::node_data::OwnerNegotiateHixlReply;
-    use afs_protocol::node_data::owner_files_client::OwnerFilesClient;
     use std::sync::atomic::Ordering;
     use std::time::Instant;
     use tonic::transport::Channel;
@@ -472,6 +485,31 @@ mod tests {
         assert!(lanes.is_idle());
         let _guard = lanes.wires[0].try_lock().unwrap();
         assert!(!lanes.is_idle());
+    }
+
+    #[tokio::test]
+    async fn open_requires_a_live_write_capable_wire_for_the_current_home() {
+        let pool = super::HomePool::new(1, 1);
+        let access = RootAccess {
+            home_session_id: "original".into(),
+            ..Default::default()
+        };
+        let idle = std::time::Duration::from_secs(20);
+        let wire = &pool.lanes.wires[0];
+        *wire.lock().await = Some(session(&access).into());
+        assert!(!pool.can_open_writer(&access, idle));
+        let mut active = session(&access);
+        active.reply.buffered_write_supported = true;
+        let active = std::sync::Arc::new(active);
+        *wire.lock().await = Some(active.clone());
+        assert!(pool.can_open_writer(&access, idle));
+        assert!(!pool.can_open_writer(&RootAccess::default(), idle));
+        assert!(!pool.can_open_writer(&access, std::time::Duration::ZERO));
+        active.unresolved_io.store(true, Ordering::Release);
+        assert!(!pool.can_open_writer(&access, idle));
+        active.unresolved_io.store(false, Ordering::Release);
+        pool.remember_unsupported(&access.home_session_id);
+        assert!(!pool.can_open_writer(&access, idle));
     }
 
     #[tokio::test]
@@ -497,8 +535,9 @@ mod tests {
     }
 
     fn session(access: &RootAccess) -> HomeSession {
-        let client =
-            OwnerFilesClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy());
+        let client = owner_unary::Client::new(owner_unary::unary(
+            Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+        ));
         HomeSession {
             last_home_activity: Instant::now().into(),
             lane: 0,

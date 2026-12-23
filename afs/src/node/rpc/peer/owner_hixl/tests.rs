@@ -66,6 +66,7 @@ struct MemoryReader {
     unknown_read: AtomicBool,
     unknown_write: AtomicBool,
     hold_write: AtomicBool,
+    write_address: AtomicUsize,
     corrupt_next_write: AtomicBool,
     writes: AtomicUsize,
     quarantines: AtomicUsize,
@@ -88,6 +89,7 @@ impl MemoryReader {
     }
 }
 
+#[tonic::async_trait]
 impl TransferLane for MemoryReader {
     fn disconnect(&self, peer: &str, _deadline: Instant) -> Result<(), HixlError> {
         assert_eq!(peer, self.peer_engine);
@@ -193,17 +195,19 @@ impl TransferLane for MemoryReader {
         Ok((parts, outcome.timing))
     }
 
-    fn write_batch(
+    async fn write_batch(
         &self,
-        peer: &str,
-        windows: &[(u64, usize)],
-        mut bytes: Vec<u8>,
+        peer: String,
+        windows: Vec<(u64, usize)>,
+        mut bytes: Bytes,
         _deadline: Instant,
     ) -> Result<(), HixlError> {
         assert_eq!(peer, self.peer_engine);
+        self.write_address
+            .store(bytes.as_ptr() as usize, Ordering::SeqCst);
         self.writes.fetch_add(1, Ordering::SeqCst);
         while self.hold_write.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(1));
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         if self.unknown_write.load(Ordering::SeqCst) {
             return Err(HixlError {
@@ -216,10 +220,12 @@ impl TransferLane for MemoryReader {
             });
         }
         if self.corrupt_next_write.swap(false, Ordering::SeqCst) {
-            bytes[0] ^= 0xff;
+            let mut corrupt = bytes.to_vec();
+            corrupt[0] ^= 0xff;
+            bytes = corrupt.into();
         }
-        let mut body = bytes.as_slice();
-        for &(address, length) in windows {
+        let mut body = bytes.as_ref();
+        for (address, length) in windows {
             let (part, rest) = body.split_at(length);
             self.exports.write(address, part);
             body = rest;
@@ -272,6 +278,7 @@ struct FileHandler {
     source: Arc<MemorySource>,
     grpc_reads: AtomicUsize,
     grpc_writes: AtomicUsize,
+    file_releases: AtomicUsize,
     opens: AtomicUsize,
     disable_prefetch: AtomicBool,
     provide_open_prefetch: AtomicBool,
@@ -357,6 +364,17 @@ impl OwnerFilesHandler for FileHandler {
             eof: end - start < request.length as usize,
             data_checksum: Vec::new(),
         })
+    }
+
+    fn release(
+        &self,
+        peer: &str,
+        request: afs_protocol::node_data::OwnerReleaseRequest,
+    ) -> afs_error::Result<afs_protocol::node_data::OwnerReleaseReply> {
+        assert_eq!(peer, "node-b");
+        assert!(request.handle.is_some());
+        self.file_releases.fetch_add(1, Ordering::SeqCst);
+        Ok(afs_protocol::node_data::OwnerReleaseReply {})
     }
 
     fn write(&self, peer: &str, request: OwnerWriteRequest) -> afs_error::Result<OwnerWriteReply> {
@@ -599,6 +617,7 @@ fn memory_reader(
         unknown_read: AtomicBool::new(false),
         unknown_write: AtomicBool::new(false),
         hold_write: AtomicBool::new(false),
+        write_address: AtomicUsize::new(0),
         corrupt_next_write: AtomicBool::new(false),
         writes: AtomicUsize::new(0),
         quarantines: AtomicUsize::new(0),
@@ -692,6 +711,7 @@ async fn fixture_with_runtime(
         source: source.clone(),
         grpc_reads: AtomicUsize::new(0),
         grpc_writes: AtomicUsize::new(0),
+        file_releases: AtomicUsize::new(0),
         opens: AtomicUsize::new(0),
         disable_prefetch: AtomicBool::new(false),
         provide_open_prefetch: AtomicBool::new(false),
@@ -1350,7 +1370,7 @@ async fn eight_windows_on_one_wire_split_a_128_slot_export_pool() {
     let file = fixture
         .with_client(move |client| open(&client, libc::O_RDONLY))
         .await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let mut readers = tokio::task::JoinSet::new();
     fixture.native.hold_read.store(true, Ordering::SeqCst);
@@ -1589,7 +1609,7 @@ async fn one_wire_with_eight_admissions_can_prepare_a_128_mib_group() {
         .await;
     let request = FetchRequest {
         home: "node-a".to_owned(),
-        client: fixture.client.cloned_client().unwrap(),
+        client: fixture.client.hixl_control_client(),
         access: root_access(&grant()),
         handle: file.handle,
         offset: 0,
@@ -2065,7 +2085,7 @@ async fn configured_session_idle_limit_replaces_an_idle_session() {
         .await;
     assert_eq!(fixture.negotiations(), 1);
     fixture.wait_released().await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let lease = fixture
         .reader
         .acquire_for(
@@ -2107,7 +2127,7 @@ async fn dropping_the_fetch_waiter_keeps_exports_until_the_native_read_finishes(
     };
     let request = FetchRequest {
         home: "node-a".to_owned(),
-        client: fixture.client.cloned_client().unwrap(),
+        client: fixture.client.hixl_control_client(),
         access: root_access(&grant()),
         handle: file.handle,
         offset: 0,
@@ -2233,7 +2253,7 @@ async fn invalidation_before_prefetch_runs_does_not_drop_the_waiters_result() {
             &entry,
             &grant(),
             &file,
-            &fixture.client.cloned_client().unwrap(),
+            &fixture.client.hixl_control_client(),
             epoch,
             SLOT as u64,
             SLOT,
@@ -2823,7 +2843,7 @@ async fn lost_read_prepare_replies_release_window_and_batch_without_native_reads
     let file = fixture
         .with_client(|client| open(&client, libc::O_RDONLY))
         .await;
-    let rpc = fixture.client.cloned_client().unwrap();
+    let rpc = fixture.client.hixl_control_client();
     let window_request = || FetchRequest {
         home: "node-a".to_owned(),
         client: rpc.clone(),
@@ -2893,7 +2913,7 @@ async fn unsupported_batch_leaves_the_session_available_for_a_window() {
         .exports
         .fail_export_unsupported_at
         .store(1, Ordering::SeqCst);
-    let rpc = fixture.client.cloned_client().unwrap();
+    let rpc = fixture.client.hixl_control_client();
     let result = fixture
         .reader
         .clone()
@@ -3633,7 +3653,7 @@ async fn writer_without_home_hixl_declines_before_prepare() {
     fixture
         .with_open(libc::O_WRONLY, move |peer, file| {
             let hixl = peer.hixl_read_session().unwrap();
-            let client = peer.cloned_client().unwrap();
+            let client = peer.hixl_control_client();
             assert_eq!(
                 hixl.write(
                     &peer.runtime,
@@ -3641,7 +3661,7 @@ async fn writer_without_home_hixl_declines_before_prepare() {
                     &grant(),
                     &file,
                     0,
-                    b"abc",
+                    Bytes::from_static(b"abc"),
                     crate::node::vfs::types::WriteOptions::default()
                 )
                 .unwrap(),
@@ -3729,7 +3749,7 @@ async fn ub_ctp_failed_disconnect_never_releases_the_home_pin() {
 async fn ub_ctp_negotiates_and_round_trips_without_grpc_payloads() {
     let fixture = ub_fixture(7).await;
     let incompatible = ub_fixture(8).await;
-    let client = incompatible.client.cloned_client().unwrap();
+    let client = incompatible.client.hixl_control_client();
     fixture.with_client(|client| client.warm(&grant())).await;
     fixture
         .wait_until("first UB link", |f| f.connects() == 1)
@@ -3839,9 +3859,19 @@ async fn writer_unknown_completion_quarantines_without_grpc_fallback() {
 async fn late_dma_cannot_dispatch_commit_after_the_write_waiter_times_out() {
     let fixture = fixture(policy(DataMode::Hixl), true).await;
     fixture.native.hold_write.store(true, Ordering::SeqCst);
-    let operation = fixture.with_open(libc::O_WRONLY, |client, file| {
+    let allocation = Arc::<[u8]>::from(&b"late"[..]);
+    let lifetime = Arc::downgrade(&allocation);
+    let original = allocation.as_ptr() as usize;
+    let body = Bytes::from_owner(allocation);
+    let operation = fixture.with_open(libc::O_WRONLY, move |client, file| {
         client
-            .write(&grant(), &file, FILE_BYTES as u64, b"late")
+            .write_input(
+                &grant(),
+                &file,
+                FILE_BYTES as u64,
+                crate::node::vfs::WriteInput::Shared(&body),
+                Default::default(),
+            )
             .unwrap_err()
     });
     let (error, _) = tokio::join!(
@@ -3849,13 +3879,20 @@ async fn late_dma_cannot_dispatch_commit_after_the_write_waiter_times_out() {
         fixture.wait_until("write DMA started", |f| f.native_writes() == 1)
     );
     let retained_during_dma = fixture.exports.active();
+    let input_held = lifetime.strong_count();
     fixture.native.hold_write.store(false, Ordering::SeqCst);
     assert_eq!(
         error.code(),
         afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_TIMEOUT
     );
     assert_eq!(retained_during_dma, 1);
+    assert_eq!(input_held, 1);
+    assert_eq!(
+        fixture.native.write_address.load(Ordering::SeqCst),
+        original
+    );
     fixture.wait_released().await;
+    assert_eq!(lifetime.strong_count(), 0);
     assert_eq!(*fixture.source.data.lock().unwrap(), content());
 }
 
@@ -4172,7 +4209,7 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
     let file = fixture
         .with_client(move |peer| open(&peer, libc::O_WRONLY))
         .await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let lease = fixture
         .reader
         .acquire_for(
@@ -4296,6 +4333,7 @@ async fn writer_reuses_one_session_window_for_alternating_sizes() {
             peer.release(&grant(), file).unwrap();
         })
         .await;
+    fixture.wait_released().await;
     assert_eq!(fixture.native_writes(), 4);
     assert_eq!(
         fixture.exports.exports.load(Ordering::SeqCst),
@@ -4347,6 +4385,7 @@ async fn writer_close_skips_unrelated_busy_slots() {
     )
     .await;
     close.expect("close waited for an unrelated slot").unwrap();
+    fixture.wait_released().await;
     assert!(pool.slots[1].lock().await.write_window.is_none());
     assert_eq!(fixture.exports.active(), 0);
     drop(busy);

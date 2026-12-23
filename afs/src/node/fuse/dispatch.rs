@@ -1,5 +1,6 @@
 //! Keyed FIFO dispatch queue and worker pool for FUSE callbacks.
 
+use crate::node::vfs::WriteInput;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -156,7 +157,21 @@ pub(super) struct FuseWriteInput {
 }
 
 impl FuseWriteInput {
-    pub(super) fn as_slice(&self) -> &[u8] {
+    /// Small writes borrow the queued copy for the worker call, avoiding a
+    /// shared owner allocation. Larger bodies keep their byte charge until
+    /// the last transfer drops them, even when the caller stops waiting.
+    pub(super) fn with_input<T>(self, run: impl FnOnce(WriteInput<'_>) -> T) -> T {
+        const SMALL_INPUT_BYTES: usize = 64 * 1024;
+        if self.data.len() <= SMALL_INPUT_BYTES {
+            return run(WriteInput::Borrowed(&self.data));
+        }
+        let body = prost::bytes::Bytes::from_owner(self);
+        run(WriteInput::Shared(&body))
+    }
+}
+
+impl AsRef<[u8]> for FuseWriteInput {
+    fn as_ref(&self) -> &[u8] {
         &self.data
     }
 }

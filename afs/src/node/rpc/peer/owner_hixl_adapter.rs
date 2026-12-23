@@ -1,8 +1,8 @@
 //! OwnerFiles client hooks for the optional HIXL body transport.
 
 use super::{
-    Backend, Channel, DataMode, FileAttributes, OwnerFilesClient, OwnerPeerClient, PeerError,
-    PeerResult, RemoteFile, RootGrant, WriteOptions, owner_hixl, owner_hixl_direct_unsupported,
+    Backend, DataMode, FileAttributes, OwnerPeerClient, PeerError, PeerResult, RemoteFile,
+    RootGrant, WriteOptions, owner_hixl, owner_hixl_direct_unsupported,
     owner_hixl_write_unsupported, select,
 };
 use std::{ffi::OsStr, sync::Arc};
@@ -30,8 +30,8 @@ impl OwnerPeerClient {
     }
 
     // Only a fallback to a gRPC read advances the shared read cursor.
-    fn hixl_control_client(&self) -> OwnerFilesClient<Channel> {
-        OwnerFilesClient::new(self.channels.primary.clone())
+    pub(super) fn hixl_control_client(&self) -> super::owner_unary::Client {
+        self.channels.unary_client(0)
     }
 
     pub(super) fn warm_body_transport(&self, grant: &RootGrant) {
@@ -174,9 +174,10 @@ impl OwnerPeerClient {
         grant: &RootGrant,
         file: &RemoteFile,
         offset: u64,
-        data: &[u8],
+        input: crate::node::vfs::WriteInput<'_>,
         options: WriteOptions,
     ) -> PeerResult<Option<usize>> {
+        let data = input.as_ref();
         if !data.is_empty()
             && let Some(session) = self.hixl_read_session()
             && session.is_buffered_writer(&file.handle)
@@ -187,7 +188,7 @@ impl OwnerPeerClient {
                 grant,
                 file,
                 offset,
-                data,
+                input.to_bytes(),
                 options,
             ) {
                 Ok(Some(written)) => {
@@ -211,12 +212,9 @@ impl OwnerPeerClient {
         Ok(None)
     }
 
-    pub(super) fn body_released(&self, handle: &[u8]) {
-        if let Some(hixl) = &self.read_session {
-            if hixl.is_buffered_writer(handle) {
-                hixl.release_write_window(&self.runtime, handle);
-            }
-            hixl.released(handle);
-        }
+    /// Drop local open state now; only a writer can need remote slot cleanup.
+    pub(super) fn body_released(&self, handle: &[u8]) -> Option<Arc<owner_hixl::OwnerReadSession>> {
+        let session = self.read_session.as_ref()?;
+        session.released(handle).then(|| session.clone())
     }
 }

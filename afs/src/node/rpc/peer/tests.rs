@@ -2191,6 +2191,28 @@ async fn owner_unary_request_ends_on_its_data_frame() {
 
 #[cfg(feature = "ownerfs")]
 #[tokio::test]
+async fn hixl_write_commit_ends_on_its_data_frame() {
+    use afs_protocol::node_data::OwnerFinishWriteHixlRequest;
+    use prost::Message;
+
+    let (client, listener) = owner_wire_client().await;
+    let mut control = client.hixl_control_client();
+    let message = OwnerFinishWriteHixlRequest {
+        session_id: 7,
+        write_id: "write-1".into(),
+        engine_generation: 9,
+        request_next: true,
+        ..Default::default()
+    };
+    let expected = message.encode_to_vec();
+    let commit = tokio::spawn(async move { control.commit_write_hixl(message).await });
+    let payload = capture_owner_data(&listener).await;
+    assert_eq!(&payload[5..], expected);
+    assert!(commit.await.unwrap().is_err());
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
 async fn owner_unary_pooled_read_ends_on_data() {
     let (client, listener) = owner_wire_client().await;
     // Advance past the primary to exercise a pooled read connection.

@@ -1571,6 +1571,51 @@ fn kernel_writeback_does_not_hold_the_fuse_receiver() {
 }
 
 #[test]
+fn retained_borrowed_write_does_not_alias_the_reused_request_buffer() {
+    let mut request = *b"before";
+    let retained = crate::node::vfs::WriteInput::Borrowed(&request).to_bytes();
+    request.fill(0);
+    assert_eq!(&retained[..], b"before");
+}
+
+#[test]
+fn small_queued_writes_do_not_need_a_shared_owner() {
+    let dispatch = FuseDispatch::new(2);
+    for size in [1, 4096, 64 * 1024] {
+        let input = dispatch.copy_write_input(&vec![7; size]).unwrap();
+        input.with_input(|data| {
+            assert!(matches!(data, crate::node::vfs::WriteInput::Borrowed(_)));
+            assert_eq!(data.as_ref().len(), size);
+            assert_eq!(
+                dispatch.shared.queue.lock().unwrap().write_input_bytes,
+                size
+            );
+        });
+        assert_eq!(dispatch.shared.queue.lock().unwrap().write_input_bytes, 0);
+    }
+    dispatch.close_and_drain();
+}
+
+#[test]
+fn shared_write_input_holds_its_charge_until_the_last_transfer_drops() {
+    let dispatch = FuseDispatch::new(2);
+    for size in [64 * 1024 + 1, 1024 * 1024] {
+        let input = dispatch.copy_write_input(&vec![7; size]).unwrap();
+        let original = input.as_ref().as_ptr();
+        let transfer = input.with_input(|data| data.to_bytes());
+        assert_eq!(transfer.as_ptr(), original);
+        assert_eq!(&transfer[..], vec![7; size]);
+        assert_eq!(
+            dispatch.shared.queue.lock().unwrap().write_input_bytes,
+            size
+        );
+        drop(transfer);
+        assert_eq!(dispatch.shared.queue.lock().unwrap().write_input_bytes, 0);
+    }
+    dispatch.close_and_drain();
+}
+
+#[test]
 fn owned_write_input_waits_for_bytes_before_copying() {
     let dispatch = Arc::new(FuseDispatch::new(2));
     let held = dispatch
@@ -1581,7 +1626,7 @@ fn owned_write_input_waits_for_bytes_before_copying() {
     let writer = std::thread::spawn(move || {
         let input = other.copy_write_input(&[9]).unwrap();
         progress.send(()).unwrap();
-        assert_eq!(input.as_slice(), &[9]);
+        assert_eq!(input.as_ref(), &[9]);
     });
     let early = observed.recv_timeout(Duration::from_millis(100));
     drop(held);
