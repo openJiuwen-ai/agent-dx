@@ -1885,7 +1885,7 @@ impl CoordinatorRpc {
         };
         // Resolve replay before normalizing a snapshot request: the source
         // snapshot can already be gone when the same request is retried.
-        let spec = cloning::normalize(&session, raw).await.map_err(status)?;
+        let mut spec = cloning::normalize(&session, raw).await.map_err(status)?;
         spec.validate().map_err(status)?;
         if missing && spec.access.is_some() {
             let state = self.0.state.lock().await;
@@ -1938,10 +1938,13 @@ impl CoordinatorRpc {
                 state.specs.remove(&spec.id);
                 state.lifecycle.requests.remove(&spec.id);
             }
-            if state.specs.get(&spec.id).is_some_and(|old| old != &spec) {
-                return Err(Status::already_exists(
-                    "environment ID has a different pending specification",
-                ));
+            if let Some(old) = state.specs.get(&spec.id) {
+                state.restore_pending_preference(&mut spec, &request_id);
+                if old != &spec {
+                    return Err(Status::already_exists(
+                        "environment ID has a different pending specification",
+                    ));
+                }
             }
             if spec.snapshot_id.is_none() {
                 state.lifecycle.requests.upsert(&spec.id, |ids| {
@@ -3705,6 +3708,81 @@ mod cancellation_tests {
                     .await
             }
         })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn pending_create_reuses_node_preference_after_affinity_timeout() {
+        use adx_core::scheduling::{LabelSelector, WeightedSelector};
+        let (_redis, session, rpc, mut retry, mut claims) = claim_fixture().await;
+        retry.execution.mounts.push(
+            serde_json::from_value(serde_json::json!({
+                "kind":"bind", "target":"/work", "source":{"Local":"/data/alice"}
+            }))
+            .unwrap(),
+        );
+        let mut first = retry.clone();
+        first.scheduling.preferred_node.push(WeightedSelector {
+            selector: LabelSelector {
+                match_labels: [("NODE_ID".into(), "node".into())].into(),
+                ..Default::default()
+            },
+            weight: 1,
+        });
+        let claiming = start_claim(&rpc, &first);
+        let pending = claims.recv().await.unwrap();
+        let outcome = session
+            .claim(pending.spec, &pending.candidate)
+            .await
+            .unwrap();
+        pending.response.send(Ok(outcome)).unwrap();
+        claiming.await.unwrap().unwrap();
+        // A second API Server has no cached spec. Exercise the persisted
+        // creation identity without relying on transient request IDs.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        {
+            let mut state = rpc.0.state.lock().await;
+            state.lifecycle.requests.remove(&first.id);
+            state.nodes.get_mut("node").unwrap().address =
+                listener.local_addr().unwrap().to_string();
+        }
+        let create = |spec: EnvironmentSpec, id: &str| {
+            rpc.create(
+                spec.into(),
+                Duration::from_secs(1),
+                adx_transport::deadline::Deadline::after(Duration::from_secs(5)).unwrap(),
+                None,
+                id.to_owned(),
+            )
+        };
+        let mut changed = retry.clone();
+        changed.execution.mounts[0].target = "/other".into();
+        let mut constrained = retry.clone();
+        constrained
+            .scheduling
+            .required_node
+            .push(first.scheduling.preferred_node[0].selector.clone());
+        for (spec, id) in [
+            (retry.clone(), "different"),
+            (changed, "claim-request"),
+            (constrained, "claim-request"),
+        ] {
+            assert_eq!(
+                create(spec, id).await.unwrap_err().code(),
+                tonic::Code::AlreadyExists
+            );
+        }
+        // The retry must get as far as dispatch to the original owner.
+        tokio::select! {
+            result = create(retry.clone(), "claim-request") => panic!("dispatch skipped: {result:?}"),
+            connection = listener.accept() => { connection.unwrap(); }
+        }
+        let response = start_claim(&rpc, &retry).await.unwrap().unwrap();
+        let Some(pb::claim_environment_response::Outcome::Existing(owner)) = response.outcome
+        else {
+            panic!("pending claim must retain its owner");
+        };
+        assert_eq!(owner.record.unwrap().spec.unwrap(), first.into());
     }
 
     #[tokio::test]

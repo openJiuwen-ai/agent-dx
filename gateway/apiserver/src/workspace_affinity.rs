@@ -32,13 +32,7 @@ pub fn derive_owner(root: &Path, mounts: &[pb::MountSpec]) -> Result<Option<Stri
         return Ok(None);
     }
     let mut owners = BTreeSet::new();
-    for mount in mounts {
-        let Some(pb::mount_spec::MountSource::Source(source)) = &mount.mount_source else {
-            continue;
-        };
-        let Some(pb::storage_source::Source::Local(path)) = &source.source else {
-            continue;
-        };
+    for path in local_paths(mounts) {
         match classify(&root, Path::new(path)) {
             MountPath::Outside => {}
             MountPath::Owner(owner) => {
@@ -61,6 +55,18 @@ pub fn derive_owner(root: &Path, mounts: &[pb::MountSpec]) -> Result<Option<Stri
             "environment mounts reference multiple Workspace owners",
         )),
     }
+}
+
+pub(crate) fn local_paths(mounts: &[pb::MountSpec]) -> impl Iterator<Item = &str> {
+    mounts.iter().filter_map(|mount| {
+        let pb::mount_spec::MountSource::Source(source) = mount.mount_source.as_ref()? else {
+            return None;
+        };
+        let pb::storage_source::Source::Local(path) = source.source.as_ref()? else {
+            return None;
+        };
+        Some(path.as_str())
+    })
 }
 
 enum MountPath {
@@ -251,6 +257,34 @@ struct Record {
     state: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct PathRecord {
+    owner: String,
+    node_id: String,
+    state: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum ResolutionFailure {
+    Miss,
+    Unsupported,
+    Conflict,
+    Timeout,
+    Error,
+}
+
+impl ResolutionFailure {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Miss => "miss",
+            Self::Unsupported => "unsupported",
+            Self::Conflict => "conflict",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// Queries the per-node Workspace HTTP API that owns the ownership record.
 pub struct WorkspaceAffinityResolver {
     config: WorkspaceAffinity,
@@ -315,6 +349,64 @@ impl WorkspaceAffinityResolver {
     /// logged and the Environment is scheduled without affinity.
     pub fn may_fall_back(&self, _error: &Status) -> bool {
         self.config.on_error == WorkspaceAffinityErrorPolicy::FailOpen
+    }
+
+    /// One deadline covers all endpoints and reading the response body.
+    pub(crate) async fn resolve_paths(
+        &self,
+        paths: &[&str],
+        request_id: &str,
+    ) -> Result<String, ResolutionFailure> {
+        use ResolutionFailure::{Conflict, Error, Miss, Timeout, Unsupported};
+        let http = self.http.as_ref().map_err(|_| Error)?;
+        let budget = Duration::from_secs(self.config.timeout_seconds);
+        tokio::time::timeout(budget, async {
+            let body = serde_json::json!({"paths": paths});
+            for endpoint in &self.config.endpoints {
+                let mut url = url::Url::parse(endpoint).map_err(|_| Error)?;
+                url.path_segments_mut()
+                    .map_err(|_| Error)?
+                    .pop_if_empty()
+                    .extend(["v1", "workspace-locations", "resolve"]);
+                let response = match http
+                    .post(url)
+                    .header("x-request-id", request_id)
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) if error.is_timeout() => return Err(Timeout),
+                    Err(_) => continue,
+                };
+                match response.status() {
+                    reqwest::StatusCode::OK => {
+                        let record: PathRecord = response.json().await.map_err(|_| Error)?;
+                        if record.state != "ready"
+                            || record.owner.trim().is_empty()
+                            || record.node_id.trim().is_empty()
+                        {
+                            return Err(Error);
+                        }
+                        return Ok(record.node_id);
+                    }
+                    reqwest::StatusCode::NOT_FOUND => {
+                        let body = response.bytes().await.map_err(|_| Error)?;
+                        return Err(match serde_json::from_slice::<serde_json::Value>(&body) {
+                            Ok(value) if value["error"] == "not_found" => Miss,
+                            Ok(_) => Error,
+                            Err(_) => Unsupported,
+                        });
+                    }
+                    reqwest::StatusCode::CONFLICT => return Err(Conflict),
+                    status if status.is_server_error() => continue,
+                    _ => return Err(Error),
+                }
+            }
+            Err(Error)
+        })
+        .await
+        .map_err(|_| Timeout)?
     }
 
     /// Resolve the owning node, failing over only for transport and server errors.

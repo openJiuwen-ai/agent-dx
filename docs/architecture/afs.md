@@ -1353,6 +1353,13 @@ Home 会话或网络暂时不可达时保留已发布的名字，历史目标仍
 旧 Home 不支持布局 RPC 时沿用原生目录目标。独立 tmpfs、宿主 mount namespace
 和 `mount(2)` 权限在启动时校验。
 
+ADX 创建 Environment 时优先按 `workspace_affinity.root` 识别公共路径。
+未命中且存在已授权的 Local 挂载时，ADX 将这些路径一次提交给 AFS
+`POST /v1/workspace-locations/resolve`。AFS 按上述出口布局识别 owner，
+只对唯一 owner 查询一次 Meta 归属并核对路径携带的 Home。该查询不访问挂载点或
+Home，不能证明目录可访问。ADX 仅在归属一致且符合调用方约束时追加 Home 软亲和。
+反查失败时保留原调度策略，公共路径的错误处理不变。
+
 Workspace API 的递归删除将对应代次先原子移入 trash，再下线 Meta 及清理 catalog。
 退役目录交给后台回收，同名新工作区使用新的 epoch。启动时已知历史记录若可确认
 只是删除残留，补完收尾。暂时清理失败时交给后台重试，包括目录已经缺失的记录。
