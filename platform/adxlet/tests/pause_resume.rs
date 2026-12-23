@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "pause_resume/cache_retirement.rs"]
+mod cache_retirement;
 #[path = "pause_resume/egress.rs"]
 mod egress;
 #[path = "pause_resume/publication_budget.rs"]
@@ -943,10 +945,33 @@ async fn expiry_cleans_paused_environment_but_never_deletes_resumed_execution() 
     let created = h.create().await.unwrap();
     let paused = h.pause(pause(created.record.revision)).await.unwrap();
     let cp = paused.record.checkpoint.clone().unwrap();
-    let running = h.resume(resume(paused.record.revision)).await.unwrap();
-    h.expire_checkpoint(cp.expires_at_unix_seconds.unwrap())
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *backend.restore_gate.lock().unwrap() = Some(gate.clone());
+    let entered = backend.restore_entered.notified();
+    let restoring = tokio::spawn({
+        let h = h.clone();
+        async move { h.resume(resume(paused.record.revision)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered)
         .await
+        .expect("resume must enter the runtime before expiry");
+    // Inject the checkpoint deadline while restore is blocked. The serialized
+    // expiry must observe the completed restore and preserve its input hold.
+    let mut expiry = Box::pin(h.expire_checkpoint(cp.expires_at_unix_seconds.unwrap()));
+    assert_pending(&mut expiry).await;
+    gate.notify_one();
+    let running = tokio::time::timeout(Duration::from_secs(5), restoring)
+        .await
+        .unwrap()
+        .unwrap()
         .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), expiry)
+            .await
+            .unwrap()
+            .unwrap(),
+        None
+    );
     assert!(backend
         .running
         .lock()

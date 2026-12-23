@@ -202,6 +202,16 @@ impl Session {
             {
                 return Err(Error::Invalid("checkpoint expired or missing".into()));
             }
+            if record.state == EnvironmentState::Paused
+                && stored.invalidated
+                && record
+                    .checkpoint
+                    .as_ref()
+                    .or(record.snapshot_source.as_ref())
+                    .is_some_and(|cp| cp.artifact.storage == "local")
+            {
+                return Err(Error::Conflict);
+            }
             if let Some(intent) = &mut stored.resume {
                 if intent.retry_after_unix_seconds == 0 || now < intent.retry_after_unix_seconds {
                     return Ok(ResumeAdmission::Demanded(stored));
