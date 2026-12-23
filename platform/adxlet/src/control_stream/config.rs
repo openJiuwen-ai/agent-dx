@@ -7,6 +7,9 @@ use adx_core::{Error, Result};
 pub struct StreamConfig {
     pub listen: std::net::SocketAddr,
     pub advertised_address: String,
+    // Older AgentOS deployments can retain key_file. Never open or store its path.
+    #[serde(default, rename = "key_file")]
+    pub(super) _legacy_key_file: serde::de::IgnoredAny,
 }
 impl StreamConfig {
     pub fn validate(&self) -> Result<()> {

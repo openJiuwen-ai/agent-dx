@@ -14,7 +14,11 @@ adxlet 为每次新执行生成独立的随机 Token，在调用后端前登记�
 
 adxlet 自动注入 `ADX_RUNTIME_CONTROL_ADDRESS` 和 `ADX_RUNTIME_CONTROL_TOKEN`，忽略普通请求中的同名值。恢复和冷重启使用新凭证。已发布的 Running 执行在 adxlet 重启时通过 Coordinator 权威记录中的 SHA-256 摘要接管。仅写入本地降级日志的执行仍按原有日志恢复流程处理。
 
-升级前应排空旧执行并移除 `runtime_control.key_file`。新版本无法接管没有摘要的旧 Running 记录。Coordinator 与 adxlet 需同步升级，避免混用不同版本的内部协议。
+升级前应排空旧执行，Coordinator 与 adxlet 需同步升级。Coordinator 启动恢复时将缺少摘要的旧 Running 记录标为 Failed，不发布路由，保留原执行的资源占用直至清理确认。仅启动恢复允许处理这种记录，正常上报 Running 必须携带摘要。此处理不会删除旧 Environment 或创建同名环境。
+
+发布包在 `manifest.json` 中通过 `runtime_control: execution_token` 声明执行级凭证。配套的 AgentOS 部署脚本据此清理托管的旧节点密钥。adxlet 接受并忽略旧配置中的 `runtime_control.key_file`，不读取或创建该文件。新部署可以省略该字段。
+
+使用 Local rootfs 的旧 checkpoint 可能没有恢复校验信息。sandboxd 恢复时若 runsc 明确报告 EROFS superblock 不匹配，ADX 返回快照不兼容，保留原环境供调用方处理。普通超时和传输失败仍按原有错误语义处理。
 
 使用 profile 配置时，可按 [`deployment-node-control-stream.yaml`](../../build/config/examples/deployment-node-control-stream.yaml) 写本节点配置：
 

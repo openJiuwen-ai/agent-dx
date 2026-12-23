@@ -618,6 +618,16 @@ mod tests {
             r#"{"listen":"127.0.0.1:19003","advertised_address":"http://127.0.0.1:19003"}"#,
         );
         config.unwrap().validate().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("runtime-control-key");
+        let legacy: StreamConfig = serde_json::from_value(serde_json::json!({
+            "listen": "127.0.0.1:19003",
+            "advertised_address": "http://127.0.0.1:19003",
+            "key_file": key,
+        }))
+        .unwrap();
+        legacy.validate().unwrap();
+        assert!(!key.exists());
     }
 
     #[test]
@@ -625,6 +635,7 @@ mod tests {
         let config = StreamConfig {
             listen: "127.0.0.1:19003".parse().unwrap(),
             advertised_address: "http://node.example:19003".into(),
+            _legacy_key_file: Default::default(),
         };
         assert!(config.validate().is_err());
         let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
