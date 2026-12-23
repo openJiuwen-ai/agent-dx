@@ -15,6 +15,28 @@ present, the block defaults to enabled and must pass validation even if disabled
 positive, and endpoints must be HTTP(S) URLs without credentials. The profile
 supplies these defaults without writing `enabled`.
 
+For Environment creation, a Local mount under `root` takes precedence. The
+first path component below the root identifies the owner. Lookup and placement
+conflicts follow `on_error` (`fail_open` or `fail_closed`). When no public path
+matches, the server sends all authorized Local sources in one batch to
+`POST /v1/workspace-locations/resolve`. All endpoints share one
+`timeout_seconds` budget for that batch. No extra path configuration is needed.
+Time spent on either lookup counts toward `createTimeoutSeconds`, including
+for SSE creates.
+
+Keep the AFS import root outside `workspace_affinity.root`. Otherwise the API
+Server treats the first directory under the public root as the owner and skips
+the batch lookup.
+
+A unique compatible Home adds a soft preference. A miss, an older AFS without
+the route, a failure or a conflict leaves scheduling unchanged even under
+`fail_closed`. The counter `adx_environment_create_workspace_resolutions_total`
+records one final `result` per batch (`hit`, `miss`, `unsupported`, `conflict`,
+`timeout` or `error`). Public path fallbacks are counted separately.
+The `hit` result means that the API Server added a preference. With multiple
+scheduling shards or `local_first`, the selected shard or entry node may
+exclude Home even when it has capacity. Check the assignment for actual placement.
+
 Older API Servers reject `enabled` even when it is `true`. Upgrade all replicas
 before setting it. Before rolling back, remove the key from the deployment or
 profile override and regenerate the service configuration. Keeping the block

@@ -1,6 +1,37 @@
 //! Published identities may be replayed while their original response is in flight.
 use super::*;
 
+impl State {
+    /// A retry via another API Server can resolve a different soft preference
+    /// for the same Local mount. Keep the admitted choice and compare every
+    /// other field, including the tenant, mounts and hard placement rules.
+    pub(super) fn restore_pending_preference(&self, spec: &mut EnvironmentSpec, request_id: &str) {
+        use adx_core::execution::{MountSource, StorageSource};
+        let Some(stored) = self.lifecycle.environments.get(&spec.id) else {
+            return;
+        };
+        if stored.result.is_none()
+            && !stored.invalidated
+            && stored.recovery.is_none()
+            && !request_id.is_empty()
+            && stored.spec.tenant_id == spec.tenant_id
+            && stored
+                .creation
+                .as_ref()
+                .is_some_and(|c| c.request_id == request_id)
+            && spec
+                .execution
+                .mounts
+                .iter()
+                .any(|mount| matches!(mount.source, MountSource::Inline(StorageSource::Local(_))))
+        {
+            spec.scheduling
+                .preferred_node
+                .clone_from(&stored.spec.scheduling.preferred_node);
+        }
+    }
+}
+
 impl CoordinatorRpc {
     /// Only durable results may bypass a contended identity guard. A miss is
     /// discarded: after acquiring the guard the caller inspects again.
