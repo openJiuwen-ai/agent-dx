@@ -1448,9 +1448,9 @@ impl RemoteFiles for OwnerPeerClient {
         expected_parent: &FileIdentity,
         options: OpenOptions,
     ) -> afs_error::Result<RemoteCreatedFile> {
-        if self.data_mode == DataMode::Hixl {
-            return Err(owner_hixl_write_unsupported());
-        }
+        // Create can mutate Home before the first write. Apply the same
+        // transport checks as Open, but Create has no inline read payload.
+        self.before_body_open(grant, flags)?;
         let reply = owner_rpc!(
             self,
             create,
@@ -1472,9 +1472,9 @@ impl RemoteFiles for OwnerPeerClient {
         if flags & libc::O_TRUNC != 0 {
             self.invalidate_owner_body(&entry.identity.0);
         }
-        if let Some(session) = self.hixl_read_session() {
-            session.track_writer(&handle.opaque, flags);
-        }
+        // Create did not validate a prefetch generation, so its attributes
+        // cannot establish a read snapshot.
+        self.body_opened(grant, path, &handle.opaque, &entry.identity.0, flags, None);
         Ok(RemoteCreatedFile {
             file: remote_file(
                 grant,

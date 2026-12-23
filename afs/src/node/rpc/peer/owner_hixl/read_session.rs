@@ -236,7 +236,7 @@ impl OwnerReadSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(in crate::node::rpc::peer) fn track_writer(&self, handle: &[u8], flags: i32) {
+    fn track_writer(&self, handle: &[u8], flags: i32) {
         if flags & (libc::O_PATH | libc::O_DIRECT) == 0
             && matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
         {

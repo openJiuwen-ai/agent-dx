@@ -104,7 +104,7 @@ HIXL 为 OwnerFs 提供可选的远端缓冲读写。只读快照按窗口渐进
 `"hixl"` 用于 OwnerFs-only Node，要求至少配置一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS、`cluster_nodes` 和显式配置 `[hixl].trusted_peers`，名单中的节点 ID 必须由 `cluster_nodes` 中的 IP 推导。默认按需读取，每次由 Home 校验授权。`"auto"` 仅在设备列表非空时为符合条件的 OwnerFs 远端缓冲读写优先选择 HIXL；设备列表为空时不启用 HIXL。只有这两种配置选中 HIXL 时才加载模块。`"grpc"` 启动无需模块或 CANN 运行库。
 HIXL 选路不设文件大小或请求长度门槛。`auto` 仅在明确不支持且能安全回退时再选 RDMA、gRPC；显式 `hixl` 不回退。双方默认提供缓冲写能力，仍须协商并校验授权。写失败或提交结果未知时，不换通道重写。
 `ownerfs_snapshot_reads` 默认关闭，仅适用于数据不可变且打开期间授权稳定的部署。关闭时不跨请求缓存读数据。显式 `hixl` 或 `auto` 选中 HIXL 时，开启快照读的只读文件若不超过 4096 字节，可复用 OPEN 回复内联的正文；未命中时走单文件 HIXL。非快照、可写、截断、`O_DIRECT` 和 `O_PATH` 打开不使用该特例。只有大于 4 KiB 且能放入协商单槽（本地上限 4 MiB）的只读快照文件才参与目录批读。首次最多读取 16 个文件，后续按实际命中情况扩批；多次跳读时暂停预取，未命中的文件按已打开句柄读取。普通 gRPC 的 OPEN 预取规则不变。读预算能容纳两个完整读组时，每个打开最多两组在途；只能容纳一组时，最多一组。
-写端推送至 Home 槽位后提交原文件句柄，Home 返回实际写入长度。
+显式 HIXL 支持远端创建普通文件：创建走 gRPC 控制面，缓冲读写走 HIXL。写端推送至 Home 槽位后提交原文件句柄，Home 返回实际写入长度。
 OwnerFs 的 HIXL 传输默认在设备工作线程调用 `TransferSync`。直传可通过 `[hixl].reader_async_depth` 显式启用 `TransferAsync` READ；WRITE 仍同步。应用写以 Home 返回的实际写入长度为准。
 
 RoCE 和 HCCS 中转池仅支持同步传输。无论是否开启共享，所有中转接收槽和导出槽均使用普通页，不向 HIXL 注册。RoCE 和 UB CTP 直传的共享接收槽使用普通页，其余槽使用 ACL Host，均向 HIXL 注册。上述普通页按 2 MiB 虚拟地址对齐，无需配置大页。UB CTP 分别在接收池和导出池内合并注册，每组最多八槽，单槽容量、使用状态和内存预算不变。
