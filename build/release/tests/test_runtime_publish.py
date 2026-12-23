@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 RELEASE = Path(__file__).resolve().parents[1]
-with patch.object(sys, "path", [str(RELEASE), str(RELEASE.parent / "e2e"), *sys.path]):
+with patch.object(sys, "path", [*sys.path, str(RELEASE)]):
     import runtime_publish as runtime
 
 
@@ -119,7 +119,8 @@ class RuntimePublishTests(unittest.TestCase):
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             self.assertEqual(pin["sha256"], digest)
             self.assertEqual(pin["bytes"], path.stat().st_size)
-            self.assertTrue(pin["url"].endswith(f"/adx/release/sandboxd-{self.revision}/linux/{arch}/{digest}/{path.name}"))
+            suffix = f"/adx/release/sandboxd-{self.revision}/linux/{arch}/{digest}/{path.name}"
+            self.assertTrue(pin["url"].endswith(suffix))
 
     def test_wrong_second_architecture_stops_all_uploads(self):
         for arch in runtime.TARGETS:
