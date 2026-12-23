@@ -967,19 +967,62 @@ async fn workspace_request_id_uses_valid_header_or_generates_uuid() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn workspace_timeout_returns_unavailable() {
+async fn resolve_preserves_adx_request_ids() {
     let fixture = Fixture::new().await;
-    let (send, receive) = std::sync::mpsc::channel::<()>();
-    let response = fixture
-        .api
-        .clone()
-        .execute("lookup", None, &HeaderMap::new(), move |_, _| {
-            receive.recv().map_err(ApiError::home)?;
-            Ok((StatusCode::OK, Value::Null))
-        })
-        .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    send.send(()).unwrap();
+    for id in [
+        "a".repeat(129),
+        format!("batch/{}", "b".repeat(250)),
+        "c".repeat(257),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", id.parse().unwrap());
+        let response = fixture
+            .api
+            .clone()
+            .execute("resolve", None, &headers, move |_, request_id| {
+                if id.len() <= 256 {
+                    assert_eq!(request_id, id);
+                } else {
+                    assert!(uuid::Uuid::parse_str(request_id).is_ok());
+                }
+                Ok((StatusCode::OK, Value::Null))
+            })
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_timeout_returns_unavailable() {
+    let fixture = Fixture::with_timeout(1000).await;
+    for (operation, code) in [
+        ("lookup", "owner_node_unavailable"),
+        ("resolve", "meta_unavailable"),
+    ] {
+        let (send, receive) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let headers = HeaderMap::new();
+        let request = fixture
+            .api
+            .clone()
+            .execute(operation, None, &headers, move |_, _| {
+                started.send(()).unwrap();
+                receive.recv().map_err(ApiError::home)?;
+                Ok((StatusCode::OK, Value::Null))
+            });
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            result = ready => result.unwrap(),
+            result = &mut request => panic!("operation did not start: {result:?}"),
+        }
+        let response = request.await;
+        send.send(()).unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"], code);
+    }
     assert_eq!(
         fixture.request("GET", "/healthz", Value::Null).await.0,
         StatusCode::OK
@@ -2055,4 +2098,98 @@ async fn quota_update_endpoint_validates_the_request_and_reports_missing_quota()
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_paths_prefers_the_nested_outlet_root() {
+    let mut fixture = Fixture::new().await;
+    let base = fixture.directory.path();
+    let api = Arc::get_mut(&mut fixture.api).unwrap();
+    let outlet = Arc::get_mut(&mut api.node)
+        .unwrap()
+        .config
+        .outlet
+        .as_mut()
+        .unwrap();
+    outlet.import_root = base.to_owned();
+    let paths = json!([base.join("public/alice"), base.join("node-b/users/bob")]);
+    let (status, body) = fixture
+        .request(
+            "POST",
+            "/v1/workspace-locations/resolve",
+            json!({"paths": paths}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "owner_conflict");
+
+    let mut outlet = fixture.api.node.config.outlet.clone().unwrap();
+    std::mem::swap(&mut outlet.public_root, &mut outlet.import_root);
+    assert_eq!(
+        outlet_owner(&outlet, &base.join("public/node-b/users/bob")),
+        Some(("bob", Some("node-b")))
+    );
+    assert_eq!(outlet_owner(&outlet, &base.join("public/incomplete")), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_paths_checks_all_homes_and_returns_one_owner_without_an_outlet_mount() {
+    let fixture = Fixture::new().await;
+    fixture.prepare_workspace("alice").await;
+    let uri = "/v1/workspace-locations/resolve";
+    let base = fixture.directory.path();
+    let public = base.join("public/alice");
+    let native = base.join("imports/entry/users/alice/project");
+    let legacy = base.join("imports/.ownerfs-outlet/alice/file");
+    for paths in [
+        json!([public]),
+        json!([legacy]),
+        json!(["/etc/ssl", native, "/etc/config"]),
+        json!([native, public, legacy]),
+        json!([legacy, public, native]),
+    ] {
+        let result = fixture.request("POST", uri, json!({"paths": paths})).await;
+        assert_eq!(
+            result,
+            (
+                StatusCode::OK,
+                json!({"owner":"alice","node_id":"entry","state":"ready"})
+            )
+        );
+    }
+    for paths in [
+        json!([base.join("imports/wrong/users/alice")]),
+        json!([native, base.join("imports/wrong/users/alice")]),
+        json!([base.join("imports/wrong/users/alice"), native]),
+        json!([legacy, base.join("public/bob")]),
+    ] {
+        let (status, body) = fixture.request("POST", uri, json!({"paths": paths})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "owner_conflict");
+    }
+    for paths in [
+        json!([base.join("public2/alice"), "/mnt/models"]),
+        json!([base.join("imports/entry/other/alice")]),
+        json!([base.join("public/unregistered")]),
+    ] {
+        let (status, body) = fixture.request("POST", uri, json!({"paths": paths})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "not_found");
+    }
+    for body in [
+        json!({}),
+        json!({"paths":[]}),
+        json!({"paths":[public, "relative"]}),
+        json!({"paths":["/etc/../work"]}),
+    ] {
+        let (status, error) = fixture.request("POST", uri, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["error"], "invalid_request");
+    }
+    fixture.lookup_fault.hide_next.store(true, Ordering::SeqCst);
+    let (status, error) = fixture
+        .request("POST", uri, json!({"paths":[public]}))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["error"], "meta_unavailable");
 }

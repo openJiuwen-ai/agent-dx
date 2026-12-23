@@ -745,3 +745,207 @@ async fn fail_closed_never_downgrades() {
     let error = resolver.node_id("alice").await.unwrap_err();
     assert!(!resolver.may_fall_back(&error));
 }
+
+fn path_service(endpoints: Vec<String>, policy: &str) -> std::sync::Arc<EnvironmentService> {
+    let mut config = api_config(Some(json!({
+        "root": ROOT, "endpoints": endpoints, "on_error": policy, "timeout_seconds": 1
+    })));
+    config.allowed_host_paths = vec!["*".into()];
+    EnvironmentService::new(Clients::new(config).unwrap())
+}
+
+const REAL: &str = "/run/afs/imports/node-b/users/alice";
+const READY: &str = r#"{"owner":"alice","state":"ready","node_id":"node-b"}"#;
+
+#[tokio::test]
+async fn resolve_paths_adds_only_the_home_preference_after_failover() {
+    for policy in ["fail_closed", "fail_open"] {
+        let endpoints = vec![
+            serve(response("503 Service Unavailable", "{}")),
+            serve(response("200 OK", READY)),
+        ];
+        let service = path_service(endpoints, policy);
+        let input = create_request(REAL);
+        let mut expected = service
+            .prepare_create_with_request(input.clone(), &caller(), "request")
+            .unwrap();
+        prefer_node(expected.scheduling.as_mut().unwrap(), "node-b").unwrap();
+        let actual = service
+            .prepare_create_with_workspace_affinity(input, &caller(), "request")
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_resolution(&service, "hit");
+    }
+}
+
+fn assert_resolution(service: &EnvironmentService, outcome: &str) {
+    let metrics = service.metrics();
+    let series = "adx_environment_create_workspace_resolutions_total";
+    let samples: Vec<_> = metrics
+        .lines()
+        .filter(|line| line.starts_with(series) && !line.ends_with(" 0"))
+        .collect();
+    assert_eq!(samples, [format!("{series}{{result=\"{outcome}\"}} 1")]);
+    assert!(metrics.contains("adx_environment_create_workspace_affinity_fallbacks_total 0\n"));
+}
+
+#[tokio::test]
+async fn resolve_paths_failures_never_reject_or_change_placement() {
+    for policy in ["fail_open", "fail_closed"] {
+        for (status, body, result) in [
+            ("404 Not Found", r#"{"error":"not_found"}"#, "miss"),
+            ("404 Not Found", "", "unsupported"),
+            ("409 Conflict", r#"{"error":"owner_conflict"}"#, "conflict"),
+            (
+                "200 OK",
+                r#"{"owner":"alice","state":"ready","node_id":"node-c"}"#,
+                "conflict",
+            ),
+            ("200 OK", r#"{"state":"ready","node_id":"node-a"}"#, "error"),
+            ("503 Service Unavailable", "{}", "error"),
+        ] {
+            let service = path_service(vec![serve(response(status, body))], policy);
+            let input = create_request(REAL);
+            let expected = service
+                .prepare_create_with_request(input.clone(), &caller(), "request")
+                .unwrap();
+            let actual = service
+                .prepare_create_with_workspace_affinity(input, &caller(), "request")
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_resolution(&service, result);
+        }
+    }
+}
+
+#[tokio::test]
+async fn resolve_paths_posts_all_local_sources_once_with_request_id() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{server::conn::http1, service::service_fn, Response};
+    use hyper_util::rt::TokioIo;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/afs", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(
+                TokioIo::new(socket),
+                service_fn(
+                    |request: hyper::Request<hyper::body::Incoming>| async move {
+                        assert_eq!(request.method(), "POST");
+                        assert_eq!(request.uri().path(), "/afs/v1/workspace-locations/resolve");
+                        assert_eq!(request.headers()["x-request-id"], "batch");
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&body).unwrap(),
+                            json!({"paths":["/etc/ssl",REAL,"/etc/config"]})
+                        );
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                            bytes::Bytes::from_static(READY.as_bytes()),
+                        )))
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    });
+    let service = path_service(vec![endpoint], "fail_closed");
+    let mut input = create_request("/etc/ssl");
+    input["mounts"].as_array_mut().unwrap().extend([
+        json!({"type":"bind","host_path":REAL,"target":"/home"}),
+        json!({"type":"bind","host_path":"/etc/config","target":"/config"}),
+    ]);
+    let spec = service
+        .prepare_create_with_workspace_affinity(input, &caller(), "batch")
+        .await
+        .unwrap();
+    assert_resolution(&service, "hit");
+    assert_eq!(spec.execution.unwrap().mounts.len(), 3);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn resolve_paths_timeout_keeps_placement_even_when_fail_closed() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn receive_request(listener: &TcpListener) -> tokio::net::TcpStream {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        socket
+    }
+
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoints =
+        [&first, &second].map(|listener| format!("http://{}", listener.local_addr().unwrap()));
+    let service = path_service(endpoints.into(), "fail_closed");
+    let input = create_request(REAL);
+    let expected = service
+        .prepare_create_with_request(input.clone(), &caller(), "slow")
+        .unwrap();
+    let first_server = path_service(vec![serve(response("200 OK", READY))], "fail_closed");
+    let initial = first_server
+        .prepare_create_with_workspace_affinity(create_request(REAL), &caller(), "slow")
+        .await
+        .unwrap();
+    let mut with_home = expected.clone();
+    prefer_node(with_home.scheduling.as_mut().unwrap(), "node-b").unwrap();
+    assert_eq!(initial, with_home);
+    let caller = caller();
+    let request = service.prepare_create_with_workspace_affinity(input, &caller, "slow");
+    tokio::pin!(request);
+    let mut socket = tokio::select! {
+        socket = receive_request(&first) => socket,
+        result = &mut request => panic!("first endpoint skipped: {result:?}"),
+    };
+    // A blocking task prevents the paused clock from auto-advancing during TCP I/O.
+    let (release, wait) = std::sync::mpsc::channel();
+    let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5)));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(800)).await;
+    socket
+        .write_all(&response("503 Service Unavailable", "{}"))
+        .await
+        .unwrap();
+    let _blocked = tokio::select! {
+        socket = receive_request(&second) => socket,
+        result = &mut request => panic!("second endpoint skipped: {result:?}"),
+    };
+    tokio::time::advance(Duration::from_millis(201)).await;
+    release.send(()).unwrap();
+    guard.await.unwrap().unwrap();
+    let actual = tokio::time::timeout(Duration::from_millis(10), request)
+        .await
+        .expect("second endpoint must not receive a fresh one-second budget");
+    assert_eq!(actual.unwrap(), expected);
+    assert_resolution(&service, "timeout");
+}
+
+#[tokio::test]
+async fn resolve_paths_skips_non_local_public_and_unauthorized_mounts() {
+    let service = create_service(Some(
+        json!({"root":ROOT, "endpoints":[serve(response("200 OK",READY))]}),
+    ));
+    for input in [
+        json!({"image":"app:v1"}),
+        create_request("/home/agentos/users/alice"),
+    ] {
+        service
+            .prepare_create_with_workspace_affinity(input, &caller(), "skip")
+            .await
+            .unwrap();
+    }
+    let error = service
+        .prepare_create_with_workspace_affinity(create_request(REAL), &caller(), "deny")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::PermissionDenied);
+    assert!(!service.metrics().contains("workspace_resolutions_total{"));
+}

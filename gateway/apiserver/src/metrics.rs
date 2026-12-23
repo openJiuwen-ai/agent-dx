@@ -51,6 +51,7 @@ struct Completed {
     errors: BTreeMap<(&'static str, &'static str, &'static str), u64>,
     rejections: BTreeMap<&'static str, u64>,
     workspace_affinity_fallbacks: u64,
+    workspace_resolutions: BTreeMap<&'static str, u64>,
 }
 #[derive(Default)]
 struct Histogram {
@@ -195,6 +196,16 @@ impl CreationMetrics {
             .entry(reason)
             .or_default() += 1;
     }
+    /// Count the final outcome once per batch, including any endpoint failover.
+    pub fn workspace_resolution(&self, result: &'static str) {
+        *self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .workspace_resolutions
+            .entry(result)
+            .or_default() += 1;
+    }
     /// A Workspace ownership lookup was unavailable and scheduling proceeded
     /// without affinity (`workspace_affinity.on_error = fail_open`).
     pub fn workspace_affinity_fallback(&self) {
@@ -280,6 +291,12 @@ impl CreationMetrics {
             "# TYPE adx_environment_create_workspace_affinity_fallbacks_total counter\nadx_environment_create_workspace_affinity_fallbacks_total {}\n",
             completed.workspace_affinity_fallbacks
         ));
+        output.push_str("# TYPE adx_environment_create_workspace_resolutions_total counter\n");
+        for (result, count) in &completed.workspace_resolutions {
+            output.push_str(&format!(
+                "adx_environment_create_workspace_resolutions_total{{result=\"{result}\"}} {count}\n"
+            ));
+        }
         output.push_str(&format!(
             "# TYPE adx_apiserver_host_path_denied_total counter\nadx_apiserver_host_path_denied_total {}\n",
             self.host_path_denied.load(Ordering::Relaxed)
