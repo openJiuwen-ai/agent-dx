@@ -1,7 +1,7 @@
 //! Keyed FIFO dispatch queue and worker pool for FUSE callbacks.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
 pub(super) const MAX_OWNED_WRITE_INPUT_BYTES: usize = 32 * 1024 * 1024;
@@ -270,11 +270,32 @@ impl FuseDispatch {
         }
     }
 
+    pub(super) fn is_idle(&self) -> bool {
+        self.shared
+            .queue
+            .lock()
+            .is_ok_and(|queue| !queue.closed && queue.jobs == 0)
+    }
+
     pub(super) fn submit(&self, job: impl FnOnce() + Send + 'static) {
         let mut queue = self.shared.queue.lock().unwrap();
         while queue.jobs >= self.capacity && !queue.closed {
             queue = self.shared.capacity.wait(queue).unwrap();
         }
+        self.enqueue(queue, job);
+    }
+
+    pub(super) fn submit_or_run_inline(&self, job: impl FnOnce() + Send + 'static) {
+        let queue = self.shared.queue.lock().unwrap();
+        if !queue.closed && queue.jobs >= self.capacity {
+            drop(queue);
+            job();
+            return;
+        }
+        self.enqueue(queue, job);
+    }
+
+    fn enqueue(&self, mut queue: MutexGuard<'_, FuseQueue>, job: impl FnOnce() + Send + 'static) {
         if queue.closed {
             drop(queue);
             // Not admitted: drop the captured fuser reply to send EIO. Running

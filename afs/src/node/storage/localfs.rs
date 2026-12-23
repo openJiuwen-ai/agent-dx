@@ -27,6 +27,12 @@ use crate::node::vfs::types::FilesystemCapacity;
 
 const UNSUPPORTED_RENAME_MODE: &str = "rename mode requires unsupported renameat2 semantics";
 
+#[cfg(all(test, feature = "ownerfs"))]
+thread_local! {
+    pub(crate) static PARENT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PATH_METADATA_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Root-confined local disk store.
 ///
 /// The root directory is opened once and all child operations are resolved from
@@ -78,6 +84,16 @@ impl LocalFs {
         capacity_from_statvfs_fd(&self.root)
     }
 
+    /// Open the parent using the same per-component read permission checks
+    /// as FileStore::metadata. A single openat2 would only require search
+    /// permission on intermediate directories.
+    #[cfg(feature = "ownerfs")]
+    pub(crate) fn open_metadata_parent(&self, parent: &StoragePath) -> io::Result<LocalDirectory> {
+        Ok(LocalDirectory {
+            dir: self.open_dir_components(&split_components(parent)?)?,
+        })
+    }
+
     fn open_parent(&self, path: &StoragePath) -> io::Result<(File, OsString)> {
         let mut components = split_components(path)?;
         let leaf = components.pop().ok_or_else(|| {
@@ -91,6 +107,8 @@ impl LocalFs {
     }
 
     fn open_dir_components(&self, components: &[OsString]) -> io::Result<File> {
+        #[cfg(all(test, feature = "ownerfs"))]
+        PARENT_WALKS.set(PARENT_WALKS.get() + 1);
         let mut dir = self.root.try_clone()?;
         for component in components {
             dir = open_child_dir(&dir, component)?;
@@ -197,6 +215,8 @@ impl FileStore for LocalFs {
     }
 
     fn metadata(&self, path: &StoragePath) -> io::Result<fs::Metadata> {
+        #[cfg(all(test, feature = "ownerfs"))]
+        PATH_METADATA_CALLS.set(PATH_METADATA_CALLS.get() + 1);
         if path.is_root() {
             return self.root.metadata();
         }

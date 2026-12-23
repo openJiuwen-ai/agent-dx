@@ -88,8 +88,9 @@ use fuser::{
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 #[cfg(test)]
@@ -131,6 +132,8 @@ pub struct AfsFuse {
     state: Arc<Mutex<FuseState>>,
     file_handle_inodes: Arc<Mutex<HashMap<u64, u64>>>,
     dispatch: FuseDispatch,
+    inline_peer_getattr: tokio::sync::Semaphore,
+    fuse_input: Arc<OnceLock<OwnedFd>>,
     front_write: Option<Arc<front_write::FrontWriteQueue>>,
     #[cfg(feature = "dfs")]
     read_runtime: Option<tokio::runtime::Handle>,
@@ -172,6 +175,8 @@ impl AfsFuse {
             inode_cache_gates: Arc::new(InodeCacheGates::default()),
             state,
             file_handle_inodes: Arc::new(Mutex::new(HashMap::new())),
+            inline_peer_getattr: tokio::sync::Semaphore::new(mount_options.fuse_threads.into()),
+            fuse_input: Arc::default(),
             dispatch: FuseDispatch::with_capacity(
                 usize::from(mount_options.fuse_workers),
                 mount_options.task_capacity(),
@@ -311,6 +316,39 @@ impl AfsFuse {
         } else {
             handle
         }
+    }
+
+    fn submit_remote_getattr(&self, job: impl FnOnce() + Send + 'static) {
+        // Only borrow the last receiver when neither the kernel nor the
+        // workers have more work. Prefer dispatch for a single receiver.
+        if self.mount_options.fuse_threads > 1
+            && let Ok(_slot) = self.inline_peer_getattr.try_acquire()
+            && (self.inline_peer_getattr.available_permits() > 0 || self.fuse_input_idle())
+        {
+            job();
+            return;
+        }
+        // At capacity, keep the original inline path instead of waiting
+        // for unrelated queued jobs to release a slot.
+        self.dispatch.submit_or_run_inline(job);
+    }
+
+    fn fuse_input_idle(&self) -> bool {
+        let Some(fd) = self.fuse_input.get() else {
+            return false;
+        };
+        if !self.dispatch.is_idle() {
+            return false;
+        }
+        // Readiness is a scheduling hint. Never consume a request or wait for
+        // one here. On error or hangup, leave the receiver free as usual.
+        let mut input = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: input is one writable pollfd and self owns the live fd.
+        unsafe { libc::poll(&mut input, 1, 0) == 0 }
     }
 
     fn submit_file_metadata(&self, inode: u64, scoped: bool, job: impl FnOnce() + Send + 'static) {
@@ -813,6 +851,10 @@ impl Filesystem for AfsFuse {
         let ino = ino.0;
         let fh = fh.map(|fh| fh.0);
         self.trace_request("getattr", ino, fh.unwrap_or(0), "");
+        let dispatch_path = fh.is_none()
+            && self
+                .backend_inode(ino)
+                .is_ok_and(|inode| self.policy.dispatch_getattr(inode));
         let inline_local_read = fh.is_some_and(|fh| {
             self.state
                 .lock()
@@ -881,6 +923,8 @@ impl Filesystem for AfsFuse {
             // "private local root" shortcut here.
             self.dispatch
                 .submit_keyed(self.file_dispatch_key(ino, fh), run);
+        } else if dispatch_path {
+            self.submit_remote_getattr(run);
         } else {
             run();
         }

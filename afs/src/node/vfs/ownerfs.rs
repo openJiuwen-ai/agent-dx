@@ -3062,7 +3062,7 @@ impl LocalOwnerFs {
         self.validate_peer(access, peer_node_id, RootRight::Lookup)?;
         let relative = storage_path_from_os(path)?;
         if !relative.is_root() {
-            let (parent, _) = split_parent_name(path)?;
+            let (parent, name) = split_parent_name(path)?;
             if !parent.is_root() {
                 let expected = expected_parent.ok_or_else(|| {
                     Error::coded(
@@ -3072,6 +3072,25 @@ impl LocalOwnerFs {
                 })?;
                 let _namespace_guard = self.namespace_lock.lock().map_err(|_| poisoned())?;
                 let root_use = self.roots.enter_root(&access.id, RootRight::Lookup)?;
+                // Native writers may rename ancestors outside namespace_lock.
+                // Keep resolving the child by path on native Home: reusing the
+                // fd would follow the original directory even after a rename.
+                // On walk errors use the original path to preserve error order
+                // (e.g. a stale parent takes precedence over a missing child).
+                let physical = root_use
+                    .data_dir()
+                    .join_path(&parent)
+                    .map_err(Error::from)?;
+                if !self.native_home_enabled()
+                    && let Ok(dir) = self.disk.open_metadata_parent(&physical)
+                {
+                    let actual = identity_from_metadata(&dir.metadata().map_err(Error::from)?)?;
+                    check_expected_identity(Some(expected), &actual)?;
+                    // Preserve the second grant check after parent validation.
+                    let _lookup = self.roots.enter_root(&access.id, RootRight::Lookup)?;
+                    let metadata = dir.child_metadata(&name).map_err(Error::from)?;
+                    return self.owner_entry_from_metadata(&access.id, relative, None, metadata);
+                }
                 self.check_peer_parent(root_use.data_dir(), &parent, expected)?;
                 return self.owner_entry_for_path(&access.id, relative, None);
             }
@@ -4246,6 +4265,16 @@ impl LocalOwnerFs {
     ) -> Result<files::OwnerEntry> {
         let physical = data_dir.join_path(&relative).map_err(Error::from)?;
         let metadata = self.disk.metadata(&physical).map_err(Error::from)?;
+        self.owner_entry_from_metadata(root_id, relative, expected, metadata)
+    }
+
+    fn owner_entry_from_metadata(
+        &self,
+        root_id: &RootId,
+        relative: StoragePath,
+        expected: Option<&files::FileIdentity>,
+        metadata: fs::Metadata,
+    ) -> Result<files::OwnerEntry> {
         let kind = kind_from_metadata(&metadata)?;
         let identity = identity_from_metadata(&metadata)?;
         check_expected_identity(expected, &identity)?;
@@ -12983,6 +13012,69 @@ mod tests {
             afs_error::NODE_OWNER_STALE_HANDLE,
         );
         fs.release(&ctx, created.handle).unwrap();
+    }
+
+    #[test]
+    fn ownerfs_opt_nested_lookup_uses_checked_parent() {
+        assert_nested_lookup(false);
+        assert_nested_lookup(true);
+    }
+
+    fn assert_nested_lookup(native_home: bool) {
+        use crate::node::storage::localfs::{PARENT_WALKS, PATH_METADATA_CALLS};
+
+        let (_temp, fs, ctx, _disk) = native_home_tests::fixture(native_home);
+        let root = backend_inode(OWNERFS_ROOT_INODE);
+        let workspace = fs.mkdir(&ctx, root, OsStr::new("job-a"), 0o755).unwrap();
+        let sub = fs
+            .mkdir(&ctx, workspace.inode, OsStr::new("sub"), 0o755)
+            .unwrap();
+        fs.symlink(&ctx, sub.inode, OsStr::new("link"), OsStr::new("missing"))
+            .unwrap();
+        let local = fs.require_local().unwrap();
+        let access = presented(&test_grant(
+            root::root_id_from_name(OsStr::new("job-a")).unwrap(),
+        ));
+        let parent = local
+            .peer_lookup("node-b", &access, OsStr::new("sub"), None)
+            .unwrap();
+        let lookup =
+            |expected| local.peer_lookup("node-b", &access, OsStr::new("sub/link"), expected);
+        assert_eq!(
+            lookup(None).unwrap_err().code(),
+            afs_error::NODE_VFS_INVALID
+        );
+        let before = PATH_METADATA_CALLS.get();
+        let walks = PARENT_WALKS.get();
+        let link = lookup(Some(&parent.identity)).unwrap();
+        // The metadata walk opens each ancestor with O_RDONLY. A single
+        // openat2 of the parent only checks search permission on ancestors.
+        if !native_home {
+            assert_eq!(PARENT_WALKS.get() - walks, 1);
+        }
+        assert_eq!(link.attributes.kind, FileKind::Symlink);
+        assert_eq!(
+            lookup(Some(&link.identity)).unwrap_err().code(),
+            afs_error::NODE_OWNER_STALE_HANDLE
+        );
+        assert_eq!(PATH_METADATA_CALLS.get() - before, usize::from(native_home));
+    }
+
+    #[test]
+    fn ownerfs_opt_only_remote_path_getattr_uses_peer_scheduling() {
+        use crate::node::fuse::policy::FuseMountPolicy;
+
+        let root = backend_inode(OWNERFS_ROOT_INODE);
+        let (_temp, fs, ctx) = fixture();
+        let workspace = fs.mkdir(&ctx, root, OsStr::new("job-a"), 0o755).unwrap();
+        let local = fuse_policy::OwnerFsFusePolicy(Arc::new(fs));
+        assert!(!local.dispatch_getattr(root));
+        assert!(!local.dispatch_getattr(workspace.inode));
+
+        let (_temp, fs, ctx, _meta, _remote, _root_id) = remote_fixture();
+        let workspace = fs.lookup(&ctx, root, OsStr::new("job-42")).unwrap();
+        let remote = fuse_policy::OwnerFsFusePolicy(Arc::new(fs));
+        assert!(remote.dispatch_getattr(workspace.inode));
     }
 
     #[test]

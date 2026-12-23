@@ -40,6 +40,11 @@ pub(crate) trait FuseMountPolicy: Send + Sync + 'static {
         false
     }
 
+    /// Whether handle-less getattr needs peer RPC scheduling.
+    fn dispatch_getattr(&self, _inode: BackendInode) -> bool {
+        false
+    }
+
     /// Calls `reply(ttl, private)` exactly once. `private` means the kernel may
     /// cache file pages for the inode (no `FOPEN_DIRECT_IO`). Implementations
     /// may hold their own ordering lock while `reply` runs.
@@ -205,10 +210,11 @@ pub(crate) fn with_cache_policy(
     });
 }
 
-/// Mount-time feature set. Every field is opt-in; the empty set is what
-/// OwnerFs and test backends run with.
+/// Mount-time feature set. Every field is opt-in.
 #[derive(Clone, Default)]
 pub(crate) struct FuseMountFeatures {
+    /// Check for waiting requests before running a peer getattr on the last receiver.
+    pub poll_peer_getattr: bool,
     /// Front-owned ordinary-write queue payload bytes.
     pub write_queue_bytes: Option<usize>,
     /// Async read pipeline limits; only used when the backend supports async
@@ -233,6 +239,7 @@ impl FuseMountFeatures {
         let write_queue_bytes =
             usize::try_from(options.write_queue_bytes).map_err(|_| super::mount_bounds_error())?;
         Ok(Self {
+            poll_peer_getattr: false,
             write_queue_bytes: Some(write_queue_bytes),
             read_pipeline: Some(options.read_pipeline),
             fd_bridge,
