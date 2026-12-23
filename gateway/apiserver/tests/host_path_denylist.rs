@@ -723,6 +723,42 @@ impl AdminFixture {
 }
 
 #[tokio::test]
+async fn administrator_api_lists_entries_when_full_denial_details_exceed_default_grpc_limit() {
+    let fixture = AdminFixture::new().await;
+    let message = "m".repeat(1024);
+    let denial = pb::DenialDetail {
+        code: "WorkspaceQuotaExceeded".into(),
+        message: message.clone(),
+    };
+    {
+        let mut entries = fixture.state.entries.lock().unwrap();
+        for index in 0..4096 {
+            entries.push(pb::DeniedHostPath {
+                path: format!("/mnt/workspaces/path-{index}"),
+                reason: "workspace quota exceeded".into(),
+                comment: String::new(),
+                created_at_unix_millis: 1_767_168_000_000,
+                denial: Some(denial.clone()),
+            });
+        }
+    }
+    fixture.state.revision.store(4097, Ordering::SeqCst);
+
+    let (status, body) = fixture
+        .call("GET", "/api/admin/v1/host-path-denylist", ADMIN_KEY, "")
+        .await;
+    assert_eq!(status, 200, "{}", body.get("message").unwrap_or(&body));
+    assert_eq!(body["revision"], 4097);
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4096);
+    for item in [&items[0], &items[4095]] {
+        assert_eq!(item["denial"]["code"], "WorkspaceQuotaExceeded");
+        assert_eq!(item["denial"]["message"].as_str().unwrap().len(), 1024);
+        assert_eq!(item["denial"]["message"], message);
+    }
+}
+
+#[tokio::test]
 async fn the_administrator_api_adds_overwrites_lists_and_removes_entries() {
     let fixture = AdminFixture::new().await;
     let (status, body) = fixture
