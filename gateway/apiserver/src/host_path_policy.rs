@@ -38,13 +38,8 @@ struct Frame {
 
 fn entry_detail(entry: &pb::DeniedHostPath) -> Option<DenialDetail> {
     if let Some(detail) = &entry.denial {
-        let valid = !detail.code.is_empty()
-            && detail.code.len() <= 256
-            && !detail.code.chars().any(char::is_control)
-            && !detail.message.is_empty()
-            && detail.message.len() <= 1024
-            && !detail.message.chars().any(char::is_control);
-        return valid.then(|| DenialDetail {
+        crate::contract::validate_denial(&detail.code, &detail.message).ok()?;
+        return Some(DenialDetail {
             code: detail.code.clone(),
             message: detail.message.clone(),
         });
