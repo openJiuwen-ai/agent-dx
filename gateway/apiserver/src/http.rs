@@ -8,7 +8,7 @@ use crate::{
 };
 use adx_observability::trace;
 use adx_protocol::control as pb;
-use adx_transport::request::RequestContext;
+use adx_transport::{deadline::Deadline, request::RequestContext};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
@@ -176,7 +176,7 @@ impl Api {
         let context = trace.scope(trace::traceparent).unwrap_or_default();
         let mut response = trace
             .run(async {
-                let mut response = Box::pin(self.handle(request)).await;
+                let mut response = Box::pin(self.handle(request, started)).await;
                 trace::attribute(
                     "http.response.status_code",
                     response.status().as_u16().to_string(),
@@ -208,7 +208,11 @@ impl Api {
         );
         Ok(response)
     }
-    async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
+    async fn handle(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+        started: Instant,
+    ) -> Response<Body> {
         let create_route = request.method() == hyper::Method::POST
             && percent_encoding::percent_decode_str(request.uri().path())
                 .decode_utf8()
@@ -309,7 +313,7 @@ impl Api {
             // frame; both protocols share this listener on default stacks.
             return Box::pin(crate::e2b::http::handle(self.clone(), request, caller)).await;
         }
-        Box::pin(self.handle_native(request, caller, request_id, rejection)).await
+        Box::pin(self.handle_native(request, caller, request_id, rejection, started)).await
     }
 
     async fn handle_native(
@@ -318,6 +322,7 @@ impl Api {
         caller: pb::CallerContext,
         request_id: String,
         mut rejection: crate::metrics::Rejection<'_>,
+        started: Instant,
     ) -> Response<Body> {
         let path = match percent_encoding::percent_decode_str(request.uri().path()).decode_utf8() {
             Ok(path) => path.trim_end_matches('/').to_string(),
@@ -692,28 +697,29 @@ impl Api {
                     object.remove("runtime");
                 }
             }
-            let spec = match self
-                .environment_service
-                .prepare_create_with_workspace_affinity(input.clone(), &caller, &request_id)
+            let (spec, deadline) = match self
+                .prepare_http_create(&input, &caller, &request_id, started)
                 .await
             {
-                Ok(spec) => spec,
+                Ok(prepared) => prepared,
                 Err(error) => return error_response(error, &request_id, None, None, false),
             };
             rejection.accepted();
             if stream && path.ends_with("environments") {
                 return self
                     .clone()
-                    .create_stream(spec, input, request_id, caller)
+                    .create_stream(spec, input, request_id, caller, deadline)
                     .await;
             }
             let environment_id = spec.id.clone();
-            let result =
-                Box::pin(
-                    self.environment_service
-                        .create(spec, input, &request_id, &caller),
-                )
-                .await;
+            let result = Box::pin(self.environment_service.create_with_deadline(
+                spec,
+                input,
+                &request_id,
+                &caller,
+                Some(deadline),
+            ))
+            .await;
             return response(
                 if path == "/api/environment/create" {
                     result.map(|v| json!({"instance_id":v["environmentId"]}))
@@ -824,12 +830,36 @@ impl Api {
         )
     }
 
+    async fn prepare_http_create(
+        &self,
+        input: &Value,
+        caller: &pb::CallerContext,
+        request_id: &str,
+        started: Instant,
+    ) -> Result<(pb::EnvironmentSpec, Deadline), Status> {
+        // Both Workspace lookups and downstream execution share the HTTP budget.
+        let budget = Duration::from_secs(contract::create_timeout(input)?);
+        let deadline = Deadline::after(budget.saturating_sub(started.elapsed()))?;
+        let spec = tokio::time::timeout_at(
+            deadline.instant(),
+            self.environment_service
+                .prepare_create_with_workspace_affinity(input.clone(), caller, request_id),
+        )
+        .await
+        .map_err(|_| {
+            Status::deadline_exceeded("create deadline exceeded during Workspace lookup")
+        })??;
+        deadline.remaining()?;
+        Ok((spec, deadline))
+    }
+
     async fn create_stream(
         self: Arc<Self>,
         spec: pb::EnvironmentSpec,
         input: Value,
         request_id: String,
         caller: pb::CallerContext,
+        deadline: Deadline,
     ) -> Response<Body> {
         let (sender, receiver) = mpsc::channel::<Result<Frame<Bytes>, Error>>(4);
         let response = Response::builder()
@@ -860,7 +890,7 @@ impl Api {
             let instance_id = spec.id.clone();
             let create = self
                 .environment_service
-                .create(spec, input, &request_id, &caller);
+                .create_with_deadline(spec, input, &request_id, &caller, Some(deadline));
             tokio::pin!(create);
             let result = loop {
                 tokio::select! {

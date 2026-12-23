@@ -1354,6 +1354,31 @@ uid/gid/mode。
 回退：命名与旧实现不兼容，只能回退二进制并重置 AFS 环境；不要期望新二进制读取
 旧的 `root-*` 数据目录。
 
+## OwnerFs Workspace 挂载路径反查
+
+在已有 Workspace API 上调用 `POST /v1/workspace-locations/resolve`。
+请求体示例为 `{"paths":["/etc/ssl","/run/afs/imports/node-a/users/alice"]}`。
+路径按各节点配置的 `outlet_public_root` 和 `outlet_import_root` 识别，部署时保持各节点
+出口布局一致。公共路径、原生 import 路径、历史布局出口及其子目录均可匹配。
+两个根目录嵌套时，以更深的根目录为准。反查日志保留 ADX 传入的非空
+`X-Request-ID`（最长 256 字节），便于关联两端的超时和冲突记录。
+
+启用 ADX Workspace 亲和时，请将 `outlet_import_root` 放在
+`workspace_affinity.root` 之外。ADX 优先按公共路径识别 owner。
+例如将导入目录设为 `<公共根>/imports` 时，ADX 会把 `imports` 当作 owner，
+跳过 AFS 反查。
+
+| HTTP | 结果 |
+| --- | --- |
+| 200 | 唯一归属，例如 `{"owner":"alice","node_id":"node-a","state":"ready"}`。仅表示查到归属 |
+| 400 | `invalid_request`，路径列表为空、缺失或路径非法。使用不含控制字符、`.` 或 `..` 分量的绝对路径，每条不超过 4096 字节 |
+| 404 | `not_found`，没有匹配路径、未配置出口或 owner 未注册 |
+| 409 | `owner_conflict`，多个 owner 或路径中的 Home 与归属不一致 |
+| 503 | `meta_unavailable`，无法确认 Meta 会话、查询归属或反查超时 |
+
+普通挂载与 Workspace 混合提交时忽略普通挂载。旧版 AFS 缺少该路由时，
+ADX 保留原调度策略。反查不要求修改 `workspace_affinity.root`。
+
 ## OwnerFs workspace 磁盘配额管理
 
 - **创建**：`POST /v1/workspaces` 可带 `quota_limit_bytes`。0 → 400；缺省取
