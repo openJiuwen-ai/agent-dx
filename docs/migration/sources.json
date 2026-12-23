@@ -38,6 +38,12 @@
       "selection": "Whitelisted DMS/AFS source snapshot: product crates, Cargo-bound tests, small fixtures, test support helpers and source license texts. Process evidence, checkpoints, archives, third_party/fuser, GitHub/Codex/OMX metadata and historical logs remain outside this repository.",
       "component_gate": "Default Agent DX build/test/package/deploy excludes Agent FS（AFS，含 OwnerFs 和 DFS）. Set ADX_WITH_AFS=1 or run the afs CI suite to exercise the optional component build and tests; set ADX_WITH_AFS=1 for an explicit filesystem release package.",
       "migration_note": "docs/migration/2026-10-09-afs-snapshot.md"
+    },
+    {
+      "repository": "https://github.com/openYuanrong-mirror/ascend-oci-adapter.git",
+      "commit": "17781f119d438fef019af606c17b811affc55700",
+      "target": "plugins/ascend-oci-adapter",
+      "selection": "Standalone adapter source, tests, license and native build/release entrypoints; MindCluster pinned as third_party/mind-cluster. See component source.json for local path/build adaptations."
     }
   ],
   "protocols": "Imported protobuf structures retained; component environment variables, route keys and branded headers use ADX naming. Frontend go_package imports are local to this module.",
