@@ -1,6 +1,71 @@
 use super::*;
 use crate::node::rpc::peer::MAX_PENDING_RELEASES;
 
+fn create_lock(client: &OwnerPeerClient, flags: i32) -> afs_error::Result<RemoteFile> {
+    use crate::node::vfs::{ownerfs::files::FileIdentity, types::RequestContext};
+    let context = RequestContext {
+        uid: 1000,
+        gid: 1000,
+        pid: 42,
+        umask: 0o022,
+        supplementary_gids: Vec::new(),
+    };
+    let created = client.create(
+        &context,
+        &grant(),
+        OsStr::new(".git/index.lock"),
+        flags | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+        &FileIdentity(b"parent".to_vec()),
+    )?;
+    Ok(created.file)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_hixl_create_tracks_new_handles_for_buffered_io() {
+    for flags in [libc::O_WRONLY, libc::O_RDWR] {
+        let fixture = fixture(policy(DataMode::Hixl), true).await;
+        fixture.source.data.lock().unwrap().clear();
+        fixture
+            .with_client(move |client| {
+                let file = create_lock(&client, flags).unwrap();
+                assert_eq!(client.write(&grant(), &file, 0, b"index").unwrap(), 5);
+                if flags == libc::O_RDWR {
+                    assert_eq!(read(&client, &file, 0, 5).unwrap(), b"index");
+                }
+                client.release(&grant(), file).unwrap();
+            })
+            .await;
+        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(*fixture.source.data.lock().unwrap(), b"index");
+        assert_eq!(fixture.native_writes(), 1);
+        assert_eq!(
+            fixture.native_read_batches(),
+            usize::from(flags == libc::O_RDWR)
+        );
+        assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.grpc_reads(), 0);
+        fixture.wait_released().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_hixl_create_rejects_unsupported_io_before_home_mutation() {
+    for (enabled, flags) in [
+        (false, libc::O_WRONLY),
+        (false, libc::O_RDONLY | libc::O_TRUNC),
+        (true, libc::O_RDWR | libc::O_DIRECT),
+    ] {
+        let fixture = fixture(policy(DataMode::Hixl), enabled).await;
+        let error = fixture
+            .with_client(move |client| create_lock(&client, flags).unwrap_err())
+            .await;
+        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
+        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(*fixture.source.data.lock().unwrap(), content());
+    }
+}
+
 // One request slot is enough to consume both directions sequentially. The
 // session count must be independent of the window admission limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

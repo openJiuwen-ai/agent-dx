@@ -243,6 +243,20 @@ fn errno_in_matches_edge_mapping_for_every_op() {
     }
 }
 
+#[test]
+fn unsupported_transfer_on_create_and_open_does_not_trigger_kernel_fallback() {
+    let error = coded(afs_error::NODE_TRANSFER_UNSUPPORTED);
+    assert_eq!(crate::error::errno(&error), libc::ENOSYS);
+    for op in ALL_OPS {
+        let expected = match op {
+            FuseOp::Create | FuseOp::Open => libc::EOPNOTSUPP,
+            FuseOp::Rename => libc::EINVAL,
+            _ => libc::ENOSYS,
+        };
+        assert_eq!(errno_in(op)(error.clone()), expected, "{op:?}");
+    }
+}
+
 /// R20: a callback whose operation is supported never answers ENOSYS for an
 /// unsupported argument; the kernel would latch it for the whole mount.
 #[test]
