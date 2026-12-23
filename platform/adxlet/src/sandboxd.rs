@@ -1932,6 +1932,7 @@ impl RuntimeDriver for Sandboxd {
             success = result.is_ok(), "backend restore stages completed"
         );
         result
+            .map_err(|error| recovery::restore_error(launch.spec.execution.rootfs.as_ref(), error))
     }
     async fn restore_from_with_deadline(
         &self,
@@ -1947,6 +1948,7 @@ impl RuntimeDriver for Sandboxd {
             .await?;
         self.execute_start(runtime_id, request, Some(deadline))
             .await
+            .map_err(|error| recovery::restore_error(launch.spec.execution.rootfs.as_ref(), error))
     }
     async fn inventory(&self) -> Result<Vec<crate::RuntimeObservation>> {
         self.list_id("")
