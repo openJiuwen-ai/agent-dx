@@ -1026,6 +1026,7 @@ async fn periodic_revoked_ownership_still_drains_accepted_work() {
         .unwrap()
         .unwrap()
         .record;
+        let new_resources = new.spec.resources;
         authority
             .authority
             .records
@@ -1046,6 +1047,11 @@ async fn periodic_revoked_ownership_still_drains_accepted_work() {
             .unwrap()
             .iter()
             .any(|r| r.runtime_id == "busy-7"));
+        assert_eq!(node.used(), new_resources);
+        if !terminal {
+            let retired = record("busy", EnvironmentState::Running);
+            assert!(node.environment(retired.spec, retired.assignment).is_err());
+        }
         assert!(node.accepting_allocations());
     }
 }

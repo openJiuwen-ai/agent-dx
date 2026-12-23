@@ -2105,6 +2105,9 @@ impl RuntimeDriver for Sandboxd {
             {
                 Ok(_) => (),
                 Err(error) if error.code() == Code::NotFound => (),
+                Err(error) if error.code() == Code::DeadlineExceeded => {
+                    return Err(Error::DeadlineExceeded(format!("sandboxd Delete: {error}")));
+                }
                 Err(error) => return Err(unavailable(error)),
             }
         }

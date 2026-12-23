@@ -15,6 +15,12 @@ use tokio::{net::UnixListener, sync::Semaphore};
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 
+#[derive(Clone, Copy)]
+enum DeleteFault {
+    Delete,
+    ConfirmAbsent,
+}
+
 #[derive(Clone)]
 struct Server {
     runtime_snapshot: Option<Result<ListAvailableRuntimesResponse, Status>>,
@@ -39,6 +45,8 @@ struct Server {
     settled_error: Option<tonic::Code>,
     settled_error_after_start: bool,
     retain_after_delete: bool,
+    delete_fault: Arc<Mutex<Option<DeleteFault>>>,
+    delete_confirmation_blocked: Arc<Mutex<bool>>,
     exit_message: Option<String>,
     exit_reason: Option<&'static str>,
     start_timeout: Option<String>,
@@ -70,6 +78,8 @@ impl Default for Server {
             settled_error: None,
             settled_error_after_start: false,
             retain_after_delete: false,
+            delete_fault: Arc::default(),
+            delete_confirmation_blocked: Arc::default(),
             exit_message: None,
             exit_reason: None,
             start_timeout: None,
@@ -144,6 +154,18 @@ impl sandbox_service_server::SandboxService for Server {
             .lock()
             .unwrap()
             .push(format!("delete:{}", request.id));
+        match *self.delete_fault.lock().unwrap() {
+            Some(DeleteFault::Delete) => {
+                return Err(Status::deadline_exceeded("backend delete timed out"));
+            }
+            Some(DeleteFault::ConfirmAbsent) => {
+                *self.running.lock().unwrap() = false;
+                *self.pending.lock().unwrap() = false;
+                *self.delete_confirmation_blocked.lock().unwrap() = true;
+                return Ok(Response::new(DeleteResponse::default()));
+            }
+            None => (),
+        }
         if !self.retain_after_delete {
             *self.running.lock().unwrap() = false;
             *self.pending.lock().unwrap() = false;
@@ -163,6 +185,9 @@ impl sandbox_service_server::SandboxService for Server {
         let request = request.into_inner();
         let id = request.id;
         self.requests.lock().unwrap().push(format!("list:{id}"));
+        if *self.delete_confirmation_blocked.lock().unwrap() {
+            return Err(Status::deadline_exceeded("backend stop check timed out"));
+        }
         if (!*self.running.lock().unwrap()
             && !*self.pending.lock().unwrap()
             && self.exit_message.is_none())
@@ -1583,6 +1608,43 @@ async fn delete_ack_without_absence_is_not_success() {
     .await;
     adapter.start(&spec(), "i-1", 1, &[]).await.unwrap();
     assert!(adapter.remove("i-1").await.is_err());
+}
+
+#[tokio::test]
+async fn delete_rpc_deadline_releases_capacity_without_confirming_stop() {
+    for fault in [DeleteFault::Delete, DeleteFault::ConfirmAbsent] {
+        let server = Server::default();
+        let (adapter, _server) = connect(server.clone()).await;
+        let hooks = Arc::new(LifecycleHooks::default());
+        let node = lifecycle_node(adapter, &hooks);
+        let environment = node.environment(spec(), lifecycle_assignment()).unwrap();
+        environment.create().await.unwrap();
+
+        *server.delete_fault.lock().unwrap() = Some(fault);
+        let error = environment.delete().await.unwrap_err();
+        match fault {
+            DeleteFault::Delete => {
+                assert!(matches!(error, adx_core::Error::DeadlineExceeded(_)));
+                assert!(*server.running.lock().unwrap());
+            }
+            DeleteFault::ConfirmAbsent => {
+                assert!(*server.delete_confirmation_blocked.lock().unwrap());
+                assert!(matches!(error, adx_core::Error::Unavailable(_)));
+                assert!(!*server.running.lock().unwrap());
+            }
+        }
+        assert_eq!(node.used(), Resources::default());
+        {
+            let records = hooks.records.lock().unwrap();
+            let failed = records.last().unwrap();
+            assert_eq!(failed.state, EnvironmentState::Failed);
+            assert!(!failed.resources_held);
+        }
+        *server.delete_fault.lock().unwrap() = None;
+        *server.delete_confirmation_blocked.lock().unwrap() = false;
+        environment.delete().await.unwrap();
+        assert!(!*server.running.lock().unwrap());
+    }
 }
 
 #[tokio::test]

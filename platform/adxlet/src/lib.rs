@@ -753,11 +753,13 @@ impl Services {
         }
     }
 
-    async fn drop_egress(&self, environment_id: &str) {
-        if let Some(control) = &self.egress {
-            self.forget_egress(environment_id, None).await;
-            control.drop_environment(environment_id).await;
-        }
+    async fn drop_egress(&self, environment_id: &str) -> Result<()> {
+        let control = self
+            .egress
+            .as_ref()
+            .ok_or_else(|| Error::Unavailable("egress control is not configured".into()))?;
+        self.forget_egress(environment_id, None).await;
+        control.drop_environment(environment_id).await
     }
 
     async fn drop_egress_binding(&self, environment_id: &str) {

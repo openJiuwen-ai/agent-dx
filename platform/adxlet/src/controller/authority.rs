@@ -34,7 +34,10 @@ impl Controller {
         .await
         .map_err(|_| Error::Unavailable("orphan cleanup timed out".into()))??;
         if runtime.runtime_id == self.record.runtime.id {
-            self.release_capacity()?;
+            // The Failed cleanup tick owns the versioned hold release.
+            if self.record.state != EnvironmentState::Failed || !self.record.resources_held {
+                self.release_capacity()?;
+            }
         } else {
             let mut admission = self
                 .services
@@ -178,11 +181,18 @@ impl Controller {
             self.pause_publication_pending = false;
         }
         let comparison = self.compare_authority(&record)?;
+        let recover_released_failed = check.recover
+            && self.record.state == EnvironmentState::Failed
+            && !self.record.resources_held
+            && !self.record.restart_pending
+            && terminal_can_release_before_stop(&self.record);
         if comparison == AuthorityComparison::Unstarted && !check.recover {
             return Ok(AuthorityResult::Current);
         }
         if comparison == AuthorityComparison::StaleCatalog {
-            if check.recover && !terminal(&self.record) {
+            if recover_released_failed {
+                self.tick().await?;
+            } else if check.recover && !terminal(&self.record) {
                 self.reconcile().await?;
             }
             return Ok(AuthorityResult::Stale);
@@ -193,6 +203,17 @@ impl Controller {
         if record.spec != self.record.spec {
             return Err(Error::Conflict);
         }
+        if comparison == AuthorityComparison::Unpublished
+            && !terminal(&record)
+            && record.revision < self.record.revision
+            && self.failed_stop_pending
+        {
+            // Publish released capacity while the Runtime stop still needs retrying.
+            if self.sync().await?.durability != Durability::Published {
+                return Err(Error::Unavailable("environment publication pending".into()));
+            }
+            return Ok(AuthorityResult::Stale);
+        }
         if terminal(&record) {
             if comparison != AuthorityComparison::Published || self.retired {
                 self.discard_execution(check.references.as_deref()).await?;
@@ -200,6 +221,8 @@ impl Controller {
                 self.held = false;
                 self.retired = false;
                 self.durability = Some(Durability::Published);
+            } else if self.failed_stop_pending || recover_released_failed {
+                self.tick().await?;
             }
             if check.recover && !self.record.execution_artifacts.is_empty() {
                 self.reconcile().await?;

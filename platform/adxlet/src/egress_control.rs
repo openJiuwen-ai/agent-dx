@@ -114,44 +114,47 @@ impl EgressControl {
         .map(|_| ())
     }
 
-    /// Terminal teardown (pause, destroy, reassignment). Best effort.
-    pub async fn drop_environment(&self, environment_id: &str) {
+    /// Terminal teardown (pause, destroy, reassignment).
+    /// Returns an error when the data plane did not confirm revocation.
+    pub async fn drop_environment(&self, environment_id: &str) -> Result<()> {
         self.release(
             |mut client, request| async move { client.drop_environment(request).await },
             || pb::DropEnvironmentRequest {
                 environment_id: environment_id.into(),
             },
         )
-        .await;
+        .await
     }
 
     /// Clear the runtime binding while a local crash-restart is pending.
     /// Best effort.
     pub async fn drop_binding_for_restart(&self, environment_id: &str) {
-        self.release(
-            |mut client, request| async move { client.drop_binding_for_restart(request).await },
-            || pb::DropBindingForRestartRequest {
-                environment_id: environment_id.into(),
-            },
-        )
-        .await;
+        let _ = self
+            .release(
+                |mut client, request| async move { client.drop_binding_for_restart(request).await },
+                || pb::DropBindingForRestartRequest {
+                    environment_id: environment_id.into(),
+                },
+            )
+            .await;
     }
 
     /// Orphan recovery: release every entry still bound to the runtime.
     /// Best effort.
     pub async fn drop_runtime(&self, runtime_id: &str) {
-        self.release(
-            |mut client, request| async move { client.drop_runtime(request).await },
-            || pb::DropRuntimeRequest {
-                runtime_id: runtime_id.into(),
-            },
-        )
-        .await;
+        let _ = self
+            .release(
+                |mut client, request| async move { client.drop_runtime(request).await },
+                || pb::DropRuntimeRequest {
+                    runtime_id: runtime_id.into(),
+                },
+            )
+            .await;
     }
 
     /// Run one release action and only log when the data plane did not
     /// take it.
-    async fn release<T, R, F, Fut>(&self, call: F, message: impl FnOnce() -> T)
+    async fn release<T, R, F, Fut>(&self, call: F, message: impl FnOnce() -> T) -> Result<()>
     where
         T: prost::Message + Default + Send + Sync + 'static,
         F: FnOnce(EgressControlServiceClient<Channel>, tonic::Request<T>) -> Fut,
@@ -168,9 +171,10 @@ impl EgressControl {
                 }
             }
         };
-        if let Err(error) = delivered {
+        if let Err(error) = &delivered {
             adx_observability::warn!(%error, "egress entry release was not delivered");
         }
+        delivered
     }
 }
 
