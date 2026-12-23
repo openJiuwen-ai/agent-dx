@@ -32,6 +32,8 @@ class CliTests(unittest.TestCase):
             except ParserExit:
                 status = exit_hook.call_args.args
                 code = status[0] if status else 0
+                if len(status) > 1 and status[1]:
+                    err.write(status[1])
         return code, out.getvalue(), err.getvalue()
 
     def test_c01_help_and_errors(self):
@@ -123,7 +125,7 @@ class CliTests(unittest.TestCase):
         self.client.close.assert_called_once()
 
     def test_d03_validate_ids(self):
-        for invalid in ("..", "a/b", "a?b", "#u", "%2f", "a b", "."):
+        for invalid in ("..", "a/b", "a\\b", "a\nb", "a\x00b", " ", ".", "", "-flag"):
             self.assertNotEqual(self.call("delete", invalid)[0], 0)
         self.client.delete.assert_not_called()
 
@@ -145,3 +147,75 @@ class CliTests(unittest.TestCase):
                 self.assertIsNone(config.gateway_address)
                 self.assertEqual((env_id, command), ("id", expected or args[1:]))
         self.factory.assert_not_called()
+
+    def test_c02_address_controls_and_empty_flags(self):
+        for address in ("host\x01", "host\x7f", "\nhost", "host\t", "a\u0085b"):
+            with self.subTest(address=address), patch.dict(os.environ, ADX_SERVER_ADDRESS=address):
+                self.assertEqual(self.call("list")[0], 2)
+        for flag in ("ADX_TLS", "ADX_VERIFY_TLS"):
+            with patch.dict(os.environ, {flag: ""}):
+                self.assertEqual(self.call("list")[0], 2)
+        self.factory.assert_not_called()
+
+    def test_d02_single_line_diagnostics_with_short_credentials(self):
+        code, out, err = self.call("delete", "bad\ntest-token")
+        self.assertEqual((code, out), (1, ""))
+        self.assertNotIn("test-token", err)
+        os.environ["ADX_TOKEN"] = "t"
+        with patch.dict(os.environ, ADX_VERIFY_TLS="bad"):
+            self.assertIn("ADX_VERIFY_TLS must be a boolean", self.call("list")[2])
+        self.client.delete.side_effect = [RuntimeError("Authorization: Bearer t\nforged"), None]
+        code, out, err = self.call("delete", "bad\nid\x1b[31m", "demo", "last")
+        self.assertEqual((code, out), (1, "deleted: last\n"))
+        self.assertEqual(len(err.splitlines()), 2)
+        self.assertNotIn("\x1b", err)
+        self.assertIn(r"bad\nid\x1b[31m", err)
+        self.assertIn("failed to delete demo:", err)
+        self.assertNotIn("Bearer t", err)
+        self.assertEqual(self.client.delete.call_count, 2)
+
+    def test_r02_invalid_node_never_prints_partial_debug_data(self):
+        good = {"id": "worker", "capacity": {"CPU": 1000}}
+        for fields in ({"id": 123}, {"id": None}, {"id": "bad\nrow"}, {"labels": None}, {"labels": ["HOST_IP"]},
+                       {"labels": {"HOST_IP": 123}}, {"nodeLabels": {"HOST_IP": {"items": []}}},
+                       {"capacity": []}, {"allocatable": {"Memory": "NaN"}}, {"capacity": {"CPU": True}}):
+            with self.subTest(fields=fields):
+                self.client.resources.return_value = {"items": [good, dict(good, **fields)]}
+                code, out, err = self.call("resources", "--debug")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("invalid node resource response", err)
+
+    def test_x04_reject_invalid_timeout_before_connecting(self):
+        for seconds in ("-1", "0", "86401"):
+            self.assertEqual(self.call("exec", "id", "true", "--timeout", seconds)[0], 2)
+        self.factory.assert_not_called()
+        self.client.invoke.return_value = {"exit_code": 0}
+        for seconds in ("1", "86400"):
+            self.assertEqual(self.call("exec", "id", "true", "--timeout", seconds), (0, "", ""))
+
+    def test_x04_malformed_result_cannot_report_success(self):
+        for fields in (None, [], {}, {"exit_code": None}, {"exit_code": False}, {"exit_code": "0"}, {"exit_code": 256},
+                       {"exit_code": 0, "stdout": None}, {"exit_code": 0, "stderr": []}, {"error": "failed"},
+                       {"exit_code": 0, "error": "failed test-token"}):
+            with self.subTest(fields=fields):
+                self.client.invoke.return_value = fields
+                code, out, err = self.call("exec", "id", "true")
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err)
+                self.assertNotIn("test-token", err)
+        self.client.invoke.return_value = {"exit_code": 17, "error": "remote failure", "stdout": "body"}
+        code, out, err = self.call("exec", "id", "true")
+        self.assertEqual((code, out), (17, "body"))
+        self.assertIn("remote failure", err)
+
+    def test_g01_malformed_directory_cannot_print_partial_entries(self):
+        good = {"permissions": "644", "size": 1, "name": "first"}
+        for fields in (None, [], {}, {"entries": None}, {"entries": [good, {}]}, {"entries": [good, None]},
+                       {"entries": [dict(good, size=False)]}, {"entries": [dict(good, name=1)]}):
+            with self.subTest(fields=fields):
+                self.client.invoke.return_value = fields
+                code, out, err = self.call("ls", "id", "/")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("invalid", err)
+        self.client.invoke.return_value = {"entries": []}
+        self.assertEqual(self.call("ls", "id", "/"), (0, "", ""))

@@ -119,6 +119,10 @@ def run(connection, ca, other_key):
     start = time.monotonic()
     cli.call('--help')
     cli.call('exec', 'missing-command', code=2)
+    for seconds in ('-1', '0', '86401'):
+        _, err = cli.call('exec', 'unused', 'true', '--timeout', seconds, code=2)
+        if b'--timeout must be between 1 and 86400' not in err:
+            raise AssertionError('missing CLI timeout validation')
     cli.call('--no-verify-tls', '--ca-file', str(ca), 'list', code=2)
     if cli.call('list', '-q') != (b'', b''):
         raise AssertionError('expected an isolated, empty CLI tenant')
@@ -149,8 +153,14 @@ def run(connection, ca, other_key):
         if other.text('list', '-q'):
             raise AssertionError('other tenant saw the CLI environments')
         foreign.append(create(other))
-        owned.append(create(cli))
+        name = f'cli {uuid.uuid4().hex}+v1'
+        named = Environment(connection=connection, name=name, cpu=500, memory=512)
+        owned.append(named.id)
+        named.close()
+        if owned[-1] != f'default-{name}':
+            raise AssertionError('SDK did not preserve the named environment ID')
         cli_pagination.check(cli, connection, owned)
+        check_execution(cli, owned[-1])
         cli.call('delete', owned[-1])
         if sorted(cli.text('list', '-q').splitlines()) != sorted(ids):
             raise AssertionError('deleted or cross-tenant environment in running directory')

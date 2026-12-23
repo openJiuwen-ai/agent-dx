@@ -45,3 +45,28 @@ class TerminalTests(unittest.TestCase):
             with self.assertRaisesRegex(PtyError, "connection closing") as caught:
                 _cli_terminal.interactive(None, "id", ["true"])
             self.assertIs(caught.exception.__cause__, timeout)
+
+    def test_terminal_escape_preserves_prefix_and_raw_diagnostics(self):
+        import pty
+        import select
+        import termios
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        original = termios.tcgetattr(slave)
+        with os.fdopen(os.dup(slave), "r") as stdin, os.fdopen(os.dup(slave), "w") as stderr, \
+                patch("sys.stdin", stdin), redirect_stderr(stderr), patch.object(_cli_terminal, "Pty") as factory, \
+                patch("select.select", return_value=([slave], [], [])), patch("os.read", return_value=b"ab\x03\x1dcd"):
+            session = factory.return_value.create.return_value.__enter__.return_value
+            session.done = False
+            self.assertEqual(_cli_terminal.interactive(None, "id", ["cat"]), 0)
+            session.send_stdin.assert_called_once_with(b"ab\x03")
+            session.wait.assert_not_called()
+        self.assertEqual(termios.tcgetattr(slave), original)
+        output = bytearray()
+        while not output.endswith(b"disconnecting...]\r\n"):
+            self.assertTrue(select.select([master], [], [], 2)[0], output)
+            output.extend(os.read(master, 4096))
+        self.assertIn(b"Connecting to id...\r\nPress Ctrl+] to disconnect\r\n", output)
+        self.assertIn(b"disconnecting...]\r\n", output)

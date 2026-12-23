@@ -46,17 +46,23 @@ adx-environment delete "$id"
   `--debug` includes the original response from the same request.
 - `list` reads all visible pages before printing running environments.
   `-q` or `--quiet` emits one ID per line and zero bytes for an empty set.
+  An ID can include spaces and literal URL punctuation. Pass each complete
+  line as one quoted argument. The CLI rejects empty IDs, leading hyphens,
+  non-printable characters, path separators, and the segments `.` and `..`.
   Use `ls ID PATH` to inspect files in one environment.
 - `create --image IMAGE` requires a compatible runsc node and image.
   Plain `exec ID "command"` has a 60-second default timeout, separate
-  stdout/stderr and the remote exit code.
+  stdout/stderr and the remote exit code. The timeout accepts integers
+  from 1 through 86400 seconds. Invalid response fields in `resources`,
+  `exec` or `ls` produce a diagnostic and exit status 1.
 - `exec -it ID` opens a PTY with `/bin/bash` by default. Use
   `exec -it ID -- /bin/sh` for minimal images. Put options for the
   remote program after `--`. A pipe also allocates a PTY and forwards
   literal `0x1D` bytes. Only terminal input treats Ctrl+] as an escape. EOF closes
   input and waits for final output. The 60-second startup deadline does
-  not limit an attached session. Ctrl+] disconnects with status 0, a
-  local interrupt returns 130 and connection failure returns 1.
+  not limit an attached session. Ctrl+] sends any preceding bytes from
+  the same read and disconnects with status 0. In raw mode Ctrl-C goes to
+  the remote PTY. A local SIGINT returns 130 and connection failure returns 1.
   Terminal bytes use stdout and diagnostics use stderr. Interactive
   mode requires POSIX terminal support (use WSL on Windows).
 - `delete ID [ID ...]` processes each ID in order. HTTP 200, 202, 204
@@ -67,7 +73,8 @@ adx-environment delete "$id"
 
 The CLI accepts a host, a host and port, or an HTTP(S) origin. TLS is on
 by default for bare hosts. Use `ADX_TLS=0` only for isolated HTTP development.
-An explicit scheme must agree with `ADX_TLS`. Use the primary service address
+Explicit TLS flags in the environment require a boolean value. Unset
+them to use defaults. An explicit scheme must agree with `ADX_TLS`. Use the primary service address
 for PTY access. `ADX_GATEWAY_ADDRESS` is reserved for tunnel traffic. If a
 deployment exposes separate services, point `ADX_SERVER_ADDRESS` at the API
 service for control operations and the ingress for `exec` and `ls`.
@@ -114,6 +121,9 @@ set the request's `PATH` explicitly.
 Control-plane GET queries for Environment details, resource capacity, capabilities,
 Volumes and Snapshots retry transient connection/read/write failures and HTTP
 429/502/503/504. A rejected TLS certificate stops the read immediately.
+Create, delete and direct invoke also stop on certificate rejection, without
+a catalog lookup. The outcome is `not_started` unless an earlier attempt
+may have reached the service, in which case it remains `unknown`.
 A response with `retry="never"` or `outcome="terminal"` stops
 immediately; other HTTP errors, including authentication and not-found errors,
 are not retried. Mutations, command execution and file streams keep their own

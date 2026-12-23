@@ -19,6 +19,8 @@ def _amounts(values):
                 if not counts:
                     continue
                 entry = sum(float(n) for group in counts.values() for n in group.get("values", []))
+        if isinstance(entry, bool) or not name.isprintable():
+            raise ValueError("invalid resource entry")
         amount = float(entry)
         if not math.isfinite(amount):
             raise ValueError("non-finite resource amount")
@@ -35,9 +37,13 @@ def _nodes(payload):
     if not isinstance(units, list):
         raise ValueError("invalid resource items")
     for unit in units:
-        yield NodeInfo(id=unit.get("id") or "-", status=int(unit.get("status", 0)),
+        node_id = unit.get("id", "-")
+        labels = unit.get("nodeLabels", unit.get("labels", {}))
+        if not isinstance(node_id, str) or not node_id.isprintable() or not isinstance(labels, dict):
+            raise ValueError("invalid node identity or labels")
+        yield NodeInfo(id=node_id, status=int(unit.get("status", 0)),
                        capacity=_amounts(unit.get("capacity", {})), allocatable=_amounts(unit.get("allocatable", {})),
-                       labels=unit.get("nodeLabels", unit.get("labels", {})))
+                       labels=labels)
 
 
 def _cpu(value):
@@ -60,12 +66,17 @@ def _devices(node):
 
 
 def _host(node):
-    hosts = node.labels.get("HOST_IP")
+    hosts = node.labels.get("HOST_IP", [])
     if isinstance(hosts, dict):
-        hosts = list(hosts.get("items", {}))
-    if isinstance(hosts, list) and hosts:
-        return str(hosts[0])
-    return str(hosts or "-")
+        items = hosts.get("items")
+        if not isinstance(items, dict):
+            raise ValueError("invalid HOST_IP items")
+        hosts = list(items)
+    if isinstance(hosts, str):
+        hosts = [hosts]
+    if not isinstance(hosts, list) or any(not isinstance(host, str) or not host.isprintable() for host in hosts):
+        raise ValueError("invalid HOST_IP")
+    return hosts[0] if hosts else "-"
 
 
 def _allocation(nodes, key):
@@ -102,11 +113,12 @@ def resource_report(payload, debug):
         lines.extend(["=== Raw JSON Response ===", json.dumps(payload, indent=2, ensure_ascii=False), ""])
     try:
         all_nodes = list(_nodes(payload))
+        nodes = [node for node in all_nodes if node.capacity.get("CPU", 0) >= 1000]
+        table = list(_table(nodes))
     except (AttributeError, TypeError, ValueError, OverflowError) as error:
         raise ValueError("invalid node resource response") from error
     if not all_nodes:
         return "\n".join([*lines, "No resource data in response.\n"])
-    nodes = [node for node in all_nodes if node.capacity.get("CPU", 0) >= 1000]
     cpu, allocated, ratio = _allocation(nodes, "CPU")
     memory, used, mem_ratio = _allocation(nodes, "Memory")
     lines.extend(["=== Cluster Resource Summary ===", f"  Nodes:       {len(nodes)}",
@@ -120,4 +132,4 @@ def resource_report(payload, debug):
             lines.append(f"  Disk data:   {len(disks)}/{len(nodes)} nodes")
     else:
         lines.extend(["  DISK total:  -", "  DISK alloc:  -"])
-    return "\n".join([*lines, "", *_table(nodes), ""])
+    return "\n".join([*lines, "", *table, ""])

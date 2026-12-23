@@ -74,8 +74,7 @@ def compare(args, control, direct, record):
             plain = ['exec', env_id, 'printf OUT; printf ERR >&2; exit 9']
             if data.call(*plain, code=9) != baseline(args.old_adx, data, *plain, code=9):
                 raise AssertionError('existing command-string script changed')
-            if executable.name == 'ak':
-                check_tls(direct, args.ca, 'exec', '-it', env_id, '--', '/bin/sh', '-c', 'printf ready')
+            check_tls(direct, args.ca, 'exec', '-it', env_id, '--', '/bin/sh', '-c', 'printf ready')
             result = baseline(executable, cli, 'delete', *owned)
             if result != (''.join(f'deleted: {item}\n' for item in owned).encode(), b''):
                 raise AssertionError('batch delete stream mismatch')

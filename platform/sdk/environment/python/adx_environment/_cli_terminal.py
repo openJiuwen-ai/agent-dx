@@ -44,9 +44,14 @@ def interactive(config, env_id, command):
     cols, rows = shutil.get_terminal_size()
     # Keep terminal diagnostics separate from the raw stdout byte stream.
     diagnostics = logging.Logger(__name__, logging.INFO)
-    diagnostics.addHandler(logging.StreamHandler(sys.stderr))
+    handler = logging.StreamHandler(sys.stderr)
+    diagnostics.addHandler(handler)
     with _terminal(fd, resized) as is_terminal:
-        diagnostics.info("Connecting to %s...\nPress Ctrl+] to disconnect", env_id)
+        # Raw mode disables output postprocessing only on the input terminal.
+        if is_terminal and sys.stderr.isatty() and os.path.sameopenfile(fd, sys.stderr.fileno()):
+            handler.terminator = "\r\n"
+        diagnostics.info("Connecting to %s...", env_id)
+        diagnostics.info("Press Ctrl+] to disconnect")
         with Pty(env_id, connection=config).create(command, rows=rows, cols=cols, on_data=_write) as session:
             try:
                 while not session.done:
@@ -60,10 +65,14 @@ def interactive(config, env_id, command):
                     if not data:
                         session.close_stdin()
                         break
-                    if is_terminal and b"\x1d" in data:
-                        diagnostics.info("\n[Escape sequence detected, disconnecting...]")
-                        return 0
-                    session.send_stdin(data)
+                    escape = data.find(b"\x1d") if is_terminal else -1
+                    if escape < 0:
+                        session.send_stdin(data)
+                        continue
+                    if escape:
+                        session.send_stdin(data[:escape])
+                    diagnostics.info("%s[Escape sequence detected, disconnecting...]", handler.terminator)
+                    return 0
             except PtyError as error:
                 # A fast command may have queued an exit frame before a local
                 # write fails. Only a confirmed terminal frame can override it.

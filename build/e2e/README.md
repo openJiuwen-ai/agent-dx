@@ -14,11 +14,11 @@ The driver requires exactly one passing result for each CLI subcase in
 
 | Subcase | Checks |
 | --- | --- |
-| `cli.entry` | Help, argument and trust-option failures, empty directory |
+| `cli.entry` | Help, argument, timeout range and trust-option failures, empty directory |
 | `cli.resources` | Compare allocation changes with the independent SDK baseline |
-| `cli.list` | Tenant visibility, real one-item pages, bad cursors and failed later pages |
+| `cli.list` | Tenant visibility, real one-item pages, named ID with a space and plus sign through exec, PTY, ls and delete, bad cursors and failed later pages |
 | `cli.exec` | Ordinary streams, timeout, remote argv, piped EOF, permissions, file metadata |
-| `cli.terminal` | Bash, resize, detach, interrupt, lost connection, reconnect and concurrent commands |
+| `cli.terminal` | Bash, raw diagnostic line endings, resize, detach, remote Ctrl-C, local SIGINT, lost connection, reconnect and concurrent commands |
 | `cli.delete` | Owned IDs only, duplicate and missing IDs, tenant isolation and restored capacity |
 
 ```bash

@@ -263,6 +263,40 @@ def _certificate_rejected(error: Optional[BaseException]) -> bool:
     return False
 
 
+def _raise_on_certificate_failure(
+    error: BaseException, request_id: str, environment_id: str, first_error: Optional[BaseException],
+    *, uncertain: bool,
+) -> None:
+    """A failed handshake rules out this attempt only, never a previously sent operation."""
+    if not _certificate_rejected(error):
+        return
+    raise EnvironmentError(
+        f"TLS certificate verify failed (requestId={request_id}): {error}",
+        request_id=request_id,
+        environment_id=environment_id,
+        operation_id=request_id,
+        code="OUTCOME_UNKNOWN" if uncertain else "TLS_CERTIFICATE_REJECTED",
+        retry="same_operation" if uncertain else "never",
+        outcome="unknown" if uncertain else "not_started",
+        request_forwarded=None if uncertain else False,
+        first_error=first_error or error,
+    ) from error
+
+
+def _may_have_started(error: BaseException) -> bool:
+    if isinstance(error, EnvironmentError):
+        return error.outcome != "not_started"
+    return not isinstance(error, _DIRECT_SAFE_FALLBACK_ERRORS)
+
+
+def _id_segment(environment_id: str) -> str:
+    """Preserve the exact ID as one path segment, including literal percent signs."""
+    if (not isinstance(environment_id, str) or not environment_id.strip() or not environment_id.isprintable()
+            or environment_id in (".", "..") or "/" in environment_id or "\\" in environment_id):
+        raise ValueError("invalid environment ID")
+    return quote(environment_id, safe="")
+
+
 class EnvironmentClient:
     """Thin HTTP client over the frontend environment v1 control plane.
 
@@ -462,6 +496,7 @@ class EnvironmentClient:
         first_error: Optional[BaseException] = None
         attempts = 0
 
+        uncertain = False
         for attempt in range(1, _CREATE_MAX_ATTEMPTS + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -474,6 +509,8 @@ class EnvironmentClient:
                     request_timeout=remaining,
                 )
             except _CREATE_RETRYABLE_ERRORS as exc:
+                _raise_on_certificate_failure(exc, request_id, request_name, first_error, uncertain=uncertain)
+                uncertain = uncertain or _may_have_started(exc)
                 last_error = exc
                 if first_error is None:
                     first_error = exc
@@ -643,14 +680,18 @@ class EnvironmentClient:
         """DELETE /environments/{id}."""
         request_id = f"delete-{uuid.uuid4()}"
         last_error: Optional[BaseException] = None
+        first_error = None
+        uncertain = False
+        segment = _id_segment(environment_id)
         for attempt in range(1, _DELETE_MAX_ATTEMPTS + 1):
             try:
                 resp = self._http.delete(
-                    f"{self._base}/environments/{environment_id}",
+                    f"{self._base}/environments/{segment}",
                     headers={"X-Request-Id": request_id},
                     timeout=60,
                 )
             except _CREATE_RETRYABLE_ERRORS as exc:
+                _raise_on_certificate_failure(exc, request_id, environment_id, first_error, uncertain=uncertain)
                 last_error = exc
             else:
                 # Treat 404 as a successful idempotent teardown.
@@ -665,6 +706,8 @@ class EnvironmentClient:
                     raise error
                 last_error = _RetryableHTTPStatus(error)
 
+            first_error = first_error or last_error
+            uncertain = uncertain or _may_have_started(last_error)
             if attempt >= _DELETE_MAX_ATTEMPTS:
                 break
             logger.warning(
@@ -1025,7 +1068,7 @@ class EnvironmentClient:
             )
         try:
             resp = self._http.post(
-                f"{self._base}/environments/{environment_id}/invoke",
+                f"{self._base}/environments/{_id_segment(environment_id)}/invoke",
                 json={
                     "action": action,
                     "args": args or {},
@@ -1060,11 +1103,9 @@ class EnvironmentClient:
         requests. An unknown execution outcome remains unknown unless the
         catalog confirms that the Environment has failed.
 
-        Unlike Frontend invoke, the EXECD HTTP server returns raw result JSON (no
-        base64 ``BuildJobResponse`` envelope); action-level errors live inside
-        that object (HTTP 200).
+        Execd returns a raw JSON result. HTTP failures carry the action error.
         """
-        url = f"{self._direct_base}/{self._safe_id(environment_id)}/invoke"
+        url = f"{self._direct_base}/{_id_segment(environment_id)}/invoke"
         last_error: Optional[BaseException] = None
         last_failure_safe = False
         outcome_unknown = False
@@ -1104,6 +1145,9 @@ class EnvironmentClient:
                 )
             except _DIRECT_SAFE_FALLBACK_ERRORS as exc:
                 self._direct_route_misses = 0
+                _raise_on_certificate_failure(
+                    exc, request_id, environment_id, first_error, uncertain=outcome_unknown or unverified_route_miss,
+                )
                 last_error = exc
                 last_failure_safe = True
             except _DIRECT_UNKNOWN_OUTCOME_ERRORS as exc:

@@ -61,7 +61,7 @@ def console(cli, env_id, *cmd):
 def terminal_cases(cli, env_id):
     """X01 and X03. Split markers so an echoed command cannot satisfy an assertion."""
     with console(cli, env_id) as shell:
-        shell.until(b'Press Ctrl+]')
+        shell.until(b'...\r\nPress Ctrl+] to disconnect\r\n')
         shell.send(b"test -t 0 && test -n \"$BASH_VERSION\" && printf 'BASH%s\\n' READY\n")
         shell.until(b'BASHREADY')
         fcntl.ioctl(shell.master, termios.TIOCSWINSZ, struct.pack('HHHH', 37, 107, 0, 0))
@@ -71,6 +71,12 @@ def terminal_cases(cli, env_id):
         shell.until(b'SIZEOK')
         shell.send(b'exit 7\n')
         shell.finish(7)
+    read_byte = 'stty raw -echo && printf READY && dd bs=1 count=1 2>/dev/null'
+    with console(cli, env_id, '--', 'sh', '-c', read_byte) as shell:
+        shell.until(b'READY')
+        shell.send(b'\x03')
+        shell.until(b'\x03')
+        shell.finish(0)
     with console(cli, env_id, '--', 'sh', '-c', 'echo READY; read x') as shell:
         shell.until(b'READY')
         shell.proc.send_signal(signal.SIGINT)
