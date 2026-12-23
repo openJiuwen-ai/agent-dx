@@ -1060,7 +1060,8 @@ impl Api {
     ) -> Result<(u16, Value), Status> {
         let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
             self.clients.coordinator().await?,
-        );
+        )
+        .max_decoding_message_size(64 * 1024 * 1024);
         match method {
             "POST" => {
                 #[derive(serde::Deserialize)]
