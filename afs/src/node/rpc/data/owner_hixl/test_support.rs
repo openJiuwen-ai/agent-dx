@@ -599,7 +599,7 @@ impl OwnerWindowSource for MemorySource {
         peer: &str,
         access: &PresentedRootAccess,
         file: &RemoteFile,
-    ) -> afs_error::Result<()> {
+    ) -> afs_error::Result<usize> {
         self.authorize_transport(peer, access)?;
         if self.deny_writes.load(Ordering::SeqCst) || !file.handle.starts_with(OPEN_HANDLE) {
             return Err(afs_error::Error::coded(
@@ -607,7 +607,7 @@ impl OwnerWindowSource for MemorySource {
                 "write denied",
             ));
         }
-        Ok(())
+        Ok(4096)
     }
 
     fn write(

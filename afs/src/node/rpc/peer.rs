@@ -1457,7 +1457,7 @@ impl RemoteFiles for OwnerPeerClient {
             OwnerCreateRequest {
                 access: Some(root_access(grant)),
                 path: path.as_bytes().to_vec(),
-                flags: self.home_open_flags(flags) as u32,
+                flags: flags as u32,
                 mode,
                 expected_parent: Some(file_identity(expected_parent)),
                 caller: Some(owner_caller(ctx)),
@@ -1648,7 +1648,7 @@ impl RemoteFiles for OwnerPeerClient {
             OwnerOpenRequest {
                 access: Some(root_access(grant)),
                 path: path.as_bytes().to_vec(),
-                flags: self.home_open_flags(flags) as u32,
+                flags: flags as u32,
                 mode: 0,
                 expected_file_identity: expected_identity.map(file_identity),
                 kill_suidgid: options.kill_suidgid,

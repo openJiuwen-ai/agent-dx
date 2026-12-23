@@ -44,7 +44,7 @@ async fn explicit_hixl_create_tracks_buffered_and_direct_handles() {
         assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
         assert_eq!(
             fixture.handler.open_flags.load(Ordering::SeqCst),
-            ((flags & !libc::O_DIRECT) | libc::O_CREAT | libc::O_EXCL) as u32
+            (flags | libc::O_CREAT | libc::O_EXCL) as u32
         );
         assert_eq!(*fixture.source.data.lock().unwrap(), b"index");
         assert_eq!(fixture.native_writes(), 1);

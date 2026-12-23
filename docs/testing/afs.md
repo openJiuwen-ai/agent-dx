@@ -1381,7 +1381,7 @@ See [the measurement boundary](../performance/afs-write-owned-admission.md#measu
 
 Linux 组件测试覆盖显式模式、Auto 优先顺序和健康状态，以及普通窗口与目录批量
 所用的共用拉取路径。loopback 使用内存导出槽验证取消等待、释放合并、校验错误、打开版本与
-失效和 `Bytes` 切片。组件测试也覆盖显式 HIXL 的远端缓冲可写打开与客户端直接 I/O、尾部补读和缓存 EOF 命中的
+失效和 `Bytes` 切片。组件测试也覆盖显式 HIXL 的远端缓冲可写打开与直接 I/O、尾部补读和缓存 EOF 命中的
 1 MiB 请求上限，以及窗口与目录批量 Prepare 的 128 MiB 上限。
 
 ```sh
@@ -1390,7 +1390,7 @@ cargo test --locked -p afs --lib node::data_plane
 cargo test --locked -p afs --test config_contract --test node_health_contract
 ```
 
-强制 HIXL 的 Create 回环测试通过 `OwnerFiles.Create` 创建 `.git/index.lock`，验证只写和读写句柄使用 HIXL 正文传输、普通 gRPC 正文读写计数为零，并检查写能力缺失时 Home 未执行可写创建。`O_DIRECT` 回环测试核对 Home 收到的打开标志、截断行为、禁用内联和快照复用，以及 `auto` 保持原有路径。FUSE 的 `unsupported_transfer_on_create_and_open_does_not_trigger_kernel_fallback` 测试检查 `Create` 和 `Open` 对不支持的传输返回 `EOPNOTSUPP`。在真实挂载上用 `O_CREAT | O_EXCL | O_RDWR | O_DIRECT` 创建远端普通文件，使用对齐缓冲区写入并读回，执行 `fsync`，验证重复排他创建返回 `EEXIST`、缓冲重开与 Home 文件内容一致，并核对 HIXL 与普通 gRPC 正文计数。
+强制 HIXL 的 Create 回环测试通过 `OwnerFiles.Create` 创建 `.git/index.lock`，验证只写和读写句柄使用 HIXL 正文传输、普通 gRPC 正文读写计数为零，并检查写能力缺失时 Home 未执行可写创建。`O_DIRECT` 回环测试核对 Home 收到的打开标志、截断行为、禁用内联和快照复用，以及 `auto` 保持原有路径。FUSE 的 `unsupported_transfer_on_create_and_open_does_not_trigger_kernel_fallback` 测试检查 `Create` 和 `Open` 对不支持的传输返回 `EOPNOTSUPP`。在真实挂载上用 `O_CREAT | O_EXCL | O_RDWR | O_DIRECT` 创建远端普通文件，使用对齐缓冲区写入并读回，执行 `fsync`，验证重复排他创建返回 `EEXIST`、缓冲重开与 Home 文件内容一致，并核对 HIXL 与普通 gRPC 正文计数。分别用 gRPC 和显式 HIXL，在 Home 上关闭、开启 `ownerfs_peer_forward_o_direct`，通过 `/proc/<pid>/fdinfo` 核对只读和可写句柄的 `O_DIRECT` 位。使用要求直接 I/O 对齐的文件系统，比较非对齐长度、偏移、文件尾短读和 EOF 的返回结果。
 
 组件测试也覆盖重启后同号会话拒绝旧 Close、默认按需读在同一 fd 上看到远端覆盖和追加，以及写等待者超时后迟到的设备完成不能触发 Commit。RoCE、HCCS、多 lane 和 FUSE 真挂载各需独立 Linux 运行证据。组件测试验证软件契约。HIXL 回归还覆盖释放 RPC 短暂失败后的重试、禁用快照读时的 Auto OPEN、批量目录路径失效、Commit 响应超时后回收回执，以及关闭文件时有界地清理写槽。
 

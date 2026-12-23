@@ -1447,7 +1447,11 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 
 配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端默认提供缓冲写能力，仍须协议协商，读写授权分别校验。显式 HIXL 在远端可写或截断的 `Open`、`Create` 前确认写能力，协商失败时不创建或截断文件。远端 `create` 通过 gRPC 控制面创建普通文件，返回的句柄用于 HIXL 缓冲读写。`mknod` 也走 gRPC 控制面，不向应用返回文件句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
 
-显式 `hixl` 支持远端普通文件的**客户端 `O_DIRECT`**。访问节点绕过页缓存，不使用 OPEN 内联、快照读缓存、预取或目录批读。正文按需走 HIXL。客户端仅在发送 `Create`、`Open` 时清除 `O_DIRECT`，因此 Home 使用缓冲 I/O，即使配置 `ownerfs_peer_forward_o_direct = true` 也不透传该标志。其他标志（如 `O_TRUNC`、`O_SYNC`）保留。该模式不保证绕过 Home 页缓存，也不代替 `fsync`。`auto` 的 `O_DIRECT` 仍走原有非 HIXL 路径。HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
+显式 `hixl` 与 gRPC 将 `Open`、`Create` 的原始标志交给 Home。请求 `O_DIRECT` 时，只读句柄默认在 Home 使用缓冲 I/O，设置 `ownerfs_peer_forward_o_direct = true` 后保留 `O_DIRECT`；可写句柄始终保留 `O_DIRECT`。显式 HIXL 在访问节点绕过页缓存、OPEN 内联、快照窗口、预取和目录批读，按需传输正文。`auto` 的 `O_DIRECT` 仍走原有非 HIXL 路径。
+
+Home 对直接 I/O 的内部缓冲区按文件描述符报告的内存对齐要求分配，无法获取时按系统页大小对齐。文件偏移和长度不变，底层文件系统可拒绝未对齐的请求（例如返回 `EINVAL`）。`O_DIRECT` 不代替 `fsync`。
+
+HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
 
 同一客户端通过其他句柄写入或截断时，会按文件身份清理 gRPC OPEN 预取，即使当前没有 HIXL 适配器。
 若 OPEN 等待期间发生失效，客户端丢弃回复中的预取正文，后续读重新从 Home 取数。

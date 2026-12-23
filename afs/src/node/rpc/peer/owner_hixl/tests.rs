@@ -1817,7 +1817,7 @@ async fn explicit_hixl_direct_reads_bypass_inline_and_snapshot_data() {
     assert!(fixture.handler.disable_prefetch.load(Ordering::SeqCst));
     assert_eq!(
         fixture.handler.open_flags.load(Ordering::SeqCst),
-        libc::O_RDONLY as u32
+        (libc::O_RDONLY | libc::O_DIRECT) as u32
     );
     assert_eq!(fixture.native_read_batches(), 2);
     assert_eq!(fixture.grpc_reads(), 0);
@@ -1837,7 +1837,7 @@ async fn explicit_hixl_direct_open_preserves_truncate_and_sync() {
         .await;
     assert_eq!(
         fixture.handler.open_flags.load(Ordering::SeqCst),
-        flags as u32
+        (flags | libc::O_DIRECT) as u32
     );
     assert_eq!(fixture.native_writes(), 1);
     assert_eq!(fixture.native_read_batches(), 1);

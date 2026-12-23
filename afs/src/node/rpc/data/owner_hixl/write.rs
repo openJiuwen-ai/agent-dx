@@ -56,6 +56,7 @@ struct WriteTarget {
 }
 
 struct WriteWindow {
+    alignment: usize,
     reply: OwnerPrepareWriteHixlReply,
     slots: Vec<WriteSlot>,
 }
@@ -158,7 +159,8 @@ impl OwnerHixlService {
         let input = WriteInput::parse(&request, access, checksum)?;
         let (lane, length) = (input.lane, input.length);
         let fingerprint = blake3::hash(&request.encode_to_vec());
-        self.source
+        let alignment = self
+            .source
             .authorize_write(peer, &input.access, &input.file)
             .map_err(error_to_status)?;
 
@@ -256,6 +258,7 @@ impl OwnerHixlService {
             let target = input.target(
                 &request,
                 Arc::new(WriteWindow {
+                    alignment,
                     reply,
                     slots: windows,
                 }),
@@ -452,9 +455,15 @@ impl OwnerHixlService {
         peer: &str,
         target: &WriteTarget,
     ) -> Result<OwnerCommitWriteHixlReply, Status> {
+        // Build the private, verified snapshot at its final I/O address, so
+        // a direct Home descriptor needs no additional full-body copy.
         let mut data = Vec::new();
-        data.try_reserve_exact(target.length)
-            .map_err(|_| exhausted("OwnerFs HIXL write snapshot allocation failed"))?;
+        let start = crate::node::storage::localfs::aligned_payload(
+            &mut data,
+            target.length,
+            target.window.alignment,
+        )
+        .map_err(|_| exhausted("OwnerFs HIXL write snapshot allocation failed"))?;
         for (slot, length) in target.window.prefix(target.length) {
             // SAFETY: the authenticated writer confirmed native completion and retired its
             // use of the group. The Committing record keeps the initialized allocation pinned
@@ -467,7 +476,9 @@ impl OwnerHixlService {
             };
             data.extend_from_slice(bytes);
         }
-        if target.checksum.digest(&data) != target.digest {
+        let data = &data[start..];
+        debug_assert!(data.as_ptr().addr().is_multiple_of(target.window.alignment));
+        if target.checksum.digest(data) != target.digest {
             return Err(coded_status(
                 afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_CHECKSUM,
                 "OwnerFs HIXL write payload checksum mismatch",
@@ -480,7 +491,7 @@ impl OwnerHixlService {
                 &target.access,
                 &target.file,
                 target.offset,
-                &data,
+                data,
                 target.options,
             )
             .map_err(error_to_status)?;

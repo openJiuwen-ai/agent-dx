@@ -761,6 +761,17 @@ impl OwnerFsPeerExecutor {
         access: &PresentedRootAccess,
         file: &files::RemoteFile,
     ) -> Result<()> {
+        self.authorize_data_write_alignment(peer_node_id, access, file)
+            .map(|_| ())
+    }
+
+    /// Authorize the write and return the Home buffer alignment for this handle.
+    pub(crate) fn authorize_data_write_alignment(
+        &self,
+        peer_node_id: &str,
+        access: &PresentedRootAccess,
+        file: &files::RemoteFile,
+    ) -> Result<usize> {
         self.local
             .peer_authorize_data_write(peer_node_id, access, file)
     }
@@ -2873,11 +2884,11 @@ impl LocalOwnerFs {
             .check_peer(peer_node_id, access, identity)
     }
 
-    fn check_peer_file_handle_writable(&self, handle: FileHandle) -> Result<()> {
+    fn peer_write_alignment(&self, handle: FileHandle) -> Result<usize> {
         self.open_file_handle(handle)?
             .lock()
             .map_err(|_| poisoned())?
-            .check_writable()
+            .write_alignment()
     }
 
     fn check_peer_directory_handle(
@@ -3171,7 +3182,8 @@ impl LocalOwnerFs {
         let file = self
             .disk
             .open_file(&physical, OpenSpec::new(reopen_flags, 0))
-            .map_err(Error::from)?;
+            .map_err(Error::from)?
+            .for_peer(reopen_flags);
         let reopened_identity = identity_from_metadata(&file.metadata().map_err(Error::from)?)?;
         if reopened_identity != created_identity {
             return Err(stale("created file was replaced before readonly reopen"));
@@ -3910,7 +3922,8 @@ impl LocalOwnerFs {
         let file = self
             .disk
             .open_file(&physical, OpenSpec::new(open_flags, 0))
-            .map_err(Error::from)?;
+            .map_err(Error::from)?
+            .for_peer(open_flags);
         let metadata = file.metadata().map_err(Error::from)?;
         let identity = identity_from_metadata(&metadata)?;
         check_expected_identity(expected, &identity)?;
@@ -4075,13 +4088,13 @@ impl LocalOwnerFs {
         peer_node_id: &str,
         access: &PresentedRootAccess,
         file: &files::RemoteFile,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         self.validate_peer(access, peer_node_id, RootRight::Write)
             .map_err(write_authorization_failure)?;
         check_remote_file_scope(access, file)?;
         let handle = decode_file_handle(file)?;
         self.check_peer_file_handle(handle, peer_node_id, access, &file.identity)?;
-        self.check_peer_file_handle_writable(handle)
+        self.peer_write_alignment(handle)
     }
 
     fn peer_flush(
@@ -7639,7 +7652,7 @@ impl OpenFileHandleSlot {
         Ok(())
     }
 
-    fn check_writable(&self) -> Result<()> {
+    fn write_alignment(&self) -> Result<usize> {
         self.ensure_open()?;
         let OpenFileHandle::Local(local) = &self.file else {
             return Err(stale("peer file handle is not local to Home"));
@@ -7647,7 +7660,7 @@ impl OpenFileHandleSlot {
         if !local.writable {
             return Err(stale("peer file handle is not writable"));
         }
-        Ok(())
+        Ok(local.handle.file.peer_alignment())
     }
 
     fn attributes(&self) -> Result<FileAttributes> {
@@ -16783,6 +16796,41 @@ mod tests {
             .write("node-b", &access, &writer, 0, &payload.0)
             .unwrap();
         assert_eq!(written, payload.0.len());
+
+        // RPC decoding and exported slots do not preserve the caller's buffer address.
+        #[repr(align(4096))]
+        struct Shifted([u8; 4097]);
+        let input = Shifted([0xBB; 4097]);
+        let mut output = Shifted([0; 4097]);
+        assert_eq!(
+            executor
+                .write("node-b", &access, &writer, 0, &input.0[1..])
+                .unwrap(),
+            4096
+        );
+        assert_eq!(
+            executor
+                .read("node-b", &access, &writer, 0, &mut output.0[1..])
+                .unwrap(),
+            4096
+        );
+        assert_eq!(output.0[1..], input.0[1..]);
+        output.0.fill(0);
+        assert_eq!(
+            executor
+                .peer_read_positional("node-b", &access, &writer, 0, &mut output.0[1..])
+                .unwrap(),
+            4096
+        );
+        assert_eq!(output.0[1..], input.0[1..]);
+        assert_eq!(
+            crate::error::errno(
+                &executor
+                    .write("node-b", &access, &writer, 1, &input.0[1..])
+                    .unwrap_err()
+            ),
+            libc::EINVAL
+        );
 
         let mut observed = [0u8; 4096];
         executor

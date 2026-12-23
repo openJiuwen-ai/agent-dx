@@ -40,17 +40,6 @@ impl OwnerPeerClient {
         }
     }
 
-    // Explicit HIXL implements client-side direct I/O. The Home operates on
-    // buffered files: transfer slots and Commit snapshots need not satisfy
-    // disk alignment. Keep the original flags for local handle registration.
-    pub(super) fn home_open_flags(&self, flags: i32) -> i32 {
-        if self.data_mode == DataMode::Hixl {
-            flags & !libc::O_DIRECT
-        } else {
-            flags
-        }
-    }
-
     pub(super) fn before_body_open(
         &self,
         grant: &RootGrant,
