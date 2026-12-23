@@ -1,6 +1,16 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+/// E2B reserves all runtime prefixes, including ADX_TOKEN.
+pub fn has_runtime_env_prefix(key: &str) -> bool {
+    key.starts_with("ADX_") || key.starts_with("EXECD_") || key.starts_with("RRT_")
+}
+
+/// Native ADX applications may supply their own ADX_TOKEN.
+pub fn is_reserved_env_key(key: &str) -> bool {
+    key != "ADX_TOKEN" && has_runtime_env_prefix(key)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct S3Source {
     pub endpoint: String,

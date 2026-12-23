@@ -148,6 +148,7 @@ async fn channel(address: std::net::SocketAddr, name: &str) -> Channel {
 }
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

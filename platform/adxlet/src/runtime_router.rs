@@ -59,8 +59,19 @@ impl RuntimeRouter {
         classes.dedup();
         Ok(classes)
     }
+    pub async fn selective_egress_classes(&self) -> Vec<String> {
+        let Some(runtime) = &self.sandboxd else {
+            return vec![];
+        };
+        let mut classes = runtime.selective_egress_classes().await.unwrap_or_default();
+        classes.retain(|class| !Self::uses_jiuwenbox(class));
+        classes
+    }
+    fn uses_jiuwenbox(class: &str) -> bool {
+        matches!(class, "supervisor" | "conch")
+    }
     fn class(&self, class: &str) -> Result<&dyn RuntimeDriver> {
-        if matches!(class, "supervisor" | "conch") {
+        if Self::uses_jiuwenbox(class) {
             Ok(self
                 .jiuwenbox
                 .as_ref()
@@ -250,6 +261,9 @@ impl RuntimeDriver for RuntimeRouter {
             return Err(Error::Conflict);
         }
         Ok(inventory)
+    }
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        self.owner(id).await?.apply_network(id, spec).await
     }
     async fn set_network_policy(
         &self,

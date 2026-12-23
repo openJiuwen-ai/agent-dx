@@ -89,8 +89,10 @@ data: {{ $data | toJson }}
 {{- range $vol := $pod.volumes -}}
 {{- if hasKey $vol "configMap" }}{{ $_ := set $vol.configMap "name" $cm }}{{ $boot = $vol.name }}{{ end -}}
 {{- if hasKey $vol "secret" -}}
+{{- if not (hasKey $vol.secret "secretName") -}}
 {{- $key := index (dict "credentials" "runtime" "registry" "registry") $vol.name -}}
 {{- $_ := set $vol.secret "secretName" (index $v.secrets $key) -}}
+{{- end -}}
 {{- if and $network (eq $vol.name "credentials") -}}
 {{- $items := list -}}
 {{- range $item := $vol.secret.items }}{{ if has $item.key (list "redis-key" "admin-key" "execd-token") }}{{ $items = append $items $item }}{{ end }}{{ end -}}

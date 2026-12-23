@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#102c39" />
+    <title>ADX 管理台</title>
+    <link rel="stylesheet" href="console.css" />
+  </head>
+  <body>
+    <header>
+      <button id="menu" aria-label="展开导航" aria-controls="nav" aria-expanded="false">☰</button
+      ><strong>Agent DX</strong>
+      <div id="breadcrumbs" aria-label="当前位置"></div>
+      <button id="refresh" title="重新获取当前页面数据">刷新</button><span id="actor"></span
+      ><button id="logout">退出</button>
+    </header>
+    <div id="nav-overlay" hidden></div>
+    <nav id="nav" aria-label="主导航"></nav>
+    <main id="app" aria-live="polite" tabindex="-1"></main>
+    <script type="module" src="console.js"></script>
+  </body>
+</html>

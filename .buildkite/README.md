@@ -362,10 +362,9 @@ default) or `testpypi`; successful readback is written to
 `out/buildkite/sdk-publish/publish.json`. OBS upload remains independent and is
 still controlled by `ADX_OBS_UPLOAD`.
 
-The Environment SDK version is `0.1.0rc21`, declared in its
-`pyproject.toml`. Its wheel is
-`adx_environment-0.1.0rc21-py3-none-any.whl`. One repository release tag, such
-as `v0.1.0rc21`, can publish both Python packages when their respective upload
+The Environment SDK declares its version in `pyproject.toml`. For example,
+`0.1.0rc23` produces `adx_environment-0.1.0rc23-py3-none-any.whl`. One repository
+release tag can publish both Python packages when their respective upload
 flags are enabled. Each package keeps the version declared in its own
 `pyproject.toml`; a repository tag does not overwrite that version. Wheel
 filenames use normalized Python package versions, which omit the optional
@@ -692,7 +691,12 @@ are available through `ADX_REDIS_SERVER` / `ADX_REDIS_CLI` and
 Linux AMD64 build-image digest. Package jobs use the published Guiyang
 `yuanrong-dev/adx-build` image. The maintenance recipe bootstraps Rust, Protobuf,
 Python and the remaining tools from digest-pinned official Ubuntu 20.04 while
-preserving the focal GNU ABI. The recipe includes Clang/libclang, libibverbs
+preserving the focal GNU ABI. The recipe installs Node.js 22.24.0 and its bundled
+npm 10.9.9 for the adx-run Console frontend. It checks the Linux x64 or ARM64
+archive against its architecture-specific SHA256 and verifies both tool versions.
+For offline staging, place the corresponding `node-v22.24.0-linux-x64.tar.xz` or
+`node-v22.24.0-linux-arm64.tar.xz` in `build/images/source-cache/` before building.
+The recipe includes Clang/libclang, libibverbs
 development files and a SHA256-pinned Linux v6.6 zoned-block UAPI header for AFS
 all-feature compilation. The header is selected through
 `BINDGEN_EXTRA_CLANG_ARGS`; image verification checks its ABI before Rust builds.
@@ -702,7 +706,7 @@ their separately pinned image profiles. Regular package jobs run through
 `.buildkite/run-build-container.sh` and never install build dependencies at job
 time. Set `ADX_BUILD_IMAGE_SYNC_ONLY=1` on the base pipeline to dispatch the
 maintenance job that builds the Ubuntu 20.04 recipe, pushes the immutable image,
-verifies it by digest and records `out/buildkite/build-image/result.json`. A
+verifies it by digest and records `out/buildkite/build-image/result.json`. The maintenance job checks the `org.openjiuwen.adx.dockerfile-sha256` image label against the local Dockerfile before pushing and after pulling back by digest. It writes the verified digest and recipe hash together only after both checks pass. A
 mutable `buildcache` tag may seed BuildKit cache only; product jobs always use
 the recorded digest. Set
 `ADX_BUILD_IMAGE_CONFIG=build/images/build-environment-arm64.json` for ARM image

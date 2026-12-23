@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+#[path = "pause_resume/egress.rs"]
+mod egress;
 #[path = "pause_resume/publication_budget.rs"]
 mod publication_budget;
 #[path = "pause_resume/upgrade_idle.rs"]
@@ -588,6 +590,7 @@ fn fixture() -> (
         run_policy: None,
         compatibility: None,
         runtime_profile: None,
+        access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         id: "environment".into(),

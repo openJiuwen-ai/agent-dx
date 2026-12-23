@@ -70,7 +70,20 @@ impl Fixture {
             let binary = package.join("bin").join(name);
             fs::write(
                 &binary,
-                "#!/bin/sh\ntrap 'kill \"$sleeper\" 2>/dev/null; wait \"$sleeper\" 2>/dev/null; printf drain > \"$0.stopped\"; exit 0' TERM\ntrap 'kill \"$sleeper\" 2>/dev/null; wait \"$sleeper\" 2>/dev/null; printf preserve > \"$0.stopped\"; exit 0' USR1\nsleep 100 &\nsleeper=$!\nprintf ready > \"$0.ready\"\nwait\n",
+                // Block both signals before publishing readiness. A signal arriving
+                // before sigwait stays pending; shutdown never waits on a helper process.
+                r#"#!/usr/bin/env python3
+import signal
+import sys
+from pathlib import Path
+
+signals = {signal.SIGTERM, signal.SIGUSR1}
+signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+binary = Path(sys.argv[0])
+binary.with_suffix(".ready").touch()
+received = signal.sigwait(signals)
+binary.with_suffix(".stopped").write_text("preserve" if received == signal.SIGUSR1 else "drain")
+"#,
             )
             .unwrap();
             fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -213,7 +226,7 @@ impl Fixture {
             }
         })
         .await
-        .expect("supervisor must stop within its process deadlines");
+        .unwrap_or_else(|_| panic!("supervisor missed shutdown deadline: {}", self.logs()));
         assert!(!self.state.join("supervisor.sock").exists());
         assert!(!self.config_directory().exists());
     }

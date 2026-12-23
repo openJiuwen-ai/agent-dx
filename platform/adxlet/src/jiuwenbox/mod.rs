@@ -985,10 +985,10 @@ fn managed_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 fn fingerprint(spec: &EnvironmentSpec) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(spec).map_err(unavailable)?)
-    ))
+    let raw = serde_json::to_string(spec).map_err(unavailable)?;
+    let redacted =
+        adx_core::secret_storage::redact_access_headers_json(&raw).map_err(unavailable)?;
+    Ok(format!("{:x}", Sha256::digest(redacted.as_bytes())))
 }
 
 fn sandbox_id(id: &str) -> String {

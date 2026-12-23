@@ -106,6 +106,10 @@ message TrafficRule {
   // Priority orders schema v2 rules. Higher values win and DENY wins a tie.
   // Zero selects the default user priority of 100.
   uint32 priority = 7;
+  // Optional on schema v2 outbound TCP ALLOW rules. Omission means DIRECT.
+  // Before requesting PROXY, require selective_egress_v1 on the target runtime
+  // via ListAvailableRuntimes. Older daemons may ignore this field.
+  optional TrafficDelivery delivery = 8;
 }
 
 // TrafficPolicy controls IPv4 packets crossing a sandbox's host endpoint.
@@ -137,7 +141,7 @@ message NetworkPolicy {
   DNSPolicy dns         = 2;
   // SchemaVersion is omitted for the legacy exact-address schema. Version 2
   // enables CIDRs, domain peers, port ranges, priorities, and independent
-  // ingress and egress defaults.
+  // ingress and egress defaults, and optional per-rule delivery.
   uint32 schema_version = 3;
 }
 
@@ -194,6 +198,9 @@ message Mount {
   string target = 2;
   // Options contains zero or more fstab-style mount options.
   repeated string options = 3;
+  // Only for HostPath binds. The worker decides whether missing parents may be created.
+  bool create_if_missing = 4;
+  HostPathCreateOptions create_options = 5;
   oneof source {
     // HostPath is a host path for bind mounts or a volume name.
     string host_path = 10;
@@ -336,6 +343,19 @@ message WaitRequest {
   string id = 1;
 }
 
+// SandboxExitReason describes the evidence recorded for one sandbox attempt.
+enum SandboxExitReason {
+  // No exit reason was recorded, including by older servers.
+  SANDBOX_EXIT_REASON_UNSPECIFIED = 0;
+  // The runtime reported an exit and sandboxd observed no host cgroup OOM.
+  SANDBOX_EXIT_REASON_EXITED = 1;
+  // Sandboxd observed a kernel OOM event in the sandbox's cgroup lease.
+  SANDBOX_EXIT_REASON_OOM_KILLED = 2;
+  // The backend stopped before it could report the workload process status.
+  // The numeric code is the runtime status or a backend fallback.
+  SANDBOX_EXIT_REASON_RUNTIME_STOPPED = 3;
+}
+
 // WaitResponse is returned after waiting for a sandbox.
 message WaitResponse {
   // Status is reserved and is 0 for a successful Wait response in v0.1.0.
@@ -344,6 +364,8 @@ message WaitResponse {
   int32 exit_code = 2;
   // Message contains details about the sandbox state.
   string message = 3;
+  // ExitReason is independent of the numeric exit code.
+  SandboxExitReason exit_reason = 4;
 }
 
 // ListSandboxesRequest describes a sandbox list request.
@@ -402,6 +424,8 @@ message SandboxStatus {
   // ProcessUser reports the user configured in the persisted OCI bundle.
   // It does not observe live or restored snapshot credentials.
   ProcessUser process_user = 16;
+  // ExitReason is unspecified until sandboxd has recorded exit evidence.
+  SandboxExitReason exit_reason = 17;
 }
 
 // KeyValue represents a string key-value pair.
@@ -506,6 +530,10 @@ message RuntimeInfo {
   string checkpoint_handoff_path = 3;
   // RestoreEnvPath exposes the target OCI process environment after restore.
   string restore_env_path = 4;
+  // True when runsc can admit PROXY delivery on this node.
+  bool selective_egress_v1 = 6;
+  // The server handles HostPath directory creation on Start, including restore.
+  bool supports_host_path_creation = 7;
 }
 
 // ListAvailableRuntimesResponse contains the available runtime class snapshot.
@@ -522,4 +550,17 @@ message ListAvailableRuntimesResponse {
 message ProcessUser {
   uint32 uid = 1;
   uint32 gid = 2;
+}
+
+enum TrafficDelivery {
+  DIRECT = 0; // No proxy requirement; another matching rule can still require it.
+  PROXY = 1;
+}
+
+// HostPathCreateOptions specifies the initial attributes of a new HostPath directory.
+message HostPathCreateOptions {
+  // Applied only to a newly created leaf. Mode contains Unix permission bits (0000..0777).
+  uint32 uid = 1;
+  uint32 gid = 2;
+  uint32 mode = 3;
 }

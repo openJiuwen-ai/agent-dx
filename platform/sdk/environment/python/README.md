@@ -584,6 +584,58 @@ own cluster ratios. The SDK sends the supplied fields unchanged; it does not
 apply the cluster ratios. Snapshot restores retain their captured resources.
 See the [create contract](../../../api/http/environment-create.md).
 
+## Inline egress access
+
+`Access` and `Rule` configure static egress rules for one Environment at creation
+time. Omit `access` to keep the existing ACL. Empty Access is invalid. Only
+the selected HTTP endpoints are constrained; the network must already permit
+them. Use non-secret headers and a runtime advertising selective delivery with sandboxd DNS. For example, pass `runtime="runc"` on a node reporting `ADX_INLINE_ACCESS=v1:runc,runsc`. The server checks the selected runtime separately from the SDK protocol check. Resolve the domain
+inside the sandbox before connecting and refresh it when its TTL expires.
+Without a live learned IPv4 address, new connections follow the network ACL
+alone, which can mean direct delivery under default ALLOW. No node alias is
+required:
+
+```python
+from adx_environment import Access, Environment, Rule
+
+access = Access(rules=[
+    Rule.http(
+        "reports.example.test",
+        method="POST",
+        path_exact="/v1/reports",
+        set_request_headers={"X-Report-Source": "build-agent"},
+    ),
+])
+environment = Environment(image="example/builder:latest", runtime="runsc", access=access)
+clone = Environment.create(snapshot_id, name="worker-2", access=access)
+```
+
+`Rule.http(host, *, port=80, method=None, path_exact=None, set_request_headers=None)`
+stores the rule as `{scheme: "http", host, port}` plus the supplied optional fields;
+`host` must be an exact domain and `path_exact` must start with `/`, exclude
+query strings and stay within 1024 printable bytes. `method` must be an uppercase
+HTTP method. Header names are case-insensitively unique, control headers are
+rejected, and values must be non-empty printable ASCII without newlines.
+Rules that can match the same request must set identical headers. `Rule` and
+`Access` omit header values from `repr` and from validation errors.
+
+Both `Environment(...)` and `Environment.create(snapshot_id, ...)` use the same
+serialization and capability check. When `access` is not `None`, the SDK first
+queries `/api/environment/v1/capabilities`; if the server lacks
+`inline-access-v1` (or returns 404/405/501), create fails before sending with
+`EnvironmentError(code="UNSUPPORTED", retry="never", outcome="not_started")`.
+Configuring access requires an administrator API key; the server returns
+`PERMISSION_DENIED` otherwise. Omitting `access` never sends the field.
+
+Rules and header values persist for the Environment lifetime, survive pause and
+resume, and are applied again before the runtime becomes ready. Creating from a
+snapshot does not inherit the source Environment's access rules or header values;
+pass `access=` explicitly to configure the new Environment. The create result
+reports only the applied state (`revision`, `appliedRevision`, `state`); header
+values are never returned, logged or placed in errors. See
+[Inline access](../../../../gateway/apiserver/docs/environment-lifecycle-api.md#inline-access)
+and [Egress data plane hosting](../../../../docs/testing/relay-process-modes.md#内联访问规则与请求头).
+
 ## Rootfs and mounts
 
 `rootfs=S3Config(...)` starts from an S3-compatible EROFS root filesystem.
@@ -596,7 +648,9 @@ or the caller must select a node where it is available.
 `Mount` supports image-backed read-only bind mounts, S3-backed bind or EROFS
 mounts, and Local bind mounts through `host_path`. Local mounts accept `options`
 (`ro` by default, or `rw`, plus `nosuid`/`nodev`/`noexec`) and `create_if_missing`
-for leaf-directory creation. Optional `create_options=CreateOptions(uid=10001, gid=10001, mode="0700")` requires `create_if_missing=True` and sets ownership/permissions only for newly created directories; existing directories remain unchanged. IDs must be integers from 0 to 4294967294; mode is a four-digit octal string from `0000` to `0777`. Import `CreateOptions` from `adx_environment`. The shared filesystem must already be mounted in
+for directory creation. Missing parents can be created only below a
+[verified worker mount](../../../../docs/deployment/standalone.md#hostpath).
+On other paths and legacy workers the parent must already exist. Optional `create_options=CreateOptions(uid=10001, gid=10001, mode="0700")` requires `create_if_missing=True` and sets ownership/permissions only for a new leaf directory; existing directories remain unchanged. IDs must be integers from 0 to 4294967294; mode is a four-digit octal string from `0000` to `0777`. Import `CreateOptions` from `adx_environment`. The shared filesystem must already be mounted in
 the worker runtime namespace. For example, an SFS/MooseFS user workspace uses
 `Mount(target="/home/jiuwen", host_path="/home/agentos/users/user-1",
 options=("rw",), create_if_missing=True)`. Credentials are sent to the control plane and sandboxd; callers should
@@ -630,6 +684,14 @@ published ports with the highest rule priority so a user default-deny policy
 cannot cut the control route. User priorities must be in `1..UINT32_MAX-1`.
 Enforcement is provided by sandboxd's network policy implementation.
 
+After each acknowledged update, the owning SDK reconnects the reverse tunnel
+asynchronously. Policy-triggered reconnects allow 5 ms for back-to-back
+updates and wait at most 100 ms in total for overlapping policy calls.
+Ordinary disconnects retain their usual retry schedule. A further acknowledged
+update during a WebSocket handshake retires that attempt and starts a new
+one for the same session. Policy acknowledgement does not guarantee that
+the replacement tunnel is already connected.
+
 To configure concurrent reverse-tunnel requests, pass `tunnel_max_inflight=32`
 with `upstream=` when creating an Environment. The default is 32; the supported
 range is 1–64. The server must advertise `tunnel-concurrency-v1` and confirm the
@@ -662,9 +724,11 @@ invalid values. Managed Environments use the persisted creation option.
 The two peers negotiate their smaller limit. This per-environment bound does
 not establish the total capacity of a shared SDK host or upstream LLM service.
 
-Tunnel recovery and upstream HTTP pooling run in the Python SDK. Deploy the
-updated SDK on the host that owns `TunnelClient` to receive these fixes; updating
-Execd alone does not repair an older client's recovery behavior. Existing
+Upgrade the SDK host and Execd together. The first application frame must be a
+V1 or V2 Hello. Execd closes the connection after 10 seconds without Hello.
+V2 clients report retained HTTP request IDs in `active_http_ids` so Execd can
+cancel abandoned requests before forwarding new ones. If response headers
+were lost after an upload, the SDK resends them without repeating the upload. Existing
 Environment calls can omit the new option. Explicit concurrency configuration
 requires a supporting server, and values above 64 are rejected.
 
@@ -918,10 +982,14 @@ errors remain immediate failures. This policy applies to regular-file copies and
 Ordinary uploads do not acquire these gateway-status retries. Resumable uploads
 retain their existing upload-ID and progress-query recovery.
 
-For a direct ordinary-file copy, `ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` defaults
-to 30 seconds of HTTP read inactivity. `ADX_DIRECT_DOWNLOAD_TIMEOUT` defaults
-to 300 seconds for the file transfer after the initial metadata lookup. A negative
-total disables the shared deadline while retaining the read-inactivity timeout.
+For a direct regular-file `copy_to_local()`, the transfer budget starts after
+metadata lookup. By default it is the file size divided by
+`ADX_DIRECT_DOWNLOAD_MIN_BYTES_PER_SEC` (65536 bytes/s), bounded to 300–3600
+seconds. A 50 MiB file gets 800 seconds. Unknown sizes use 300 seconds.
+An explicit `ADX_DIRECT_DOWNLOAD_TIMEOUT` overrides this calculation. A negative
+total disables the deadline. The independent read-inactivity timeout
+`ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` still defaults to 30 seconds.
+`stream_file()` keeps its own default total of 300 seconds.
 The SDK caps each request's phase timeouts and deferral retries using the remaining
 budget, and checks the deadline before and after reading each body chunk and before
 publishing the destination. A synchronous read already in progress returns
@@ -1002,8 +1070,8 @@ Background commands run without an execution deadline by default. Pass
 
 Command output is bounded. The API Server supplies defaults of 4 MiB per stdout/stderr
 stream. Operators can configure `ADX_EXECD_COMMAND_STDOUT_LIMIT_BYTES` and
-`ADX_EXECD_COMMAND_STDERR_LIMIT_BYTES` on the API Server; these override request
-Environment variables. `CommandResult.truncated`, `stdout_truncated`, and
+`ADX_EXECD_COMMAND_STDERR_LIMIT_BYTES` on the API Server. Environment creation rejects
+`EXECD_*`, `RRT_*` and `ADX_*` variables except `ADX_TOKEN`. `CommandResult.truncated`, `stdout_truncated`, and
 `stderr_truncated` indicate retained prefixes. To retrieve larger output reliably,
 redirect it to a file and download that file. Increasing the stream limits retains
 the independent command-registry memory budget.

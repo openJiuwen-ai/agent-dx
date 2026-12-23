@@ -1,10 +1,12 @@
 //! Shared fixtures for the alias and session store contracts.
-use adx_agent_core::{activator::AliasSnapshot, TemplateDraft};
+mod common;
+pub use common::{read_pool, shared_draft};
+
+use adx_agent_core::activator::AliasSnapshot;
 use adx_agent_store::{
-    AgentState, Error, Index, Key, PoolIntent, Record, RedisRepository, Repository, Result,
-    ServiceMember, Transaction,
+    AgentState, Error, Index, Key, Record, RedisRepository, Repository, Result, ServiceMember,
+    Transaction,
 };
-use serde_json::json;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -26,13 +28,6 @@ pub async fn redis_clients() -> (Arc<RedisRepository>, Arc<RedisRepository>) {
     (connect().await, connect().await)
 }
 
-pub async fn read_pool(state: &AgentState, alias: &str) -> PoolIntent {
-    state
-        .service_pool("tenant", "chat", alias)
-        .await
-        .unwrap()
-        .unwrap()
-}
 pub async fn allocate(
     state: &AgentState,
     alias: &AliasSnapshot,
@@ -71,16 +66,4 @@ impl Repository for LoseCommitReply {
     ) -> Result<Vec<(String, Record)>> {
         self.inner.page(index, after, limit).await
     }
-}
-
-pub fn shared_draft(wait_ms: u32) -> TemplateDraft {
-    let mut draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true,"service":[{"protocol":"http","port":8080},{"protocol":"ws","port":8081}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
-    draft.admission_wait_timeout_ms = std::num::NonZeroU32::new(wait_ms);
-    draft
 }

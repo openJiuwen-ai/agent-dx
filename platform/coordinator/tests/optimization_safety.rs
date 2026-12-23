@@ -10,6 +10,7 @@ use std::{
 };
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

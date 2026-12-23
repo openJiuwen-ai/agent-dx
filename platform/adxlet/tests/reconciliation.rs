@@ -284,6 +284,7 @@ fn record(id: &str, state: EnvironmentState) -> EnvironmentRecord {
             run_policy: None,
             compatibility: None,
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),

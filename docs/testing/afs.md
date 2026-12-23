@@ -1390,6 +1390,8 @@ cargo test --locked -p afs --lib node::data_plane
 cargo test --locked -p afs --test config_contract --test node_health_contract
 ```
 
+强制 HIXL 的 Create 回环测试通过 `OwnerFiles.Create` 创建 `.git/index.lock`，验证只写和读写句柄使用 HIXL 正文传输、普通 gRPC 正文读写计数为零，并检查写能力缺失或 `O_DIRECT` 时 Home 未执行创建。FUSE 的 `unsupported_transfer_on_create_and_open_does_not_trigger_kernel_fallback` 测试检查 `Create` 和 `Open` 对不支持的传输返回 `EOPNOTSUPP`。在真实挂载上，还应检查 `O_CREAT | O_EXCL | O_RDWR | O_DIRECT` 失败后 Home 上没有残留文件，且后续普通排他创建仍可成功。
+
 组件测试也覆盖重启后同号会话拒绝旧 Close、默认按需读在同一 fd 上看到远端覆盖和追加，以及写等待者超时后迟到的设备完成不能触发 Commit。RoCE、HCCS、多 lane 和 FUSE 真挂载各需独立 Linux 运行证据。组件测试验证软件契约。HIXL 回归还覆盖释放 RPC 短暂失败后的重试、禁用快照读时的 Auto OPEN、批量目录路径失效、Commit 响应超时后回收回执，以及关闭文件时有界地清理写槽。
 
 无 CANN 的 Linux 环境可以用 `cargo test --locked -p afs-transport --features hixl` 检查模块加载错误和软件路径。
@@ -1398,6 +1400,7 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 构建模块并运行 native bridge 和停机夹具，无需设备。
 `hixl_native_bridge` 覆盖五种模式的[启动检查](../deployment/afs.md#hixl-启动探测与诊断)：CANN Runtime 或 HIXL 版本已知低于 9.2.0 时拒绝初始化，版本信息缺失或无法解析时仅告警。能力查询返回 0 不单独触发回退。`node_health_contract` 检查各 lane 的能力快照和回退信息。
 
+用原生桥夹具分别核对共享开启和关闭时的槽分配与注册：RoCE 和 HCCS 中转的所有接收槽和导出槽均使用普通页，不向 HIXL 注册，且仅允许同步传输。RoCE 和 UB CTP 直传的共享接收槽使用普通页，其余槽使用 ACL Host，均须注册。检查普通页的实际虚拟地址按 2 MiB 对齐。原生 ABI 仍校验传入的槽长度；小槽用于独立测试，不是 AFS 配置选项。夹具不验证设备侧映射或传输带宽。
 对普通 Host 的接收槽和导出槽核对这些契约：PCI 节点可用时优先使用 PCI；PCI 节点不可用时，`sched_getaffinity` 读取的是实际分配槽的 owner 线程，且只有非空掩码中的每个允许 CPU 都能确认属于同一个 NUMA 节点时才采用 CPU 回退；没有可信节点、已有非默认策略或无法设置优先策略时沿用原策略。还应核对临时策略在分配及首次触页后恢复，包括分配失败的路径。
 
 普通 Host 单卡真机验收时，用 `npu-smi info` 核对所选 NPU 的 PCI 地址，并用对应的 `numa_node` 核对 `AFS_HIXL_NUMA` 的 `source=pci`。核对 `source=worker_cpu` 时，确认 PCI 节点不可用，并检查实际分配槽的 owner 线程（`/proc/<pid>/task/<tid>/status` 的 `Cpus_allowed_list`）允许的全部 CPU 是否同属日志所示节点；无可信节点时预期 `source=unknown node=-1`。另核对 `policy=preferred|inherited`。普通 Host 无需修改 TOML，也不会自动绑核。

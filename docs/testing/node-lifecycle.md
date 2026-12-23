@@ -156,6 +156,10 @@ CPU 或内存为零的新鲜样本仍可保持这两个标志为真，但不满�
 持续失败期间心跳和已接纳的执行继续，容量、设备与能力快照保持各自的更新规则。
 维护、压力、升级与停机等准入条件独立生效。
 
+配置 Egress 时，adxlet 周期读取 Relay 监听实例及 sandboxd 各 runtime 的选择性引流能力。
+监听就绪且策略重放成功后，按实际可用的 runtime 上报，例如 `ADX_INLINE_ACCESS=v1:runc,runsc`。旧节点的 `v1` 仅代表 runsc。单独的 Egress 故障只影响
+Access 的新调度，不修改节点的通用准入条件。
+
 `pressure` 为可选配置，`memory_enabled` 和 `disk_enabled` 分别控制内存和磁盘，默认均为 `true`。
 内存 pressure 只读取当前 Linux 节点的 `/proc/meminfo`，使用
 `(MemTotal - MemAvailable) * 100 / MemTotal` 的整数百分比；普通容器与 Pod 部署中
@@ -236,6 +240,8 @@ cargo test --locked -p adxlet --test memory_pressure_procfs -j 2 -- --ignored --
 `build/e2e/firecracker/sdk_node_lifecycle.py` 在显式指定的 Linux 测试部署中通过公共 SDK 验证后端异常退出重启、Coordinator 失联空闲删除、SQLite 日志、节点进程重启等待、恢复补写和资源源断开。脚本中的 Redis／backend 查询是验收证据，生命周期正常操作仍使用公共 API。
 
 后端首次启动使用独立的 `runtime_ready_timeout_seconds`（默认 120 秒）作为单轮就绪探测窗口。连接失败或一轮探测超时后，adxlet 按 `report_interval_seconds` 继续等待外部 sandboxd；等待期间不注册节点、不启动 RPC 服务，也不开放实例准入。配置错误仍立即退出。日常 `rpc_timeout_seconds` 只控制单次 RPC，避免后端资源初始化时间挤占日常故障降级预算。
+
+配置了 `egress` 节的节点另有一项注册前置条件：adxlet 向 Coordinator 注册之前，经 `egress_control` 契约确认数据面的节点级引流已写入（`GetDiversionState`），等待上限为 `runtime_ready_timeout_seconds`，超时则本次启动失败、不注册节点。见 [Egress 数据面的托管](relay-process-modes.md#egress-数据面的托管)。
 
 ## 本地验收（2026-09-16）
 

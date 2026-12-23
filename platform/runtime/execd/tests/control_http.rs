@@ -61,6 +61,7 @@ fn record(generation: u64) -> EnvironmentRecord {
             run_policy: None,
             compatibility: None,
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),
@@ -247,7 +248,11 @@ async fn real_http_client_prepares_retries_aborts_and_refreshes_restored_identit
     let restored_cwd = runtime.temp.path().join("restored/workspace");
     assert!(!restored_cwd.exists());
     runtime.handoff(
-        &format!("ADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-2\nADX_OWNERSHIP_GENERATION=2\nEXECD_HTTP_TOKEN=after\nADX_ENVIRONMENT_CWD={}\n", restored_cwd.display()),
+        &format!(
+            "ADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-2\nADX_OWNERSHIP_GENERATION=2\n\
+             EXECD_HTTP_TOKEN=after\nRRT_SAMPLE=internal\nADX_TOKEN=app\nADX_ENVIRONMENT_CWD={}\n",
+            restored_cwd.display()
+        ),
         "restore",
     );
     let restored_client = runtime.client("after");
@@ -286,6 +291,14 @@ async fn real_http_client_prepares_retries_aborts_and_refreshes_restored_identit
         .raw("/invoke", "after", r#"{"action":"ping"}"#)
         .await
         .starts_with("HTTP/1.1 200"));
+    let output = runtime
+        .raw(
+            "/invoke",
+            "after",
+            r#"{"action":"process.exec","args":{"cmd":"echo $ADX_TOKEN/${EXECD_HTTP_TOKEN+set}/${RRT_SAMPLE+set}"}}"#,
+        )
+        .await;
+    assert!(output.contains(r#""stdout":"app//\n""#), "{output}");
 }
 
 #[tokio::test]

@@ -32,8 +32,10 @@ env/
 .DS_Store
 
 # Monorepo build products
+/recipes/adx-run/console/frontend/node_modules/
 /target/
 /recipes/adx-run/target/
+/recipes/adx-run/out/
 /out/
 /.adx-cache/
 .venv/

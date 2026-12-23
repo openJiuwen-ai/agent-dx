@@ -73,7 +73,7 @@ WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求
 
 准入等待预算依次使用别名配置、实际模板版本的 `admission_wait_timeout_ms` 或默认 2000 ms，并受总期限约束。已绑定成员暂不可用时，请求进入同一队列，受相同的等待预算和队列上限约束。等待原成员恢复期间保留亲和，不计入新会话扩容需求。成员恢复或旧映射安全解除后，仍沿用首次入队的截止时间和排队顺序。没有就绪成员时，新会话可以排队等待冷启动。默认每个会话最多等待 32 个请求，每池最多 1000 个。队列已满返回 429 和 `admission_queue_full`。容量超时且确认未准入时返回 429、`RESOURCE_EXHAUSTED`、`admission_wait_timeout` 和 `outcome=not_started`。请求总期限或路由查证超时返回 503。关闭中的会话和重复请求 ID 返回 409。已排队请求在截止前重试时，如果原等待记录已被撤销或清理，也返回 409，避免旧请求进入新映射。
 
-网关向 Harness 透传 `X-Request-Id`，未给出时生成 UUID。准入后仅向已绑定的运行代次发送请求。转发结果未知时通过原请求 ID 核对业务结果，不自动重放。
+网关向 Harness 透传 `X-Request-Id`，未给出时生成 UUID。准入后仅向已绑定的运行代次发送请求。转发结果未知时通过原请求 ID 查询收据并核对业务结果，不自动重放。
 
 客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。有效 TTL 为正且 Session 没有其他在途或排队请求时，开始空闲计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
@@ -117,6 +117,8 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 
 受管接口使用 `/api/agent/v2/templates/{name}/versions/{version}/bindings/{binding_id}`，GET/DELETE 对应查询和删除；AgentBinding 由访问流量触发创建。`POST .../{id}/resolve` 接受 `{protocol, port?, bypasscache?}`；`bypasscache` 为布尔值，默认 false。true 强制当前 Activator 读取 Redis AgentBinding 并查询 Environment，跳过 AgentBinding 成功绑定，不绕过不可变模板缓存、租户/service 校验或 generation 隔离。平台刷新失败、不就绪或请求被取消后，本次绑定不作为成功缓存保留；较早的在途响应不能覆盖更新的刷新结果。启用别名收敛时，各 Activator 订阅 Binding 更新并失效已有缓存；传播是异步的，目标失效仍通过 Gateway 发送前 bypass 重试修正。未启用监听时保留请求触发刷新语义。HTTP/SSH 重试固定原 generation；WS 仅在尚未发送后端握手或业务字节时允许一次删除/换代刷新，复用原始 deadline 和初始化参数。
 
+版本和别名下的 Binding DELETE 均可携带 `?expected_generation=<generation>`。传入该条件时，Activator 在每次标记删除的条件写入前校验 generation。代次已变化时返回 409，保留新的 Binding。空值、重复或其他参数返回 400。省略时按当前绑定执行删除。
+
 例如强制刷新 HTTP 目标：
 
 ```json
@@ -127,15 +129,42 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 
 `GET /api/agent/v2/templates/{name}/versions/{version}/bindings` 返回 `bindings` 和 `next_page_token`。可传 `page_size`（默认 50，范围 1–100）和 `page_token`；token 绑定认证租户、模板与版本。列表仅返回产品元数据，包含删除中的记录，不查询平台健康状态；并发创建/删除期间不保证分页快照。模板不存在时返回 404。
 
+### 只读目录查询
+
+目录由 Activator 读取现有 Agent 元数据，Console 仅通过 Gateway HTTP API 访问，不直连 Redis。Gateway 与 Activator 必须同时具备目录接口；旧部署的 404 不代表空目录。
+
+| GET 路径（前缀 `/api/agent/v2`） | 筛选条件 | 返回列表字段 |
+| --- | --- | --- |
+| `/templates` | `name`：名称前缀 | `templates` |
+| `/templates/{name}/versions` | `version`：精确数字版本 | `versions` |
+| `/templates/{name}/aliases` | `name`：别名前缀 | `aliases` |
+| `/bindings` | `template`、`ref_kind=versions\|aliases`、`ref`、`binding_id`、`actual_version` | `bindings` |
+
+各接口支持 `page_size`（默认 50，范围 1–100）及 `page_token`，通过 `next_page_token` 获取下一页。游标限定查询范围及筛选，后续页可调整每页条数。空的 `name` 或 `version` 视为未指定该筛选条件。重复或未知参数返回 400。`ref` 需要与 `ref_kind` 配对；`actual_version` 匹配 Binding 当前或 secondary 的实际版本。租户由 `X-ADX-AUTH` 确定，不能用查询参数覆盖。
+
+模板摘要的 `configuration_summary` 提供最新版本的 `cpu_millis`、`memory_mib` 和 `service_count`。目录响应包含 `total`，但指定模板和完整引用的 Binding 索引分页只在首屏已返回全部结果时提供总数。调用方应根据 `next_page_token` 判断是否还有下一页。
+
+同时给出 `template`、`ref_kind` 和 `ref` 时，附带 `binding_id` 可直接读取单条记录，不能同时传入 `page_token`。未指定 ID 和 `actual_version` 时按已有分片索引分页。其余 Binding 查询按最具体的可用前缀枚举记录。跨引用查询完整 `binding_id` 时同时匹配键后缀，同一 ID 可对应多个模板或引用。
+
+范围枚举最多匹配 100,000 个不同键，去重后的键名总长最多 32 MiB。超限返回 400，需缩小查询范围。携带游标翻页时，同一 Activator 可能复用最近 10 秒内同一范围的键名，本页记录仍会重新读取。去掉游标可从首页重新枚举。
+
+目录查询不创建 Environment，不触发激活或恢复。读取失败明确返回错误，不返回部分结果。并发写入期间不承诺跨页快照；运行状态仍通过 Platform 查询。
+
 Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。HTTP CLI 支持方法、Header、文件/stdin 请求体、逐块响应和 stdout AgentBinding 通知；SSH CLI 使用系统 OpenSSH。
 
 ### 共享池管理
 
-共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池状态查询与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询该租户的池状态。
+共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池状态、成员分页和会话查询与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询该租户的池与会话。
 
 | 操作 | 路径和参数 |
 | --- | --- |
 | 查看池状态 | `GET /`，返回 `pool.scale_revision`、目标数量、已占用服务名额 `committed_slots`、可服务实例数 `serving_members`、待清理数 `cleanup_pending`、状态计数、准入压力和 Ready 缺口 |
+| 分页看成员 | `GET /members?page_size=50`，`page_size` 默认 50、范围 1–100；继续使用返回的 `next_page_token` |
+| 查看会话和收据 | `GET /sessions/{sessionId}` 或 `GET /sessions/{sessionId}/requests/{requestId}` |
+
+成员列表的 `page_token` 是不透明游标，绑定认证租户、模板和别名，不能跨池复用。仅 `/members` 接受查询参数；非法 `page_size`、非法或跨作用域 `page_token`，以及其他池管理查询携带查询参数均返回 400。并发成员变化期间不保证分页快照一致。不存在的池、Session 或请求收据返回 404；Session 解绑后查询会话返回 404，已结算的请求收据在保留期内仍可通过收据路径独立查询。
+
+请求收据查询返回当前 `phase`、`forwarding_unix_ms` 和 `updated_unix_ms` 等字段。`forwarding_unix_ms` 是请求首次从 `reserved` 进入 `forwarding` 时的 Store 时间，之后续租和结算均保留该值；没有进入转发的请求可能因无可用路由直接结算，此时 `phase` 为 `completed` 且 `forwarding_unix_ms` 为 `null`。`completed` 仅表示收据已结算，`forwarding_unix_ms` 非空只说明入口曾进入转发阶段，不证明 Harness 已接收或执行业务请求。
 
 切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。权重归零或已移除版本的目标数为零。池满时仍保留新版本的预留目标，旧成员隔离并排空后释放服务名额。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。
 

@@ -208,6 +208,29 @@ impl AuthRpc {
         Ok(())
     }
 }
+
+/// Adjudication gate for administrator-only control services: the RPC must
+/// arrive with the API Server's transport identity and a caller context whose
+/// tenant administrator claim is revalidated here, never trusted from the
+/// entry layer. Shared with the administrator-only control services.
+#[allow(clippy::result_large_err)] // Tonic RPC authentication preserves Status.
+pub(crate) fn require_admin<T>(
+    peers: &Peers,
+    request: &Request<T>,
+    caller: Option<&pb::CallerContext>,
+) -> std::result::Result<(), Status> {
+    if !peers
+        .authenticate(request)?
+        .satisfies(&Principal::ApiServer)
+    {
+        return Err(Status::permission_denied("Frontend identity required"));
+    }
+    if !caller.is_some_and(|c| c.administrator && !c.tenant_id.trim().is_empty()) {
+        return Err(Status::permission_denied("administrator required"));
+    }
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl pb::credential_service_server::CredentialService for AuthRpc {
     async fn create_tenant_key(
@@ -260,7 +283,7 @@ impl pb::credential_service_server::CredentialService for AuthRpc {
         &self,
         request: Request<pb::ListTenantKeysRequest>,
     ) -> std::result::Result<Response<pb::ListTenantKeysResponse>, Status> {
-        self.admin(&request, request.get_ref().caller.as_ref())?;
+        require_admin(&self.peers, &request, request.get_ref().caller.as_ref())?;
         let r = request.into_inner();
         if r.page_size > 1000
             || (!r.page_token.is_empty()

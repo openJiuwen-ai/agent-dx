@@ -6,7 +6,7 @@ use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
 use adx_core::{EnvironmentSpec, Error, Result, UnsupportedCapability};
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -385,6 +385,21 @@ impl Sandboxd {
         .await
         .map_err(|_| unavailable("backend readiness timed out"))?
     }
+    pub(crate) async fn selective_egress_classes(&self) -> Result<Vec<String>> {
+        let response = self
+            .client
+            .clone()
+            .list_available_runtimes(self.request(proto::ListAvailableRuntimesRequest {}))
+            .await
+            .map_err(unavailable)?
+            .into_inner();
+        Ok(response
+            .runtimes
+            .into_iter()
+            .filter(|info| info.selective_egress_v1)
+            .map(|info| info.runtime_class)
+            .collect())
+    }
     async fn capabilities(&self, runtime: &str) -> Result<Option<proto::RuntimeInfo>> {
         match self
             .client
@@ -392,12 +407,23 @@ impl Sandboxd {
             .list_available_runtimes(self.request(proto::ListAvailableRuntimesRequest {}))
             .await
         {
-            Ok(r) => Ok(r
-                .into_inner()
-                .runtimes
-                .into_iter()
-                .find(|r| r.runtime_class == runtime)),
-            Err(e) if e.code() == Code::Unimplemented => Ok(None),
+            Ok(r) => {
+                let snapshot = r.into_inner();
+                // Older servers can list classes without capability records.
+                // A missing class is different from an advertised legacy runtime.
+                Ok(snapshot
+                    .runtimes
+                    .into_iter()
+                    .find(|r| r.runtime_class == runtime)
+                    .or_else(|| {
+                        snapshot
+                            .runtime_classes
+                            .iter()
+                            .any(|name| name == runtime)
+                            .then(proto::RuntimeInfo::default)
+                    }))
+            }
+            Err(e) if e.code() == Code::Unimplemented => Ok(Some(proto::RuntimeInfo::default())),
             Err(e) => Err(unavailable(e)),
         }
     }
@@ -416,6 +442,22 @@ impl Sandboxd {
         Ok(config)
     }
 
+    async fn replace_network(
+        &self,
+        runtime_id: &str,
+        network_policy: Option<proto::NetworkPolicy>,
+    ) -> Result<()> {
+        let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        self.client
+            .clone()
+            .set_network_policy(self.request(proto::SetNetworkPolicyRequest {
+                sandbox_id: id,
+                network_policy,
+            }))
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    }
     async fn execution_request(
         &self,
         launch: crate::RuntimeLaunch<'_>,
@@ -436,7 +478,26 @@ impl Sandboxd {
             .env
             .insert("ADX_CHECKPOINT_HANDOFF_FILE".into(), String::new());
         config.env.insert("ADX_ENV_FILE".into(), String::new());
-        if let Some(info) = self.capabilities(&spec.runtime_class).await? {
+        let capabilities = self.capabilities(&spec.runtime_class).await?;
+        if spec.access.is_some()
+            && !capabilities
+                .as_ref()
+                .is_some_and(|info| info.selective_egress_v1)
+        {
+            return Err(Error::Unavailable(
+                "sandboxd selective egress is unavailable".into(),
+            ));
+        }
+        if capabilities.is_none() && spec.execution.mounts.iter().any(|m| m.create_if_missing) {
+            return Err(Error::Unavailable(format!(
+                "sandboxd runtime {} is unavailable for HostPath creation",
+                spec.runtime_class
+            )));
+        }
+        let delegate_creation = capabilities
+            .as_ref()
+            .is_some_and(|info| info.supports_host_path_creation);
+        if let Some(info) = capabilities {
             if info.supports_checkpoint_restore {
                 config.env.insert(
                     "ADX_CHECKPOINT_HANDOFF_FILE".into(),
@@ -448,8 +509,19 @@ impl Sandboxd {
             }
         }
         let mut request = start_request(launch, runtime_id, generation, devices, &config)?;
-        crate::managed_mounts::prepare(spec).await?;
-        runsc_mounts::normalize(&mut request).await?;
+        let delegated = if delegate_creation {
+            align_delegated_host_paths(&mut request.mounts)
+        } else {
+            // Legacy sandboxd only accepts prepared sources. Never retry a failed
+            // delegated operation locally: the worker may have rejected its backing mount.
+            crate::managed_mounts::prepare(spec).await?;
+            for mount in &mut request.mounts {
+                mount.create_if_missing = false;
+                mount.create_options = None;
+            }
+            HashSet::new()
+        };
+        runsc_mounts::normalize(&mut request, delegated).await?;
         Ok(self.request(request))
     }
 
@@ -979,6 +1051,7 @@ pub(crate) fn build_start_request(
                 } else {
                     proto::mount::Source::HostPath(e.bootstrap.root.clone())
                 }),
+                ..Default::default()
             }]
         }));
     }
@@ -994,6 +1067,7 @@ pub(crate) fn build_start_request(
                     runtime.join(name).display().to_string(),
                 )),
                 options: vec!["ro".into(), "bind".into()],
+                ..Default::default()
             });
         };
         mount("init", "/__adx_init");
@@ -1021,6 +1095,7 @@ pub(crate) fn build_start_request(
             .map(str::to_owned)
             .collect(),
             source: Some(proto::mount::Source::HostPath("devpts".into())),
+            ..Default::default()
         });
     }
     let image_process_config = environment.map_or(
@@ -1129,12 +1204,7 @@ pub(crate) fn build_start_request(
         ]),
         writable_layer_limit_bytes: disk_limit,
         extra_config: options.extra_config.clone(),
-        network_policy: optional_network_policy(
-            options.network.as_ref(),
-            &options.ports,
-            options.tunnel_http_port,
-            config,
-        )?,
+        network_policy: effective_network(spec, config)?,
         inject_entrypoint: if options.inherit_entrypoint {
             image_process_config.into()
         } else {
@@ -1226,6 +1296,35 @@ fn environment_rootfs(value: &adx_core::execution::Rootfs) -> Result<proto::Root
     })
 }
 
+// A creator names a validated directory. Only for that directory may a
+// consumer drop trailing slashes. Keep file binds and interior components
+// untouched, and use the same spelling for runsc inspection and the RPC.
+fn align_delegated_host_paths(mounts: &mut [proto::Mount]) -> HashSet<String> {
+    let delegated: HashSet<_> = mounts
+        .iter()
+        .filter(|mount| mount.create_if_missing && mount.r#type == "bind")
+        .filter_map(|mount| match &mount.source {
+            Some(proto::mount::Source::HostPath(path)) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    if delegated.is_empty() {
+        return delegated;
+    }
+    for mount in mounts
+        .iter_mut()
+        .filter(|m| !m.create_if_missing && m.r#type == "bind")
+    {
+        if let Some(proto::mount::Source::HostPath(path)) = &mut mount.source {
+            let directory = path.trim_end_matches('/');
+            if directory.len() != path.len() && delegated.contains(directory) {
+                path.truncate(directory.len());
+            }
+        }
+    }
+    delegated
+}
+
 fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount> {
     use adx_core::execution::StorageSource;
     let inline = value.source.inline()?;
@@ -1248,7 +1347,159 @@ fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount>
         target: value.target.clone(),
         options,
         source: Some(source),
+        create_if_missing: value.create_if_missing,
+        create_options: match &value.create_options {
+            Some(options) => Some(proto::HostPathCreateOptions {
+                uid: options.uid,
+                gid: options.gid,
+                mode: options.mode_bits()?,
+            }),
+            None => None,
+        },
     })
+}
+
+/// Translate the ACL first, including any node-local aliases. Access names
+/// remain domains: sandboxd learns their addresses from the sandbox's DNS.
+fn effective_network(
+    spec: &EnvironmentSpec,
+    config: &Config,
+) -> Result<Option<proto::NetworkPolicy>> {
+    use adx_core::execution::{NetworkAction, TrafficMode, TrafficPolicy};
+    use proto::{NetworkDirection, NetworkPolicyAction, NetworkProtocol, TrafficDelivery};
+    let options = &spec.execution;
+    let Some(access) = &spec.access else {
+        return optional_network_policy(
+            options.network.as_ref(),
+            &options.ports,
+            options.tunnel_http_port,
+            config,
+        );
+    };
+    if access.rules().is_empty() {
+        return Err(Error::Invalid(
+            "selective egress requires nonempty access rules".into(),
+        ));
+    }
+    access.validate()?;
+    let mut value = options.network.clone().unwrap_or_default();
+    if config.network_baseline.is_none() {
+        value.traffic.get_or_insert_with(|| TrafficPolicy {
+            ingress_default_action: NetworkAction::Allow,
+            egress_default_action: NetworkAction::Allow,
+            mode: TrafficMode::Stateful,
+            rules: vec![],
+        });
+    }
+    let mut policy =
+        environment_network_policy(&value, &options.ports, options.tunnel_http_port, config)?;
+    let traffic = policy
+        .traffic
+        .as_mut()
+        .filter(|t| t.mode == proto::TrafficPolicyMode::Stateful as i32)
+        .ok_or_else(|| {
+            Error::Invalid("selective egress requires stateful traffic policy".into())
+        })?;
+    let proxy = Some(TrafficDelivery::Proxy as i32);
+    let control = runtime_control_peer(config)?;
+    if let Some(peer) = &control {
+        // Keep Execd's platform-owned control stream DIRECT. Stateful
+        // tracking covers replies; only application targets use PROXY.
+        if let Some(rule) = traffic
+            .rules
+            .iter_mut()
+            .find(|r| r.priority == u32::MAX && r.peer.as_ref() == Some(peer))
+        {
+            rule.direction = NetworkDirection::Egress as i32;
+        }
+    }
+    let open = traffic.egress_default_action == NetworkPolicyAction::Allow as i32;
+    for rule in access.rules() {
+        let target = &rule.r#match;
+        let port = u32::from(target.port);
+        if port == 53 {
+            return Err(Error::Invalid("access conflicts with managed DNS".into()));
+        }
+        let mut marked = false;
+        let mut overlaps = false;
+        for existing in &mut traffic.rules {
+            if existing.priority == u32::MAX
+                || existing.direction == NetworkDirection::Ingress as i32
+                || existing.action != NetworkPolicyAction::Allow as i32
+                || !matches!(
+                    existing.protocol(),
+                    NetworkProtocol::Tcp | NetworkProtocol::Any
+                )
+            {
+                continue;
+            }
+            let Some(peer) = existing.peer.as_ref() else {
+                continue;
+            };
+            if peer
+                .port_range
+                .as_ref()
+                .is_some_and(|range| port < range.first || port > range.last)
+                || (!peer.domain.is_empty()
+                    && !crate::network_baseline::domain_subset(&target.host, &peer.domain))
+            {
+                continue;
+            }
+            if peer
+                .domain
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&target.host)
+                && peer
+                    .port_range
+                    .as_ref()
+                    .is_some_and(|range| range.first == port && range.last == port)
+                && existing.direction == NetworkDirection::Egress as i32
+                && existing.protocol == NetworkProtocol::Tcp as i32
+                && existing.sandbox_port_range.is_none()
+            {
+                existing.delivery = proxy;
+                marked = true;
+            } else {
+                overlaps = true;
+            }
+        }
+        if marked {
+            continue;
+        }
+        // With default DENY we can only decorate an existing exact permit.
+        // Never proxy a whole subnet or wildcard, or invent a new allowance.
+        if !open {
+            if overlaps {
+                return Err(Error::Invalid(
+                    "default DENY requires an exact egress TCP domain permit for the access endpoint".into(),
+                ));
+            }
+            continue;
+        }
+        // A priority-1 selector cannot override a DENY (ties deny).
+        traffic.rules.push(proto::TrafficRule {
+            action: NetworkPolicyAction::Allow as i32,
+            direction: NetworkDirection::Egress as i32,
+            protocol: NetworkProtocol::Tcp as i32,
+            peer: Some(proto::NetworkEndpoint {
+                domain: target.host.to_ascii_lowercase(),
+                port_range: Some(proto::PortRange {
+                    first: port,
+                    last: port,
+                }),
+                ..Default::default()
+            }),
+            priority: 1,
+            delivery: proxy,
+            ..Default::default()
+        });
+    }
+    if traffic.rules.len() > 256 {
+        return Err(Error::Invalid(
+            "selective egress exceeds the sandboxd traffic rule limit".into(),
+        ));
+    }
+    Ok(Some(policy))
 }
 
 fn optional_network_policy(
@@ -1380,6 +1631,7 @@ pub(crate) fn environment_network_policy(
                     }
                 }),
                 priority: rule.priority,
+                delivery: None,
             })
             .collect();
         // Control traffic and declared public ports remain reachable under a
@@ -1741,6 +1993,20 @@ impl RuntimeDriver for Sandboxd {
     async fn observe(&self, runtime_id: &str) -> Result<crate::RuntimeStatus> {
         Sandboxd::observe(self, runtime_id).await
     }
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        if spec.access.is_some()
+            && !self
+                .capabilities(&spec.runtime_class)
+                .await?
+                .is_some_and(|info| info.selective_egress_v1)
+        {
+            return Err(Error::Unavailable(
+                "sandboxd selective egress is unavailable".into(),
+            ));
+        }
+        self.replace_network(id, effective_network(spec, &self.config)?)
+            .await
+    }
     async fn set_network_policy(
         &self,
         runtime_id: &str,
@@ -1748,21 +2014,11 @@ impl RuntimeDriver for Sandboxd {
         ports: &[u16],
         tunnel_http_port: Option<u16>,
     ) -> Result<()> {
-        let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
-        self.client
-            .clone()
-            .set_network_policy(self.request(proto::SetNetworkPolicyRequest {
-                sandbox_id: id,
-                network_policy: optional_network_policy(
-                    policy,
-                    ports,
-                    tunnel_http_port,
-                    &self.config,
-                )?,
-            }))
-            .await
-            .map_err(unavailable)?;
-        Ok(())
+        self.replace_network(
+            runtime_id,
+            optional_network_policy(policy, ports, tunnel_http_port, &self.config)?,
+        )
+        .await
     }
     async fn start(
         &self,
@@ -1968,6 +2224,187 @@ mod tests {
     use prost::Message;
 
     #[test]
+    fn only_consumers_of_the_delegated_directory_drop_trailing_slashes() {
+        let bind = |path: &str| proto::Mount {
+            r#type: "bind".into(),
+            source: Some(proto::mount::Source::HostPath(path.into())),
+            ..Default::default()
+        };
+        let mut mounts = [
+            bind("/data/leaf/"),
+            bind("/data/leaf"),
+            bind("/data//leaf/"),
+            bind("/data/other/../leaf/"),
+            bind("/data/leaf/child/"),
+            bind("/data/file/"),
+            bind("/data/leaf/"),
+        ];
+        mounts[1].create_if_missing = true;
+        mounts[6].r#type = "tmpfs".into();
+        let mut expected = mounts.clone();
+        expected[0] = bind("/data/leaf");
+        align_delegated_host_paths(&mut mounts);
+        assert_eq!(mounts, expected);
+    }
+
+    fn selective_spec() -> EnvironmentSpec {
+        let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"selective", "tenant_id":"tenant", "runtime_class":"runsc",
+            "image":"image", "priority":0,
+            "resources":{"cpu_millis":1000,"memory_bytes":1024,"disk_bytes":0},
+        }))
+        .unwrap();
+        spec.access = Some(
+            serde_json::from_value(serde_json::json!({"inlinePolicy":{"rules":[
+                {"match":{"host":"model.test","method":"GET"}},
+                {"match":{"host":"MODEL.test","method":"POST"}}
+            ]}}))
+            .unwrap(),
+        );
+        spec
+    }
+
+    #[test]
+    fn selective_delivery_reuses_only_exact_domain_permissions() {
+        use adx_core::execution::*;
+        let mut spec = selective_spec();
+        let config = Config::default();
+        let permit = NetworkRule {
+            action: NetworkAction::Allow,
+            direction: NetworkDirection::Egress,
+            protocol: NetworkProtocol::Tcp,
+            peer: NetworkPeer {
+                domain: "Model.Test.".into(),
+                port_range: Some(PortRange {
+                    first: 80,
+                    last: 80,
+                }),
+                ..Default::default()
+            },
+            environment_port: 0,
+            environment_port_range: None,
+            priority: 42,
+        };
+        let mut other = permit.clone();
+        other.peer.domain = "docs.test".into();
+        let mut deny = permit.clone();
+        deny.action = NetworkAction::Deny;
+        deny.priority = 43;
+        let mut policy = NetworkPolicy {
+            traffic: Some(TrafficPolicy {
+                ingress_default_action: NetworkAction::Deny,
+                egress_default_action: NetworkAction::Deny,
+                mode: TrafficMode::Stateful,
+                rules: vec![permit, other, deny],
+            }),
+            dns: Some(DnsPolicy {
+                default_action: NetworkAction::Deny,
+                rules: vec![],
+            }),
+        };
+        spec.execution.network = Some(policy.clone());
+        let mut expected = environment_network_policy(&policy, &[], None, &config).unwrap();
+        expected.traffic.as_mut().unwrap().rules[0].delivery =
+            Some(proto::TrafficDelivery::Proxy as i32);
+        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+        assert_eq!(spec.execution.network.as_ref(), Some(&policy));
+
+        // Only an unrelated host is allowed: Access must not add a permit.
+        policy.traffic.as_mut().unwrap().rules.remove(0);
+        spec.execution.network = Some(policy.clone());
+        assert_eq!(
+            effective_network(&spec, &config).unwrap(),
+            Some(environment_network_policy(&policy, &[], None, &config).unwrap())
+        );
+        policy.traffic.as_mut().unwrap().rules[0].peer.domain = "*.test".into();
+        spec.execution.network = Some(policy);
+        assert!(effective_network(&spec, &config).is_err());
+    }
+
+    #[test]
+    fn selective_delivery_preserves_network_defaults_and_control_direction() {
+        use adx_core::execution::{NetworkAction, NetworkPolicy, TrafficMode, TrafficPolicy};
+        let mut spec = selective_spec();
+        let mut config = Config::default();
+        let mut ordinary = spec.clone();
+        ordinary.access = None;
+        assert!(effective_network(&ordinary, &config).unwrap().is_none());
+        config.env.insert(
+            "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+            "http://10.88.0.1:19003".into(),
+        );
+        config
+            .env
+            .insert("ADX_RUNTIME_CONTROL_SECRET".into(), "test".into());
+        let original = effective_network(&spec, &config).unwrap().unwrap();
+        let traffic = original.traffic.as_ref().unwrap();
+        assert_eq!(
+            traffic.egress_default_action,
+            proto::NetworkPolicyAction::Allow as i32
+        );
+        let selected: Vec<_> = traffic
+            .rules
+            .iter()
+            .filter(|r| r.delivery == Some(proto::TrafficDelivery::Proxy as i32))
+            .collect();
+        assert_eq!(selected.len(), 1, "only the distinct HTTP endpoint");
+        assert!(selected
+            .iter()
+            .all(|r| r.direction == proto::NetworkDirection::Egress as i32));
+        assert!(selected
+            .iter()
+            .any(|r| r.priority == 1 && r.peer.as_ref().unwrap().domain == "model.test"));
+        // Node-local ACL aliases are not a source of Access destinations.
+        config
+            .network_peer_aliases
+            .insert("model.test".into(), "192.0.2.9/32".parse().unwrap());
+        assert_eq!(
+            effective_network(&spec, &config).unwrap().unwrap(),
+            original
+        );
+        let control = traffic
+            .rules
+            .iter()
+            .find(|r| r.priority == u32::MAX && r.peer.as_ref().unwrap().cidr == "10.88.0.1/32")
+            .unwrap();
+        assert_eq!(control.direction, proto::NetworkDirection::Egress as i32);
+        assert_eq!(control.delivery, None);
+        assert!(spec.execution.network.is_none());
+        config.network_baseline = Some(crate::network_baseline::NetworkBaseline {
+            policy: NetworkPolicy {
+                traffic: Some(TrafficPolicy {
+                    ingress_default_action: NetworkAction::Deny,
+                    egress_default_action: NetworkAction::Deny,
+                    rules: vec![],
+                    mode: TrafficMode::Stateful,
+                }),
+                dns: None,
+            },
+            peer_aliases: Default::default(),
+        });
+        let restricted = effective_network(&spec, &config)
+            .unwrap()
+            .unwrap()
+            .traffic
+            .unwrap();
+        assert_eq!(
+            restricted.egress_default_action,
+            proto::NetworkPolicyAction::Deny as i32
+        );
+        assert!(restricted.rules.iter().all(|r| r.priority == u32::MAX));
+        assert!(restricted.rules.iter().all(|r| r.delivery.is_none()));
+        spec.runtime_class = "runc".into();
+        assert_eq!(
+            effective_network(&spec, &config)
+                .unwrap()
+                .unwrap()
+                .traffic
+                .unwrap(),
+            restricted
+        );
+    }
+
+    #[test]
     fn field_four_is_the_environment_ip() {
         let decoded = proto::StartResponse::decode(&b"\x22\x0810.0.0.2"[..]).unwrap();
         assert_eq!(decoded.sandbox_ip, "10.0.0.2");
@@ -2001,6 +2438,7 @@ mod tests {
             image: String::new(),
             runtime_class: "runsc".into(),
             runtime_profile: Some(profile.clone()),
+            access: None,
             run_policy: None,
             envd: None,
             compatibility: None,
@@ -2060,6 +2498,7 @@ mod tests {
             envd: None,
             compatibility: None,
             runtime_profile: Some(profile.clone()),
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: [
@@ -2182,6 +2621,7 @@ mod tests {
             envd: None,
             compatibility: None,
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: [
@@ -2429,6 +2869,7 @@ mod tests {
                 disk_bytes: 1024,
             },
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),
@@ -2501,6 +2942,7 @@ mod tests {
                 disk_bytes: 1024,
             },
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),

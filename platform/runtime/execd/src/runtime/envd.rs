@@ -144,7 +144,7 @@ impl EnvdConfig {
             gateway_auth,
             user_env: environment
                 .iter()
-                .filter(|(key, _)| !key.starts_with("ADX_") && !key.starts_with("EXECD_"))
+                .filter(|(key, _)| !adx_core::execution::has_runtime_env_prefix(key))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             freeze_on_checkpoint,
@@ -1030,8 +1030,15 @@ mod tests {
             ("ADX_ENVD_DEFAULT_USER".into(), "user".into()),
             ("ADX_ENVD_DEFAULT_WORKDIR".into(), "/home/user".into()),
             ("ADX_ENVD_GATEWAY_AUTH".into(), "true".into()),
+            ("EXECD_SAMPLE".into(), "internal".into()),
+            ("RRT_SAMPLE".into(), "internal".into()),
+            ("APP_MODE".into(), "test".into()),
         ]);
         let config = EnvdConfig::from_environment(&values).unwrap().unwrap();
+        assert_eq!(
+            config.user_env,
+            BTreeMap::from([("APP_MODE".into(), "test".into())])
+        );
         assert!(config.gateway_auth);
         assert_eq!(config.token, None);
     }

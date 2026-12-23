@@ -61,6 +61,11 @@ async fn exercise(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
         original.current.environment_id
     );
     a.finish_delete(&deleting).await.unwrap();
+    assert!(matches!(
+        a.begin_delete_generation(&scope, &original.generation)
+            .await,
+        Err(Error::Conflict(_))
+    ));
     assert_eq!(a.binding(&scope).await.unwrap(), Some(fresh));
     let other = Scope {
         tenant: "other".into(),

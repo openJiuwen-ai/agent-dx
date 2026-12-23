@@ -767,7 +767,7 @@ impl CoordinatorRpc {
         let mut work = Vec::new();
         let now = adx_core::observation::now_millis()?;
         for (key, raw) in rows {
-            let mut template = match serde_json::from_str::<SnapshotTemplate>(&raw) {
+            let mut template = match crate::storage::decode::<SnapshotTemplate>(&raw) {
                 Ok(template) => template,
                 Err(error) => {
                     first_error.get_or_insert_with(|| {
@@ -940,6 +940,8 @@ impl SnapshotPreparationService for CoordinatorRpc {
         spec.run_policy = None;
         spec.snapshot_id = None;
         spec.resources = build.resources;
+        // Snapshot preparation never retains or inherits inline access values.
+        spec.access = None;
         spec.validate().map_err(status)?;
         let seed_volume = request
             .seed_volume

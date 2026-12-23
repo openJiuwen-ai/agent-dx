@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package adx.egress.control.v1;
+
+import "environment_types.proto";
+
+// Node-local control contract of the Egress data plane. The node control
+// plane (adxlet) is the only client; the server is the Egress data plane,
+// hosted by Relay over a node-local Unix-domain socket with 0600
+// permissions.
+service EgressControlService {
+  // Install or replace the static access configuration for one runtime
+  // before the runtime may become ready. Unmanaged environments never call
+  // it.
+  rpc InstallEgress(InstallEgressRequest) returns (InstallEgressResponse);
+
+  // Terminal teardown (pause, destroy, reassignment): release the whole
+  // entry and forget the runtime's source mapping. Best effort.
+  rpc DropEnvironment(DropEnvironmentRequest) returns (DropEnvironmentResponse);
+
+  // Clear the runtime binding while a local crash-restart is pending.
+  rpc DropBindingForRestart(DropBindingForRestartRequest)
+      returns (DropBindingForRestartResponse);
+
+  // Orphan recovery: release every entry still bound to the runtime.
+  rpc DropRuntime(DropRuntimeRequest) returns (DropRuntimeResponse);
+
+  // Listener identity lets adxlet replay bindings only after Relay restarts.
+  rpc GetDiversionState(GetDiversionStateRequest)
+      returns (GetDiversionStateResponse);
+}
+
+message GetDiversionStateRequest {}
+
+message GetDiversionStateResponse {
+  reserved 1, 3;
+  uint32 port = 2;
+  uint64 instance = 4;
+}
+
+message InstallEgressRequest {
+  string environment_id = 1;
+  string runtime_id = 2;
+  uint64 ownership_generation = 3;
+  optional string sandbox_ip = 4;
+  adx.control.v1.EnvironmentAccessConfig config = 5;
+}
+
+message InstallEgressResponse {}
+
+message DropEnvironmentRequest {
+  string environment_id = 1;
+}
+
+message DropEnvironmentResponse {}
+
+message DropBindingForRestartRequest {
+  string environment_id = 1;
+}
+
+message DropBindingForRestartResponse {}
+
+message DropRuntimeRequest {
+  string runtime_id = 1;
+}
+
+message DropRuntimeResponse {}

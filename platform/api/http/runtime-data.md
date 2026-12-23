@@ -92,6 +92,8 @@ SDK `commands.run` 的默认／长等待路径和后台命令使用 `process.sta
 有效别名掩盖错误。保留现有别名选取顺序：`cmd`／`command`、`cwd`／`working_dir`、
 `envs`／`env`。命令省略或为空字符串仍执行空命令；cwd、envs 及其别名允许 null，
 环境变量对象的值必须全部为字符串。timeout 不接受 null、布尔值或数字字符串。
+`process.exec` 和 `process.start` 禁止覆盖 `ADX_`、`EXECD_`、`RRT_` 前缀的保留变量，
+应用变量 `ADX_TOKEN` 除外。
 合法请求的非零退出码、启动失败与执行超时仍使用原有命令结果，不作为参数类型错误。
 
 `process.start.timeout` 省略或零不设置执行截止；正值到期终止进程组。
@@ -104,6 +106,9 @@ SDK `commands.run` 的默认／长等待路径和后台命令使用 `process.sta
 `shell.run.timeout` 是 SDK 发送的兼容参数，后端不执行该截止；SDK 约束自己的
 poll 等待。`shell.poll.wait_timeout` 当前不使后端阻塞。cwd 和环境变量由 SDK
 编码到 shell 命令中，持久 shell 会保留其状态；PTY 输出可能含回显与协议标记。
+若 shell 在写出命令结束标记前退出，`shell.poll` 在 PTY 输出尚未读完时返回
+`running`。从首次观察到退出起，最多等待 1 秒。若后台进程仍持有 PTY，
+到期后的轮询返回已收集的输出和 shell 退出码，后续输出不再计入结果。
 `X-ADX-Processing-Timeout-Ms` 和命令执行／等待预算分开。鉴权、路由、唤醒及连接
 准入使用初始处理截止；开始向上游转发后，每个非空请求正文数据帧会刷新等待响应头
 的期限，最后一帧之后后端仍须在该窗口内返回响应头。

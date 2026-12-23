@@ -73,6 +73,37 @@ impl Environment for UnsupportedBackend {
     }
 }
 
+async fn get_json(
+    sender: &mut hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
+    path: &str,
+    token: Option<&str>,
+) -> (hyper::StatusCode, serde_json::Value) {
+    let mut request = hyper::Request::get(path).header("Host", "localhost");
+    if let Some(value) = token {
+        request = request.header("X-ADX-AUTH", value);
+    }
+    let response = sender
+        .send_request(
+            request
+                .body(http_body_util::Full::new(bytes::Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let value = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&body)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&body).into()))
+    };
+    (status, value)
+}
+
 #[test]
 fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
     const CHILD: &str = "ADX_TEST_AGENT_INGRESS_STACK_CHILD";
@@ -278,20 +309,175 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 else { panic!("expected fixture reservation") };
                 occupied.push((input, receipt));
             }
+            let pages: AliasUpdate = serde_json::from_value(json!({
+                "rules_omitted": true,
+                "config": {"tenant":"tenant", "template":"chat", "alias":"pages", "seed":"seed",
+                    "versions":[{"version":"1", "weight":1}]},
+                "operation_id":"enable-pages",
+                "service_pool": {"reserved_replicas":3, "max_replicas":3, "target_concurrency":8}
+            })).unwrap();
+            let pages = state.update_alias(&pages).await.unwrap();
+            let mut page_member_ids = Vec::new();
+            for index in 0..3 {
+                let page_member = state
+                    .reserve_service_member(&pages.config, &pages.revision, "1", None)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let runtime = format!("pages-{index}");
+                state
+                    .observe_service_member(&page_member, ServiceMemberPhase::Ready, Some(&runtime))
+                    .await
+                    .unwrap();
+                page_member_ids.push(page_member.binding.binding_id);
+            }
+            page_member_ids.sort();
             let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
             let details = format!("{pool_path}/members");
+            let session = format!("{pool_path}/sessions/S1");
+            let receipt = format!("{session}/requests/existing-0");
             for (path, token, expected) in [
                 (pool_path, None, hyper::StatusCode::UNAUTHORIZED),
                 (pool_path, Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
                 (pool_path, Some("Bearer test-user"), hyper::StatusCode::OK),
-                (details.as_str(), Some("Bearer test-user"), hyper::StatusCode::NOT_FOUND),
+                (details.as_str(), Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
+                (details.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
+                (session.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
+                (receipt.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
             ] {
                 let mut request = hyper::Request::get(path).header("Host", "localhost");
                 if let Some(value) = token {
                     request = request.header("X-ADX-AUTH", value);
                 }
-                let response = sender.send_request(request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
+                let response = sender
+                    .send_request(
+                        request
+                            .body(http_body_util::Full::new(bytes::Bytes::new()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), expected);
+                let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
+            }
+            let (status, pool_status) =
+                get_json(&mut sender, pool_path, Some("Bearer test-user")).await;
+            assert_eq!(status, hyper::StatusCode::OK);
+            assert!(pool_status["pool"].is_object());
+            let (status, members) =
+                get_json(&mut sender, details.as_str(), Some("Bearer test-user")).await;
+            assert_eq!(status, hyper::StatusCode::OK);
+            assert!(members["members"].is_array());
+            assert!(members.get("next_page_token").is_some());
+            let (status, session_body) =
+                get_json(&mut sender, session.as_str(), Some("Bearer test-user")).await;
+            assert_eq!(status, hyper::StatusCode::OK);
+            assert_eq!(
+                session_body["session"]["mapping"]["member_id"],
+                member.binding.binding_id.as_str()
+            );
+            assert_eq!(session_body["session"]["in_flight"], 8);
+            let (status, receipt_body) =
+                get_json(&mut sender, receipt.as_str(), Some("Bearer test-user")).await;
+            assert_eq!(status, hyper::StatusCode::OK);
+            assert_eq!(receipt_body["admission_id"], occupied[0].1.admission_id.as_str());
+            assert_eq!(receipt_body["request_id"], "existing-0");
+            assert_eq!(receipt_body["phase"], "reserved");
+            assert_eq!(receipt_body["mapping_revision"], occupied[0].1.mapping.revision.as_str());
+            assert!(receipt_body["updated_unix_ms"].as_u64().is_some());
+
+            let pages_path = "/api/agent/v2/templates/chat/aliases/pages/service-pool/members";
+            let mut page_token: Option<String> = None;
+            let mut first_page_token = None;
+            let mut seen_members = Vec::new();
+            let mut page_count = 0;
+            loop {
+                let path = match &page_token {
+                    Some(value) => format!("{pages_path}?page_size=1&page_token={value}"),
+                    None => format!("{pages_path}?page_size=1"),
+                };
+                let (status, body) = get_json(&mut sender, &path, Some("Bearer test-user")).await;
+                assert_eq!(status, hyper::StatusCode::OK);
+                let items = body["members"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                seen_members.push(items[0]["binding"]["binding_id"].as_str().unwrap().to_owned());
+                page_token = body["next_page_token"].as_str().map(str::to_owned);
+                page_count += 1;
+                if page_count == 1 {
+                    first_page_token = page_token.clone();
+                }
+                if page_token.is_none() || page_count > 5 {
+                    break;
+                }
+            }
+            assert_eq!(page_count, 3);
+            assert!(page_token.is_none());
+            seen_members.sort();
+            assert_eq!(seen_members, page_member_ids);
+
+            let (status, _) = get_json(
+                &mut sender,
+                &format!(
+                    "{details}?page_size=1&page_token={}",
+                    first_page_token.expect("first page must expose a token")
+                ),
+                Some("Bearer test-user"),
+            )
+            .await;
+            assert_eq!(status, hyper::StatusCode::BAD_REQUEST);
+
+            let long_token = format!("?page_token={}", "x".repeat(16_385));
+            for query in [
+                "?page_size=0",
+                "?page_size=101",
+                "?page_size=abc",
+                "?page_size=1&page_size=2",
+                "?unknown=1",
+                "?page_token=invalid",
+                "?page_token=e30",
+                long_token.as_str(),
+            ] {
+                let (status, _) = get_json(
+                    &mut sender,
+                    &format!("{details}{query}"),
+                    Some("Bearer test-user"),
+                )
+                .await;
+                assert_eq!(status, hyper::StatusCode::BAD_REQUEST, "query {query}");
+            }
+            for path in [
+                format!("{pool_path}?page_size=1"),
+                format!("{session}?page_size=1"),
+                format!("{receipt}?page_size=1"),
+            ] {
+                let (status, _) = get_json(&mut sender, &path, Some("Bearer test-user")).await;
+                assert_eq!(status, hyper::StatusCode::BAD_REQUEST, "path {path}");
+            }
+            for path in [
+                "/api/agent/v2/templates/chat/aliases/missing/service-pool".to_owned(),
+                format!("{pool_path}/sessions/missing"),
+                format!("{pool_path}/sessions/S1/requests/missing"),
+                format!("{pool_path}/sessions/S1"),
+                receipt.clone(),
+            ] {
+                let token = if path.ends_with("/sessions/S1") || path.ends_with("existing-0") {
+                    "Bearer other-user"
+                } else {
+                    "Bearer test-user"
+                };
+                let (status, _) = get_json(&mut sender, &path, Some(token)).await;
+                assert_eq!(status, hyper::StatusCode::NOT_FOUND, "path {path}");
+            }
+            for method in [hyper::Method::POST, hyper::Method::PUT] {
+                let request = hyper::Request::builder()
+                    .method(method)
+                    .uri(pool_path)
+                    .header("Host", "localhost")
+                    .header("X-ADX-AUTH", "Bearer test-user")
+                    .body(http_body_util::Full::new(bytes::Bytes::new()))
+                    .unwrap();
+                let response = sender.send_request(request).await.unwrap();
+                assert_eq!(response.status(), hyper::StatusCode::NOT_FOUND);
                 let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
             }
             let bypass = hyper::Request::get(format!("/agent/http/state?target=urn:adx:instance:{}&port={backend_port}", member.environment_id))
@@ -334,6 +520,10 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             for (request, receipt) in occupied {
                 state.complete_service_request(&request, &receipt.admission_id).await.unwrap();
             }
+            let (status, completed_receipt) =
+                get_json(&mut sender, receipt.as_str(), Some("Bearer test-user")).await;
+            assert_eq!(status, hyper::StatusCode::OK);
+            assert_eq!(completed_receipt["phase"], "completed");
             // No local route: the admitted request must expire without being sent or moving S1.
             let missing = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:prod").header("X-ADX-Session", "S1")
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")

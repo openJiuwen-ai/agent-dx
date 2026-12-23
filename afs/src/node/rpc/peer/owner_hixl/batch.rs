@@ -10,7 +10,7 @@
 
 use super::{BudgetLease, OwnerHixlReader, ReadTicket, WindowBudget, protocol_error};
 use crate::node::data_plane::hixl::{SlotChecksum, checked_slot_length};
-use crate::node::rpc::hixl::is_unsupported;
+use crate::node::rpc::hixl::{MAX_OWNER_HIXL_BATCH_FILES, is_unsupported};
 use crate::node::vfs::ownerfs::OPEN_PREFETCH_LIMIT;
 use afs_protocol::node_data::{
     HixlLane, OwnerPrepareBatchHixlReply, OwnerPrepareBatchHixlRequest, RootAccess,
@@ -27,6 +27,10 @@ use tonic::transport::Channel;
 /// Resident batches of all directories may hold this many group sizes, or
 /// half the host budget when that is more.
 const BATCH_BUDGET_GROUPS: usize = 4;
+/// Bound the first speculative read even when thousands of files fit in a slot.
+const PROBE_FILES: u32 = 16;
+/// Tolerate a few racing opens before pausing a non-sequential scan.
+const MAX_FORWARD_MISSES: u8 = 4;
 const MAX_BATCHES_PER_PARENT: usize = 2;
 const MAX_BATCH_PARENTS: usize = 256;
 const MAX_INVALIDATED: usize = 4096;
@@ -52,9 +56,6 @@ pub(super) struct BatchRoute {
     pub(super) parent_path: Vec<u8>,
     pub(super) name: Vec<u8>,
     pub(super) version: FileVersion,
-    /// Auto below `min_file_bytes`: a batch or the ordinary path serves the
-    /// file, never a window.
-    pub(super) batch_only: bool,
 }
 
 /// What an open should do about its file after asking the store.
@@ -88,8 +89,9 @@ struct ParentBatches {
     pending: Option<PendingBatch>,
     retry_after: Option<Instant>,
     failure: Option<(Vec<u8>, afs_error::Error)>,
-    /// A batch an open needed found no room; the next miss may start one.
-    starved: bool,
+    /// Restart on demand after budget starvation or a scattered-read cooldown.
+    restart: bool,
+    forward_misses: u8,
     touched: Instant,
 }
 
@@ -101,6 +103,9 @@ struct ResidentBatch {
     anchor: Vec<u8>,
     bytes: usize,
     claimed: usize,
+    /// Packed count controls growth even when some slices were filtered out.
+    file_count: usize,
+    lookahead_threshold: usize,
     unclaimed: usize,
     next: Vec<u8>,
     /// The batch after this one has started.
@@ -116,6 +121,7 @@ pub(super) struct BatchStart {
     done: watch::Sender<Option<afs_error::Result<()>>>,
     generation: u64,
     reserved: usize,
+    pub(super) max_files: u32,
     lease: BudgetLease,
 }
 
@@ -165,10 +171,10 @@ impl BatchStore {
     pub(super) fn claim(&mut self, identity: &[u8], route: &BatchRoute, may_start: bool) -> Claim {
         if let Some(slice) = self.slices.remove(identity) {
             if slice.version == route.version {
-                let lookahead = self.account(slice.batch, slice.bytes.len(), true);
+                let lookahead = self.account(slice.batch, true);
                 return Claim::Hit(slice.bytes, lookahead);
             }
-            self.account(slice.batch, 0, false);
+            self.account(slice.batch, false);
         }
         let now = Instant::now();
         let has_resident = self
@@ -197,29 +203,42 @@ impl BatchStore {
             return Claim::Miss;
         }
         let idle = !has_resident && now.duration_since(parent.touched) >= PARENT_RETRY;
-        if idle || parent.starved || parent.next.as_deref() == Some(route.name.as_slice()) {
+        if idle || parent.restart || parent.next.as_deref() == Some(route.name.as_slice()) {
             Claim::Start
         } else {
+            // Single reads past the continuation would be fetched twice by
+            // a late lookahead. Keep resident hits, pause only new batches.
+            if parent.next.as_ref().is_some_and(|next| route.name > *next) {
+                parent.forward_misses += 1;
+                if parent.forward_misses >= MAX_FORWARD_MISSES {
+                    parent.next = None;
+                    parent.retry_after = now.checked_add(PARENT_RETRY);
+                    parent.restart = true;
+                }
+            }
             Claim::Miss
         }
     }
 
-    /// Counts one slice leaving the store. Once a quarter of a batch is
-    /// claimed, every hit returns the anchor of the next batch until a
-    /// lookahead there starts.
-    fn account(&mut self, id: u64, claimed: usize, hit: bool) -> Option<Vec<u8>> {
+    /// Only distinct, version-matched claims advance read-ahead. Later
+    /// invalidations do not lower the threshold fixed at publication.
+    fn account(&mut self, id: u64, hit: bool) -> Option<Vec<u8>> {
         let index = self.resident.iter().position(|batch| batch.id == id)?;
         let mut batch = self.resident.remove(index)?;
         batch.unclaimed = batch.unclaimed.saturating_sub(1);
-        batch.claimed = batch.claimed.saturating_add(claimed);
         if hit {
+            batch.claimed += 1;
             batch.touched = Instant::now();
         }
         let lookahead = (hit
             && !batch.lookahead
             && !batch.next.is_empty()
-            && batch.claimed.saturating_mul(4) >= batch.bytes)
-            .then(|| batch.next.clone());
+            && batch.claimed >= batch.lookahead_threshold
+            && self
+                .parents
+                .get(&batch.parent)
+                .is_some_and(|parent| parent.next.as_ref() == Some(&batch.next)))
+        .then(|| batch.next.clone());
         if batch.unclaimed == 0 {
             self.held = self.held.saturating_sub(batch.bytes);
         } else {
@@ -291,12 +310,13 @@ impl BatchStore {
             }
             if !self.evict_for(now, !lookahead) {
                 if !lookahead && let Some(state) = self.parents.get_mut(parent) {
-                    state.starved = true;
+                    state.restart = true;
                 }
                 return None;
             }
         };
         self.held = self.held.saturating_add(reserve);
+        let mut max_files = PROBE_FILES;
         if lookahead
             && let Some(batch) = self
                 .resident
@@ -304,6 +324,12 @@ impl BatchStore {
                 .find(|batch| batch.parent == parent && batch.next == anchor)
         {
             batch.lookahead = true;
+            // Only a consumed continuation grows. Demand misses and retries
+            // restart at the probe size instead of inheriting a previous peak.
+            max_files = u32::try_from(batch.file_count)
+                .unwrap_or(MAX_OWNER_HIXL_BATCH_FILES)
+                .saturating_mul(4)
+                .clamp(PROBE_FILES, MAX_OWNER_HIXL_BATCH_FILES);
         }
         let (done, receiver) = watch::channel(None);
         let state = self
@@ -314,11 +340,13 @@ impl BatchStore {
                 pending: None,
                 retry_after: None,
                 failure: None,
-                starved: false,
+                restart: false,
+                forward_misses: 0,
                 touched: now,
             });
         state.touched = now;
-        state.starved = false;
+        state.restart = false;
+        state.forward_misses = 0;
         state.pending = Some(PendingBatch {
             anchor: anchor.to_vec(),
             lookahead,
@@ -328,6 +356,7 @@ impl BatchStore {
             done,
             generation: self.generation,
             reserved: reserve,
+            max_files,
             lease,
         })
     }
@@ -346,6 +375,7 @@ impl BatchStore {
             generation,
             reserved,
             lease,
+            ..
         } = start;
         self.held = self.held.saturating_sub(reserved);
         let status = fetched.as_ref().map(|_| ()).map_err(Clone::clone);
@@ -386,6 +416,7 @@ impl BatchStore {
         if generation < self.floor {
             return;
         }
+        let file_count = batch.files.len();
         let files = batch
             .files
             .into_iter()
@@ -410,7 +441,7 @@ impl BatchStore {
                 batch: id,
             };
             if let Some(replaced) = self.slices.insert(identity, slice) {
-                self.account(replaced.batch, 0, false);
+                self.account(replaced.batch, false);
             }
             unclaimed += 1;
         }
@@ -421,6 +452,8 @@ impl BatchStore {
             anchor: pending.anchor,
             bytes,
             claimed: 0,
+            file_count,
+            lookahead_threshold: (unclaimed * 3 / 4).max(1),
             unclaimed,
             next: batch.next,
             lookahead: false,
@@ -455,7 +488,7 @@ impl BatchStore {
         }
         self.invalidated.insert(identity.to_vec(), self.generation);
         if let Some(slice) = self.slices.remove(identity) {
-            self.account(slice.batch, 0, false);
+            self.account(slice.batch, false);
         }
     }
 
@@ -513,6 +546,7 @@ pub(super) struct BatchRequest {
     pub(super) parent_path: Vec<u8>,
     pub(super) anchor: Vec<u8>,
     pub(super) max_file_bytes: u64,
+    pub(super) max_files: u32,
     pub(super) deadline: Instant,
 }
 
@@ -552,7 +586,9 @@ impl OwnerHixlReader {
             return Ok(BatchFetched::Unavailable);
         };
         let (lane_id, remote, slot_bytes, slots) = self.read_lane(&lease.session)?;
-        let slots = slots.min(self.policy.max_group_bytes / slot_bytes.max(1));
+        let slots = slots
+            .min(self.max_read_slots)
+            .min(self.policy.max_group_bytes / slot_bytes.max(1));
         let max_file_bytes = request.max_file_bytes.min(slot_bytes as u64);
         if slots == 0 || max_file_bytes <= OPEN_PREFETCH_LIMIT {
             return Ok(BatchFetched::Unavailable);
@@ -568,6 +604,7 @@ impl OwnerHixlReader {
             slot_bytes: slot_bytes as u64,
             max_bytes: (slot_bytes * slots) as u64,
             min_file_bytes: OPEN_PREFETCH_LIMIT,
+            max_files: request.max_files,
             max_file_bytes,
             prior_release: lease.prior_release(),
         };
@@ -613,9 +650,13 @@ impl OwnerHixlReader {
                 reply.slots,
                 ticket,
                 checksum,
+                false,
                 deadline,
             )
             .await?;
+        let super::ReadBody::Copied(bytes) = bytes else {
+            return Err(protocol_error("directory batch retained native slots"));
+        };
         Ok(BatchFetched::Batch(FetchedBatch {
             bytes,
             files,
@@ -639,6 +680,7 @@ fn validate_batch_prepare(
         || reply.read_id != request.read_id
         || reply.lane_id != request.lane_id
         || reply.bytes > request.max_bytes
+        || reply.files.len() > request.max_files as usize
     {
         return Err(protocol_error("OwnerFs HIXL batch reply identity differs"));
     }

@@ -11,6 +11,9 @@ import public "credentials.proto";
 import public "routes.proto";
 
 service CoordinatorService {
+  // Internal protocol capability report used before sending create fields
+  // that an older Coordinator would silently drop.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
   rpc GetEnvironmentControl(GetEnvironmentControlRequest) returns (EnvironmentControlRecord);
   rpc BatchGetEnvironmentControl(BatchGetEnvironmentControlRequest) returns (BatchGetEnvironmentControlResponse);
   rpc UpdateEnvironmentControl(UpdateEnvironmentControlRequest) returns (EnvironmentControlRecord);
@@ -41,6 +44,8 @@ service CoordinatorService {
   rpc CommitEnvironment(CommitEnvironmentRequest) returns (CommitEnvironmentResponse);
 }
 
+message GetCapabilitiesRequest {}
+message GetCapabilitiesResponse { repeated string capabilities = 1; }
 message GetEnvironmentControlRequest { string id = 1; CallerContext caller = 2; }
 message BatchGetEnvironmentControlRequest { repeated string ids = 1; CallerContext caller = 2; }
 message BatchGetEnvironmentControlResponse { repeated EnvironmentControlRecord records = 1; }
@@ -103,6 +108,8 @@ message RecoverEnvironmentRequest {
   optional uint64 run_timeout_seconds = 3;
   // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
   uint64 coordinator_epoch = 4;
+  reserved 5;
+  reserved "access";
 }
 message EnsureRunningRequest {
   string environment_id = 1; CallerContext caller = 2; reserved 3;
@@ -119,6 +126,8 @@ message EnsureEnvironmentRunningRequest {
   optional uint64 expected_revision = 5;
   // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
   uint64 coordinator_epoch = 6;
+  reserved 7;
+  reserved "access";
 }
 
 message GetNodeSessionRequest {}
@@ -257,6 +266,8 @@ message StartAssignedEnvironmentRequest {
   // window skips the unrecognized field on both sides, which is the designed
   // epoch=0 upgrade-window behavior.
   uint64 coordinator_epoch = 7;
+  reserved 8;
+  reserved "access";
 }
 
 message DeleteEnvironmentRequest {
@@ -410,6 +421,12 @@ message DeniedHostPath {
   string comment = 3;
   // When the path first became denied; an overwrite keeps the original moment.
   uint64 created_at_unix_millis = 4;
+  // Optional caller-supplied detail returned verbatim on create rejection.
+  DenialDetail denial = 5;
+}
+message DenialDetail {
+  string code = 1;
+  string message = 2;
 }
 // Every frame is a complete policy view: the entry set is bounded, so a caller
 // replaces its cache atomically instead of tracking deltas.
@@ -426,6 +443,8 @@ message AddDeniedHostPathRequest {
   string path = 2;
   string reason = 3;
   string comment = 4;
+  // Optional caller-supplied detail; absent preserves the legacy denial.
+  DenialDetail denial = 5;
 }
 message AddDeniedHostPathResponse {
   DeniedHostPath entry = 1;

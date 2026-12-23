@@ -385,10 +385,14 @@ impl DeletedReceipt {
         result: &EnvironmentRecord,
         cleanup: &[adx_core::CheckpointArtifact],
     ) -> Result<Self> {
+        let raw = serde_json::to_string(result)
+            .map_err(|_| Error::Invalid("control record serialization failed".into()))?;
+        let redacted = adx_core::secret_storage::redact_access_headers_json(&raw)
+            .map_err(|_| Error::Invalid("control record serialization failed".into()))?;
         Ok(Self {
             environment_id: result.spec.id.clone(),
             generation: result.assignment.generation,
-            result_digest: format!("{:x}", Sha256::digest(encode(result)?.as_bytes())),
+            result_digest: format!("{:x}", Sha256::digest(redacted.as_bytes())),
             cleanup_digest: Some(format!(
                 "{:x}",
                 Sha256::digest(
@@ -636,7 +640,7 @@ fn encode<T: Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v)
         .map_err(|_| Error::Invalid("control record serialization failed".into()))
 }
-fn decode<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T> {
+pub(crate) fn decode<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T> {
     serde_json::from_str(v).map_err(|_| Error::Unavailable("corrupt control record".into()))
 }
 fn validate_result(r: &EnvironmentRecord) -> Result<()> {

@@ -90,6 +90,7 @@ impl Framework {
         let mut filters: Vec<Arc<dyn Filter>> = vec![
             Arc::new(plugins::NodeAvailable),
             Arc::new(plugins::ResourceFit),
+            Arc::new(constraints::InlineAccessFit),
             Arc::new(constraints::RuntimeFit),
             Arc::new(constraints::DeviceFit),
             Arc::new(constraints::NodeAffinity),
@@ -126,6 +127,7 @@ impl Framework {
     /// builtin-looking names. Reverse hard anti-affinity also disables reuse.
     pub fn supports_aggregation(&self, request: &EnvironmentSpec, snapshot: &Snapshot) -> bool {
         self.builtin_profile
+            && request.access.is_none()
             && request.resources.disk_bytes == 0
             && request.scheduling == Default::default()
             && !snapshot.has_reverse_anti_affinity()

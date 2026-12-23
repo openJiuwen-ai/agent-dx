@@ -43,6 +43,36 @@ impl Repository for MemoryRepository {
     async fn time_ms(&self) -> Result<u64> {
         Ok(self.now())
     }
+    async fn catalog_keys(
+        &self,
+        kind: &str,
+        parts: &[&str],
+        last: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let prefix = Key::prefix(kind, parts)?;
+        let suffix = Key::suffix(last)?;
+        Ok(self
+            .state
+            .lock()
+            .await
+            .records
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix) && key.ends_with(&suffix))
+            .map(|(key, _)| key.clone())
+            .collect())
+    }
+    async fn catalog_records(&self, keys: &[String]) -> Result<Vec<(String, Record)>> {
+        let state = self.state.lock().await;
+        Ok(keys
+            .iter()
+            .filter_map(|key| {
+                state
+                    .records
+                    .get(key)
+                    .map(|value| (key.clone(), value.clone()))
+            })
+            .collect())
+    }
     async fn get(&self, key: &Key) -> Result<Option<Record>> {
         let mut state = self.state.lock().await;
         state.expire(key, self.now());

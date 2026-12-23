@@ -40,6 +40,130 @@ async fn catalog_rebuild_does_not_retain_a_retired_nodes_volatile_assignment() {
 async fn new_coordinator_process_does_not_invent_a_volatile_assignment() {
     publication_race("new-process").await;
 }
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn first_publication_installs_the_access_authority_of_a_memory_reservation() {
+    let redis = cancellation_test_redis::Redis::new().await;
+    let store = crate::storage::RedisStore::connect(&redis.url, "test", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let session = store.begin(1).await.unwrap();
+    let rpc = CoordinatorRpc::new(
+        session.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"central-access","tenant_id":"tenant","image":"image","runtime_class":"runsc","priority":0,
+            "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0},
+            "access":{"inlinePolicy":{"rules":[{"match":{"scheme":"http","host":"api.example.com","port":80}}]}}
+        })).unwrap();
+    let node = Node {
+        id: "node".into(),
+        capacity: spec.resources,
+        available: true,
+        labels: [(
+            adx_core::scheduling::NODE_INLINE_ACCESS_LABEL.into(),
+            adx_core::scheduling::NODE_INLINE_ACCESS_V1.into(),
+        )]
+        .into(),
+        devices: vec![],
+        runtime_classes: vec!["runsc".into()],
+    };
+    let saved = session
+        .register_session(
+            node.clone(),
+            "127.0.0.1:1".into(),
+            "127.0.0.1:2".into(),
+            Some(NodeSession {
+                id: "boot".into(),
+                sequence: 1,
+                routable: true,
+            }),
+        )
+        .await
+        .unwrap();
+    let assignment = {
+        let mut state = rpc.0.state.lock().await;
+        state.scheduler.register(node.clone()).unwrap();
+        state.nodes.insert("node".into(), saved);
+        state.live.insert(
+            "node".into(),
+            LiveNode {
+                expired: false,
+                session: "boot".into(),
+                sequence: 1,
+                last_seen: tokio::time::Instant::now(),
+                inspected: true,
+                report: pb::RegisterNodeRequest::default(),
+                create_channel: Default::default(),
+            },
+        );
+        state.scheduler.submit(spec.clone()).unwrap();
+        state.specs.insert(spec.id.clone(), spec.clone());
+        state
+            .lifecycle
+            .requests
+            .insert(spec.id.clone(), ["review-request".into()].into());
+        state.drive().await.unwrap();
+        // The memory reservation keeps the complete spec, including the
+        // inline access configuration that travels with it to the first
+        // publication.
+        assert_eq!(
+            state.lifecycle.environments.get(&spec.id).unwrap().spec,
+            spec
+        );
+        state
+            .lifecycle
+            .environments
+            .get(&spec.id)
+            .unwrap()
+            .assignment
+            .clone()
+    };
+    assert_eq!(session.get(&spec.id).await.unwrap_err(), Error::NotFound);
+    let record = EnvironmentRecord {
+        observation: None,
+        spec: spec.clone(),
+        assignment: assignment.clone(),
+        state: EnvironmentState::Running,
+        revision: 2,
+        runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
+            id: format!("{}-{}", spec.id, assignment.generation),
+            ip: Some("10.0.0.2".parse().unwrap()),
+        },
+        resources_held: true,
+        checkpoint: None,
+        last_operation: None,
+        restart_attempts: 0,
+        restart_pending: false,
+        failure: None,
+        snapshot_source: None,
+        execution_artifacts: vec![],
+    };
+    assert_eq!(
+        rpc.commit(record, "boot".into()).await.unwrap().spec.id,
+        spec.id
+    );
+    // The published record is durable: the inline access configuration stays
+    // attached to the spec through publication.
+    let published = session.get(&spec.id).await.unwrap();
+    assert_eq!(published.spec.access, spec.access);
+    let state = rpc.0.state.lock().await;
+    assert_eq!(
+        state
+            .lifecycle
+            .environments
+            .get(&spec.id)
+            .map(|stored| stored.spec.access.clone()),
+        Some(spec.access)
+    );
+}
 async fn publication_race(action: &str) {
     let redis = cancellation_test_redis::Redis::new().await;
     let store = crate::storage::RedisStore::connect(&redis.url, "test", Duration::from_secs(5))

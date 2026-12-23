@@ -63,6 +63,8 @@ struct Create {
     #[serde(rename = "dataPlane")]
     data_plane: Value,
     tunnel: Tunnel,
+    /// Optional HTTP constraints over an existing network policy.
+    access: Option<adx_core::inline_access::EnvironmentAccessConfig>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -371,6 +373,8 @@ const QUOTA_FIELDS: [&str; 4] = [
     "sampled_at_unix_millis",
 ];
 const MAX_TERMINATION_MESSAGE_BYTES: usize = 256;
+const MAX_DENIAL_CODE_BYTES: usize = 256;
+const MAX_DENIAL_MESSAGE_BYTES: usize = 1024;
 
 /// A quota termination body is administrator-only: it carries quota evidence
 /// the caller read from the workspace, retained verbatim in the failure
@@ -484,6 +488,28 @@ pub(crate) fn validate_denied_host_path(path: &str) -> Result<(), Status> {
             "denied host path must be a canonical absolute directory",
         ))
     }
+}
+
+/// Caller-supplied denial details are opaque text to ADX. Validate only the
+/// generic shape and transport bounds; the caller owns the wording and code.
+pub(crate) fn validate_denial(code: &str, message: &str) -> Result<(), Status> {
+    if code.is_empty() || code.len() > MAX_DENIAL_CODE_BYTES {
+        return Err(invalid(
+            "denial code must be non-empty and at most 256 bytes",
+        ));
+    }
+    if code.chars().any(char::is_control) {
+        return Err(invalid("denial code contains a control character"));
+    }
+    if message.is_empty() || message.len() > MAX_DENIAL_MESSAGE_BYTES {
+        return Err(invalid(
+            "denial message must be non-empty and at most 1024 bytes",
+        ));
+    }
+    if message.chars().any(char::is_control) {
+        return Err(invalid("denial message contains a control character"));
+    }
+    Ok(())
 }
 
 fn validate_rootfs_object(
@@ -796,10 +822,21 @@ pub fn create_spec_with_oversubscription(
     if let Some(e) = runtime_profile {
         e.validate().map_err(|e| invalid(&e.to_string()))?;
     }
+    if body
+        .as_object()
+        .is_some_and(|object| object.get("access").is_some_and(Value::is_null))
+    {
+        return Err(invalid("access must be an object when present"));
+    }
     let mut r: Create =
         serde_json::from_value(body).map_err(|_| invalid("invalid create request"))?;
     if caller.tenant_id.is_empty() {
         return Err(Status::unauthenticated("verified identity required"));
+    }
+    if r.access.is_some() && !caller.administrator {
+        return Err(Status::permission_denied(
+            "administrator permission required to configure inline access rules",
+        ));
     }
     let rootfs_value = std::mem::take(&mut r.rootfs);
     let mut root = rootfs(rootfs_value, &r.image)?;
@@ -920,11 +957,10 @@ pub fn create_spec_with_oversubscription(
         return Err(invalid("resources cannot be negative"));
     }
     let policy = affinities(r.affinities, r.labels)?;
-    if r.env.keys().any(|k| {
-        (k.starts_with("ADX_") && k != "ADX_TOKEN")
-            || k == "EXECD_HTTP_TOKEN"
-            || k.starts_with("EXECD_TUNNEL_")
-    }) {
+    if r.env
+        .keys()
+        .any(|key| adx_core::execution::is_reserved_env_key(key))
+    {
         return Err(invalid("reserved environment key"));
     }
     let restart = r
@@ -1203,6 +1239,18 @@ pub fn create_spec_with_oversubscription(
     } else {
         None
     };
+    let access = r
+        .access
+        .map(|config| -> Result<pb::EnvironmentAccessConfig, Status> {
+            if config.rules().is_empty() {
+                return Err(invalid("access requires 1..=100 HTTP rules"));
+            }
+            config
+                .validate()
+                .map_err(|error| invalid(&error.to_string()))?;
+            Ok(config.into())
+        })
+        .transpose()?;
     Ok(pb::EnvironmentSpec {
         snapshot_oversubscription: oversubscription
             .filter(|_| snapshot.is_some())
@@ -1212,6 +1260,7 @@ pub fn create_spec_with_oversubscription(
         run_policy: None,
         compatibility: None,
         runtime_profile,
+        access,
         id: format!("{}-{}", r.namespace, r.name),
         tenant_id: caller.tenant_id.clone(),
         image: root.imageurl.trim().into(),

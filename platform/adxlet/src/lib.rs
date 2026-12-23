@@ -8,6 +8,8 @@ pub mod admin;
 pub mod checkpoint;
 pub mod control_stream;
 mod controller;
+pub mod egress_config;
+pub mod egress_control;
 pub mod execd_history;
 mod local;
 pub use local::LocalReservation;
@@ -356,6 +358,22 @@ pub trait RuntimeDriver: Send + Sync {
             failure: None,
         })
     }
+    /// Use the same effective network as create/restore when replacing an ACL.
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        if spec.access.is_some() {
+            return Err(Error::Invalid(
+                "runtime does not support selective egress".into(),
+            ));
+        }
+        let options = &spec.execution;
+        self.set_network_policy(
+            id,
+            options.network.as_ref(),
+            &options.ports,
+            options.tunnel_http_port,
+        )
+        .await
+    }
     /// Atomically replace the complete runtime network policy. `None` clears it.
     async fn set_network_policy(
         &self,
@@ -664,6 +682,23 @@ pub(crate) struct Services {
     metrics: metrics::Metrics,
     health_failure_threshold: Option<u32>,
     upgrade: Arc<upgrade::UpgradeGate>,
+    /// The node's handle on its Egress data plane once the node
+    /// configuration carries an `egress` section; access-managed
+    /// environments cannot start or resume without it.
+    egress: Option<Arc<egress_control::EgressControl>>,
+    /// Only map lookup holds the node lock. Each controller serializes its
+    /// own installs and releases with Relay replay through a separate slot.
+    egress_bindings: Mutex<BTreeMap<String, EgressSlot>>,
+}
+
+// A queued replay can outlive removal from the map. Clearing the slot
+// before teardown prevents that replay from reviving an old execution.
+type EgressSlot = Arc<tokio::sync::Mutex<Option<EgressBinding>>>;
+
+struct EgressBinding {
+    identity: adx_core::runtime::RuntimeIdentity,
+    sandbox_ip: Option<std::net::IpAddr>,
+    config: adx_core::inline_access::EnvironmentAccessConfig,
 }
 
 impl Services {
@@ -685,6 +720,99 @@ impl Services {
     async fn reopen_route(&self, record: &EnvironmentRecord) -> Result<()> {
         let _execution = self.execution(record, "route").await?;
         self.routes.reopen(record).await
+    }
+
+    /// Ordinary sandboxes stay DIRECT. Keep the desired binding on a
+    /// transient failure so both Relay replay and controller recovery can
+    /// retry it. Failed starts withdraw it through normal cleanup.
+    async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<()> {
+        let Some(config) = &record.spec.access else {
+            return Ok(());
+        };
+        let control = self.egress.as_ref().ok_or_else(|| {
+            Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )
+        })?;
+        let slot = self
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .entry(record.spec.id.clone())
+            .or_default()
+            .clone();
+        let mut current = slot.lock().await;
+        let binding = current.insert(EgressBinding {
+            identity: execution_identity(record),
+            sandbox_ip: record.runtime.ip,
+            config: config.clone(),
+        });
+        Box::pin(binding.install(control)).await
+    }
+
+    async fn forget_egress(&self, environment_id: &str, runtime_id: Option<&str>) {
+        let slot = self
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(environment_id)
+            .cloned();
+        if let Some(slot) = slot {
+            let mut current = slot.lock().await;
+            if runtime_id.is_some_and(|id| {
+                current
+                    .as_ref()
+                    .is_none_or(|binding| binding.identity.runtime_id != id)
+            }) {
+                return;
+            }
+            *current = None;
+            self.egress_bindings
+                .lock()
+                .expect("shared state lock poisoned")
+                .remove(environment_id);
+        }
+    }
+
+    async fn drop_egress(&self, environment_id: &str) {
+        if let Some(control) = &self.egress {
+            self.forget_egress(environment_id, None).await;
+            control.drop_environment(environment_id).await;
+        }
+    }
+
+    async fn drop_egress_binding(&self, environment_id: &str) {
+        if let Some(control) = &self.egress {
+            self.forget_egress(environment_id, None).await;
+            control.drop_binding_for_restart(environment_id).await;
+        }
+    }
+
+    async fn drop_egress_runtime(&self, runtime: &RuntimeObservation) {
+        if let Some(control) = &self.egress {
+            self.forget_egress(&runtime.environment_id, Some(&runtime.runtime_id))
+                .await;
+            control.drop_runtime(&runtime.runtime_id).await;
+        }
+    }
+}
+
+impl EgressBinding {
+    async fn install(&self, control: &egress_control::EgressControl) -> Result<()> {
+        control
+            .install(&self.identity, self.sandbox_ip, self.config.clone())
+            .await
+    }
+}
+
+/// The execution identity of a node record: what the data plane binds an
+/// access configuration to.
+fn execution_identity(record: &EnvironmentRecord) -> adx_core::runtime::RuntimeIdentity {
+    adx_core::runtime::RuntimeIdentity {
+        environment_id: record.spec.id.clone(),
+        runtime_id: record.runtime.id.clone(),
+        ownership_generation: record.assignment.generation,
     }
 }
 
@@ -804,6 +932,8 @@ impl Adxlet {
                 metrics: metrics::Metrics::default(),
                 health_failure_threshold: None,
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
+                egress: None,
+                egress_bindings: Mutex::new(BTreeMap::new()),
             }),
             environments: Arc::default(),
             reconciliation_overflow: Arc::default(),
@@ -857,6 +987,48 @@ impl Adxlet {
             .ok_or(Error::Conflict)?
             .pressure_pause_options = options;
         Ok(self)
+    }
+
+    /// Attach the node's handle on its Egress data plane. Configure before
+    /// obtaining any Environment handles; access-managed environments
+    /// cannot start or resume without it once attached here.
+    pub fn with_egress(mut self, control: Arc<egress_control::EgressControl>) -> Result<Self> {
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .egress = Some(control);
+        Ok(self)
+    }
+
+    /// Replay every live binding after Relay restarts. Bound concurrent
+    /// connections and finish other environments even if one is refused.
+    pub async fn replay_egress_adoption(&self) -> Result<()> {
+        use futures_util::{stream, StreamExt};
+
+        let Some(control) = &self.services.egress else {
+            return Ok(());
+        };
+        let slots: Vec<_> = self
+            .services
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let mut installs = stream::iter(slots)
+            .map(|slot| async move {
+                let current = slot.lock().await;
+                match current.as_ref() {
+                    Some(binding) => binding.install(control).await,
+                    None => Ok(()),
+                }
+            })
+            .buffer_unordered(8);
+        let mut result = Ok(());
+        while let Some(outcome) = installs.next().await {
+            result = result.and(outcome);
+        }
+        result
     }
 
     pub fn with_runtime_control(

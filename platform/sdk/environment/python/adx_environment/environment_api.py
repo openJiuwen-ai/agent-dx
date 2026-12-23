@@ -5,6 +5,7 @@ plane. Commands, filesystem operations, shell sessions, direct file transfer,
 and reverse tunnel helpers are exposed as Python objects on ``Environment``.
 """
 
+import contextlib
 import logging
 import os
 import random
@@ -29,6 +30,7 @@ from .types import (
     VolumeInfo,
     _volume_id,
     NetworkPolicy,
+    Access,
     PauseResult,
     PortForwarding,
     RestartPolicy,
@@ -436,6 +438,7 @@ class Environment:
         storage_mb: Optional[int] = None,
         storage_limit_mb: int = 0,
         network: Optional[NetworkPolicy] = None,
+        access: Optional[Access] = None,
         data_plane_security: Optional[DataPlaneSecurityPolicy] = None,
         create_timeout: Optional[int] = None,
         connection: Optional[ConnectionConfig] = None,
@@ -529,6 +532,11 @@ class Environment:
                 from 1 through 86400. Defaults to 30.
             network: Optional creation-time network policy. Omitting it allows
                 unrestricted network access.
+            access: Optional inline egress access configuration. Omitting it
+                keeps the environment unmanaged (unrestricted egress).
+                Only selected HTTP endpoints use Egress. Rules and
+                their ``set_request_headers`` values follow the environment
+                lifecycle and are never returned in responses.
             connection: Explicit frontend and gateway connection settings.
                 Omitting it reads the existing ``ADX_*`` environment variables.
             data_plane_security: Optional per-environment ``tls`` or ``tls-token``
@@ -624,6 +632,8 @@ class Environment:
             raise ValueError("storage_limit_mb must be 0 or greater")
         if network is not None and not isinstance(network, NetworkPolicy):
             raise TypeError("network must be a NetworkPolicy or None")
+        if access is not None and not isinstance(access, Access):
+            raise TypeError("access must be an Access or None")
         if connection is not None and not isinstance(connection, ConnectionConfig):
             raise TypeError("connection must be a ConnectionConfig or None")
         if data_plane_security is not None and not isinstance(data_plane_security, DataPlaneSecurityPolicy):
@@ -778,6 +788,8 @@ class Environment:
             body["mounts"] = [mount.to_dict() for mount in mount_list]
         if network is not None and not network.is_empty:
             body["network"] = network.to_dict()
+        if access is not None:
+            body["access"] = access.to_dict()
         if data_plane_security is not None and data_plane_security.to_dict():
             body["dataPlane"] = data_plane_security.to_dict()
         if extra_config:
@@ -824,6 +836,8 @@ class Environment:
                 self._client.require_tunnel_http_timeout()
             if tunnel_max_inflight is not None:
                 self._client.require_tunnel_concurrency()
+            if access is not None:
+                self._client.require_inline_access()
             create_info = self._create(body)
             environment_id = create_info.get("environmentId")
             if not isinstance(environment_id, str) or not environment_id:
@@ -1267,12 +1281,13 @@ class Environment:
         if self._closed:
             raise RuntimeError("environment is closed")
         body = {} if policy is None or policy.is_empty else policy.to_dict()
-        result = self._client.update_network_policy(self._sid, body)
-        if not bool(result.get("success", False)):
-            raise EnvironmentError("network policy update was not acknowledged")
         tunnel = getattr(self, "_tunnel_client", None)
-        if tunnel is not None:
-            tunnel.reconnect()
+        with tunnel.policy_update() if tunnel is not None else contextlib.nullcontext():
+            result = self._client.update_network_policy(self._sid, body)
+            if not bool(result.get("success", False)):
+                raise EnvironmentError("network policy update was not acknowledged")
+            if tunnel is not None:
+                tunnel.reconnect()
 
     def _close(self, *, delete_remote: bool) -> None:
         if self._closed:

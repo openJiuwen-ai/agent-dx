@@ -92,8 +92,8 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1"]}` (authenticated; no envelope) |
-| Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId` and `failover` | `{"environmentId":"default-name","environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1","inline-access-v1"]}` (authenticated; no envelope); node readiness is checked separately |
+| Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId`, `failover` and `access` | `{"environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested; access-managed Environments include `access` with the applied state |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
 | List reusable snapshots | `GET /api/environment/v1/snapshots?name=&environmentId=&pageToken=&pageSize=` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService; a non-empty `environmentId` keeps only snapshots captured from that source Environment |
@@ -258,6 +258,120 @@ separate EXECD HTTP data path.
 For snapshot creation, the enabled oversubscription policy derives each new request from an explicit limit, an explicit request used as the limit, or the saved effective limit, in that order. Without the policy, omitted/zero requests and limits inherit independently and explicit values may change. Limits must cover requests, and runtime restore compatibility is checked separately. Existing Environments and resumes retain their recorded resources.
 
 Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
+
+## Inline access
+
+On runtimes advertising selective delivery, `access` adds HTTP constraints to selected destinations without
+changing the underlying ACL. Omit it to preserve the original network path.
+An empty object is invalid. Provide 1 through 100 rules:
+
+```json
+{
+  "name": "build-agent",
+  "runtime": "runsc",
+  "image": "example/builder:latest",
+  "access": {
+    "inlinePolicy": {
+      "rules": [
+        {
+          "match": {
+            "scheme": "http",
+            "host": "reports.example.test",
+            "port": 80,
+            "method": "POST",
+            "pathExact": "/v1/reports"
+          },
+          "setRequestHeaders": {
+            "X-Report-Source": "build-agent"
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+Each rule requires an exact domain `host`; `scheme` is fixed to `http` and
+defaults to it, `port` defaults to 80, and `method` and `pathExact` are optional.
+`pathExact` starts with `/`, contains no query string and is matched against the
+request path after the query is split off. Rules with the same match criteria
+may not set different headers. `setRequestHeaders` is a case-insensitively
+unique map of header names to non-empty, non-whitespace printable ASCII values
+of at most 8192 bytes without newlines. Control headers such as `Host`,
+`Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade` are rejected.
+Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
+`access: null` is invalid, and duplicate JSON object keys are rejected.
+
+Configuring `access` requires an administrator API key. Callers without that
+permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
+node must advertise the requested runtime in `ADX_INLINE_ACCESS` (for example `v1:runc,runsc`). Legacy `v1` covers runsc only. Use a stateful network policy.
+Access selects a domain and TCP port, not a node alias. The sandbox must resolve
+the name through sandboxd. New connections follow the IPv4 answers learned for
+that sandbox until replaced or expired. Without a live match the original ACL
+applies; default ALLOW can deliver directly. Under default DENY, only an exact
+outbound TCP domain and port permit can be marked for proxying. Access never
+creates a permit under default DENY. DNS expiry or address rotation does not
+reroute an established selective TCP flow or interrupt its in-flight response.
+Explicit ACL changes can still stop the flow. A subsequent HTTP request, even
+on a reused connection, must pass the current Host and destination checks.
+Header values are ordinary configuration,
+not a secret store. The field is never silently dropped. The same `access` value is
+serialized on ordinary creates and snapshot creates; clients must pass it
+explicitly when they want it.
+
+On success the decoded create result reports only the applied state, never header
+values:
+
+```json
+{
+  "environmentId": "build-agent",
+  "status": "running",
+  "requestId": "...",
+  "access": {"revision": 1, "appliedRevision": 1, "state": "applied"}
+}
+```
+
+SSE `final` events use the same response shape. While the tenant and
+`X-Request-Id` association is retained, a valid replay resolves the original
+Environment even if the submitted rules differ. It does not change the rules or
+create another revision. Unmanaged Environments omit `access`. Requesting
+`access` for an existing unmanaged Environment fails with `FAILED_PRECONDITION`.
+Instance and lifecycle views omit rules and header values.
+
+At request time the Egress data plane enforces the rules independently of the
+network ACL, which still applies first. Each HTTP/1.1 request on a managed
+client connection is parsed, re-checked against the current source mapping and
+rules, and forwarded only when its Host, port and resolved destination agree
+with the actual destination endpoint. Other HTTP Hosts on the same endpoint
+receive no injected headers. A method/path miss on a selected Host is denied.
+Same-name headers are replaced case-insensitively. No
+authorization or header value carries over to the next request on a reused
+connection. Policy, destination verification and header replacement failures
+return `403 egress denied` before connecting upstream. An unmapped source
+receives `451`. Invalid Host or Content-Length returns `400`, a first-packet
+timeout returns `408`, other unsupported request syntax or protocols return
+`501`, and TLS or an unreachable upstream returns `502`. These failures close
+the connection. Responses are forwarded with their framing (`Content-Length`,
+`chunked`, or no body for HEAD/204/304) and hop-by-hop headers removed; the
+client connection remains reusable unless the client sent `Connection: close`
+or the response is close-delimited. Requests may use either Content-Length
+or one `Transfer-Encoding: chunked` header. Uploads stream to the upstream;
+ambiguous lengths, request chunk extensions and trailers are unsupported.
+Malformed body framing closes the exchange; an upstream may already have
+received a partial body. HTTPS, CONNECT and protocol upgrades
+are rejected fail-closed, as are unsupported or
+malformed upstream response framings (see
+[Egress data plane hosting](../../../docs/testing/relay-process-modes.md#内联访问规则与请求头)).
+Audit records carry `environment_id`, `policy_revision` (`1`), `rule_index`
+(zero-based in submission order) and header names only; header values never
+appear in logs, errors, audit records or read responses.
+
+The platform stores rules and header values as plain configuration in the
+Environment record. Use only non-secret request headers. There is no
+field-level encryption or credential lifecycle for these values. Pause
+withdraws the runtime binding and retains the configuration. Resume reinstalls
+it before readiness. Delete stops injection. Snapshot creation and Fork do
+not transfer rules to a new Environment. Supply `access` explicitly on create.
 
 ## Idle pause and auto resume
 
@@ -564,48 +678,52 @@ multiple sandboxes accessing the same directory.
 
 
 For runsc host/Volume bind mounts, callers may explicitly request
-`options: ["rw", "disable_file_handle_sharing"]`. ADXlet temporarily normalizes
-only this requested option in the node-to-sandboxd request: one copy for local
-sources, no input copy for NFS/FUSE where the pinned runsc automatically adds it.
-The persisted spec is unchanged. This workaround is removable once runsc's
-automatic append is idempotent; it is not enabled for unmarked mounts or other
-runtimes. Failure to observe a prepared source, including unresolved autofs,
-fails creation/restore rather than guessing its filesystem type.
+`options: ["rw", "disable_file_handle_sharing"]`. The component preparing the source normalizes
+this option once for runsc. Adxlet handles existing and legacy mounts.
+For delegated creation sandboxd observes the opened directory, keeping one
+copy locally and letting runsc supply its automatic copy on NFS/FUSE. An
+unresolved autofs source fails the operation. The persisted spec is unchanged.
 
-`create_if_missing` is an optional boolean on each mount (default `false`). It is
-accepted only for Local bind sources; other sources/types return InvalidArgument.
-Activator forwards it with the rendered path. Environment storage and RPC retain
-it, and adxlet applies it before both sandbox start and restore; sandboxd receives
-the resulting ordinary Local mount. No node directory policy is required.
+`create_if_missing` is an optional boolean for Local directory binds. False
+or omitted grants no creation permission. Invalid types or source combinations
+return InvalidArgument. The API Server checks path syntax, the denylist and
+`allowed_host_paths` before scheduling. The Environment spec retains the flag.
+Adxlet checks the selected runtime on each start and restore. With
+`supports_host_path_creation` it forwards the intent and creation options to
+sandboxd without touching the source. A failed preparation fails the operation.
+A legacy backend keeps Adxlet's leaf-only initialization.
 
-When enabled, only the final source directory is created (mode 0755 subject to the
-node umask, owned by the node process). Its parents must already exist. All source
-components are opened without following symlinks. Existing directories and their
-ownership are preserved; existing regular files are rejected. I/O failures prevent
-runtime creation. This flag is permission to recreate a missing directory on a
-later request; it is not a data-loss detector or an exclusive-access lock. Deployment
-must provision the shared parent, verify SFS before admission, and restrict Local
-mount APIs to trusted callers. No data is deleted when the sandbox is deleted.
+For a delegated directory bind, a non-creating target may use the same source
+with trailing slashes. Adxlet sends the creator's spelling for both targets.
+It does not resolve symlinks, rewrite interior components or grant creation to
+the other target. A missing source with no creator still fails.
 
+sandboxd prepares each shared directory once, in the order of the first
+creation request for each source. To set attributes on a new parent, request
+the parent before its child. A non-creating target for the child may appear
+anywhere. Targets keep their order and independent runsc options. Existing
+directories retain their attributes on retries and restore.
+
+On an [enabled worker](../../../docs/deployment/standalone.md#hostpath),
+sandboxd verifies the exact backing mount and rejects symlinks, nested mounts
+and non-directory components even when creation is disabled. With the flag
+enabled it creates missing directories below that root, never the root itself. Outside
+configured roots the parent must already exist. New parents and default leaves
+use 0755 subject to the creating process's umask and filesystem inheritance.
+Existing directories retain their data, ownership and permissions. Deletion
+leaves the data in place. Creation can recreate a missing directory on restore
+but cannot recover lost data or coordinate application writers.
 
 Local mounts with `create_if_missing: true` may also specify
 `"create_options":{"uid":10001,"gid":10001,"mode":"0700"}`. All three fields
-are required: uid/gid are integers from 0 through 4294967294, and mode is a
-four-digit octal string from `0000` through `0777`. Invalid attributes or
-`create_options` without `create_if_missing: true` return InvalidArgument (HTTP 400).
-The options pass through Environment storage and RPC to adxlet. Only newly created
-directories receive these attributes; existing data, ownership and permissions
-remain unchanged. Without these options, the default creation behavior above
-is preserved. The node creates the final directory directly and sets ownership
-and permissions through its descriptor only when this call created it. Concurrent
-mkdir calls that find an existing directory reuse it without changing attributes.
-Creation and attribute initialization are not atomic: concurrent first use or a
-process interruption can observe incomplete attributes. Permission or filesystem
-errors fail this start/restore attempt and leave the directory for operator repair;
-existing directories are never automatically repaired, removed or renamed. No
-fallback to more permissive access is applied. The shared filesystem must permit
-ownership and permission changes, with no renameat2 requirement. A node release
-supporting these options is required before templates use them; this behavior has local component coverage, not a runsc/SFS end-to-end claim.
+are required. UID and GID range from 0 through 4294967294. Mode is a four-digit
+octal string from `0000` through `0777`. Invalid attributes or options without
+creation return InvalidArgument (HTTP 400). These attributes apply exclusively
+to a newly created leaf. Under a verified root sandboxd publishes the
+initialized directory with `renameat2(RENAME_NOREPLACE)`, preserving a concurrent
+winner. The filesystem must support that operation and ownership changes.
+Legacy and unconfigured leaf-only paths initialize in place, so an interrupted
+initialization there may require operator repair.
 
 Instance summaries include runtime_id, sandbox_ip, node_id, generation and node_ip from the current assignment and runtime. These fields describe observed placement; they do not include execution environment variables or credentials.
 

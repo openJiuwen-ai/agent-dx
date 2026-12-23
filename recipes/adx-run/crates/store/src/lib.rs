@@ -13,6 +13,7 @@ mod redis_store;
 pub use redis_store::{BindingScanPage, RedisRepository};
 mod notifications;
 pub use notifications::{MetadataChange, RedisChanges};
+mod catalog;
 mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
@@ -79,7 +80,7 @@ impl Index {
     }
 }
 impl Key {
-    pub fn new(kind: &str, parts: &[&str]) -> Result<Self> {
+    fn validate_parts(kind: &str, parts: &[&str]) -> Result<()> {
         if !matches!(
             kind,
             "template"
@@ -106,6 +107,24 @@ impl Key {
         {
             return Err(Error::Invalid("invalid record key".into()));
         }
+        Ok(())
+    }
+    // Encoded tuple suffix, including the opening quote and closing bracket.
+    fn suffix(last: Option<&str>) -> Result<String> {
+        last.map_or_else(
+            || Ok(String::new()),
+            |id| adx_agent_core::encode_key_suffix(id).map_err(|e| Error::Invalid(e.to_string())),
+        )
+    }
+    fn prefix(kind: &str, parts: &[&str]) -> Result<String> {
+        Self::validate_parts(kind, parts)?;
+        Ok(format!(
+            "{kind}:{}",
+            adx_agent_core::encode_key_prefix(parts)
+        ))
+    }
+    pub fn new(kind: &str, parts: &[&str]) -> Result<Self> {
+        Self::validate_parts(kind, parts)?;
         let mut indexes = Vec::new();
         if kind == "snapshot-preparation" {
             indexes.push(Index::snapshot_preparations());
@@ -302,6 +321,19 @@ pub struct IndexScanPage {
 pub trait Repository: Send + Sync {
     async fn time_ms(&self) -> Result<u64> {
         Ok(adx_agent_core::unix_time_millis())
+    }
+    /// Sorted, unique keys without the namespace. Never return a partial scan.
+    async fn catalog_keys(
+        &self,
+        _kind: &str,
+        _parts: &[&str],
+        _last: Option<&str>,
+    ) -> Result<Vec<String>> {
+        Err(Error::Unavailable("catalog enumeration unavailable".into()))
+    }
+    /// Read a single bounded batch, in key order, skipping concurrent deletions.
+    async fn catalog_records(&self, _keys: &[String]) -> Result<Vec<(String, Record)>> {
+        Err(Error::Unavailable("catalog reads unavailable".into()))
     }
     async fn get(&self, key: &Key) -> Result<Option<Record>>;
     /// Read a scoped range in shard order. Redis batches sparse shards.
