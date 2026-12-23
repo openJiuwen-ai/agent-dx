@@ -78,7 +78,7 @@ impl RuntimeDriver for Dependencies {
     }
     async fn start(
         &self,
-        _spec: &EnvironmentSpec,
+        _launch: adxlet::RuntimeLaunch<'_>,
         _runtime_id: &str,
         _generation: u64,
         _devices: &[adx_core::scheduling::DeviceAllocation],

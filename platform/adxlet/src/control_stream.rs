@@ -49,13 +49,13 @@ impl Drop for Pending {
     }
 }
 struct Slot {
+    control_token_hash: [u8; 32],
     session: Mutex<Option<Session>>,
     status: watch::Sender<Option<RuntimeStatus>>,
     retired: AtomicBool,
 }
 struct Inner {
     slots: Mutex<HashMap<Key, Arc<Slot>>>,
-    secret: Vec<u8>,
     timeout: Duration,
     sequence: AtomicU64,
     events: mpsc::Sender<RuntimeIdentity>,
@@ -64,16 +64,15 @@ struct Inner {
 #[derive(Clone)]
 pub struct RuntimeControlHub(Arc<Inner>);
 impl RuntimeControlHub {
-    pub fn new(secret: Vec<u8>, timeout: Duration) -> Result<Self> {
-        if secret.len() < 32 || timeout.is_zero() {
+    pub fn new(timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
             return Err(Error::Invalid(
-                "runtime control secret and positive timeout required".into(),
+                "positive runtime control timeout required".into(),
             ));
         }
         let (events, receiver) = mpsc::channel(1024);
         Ok(Self(Arc::new(Inner {
             slots: Mutex::default(),
-            secret,
             timeout,
             sequence: AtomicU64::new(1),
             events,
@@ -82,16 +81,20 @@ impl RuntimeControlHub {
     }
     /// Arm before invoking Start: a fast Execd may register before Start returns.
     /// Reconciliation arms only records whose authoritative ownership is valid.
-    pub fn expect(&self, identity: &RuntimeIdentity) -> Result<()> {
+    pub fn expect(&self, identity: &RuntimeIdentity, control_token_hash: [u8; 32]) -> Result<()> {
         identity.validate()?;
         let mut slots = self.0.slots.lock().map_err(poisoned)?;
-        slots.entry(key(identity)).or_insert_with(|| {
+        let slot = slots.entry(key(identity)).or_insert_with(|| {
             Arc::new(Slot {
+                control_token_hash,
                 session: Mutex::default(),
                 status: watch::channel(None).0,
                 retired: AtomicBool::new(false),
             })
         });
+        if slot.control_token_hash != control_token_hash {
+            return Err(Error::Conflict);
+        }
         Ok(())
     }
     pub fn take_events(&self) -> Result<mpsc::Receiver<RuntimeIdentity>> {
@@ -437,12 +440,15 @@ impl pb::runtime_control_service_server::RuntimeControlService for RuntimeContro
                 "positive runtime revision required",
             ));
         }
-        verify_token(&self.0.secret, &status.identity, &hello.token)
-            .map_err(|_| Status::unauthenticated("invalid execution credential"))?;
         let identity = status.identity.clone();
+        // Do not disclose which executions are registered to unauthenticated peers.
         let slot = self
             .slot(&identity)
-            .map_err(|_| Status::failed_precondition("execution is not expected on this node"))?;
+            .and_then(|slot| {
+                verify_token(&slot.control_token_hash, &hello.token)?;
+                Ok(slot)
+            })
+            .map_err(|_| Status::unauthenticated("invalid execution credential"))?;
         let session_id = self
             .0
             .sequence
@@ -521,9 +527,9 @@ mod tests {
     }
     #[tokio::test]
     async fn failed_required_service_emits_a_generic_runtime_event() {
-        let hub = RuntimeControlHub::new(vec![1; 32], Duration::from_secs(1)).unwrap();
+        let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
         let mut events = hub.take_events().unwrap();
-        hub.expect(&identity()).unwrap();
+        hub.expect(&identity(), [1; 32]).unwrap();
         let slot = hub.slot(&identity()).unwrap();
         let (commands, _receiver) = mpsc::channel(16);
         *slot.session.lock().unwrap() = Some(Session {
@@ -556,8 +562,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_request_releases_its_pending_reply_slot() {
-        let hub = RuntimeControlHub::new(vec![1; 32], Duration::from_secs(60)).unwrap();
-        hub.expect(&identity()).unwrap();
+        let hub = RuntimeControlHub::new(Duration::from_secs(60)).unwrap();
+        hub.expect(&identity(), [1; 32]).unwrap();
         let slot = hub.slot(&identity()).unwrap();
         let (commands, mut receiver) = mpsc::channel(16);
         *slot.session.lock().unwrap() = Some(Session {
@@ -589,8 +595,8 @@ mod tests {
     }
     #[tokio::test]
     async fn superseded_stream_cannot_publish_or_clear_replacement_status() {
-        let hub = RuntimeControlHub::new(vec![1; 32], Duration::from_secs(1)).unwrap();
-        hub.expect(&identity()).unwrap();
+        let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
+        hub.expect(&identity(), [1; 32]).unwrap();
         let slot = hub.slot(&identity()).unwrap();
         let (commands, _receiver) = mpsc::channel(16);
         *slot.session.lock().unwrap() = Some(Session {
@@ -607,30 +613,34 @@ mod tests {
         assert!(hub.is_empty());
     }
     #[test]
-    fn node_key_survives_process_configuration_reload() {
-        use std::os::unix::fs::PermissionsExt;
+    fn control_stream_configuration_needs_no_node_key() {
+        let config = serde_json::from_str::<StreamConfig>(
+            r#"{"listen":"127.0.0.1:19003","advertised_address":"http://127.0.0.1:19003"}"#,
+        );
+        config.unwrap().validate().unwrap();
         let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("runtime-control-key");
+        let legacy: StreamConfig = serde_json::from_value(serde_json::json!({
+            "listen": "127.0.0.1:19003",
+            "advertised_address": "http://127.0.0.1:19003",
+            "key_file": key,
+        }))
+        .unwrap();
+        legacy.validate().unwrap();
+        assert!(!key.exists());
+    }
+
+    #[test]
+    fn control_stream_rejects_hostname_and_rekey_of_live_execution() {
         let config = StreamConfig {
             listen: "127.0.0.1:19003".parse().unwrap(),
-            advertised_address: "http://127.0.0.1:19003".into(),
-            key_file: temp.path().join("secrets/key"),
-        };
-        let hostname = StreamConfig {
-            listen: config.listen,
             advertised_address: "http://node.example:19003".into(),
-            key_file: temp.path().join("hostname-key"),
+            _legacy_key_file: Default::default(),
         };
-        assert!(hostname.load_key().is_err());
-        assert!(!hostname.key_file.exists());
-        let first = config.load_key().unwrap();
-        assert_eq!(first, config.load_key().unwrap());
-        assert_eq!(
-            std::fs::metadata(&config.key_file)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        assert!(config.validate().is_err());
+        let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
+        hub.expect(&identity(), [1; 32]).unwrap();
+        hub.expect(&identity(), [1; 32]).unwrap();
+        assert!(hub.expect(&identity(), [2; 32]).is_err());
     }
 }

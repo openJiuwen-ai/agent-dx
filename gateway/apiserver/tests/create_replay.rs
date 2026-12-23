@@ -2726,6 +2726,7 @@ async fn instance_details_preserve_visibility_configuration_and_read_only_lookup
                 ..Default::default()
             }),
             runtime: Some(pb::Runtime {
+                control_token_hash: vec![1; 32],
                 id: "other-api+agent-7".into(),
                 ip: "100.64.1.2".into(),
             }),

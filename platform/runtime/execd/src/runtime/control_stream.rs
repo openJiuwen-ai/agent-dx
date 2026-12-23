@@ -217,7 +217,7 @@ mod tests {
     }
     #[tokio::test]
     async fn activity_burst_updates_stream_without_lifecycle_revision_change() {
-        use adx_protocol::runtime_stream::execution_token;
+        use adx_protocol::runtime_stream::token_hash;
         use adxlet::control_stream::RuntimeControlHub;
         const ISOLATED_ENV: &str = "ADX_EXECD_CONTROL_ACTIVITY_TEST_ISOLATED";
         if std::env::var_os(ISOLATED_ENV).is_none() {
@@ -241,14 +241,14 @@ mod tests {
             runtime_id: "activity-1".into(),
             ownership_generation: 1,
         };
-        let secret = b"0123456789abcdef0123456789abcdef";
-        let hub = RuntimeControlHub::new(secret.to_vec(), Duration::from_secs(1)).unwrap();
-        hub.expect(&identity).unwrap();
+        let token = "aa".repeat(32);
+        let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
+        hub.expect(&identity, token_hash(&token)).unwrap();
         let controller = Controller::new(identity.clone(), Arc::new(Hooks)).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = ControlStreamConfig {
             address: format!("http://{}", listener.local_addr().unwrap()),
-            token: execution_token(secret, &identity).unwrap(),
+            token,
         };
         let server_hub = hub.clone();
         let server = tokio::spawn(async move {

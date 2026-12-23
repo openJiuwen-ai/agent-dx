@@ -123,6 +123,7 @@ async fn fixture() -> (
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: format!("{}-{}", spec.id, assignment.generation),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

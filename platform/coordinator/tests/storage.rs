@@ -95,6 +95,7 @@ fn running(spec: EnvironmentSpec, assignment: Assignment) -> EnvironmentRecord {
         restart_attempts: 0,
         restart_pending: false,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: format!("{}-{}", spec.id, assignment.generation),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -667,10 +668,17 @@ async fn conflicting_commits_never_publish_a_partial_route() {
     };
     s.reserve(spec("i"), a.clone()).await.unwrap();
     let r = running(spec("i"), a);
+    let mut missing = r.clone();
+    missing.runtime.control_token_hash = None;
+    assert!(s.commit(missing).await.is_err());
     let (x, y) = tokio::join!(s.commit(r.clone()), s.commit(r.clone()));
     x.unwrap();
     y.unwrap();
     let before = s.snapshot().await.unwrap();
+    let mut rekeyed = r.clone();
+    rekeyed.revision += 1;
+    rekeyed.runtime.control_token_hash = Some([2; 32]);
+    assert_eq!(s.commit(rekeyed).await, Err(Error::Conflict));
     let mut forged = r.clone();
     forged.spec.tenant_id = "another".into();
     assert_eq!(s.commit(forged).await, Err(Error::Conflict));
@@ -729,6 +737,15 @@ async fn aof_crash_restart_preserves_state_and_reconnect_does_not_change_epoch()
     let restarted = rig.store().await.begin(1).await.unwrap();
     let after = restarted.snapshot().await.unwrap();
     assert_eq!(after.environments, before.environments);
+    assert_eq!(
+        after.environments["i"]
+            .result
+            .as_ref()
+            .unwrap()
+            .runtime
+            .control_token_hash,
+        Some([1; 32])
+    );
     assert!(after.generation > before.generation);
     assert!(restarted.epoch() > s.epoch());
     assert_eq!(
@@ -1574,6 +1591,8 @@ async fn recovery_assignment_is_durable_and_old_generation_cannot_publish() {
     r.revision = 1000;
     assert_eq!(restarted.commit(r).await, Err(Error::Conflict));
     let mut restored = saved.result.unwrap();
+    assert!(restored.runtime.control_token_hash.is_none());
+    restored.runtime.control_token_hash = Some([2; 32]);
     restored.state = EnvironmentState::Running;
     restored.resources_held = true;
     restored.runtime.ip = Some("10.0.0.3".parse().unwrap());

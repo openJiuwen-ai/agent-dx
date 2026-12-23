@@ -368,6 +368,7 @@ async fn maintenance_retirement_lost_reply_recovers_members_ledger_and_business_
     let stored = session.reserve(spec, assignment).await.unwrap();
     let mut record = stored.effective_record();
     record.state = EnvironmentState::Running;
+    record.runtime.control_token_hash = Some([1; 32]);
     record.revision = 2;
     record.runtime.ip = Some("10.0.0.2".parse().unwrap());
     session.commit(record).await.unwrap();
@@ -458,6 +459,7 @@ async fn maintenance_resume_joins_slow_metadata_before_advancing_its_round() {
         .unwrap();
     let mut record = stored.effective_record();
     record.state = EnvironmentState::Running;
+    record.runtime.control_token_hash = Some([1; 32]);
     record.revision = 1;
     record.runtime.ip = Some("10.0.0.2".parse().unwrap());
     session.commit(record.clone()).await.unwrap();

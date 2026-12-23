@@ -25,7 +25,7 @@ struct Runtime {
 impl RuntimeDriver for Runtime {
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -79,6 +79,7 @@ fn record() -> EnvironmentRecord {
         state: EnvironmentState::Starting,
         revision: 1,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "i-1".into(),
             ip: Some("127.0.0.1".parse().unwrap()),
         },
@@ -325,9 +326,7 @@ async fn terminal_readiness_failure_is_not_retried_as_transport_error() {
 #[tokio::test]
 async fn explicit_probe_and_timeout_diagnosis_use_http_without_readiness_polling() {
     let (port, _server, requests) = serve(r#"{"identity":{"environment_id":"i","runtime_id":"i-1","ownership_generation":1},"revision":2,"phase":"failed","failure":{"kind":"healthcheck_failed","message":"HTTP 503","consecutive_failures":3,"http_status":503},"checkpoint":null,"active_requests":0,"active_commands":0}"#, None).await;
-    let hub =
-        adxlet::control_stream::RuntimeControlHub::new(vec![7; 32], Duration::from_millis(100))
-            .unwrap();
+    let hub = adxlet::control_stream::RuntimeControlHub::new(Duration::from_millis(100)).unwrap();
     let record = record();
     let client =
         adxlet::runtime_control::RuntimeControlClient::new(port, Duration::from_millis(100))

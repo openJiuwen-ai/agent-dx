@@ -486,12 +486,13 @@ impl Jiuwenbox {
 
     fn plan(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         root: &Path,
     ) -> Result<(Value, Value)> {
+        let spec = launch.spec;
         if spec.execution.prefer_image_path == Some(true) || spec.execution.process_user.is_some() {
             return Err(Error::Invalid(
                 "preferImagePath and processUser require sandboxd".into(),
@@ -549,7 +550,7 @@ impl Jiuwenbox {
         }
         // The backend image binding uses the runtime profile PATH.
         let mut request =
-            sandboxd::build_start_request(spec, id, generation, devices, &common, false)?;
+            sandboxd::build_start_request(launch, id, generation, devices, &common, false)?;
         request.envs.remove("ADX_CHECKPOINT_HANDOFF_FILE");
         request.envs.remove("ADX_ENV_FILE");
         request.envs.remove("ADX_EXECD_CONTROL_SOCKET_PATH");
@@ -732,13 +733,10 @@ impl Jiuwenbox {
         &self,
         spec: EnvironmentSpec,
         id: String,
-        generation: u64,
-        devices: Vec<DeviceAllocation>,
+        plan: (Value, Value),
         deadline: Instant,
     ) -> Result<IpAddr> {
-        let result = self
-            .start_backend(&spec, &id, generation, &devices, deadline)
-            .await;
+        let result = self.start_backend(&spec, &id, plan, deadline).await;
         if result.is_err() {
             self.state.update(&id, |r| r.phase = Phase::Failed).await?;
             if let Err(error) = self.cleanup(&id).await {
@@ -767,15 +765,13 @@ impl Jiuwenbox {
         &self,
         spec: &EnvironmentSpec,
         id: &str,
-        generation: u64,
-        devices: &[DeviceAllocation],
+        (body, exec): (Value, Value),
         deadline: Instant,
     ) -> Result<IpAddr> {
         self.still_starting(id, deadline).await?;
-        let root = self.prepare_bootstrap().await?;
+        self.prepare_bootstrap().await?;
         crate::managed_mounts::prepare(spec).await?;
         self.write_process(spec, id).await?;
-        let (body, exec) = self.plan(spec, id, generation, devices, &root)?;
         self.still_starting(id, deadline).await?;
         let response = self
             .client
@@ -1055,13 +1051,13 @@ impl RuntimeDriver for Jiuwenbox {
     }
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
     ) -> Result<IpAddr> {
         self.start_with_deadline(
-            spec,
+            launch,
             id,
             generation,
             devices,
@@ -1071,12 +1067,13 @@ impl RuntimeDriver for Jiuwenbox {
     }
     async fn start_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         deadline: Instant,
     ) -> Result<IpAddr> {
+        let spec = launch.spec;
         if Instant::now() >= deadline {
             return Err(Error::DeadlineExceeded(
                 "Jiuwenbox create expired before admission".into(),
@@ -1088,7 +1085,7 @@ impl RuntimeDriver for Jiuwenbox {
             ));
         }
         // Validate every parameter before reserving an ID or touching the host.
-        self.plan(spec, id, generation, devices, &self.root())?;
+        let plan = self.plan(launch, id, generation, devices, &self.root())?;
         let gate = self.gate(id);
         let lock = tokio::time::timeout_at(deadline, gate.lock_owned())
             .await
@@ -1136,13 +1133,12 @@ impl RuntimeDriver for Jiuwenbox {
         let driver = self.clone();
         let owned_spec = spec.clone();
         let owned_id = id.to_owned();
-        let owned_devices = devices.to_vec();
         // Keep the sandbox.create context on the start task so failure cleanup
         // logs emitted by start_owned stay correlated.
         let task = tokio::spawn(adx_observability::trace::with_current_context(async move {
             let _lock = lock;
             driver
-                .start_owned(owned_spec, owned_id, generation, owned_devices, deadline)
+                .start_owned(owned_spec, owned_id, plan, deadline)
                 .await
         }));
         match tokio::time::timeout_at(deadline, task).await {

@@ -375,6 +375,13 @@ impl TryFrom<control::EnvironmentRecord> for adx_core::EnvironmentRecord {
             restart_attempts: v.restart_attempts,
             restart_pending: v.restart_pending,
             runtime: adx_core::Runtime {
+                control_token_hash: if runtime.control_token_hash.is_empty() {
+                    None
+                } else {
+                    Some(runtime.control_token_hash.try_into().map_err(|_| {
+                        Error::Invalid("invalid runtime control token hash length".into())
+                    })?)
+                },
                 id: runtime.id,
                 ip: runtime_ip,
             },
@@ -419,6 +426,11 @@ impl TryFrom<adx_core::EnvironmentRecord> for control::EnvironmentRecord {
             failure: v.failure.map(|failure| Box::new(failure.into())),
             observation: v.observation.map(Into::into),
             runtime: Some(control::Runtime {
+                control_token_hash: v
+                    .runtime
+                    .control_token_hash
+                    .map(Vec::from)
+                    .unwrap_or_default(),
                 id: v.runtime.id,
                 ip: v.runtime.ip.map(|ip| ip.to_string()).unwrap_or_default(),
             }),

@@ -25,6 +25,39 @@ async fn claimant(session: &adx_coordinator::storage::Session, id: &str, boot: &
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn invalidated_pending_execution_accepts_its_first_hash_only_on_cleanup() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let claim = claimant(&session, "lost", "boot").await;
+    session.claim(spec("failed"), &claim).await.unwrap();
+    session.claim(spec("deleted"), &claim).await.unwrap();
+    let lost = session.invalidate_node("lost", "boot").await.unwrap();
+
+    for (id, state) in [
+        ("failed", EnvironmentState::Failed),
+        ("deleted", EnvironmentState::Deleted),
+    ] {
+        let mut late = lost.environments[id].result.clone().unwrap();
+        assert_eq!(late.runtime.control_token_hash, None);
+        late.revision += 1;
+        late.runtime.control_token_hash = Some([1; 32]);
+        late.resources_held = true;
+        assert_eq!(session.commit(late.clone()).await, Err(Error::Conflict));
+        late.resources_held = false;
+        late.state = state;
+        assert_eq!(session.commit(late.clone()).await.unwrap(), late);
+        if state == EnvironmentState::Failed {
+            late.revision += 1;
+            late.runtime.control_token_hash = None;
+            assert_eq!(session.commit(late.clone()).await, Err(Error::Conflict));
+            late.runtime.control_token_hash = Some([2; 32]);
+            assert_eq!(session.commit(late).await, Err(Error::Conflict));
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn delayed_claim_is_fenced_on_both_sides_of_session_close() {
     for direction in [1, 2] {
         let rig = common::Redis::new().await;
@@ -461,4 +494,70 @@ async fn startup_rebuilds_an_incomplete_member_index_before_exposing_the_session
     assert!(old.claim(spec("old-epoch-late"), &claim).await.is_err());
     next.invalidate_node("old", "boot").await.unwrap();
     assert!(next.get("retained-member").await.unwrap().invalidated);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn startup_quarantines_only_running_without_a_control_hash() {
+    let rig = common::Redis::new().await;
+    let store = rig.store().await;
+    let session = store.begin(1).await.unwrap();
+    claimant(&session, "old", "boot").await;
+    for (id, generation) in [("legacy", 1), ("live", 2)] {
+        let assignment = Assignment {
+            environment_id: id.into(),
+            node_id: "old".into(),
+            shard_id: 0,
+            generation,
+            devices: vec![],
+        };
+        session.reserve(spec(id), assignment.clone()).await.unwrap();
+        session.commit(running(spec(id), assignment)).await.unwrap();
+    }
+    let live = session.get("live").await.unwrap();
+    let mut legacy = session.get("legacy").await.unwrap();
+    legacy.result.as_mut().unwrap().runtime.control_token_hash = None;
+    let mut admin = redis::Client::open(rig.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut malformed = legacy.clone();
+    malformed.result.as_mut().unwrap().runtime.ip = None;
+    for record in [&malformed, &legacy] {
+        redis::cmd("HSET")
+            .arg("adx:{test}:control:v1")
+            .arg("environment:legacy")
+            .arg(serde_json::to_string(record).unwrap())
+            .query_async::<usize>(&mut admin)
+            .await
+            .unwrap();
+        if record == &malformed {
+            assert!(matches!(store.begin(1).await, Err(Error::Unavailable(_))));
+        }
+    }
+
+    let recovered = store.begin(1).await.unwrap();
+    let stored = recovered.get("legacy").await.unwrap();
+    let failed = stored.result.as_ref().unwrap();
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert_eq!(failed.revision, 3);
+    assert!(failed.runtime.ip.is_none());
+    assert!(failed.runtime.control_token_hash.is_none());
+    assert!(stored.resources_held());
+    assert_eq!(recovered.get("live").await.unwrap(), live);
+    let routes = recovered.snapshot().await.unwrap().routes().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].environment_id, "live");
+
+    let again = store.begin(1).await.unwrap();
+    assert_eq!(again.get("legacy").await.unwrap(), stored);
+    let mut stale = legacy.result.unwrap();
+    stale.revision = 4;
+    assert!(again.commit(stale).await.is_err());
+    let mut released = failed.clone();
+    released.resources_held = false;
+    released.revision += 1;
+    again.commit(released).await.unwrap();
+    assert!(!again.get("legacy").await.unwrap().resources_held());
 }

@@ -147,7 +147,7 @@ async fn main_backend_timeout_late_start_lost_response_and_restart_converge() {
         });
     }
     let mut sentinel =
-        adxlet::sandboxd::start_request(&spec, "native-fault-1", 1, &[], &config).unwrap();
+        adxlet::sandboxd::start_request((&spec).into(), "native-fault-1", 1, &[], &config).unwrap();
     sentinel.labels = HashMap::from([("fixture".into(), "unmanaged-sentinel".into())]);
     let sentinel = client.start(sentinel).await.unwrap().into_inner();
     assert!(!sentinel.id.is_empty());
@@ -168,7 +168,7 @@ async fn main_backend_timeout_late_start_lost_response_and_restart_converge() {
                     .serve_with_incoming(UnixListenerStream::new(listener)).await.unwrap();
             });
             let adapter = Sandboxd::connect(socket.clone(), config.clone()).await.unwrap();
-            let error = adapter.start(&spec, "native-fault-1", 1, &[]).await.unwrap_err();
+            let error = adapter.start((&spec).into(), "native-fault-1", 1, &[]).await.unwrap_err();
             assert!(proxy.request.lock().unwrap().is_some(), "fault must reach Start: {error:?}");
             let mut node = authority::manager(Arc::new(adapter.clone()));
             let mut authority = authority::Fixture::new().await;

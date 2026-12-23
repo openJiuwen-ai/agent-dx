@@ -59,6 +59,7 @@ async fn resume_admission_releases_state_fences_replacement_and_survives_cancell
                 state: EnvironmentState::Running,
                 revision: 1,
                 runtime: adx_core::Runtime {
+                    control_token_hash: Some([1; 32]),
                     id: adx_core::runtime_id(&spec.id, assignment.generation),
                     ip: Some("10.0.0.2".parse().unwrap()),
                 },

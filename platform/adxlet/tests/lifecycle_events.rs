@@ -2,7 +2,7 @@
 use adx_core::{
     runtime::*, Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Resources, Result,
 };
-use adx_protocol::{runtime as pb, runtime_stream::execution_token};
+use adx_protocol::{runtime as pb, runtime_stream::token_hash};
 use adxlet::{
     control_stream::RuntimeControlHub, runtime_control::RuntimeControlClient, Adxlet, Durability,
     Readiness, Routes, RuntimeDriver, StateSink,
@@ -18,8 +18,8 @@ use tokio::sync::{mpsc, watch};
 #[path = "lifecycle_events/recovered_idle.rs"]
 mod recovered_idle;
 
-const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 struct Backend {
+    token: std::sync::Mutex<String>,
     live: watch::Sender<bool>,
     records: watch::Sender<Option<EnvironmentRecord>>,
     observations: AtomicUsize,
@@ -37,6 +37,7 @@ struct Backend {
 impl Default for Backend {
     fn default() -> Self {
         Self {
+            token: Default::default(),
             live: watch::channel(false).0,
             records: watch::channel(None).0,
             observations: AtomicUsize::new(0),
@@ -63,9 +64,20 @@ impl RuntimeDriver for Backend {
         self.live.send_replace(false);
         Ok(())
     }
+    async fn start_with_deadline(
+        &self,
+        launch: adxlet::RuntimeLaunch<'_>,
+        id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        _: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        *self.token.lock().unwrap() = launch.control_token.unwrap().to_owned();
+        self.start(launch, id, generation, devices).await
+    }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -131,8 +143,13 @@ impl RuntimeDriver for Backend {
         })
     }
 }
+struct EventReadiness(RuntimeControlClient);
+
 #[async_trait]
-impl Readiness for Backend {
+impl Readiness for EventReadiness {
+    fn expect_runtime(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.0.expect_runtime(record)
+    }
     async fn wait_ready(&self, _: &EnvironmentRecord) -> Result<()> {
         Ok(())
     }
@@ -224,14 +241,14 @@ impl Fixture {
     }
     async fn with_lifecycle(lifecycle: serde_json::Value) -> Self {
         let backend = Arc::new(Backend::default());
-        let hub = RuntimeControlHub::new(SECRET.to_vec(), Duration::from_secs(1)).unwrap();
+        let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
         let control = RuntimeControlClient::new(50090, Duration::from_secs(1))
             .unwrap()
             .with_stream(hub.clone());
         let node = Adxlet::new(
             "node".into(),
             backend.clone(),
-            backend.clone(),
+            Arc::new(EventReadiness(control.clone())),
             backend.clone(),
             backend.clone(),
         )
@@ -250,12 +267,6 @@ impl Fixture {
             "id":"event", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc", "priority":0, "lifecycle": lifecycle,
             "resources":{"cpu_millis":1,"memory_bytes":1024,"disk_bytes":0}
         })).unwrap();
-        hub.expect(&RuntimeIdentity {
-            environment_id: "event".into(),
-            runtime_id: "event-1".into(),
-            ownership_generation: 1,
-        })
-        .unwrap();
         let handle = node
             .environment(
                 spec,
@@ -270,6 +281,9 @@ impl Fixture {
             .unwrap();
         let record = handle.create().await.unwrap().record;
         let identity = RuntimeControlClient::identity(&record);
+        let hash = token_hash(&backend.token.lock().unwrap());
+        assert_eq!(record.runtime.control_token_hash, Some(hash));
+        assert!(hub.subscribe(&identity).is_ok());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let server_hub = hub.clone();
@@ -325,9 +339,10 @@ impl Fixture {
         .await
         .unwrap();
         let (send, receive) = mpsc::channel(16);
+        let token = self.backend.token.lock().unwrap().clone();
         send.send(pb::RuntimeEvent {
             event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
-                token: execution_token(SECRET, &self.identity).unwrap(),
+                token,
                 status_json: serde_json::to_vec(&status).unwrap(),
             })),
         })

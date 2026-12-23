@@ -270,7 +270,7 @@ impl RuntimeDriver for Hooks {
     }
     async fn start(
         &self,
-        _: &adx_core::EnvironmentSpec,
+        _: crate::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],

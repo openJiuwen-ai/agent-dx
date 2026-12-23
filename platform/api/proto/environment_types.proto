@@ -302,7 +302,12 @@ message WorkspaceQuota {
   uint64 sampled_at_unix_millis = 4;
 }
 
-message Runtime { string id = 1; string ip = 2; }
+message Runtime {
+  string id = 1;
+  string ip = 2;
+  // SHA-256 of the execution's control token, never the bearer token itself.
+  bytes control_token_hash = 3;
+}
 
 enum Durability {
   DURABILITY_UNSPECIFIED = 0;

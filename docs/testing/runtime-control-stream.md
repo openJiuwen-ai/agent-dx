@@ -18,7 +18,7 @@
 | 恢复身份切换 | 真实 Execd 读取恢复环境后，在源端点已停止的条件下连接另一个节点端点，按目标 generation／token 重新注册，旧执行退役 |
 | block 与控制例外 | Start／策略更新 RPC 同时覆盖 stateful、stateless 的双向默认拒绝，控制例外仅匹配节点 IP／TCP 端口；恢复 RPC 刷新目标节点端点和执行凭证，忽略来源环境内的旧值 |
 
-adxlet 和组件检查还覆盖：控制器执行时拒绝旧 generation 的排队通知，旧 stream 的迟到应答及断开不覆盖新 stream，请求取消释放待应答槽位，节点凭据文件权限及 sandboxd 环境不泄露节点 secret。暂停确认后端停止后清理旧控制槽位；后端停止结果未知时保留该状态，后续删除对账再清理。HTTP 控制回归仍保留。
+adxlet 和组件检查还覆盖：控制器执行时拒绝旧 generation 的排队通知，旧 stream 的迟到应答及断开不覆盖新 stream，请求取消释放待应答槽位，运行记录中仅保存控制 Token 摘要，sandboxd 启动时使用本次执行的随机 Token，JiuwenBox 通过 exec_background 传入 Token 并从持久化策略中排除该字段。暂停确认后端停止后清理旧控制槽位；后端停止结果未知时保留该状态，后续删除对账再清理。HTTP 控制回归仍保留。
 
 ## 复跑命令
 

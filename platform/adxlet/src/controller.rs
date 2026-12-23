@@ -461,6 +461,7 @@ pub(crate) fn spawn(
             spec,
             assignment,
             runtime: adx_core::Runtime {
+                control_token_hash: None,
                 id: runtime_id,
                 ip: None,
             },
@@ -1681,6 +1682,18 @@ impl Controller {
         self.sync().await
     }
 
+    /// Arm the stream before calling either backend: Hello may precede the Start reply.
+    fn prepare_runtime_control(&mut self) -> Result<String> {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| Error::Unavailable("cannot generate runtime control token".into()))?;
+        let token = hex::encode(bytes);
+        self.record.runtime.control_token_hash =
+            Some(adx_protocol::runtime_stream::token_hash(&token));
+        self.services.readiness.expect_runtime(&self.record)?;
+        Ok(token)
+    }
+
     fn transition(&mut self, event: Event) -> Result<()> {
         let next = self.record.state.apply(event)?;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
@@ -1850,6 +1863,7 @@ impl Controller {
         }
         if restart {
             self.record.runtime.id = runtime_id;
+            self.record.runtime.control_token_hash = None;
             self.record.runtime.ip = None;
             // restart_attempts belongs to the configured cold-restart policy.
             // Checkpoint replacement (explicit reload or failover) has its own
@@ -1894,13 +1908,17 @@ impl Controller {
                     .checkpoint_supported(&self.record.spec.runtime_class)
                     .await?;
             }
-            self.services.readiness.expect_runtime(&self.record)?;
+            let token = self.prepare_runtime_control()?;
             let execution = self
                 .services
                 .sink
                 .prepare_execution(&self.record, &previous_runtime_id)
                 .await?;
             self.create_stage(adx_core::observation::CreateStage::RuntimeStart);
+            let launch = crate::RuntimeLaunch {
+                spec: &execution,
+                control_token: Some(&token),
+            };
             let runtime_start_started = Instant::now();
             self.record.runtime.ip = Some(
                 adx_observability::trace::Trace::child("environment.runtime.start")
@@ -1941,7 +1959,7 @@ impl Controller {
                                 .services
                                 .runtime
                                 .restore_from_with_deadline(
-                                    &execution,
+                                    launch,
                                     &self.record.runtime.id,
                                     self.record.assignment.generation,
                                     &self.record.assignment.devices,
@@ -1970,7 +1988,7 @@ impl Controller {
                             self.services
                                 .runtime
                                 .start_with_deadline(
-                                    &execution,
+                                    launch,
                                     &self.record.runtime.id,
                                     self.record.assignment.generation,
                                     &self.record.assignment.devices,
