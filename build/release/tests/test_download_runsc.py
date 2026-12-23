@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import sys
 import tarfile
@@ -38,18 +39,34 @@ class DownloadTests(unittest.TestCase):
                 item.size = len(data)
                 bundle.addfile(item, io.BytesIO(data))
         digest = hashlib.sha512(archive.read_bytes()).hexdigest()
-        pins = {"fixture": (
-            "amd64", hashlib.sha256(archive.read_bytes()).hexdigest(), "0" * 128 if bad_checksum else digest, 62,
-        )}
+        target = "x86_64-unknown-linux-gnu"
+        pins = json.loads(runsc.PIN.read_text())
+        artifact = pins["gvisor"]["artifacts"][target]
+        sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
+        artifact.update(url=artifact["url"].replace(artifact["sha256"], sha256), sha256=sha256,
+                        sha512="0" * 128 if bad_checksum else digest, bytes=archive.stat().st_size)
+        pin = root / "artifacts.json"
+        pin.write_text(json.dumps(pins))
         destination = root / "runtime/runsc"
         destination.parent.mkdir()
 
         def curl(args, **_kwargs):
             Path(args[args.index("--output") + 1]).write_bytes(archive.read_bytes())
 
-        with patch.object(runsc, "ARTIFACTS", pins), patch.object(runsc.subprocess, "run", side_effect=curl):
-            runsc.download("fixture", destination)
+        with patch.object(runsc.subprocess, "run", side_effect=curl):
+            runsc.download(target, destination, pin)
         return destination
+
+    def test_mismatched_release_url_is_rejected_before_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pins = json.loads(runsc.PIN.read_text())
+            pins["gvisor"]["release"] += "1"
+            pin = root / "artifacts.json"
+            pin.write_text(json.dumps(pins))
+            with patch.object(runsc.subprocess, "run") as curl, self.assertRaisesRegex(ValueError, "OBS"):
+                runsc.download("aarch64-unknown-linux-gnu", root / "runsc", pin)
+            curl.assert_not_called()
 
     def test_complete_release_is_installed_with_executable_helpers(self):
         with tempfile.TemporaryDirectory() as directory:

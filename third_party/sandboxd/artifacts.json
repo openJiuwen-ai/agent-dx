@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "sandboxd_repository": "https://github.com/openJiuwen-ant/sandboxd.git",
   "sandboxd_revision": "69e38e113025fd88722c758c70da8d9c6ab5015e",
   "artifacts": {
     "x86_64-unknown-linux-gnu": {
@@ -11,6 +12,25 @@
       "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/sandboxd-69e38e113025fd88722c758c70da8d9c6ab5015e/linux/arm64/8a5451158f7e0989cb717ed1dfb07f2f4f4de597761ea9671a8e87b229c19f00/backend-69e38e113025-linux-arm64.tar.gz",
       "sha256": "8a5451158f7e0989cb717ed1dfb07f2f4f4de597761ea9671a8e87b229c19f00",
       "bytes": 29486466
+    }
+  },
+  "gvisor": {
+    "repository": "https://github.com/openJiuwen-ant/gvisor.git",
+    "revision": "49590af731d7893e6c7cb33632068e5d4e4cf7fe",
+    "release": "release-20261012.0-akernel.4",
+    "artifacts": {
+      "x86_64-unknown-linux-gnu": {
+        "sha512": "8d90dfe8a7c91927030a52066473be1f895880463346ec8c63fe6ed4d22c77ba01869e06ae65dad5aa776f9122a16b17096b11d77fe2b3ae3442560d5063cfc3",
+        "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/release-20261012.0-akernel.4/linux/amd64/427e78daf83d784c52527312f196baf991b73f9eb4daf9e69e474eb82650dc26/gvisor-amd64.tar.bz2",
+        "sha256": "427e78daf83d784c52527312f196baf991b73f9eb4daf9e69e474eb82650dc26",
+        "bytes": 100962711
+      },
+      "aarch64-unknown-linux-gnu": {
+        "sha512": "52447bf2b84abab428e23ae77c96c7f3fa941aed7cc833a14e25ff41cd7bcf1e931c85aaa7c6e88a74b6ee0cb412e1774f96cfe204a98de20d230cb8ca0a505b",
+        "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/gvisor/release-20261012.0-akernel.4/linux/arm64/4a8d5ec86c1e7ced8aee8960362aa53897c69dfc19e14518dce4aba78fc95e1b/gvisor-arm64.tar.bz2",
+        "sha256": "4a8d5ec86c1e7ced8aee8960362aa53897c69dfc19e14518dce4aba78fc95e1b",
+        "bytes": 92749652
+      }
     }
   }
 }
