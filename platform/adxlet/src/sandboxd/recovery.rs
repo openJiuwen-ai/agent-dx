@@ -1,15 +1,43 @@
-//! Conservative evidence for default-rootfs runsc recovery. Backend paths are
+//! Conservative evidence for runsc recovery. Backend paths are
 //! deployment-owned declarations; their actual ELF bytes are measured here.
 //! runsc validates checkpoint CPU requirements when restoring; host release strings
 //! and CPU model equality cannot establish runtime compatibility.
 use crate::RuntimeRootfsIdentity;
-use adx_core::{Error, Result};
+use adx_core::{execution::StorageSource, BackendFailureCode, EnvironmentSpec, Error, Result};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
 };
+
+pub(super) fn local_rootfs(spec: &EnvironmentSpec) -> bool {
+    matches!(
+        spec.execution.rootfs.as_ref().map(|root| &root.source),
+        Some(StorageSource::Local(_))
+    )
+}
+
+// Older Local checkpoints lack a recovery profile. sandboxd reports this
+// deterministic runsc restore failure without a dedicated status code.
+pub(super) fn restore_error(spec: &EnvironmentSpec, error: Error) -> Error {
+    if let Error::BackendFailure {
+        code: BackendFailureCode::Unknown | BackendFailureCode::Internal,
+        message,
+    } = &error
+    {
+        if local_rootfs(spec) && message
+            .strip_prefix("sandboxd: runtime start (runsc): restore root container ")
+            .and_then(|detail| detail.split_once(": "))
+            .is_some_and(|(_, cause)| cause.starts_with(
+                "failed to load kernel: error executing callbacks: superblock mismatch detected on restore,"
+            ))
+        {
+            return Error::Invalid("checkpoint EROFS superblock is incompatible".into());
+        }
+    }
+    error
+}
 
 pub(super) fn profiles(
     rootfs: Option<&RuntimeRootfsIdentity>,
@@ -91,6 +119,53 @@ fn binary_digest(path: &Path, arch: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn spec() -> EnvironmentSpec {
+        serde_json::from_value(serde_json::json!({
+            "id":"environment", "tenant_id":"tenant", "runtime_class":"runsc", "image":"",
+            "priority":0, "resources":{"cpu_millis":1000, "memory_bytes":1024, "disk_bytes":0}
+        }))
+        .unwrap()
+    }
+
+    fn local_root() -> adx_core::execution::Rootfs {
+        adx_core::execution::Rootfs {
+            readonly: true,
+            source: StorageSource::Local("/images/tools".into()),
+        }
+    }
+
+    #[test]
+    fn only_explicit_local_restore_mismatch_is_incompatible() {
+        use tonic::Code::{DeadlineExceeded, Unavailable, Unknown};
+        let mismatch = "runtime start (runsc): restore root container sbox-1: failed to load kernel: error executing callbacks: superblock mismatch detected on restore, got {Magic:3774210530}";
+        let failure =
+            |code, message| adx_protocol::backend_error(tonic::Status::new(code, message));
+        let mut spec = spec();
+        assert!(matches!(
+            restore_error(&spec, failure(Unknown, mismatch)),
+            Error::BackendFailure { .. }
+        ));
+        spec.execution.rootfs = Some(local_root());
+        assert!(matches!(
+            restore_error(&spec, failure(Unknown, mismatch)),
+            Error::Invalid(_)
+        ));
+        for (code, message) in [
+            (DeadlineExceeded, mismatch),
+            (Unavailable, mismatch),
+            (
+                Unknown,
+                "runtime start (runsc): restore root container sbox-1: failed to load kernel",
+            ),
+        ] {
+            let error = failure(code, message);
+            assert!(matches!(
+                restore_error(&spec, error),
+                Error::BackendFailure { .. }
+            ));
+        }
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -153,18 +228,22 @@ mod tests {
             backend_ids: Default::default(),
             overlaybd_connector: None,
         };
-        let spec = serde_json::from_value(serde_json::json!({
-            "id":"environment", "tenant_id":"tenant", "runtime_class":"runsc", "image":"",
-            "priority":0, "runtime_profile":driver.config.runtime_profile,
-            "resources":{"cpu_millis":1000, "memory_bytes":1024, "disk_bytes":0}
-        }))
-        .unwrap();
+        let mut spec = spec();
+        spec.runtime_profile = driver.config.runtime_profile.clone();
         assert_eq!(driver.recovery_profile(&spec).unwrap(), expected);
+        let mut local = spec.clone();
+        local.execution.rootfs = Some(local_root());
+        assert_eq!(driver.recovery_profile(&local).unwrap(), expected);
+        let mut mutable = spec.clone();
+        mutable.image = "image:latest".into();
+        assert!(driver.recovery_profile(&mutable).unwrap().is_empty());
         std::fs::write(&root, b"other-rootfs").unwrap();
-        assert!(matches!(
-            driver.recovery_profile(&spec),
-            Err(Error::Unavailable(_))
-        ));
+        for target in [&spec, &local] {
+            assert!(matches!(
+                driver.recovery_profile(target),
+                Err(Error::Unavailable(_))
+            ));
+        }
     }
 
     #[test]

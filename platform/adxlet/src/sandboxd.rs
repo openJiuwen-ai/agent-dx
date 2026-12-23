@@ -1430,7 +1430,9 @@ fn runtime_control_peer(config: &Config) -> Result<Option<proto::NetworkEndpoint
 impl RuntimeDriver for Sandboxd {
     fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
         let image = adx_core::checkpoint::immutable_oci_rootfs(spec);
-        if ((!spec.image.is_empty() || spec.execution.rootfs.is_some()) && image.is_none())
+        if ((!spec.image.is_empty() || spec.execution.rootfs.is_some())
+            && image.is_none()
+            && !recovery::local_rootfs(spec))
             || spec
                 .runtime_profile
                 .as_ref()
@@ -1547,7 +1549,7 @@ impl RuntimeDriver for Sandboxd {
             total_ms = started.elapsed().as_secs_f64() * 1_000.0,
             success = result.is_ok(), "backend restore stages completed"
         );
-        result
+        result.map_err(|error| recovery::restore_error(launch.spec, error))
     }
     async fn restore_from_with_deadline(
         &self,
@@ -1563,6 +1565,7 @@ impl RuntimeDriver for Sandboxd {
             .await?;
         self.execute_start(runtime_id, request, Some(deadline))
             .await
+            .map_err(|error| recovery::restore_error(launch.spec, error))
     }
     async fn inventory(&self) -> Result<Vec<crate::RuntimeObservation>> {
         self.list_id("")
