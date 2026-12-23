@@ -488,7 +488,7 @@ fn local_bootstrap(package: &Path, class: &str) -> Result<adx_core::runtime_prof
     let (kind, root, entry) = if uses_vm_bootstrap(class) {
         (
             "erofs",
-            package.join("runtime/adx-bootstrap.img"),
+            runtime_dir(package).join("execd/bootstrap"),
             EXECD_ENTRY,
         )
     } else {
@@ -1028,11 +1028,13 @@ impl Deployment {
         });
         if let Some(profile) = &mut runtime {
             let boot = &mut profile.bootstrap;
-            if let Some(root) = boot
-                .root
-                .strip_suffix("/execd")
-                .filter(|_| boot.r#type == "bind")
-            {
+            let installed = runtime_dir(&self.package_dir);
+            let drives = installed.join("execd/bootstrap");
+            // Like a bind parent, the default VM directory is resolved only at render time.
+            // Explicit EROFS files (including managed runtime paths) stay untouched.
+            let packaged_vm = boot.r#type == "erofs" && Path::new(&boot.root) == drives;
+            let bind = boot.r#type == "bind" && boot.root.ends_with("/execd");
+            if bind || packaged_vm {
                 let manifest: Value =
                     serde_json::from_slice(&fs::read(self.package_dir.join("manifest.json"))?)?;
                 let digest = |key: &str| {
@@ -1044,7 +1046,7 @@ impl Deployment {
                 if Path::new(&profile.rootfs.path)
                     == self.package_dir.join("runtime/adx-runtime-rootfs.img")
                 {
-                    profile.rootfs.path = runtime_dir(&self.package_dir)
+                    profile.rootfs.path = installed
                         .join(format!(
                             "{}.erofs",
                             digest("runtime/adx-runtime-rootfs.img")?
@@ -1052,21 +1054,25 @@ impl Deployment {
                         .display()
                         .to_string();
                 }
-                // Only the standard package layout installs the companion drive.
-                // Custom bind trees and older packages retain their own configuration.
-                if profile.vm_bootstrap.is_none()
-                    && Path::new(root) == runtime_dir(&self.package_dir)
-                    && manifest["files"].get("runtime/adx-bootstrap.img").is_some()
-                {
-                    profile.vm_bootstrap = Some(
-                        Path::new(&boot.root)
-                            .join("bootstrap")
-                            .join(format!("{}.erofs", digest("runtime/adx-bootstrap.img")?))
-                            .display()
-                            .to_string(),
-                    );
+                let drive = || -> Result<String> {
+                    Ok(drives
+                        .join(format!("{}.erofs", digest("runtime/adx-bootstrap.img")?))
+                        .display()
+                        .to_string())
+                };
+                if packaged_vm {
+                    boot.root = drive()?;
+                } else {
+                    // Custom bind trees and older packages retain their own configuration.
+                    if profile.vm_bootstrap.is_none()
+                        && Path::new(&boot.root) == installed.join("execd")
+                        && manifest["files"].get("runtime/adx-bootstrap.img").is_some()
+                    {
+                        profile.vm_bootstrap = Some(drive()?);
+                    }
+                    boot.root.push('/');
+                    boot.root.push_str(digest("runtime/adx-execd")?);
                 }
-                boot.root = format!("{root}/execd/{}", digest("runtime/adx-execd")?);
                 profile.validate()?;
             }
         }

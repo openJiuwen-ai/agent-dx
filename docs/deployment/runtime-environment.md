@@ -16,7 +16,7 @@
 }
 ```
 
-对于本地 RootFS，`adxctl` 的完整 YAML 和 profile 配置都可省略整个 `runtime_profile.bootstrap`。上例省略了该字段。若 `package_dir` 的最后一段为 `current`，安装前缀取其父目录，否则取 `package_dir` 本身。加载时不解析软链接。例如 runsc 和 runc 使用 `/srv/adx/current` 和 `/srv/adx` 时都默认使用 `/srv/adx/runtime/execd`。Kata 和 Firecracker 默认使用 `<package_dir>/runtime/adx-bootstrap.img`。profile 的默认根镜像随包目录变化，显式指定的 `rootfs.path` 保持不变。
+对于本地 RootFS，`adxctl` 的完整 YAML 和 profile 配置都可省略整个 `runtime_profile.bootstrap`。上例省略了该字段。若 `package_dir` 的最后一段为 `current`，安装前缀取其父目录，否则取 `package_dir` 本身。加载时不解析软链接。例如 runsc 和 runc 使用 `/srv/adx/current` 和 `/srv/adx` 时都默认使用 `/srv/adx/runtime/execd`。Kata 和 Firecracker 省略 `bootstrap` 时，`adxctl render` 从包内 `manifest.json` 读取摘要，将默认根镜像和启动盘分别固定到 `<prefix>/runtime/<根镜像摘要>.erofs` 和 `<prefix>/runtime/execd/bootstrap/<启动盘摘要>.erofs`。升级或回滚切换 `current` 时，已渲染的路径保持不变。使用新制品需重新渲染并重启对应服务。自定义根镜像路径和显式指定的独立 EROFS 启动盘保持不变。
 
 升级到 `split-v1` 发布包后，`adxctl` 在加载配置时识别以下两种旧本地配置，保留原始 YAML 和环境文件。
 
@@ -87,7 +87,7 @@ API Server 把合并后的配置放入 `EnvironmentSpec.runtime_profile`（`Runt
 AKernel 等使用自有 RootFS 的镜像可以沿用现有的 `runtime/execd/` 目录复制规则。该目录下的 `<Execd 摘要>/` 只包含供 bind 挂载的 Execd，旁边的 `bootstrap/` 保存 VM 启动盘。控制面和节点需要使用同一版本的 ADX 发布包和配套运行时制品。
 
 - 请求指定 `runtime: kata`、`firecracker` 或 `firecracker-pvm` 时，API Server 选择这份镜像，保留默认根或请求指定的根。实例只保存选中的 bootstrap。启动盘挂到 `/__adx`，直接运行 `/__adx/usr/local/bin/adx-execd`。用户挂载不能覆盖该目录、其父目录或子路径。
-- 节点需要安装并启用相应的 sandboxd 后端。Kata 需要可用的 EROFS loop 挂载和 virtiofs，Firecracker 将启动盘作为只读块设备。调度器核对节点声明的 runtime 和启动盘路径，旧 bind 节点没有这份启动盘时不参与 VM 放置。adxlet 复核本机配置。此标签只用于选择启动盘，不代表跨节点快照恢复能力。
+- 节点需要安装并启用相应的 sandboxd 后端。Kata 需要可用的 EROFS loop 挂载和 virtiofs，Firecracker 将启动盘作为只读块设备。标准摘要启动盘要求节点声明对应的 runtime，且 `ADX_RECOVERY_VM_BOOTSTRAP` 标签与请求路径完全一致。缺少标签的旧节点不能承接这类请求。对于非标准路径的历史独立 EROFS 配置，仍允许未上报启动盘标签且没有 Execd bind 标签的节点参与调度。adxlet 复核本机配置。此标签只用于选择启动盘，不代表跨节点快照恢复能力。
 - 升级时先安装配套制品，更新 Coordinator 和节点，再切换 API Server。旧进程不能读取带新字段的配置，回滚时用原版本的 `adxctl` 重新渲染。已经显式配置独立 EROFS 或 OCI 的部署沿用原设置。仅部署 VM 时可以省略整个 `bootstrap`，不要把示例中的 runsc bind 配置原样用于 VM。
 
 #### Checkpoint 兼容性
@@ -100,7 +100,7 @@ Linux 发布包只构建一份 `runtime/adx-runtime-rootfs.img`，其中不含 E
 
 - runsc 对默认根和自定义根均只读挂载 `/__adx_init` 和 `/__adx`。静态 PID 1 将自身复制到 sealed memfd，启动 `/__adx/usr/local/bin/adx-execd`，转发信号并回收孤儿进程。Execd 从文件运行。
 - runc 和 [Jiuwenbox](../testing/jiuwenbox-runtime.md#启动和配置) 直接启动 `/__adx/usr/local/bin/adx-execd`。用户挂载不得覆盖平台目录或其子路径。
-- Kata、Firecracker（含 `firecracker-pvm`）和 `managedRuntimeProfile` 使用独立启动镜像。保留本地 RootFS，设置 `bootstrap.type` 为 `erofs`，`root` 为 `/opt/adx/current/runtime/adx-bootstrap.img`，`target` 为 `/__adx`，`entrypoint` 为 `["/__adx/usr/local/bin/adx-execd"]`。托管后端的 BootstrapRoot 需与该路径一致。独立启动盘不在默认根摘要内，此模式不声明基于 runsc 的跨节点恢复能力，也不提供 Execd 历史版本下载。
+- Kata、Firecracker（含 `firecracker-pvm`）和 `managedRuntimeProfile` 使用独立启动镜像。保留本地 RootFS，设置 `bootstrap.type` 为 `erofs`，`root` 为部署方提供的不可变路径（例如 `/srv/adx/images/v1/adx-bootstrap.img`），`target` 为 `/__adx`，`entrypoint` 为 `["/__adx/usr/local/bin/adx-execd"]`。托管后端的 BootstrapRoot 需与该路径一致。独立启动盘不在默认根摘要内，此模式不声明基于 runsc 的跨节点恢复能力，也不提供 Execd 历史版本下载。
 - 构建启用 envd 时，默认根内的路径为 `/usr/local/bin/envd`，独立启动镜像挂载后的路径为 `/__adx/usr/local/bin/envd`。runsc 的默认根和自定义根均可按需[独立挂载 envd](e2b-compatibility.md#构建与配置)。手工部署时，`runtime/envd` 目录只放 `envd`，目录和文件均为 `root:root 0555`。
 
 对于 runsc 的 bind 部署，安装器按摘要安装独立副本。节点注册时核对目录、权限、架构和摘要。运行中保持目录不可变，升级时排空旧节点，随新节点部署当前版本。新建使用节点自带版本。恢复和再次拍快照沿用原实例版本。普通实例跨版本恢复后，如果异常退出触发重启策略，新进程仍使用原实例绑定的 Execd，不重放快照。旧入口的快照需保留原恢复池。验证见 [E2E 说明](../../build/e2e/README.md)。

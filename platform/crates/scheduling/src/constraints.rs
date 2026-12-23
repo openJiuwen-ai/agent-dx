@@ -43,6 +43,14 @@ impl Filter for InlineAccessFit {
         Ok(supports_inline_access(&c.node.labels, &r.runtime_class))
     }
 }
+// Only packaged drives require a positive match. Older nodes running an
+// explicitly configured EROFS image predate the VM drive label.
+fn packaged_vm_drive(path: &str) -> bool {
+    path.rsplit_once("/runtime/execd/bootstrap/")
+        .and_then(|(_, file)| file.strip_suffix(".erofs"))
+        .is_some_and(adx_core::checkpoint::is_sha256)
+}
+
 pub struct RuntimeFit;
 impl Filter for RuntimeFit {
     fn name(&self) -> &'static str {
@@ -54,11 +62,12 @@ impl Filter for RuntimeFit {
         }
         let labels = &c.node.labels;
         if let Some(drive) = r.vm_bootstrap() {
-            // Older standalone EROFS nodes have no drive label. A bind-only
-            // node, however, cannot service a VM without the second drive.
             return Ok(match labels.get(adx_core::checkpoint::VM_BOOTSTRAP) {
                 Some(path) => path == drive,
-                None => !labels.contains_key(adx_core::checkpoint::RECOVERY_EXECD_BIND),
+                None => {
+                    !labels.contains_key(adx_core::checkpoint::RECOVERY_EXECD_BIND)
+                        && !packaged_vm_drive(drive)
+                }
             });
         }
         Ok(match r.execd_bind() {

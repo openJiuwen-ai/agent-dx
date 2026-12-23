@@ -1274,7 +1274,10 @@ fn legacy_packaged_bootstrap_upgrades_only_with_split_layout() {
         assert_eq!(boot.r#type, "erofs");
         assert_eq!(
             boot.root,
-            package.join("runtime/adx-bootstrap.img").to_str().unwrap()
+            root.path()
+                .join("runtime/execd/bootstrap")
+                .to_str()
+                .unwrap()
         );
         assert_eq!(boot.entrypoint, [EXECD_ENTRY]);
     }
@@ -1977,7 +1980,7 @@ fn vm_bootstrap_defaults_and_explicit_overrides() {
         for class in ["kata", "firecracker", "firecracker-pvm"] {
             let config = format!("{base}runtime_profile:\n  rootfs: {{type: local, runtime_class: {class}, path: /custom.img}}\n");
             for (extra, expected) in [
-                ("", "/srv/adx/current/runtime/adx-bootstrap.img"),
+                ("", "/srv/adx/runtime/execd/bootstrap"),
                 ("  bootstrap: {type: erofs, root: /custom/boot.img, target: /__adx, entrypoint: [/__adx/usr/local/bin/adx-execd]}", "/custom/boot.img"),
             ] {
                 std::fs::write(&path, format!("{config}{extra}")).unwrap();
@@ -1988,5 +1991,94 @@ fn vm_bootstrap_defaults_and_explicit_overrides() {
                 assert_eq!(runtime.bootstrap.entrypoint, [adx_core::runtime_profile::EXECD_ENTRY]);
             }
         }
+    }
+}
+
+#[test]
+fn vm_bootstrap_render_pins_both_images_across_current_switches() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let current = root.path().join("current");
+    let config = root.path().join("deployment.yaml");
+    for (release, image, drive) in [("old", "a", "b"), ("new", "c", "d")] {
+        let dir = root.path().join(release);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            json!({"files":{
+                "runtime/adx-runtime-rootfs.img":image.repeat(64),
+                "runtime/adx-bootstrap.img":drive.repeat(64)
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    for class in ["kata", "firecracker", "firecracker-pvm"] {
+        let yaml = format!("schema_version: 1\nprofile: standalone\npackage_dir: {}\nruntime_profile:\n  rootfs: {{runtime_class: {class}}}\n",current.display());
+        fs::write(&config, &yaml).unwrap();
+        for (step, release, image, drive) in [
+            (0, "old", "a", "b"),
+            (1, "new", "c", "d"),
+            (2, "old", "a", "b"),
+        ] {
+            let link = root.path().join("next");
+            symlink(release, &link).unwrap();
+            fs::rename(link, &current).unwrap();
+            let output = root.path().join(format!("{class}-{step}"));
+            Deployment::load(&config).unwrap().render(&output).unwrap();
+            for service in ["apiserver.json", "adxlet.json"] {
+                let rendered: serde_json::Value =
+                    serde_json::from_slice(&fs::read(output.join(service)).unwrap()).unwrap();
+                let profile = &rendered["runtime_profile"];
+                assert_eq!(
+                    profile["rootfs"]["path"],
+                    json!(root
+                        .path()
+                        .join(format!("runtime/{}.erofs", image.repeat(64))))
+                );
+                assert_eq!(
+                    profile["bootstrap"]["root"],
+                    json!(root.path().join(format!(
+                        "runtime/execd/bootstrap/{}.erofs",
+                        drive.repeat(64)
+                    )))
+                );
+                assert!(profile.get("vm_bootstrap").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn vm_bootstrap_render_respects_explicit_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("deployment.yaml");
+    let yaml = format!(
+        "schema_version: 1\nprofile: standalone\npackage_dir: {}\nruntime_profile:\n  rootfs: {{runtime_class: kata, path: /custom/root.img}}\n",
+        root.path().display()
+    );
+    let custom = "  bootstrap: {type: erofs, root: /custom/boot.img, target: /__adx, entrypoint: [/__adx/usr/local/bin/adx-execd]}";
+    let drive = root
+        .path()
+        .join(format!("runtime/execd/bootstrap/{}.erofs", "d".repeat(64)));
+    for (case, extra, expected) in [
+        ("default", "", drive),
+        ("custom", custom, "/custom/boot.img".into()),
+    ] {
+        std::fs::write(&config, format!("{yaml}{extra}")).unwrap();
+        let deployment = with_package(Deployment::load(&config).unwrap(), root.path());
+        let output = root.path().join(case);
+        deployment.render(&output).unwrap();
+        let rendered: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("adxlet.json")).unwrap()).unwrap();
+        assert_eq!(
+            rendered["runtime_profile"]["rootfs"]["path"],
+            "/custom/root.img"
+        );
+        assert_eq!(
+            rendered["runtime_profile"]["bootstrap"]["root"],
+            json!(expected)
+        );
     }
 }
