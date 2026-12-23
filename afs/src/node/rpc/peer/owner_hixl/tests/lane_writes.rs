@@ -21,27 +21,34 @@ fn create_lock(client: &OwnerPeerClient, flags: i32) -> afs_error::Result<Remote
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn explicit_hixl_create_tracks_new_handles_for_buffered_io() {
-    for flags in [libc::O_WRONLY, libc::O_RDWR] {
+async fn explicit_hixl_create_tracks_buffered_and_direct_handles() {
+    for flags in [
+        libc::O_WRONLY,
+        libc::O_RDWR,
+        libc::O_WRONLY | libc::O_DIRECT,
+        libc::O_RDWR | libc::O_DIRECT,
+    ] {
+        let readable = flags & libc::O_ACCMODE == libc::O_RDWR;
         let fixture = fixture(policy(DataMode::Hixl), true).await;
         fixture.source.data.lock().unwrap().clear();
         fixture
             .with_client(move |client| {
                 let file = create_lock(&client, flags).unwrap();
                 assert_eq!(client.write(&grant(), &file, 0, b"index").unwrap(), 5);
-                if flags == libc::O_RDWR {
+                if readable {
                     assert_eq!(read(&client, &file, 0, 5).unwrap(), b"index");
                 }
                 client.release(&grant(), file).unwrap();
             })
             .await;
         assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.handler.open_flags.load(Ordering::SeqCst),
+            ((flags & !libc::O_DIRECT) | libc::O_CREAT | libc::O_EXCL) as u32
+        );
         assert_eq!(*fixture.source.data.lock().unwrap(), b"index");
         assert_eq!(fixture.native_writes(), 1);
-        assert_eq!(
-            fixture.native_read_batches(),
-            usize::from(flags == libc::O_RDWR)
-        );
+        assert_eq!(fixture.native_read_batches(), usize::from(readable));
         assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.grpc_reads(), 0);
         fixture.wait_released().await;
@@ -50,12 +57,12 @@ async fn explicit_hixl_create_tracks_new_handles_for_buffered_io() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explicit_hixl_create_rejects_unsupported_io_before_home_mutation() {
-    for (enabled, flags) in [
-        (false, libc::O_WRONLY),
-        (false, libc::O_RDONLY | libc::O_TRUNC),
-        (true, libc::O_RDWR | libc::O_DIRECT),
+    for flags in [
+        libc::O_WRONLY,
+        libc::O_RDONLY | libc::O_TRUNC,
+        libc::O_RDWR | libc::O_DIRECT,
     ] {
-        let fixture = fixture(policy(DataMode::Hixl), enabled).await;
+        let fixture = fixture(policy(DataMode::Hixl), false).await;
         let error = fixture
             .with_client(move |client| create_lock(&client, flags).unwrap_err())
             .await;
