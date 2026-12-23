@@ -73,6 +73,23 @@ pub(super) fn protects_execution(record: &EnvironmentRecord, runtime_id: &str) -
         )
 }
 
+pub(super) fn terminal_can_release_before_stop(record: &EnvironmentRecord) -> bool {
+    !record.restart_pending
+        && !record.spec.execution.failover
+        && record.assignment.devices.is_empty()
+        && record.spec.scheduling.devices.is_empty()
+        && record.spec.snapshot_id.is_none()
+        && record.checkpoint.is_none()
+        && record.snapshot_source.is_none()
+        && record.execution_artifacts.is_empty()
+        && !record
+            .spec
+            .execution
+            .mounts
+            .iter()
+            .any(|mount| matches!(mount.source, adx_core::execution::MountSource::Volume(_)))
+}
+
 enum Command {
     PreserveTimer(oneshot::Sender<Result<Option<run_timer::TimerEntry>>>),
     RestoreTimer(run_timer::TimerEntry, u64, oneshot::Sender<Result<()>>),
@@ -572,6 +589,7 @@ fn spawn_controller(
         observed,
         metrics_registration: metrics_registration.clone(),
         cleanup_pending: cleanup_pending.clone(),
+        failed_stop_pending: false,
         demand: demand.clone(),
         observed_demand: 0,
         auto_pause_guard: None,
@@ -855,6 +873,9 @@ impl Controller {
             Command::CheckAuthority(mut check, ack) => {
                 check.recover |= self.recovery_pending;
                 let recovering = check.recover;
+                let retrying_failed_release = self.record.state == EnvironmentState::Failed
+                    && !self.record.resources_held
+                    && !self.record.restart_pending;
                 let authority = check.record.clone();
                 self.authority_fenced = true;
                 let result = self.check_authority(*check).await;
@@ -890,7 +911,9 @@ impl Controller {
                 self.recovery_pending = (recovering
                     && (result.is_err() || matches!(&result, Ok(AuthorityResult::Stale))))
                     || (self.record.state == EnvironmentState::Running && result.is_err());
-                self.publish_view();
+                // The failed comparison already puts this object back in
+                // the reconciliation queue. Let the existing retry wake it.
+                self.publish_view_with_wake(!retrying_failed_release || result.is_ok());
                 let _ = ack.send(result);
                 return;
             }
@@ -1241,13 +1264,15 @@ struct Controller {
     observed: tokio::sync::watch::Sender<(EnvironmentRecord, Option<Durability>)>,
     metrics_registration: crate::metrics::Registration,
     cleanup_pending: Arc<std::sync::atomic::AtomicBool>,
+    // A released Failed result still needs confirmation that its Runtime stopped.
+    failed_stop_pending: bool,
 }
 
 impl Drop for Controller {
     fn drop(&mut self) {
         // A controller can disappear before a fenced execution is known to
         // have stopped. Keep that tree out of this session's eviction set.
-        if self.held && self.execd_pin.is_some() {
+        if (self.held || self.failed_stop_pending) && self.execd_pin.is_some() {
             if let Some((history, bind)) = self.execd_history() {
                 let _ = history.retain_uncertain(bind);
             }
@@ -1341,6 +1366,10 @@ impl Controller {
     }
 
     fn publish_view(&self) {
+        self.publish_view_with_wake(true);
+    }
+
+    fn publish_view_with_wake(&self, wake: bool) {
         let eligible = self.record.state == EnvironmentState::Running
             && !self.retired
             && !self.authority_fenced
@@ -1363,7 +1392,9 @@ impl Controller {
                 .lock()
                 .expect("local change queue poisoned")
                 .insert(self.record.spec.id.clone());
-            self.services.local_change_requested.notify_one();
+            if wake {
+                self.services.local_change_requested.notify_one();
+            }
         }
     }
 
@@ -1591,6 +1622,10 @@ impl Controller {
                 self.transition(Event::Fail)?;
             }
             return self.sync().await;
+        }
+        if self.record.state == EnvironmentState::Failed && !self.record.restart_pending {
+            self.cleanup_failed().await?;
+            return self.replay_or_sync().await;
         }
         let observation = if self.record.state == EnvironmentState::Running {
             Some(
@@ -2232,11 +2267,29 @@ impl Controller {
     }
 
     async fn cleanup(&mut self, egress: EgressTeardown) -> Result<()> {
+        self.cleanup_runtime(egress, false).await
+    }
+
+    async fn cleanup_runtime(
+        &mut self,
+        egress: EgressTeardown,
+        terminal_failure: bool,
+    ) -> Result<()> {
+        let can_release = terminal_failure
+            && terminal_can_release_before_stop(&self.record)
+            && self.capture_preparation.is_none()
+            && self.snapshot_publication.is_none()
+            && self.recovery_files.is_none()
+            && self.execution_files.is_empty()
+            && self.protection_pending.is_empty()
+            && self.obsolete_checkpoints.is_empty();
         self.services.metrics.remove(&self.metrics_registration);
         self.cleanup_pending
             .store(true, std::sync::atomic::Ordering::Release);
-        timeout(self.services.operation_timeout, async {
+        let mut traffic_retired = false;
+        let result = timeout(self.services.operation_timeout, async {
             self.services.routes.retire(&self.record).await?;
+            let mut egress_retired = true;
             // Fence release runs between route retirement and runtime
             // removal. A crash-pending restart keeps the entry's truth for
             // the local restart; every other teardown deletes the entry
@@ -2249,18 +2302,39 @@ impl Controller {
                             .await;
                     }
                     EgressTeardown::Terminal => {
-                        self.services.drop_egress(&self.record.spec.id).await;
+                        egress_retired = self
+                            .services
+                            .drop_egress(&self.record.spec.id)
+                            .await
+                            .is_ok();
                     }
                 }
             }
             if let Some(control) = &self.services.runtime_control {
                 control.retire(&self.record);
             }
+            traffic_retired = egress_retired;
             self.services.runtime.remove(&self.record.runtime.id).await
         })
         .await
-        .map_err(|_| Error::Unavailable("environment cleanup timed out".into()))??;
+        .map_err(|_| Error::Unavailable("environment cleanup timed out".into()))
+        .and_then(|result| result);
+        if let Err(error) = result {
+            if can_release && traffic_retired && self.record.resources_held {
+                // Only the ledger is settled here. Reconciliation still owns the stop.
+                self.release_capacity()?;
+                self.failed_stop_pending = true;
+            } else if terminal_failure
+                && self.record.state == EnvironmentState::Failed
+                && !self.record.resources_held
+            {
+                // A recovered Failed release may predate this controller.
+                self.failed_stop_pending = true;
+            }
+            return Err(error);
+        }
         self.record_stopped_runtime();
+        self.failed_stop_pending = false;
         self.cleanup_pending
             .store(false, std::sync::atomic::Ordering::Release);
         self.capture_preparation = None;
@@ -2328,6 +2402,7 @@ impl Controller {
                 .is_some_and(|failure| self.record.failure.as_ref() == Some(failure))
             && !self.record.resources_held
             && self.record.checkpoint.is_none()
+            && !self.failed_stop_pending
         {
             return self.replay_or_sync().await;
         }
@@ -2335,7 +2410,7 @@ impl Controller {
         if self.record.state != EnvironmentState::Deleting {
             self.transition(Event::Delete)?;
         }
-        if let Err(error) = self.cleanup(EgressTeardown::Terminal).await {
+        if let Err(error) = self.cleanup_runtime(EgressTeardown::Terminal, true).await {
             if let Some(failure) = termination {
                 self.record.failure = Some(failure);
             }

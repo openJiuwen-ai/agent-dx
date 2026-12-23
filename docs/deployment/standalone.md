@@ -222,7 +222,7 @@ Kubernetes 同样在 Pod 内运行进程，但部署与验收应使用独立的 
 
 ## Failed 记录保留
 
-Coordinator 服务配置 `failed_retention_seconds` 默认600秒，必须大于零。终态 Failed 在保留期后自动清理；创建失败的资源预留立即释放。正在重启／恢复的记录不按普通终态回收，清理失败继续重试。具体契约见 [Failed Environment GC](../testing/failed-environment-gc.md)。
+Coordinator 服务配置 `failed_retention_seconds` 默认为 600 秒，必须大于零。终态 Failed 在保留期后自动清理。普通实例的路由和受管出站配置确认撤销后可提前归还预留，物理停止由既有对账继续确认。正在重启或恢复的实例沿用各自的生命周期。具体契约见 [Failed Environment GC](../testing/failed-environment-gc.md)。
 
 Coordinator 的 `node_retention_seconds` 默认 1800 秒，控制已失联且无 Environment
 引用的节点注册保留期，必须大于零。显式 drain 后的优雅停止通过会话校验的 `UnregisterNode` 主动下线，
