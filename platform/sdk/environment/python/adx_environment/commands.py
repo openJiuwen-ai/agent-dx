@@ -256,7 +256,9 @@ def _result(snapshot: dict) -> CommandResult:
     )
 
 
-def _wait_deadline_error(environment_id: str, command_id: str) -> EnvironmentError:
+def _wait_deadline_error(
+    environment_id: str, command_id: str, *, request_id: Optional[str] = None,
+) -> EnvironmentError:
     return EnvironmentError(
         f"command {command_id} state could not be observed before the wait deadline",
         code="COMMAND_STATE_UNAVAILABLE",
@@ -264,6 +266,7 @@ def _wait_deadline_error(environment_id: str, command_id: str) -> EnvironmentErr
         outcome="unknown",
         operation_id=command_id,
         environment_id=environment_id,
+        request_id=request_id,
     )
 
 
@@ -769,6 +772,20 @@ class Commands:
         _raise_observation_error(response, self._sid)
         return _result(response)
 
+    def _wait_for_final_result(self, handle: CommandHandle) -> CommandResult:
+        # A foreground caller has no handle. Keep the command ID for recovery
+        # and the failed read's request ID for diagnostics.
+        deadline = time.monotonic() + _POLL_INTERVAL
+        try:
+            result = handle.wait(_POLL_INTERVAL)
+        except (httpx.TransportError, EnvironmentError) as error:
+            if not _wait_read_reached_deadline(error, deadline):
+                raise
+            raise _wait_deadline_error(self._sid, handle.id, request_id=getattr(error, "request_id", None)) from error
+        if result.status in (CommandStatus.PENDING, CommandStatus.RUNNING):
+            raise _wait_deadline_error(self._sid, handle.id)
+        return result
+
     def _run_with_poll(
         self, cmd: str, envs: Optional[Dict[str, str]], cwd: Optional[str], timeout: int
     ) -> CommandResult:
@@ -792,12 +809,7 @@ class Commands:
                         raise
                     killed = False
                 if not killed:
-                    # Allow one observation interval for result publication.
-                    # A foreground caller has no handle to resume a timed-out wait.
-                    result = handle.wait(_POLL_INTERVAL)
-                    if result.status in (CommandStatus.PENDING, CommandStatus.RUNNING):
-                        raise _wait_deadline_error(self._sid, handle.id)
-                    return result
+                    return self._wait_for_final_result(handle)
                 return CommandResult(
                     "",
                     f"Command timed out after {timeout} seconds",

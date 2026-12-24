@@ -335,6 +335,30 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
     assert waits == [3, 10]
 
 
+@pytest.mark.parametrize(("error", "elapsed"), [
+    (EnvironmentHTTPError(403, {}, "forbidden", retry="never", request_id="denied"), 10),
+    (EnvironmentError("exited", code="ENVIRONMENT_EXITED", outcome="terminal", retry="same_operation"), 10),
+    (EnvironmentError("attempts exhausted", retry="same_operation", outcome="unknown", request_id="early"), 2),
+])
+def test_final_wait_preserves_nonretryable_and_early_failures(clock, running, error, elapsed):
+    collection, handle = running
+
+    def wait(timeout):
+        if clock.now == 0:
+            clock.now += timeout
+            raise CommandWaitTimeout("environment", handle.id, timeout)
+        clock.now += elapsed
+        raise error
+
+    handle.wait.side_effect = wait
+    handle.kill.return_value = False
+    with pytest.raises(EnvironmentError) as raised:
+        collection._run_with_poll("sleep 3", None, None, 3)
+    assert raised.value is error
+    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
+    handle.kill.assert_called_once_with()
+
+
 @pytest.mark.parametrize("code,payload", [(401, {}), (400, {"error_code": "INVALID_COMMAND_ID"})])
 def test_local_deadline_preserves_other_kill_errors(clock, running, code, payload):
     collection, handle = running

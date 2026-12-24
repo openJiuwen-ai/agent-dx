@@ -205,7 +205,9 @@ Python SDK 对结构化错误抛出 `EnvironmentHTTPError`，并公开 `status_c
 
 前台长命令执行期限到达且 `kill()` 返回 `False` 时，SDK 再等待最多 10 秒获取终态。
 若这次等待超时，`run()` 抛出 `EnvironmentError`，保留 `environment_id`，以 `operation_id` 携带原命令 ID，
-并报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。调用方可在相同环境中用
+并报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。若最终等待因可重试的状态查询异常耗尽时限，
+SDK 同时保留该异常的 `request_id` 和异常链。不可重试的错误以及时限到达前耗尽重试次数的错误仍原样抛出。
+调用方可在相同环境中用
 `commands.get(error.operation_id)` 继续查询，不能据此重新提交命令。
 
 watch 传输连续不可用达到 30 秒时，SDK 唤醒该连接上的等待者，继续通过 HTTP 查询原 `command_id`，不将通知通道故障报告为命令失败。后续等待仍按最多 10 秒的间隔读取状态，并沿用调用方的等待期限；watch 可在后续等待区间重新连接。服务端明确拒绝订阅仍抛出 `CommandUnavailable`，HTTP 查询的鉴权、终态和不可重试错误保留原语义。

@@ -1100,6 +1100,9 @@ published. This does not renew the execution or output-capture budget.
 If `kill()` returns `False` and this final interval expires without a terminal
 result, foreground `run()` raises `EnvironmentError` with
 `code="COMMAND_STATE_UNAVAILABLE"`, `retry="same_operation"` and `outcome="unknown"`.
+If a retryable read exception exhausts this interval, the SDK preserves its
+`request_id` and chains the original exception. Nonretryable errors and reads
+that exhaust their retry attempts before the deadline still raise the original error.
 Use `environment.commands.get(error.operation_id)` in the environment identified
 by `error.environment_id` to resume observation. Do not submit the command again.
 

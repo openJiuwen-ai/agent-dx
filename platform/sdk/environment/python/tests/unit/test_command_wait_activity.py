@@ -257,8 +257,16 @@ def test_forwarded_504_requires_explicit_unknown_outcome(
     assert not service.waits
 
 
-@pytest.mark.parametrize("final_read", ["forwarded-504", "still-pending"])
-def test_foreground_final_wait_requires_terminal_result(service, direct_client, monkeypatch, final_read):
+@pytest.mark.parametrize(("final_read", "timeout_error"), [
+    ("forwarded-504", None),
+    ("still-pending", None),
+    ("read-timeout", httpx.ReadTimeout),
+    ("connect-timeout", httpx.ConnectTimeout),
+    ("504-then-timeout", httpx.ReadTimeout),
+])
+def test_foreground_final_wait_requires_terminal_result(
+    service, direct_client, monkeypatch, final_read, timeout_error,
+):
     requests = []
 
     def handler(request):
@@ -268,10 +276,17 @@ def test_foreground_final_wait_requires_terminal_result(service, direct_client, 
         if action == "process.kill":
             assert service.now == 31
             return httpx.Response(400, json={"error_code": "COMMAND_NOT_RUNNING"})
-        if action == "process.get" and service.now == 31:
-            assert request.headers["X-ADX-Processing-Timeout-Ms"] == "10000"
+        if action == "process.get" and 31 <= service.now < 41:
+            remaining = 41 - service.now
+            assert int(request.headers["X-ADX-Processing-Timeout-Ms"]) == remaining * 1000
+            if final_read == "504-then-timeout" and service.now == 31:
+                service.now += 1
+                return processing_timeout(request)
+            if timeout_error is not None:
+                service.now += remaining
+                raise timeout_error("final status read timed out", request=request)
             if final_read == "forwarded-504":
-                service.now += 10
+                service.now += remaining
                 return processing_timeout(request)
         response = service.request("environment", action, body["args"])
         if action == "process.get":
@@ -291,9 +306,17 @@ def test_foreground_final_wait_requires_terminal_result(service, direct_client, 
         assert service.now == 41
         actions = [req["action"] for req in requests]
         assert actions[:2] == ["process.capabilities", "process.start"]
-        assert actions[2:] == ["process.get"] * 4 + ["process.kill", "process.get"]
+        final_reads = 2 if final_read == "504-then-timeout" else 1
+        assert actions[2:] == ["process.get"] * 4 + ["process.kill"] + ["process.get"] * final_reads
         assert error.operation_id == requests[1]["args"]["command_id"]
         assert all(req["args"]["command_id"] == error.operation_id for req in requests[1:])
+        if timeout_error is not None:
+            assert error.request_id == requests[-1]["requestId"]
+            assert isinstance(error.__cause__, SDKEnvironmentError)
+            assert error.__cause__.request_id == error.request_id
+            assert isinstance(error.__cause__.__cause__, timeout_error)
+        if final_reads == 2:
+            assert requests[-2]["requestId"] != requests[-1]["requestId"]
 
         service.finishes_at = service.now
         result = collection.get(error.operation_id).wait(2)
