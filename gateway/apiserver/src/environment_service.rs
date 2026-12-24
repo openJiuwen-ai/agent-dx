@@ -2,7 +2,7 @@
 use crate::{
     clients::{authorize, Clients},
     contract,
-    errors::DenialDetail,
+    errors::{DenialDetail, ErrorDetail},
     metrics::Attempt,
     operations::{Kind, Operations},
     ownership::Cache,
@@ -438,6 +438,7 @@ impl EnvironmentService {
         let mut outcome_guard = trace.attribute_guard("environment.create.outcome", "cancelled");
         let tenant_id = caller.tenant_id.clone();
         let environment_id = spec.id.clone();
+        trace.attribute("adx.environment_id", environment_id.clone());
         let mut attempt = self.creation_metrics.attempt();
         let result = trace
             .scope_result(Box::pin(self.create_inner(
@@ -455,6 +456,7 @@ impl EnvironmentService {
         match &result {
             Ok(value) => {
                 trace.attribute("result", "success".into());
+                trace.boolean_attribute("adx.rootfs.missing", false);
                 if let Some(id) = value.get("environmentId").and_then(Value::as_str) {
                     trace.attribute("instance_id", id.to_owned());
                 }
@@ -463,9 +465,28 @@ impl EnvironmentService {
                 }
             }
             Err(error) => {
+                let detail =
+                    ErrorDetail::from_status(error, request_id, None, Some(&environment_id), true);
                 trace.attribute("result", "fail".into());
                 trace.attribute("error.code", i32::from(error.code()).to_string());
                 trace.attribute("error.message", error.message().to_owned());
+                trace.attribute(
+                    "adx.create.stage",
+                    detail
+                        .stage
+                        .map_or("unknown", adx_core::observation::CreateStage::as_str)
+                        .to_owned(),
+                );
+                trace.attribute("adx.error.code", detail.code.as_str().to_owned());
+                trace.attribute(
+                    "adx.error.retry",
+                    retry_directive_label(detail.retry).to_owned(),
+                );
+                trace.attribute(
+                    "adx.error.outcome",
+                    operation_outcome_label(detail.outcome).to_owned(),
+                );
+                trace.boolean_attribute("adx.rootfs.missing", rootfs_missing(error));
                 // Sets Error status and records the bounded `exception` event;
                 // the terminal attributes above stay unchanged.
                 trace.record_error("create", error.message().to_owned());
@@ -918,6 +939,39 @@ fn write_retry_result_attributes(result: &pb::EnvironmentResult) {
     }
 }
 
+fn retry_directive_label(value: adx_error::RetryDirective) -> &'static str {
+    match value {
+        adx_error::RetryDirective::Never => "never",
+        adx_error::RetryDirective::SameOperation => "same_operation",
+        adx_error::RetryDirective::AfterBackoff => "after_backoff",
+    }
+}
+
+fn operation_outcome_label(value: adx_error::OperationOutcome) -> &'static str {
+    match value {
+        adx_error::OperationOutcome::NotStarted => "not_started",
+        adx_error::OperationOutcome::Unknown => "unknown",
+        adx_error::OperationOutcome::Committed => "committed",
+        adx_error::OperationOutcome::Terminal => "terminal",
+    }
+}
+
+fn rootfs_missing(status: &Status) -> bool {
+    let metadata = |key: &str| {
+        status
+            .metadata()
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+    };
+    if metadata("adx-create-cacheable") == Some("rootfs_missing")
+        || metadata("adx-create-reason") == Some("rootfs_missing")
+        || metadata("adx-create-rootfs-missing") == Some("true")
+    {
+        return true;
+    }
+    adx_error::local_rootfs_missing(status.message())
+}
+
 fn write_retry_status_attributes(status: &Status) {
     let value = |key: &str| {
         status
@@ -1313,6 +1367,24 @@ mod tests {
             &record
         )
         .unwrap());
+    }
+
+    #[test]
+    fn rootfs_missing_span_marker_distinguishes_local_rootfs_failures() {
+        let missing = Status::failed_precondition(
+            "sandboxd: failed to stat local rootfs path /x.img: no such file or directory",
+        );
+        assert!(rootfs_missing(&missing));
+        let helper_missing =
+            Status::failed_precondition("sandboxd: rootfs preparation: helper socket not found");
+        assert!(!rootfs_missing(&helper_missing));
+        let image = Status::invalid_argument("image is not bound on this Jiuwenbox node");
+        assert!(!rootfs_missing(&image));
+        let mut marked = Status::failed_precondition("injected");
+        marked
+            .metadata_mut()
+            .insert("adx-create-cacheable", "rootfs_missing".parse().unwrap());
+        assert!(rootfs_missing(&marked));
     }
 
     #[test]

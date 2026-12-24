@@ -283,6 +283,7 @@ dependencies = [
  "adx-checkpoint-storage",
  "adx-core",
  "adx-discovery",
+ "adx-error",
  "adx-observability",
  "adx-process",
  "adx-protocol",

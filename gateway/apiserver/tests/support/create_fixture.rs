@@ -11,6 +11,7 @@ struct State {
     create_calls: AtomicUsize,
     lookups: AtomicUsize,
     response_error: AtomicUsize,
+    response_status: Mutex<Option<Status>>,
     response_terminal: AtomicBool,
     response_cacheable: AtomicBool,
     response_generation: AtomicUsize,
@@ -225,6 +226,9 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
             let id = failed.spec.as_ref().unwrap().id.clone();
             self.0.owners.lock().unwrap().get_mut(&id).unwrap().record = Some(failed);
             return Err(adx_protocol::status(adx_core::Error::DeadlineExceeded(message)));
+        }
+        if let Some(status) = self.0.response_status.lock().unwrap().clone() {
+            return Err(status);
         }
         let error = tonic::Code::from_i32(self.0.response_error.load(Ordering::SeqCst) as i32);
         if error != tonic::Code::Ok {
