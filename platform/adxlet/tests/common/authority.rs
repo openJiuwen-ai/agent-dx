@@ -40,6 +40,7 @@ pub struct Authority {
     pub inspections: Arc<Mutex<Vec<pb::InspectNodeRequest>>>,
     pub reject_inspect: Arc<AtomicBool>,
     pub epoch: Arc<AtomicU64>,
+    pub recovery_generation: Arc<AtomicU64>,
     pub upgrade_control: Arc<Mutex<Option<pb::NodeUpgradeControl>>>,
     pub inspect_entered: Arc<tokio::sync::Notify>,
     pub inspect_release: Arc<tokio::sync::Notify>,
@@ -155,6 +156,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
                 catalog_chunk: bytes,
                 coordinator_epoch,
                 node_directory_version: directory_version,
+                recovery_generation: self.recovery_generation.load(Ordering::SeqCst),
                 references_version: format!("{coordinator_epoch}/1/1"),
                 references_reset: query.references_version != format!("{coordinator_epoch}/1/1"),
                 complete: true,
@@ -419,7 +421,7 @@ impl Fixture {
             self.registration = registration;
         }
         self.start_reporting(manager, Duration::from_secs(2), Duration::from_millis(10));
-        let reporting = self.reporting.as_ref().unwrap();
+        let reporting = self.reporting.as_mut().unwrap();
         let result = adxlet::node_reconciliation::reconcile_node(
             &mut self.client,
             reporting,

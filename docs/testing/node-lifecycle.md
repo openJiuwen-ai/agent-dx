@@ -78,6 +78,14 @@ Controller，直到权威核对通过。同归属、同 Spec 的较新 Paused �
 
 工作负载主动 checkpoint 请求在瞬时状态提交或 ACK 失败后，由实例自己的退避截止时间继续处理，无需新的状态通知。待办保留操作 ID、执行身份和首次观察到的截止时间；重复通知不延长预算。已捕获的结果通过现有幂等判断继续提交和确认，不重复执行后端捕获；后端结果不确定时仍走清理和失败处理。断流期间保留待办，重连完整状态可确认请求是否已结束。
 
+### 节点对账诊断
+
+用 `increase(adx_node_reconciliation_total{outcome="stale_catalog"}[5m])` 按节点观察过期轮次。一次对账可以覆盖多个 Environment，计数不能折算为请求失败数。定时器和事件都能触发对账，连续轮次也不能直接换算成秒数。
+
+- `complete` 表示启动恢复完成或在线对账已处理完本轮任务和积压，并且最终上报成功。只有这种结果会更新 `adx_node_reconciliation_last_success_timestamp_seconds`。`pending` 表示还有控制器任务、待处理对象、完整核对或 inventory 批次。采样后收到未知运行时事件、仍需重新采样时也计入 `pending`。
+- `stale_catalog` 表示本轮目录已过期，节点已成功重新上报。在线、准入开放且无需重新握手时，本地变化引起的过期从上次完整收敛起累计，前两次记 DEBUG，第 3 次记 WARN，此后每 60 秒至多重复告警一次。`pending` 保留计数。告警后同一会话首次完整收敛记一次 INFO，重新握手时直接清零。版本倒退、权威身份变化和准入关闭仍记 WARN，包括全量重试期间权威切换且目录仍过期的情况。
+- `incomplete` 表示在线比较发现处理失败。`error` 包括读取、恢复或上报等失败。重新上报失败优先计入 `error`，同一条 WARN 用 `error` 记录原始恢复或比较错误，用 `report_error` 记录上报错误。排查时结合 `adx_node_accepting_allocations`、最近成功时间和 `event=node_reconciliation` 日志的 `reason`、`stale_rounds` 字段判断影响。
+
 ## 休眠与按需恢复
 
 `pauseOptions.retention` 为 `{"kind":"ttl","ttlSeconds":90000}`（默认）或 `{"kind":"forever"}`。

@@ -16,7 +16,7 @@ pub async fn reconcile(
     timeout: Duration,
     period: Duration,
 ) -> Result<(), Status> {
-    let (reporting, task) = NodeReporting::new(
+    let (mut reporting, task) = NodeReporting::new(
         manager.clone(),
         client.clone(),
         registration.clone(),
@@ -25,7 +25,7 @@ pub async fn reconcile(
     )
     .map_err(adx_protocol::status)?;
     let result = tokio::select! {
-        result = reconcile_node(client, &reporting, manager, None, timeout, period) => result,
+        result = reconcile_node(client, &mut reporting, manager, None, timeout, period) => result,
         result = task.run(|_| {}) => { result?; Err(Status::unavailable("reporting task exited")) },
     };
     *registration = reporting.state().registration;

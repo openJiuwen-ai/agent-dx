@@ -91,7 +91,7 @@ impl sandbox_service_server::SandboxService for Proxy {
 
 async fn cycle(authority: &mut authority::Fixture, node: &adxlet::Adxlet) -> Result<(), Status> {
     authority.start_reporting(node, Duration::from_secs(30), Duration::from_secs(1));
-    let reporting = authority.reporting.as_ref().unwrap();
+    let reporting = authority.reporting.as_mut().unwrap();
     let result = adxlet::node_reconciliation::reconcile_node(
         &mut authority.client,
         reporting,

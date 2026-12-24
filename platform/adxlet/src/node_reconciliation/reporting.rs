@@ -68,6 +68,8 @@ enum Command {
 /// Requests reports without sharing a client lock with reconciliation.
 #[derive(Clone)]
 pub struct NodeReporter {
+    // The reconciliation loop is the single writer. Heartbeats never touch this.
+    pub(super) stale: crate::reconciliation::StaleSeries,
     commands: mpsc::Sender<Command>,
     state: watch::Receiver<ReportState>,
 }
@@ -203,6 +205,7 @@ impl NodeReporting {
         let (commands, incoming) = mpsc::channel(8);
         Ok((
             NodeReporter {
+                stale: Default::default(),
                 commands,
                 state: receiver,
             },

@@ -135,7 +135,7 @@ async fn independent_reporter_preserves_live_admission_across_primary_change() {
             Principal::Node("node".into()),
         ),
     );
-    let (reporting, task) = NodeReporting::new(
+    let (mut reporting, task) = NodeReporting::new(
         (*manager).clone(),
         client.clone(),
         rig.registrations[0].clone(),
@@ -148,7 +148,7 @@ async fn independent_reporter_preserves_live_admission_across_primary_change() {
     }));
     reconcile_node(
         &mut client,
-        &reporting,
+        &mut reporting,
         &manager,
         None,
         Duration::from_secs(2),

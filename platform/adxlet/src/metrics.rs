@@ -435,6 +435,7 @@ impl Adxlet {
             devices_fresh,
         );
         drop(admission);
+        self.reconciliation_counters.render(&mut text);
         if self
             .pressure_configured
             .load(std::sync::atomic::Ordering::Acquire)

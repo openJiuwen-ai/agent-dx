@@ -103,14 +103,14 @@ async fn pending_isolation(outcome: Outcome) {
     });
     let before = control.reports.lock().unwrap().len();
     let other = node.clone();
-    let reporting = fixture.reporting.as_ref().unwrap().clone();
+    let mut reporting = fixture.reporting.as_ref().unwrap().clone();
     let mut client = fixture.client.clone();
     let cycle = tokio::spawn(async move {
         // Retrying an explicit report must keep waiting on the same isolation.
         for _ in 0..3 {
             if adxlet::node_reconciliation::reconcile_node(
                 &mut client,
-                &reporting,
+                &mut reporting,
                 &other,
                 None,
                 Duration::from_secs(2),

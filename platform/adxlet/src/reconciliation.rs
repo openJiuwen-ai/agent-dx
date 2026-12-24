@@ -18,10 +18,10 @@ use catalog::{validate_inventory, Catalog};
 use futures_util::{stream, StreamExt};
 pub(crate) use live::{LiveState, Version};
 pub(crate) use periodic::ComparisonBasis;
-pub(crate) use periodic::ReconciliationOutcome;
+pub(crate) use periodic::{ReconciliationOutcome, StaleReason};
 pub(crate) use queue::AuthorityTasks;
-pub(crate) use stats::Counters;
 pub use stats::ReconciliationStats;
+pub(crate) use stats::{Counters, StaleSeries};
 
 fn terminal_without_execution(record: &EnvironmentRecord) -> bool {
     matches!(

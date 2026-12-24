@@ -14,41 +14,15 @@ use std::sync::{
 };
 use tracing_subscriber::util::SubscriberInitExt;
 
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-struct LogWriter(Arc<Mutex<Vec<u8>>>);
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
-    type Writer = LogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        LogWriter(self.0.clone())
-    }
-}
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(input);
-        Ok(input.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+#[path = "common/log_buffer.rs"]
+mod log_buffer;
+use log_buffer::LogBuffer;
 
 fn reconciliation_events(buffer: &LogBuffer) -> Vec<serde_json::Value> {
-    let output = String::from_utf8_lossy(&buffer.0.lock().unwrap()).into_owned();
-    output
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|event| {
-            let fields = event.get("fields")?;
-            (fields.get("event").and_then(serde_json::Value::as_str)
-                == Some("environment_authority_reconciliation"))
-            .then(|| fields.clone())
-        })
+    buffer
+        .events("environment_authority_reconciliation")
+        .into_iter()
+        .map(|event| event["fields"].clone())
         .collect()
 }
 
@@ -140,13 +114,7 @@ impl CheckpointCooperation for Backend {
 #[tokio::test]
 async fn authority_cycles_are_silent_and_log_diagnostics() {
     let logs = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_ansi(false)
-        .with_target(false)
-        .with_writer(logs.clone())
-        .finish();
-    subscriber.try_init().unwrap();
+    logs.subscriber().try_init().unwrap();
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
