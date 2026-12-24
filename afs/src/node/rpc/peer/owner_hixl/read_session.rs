@@ -236,17 +236,6 @@ impl OwnerReadSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn track_writer(&self, handle: &[u8], flags: i32) {
-        if flags & (libc::O_PATH | libc::O_DIRECT) == 0
-            && matches!(flags & libc::O_ACCMODE, libc::O_WRONLY | libc::O_RDWR)
-        {
-            self.writers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(handle.to_vec());
-        }
-    }
-
     pub(in crate::node::rpc::peer) fn is_buffered_writer(&self, handle: &[u8]) -> bool {
         self.writers
             .lock()
@@ -254,7 +243,7 @@ impl OwnerReadSession {
             .contains(handle)
     }
 
-    /// Registers buffered file handles. Writable handles use demand reads only.
+    /// Writable and client-direct handles use demand reads only.
     pub(in crate::node::rpc::peer) fn opened(
         &self,
         grant: &RootGrant,
@@ -265,15 +254,22 @@ impl OwnerReadSession {
         snapshot: Option<&FileAttributes>,
     ) {
         let policy = self.reader.policy;
-        if flags & (libc::O_PATH | libc::O_DIRECT) != 0 {
+        let direct = flags & libc::O_DIRECT != 0;
+        // Auto leaves O_DIRECT on the ordinary transport and its Home fd.
+        if flags & libc::O_PATH != 0 || (direct && policy.mode != DataMode::Hixl) {
             return;
         }
         let mode = flags & libc::O_ACCMODE;
-        self.track_writer(handle, flags);
+        if matches!(mode, libc::O_WRONLY | libc::O_RDWR) {
+            self.writers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(handle.to_vec());
+        }
         if mode != libc::O_RDONLY && mode != libc::O_RDWR {
             return;
         }
-        let cacheable = mode == libc::O_RDONLY && policy.snapshot_reads;
+        let cacheable = !direct && mode == libc::O_RDONLY && policy.snapshot_reads;
         let batch = snapshot
             .filter(|attr| {
                 cacheable

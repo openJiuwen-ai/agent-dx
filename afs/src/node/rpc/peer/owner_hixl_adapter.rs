@@ -45,16 +45,23 @@ impl OwnerPeerClient {
         grant: &RootGrant,
         flags: i32,
     ) -> afs_error::Result<bool> {
-        if self.data_mode == DataMode::Hixl && flags & libc::O_DIRECT != 0 {
-            return Err(owner_hixl_direct_unsupported());
-        }
         if self.data_mode == DataMode::Hixl
             && flags & libc::O_PATH == 0
-            && flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY
+            && flags & (libc::O_ACCMODE | libc::O_TRUNC | libc::O_DIRECT) != libc::O_RDONLY
         {
+            let unsupported = if flags & libc::O_DIRECT != 0 {
+                owner_hixl_direct_unsupported
+            } else {
+                owner_hixl_write_unsupported
+            };
             self.hixl_read_session()
-                .ok_or_else(owner_hixl_write_unsupported)?
-                .ensure_session_for_open(&self.runtime, &self.hixl_control_client(), grant)?;
+                .ok_or_else(unsupported)?
+                .ensure_session_for_open(
+                    &self.runtime,
+                    &self.hixl_control_client(),
+                    grant,
+                    flags,
+                )?;
         }
         // Reusing an inline OPEN reply does not dispatch a separate gRPC READ.
         Ok(match self.hixl_read_session() {

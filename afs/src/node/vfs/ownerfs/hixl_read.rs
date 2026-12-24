@@ -1,4 +1,4 @@
-//! Request-scoped positional reads for multi-slot HIXL prepares only.
+//! Request-scoped positional reads for HIXL prepares.
 
 use super::{
     Error, OpenFileHandle, OwnerFsPeerExecutor, PresentedRootAccess, Result, RootRight,
@@ -12,6 +12,10 @@ pub(crate) struct HixlReadWindow {
 }
 
 impl HixlReadWindow {
+    pub(crate) fn is_direct(&self) -> bool {
+        self.file.peer_alignment() > 1
+    }
+
     pub(crate) fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize> {
         self.file.read_at(offset, out).map_err(Error::from)
     }

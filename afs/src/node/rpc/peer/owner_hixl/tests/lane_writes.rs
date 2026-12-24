@@ -21,27 +21,34 @@ fn create_lock(client: &OwnerPeerClient, flags: i32) -> afs_error::Result<Remote
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn explicit_hixl_create_tracks_new_handles_for_buffered_io() {
-    for flags in [libc::O_WRONLY, libc::O_RDWR] {
+async fn explicit_hixl_create_tracks_buffered_and_direct_handles() {
+    for flags in [
+        libc::O_WRONLY,
+        libc::O_RDWR,
+        libc::O_WRONLY | libc::O_DIRECT,
+        libc::O_RDWR | libc::O_DIRECT,
+    ] {
+        let readable = flags & libc::O_ACCMODE == libc::O_RDWR;
         let fixture = fixture(policy(DataMode::Hixl), true).await;
         fixture.source.data.lock().unwrap().clear();
         fixture
             .with_client(move |client| {
                 let file = create_lock(&client, flags).unwrap();
                 assert_eq!(client.write(&grant(), &file, 0, b"index").unwrap(), 5);
-                if flags == libc::O_RDWR {
+                if readable {
                     assert_eq!(read(&client, &file, 0, 5).unwrap(), b"index");
                 }
                 client.release(&grant(), file).unwrap();
             })
             .await;
         assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.handler.open_flags.load(Ordering::SeqCst),
+            (flags | libc::O_CREAT | libc::O_EXCL) as u32
+        );
         assert_eq!(*fixture.source.data.lock().unwrap(), b"index");
         assert_eq!(fixture.native_writes(), 1);
-        assert_eq!(
-            fixture.native_read_batches(),
-            usize::from(flags == libc::O_RDWR)
-        );
+        assert_eq!(fixture.native_read_batches(), usize::from(readable));
         assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.grpc_reads(), 0);
         fixture.wait_released().await;
@@ -50,18 +57,103 @@ async fn explicit_hixl_create_tracks_new_handles_for_buffered_io() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explicit_hixl_create_rejects_unsupported_io_before_home_mutation() {
-    for (enabled, flags) in [
-        (false, libc::O_WRONLY),
-        (false, libc::O_RDONLY | libc::O_TRUNC),
-        (true, libc::O_RDWR | libc::O_DIRECT),
+    for flags in [
+        libc::O_WRONLY,
+        libc::O_RDONLY | libc::O_TRUNC,
+        libc::O_RDWR | libc::O_DIRECT,
     ] {
-        let fixture = fixture(policy(DataMode::Hixl), enabled).await;
+        let fixture = fixture(policy(DataMode::Hixl), false).await;
         let error = fixture
             .with_client(move |client| create_lock(&client, flags).unwrap_err())
             .await;
         assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
         assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 0);
         assert_eq!(*fixture.source.data.lock().unwrap(), content());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_preflight_requires_home_support_before_open_or_create() {
+    let original = vec![42; 4089];
+    let truncate = libc::O_RDWR | libc::O_DIRECT | libc::O_TRUNC | libc::O_DSYNC;
+    for (create, flags) in [
+        (false, truncate),
+        (false, libc::O_RDONLY | libc::O_DIRECT),
+        (true, truncate),
+        (true, libc::O_RDONLY | libc::O_DIRECT),
+    ] {
+        let mut source = MemorySource::new(original.clone(), SLOT);
+        source.direct_io_supported = false;
+        let fixture = fixture_with(policy(DataMode::Hixl), true, source).await;
+        let result = fixture
+            .with_client(move |client| {
+                if create {
+                    create_lock(&client, flags)
+                } else {
+                    client
+                        .open(&grant(), OsStr::new("file"), flags, None)
+                        .map(|(file, _)| file)
+                }
+            })
+            .await;
+        assert_eq!(fixture.source.data.lock().unwrap().len(), original.len());
+        assert_eq!(*fixture.source.data.lock().unwrap(), original);
+        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            result.unwrap_err().code(),
+            afs_error::NODE_TRANSFER_UNSUPPORTED
+        );
+        assert_eq!(fixture.native_writes(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_preflight_keeps_buffered_writes_on_the_same_session() {
+    let mut source = MemorySource::new(content(), SLOT);
+    source.direct_io_supported = false;
+    let fixture = fixture_with(policy(DataMode::Hixl), true, source).await;
+    fixture
+        .with_client(|client| {
+            let file = open(&client, libc::O_RDWR);
+            let error = create_lock(&client, libc::O_WRONLY | libc::O_DIRECT).unwrap_err();
+            assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
+            assert_eq!(client.write(&grant(), &file, 0, b"abc").unwrap(), 3);
+            assert_eq!(read(&client, &file, 0, 3).unwrap(), b"abc");
+            client.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.native_writes(), 1);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_preflight_checks_read_only_create_before_home_mutation() {
+    for enabled in [false, true] {
+        let fixture = fixture(policy(DataMode::Hixl), enabled).await;
+        fixture
+            .with_client(move |client| {
+                let result = create_lock(&client, libc::O_RDONLY | libc::O_DIRECT);
+                if enabled {
+                    let file = result.unwrap();
+                    assert_eq!(read(&client, &file, 0, 4096).unwrap(), content()[..4096]);
+                    client.release(&grant(), file).unwrap();
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().code(),
+                        afs_error::NODE_TRANSFER_UNSUPPORTED
+                    );
+                }
+            })
+            .await;
+        assert_eq!(
+            fixture.handler.opens.load(Ordering::SeqCst),
+            usize::from(enabled)
+        );
+        assert_eq!(fixture.grpc_reads(), 0);
+        assert_eq!(fixture.native_writes(), 0);
+        fixture.wait_released().await;
     }
 }
 
