@@ -20,7 +20,7 @@
 
 升级到 `split-v1` 发布包后，`adxctl` 在加载配置时识别以下两种旧本地配置，保留原始 YAML 和环境文件。
 
-- 完整配置或 profile 中，`bootstrap` 和 `rootfs` 指向包内同一份 `runtime/adx-runtime-rootfs.img`，EROFS 挂载到 `/__adx`，入口为 `/__adx/usr/local/bin/adx-execd`。runsc 使用独立 init 和 Execd，runc、Supervisor 和 Conch 直接启动挂载的 Execd，Kata 和 Firecracker 改挂独立启动盘。转换时忽略指向同一镜像和入口的旧 `jiuwenbox.bootstrap`，包括旧根镜像的摘要。
+- 完整配置或 profile 中，`bootstrap` 和 `rootfs` 指向包内同一份 `runtime/adx-runtime-rootfs.img`，EROFS 挂载到 `/__adx`，入口为 `/__adx/usr/local/bin/adx-execd`。runsc 使用独立 init 和 Execd，runc、Supervisor 和 Conch 直接启动挂载的 Execd，Kata 和 Firecracker 改挂独立启动盘。转换为 bind 时忽略指向同一镜像和入口的旧 `jiuwenbox.bootstrap`，包括旧根镜像的摘要。
 - profile 只覆盖 `bootstrap.root`，且它和 `rootfs.path` 指向同一个 `.img` 文件。保留该根镜像路径，改用包内启动程序。多阶段镜像若单独提供 RootFS，需从 `install.sh` 的安装结果复制完整的 `bin/` 和 `manifest.json`。缺少 RootFS 元数据时，这种写法使用 `bin/runtime/` 下的只读挂载目录。
 
 重新启动服务后，新建环境使用新入口。此转换不迁移既有实例或旧布局的快照。
@@ -86,7 +86,8 @@ API Server 把合并后的配置放入 `EnvironmentSpec.runtime_profile`（`Runt
 
 AKernel 等使用自有 RootFS 的镜像可以沿用现有的 `runtime/execd/` 目录复制规则。该目录下的 `<Execd 摘要>/` 只包含供 bind 挂载的 Execd，旁边的 `bootstrap/` 保存 VM 启动盘。控制面和节点需要使用同一版本的 ADX 发布包和配套运行时制品。
 
-- 请求指定 `runtime: kata`、`firecracker` 或 `firecracker-pvm` 时，API Server 选择这份镜像，保留默认根或请求指定的根。实例只保存选中的 bootstrap。启动盘挂到 `/__adx`，直接运行 `/__adx/usr/local/bin/adx-execd`。用户挂载不能覆盖该目录、其父目录或子路径。
+- 请求指定 `runtime: kata`、`firecracker` 或 `firecracker-pvm` 时，API Server 选择这份启动盘。实例只保存选中的 bootstrap。启动盘挂到 `/__adx`，直接运行 `/__adx/usr/local/bin/adx-execd`。用户挂载不能覆盖该目录、其父目录或子路径。
+- 普通新建 VM 时，如果两端的部署默认根都是 local，adxlet 只在执行副本中使用本机配置的默认根路径，保留请求的只读设置。请求显式指定的镜像、S3 或本地根仍优先。Coordinator 保存原请求，滚动升级期间不同节点的默认根版本可以不同。启动盘、入口和部署环境变量仍须匹配。冷重启和快照恢复仍执行原有校验，默认根路径不一致时可能被拒绝。runsc 和 runc 的创建及恢复规则不变。
 - 节点需要安装并启用相应的 sandboxd 后端。Kata 需要可用的 EROFS loop 挂载和 virtiofs，Firecracker 将启动盘作为只读块设备。标准摘要启动盘要求节点声明对应的 runtime，且 `ADX_RECOVERY_VM_BOOTSTRAP` 标签与请求路径完全一致。缺少标签的旧节点不能承接这类请求。对于非标准路径的历史独立 EROFS 配置，仍允许未上报启动盘标签且没有 Execd bind 标签的节点参与调度。adxlet 复核本机配置。此标签只用于选择启动盘，不代表跨节点快照恢复能力。
 - 升级时先安装配套制品，更新 Coordinator 和节点，再切换 API Server。旧进程不能读取带新字段的配置，回滚时用原版本的 `adxctl` 重新渲染。已经显式配置独立 EROFS 或 OCI 的部署沿用原设置。仅部署 VM 时可以省略整个 `bootstrap`，不要把示例中的 runsc bind 配置原样用于 VM。
 

@@ -1847,6 +1847,23 @@ impl Controller {
         Ok(result)
     }
 
+    // Keep the recorded spec intact for Coordinator and replay. Explicit execution
+    // roots still take precedence over this deployment default in sandboxd.
+    fn select_vm_default_root(&self, execution: &mut EnvironmentSpec) {
+        if execution.scheduling.recovering || execution.vm_bootstrap().is_none() {
+            return;
+        }
+        if let (Some(profile), Some(local)) = (
+            execution
+                .runtime_profile
+                .as_mut()
+                .filter(|p| p.rootfs.r#type == "local"),
+            self.services.runtime.runtime_rootfs_identity(),
+        ) {
+            profile.rootfs.path = local.path;
+        }
+    }
+
     async fn start_attempt(
         &mut self,
         restart: bool,
@@ -1928,7 +1945,7 @@ impl Controller {
                     .await?;
             }
             self.services.readiness.expect_runtime(&self.record)?;
-            let execution = self
+            let mut execution = self
                 .services
                 .sink
                 .prepare_execution(&self.record, &previous_runtime_id)
@@ -2010,6 +2027,9 @@ impl Controller {
                                 tokio::time::Instant::now() + initialization_timeout,
                             ).await
                         } else {
+                            if !restart {
+                                self.select_vm_default_root(&mut execution);
+                            }
                             self.services
                                 .runtime
                                 .start_with_deadline(

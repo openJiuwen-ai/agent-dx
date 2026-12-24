@@ -1158,12 +1158,9 @@ fn start_maps_public_environment_contract_to_backend_protocol() {
     }
 }
 
-#[test]
-fn start_maps_s3_rootfs_credentials() {
+fn s3_rootfs() -> adx_core::execution::Rootfs {
     use adx_core::execution as model;
-    let mut spec = spec();
-    spec.image.clear();
-    spec.execution.rootfs = Some(model::Rootfs {
+    model::Rootfs {
         readonly: false,
         source: model::StorageSource::S3(model::S3Source {
             endpoint: "https://s3.example".into(),
@@ -1172,7 +1169,14 @@ fn start_maps_s3_rootfs_credentials() {
             access_key_id: "key".into(),
             access_key_secret: "secret".into(),
         }),
-    });
+    }
+}
+
+#[test]
+fn start_maps_s3_rootfs_credentials() {
+    let mut spec = spec();
+    spec.image.clear();
+    spec.execution.rootfs = Some(s3_rootfs());
     let rootfs = start_request(&spec, "i-1", 1, &[], &Config::default())
         .unwrap()
         .rootfs
@@ -1417,6 +1421,96 @@ fn lifecycle_assignment() -> Assignment {
         shard_id: 0,
         generation: 1,
         devices: vec![],
+    }
+}
+
+#[tokio::test]
+async fn vm_local_default_is_used_only_for_new_execution_and_preserves_the_spec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("node.img");
+    let drive = tmp.path().join("boot.img");
+    let mut image = vec![0; 1024];
+    image.extend([0xe2, 0xe1, 0xf5, 0xe0]);
+    for path in [&root, &drive] {
+        std::fs::write(path, &image).unwrap();
+    }
+    for class in ["kata", "firecracker", "firecracker-pvm", "runsc", "runc"] {
+        let local: adx_core::runtime_profile::RuntimeProfile =
+            serde_json::from_value(serde_json::json!({
+                "rootfs":{"runtime_class":class,"type":"local","path":root},
+                "bootstrap":{"type":"erofs","root":drive,"target":"/__adx",
+                    "entrypoint":["/__adx/usr/local/bin/adx-execd"]}
+            }))
+            .unwrap();
+        for case in [
+            "default",
+            "image",
+            "local",
+            "s3",
+            "wrong-drive",
+            "recovering",
+        ] {
+            let config = Config {
+                runtime_profile: Some(local.clone()),
+                ..Default::default()
+            };
+            let server = Server::default();
+            let (adapter, _harness) = connect_config(server.clone(), config).await;
+            let mut wanted = spec();
+            wanted.runtime_class = class.into();
+            let mut requested = local.clone();
+            requested.rootfs.path = "/api/other.img".into();
+            requested.rootfs.readonly = true;
+            if case != "image" {
+                wanted.image.clear();
+            }
+            match case {
+                "wrong-drive" => requested.bootstrap.root = "/other/boot.img".into(),
+                "recovering" => wanted.scheduling.recovering = true,
+                "local" => {
+                    wanted.execution.rootfs = Some(adx_core::execution::Rootfs {
+                        readonly: false,
+                        source: adx_core::execution::StorageSource::Local("/caller.img".into()),
+                    })
+                }
+                "s3" => wanted.execution.rootfs = Some(s3_rootfs()),
+                _ => {}
+            }
+            wanted.runtime_profile = Some(requested);
+            assert!(adapter.recovery_profile(&wanted, None).is_err());
+            let node = lifecycle_node(adapter, &Arc::new(LifecycleHooks::default()));
+            let handle = node
+                .environment(wanted.clone(), lifecycle_assignment())
+                .unwrap();
+            let created = handle.create().await;
+            if matches!(class, "runsc" | "runc") || matches!(case, "wrong-drive" | "recovering") {
+                assert!(matches!(created, Err(adx_core::Error::Invalid(_))));
+                assert!(server.starts.lock().unwrap().is_empty());
+                continue;
+            }
+            let result = created.unwrap();
+            assert_eq!(result.record.spec, wanted);
+            assert!(!handle.create().await.unwrap().newly_created);
+            {
+                let starts = server.starts.lock().unwrap();
+                assert_eq!(starts.len(), 1);
+                let sent = starts[0].rootfs.as_ref().unwrap();
+                assert_eq!(sent.readonly, case == "default");
+                use rootfs_config::Source;
+                match (case, sent.source.as_ref().unwrap()) {
+                    ("image", Source::ImageUrl(url)) => assert_eq!(url, &wanted.image),
+                    ("local", Source::Path(path)) => assert_eq!(path, "/caller.img"),
+                    ("s3", Source::S3Config(s3)) => assert_eq!(s3.object, "app.erofs"),
+                    ("default", Source::Path(path)) => assert_eq!(path, root.to_str().unwrap()),
+                    _ => panic!("unexpected rootfs for {class} {case}"),
+                }
+                assert_eq!(
+                    starts[0].mounts[0].source,
+                    Some(mount::Source::HostPath(drive.display().to_string()))
+                );
+            }
+            handle.delete().await.unwrap();
+        }
     }
 }
 
