@@ -1097,6 +1097,11 @@ tracked process. The `run()` and `wait()` call signatures are unchanged. Use SDK
 0.1.0rc18 or later for foreground runs: after the local execution deadline it
 allows one normal observation interval to retrieve a result still being
 published. This does not renew the execution or output-capture budget.
+If `kill()` returns `False` and this final interval expires without a terminal
+result, foreground `run()` raises `EnvironmentError` with
+`code="COMMAND_STATE_UNAVAILABLE"`, `retry="same_operation"` and `outcome="unknown"`.
+Use `environment.commands.get(error.operation_id)` in the environment identified
+by `error.environment_id` to resume observation. Do not submit the command again.
 
 `CommandResult.output_complete` reports whether both streams reached EOF;
 output size limits can still make `truncated=True` when `output_complete=True`.
@@ -1144,8 +1149,9 @@ For watch-backed waits with a positive `timeout`, the initial registry read,
 watch intervals, subsequent reads and transport retries share the same deadline.
 For `wait_async()`, this includes waiting for a thread to run the registry read.
 
-When a forwarded `process.get` returns HTTP 504 with
-`PROCESSING_DEADLINE_EXCEEDED` and an unknown outcome, a wait can issue a new
+When a `process.get` returns HTTP 504 with `code="PROCESSING_DEADLINE_EXCEEDED"`,
+`requestForwarded=true` and an explicit `outcome="unknown"` in the original
+response's `error` object, a wait can issue a new
 read for the same command ID within its remaining budget. Each read gets a
 fresh request ID. Foreground polling uses the same rule within its execution
 deadline. Submission and generic invoke retries are unchanged.

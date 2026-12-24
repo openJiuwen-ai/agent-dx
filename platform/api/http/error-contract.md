@@ -187,9 +187,10 @@ Healthcheck 达到连续失败阈值后，由 adxlet 清理并按既有策略处
 
 Python SDK 对结构化错误抛出 `EnvironmentHTTPError`，并公开 `status_code`、`code`、`retry`、`outcome`、`request_id`、`operation_id`、`environment_id` 和可选的 `probe_failure`、`scheduling_failure`。自动重试只能发生在 `same_operation` 或 `after_backoff`，且复用原身份；`never` 立即返回调用方。创建重试耗尽若最后收到完整服务失败，仍抛出 `EnvironmentHTTPError` 并保留状态码、载荷与诊断；连接/流中断才使用传输失败文案。旧服务没有 `error` 对象时，SDK 保留原有 HTTP 状态兼容路径，但无法给出稳定码。
 
-命令的 `wait()` 和 `wait_async()` 在读取原命令的 `process.get` 收到 HTTP 504、
+命令的 `wait()` 和 `wait_async()` 在读取原命令的 `process.get` 收到 HTTP 504，且原始响应的 `error` 对象明确包含
 `code=PROCESSING_DEADLINE_EXCEEDED`、`requestForwarded=true`、`outcome=unknown` 时，
 可在剩余预算内使用新请求 ID 查询同一命令。原 `retry=never` 的请求不重放。命令提交和通用 `invoke` 的规则保持不变。
+仅由传输层归一化得到的 `unknown` 不满足上述条件。
 
 若首次读取遇到上述 504 且本轮正数等待时限已到，SDK 返回
 `CommandResult(status=RUNNING, error_code="WAIT_TIMEOUT", exit_code=None)`，标准输出和错误输出均为空。
@@ -201,6 +202,11 @@ Python SDK 对结构化错误抛出 `EnvironmentHTTPError`，并公开 `status_c
 `wait(0)` 和 `wait_async(0)` 仍只查询一次。其他首次读取失败、明确终态错误以及在调用方等待期限前
 耗尽读取重试次数或 30 秒重试预算的错误保留原异常。首次异步读取在收到 HTTP 响应前由本地计时器
 触发超时，仍报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。
+
+前台长命令执行期限到达且 `kill()` 返回 `False` 时，SDK 再等待最多 10 秒获取终态。
+若这次等待超时，`run()` 抛出 `EnvironmentError`，保留 `environment_id`，以 `operation_id` 携带原命令 ID，
+并报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。调用方可在相同环境中用
+`commands.get(error.operation_id)` 继续查询，不能据此重新提交命令。
 
 watch 传输连续不可用达到 30 秒时，SDK 唤醒该连接上的等待者，继续通过 HTTP 查询原 `command_id`，不将通知通道故障报告为命令失败。后续等待仍按最多 10 秒的间隔读取状态，并沿用调用方的等待期限；watch 可在后续等待区间重新连接。服务端明确拒绝订阅仍抛出 `CommandUnavailable`，HTTP 查询的鉴权、终态和不可重试错误保留原语义。
 
