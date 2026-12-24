@@ -135,15 +135,7 @@ fn terminal_rootfs_failure(error: &Error) -> Option<String> {
     ) {
         return None;
     }
-    let lower = message.to_ascii_lowercase();
-    let preparation = lower.starts_with("sandboxd: filesystem preparation: rootfs preparation:")
-        || lower.starts_with("sandboxd: rootfs preparation:")
-        || lower.starts_with("sandboxd: failed to stat local rootfs path");
-    let missing_local_path = lower.contains("local rootfs path")
-        && (lower.contains("no such file or directory")
-            || lower.contains("does not exist")
-            || lower.contains("not found"));
-    (preparation && missing_local_path).then(|| message.clone())
+    adx_error::local_rootfs_missing(message).then(|| message.clone())
 }
 
 fn creation_error(handle: &crate::EnvironmentHandle, error: Error) -> Status {
