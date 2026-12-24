@@ -55,6 +55,9 @@ impl CheckpointAccess for ReservedStore {
         Ok(artifact)
     }
     async fn prepare_restore(&self, a: &CheckpointArtifact) -> Result<RestoreAccess> {
+        if a.size_bytes == 0 {
+            return Err(Error::Invalid("cannot restore a reservation".into()));
+        }
         self.local.prepare_restore(&self.local_artifact(a)).await
     }
     async fn release(&self, a: &CheckpointArtifact) -> Result<()> {
@@ -210,7 +213,7 @@ async fn uncertain_running_capture_preserves_the_reservation_without_a_second_ca
     for workload in [true, false] {
         let (temp, backend, _, spec, assignment) = fixture();
         let node = shared_node(&temp, &backend, &spec, false);
-        let h = node.environment(spec, assignment).unwrap();
+        let h = node.environment(spec.clone(), assignment.clone()).unwrap();
         let running = h.create().await.unwrap();
         *backend.fail_workload_checkpoint.lock().unwrap() = true;
         let request = SnapshotRequest {
@@ -227,12 +230,22 @@ async fn uncertain_running_capture_preserves_the_reservation_without_a_second_ca
             h.tick().await.unwrap();
         } else {
             assert!(h.snapshot(request.clone()).await.is_err());
-            assert!(h.snapshot(request).await.is_err());
+            assert!(h.snapshot(request.clone()).await.is_err());
         }
         let prior = backend.committed_records.lock().unwrap()["environment"].clone();
         assert_eq!(prior.state, EnvironmentState::Running);
         assert!(prior.checkpoint.is_none());
         assert!(matches!(prior.execution_artifacts.as_slice(), [a] if a.size_bytes==0));
+        assert!(backend.snapshots.lock().unwrap().is_empty());
+        drop(h);
+        drop(node);
+        let restarted = shared_node(&temp, &backend, &spec, false);
+        restarted.reconcile(vec![prior.clone()]).await.unwrap();
+        let h = restarted.environment(spec, assignment).unwrap();
+        assert!(h.snapshot(request).await.is_err());
+        let current = backend.committed_records.lock().unwrap()["environment"].clone();
+        assert_eq!(current.state, EnvironmentState::Running);
+        assert_eq!(current.execution_artifacts, prior.execution_artifacts);
         assert!(backend.snapshots.lock().unwrap().is_empty());
         assert_eq!(
             backend
@@ -246,5 +259,6 @@ async fn uncertain_running_capture_preserves_the_reservation_without_a_second_ca
         );
         assert!(!backend.events.lock().unwrap().iter().any(|e| e == "remove"));
         h.delete().await.unwrap();
+        assert!(backend.running.lock().unwrap().is_empty());
     }
 }

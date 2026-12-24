@@ -1591,10 +1591,10 @@ impl Controller {
             .record
             .execution_artifacts
             .iter()
-            // Unconfirmed captures are fenced in the inventory. They cannot
-            // be opened as sealed images or authorize dropping another input.
-            .filter(|artifact| artifact.size_bytes != 0)
             .chain(self.protection_pending.iter().map(|input| &input.artifact))
+            // Startup can supply the same reservation through both the record
+            // and PrepareRecovery. Keep its inventory hold without opening it.
+            .filter(|artifact| artifact.size_bytes != 0)
             .cloned()
             .collect::<Vec<_>>()
         {
