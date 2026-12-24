@@ -66,13 +66,18 @@ impl Session {
         } else {
             None
         };
-        let _access = if next.state == SnapshotState::Ready {
+        let _access = if next.state != SnapshotState::Ready {
+            None
+        } else if old.is_some() && !source.owners.is_empty() {
+            // Only release_restore_group updates an existing Snapshot
+            // against retired owners. Wait before acquiring the inventory
+            // latch. Redis still compares the old row, owners and epoch.
+            Some(vec![self.store.lock_restore_release(&next.artifact).await?])
+        } else {
             Some(
                 self.store
                     .lock_artifacts(std::slice::from_ref(&next.artifact))?,
             )
-        } else {
-            None
         };
         // Serialize committed inventory updates, including recovery after a
         // cancelled or ambiguous write. Do not expose a speculative cache value.
@@ -634,4 +639,71 @@ impl Session {
         assert!(self.snapshot_cas(id, Some(&raw), &mut next).await.unwrap());
         encode(&next).unwrap().len()
     }
+}
+
+// A restore deletion may already have removed the Environment in Redis. A
+// brief reference-status scan must not fail its owned completion.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn retired_reader_waits_for_artifact_inspection() {
+    let rig = transport_test_redis::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session.refresh_inspection_inventory().await.unwrap();
+    let template = serde_json::from_value(serde_json::json!({
+        "id": "source", "tenant_id": "tenant", "image": "image",
+        "runtime_class": "runsc", "priority": 0,
+        "resources": {"cpu_millis": 100, "memory_bytes": 128, "disk_bytes": 0}
+    }))
+    .unwrap();
+    let artifact = adx_core::CheckpointArtifact {
+        storage: "shared".into(),
+        scope: String::new(),
+        location: "slot".into(),
+        size_bytes: 1,
+    };
+    let snapshot = Snapshot::new(
+        "input".into(),
+        vec![],
+        template,
+        "node".into(),
+        "source-1".into(),
+        artifact.clone(),
+    )
+    .unwrap();
+    session.publish_snapshot(snapshot).await.unwrap();
+    let owner = Reference::Restore {
+        environment_id: "reader".into(),
+    };
+    session
+        .acquire_snapshot("input", "tenant", owner.clone())
+        .await
+        .unwrap();
+    let raw = session.snapshot_raw("input").await.unwrap().unwrap();
+    let mut next = Session::decode_snapshot("input", &raw).unwrap();
+    next.release(&owner).unwrap();
+    let guard = session
+        .store
+        .lock_artifact_deletions(std::slice::from_ref(&artifact))
+        .unwrap();
+    let fence = SourceFence {
+        owners: vec![("environment:reader".into(), None)],
+        ..Default::default()
+    };
+    let mut release =
+        Box::pin(session.snapshot_cas_with_source("input", Some(&raw), &mut next, fence));
+    // With no volumes this is the first await in the transaction.
+    assert!(futures_util::poll!(tokio::task::unconstrained(release.as_mut())).is_pending());
+    drop(guard);
+    assert!(release.await.unwrap());
+    let current = session.get_snapshot("input").await.unwrap();
+    assert_eq!(current.state, SnapshotState::Ready);
+    assert!(current.references.is_empty());
+    assert!(
+        session
+            .artifact_reference_status(&artifact, None)
+            .await
+            .unwrap()
+            .referenced
+    );
 }
