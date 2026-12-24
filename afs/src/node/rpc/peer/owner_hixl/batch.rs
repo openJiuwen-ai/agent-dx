@@ -8,13 +8,14 @@
 //! not written the file since the batch was requested. An open claims its
 //! file's slice once and keeps it until release, like a window.
 
-use super::{BudgetLease, OwnerHixlReader, ReadTicket, WindowBudget, protocol_error};
+use super::{
+    BudgetLease, ControlClient, OwnerHixlReader, ReadTicket, WindowBudget, protocol_error,
+};
 use crate::node::data_plane::hixl::{SlotChecksum, checked_slot_length};
 use crate::node::rpc::hixl::{MAX_OWNER_HIXL_BATCH_FILES, is_unsupported};
 use crate::node::vfs::ownerfs::OPEN_PREFETCH_LIMIT;
 use afs_protocol::node_data::{
     HixlLane, OwnerPrepareBatchHixlReply, OwnerPrepareBatchHixlRequest, RootAccess,
-    owner_files_client::OwnerFilesClient,
 };
 use prost::bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
@@ -22,7 +23,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tonic::transport::Channel;
 
 /// Resident batches of all directories may hold this many group sizes, or
 /// half the host budget when that is more.
@@ -541,7 +541,7 @@ impl BatchStore {
 /// The batch request of one directory.
 pub(super) struct BatchRequest {
     pub(super) home: String,
-    pub(super) client: OwnerFilesClient<Channel>,
+    pub(super) client: ControlClient,
     pub(super) access: RootAccess,
     pub(super) parent_path: Vec<u8>,
     pub(super) anchor: Vec<u8>,

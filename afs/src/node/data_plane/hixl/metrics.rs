@@ -28,6 +28,8 @@ pub enum Operation {
     Connect,
     Read,
     Validate,
+    /// Writer Commit RPC including retries, before any receipt recovery.
+    WriteCommit,
     WindowPermitWait,
     ReceiveSlotWait,
     ReaderPrefetchWait,
@@ -48,6 +50,7 @@ impl Operation {
             Self::Connect => "connect",
             Self::Read => "read",
             Self::Validate => "validate",
+            Self::WriteCommit => "write_commit",
             Self::WindowPermitWait => "window_permit_wait",
             Self::ReceiveSlotWait => "receive_slot_wait",
             Self::ReaderPrefetchWait => "reader_prefetch_wait",

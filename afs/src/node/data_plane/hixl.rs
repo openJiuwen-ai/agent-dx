@@ -34,6 +34,7 @@ pub(crate) fn runtime_error(error: HixlError) -> afs_error::Error {
 }
 
 /// Native calls are the only replaceable boundary in the reader control path.
+#[tonic::async_trait]
 pub(crate) trait TransferLane: Send + Sync {
     fn connect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError>;
     fn disconnect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError>;
@@ -58,11 +59,11 @@ pub(crate) trait TransferLane: Send + Sync {
     ) -> Result<(Vec<Bytes>, HixlReadTiming), HixlError>;
 
     /// Completes a native WRITE into the peer's still-reserved windows.
-    fn write_batch(
+    async fn write_batch(
         &self,
-        peer: &str,
-        windows: &[(u64, usize)],
-        bytes: Vec<u8>,
+        peer: String,
+        windows: Vec<(u64, usize)>,
+        bytes: Bytes,
         deadline: Instant,
     ) -> Result<(), HixlError>;
 }
@@ -104,6 +105,7 @@ impl TransferRuntime for HixlRuntimeGroup {
     }
 }
 
+#[tonic::async_trait]
 impl TransferLane for HixlRuntime {
     fn disconnect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
         HixlRuntime::disconnect(self, peer, deadline)
@@ -137,14 +139,14 @@ impl TransferLane for HixlRuntime {
         Ok((slots.into_iter().map(Bytes::from_owner).collect(), timing))
     }
 
-    fn write_batch(
+    async fn write_batch(
         &self,
-        peer: &str,
-        windows: &[(u64, usize)],
-        bytes: Vec<u8>,
+        peer: String,
+        windows: Vec<(u64, usize)>,
+        bytes: Bytes,
         deadline: Instant,
     ) -> Result<(), HixlError> {
-        HixlRuntime::write_batch(self, peer, windows, bytes, deadline)
+        HixlRuntime::write_batch(self, peer, windows, bytes, deadline).await
     }
 }
 
@@ -164,7 +166,7 @@ impl SlotChecksum {
         }
     }
 
-    fn matches(self, bytes: &[u8], expected: &[u8]) -> bool {
+    pub(crate) fn matches(self, bytes: &[u8], expected: &[u8]) -> bool {
         match self {
             Self::Blake3 => blake3::hash(bytes).as_bytes() == expected,
             Self::Crc32c => super::checksum::checksum(bytes).to_le_bytes() == expected,

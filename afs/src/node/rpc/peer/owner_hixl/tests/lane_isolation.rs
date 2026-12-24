@@ -137,7 +137,7 @@ async fn ub_ctp_warm_rejects_mixed_domains_and_drains_both_native_links() {
             .reader
             .warm_lanes(
                 "node-a",
-                &f.client.cloned_client().unwrap(),
+                &f.client.hixl_control_client(),
                 &root_access(&grant()),
                 deadline,
             )
@@ -540,7 +540,7 @@ async fn expired_lost_release_quarantines_only_its_export_lane() {
 #[tokio::test]
 async fn draining_lane_waits_for_a_busy_slot_then_rotates_before_admission() {
     let fixture = fixture(lane_policy(), true).await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let acquire = || {
         fixture.reader.acquire(
@@ -571,7 +571,7 @@ async fn draining_lane_waits_for_a_busy_slot_then_rotates_before_admission() {
 #[tokio::test]
 async fn draining_lane_obeys_admission_deadline_without_closing_a_live_grant() {
     let fixture = fixture(lane_policy(), true).await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let acquire = |timeout| {
         fixture
@@ -590,7 +590,7 @@ async fn draining_lane_obeys_admission_deadline_without_closing_a_live_grant() {
 #[tokio::test]
 async fn unresolved_dma_never_waits_for_or_rotates_a_fenced_lane() {
     let fixture = fixture(lane_policy(), true).await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let acquire = || {
         fixture.reader.acquire(
@@ -716,7 +716,7 @@ async fn shared_reads_and_prewarm_cache_unsupported_negotiation_by_home_generati
         .store(true, Ordering::SeqCst);
     let mut route = grant();
     let old_access = root_access(&route);
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
 
     for offset in [0, SLOT] {
         let error = start_read(&fixture, offset as u64)
@@ -792,7 +792,7 @@ async fn recently_warmed_or_used_lane_pools_are_not_idle_without_tickets() {
     for prewarm in [true, false] {
         let fixture = fixture(lane_policy(), true).await;
         if prewarm {
-            let client = fixture.client.cloned_client().unwrap();
+            let client = fixture.client.hixl_control_client();
             assert!(
                 fixture
                     .reader
@@ -834,7 +834,7 @@ impl Drop for ResumeConnect<'_> {
 async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_blocked() {
     let (fixture, secondary) = dual_lane_fixture().await;
     let reader = fixture.reader.clone();
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     fixture.native.hold_connect.store(true, Ordering::SeqCst);
     let pause = ResumeConnect(&fixture.native.hold_connect);
@@ -855,7 +855,7 @@ async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_b
         .await;
     let request = FetchRequest {
         home: "node-a".to_owned(),
-        client: fixture.client.cloned_client().unwrap(),
+        client: fixture.client.hixl_control_client(),
         access: root_access(&grant()),
         handle: OPEN_HANDLE.to_vec(),
         offset: 0,
@@ -888,7 +888,7 @@ async fn unsupported_prewarm_drains_the_other_inflight_grant() {
         ResumeConnect(&secondary.hold_connect),
     );
     let reader = fixture.reader.clone();
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let warm = tokio::spawn(async move {
         reader
@@ -908,7 +908,7 @@ async fn unsupported_prewarm_drains_the_other_inflight_grant() {
     // Once the capability cache expires, reuse the grant that finished. Only
     // the refused lane may negotiate again.
     pool.set_unsupported(None);
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     assert!(
         fixture
             .reader
@@ -929,7 +929,7 @@ async fn unsupported_prewarm_drains_the_other_inflight_grant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn warm_cache_hits_do_not_renew_an_idle_home_grant() {
     let fixture = fixture(lane_policy(), true).await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let warm = || {
         fixture.reader.warm_lanes(
@@ -972,7 +972,7 @@ async fn stalled_foreground_release_leaves_time_for_secondary_read() {
     let pinned = fixture.exports.active();
     assert!(pinned > 0);
     // Advance the round-robin cursor through slot 1 and warm its wire.
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let lease = fixture
         .reader

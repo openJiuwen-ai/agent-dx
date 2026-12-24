@@ -1,4 +1,5 @@
 use super::*;
+use crate::node::rpc::peer::MAX_PENDING_RELEASES;
 
 fn create_lock(client: &OwnerPeerClient, flags: i32) -> afs_error::Result<RemoteFile> {
     use crate::node::vfs::{ownerfs::files::FileIdentity, types::RequestContext};
@@ -111,7 +112,7 @@ async fn a_writer_uses_the_same_wire_while_another_window_is_reading() {
     let read_task = tokio::spawn(fixture.reader.clone().fetch(
         FetchRequest {
             home: "node-a".to_owned(),
-            client: fixture.client.cloned_client().unwrap(),
+            client: fixture.client.hixl_control_client(),
             access: root_access(&grant()),
             handle: file.handle,
             offset: 0,
@@ -187,6 +188,7 @@ async fn a_lost_lane_commit_recovers_the_original_append_receipt() {
     fixture.wait_released().await;
     let observed = requests.lock().unwrap();
     assert_eq!(observed.len(), PREPARE_ATTEMPTS);
+    assert_eq!(operations(&fixture.registry, "write_commit"), 1);
     assert!(
         observed
             .iter()
@@ -231,4 +233,170 @@ async fn matching_writer_reuses_successor_across_eight_admissions() {
         &[0, 1, 2, 3, 4, 5, 6, 7]
     );
     fixture.wait_released().await;
+}
+
+#[tokio::test]
+async fn reused_commit_checks_the_current_body_before_writing() {
+    const MAX: usize = crate::node::storage::MAX_TRANSFER_BYTES;
+    let fixture = fixture_parking(
+        policy(DataMode::Hixl),
+        true,
+        MemorySource::new(Vec::new(), MAX),
+        4 * MAX,
+        4 * MAX,
+        Duration::from_secs(30),
+    )
+    .await;
+    let native = fixture.native.clone();
+    fixture
+        .with_open(libc::O_WRONLY, move |peer, file| {
+            for (offset, byte) in [(0, 1), (MAX as u64, 2)] {
+                assert_eq!(
+                    peer.write(&grant(), &file, offset, &vec![byte; MAX])
+                        .unwrap(),
+                    MAX
+                );
+            }
+            native.corrupt_next_write.store(true, Ordering::SeqCst);
+            let error = peer.write(&grant(), &file, 0, &vec![3; MAX]).unwrap_err();
+            assert_eq!(
+                error.code(),
+                afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_CHECKSUM
+            );
+            peer.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert_eq!(fixture.write_prepares.load(Ordering::SeqCst), 1);
+    assert!(
+        fixture.source.data.lock().unwrap().as_slice() == [vec![1; MAX], vec![2; MAX]].concat()
+    );
+    assert_eq!(operations(&fixture.registry, "write_commit"), 3);
+    fixture.wait_released().await;
+}
+
+#[tokio::test]
+async fn small_writes_reserve_a_bounded_prefix_then_grow_once() {
+    const SMALL: usize = 64 * 1024;
+    const MAX: usize = crate::node::storage::MAX_TRANSFER_BYTES;
+    let fixture = fixture_parking(
+        policy(DataMode::Hixl),
+        true,
+        MemorySource::new(Vec::new(), MAX),
+        4 * MAX,
+        4 * MAX,
+        Duration::from_secs(30),
+    )
+    .await;
+    let mut file = fixture
+        .with_client(|peer| open(&peer, libc::O_WRONLY))
+        .await;
+    for (length, capacity, prepares) in [
+        (1, SMALL, 1),
+        (SMALL, SMALL, 1),
+        (SMALL + 1, MAX, 2),
+        (1, MAX, 2),
+        (MAX, MAX, 2),
+    ] {
+        file = fixture
+            .with_client(move |peer| {
+                let data = vec![0x5a; length];
+                assert_eq!(peer.write(&grant(), &file, 0, &data).unwrap(), length);
+                file
+            })
+            .await;
+        assert_eq!(fixture.exports.reserved_bytes(), capacity);
+        assert_eq!(fixture.write_prepares.load(Ordering::SeqCst), prepares);
+    }
+    assert_eq!(fixture.native_writes(), 5);
+    assert_eq!(*fixture.source.data.lock().unwrap(), vec![0x5a; MAX]);
+    fixture.client.release(&grant(), file).unwrap();
+    fixture.wait_released().await;
+}
+
+#[tokio::test]
+async fn close_queues_window_return_with_file_release() {
+    let fixture = fixture_parking(
+        policy(DataMode::Hixl),
+        true,
+        MemorySource::new(content(), SLOT),
+        SLOT,
+        SLOT,
+        Duration::from_secs(30),
+    )
+    .await;
+    let file = fixture
+        .with_open(libc::O_WRONLY, |peer, file| {
+            assert_eq!(peer.write(&grant(), &file, 0, b"data").unwrap(), 4);
+            file
+        })
+        .await;
+    let handle = file.handle.clone();
+    // No task can run on this current-thread runtime until the next await.
+    fixture.client.release(&grant(), file).unwrap();
+    let session = fixture.client.hixl_read_session().unwrap();
+    assert!(!session.is_buffered_writer(&handle));
+    assert_eq!(fixture.client.pending_releases.load(Ordering::Acquire), 1);
+    assert_eq!(fixture.exports.active(), 1);
+    fixture.wait_released().await;
+    fixture
+        .wait_until("the bounded close job completed", |f| {
+            f.client.pending_releases.load(Ordering::Acquire) == 0
+        })
+        .await;
+    assert_eq!(fixture.handler.file_releases.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.home_quarantines(), 0);
+}
+
+#[tokio::test]
+async fn full_close_queue_returns_the_window_and_file_inline() {
+    let fixture = fixture_parking(
+        policy(DataMode::Hixl),
+        true,
+        MemorySource::new(content(), SLOT),
+        SLOT,
+        SLOT,
+        Duration::from_secs(30),
+    )
+    .await;
+    fixture
+        .with_open(libc::O_WRONLY, |peer, file| {
+            assert_eq!(peer.write(&grant(), &file, 0, b"data").unwrap(), 4);
+            peer.pending_releases
+                .store(MAX_PENDING_RELEASES, Ordering::Release);
+            peer.release(&grant(), file).unwrap();
+            assert_eq!(
+                peer.pending_releases.load(Ordering::Acquire),
+                MAX_PENDING_RELEASES
+            );
+        })
+        .await;
+    assert_eq!(fixture.exports.active(), 0);
+    assert_eq!(fixture.handler.file_releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn writable_open_does_not_evict_another_handles_successor() {
+    let fixture = fixture_parking(
+        policy(DataMode::Hixl),
+        true,
+        MemorySource::new(content(), SLOT),
+        SLOT,
+        SLOT,
+        Duration::from_secs(30),
+    )
+    .await;
+    fixture
+        .with_client(|client| {
+            let first = open(&client, libc::O_WRONLY);
+            client.write(&grant(), &first, 0, b"a").unwrap();
+            let second = open(&client, libc::O_WRONLY);
+            client.write(&grant(), &first, 1, b"b").unwrap();
+            client.release(&grant(), second).unwrap();
+            client.release(&grant(), first).unwrap();
+        })
+        .await;
+    fixture.wait_released().await;
+    assert_eq!(fixture.write_prepares.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.native_writes(), 2);
+    assert_eq!(&fixture.source.data.lock().unwrap()[..2], b"ab");
 }

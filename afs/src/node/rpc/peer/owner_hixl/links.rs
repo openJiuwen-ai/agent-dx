@@ -1,8 +1,8 @@
 //! A UB link outlives its file grants. Pin before Connect and acknowledge only
 //! after the serialized device owner has finished Disconnect.
 use super::{
-    Channel, OwnerFilesClient, OwnerHixlReader, OwnerNegotiateHixlReply, TransferRuntime,
-    connect_lane, protocol_error, remaining,
+    ControlClient, OwnerHixlReader, OwnerNegotiateHixlReply, TransferRuntime, connect_lane,
+    protocol_error, remaining,
 };
 use afs_protocol::node_data::{OwnerHixlLinkRequest, owner_hixl_link_request::Action};
 use afs_transport::grpc::error_status::status_to_error;
@@ -50,7 +50,7 @@ impl Outbound {
     pub(super) async fn connect(
         &self,
         native: Arc<dyn TransferRuntime>,
-        client: OwnerFilesClient<Channel>,
+        client: ControlClient,
         reply: &OwnerNegotiateHixlReply,
         lane: usize,
         deadline: Instant,
@@ -117,7 +117,7 @@ impl Outbound {
 
 struct Link {
     native: Arc<dyn TransferRuntime>,
-    client: OwnerFilesClient<Channel>,
+    client: ControlClient,
     request: OwnerHixlLinkRequest,
     lane: usize,
     peer: String,

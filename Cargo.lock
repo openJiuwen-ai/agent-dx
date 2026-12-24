@@ -513,6 +513,7 @@ dependencies = [
  "afs-logging",
  "afs-protocol",
  "blake3",
+ "bytes",
  "cc",
  "futures-util",
  "getrandom 0.3.4",

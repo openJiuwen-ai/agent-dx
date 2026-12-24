@@ -86,7 +86,7 @@ pub(super) struct DispatchedWrite {
 }
 
 impl DispatchedWrite {
-    pub(super) fn run(self, data: &[u8]) {
+    pub(super) fn run(self, data: crate::node::vfs::WriteInput<'_>) {
         let _front_guard = self.front_guard;
         let source = self.source;
         if let Some((metrics, filesystem)) = &self.timing {
@@ -111,13 +111,7 @@ impl DispatchedWrite {
                 AfsFuse::validate_handle_inode_in(&self.state, self.ino)?;
                 Ok(self.backend.as_ref()).and_then(|backend| {
                     backend
-                        .write_with_options(
-                            &self.context,
-                            file.handle,
-                            self.offset,
-                            data,
-                            self.options,
-                        )
+                        .write_input(&self.context, file.handle, self.offset, data, self.options)
                         .map_err(errno_in(FuseOp::Write))
                 })
             })

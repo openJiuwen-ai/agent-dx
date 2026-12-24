@@ -1472,6 +1472,8 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 
 配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端默认提供缓冲写能力，仍须协议协商，读写授权分别校验。显式 HIXL 在远端可写或截断的 `Open`、`Create` 前确认写能力，协商失败时不创建或截断文件。远端 `create` 通过 gRPC 控制面创建普通文件，返回的句柄用于 HIXL 缓冲读写。`mknod` 也走 gRPC 控制面，不向应用返回文件句柄。显式 HIXL 不支持远端 `O_DIRECT`。FUSE 在 `Create` 和 `Open` 遇到不支持的传输请求时返回 `EOPNOTSUPP`，避免内核收到 `ENOSYS` 后改用不带 `O_DIRECT` 的 `mknod` 重试创建，留下空文件。HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
 
+不超过 64 KiB 的缓冲写新申请窗口时，每槽最多预留 64 KiB；已有较大窗口仍可复用。写入超过当前窗口容量时先归还再申请，不拆分写入，也不改变 HIXL 选路。关闭文件时，未用写窗口由文件释放任务一并归还，队列已满时由调用线程处理。
+
 同一客户端通过其他句柄写入或截断时，会按文件身份清理 gRPC OPEN 预取，即使当前没有 HIXL 适配器。
 若 OPEN 等待期间发生失效，客户端丢弃回复中的预取正文，后续读重新从 Home 取数。
 前台返回未知写后，客户端保留原票据和会话租约，继续查询 Home 的回执或围栏尚未执行的 Commit。
@@ -1597,6 +1599,7 @@ device_id = 1
 - 示例：现有直传快照 Reader 在 `[hixl]` 中设置 `receive_slots = 128`。每个读组按本机槽大小换算，单批最多 64 槽。若容量足够容纳预读深度再加一个读组，预留对应深度的工作槽，否则预留一组。以 32 MiB 读组、双窗口为例，每 lane 预留 16 槽，最多共享 112 槽。对端槽较小时按可用描述符数分窗，不让保留的旧回复阻塞后续读取。保留额度不足、非缓存读或目录批读走复制路径。对同一时间段的成功快照读，比较 `afs_hixl_reader_native_batch_calls_total` 与 `afs_hixl_reader_output_copy_seconds_count` 的增量可检查省去的整窗复制数；这不包括跨槽拼接和内核复制。
 - 健康检查的 `configured_reader_async_depth` 仅表示配置。对成功完成的异步 READ，`afs_hixl_reader_async_inflight` 记录提交后本 lane 尚未回收的请求数（含本批），不代表物理链路并行度；`afs_hixl_reader_async_submit_seconds` 只计提交调用，`afs_hixl_reader_sdk_transfer_seconds` 计 SDK 提交开始至查询确认完成的时间。不同请求可重叠，不能将这些时长相加作为墙钟时间。
 - 健康检查 `effective_read_group_max_inflight` 表示每个打开的在途读组上限。读预算能容纳两个完整读组时上限为 2，只能容纳一组时为 1。启用快照读且上限为 2 时，可在消费当前窗口时预取下一个。双窗口模式可在换窗等待期间提前请求后继窗口。共享槽模式下，已知长度的大文件顺序首读还可在首窗完成前发起第二窗；短窗、EOF 或失效时不采用预测结果。单文件顺序读逐步扩大窗口，缓存预算不足时按请求长度读取。若 OPEN 与本节点写入引发的缓存失效交叠，Reader 不用 OPEN 返回的旧长度判断 EOF。
+- `afs_hixl_operation_duration_seconds` 的 `write_commit` 在 Writer 端记录一次逻辑 Commit 的 RPC 耗时，含重试，不含设备传输、摘要计算或后续回执恢复。写入时 Home 端的 `validate` 按每次收到的 Commit 计时，含阻塞任务的排队与执行，以及重复请求异步等待原提交回执的时间。两端区间重叠，不能相加。
 - `afs_hixl_operation_duration_seconds` 的 `receive_slot_wait` 记录 Reader 等待本地接收槽的时间，`reader_prefetch_wait` 记录换窗时领取预读结果的时间。前者按实际描述符数准入，遵守原请求截止时间。
 - Reader 向 FUSE 返回单个已校验窗口的切片时，首读和缓存命中都可共享普通内存或已保留的单槽切片；跨槽或跨窗口回复按需拼接。`afs_hixl_reader_output_copy_seconds_count` 统计从接收槽到普通内存的复制批次，不包含 FUSE 回复拼接或内核复制。
 - `ownerfs_read_group_host_budget_bytes`：缓存窗口、在途预取和目录批量共用的进程级预算，默认

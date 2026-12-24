@@ -71,7 +71,7 @@ use crate::node::vfs::types::{
     AttributeChange, BackendInode, FileLockOwner, OpenOptions, ReleaseKind, RenameFlags,
     RequestContext, SetAttrOptions, SpecialFileKind, WriteOptions, is_legacy_privilege_clear,
 };
-use crate::node::vfs::{Backend, WriteAdmissionMode};
+use crate::node::vfs::{Backend, WriteAdmissionMode, WriteInput};
 use afs_error::Error;
 use afs_tracing::tracing;
 use afs_transport::usrbio_fd as fd_wire;
@@ -1718,12 +1718,14 @@ impl Filesystem for AfsFuse {
         match input {
             None => {
                 self.dispatch
-                    .run_borrowed_keyed(self.file_dispatch_key(ino, fh), || dispatched.run(data));
+                    .run_borrowed_keyed(self.file_dispatch_key(ino, fh), || {
+                        dispatched.run(WriteInput::Borrowed(data))
+                    });
             }
             Some(data) => {
                 self.dispatch
                     .submit_keyed(self.file_dispatch_key(ino, fh), move || {
-                        dispatched.run(data.as_slice())
+                        data.with_input(|input| dispatched.run(input))
                     });
             }
         }

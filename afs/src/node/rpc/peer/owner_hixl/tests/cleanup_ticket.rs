@@ -7,7 +7,7 @@ async fn fetch(fixture: &Fixture, file: &RemoteFile, offset: u64) -> afs_error::
         .fetch(
             FetchRequest {
                 home: "node-a".to_owned(),
-                client: fixture.client.cloned_client().unwrap(),
+                client: fixture.client.hixl_control_client(),
                 access: root_access(&grant()),
                 handle: file.handle.clone(),
                 offset,
@@ -218,7 +218,7 @@ async fn changing_home_generation_drains_both_windows_before_closing_the_shared_
     let old_access = root_access(&route);
     route.home_session_id = "home-session-b".to_owned();
     let new_access = root_access(&route);
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let acquire = |access| {
         fixture.reader.acquire_for(
             "node-a",
@@ -280,7 +280,7 @@ async fn unknown_dma_replays_lost_release_without_unfencing_for_a_new_home_gener
     let file = fixture
         .with_client(|client| open(&client, libc::O_RDONLY))
         .await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let lease = fixture
         .reader
         .acquire_for(

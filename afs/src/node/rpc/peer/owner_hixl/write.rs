@@ -1,9 +1,9 @@
 //! Writer-side orchestration of one Home file write per HIXL ticket.
 
 use super::{
-    HixlLane, HomeLease, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader, OwnerHixlSlot,
-    OwnerReadSession, PREPARE_ATTEMPTS, ParkedFlush, SlotChecksum, protocol_error, remaining,
-    retries_prepare, write_budget::WriteTicketReservation,
+    ControlClient, HixlLane, HomeLease, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader,
+    OwnerHixlSlot, OwnerReadSession, PREPARE_ATTEMPTS, ParkedFlush, SlotChecksum, protocol_error,
+    remaining, retries_prepare, write_budget::WriteTicketReservation,
 };
 use crate::config::DataMode;
 use crate::node::data_plane::hixl::runtime_error;
@@ -19,7 +19,7 @@ use crate::node::vfs::types::WriteOptions;
 use afs_protocol::node_data::{
     OwnerAbortWriteHixlReply, OwnerAbortWriteHixlRequest, OwnerFinishWriteHixlRequest, OwnerHandle,
     OwnerPrepareWriteHixlReply, OwnerPrepareWriteHixlRequest, RootAccess,
-    owner_abort_write_hixl_reply::Recovery, owner_files_client::OwnerFilesClient,
+    owner_abort_write_hixl_reply::Recovery,
 };
 use afs_tracing::Instrument;
 use afs_transport::grpc::error_status::status_to_error;
@@ -28,8 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use tonic::transport::Channel;
 
+// Cover small sequential writes with one grant without clearing a full
+// MAX_TRANSFER_BYTES reservation for each independently opened file.
+const SMALL_WRITE_WINDOW_BYTES: u64 = 64 * 1024;
 const CLOSE_WRITE_WINDOW_BUDGET: Duration = Duration::from_millis(100);
 const BACKGROUND_WRITE_RECOVERY_BUDGET: Duration = Duration::from_secs(2);
 const WRITE_RECOVERY_RPC_TIMEOUT: Duration = Duration::from_millis(500);
@@ -40,10 +42,15 @@ impl OwnerReadSession {
     pub(in crate::node::rpc::peer) fn ensure_session_for_open(
         &self,
         runtime: &OwnerRuntime,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         grant: &RootGrant,
     ) -> afs_error::Result<()> {
         let access = root_access(grant);
+        if let Some(pool) = self.reader.home_pool(&self.home)
+            && pool.can_open_writer(&access, self.reader.policy.session_idle)
+        {
+            return Ok(());
+        }
         let deadline = self.reader.operation_deadline()?;
         runtime.block_on(async {
             self.reader
@@ -56,43 +63,36 @@ impl OwnerReadSession {
     }
 
     /// Returns an unused grant before the corresponding Home file is closed.
-    pub(in crate::node::rpc::peer) fn release_write_window(
-        &self,
-        runtime: &OwnerRuntime,
-        handle: &[u8],
-    ) {
+    pub(in crate::node::rpc::peer) async fn release_write_window(&self, handle: &[u8]) {
         let reader = &self.reader;
-        let _ = runtime.block_on(async {
-            let pool = reader
-                .homes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&self.home)
-                .cloned();
-            if let Some(pool) = pool {
-                let cleanup = async {
-                    for slot in &pool.slots {
-                        let Ok(mut guard) = slot.try_lock() else {
-                            continue;
-                        };
-                        if let Some(session) = guard.session.clone()
-                            && guard
-                                .write_window
-                                .as_ref()
-                                .is_some_and(|window| window.handle.opaque == handle)
-                        {
-                            let _ = guard.return_write_window(&session, reader.timeout).await;
-                            guard.clear_write_session_if_idle();
-                        }
+        let pool = reader
+            .homes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.home)
+            .cloned();
+        if let Some(pool) = pool {
+            let cleanup = async {
+                for slot in &pool.slots {
+                    let Ok(mut guard) = slot.try_lock() else {
+                        continue;
+                    };
+                    if let Some(session) = guard.session.clone()
+                        && guard
+                            .write_window
+                            .as_ref()
+                            .is_some_and(|window| window.handle.opaque == handle)
+                    {
+                        let _ = guard.return_write_window(&session, reader.timeout).await;
+                        guard.clear_write_session_if_idle();
                     }
-                };
-                // The parked idle task still owns cleanup for a busy slot or a
-                // window whose return RPC exceeded this shared Close budget.
-                let budget = reader.timeout.min(CLOSE_WRITE_WINDOW_BUDGET);
-                let _ = tokio::time::timeout(budget, cleanup).await;
-            }
-            Ok::<(), afs_error::Error>(())
-        });
+                }
+            };
+            // The parked idle task still owns cleanup for a busy slot or a
+            // window whose return RPC exceeded this shared Close budget.
+            let budget = reader.timeout.min(CLOSE_WRITE_WINDOW_BUDGET);
+            let _ = tokio::time::timeout(budget, cleanup).await;
+        }
     }
 
     /// `None` permits another body transport. Once Prepare is sent or a
@@ -102,11 +102,11 @@ impl OwnerReadSession {
     pub(in crate::node::rpc::peer) fn write(
         &self,
         runtime: &OwnerRuntime,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         grant: &RootGrant,
         file: &RemoteFile,
         offset: u64,
-        data: &[u8],
+        data: prost::bytes::Bytes,
         options: WriteOptions,
     ) -> afs_error::Result<Option<usize>> {
         if data.is_empty() {
@@ -119,7 +119,7 @@ impl OwnerReadSession {
             access: root_access(grant),
             handle: file_handle(file),
             offset,
-            bytes: data.to_vec(),
+            bytes: data,
             options,
             keep_next: runtime.handle().is_some(),
             deadline: reader.operation_deadline()?,
@@ -194,11 +194,11 @@ fn write_deadline_expired() -> afs_error::Error {
 
 struct WriteRequest {
     home: String,
-    client: OwnerFilesClient<Channel>,
+    client: ControlClient,
     access: RootAccess,
     handle: OwnerHandle,
     offset: u64,
-    bytes: Vec<u8>,
+    bytes: prost::bytes::Bytes,
     options: WriteOptions,
     keep_next: bool,
     deadline: Instant,
@@ -257,8 +257,8 @@ impl OwnerHixlReader {
             .ok_or_else(|| protocol_error("OwnerFs HIXL local write lane is absent"))?;
         let length = u32::try_from(request.bytes.len())
             .map_err(|_| protocol_error("OwnerFs HIXL write length overflow"))?;
-        let (algorithm, digest) = body_checksum(&lease.session.reply, &request.bytes)?;
-        let prepare = OwnerPrepareWriteHixlRequest {
+        let checksum = write_checksum(&lease.session.reply)?;
+        let mut prepare = OwnerPrepareWriteHixlRequest {
             session_id: lease.session.reply.session_id,
             write_id: self.next_read_id()?,
             access: Some(request.access),
@@ -266,8 +266,8 @@ impl OwnerHixlReader {
             offset: request.offset,
             length,
             kill_suidgid: request.options.kill_suidgid,
-            data_checksum: digest,
-            data_checksum_algorithm: algorithm,
+            data_checksum: Vec::new(),
+            data_checksum_algorithm: checksum.wire() as i32,
             lane_id: u32::try_from(lane_id)
                 .map_err(|_| protocol_error("OwnerFs HIXL lane overflow"))?,
             slot_bytes: u64::try_from(slot_bytes)
@@ -304,6 +304,11 @@ impl OwnerHixlReader {
                 Some(windows),
             )
         } else {
+            // Only narrow a fresh Prepare. A reused grant must keep its full
+            // slot size even when a small body follows a larger one.
+            if u64::from(length) <= SMALL_WRITE_WINDOW_BYTES {
+                prepare.slot_bytes = prepare.slot_bytes.min(SMALL_WRITE_WINDOW_BYTES);
+            }
             // Another slot may have spent the final credit after admission.
             // No Prepare, DMA or Commit has been attempted for this write.
             let Some(current) = lease.session.write_budget.try_reserve() else {
@@ -318,6 +323,7 @@ impl OwnerHixlReader {
         let windows = if let Some(windows) = windows {
             windows
         } else {
+            prepare.data_checksum = checksum.digest(&request.bytes);
             ticket.current.mark_sent();
             let started = Instant::now();
             let reply = write_rpc_with_retry(
@@ -343,13 +349,25 @@ impl OwnerHixlReader {
             }
         };
         let deadline = request.deadline;
-        let remote_engine = remote.engine_id.clone();
-        let transfer = tokio::task::spawn_blocking(move || {
-            lane.write_batch(&remote_engine, &windows, request.bytes, deadline)
-        })
-        .await;
-        let (error, unknown) = match transfer {
-            Ok(Ok(())) => {
+        let peer = remote.engine_id.clone();
+        let transfer = if let Some(reused) = &mut ticket.finish.reused {
+            // A grant needs no Prepare. Poll WRITE first to enqueue the immutable
+            // body on the device owner, then hash it here while the owner runs.
+            // Neither Commit nor its retries can see a partially built request.
+            let body = request.bytes;
+            let (result, digest) = tokio::join!(
+                biased;
+                lane.write_batch(peer, windows, body.clone(), deadline),
+                async { checksum.digest(&body) },
+            );
+            reused.data_checksum = digest;
+            result
+        } else {
+            lane.write_batch(peer, windows, request.bytes, deadline)
+                .await
+        };
+        match transfer {
+            Ok(()) => {
                 // Every retry carries the same Commit. Once an attempt is
                 // ambiguous, only Home's receipt or fence resolves the write.
                 // A successor can coexist with the current write's receipt.
@@ -377,6 +395,11 @@ impl OwnerHixlReader {
                     |mut client, command| async move { client.commit_write_hixl(command).await },
                 )
                 .await;
+                self.observe(
+                    super::Operation::WriteCommit,
+                    started.elapsed(),
+                    reply.is_ok(),
+                );
                 let reply = match reply {
                     Ok(reply) if reply.written <= length => reply,
                     Err(error) if !ambiguous => {
@@ -411,7 +434,7 @@ impl OwnerHixlReader {
                     // Commit is already done. An unusable successor cannot
                     // turn the acknowledged file write into a failed write.
                     if let Ok(window) = WriteWindow::new(
-                        &prepare,
+                        prepare,
                         &ticket.finish,
                         &remote,
                         slots,
@@ -429,27 +452,25 @@ impl OwnerHixlReader {
                 } else {
                     ticket.release_successor();
                 }
-                return written_count(reply.written);
+                written_count(reply.written)
             }
-            // The native API uses the same in-flight bit for READ and WRITE.
-            Ok(Err(error)) => {
+            Err(error) => {
+                // The native API uses the same in-flight bit for READ and WRITE.
                 let unknown = error.read_may_be_in_flight;
-                (runtime_error(error), unknown)
+                if unknown {
+                    ticket
+                        .lease
+                        .session
+                        .unresolved_io
+                        .store(true, Ordering::Release);
+                }
+                let _ = ticket.abort(unknown, self.write_deadline()?).await;
+                if unknown {
+                    let _ = tokio::task::spawn_blocking(move || self.native.quarantine()).await;
+                }
+                Err(runtime_error(error))
             }
-            Err(error) => (write_worker_error(error), true),
-        };
-        if unknown {
-            ticket
-                .lease
-                .session
-                .unresolved_io
-                .store(true, Ordering::Release);
         }
-        let _ = ticket.abort(unknown, self.write_deadline()?).await;
-        if unknown {
-            let _ = tokio::task::spawn_blocking(move || self.native.quarantine()).await;
-        }
-        Err(error)
     }
 }
 
@@ -465,13 +486,9 @@ fn commit_needs_recovery(error: &afs_error::Error) -> bool {
             || error.code() == afs_error::NODE_OWNER_WRITE_UNKNOWN)
 }
 
-fn body_checksum(
-    reply: &super::OwnerNegotiateHixlReply,
-    data: &[u8],
-) -> afs_error::Result<(i32, Vec<u8>)> {
-    let algorithm = SlotChecksum::from_reply(reply.slot_checksum_algorithm)
-        .ok_or_else(|| protocol_error("OwnerFs HIXL write checksum is unsupported"))?;
-    Ok((algorithm.wire() as i32, algorithm.digest(data)))
+fn write_checksum(reply: &super::OwnerNegotiateHixlReply) -> afs_error::Result<SlotChecksum> {
+    SlotChecksum::from_reply(reply.slot_checksum_algorithm)
+        .ok_or_else(|| protocol_error("OwnerFs HIXL write checksum is unsupported"))
 }
 
 /// Single-use export grant received over the authenticated session. The
@@ -488,7 +505,7 @@ pub(super) struct WriteWindow {
 
 impl WriteWindow {
     fn new(
-        request: &OwnerPrepareWriteHixlRequest,
+        request: OwnerPrepareWriteHixlRequest,
         finish: &OwnerFinishWriteHixlRequest,
         lane: &HixlLane,
         max_slots: usize,
@@ -504,16 +521,14 @@ impl WriteWindow {
         {
             return Err(protocol_error("OwnerFs HIXL successor token is invalid"));
         }
+        let windows =
+            checked_write_slots(&request, &descriptor, lane, max_slots, &descriptor.write_id)?;
         let access = request
             .access
-            .clone()
             .ok_or_else(|| protocol_error("OwnerFs HIXL write access is absent"))?;
         let handle = request
             .handle
-            .clone()
             .ok_or_else(|| protocol_error("OwnerFs HIXL write handle is absent"))?;
-        let windows =
-            checked_write_slots(request, &descriptor, lane, max_slots, &descriptor.write_id)?;
         let capacity = windows
             .iter()
             .try_fold(0_usize, |total, (_, len)| total.checked_add(*len))
@@ -931,8 +946,12 @@ fn checked_write_slots(
             "OwnerFs HIXL write prepare reply identity or slot count differs",
         ));
     }
-    let mut slot_ids = HashSet::with_capacity(reply.slots.len());
-    let mut address_ranges = Vec::with_capacity(reply.slots.len());
+    // A single slot cannot overlap or duplicate another. Still validate its
+    // bounds and generation, but allocate no cross-slot tracking structures.
+    let multiple = reply.slots.len() > 1;
+    let capacity = if multiple { reply.slots.len() } else { 0 };
+    let mut slot_ids = HashSet::with_capacity(capacity);
+    let mut address_ranges = Vec::with_capacity(capacity);
     let mut windows = Vec::with_capacity(reply.slots.len());
     for OwnerHixlSlot {
         slot_id,
@@ -946,7 +965,7 @@ fn checked_write_slots(
             .checked_add(*length)
             .ok_or_else(|| protocol_error("OwnerFs HIXL write slot address overflow"))?;
         if *slot_id >= u64::from(lane.export_slots)
-            || !slot_ids.insert(*slot_id)
+            || (multiple && !slot_ids.insert(*slot_id))
             || *slot_generation == 0
             || *address == 0
             || *length == 0
@@ -955,7 +974,9 @@ fn checked_write_slots(
         {
             return Err(protocol_error("OwnerFs HIXL write slot is invalid"));
         }
-        address_ranges.push((*address, end));
+        if multiple {
+            address_ranges.push((*address, end));
+        }
         windows.push((
             *address,
             usize::try_from(*length)
@@ -972,10 +993,10 @@ fn checked_write_slots(
 /// Replays the same immutable request under a shared stage deadline. Reserve
 /// time for another attempt even when the first RPC times out.
 async fn write_rpc_with_retry<Req: Clone, Reply, SendReply>(
-    client: &OwnerFilesClient<Channel>,
+    client: &ControlClient,
     request: &Req,
     deadline: Instant,
-    send: impl Fn(OwnerFilesClient<Channel>, tonic::Request<Req>) -> SendReply,
+    send: impl Fn(ControlClient, tonic::Request<Req>) -> SendReply,
 ) -> afs_error::Result<Reply>
 where
     SendReply: std::future::Future<Output = Result<tonic::Response<Reply>, tonic::Status>>,
@@ -984,11 +1005,11 @@ where
 }
 
 async fn write_rpc_with_retry_observing<Req: Clone, Reply, SendReply>(
-    client: &OwnerFilesClient<Channel>,
+    client: &ControlClient,
     request: &Req,
     deadline: Instant,
     mut observe_error: impl FnMut(&afs_error::Error),
-    send: impl Fn(OwnerFilesClient<Channel>, tonic::Request<Req>) -> SendReply,
+    send: impl Fn(ControlClient, tonic::Request<Req>) -> SendReply,
 ) -> afs_error::Result<Reply>
 where
     SendReply: std::future::Future<Output = Result<tonic::Response<Reply>, tonic::Status>>,
@@ -1012,10 +1033,10 @@ where
 }
 
 async fn write_rpc_once<Req, Reply, SendReply>(
-    client: &OwnerFilesClient<Channel>,
+    client: &ControlClient,
     request: Req,
     timeout: Duration,
-    send: impl FnOnce(OwnerFilesClient<Channel>, tonic::Request<Req>) -> SendReply,
+    send: impl FnOnce(ControlClient, tonic::Request<Req>) -> SendReply,
 ) -> afs_error::Result<Reply>
 where
     SendReply: std::future::Future<Output = Result<tonic::Response<Reply>, tonic::Status>>,
@@ -1069,6 +1090,8 @@ fn write_worker_error(error: tokio::task::JoinError) -> afs_error::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::rpc::peer::owner_unary;
+    use tonic::transport::Channel;
 
     #[test]
     fn staging_failure_does_not_fence_the_file_handle() {
@@ -1091,22 +1114,16 @@ mod tests {
             slot_checksum_algorithm: HixlSlotChecksumAlgorithm::Crc32c as i32,
             ..Default::default()
         };
-        assert_eq!(
-            body_checksum(&reply, body).unwrap(),
-            (
-                HixlSlotChecksumAlgorithm::Crc32c as i32,
-                0xe306_9283_u32.to_le_bytes().to_vec()
-            )
-        );
+        let crc = write_checksum(&reply).unwrap();
+        assert_eq!(crc.wire() as i32, reply.slot_checksum_algorithm);
+        assert_eq!(crc.digest(body), 0xe306_9283_u32.to_le_bytes());
         reply.slot_checksum_algorithm = HixlSlotChecksumAlgorithm::Blake3 as i32;
-        let blake = blake3::hash(body).as_bytes().to_vec();
-        assert_eq!(
-            body_checksum(&reply, body).unwrap(),
-            (HixlSlotChecksumAlgorithm::Blake3 as i32, blake)
-        );
+        let blake = write_checksum(&reply).unwrap();
+        assert_eq!(blake.wire() as i32, reply.slot_checksum_algorithm);
+        assert_eq!(blake.digest(body), blake3::hash(body).as_bytes().as_slice());
         for algorithm in [HixlSlotChecksumAlgorithm::Unspecified as i32, i32::MAX] {
             reply.slot_checksum_algorithm = algorithm;
-            assert!(body_checksum(&reply, body).is_err());
+            assert!(write_checksum(&reply).is_err());
         }
     }
 
@@ -1130,9 +1147,9 @@ mod tests {
                 session_id: 9,
                 ..Default::default()
             },
-            client: OwnerFilesClient::new(
+            client: ControlClient::new(owner_unary::unary(
                 Channel::from_static("http://127.0.0.1:1").connect_lazy(),
-            ),
+            )),
             write_budget: Default::default(),
             poisoned: Default::default(),
             release_fenced: Default::default(),
@@ -1221,7 +1238,7 @@ mod tests {
         malformed.engine_generation += 1;
         assert!(
             WriteWindow::new(
-                &request,
+                request.clone(),
                 &finish,
                 &lane,
                 1,
@@ -1234,7 +1251,7 @@ mod tests {
         assert!(successor.is_some(), "keep credit until Abort is confirmed");
 
         let mut window = WriteWindow::new(
-            &request,
+            request,
             &finish,
             &lane,
             1,
@@ -1296,6 +1313,28 @@ mod tests {
             [(128, 8), (64, 2)],
             "wire order determines each slot's slice of the body",
         );
+        let mut single = reply.clone();
+        single.slots.truncate(1);
+        let mut small = request.clone();
+        small.length = 8;
+        assert_eq!(
+            validate_write_slots(&small, &single, &lane, 1).unwrap(),
+            [(128, 8)]
+        );
+        let invalid_slots: [fn(&mut OwnerHixlSlot); 7] = [
+            |slot| slot.slot_id = 2,
+            |slot| slot.slot_generation = 0,
+            |slot| slot.address = 0,
+            |slot| slot.address = u64::MAX,
+            |slot| slot.length = 0,
+            |slot| slot.length = 9,
+            |slot| slot.checksum.push(1),
+        ];
+        for mutate in invalid_slots {
+            let mut bad = single.clone();
+            mutate(&mut bad.slots[0]);
+            assert!(checked_write_slots(&small, &bad, &lane, 1, &small.write_id).is_err());
+        }
         let mutations: [fn(&mut OwnerPrepareWriteHixlReply); 9] = [
             |reply| reply.session_id += 1,
             |reply| reply.engine_generation += 1,

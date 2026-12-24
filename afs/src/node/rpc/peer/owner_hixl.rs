@@ -24,6 +24,7 @@ pub(super) use read_session::{OwnerReadSession, ReadTarget, WindowRead};
 use super::hixl::{
     bind_engine, connect_lane, engine_transport_parameters, lane_is_valid, remaining,
 };
+use super::owner_unary::Client as ControlClient;
 use crate::config::{
     DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_SLOTS_PER_POOL,
     MAX_OWNERFS_HIXL_WINDOWS_PER_HOME,
@@ -38,7 +39,7 @@ use afs_protocol::node_data::{
     HixlLane, HixlReleaseOutcome, OwnerCloseHixlRequest, OwnerHandle, OwnerHixlSlot,
     OwnerNegotiateHixlReply, OwnerNegotiateHixlRequest, OwnerPrepareBatchHixlReply,
     OwnerPrepareReadHixlReply, OwnerPrepareReadHixlRequest, OwnerReleaseHixlReadRequest,
-    RootAccess, owner_files_client::OwnerFilesClient,
+    RootAccess,
 };
 use afs_transport::grpc::error_status::status_to_error;
 use afs_transport::hixl::{HixlRuntimeGroup, MAX_BATCH_WINDOWS};
@@ -49,7 +50,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard};
-use tonic::transport::Channel;
 
 const MAX_OWNER_HIXL_HOMES: usize = 64;
 const MAX_OWNER_HIXL_ENGINES: usize = MAX_OWNER_HIXL_HOMES * 16;
@@ -356,7 +356,7 @@ impl OwnerHixlReader {
         self: &Arc<Self>,
         handle: &tokio::runtime::Handle,
         home: String,
-        client: OwnerFilesClient<Channel>,
+        client: ControlClient,
         access: RootAccess,
     ) {
         if !self
@@ -401,7 +401,7 @@ impl OwnerHixlReader {
     async fn acquire(
         &self,
         home: &str,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         access: &RootAccess,
         deadline: Instant,
     ) -> afs_error::Result<Option<HomeLease>> {
@@ -412,7 +412,7 @@ impl OwnerHixlReader {
     async fn acquire_for(
         &self,
         home: &str,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         access: &RootAccess,
         deadline: Instant,
         purpose: LeaseUse<'_>,
@@ -456,7 +456,7 @@ impl OwnerHixlReader {
     async fn establish(
         &self,
         home: &str,
-        client: &OwnerFilesClient<Channel>,
+        client: &ControlClient,
         access: &RootAccess,
         deadline: Instant,
         lane: usize,
@@ -533,7 +533,7 @@ impl OwnerHixlReader {
         access: &RootAccess,
         deadline: Instant,
         lane: usize,
-        client: Option<&OwnerFilesClient<Channel>>,
+        client: Option<&ControlClient>,
     ) -> afs_error::Result<()> {
         self.validate_negotiation(reply, access)?;
         let remote = reply
@@ -817,7 +817,7 @@ impl OwnerHixlReader {
         request: &Req,
         prior_release: Option<&OwnerReleaseHixlReadRequest>,
         deadline: Instant,
-        send: impl Fn(OwnerFilesClient<Channel>, tonic::Request<Req>) -> SendReply,
+        send: impl Fn(ControlClient, tonic::Request<Req>) -> SendReply,
     ) -> afs_error::Result<Reply>
     where
         SendReply: std::future::Future<Output = Result<tonic::Response<Reply>, tonic::Status>>,
@@ -1098,7 +1098,7 @@ struct HomeSession {
     last_home_activity: StdMutex<Instant>,
     lane: usize,
     reply: OwnerNegotiateHixlReply,
-    client: OwnerFilesClient<Channel>,
+    client: ControlClient,
     poisoned: Arc<AtomicBool>,
     /// Release or Close was not acknowledged. Rotate only after all
     /// leases and pending Releases for this lane drop their references.
@@ -1273,7 +1273,7 @@ impl ParkedFlush {
 
 struct FetchRequest {
     home: String,
-    client: OwnerFilesClient<Channel>,
+    client: ControlClient,
     access: RootAccess,
     handle: Vec<u8>,
     offset: u64,
@@ -1352,10 +1352,10 @@ fn uncertain_prepare(error: &afs_error::Error) -> bool {
 }
 
 async fn prepare_with_retry<Req: Clone, Reply, SendReply>(
-    client: &OwnerFilesClient<Channel>,
+    client: &ControlClient,
     prepare: &Req,
     deadline: Instant,
-    send: impl Fn(OwnerFilesClient<Channel>, tonic::Request<Req>) -> SendReply,
+    send: impl Fn(ControlClient, tonic::Request<Req>) -> SendReply,
     possibly_admitted: &mut bool,
 ) -> afs_error::Result<Reply>
 where

@@ -87,6 +87,16 @@ impl MemoryExports {
         self.memory.lock().unwrap().active.len()
     }
 
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.memory
+            .lock()
+            .unwrap()
+            .bytes
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
     /// Pauses the next reserve after taking a slot, with the pool lock released.
     pub(crate) fn pause_next_export(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
         let (entered, wait_for_entry) = mpsc::sync_channel(1);

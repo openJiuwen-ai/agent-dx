@@ -108,7 +108,7 @@ async fn four_lane_fixture(windows: usize) -> (Fixture, [Arc<MemoryReader>; LANE
 }
 
 async fn borrow_leases(fixture: &Fixture, purpose: LeaseUse<'_>, count: usize) -> Vec<HomeLease> {
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let deadline = Instant::now() + fixture.reader.timeout;
     try_join_all((0..count).map(|_| {
@@ -152,7 +152,7 @@ async fn nine_concurrent_windows_use_four_wires_and_split_each_lanes_exports() {
     let file = fixture
         .with_client(|client| open(&client, libc::O_RDONLY))
         .await;
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut tasks = tokio::task::JoinSet::new();
@@ -235,7 +235,7 @@ async fn mixed_leases_share_four_sessions_and_eight_admissions() {
 
     let pool = fixture.reader.home_pool("node-a").unwrap();
     assert_eq!(pool.permits.available_permits(), 0);
-    let client = fixture.client.cloned_client().unwrap();
+    let client = fixture.client.hixl_control_client();
     let access = root_access(&grant());
     let deadline = Instant::now() + fixture.reader.timeout;
     let acquire = |purpose| {

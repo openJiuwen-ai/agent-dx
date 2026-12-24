@@ -28,7 +28,7 @@ use fuser::Notifier;
 
 use self::root::{PresentedRootAccess, RootGrant, RootId, RootManager, RootRight};
 use super::{
-    Backend, WriteAdmissionMode,
+    Backend, WriteAdmissionMode, WriteInput,
     locks::{LockError, LockRequest, LockTable, LockTableLimits, LockWaiterId, LockWaiterOutcome},
     types::{
         AttributeChange, BackendInode, CreatedFile, DirectoryEntry, DirectoryHandle, Entry,
@@ -1549,7 +1549,19 @@ impl Backend for OwnerFs {
         options: WriteOptions,
     ) -> Result<usize> {
         self.require_local()?
-            .write_with_options(handle, offset, data, options)
+            .write_input(handle, offset, WriteInput::Borrowed(data), options)
+    }
+
+    fn write_input(
+        &self,
+        _: &RequestContext,
+        handle: FileHandle,
+        offset: u64,
+        input: WriteInput<'_>,
+        options: WriteOptions,
+    ) -> Result<usize> {
+        self.require_local()?
+            .write_input(handle, offset, input, options)
     }
 
     fn copy_file_range(
@@ -4067,7 +4079,7 @@ impl LocalOwnerFs {
         check_remote_file_scope(access, file)?;
         let handle = decode_file_handle(file)?;
         self.check_peer_file_handle(handle, peer_node_id, access, &file.identity)?;
-        self.write_with_options(handle, offset, data, options)
+        self.write_input(handle, offset, WriteInput::Borrowed(data), options)
     }
 
     fn peer_authorize_data_write(
@@ -5050,13 +5062,14 @@ impl LocalOwnerFs {
         }
     }
 
-    fn write_with_options(
+    fn write_input(
         &self,
         handle: FileHandle,
         offset: u64,
-        data: &[u8],
+        input: WriteInput<'_>,
         options: WriteOptions,
     ) -> Result<usize> {
+        let data = input.as_ref();
         let file = self.open_file_handle(handle)?;
         let _root_use = self.native_home_file_handle_guard(&file, RootRight::Write)?;
         let mut file = file.lock().map_err(|_| poisoned())?;
@@ -5097,7 +5110,7 @@ impl LocalOwnerFs {
                 file.check_no_fatal_sync_error()?;
                 let write_result =
                     file.files
-                        .write_with_options(&file.grant, &file.handle, offset, data, options);
+                        .write_input(&file.grant, &file.handle, offset, input, options);
                 if let Err(error) = &write_result {
                     file.remember_fatal_sync_error(error);
                 }

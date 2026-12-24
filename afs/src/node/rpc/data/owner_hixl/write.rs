@@ -16,6 +16,7 @@ use afs_protocol::node_data::{
 };
 use prost::Message;
 use std::sync::{Arc, MutexGuard};
+use tokio::sync::watch;
 
 // Never evict a write receipt from a live session: even after a lost reply,
 // a delayed Prepare must not turn a completed append into another append.
@@ -30,13 +31,24 @@ pub(super) struct WriteRecord {
     state: WriteState,
 }
 
+type CommitReceipt = Result<OwnerCommitWriteHixlReply, Status>;
+
+enum CommitStep {
+    Complete(OwnerCommitWriteHixlReply),
+    Waiting(watch::Receiver<Option<CommitReceipt>>),
+}
+
 enum WriteState {
     Preparing,
     Ready(Arc<WriteTarget>),
     Granted(Arc<WriteTarget>),
-    Committing(Arc<WriteTarget>),
+    Committing {
+        target: Arc<WriteTarget>,
+        // Allocate a notification only when an exact retry arrives during I/O.
+        waiters: Option<watch::Sender<Option<CommitReceipt>>>,
+    },
     Committed {
-        result: Result<OwnerCommitWriteHixlReply, Status>,
+        result: CommitReceipt,
         pinned: Option<Arc<WriteTarget>>,
     },
     Aborted,
@@ -72,7 +84,7 @@ impl WriteRecord {
         match &self.state {
             WriteState::Ready(target)
             | WriteState::Granted(target)
-            | WriteState::Committing(target)
+            | WriteState::Committing { target, .. }
             | WriteState::Unknown(target) => Some(target),
             WriteState::Committed { pinned, .. } => pinned.as_deref(),
             WriteState::Preparing | WriteState::Aborted => None,
@@ -122,12 +134,19 @@ impl OwnerHixlService {
         peer: String,
         request: OwnerFinishWriteHixlRequest,
     ) -> Result<Response<OwnerCommitWriteHixlReply>, Status> {
+        let started = Instant::now();
         let service = self.clone();
-        self.spawn_phase(Operation::Validate, move || {
-            service.commit_write_blocking(&peer, &request)
-        })
-        .await
-        .map(Response::new)
+        let step =
+            tokio::task::spawn_blocking(move || service.commit_write_blocking(&peer, &request))
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?;
+        let result = match step {
+            Ok(CommitStep::Complete(reply)) => Ok(reply),
+            Ok(CommitStep::Waiting(receiver)) => wait_for_receipt(receiver).await,
+            Err(error) => Err(error),
+        };
+        self.observe(Operation::Validate, started, result.is_ok());
+        result.map(Response::new)
     }
 
     /// Releases a terminal transfer or quarantines a transfer with unknown native completion.
@@ -289,7 +308,7 @@ impl OwnerHixlService {
         &self,
         peer: &str,
         request: &OwnerFinishWriteHixlRequest,
-    ) -> Result<OwnerCommitWriteHixlReply, Status> {
+    ) -> Result<CommitStep, Status> {
         validate_operation_id(request.session_id, &request.write_id)?;
         if request.reused.is_some() == request.window_token.is_empty() {
             return Err(invalid_write(
@@ -297,9 +316,9 @@ impl OwnerHixlService {
             ));
         }
         let fingerprint = blake3::hash(&request.encode_to_vec());
-        let target = {
+        let (target, mut snapshot) = {
             let mut registry = self.lock_registry()?;
-            loop {
+            let target = {
                 let frozen = registry.admission_frozen;
                 let session = registry.session_mut(request.session_id, peer)?;
                 let open = !session.closed && !frozen;
@@ -311,34 +330,44 @@ impl OwnerHixlService {
                     {
                         return Err(invalid_write("OwnerFs HIXL write commit replay differs"));
                     }
-                    match &record.state {
+                    match &mut record.state {
                         WriteState::Ready(target) if open && request.reused.is_none() => {
                             let target = target.clone();
                             record.finish_fingerprint = Some(fingerprint);
-                            record.state = WriteState::Committing(target.clone());
+                            record.state = WriteState::Committing {
+                                target: target.clone(),
+                                waiters: None,
+                            };
                             session.last_used = Instant::now();
-                            break target;
+                            target
                         }
-                        WriteState::Committing(_) => {
-                            registry = self.wait_for_write(registry)?;
-                            continue;
+                        WriteState::Committing { waiters, .. } => {
+                            // Subscribe under the same lock used to publish the receipt.
+                            // The original Commit alone owns the file action and export.
+                            let sender = waiters.get_or_insert_with(|| watch::channel(None).0);
+                            return Ok(CommitStep::Waiting(sender.subscribe()));
                         }
-                        WriteState::Committed { result, .. } => return result.clone(),
+                        WriteState::Committed { result, .. } => {
+                            return result.clone().map(CommitStep::Complete);
+                        }
                         _ => {
                             return Err(invalid_write(
                                 "OwnerFs HIXL write ticket cannot be committed",
                             ));
                         }
                     }
+                } else {
+                    let reused = request.reused.as_ref().filter(|_| open).ok_or_else(|| {
+                        invalid_write("OwnerFs HIXL write ticket cannot be committed")
+                    })?;
+                    Self::consume_write_window(session, request, reused, fingerprint)?
                 }
-                let reused = request.reused.as_ref().filter(|_| open).ok_or_else(|| {
-                    invalid_write("OwnerFs HIXL write ticket cannot be committed")
-                })?;
-                break Self::consume_write_window(session, request, reused, fingerprint)?;
-            }
+            };
+            (target, std::mem::take(&mut registry.write_scratch))
         };
         // The first commit establishes native completion. Do not hold the registry across file I/O.
-        let mut result = self.write_target(peer, &target);
+        let mut result = self.write_target(peer, &target, &mut snapshot);
+        snapshot.clear();
         if let (Some(metrics), Ok(reply)) = (&self.owner_metrics, &result) {
             metrics.record_payload("server", "write", "hixl", u64::from(reply.written));
         }
@@ -352,6 +381,11 @@ impl OwnerHixlService {
             target.scrub_written_prefix();
         }
         let mut registry = self.lock_registry()?;
+        // Reuse the two existing registry critical sections. Concurrent writes
+        // own separate buffers; drop the smaller allocation after unlocking.
+        if snapshot.capacity() > registry.write_scratch.capacity() {
+            std::mem::swap(&mut registry.write_scratch, &mut snapshot);
+        }
         let admitting = !registry.admission_frozen
             && !registry.draining
             && registry.ensure_lane_unfenced(target.lane).is_ok();
@@ -381,11 +415,19 @@ impl OwnerHixlService {
         } else {
             self.release_write_target(&target)
         };
-        write_record(session, &request.write_id, request.engine_generation)?.state =
-            WriteState::Committed {
-                result: result.clone(),
-                pinned: release.is_err().then_some(target),
-            };
+        let record = write_record(session, &request.write_id, request.engine_generation)?;
+        if let WriteState::Committing {
+            waiters: Some(sender),
+            ..
+        } = &record.state
+        {
+            // A cancelled retry may already have dropped its receiver.
+            let _ = sender.send(Some(result.clone()));
+        }
+        record.state = WriteState::Committed {
+            result: result.clone(),
+            pinned: release.is_err().then_some(target),
+        };
         session.last_used = Instant::now();
         self.transfers.writes_changed.notify_all();
         if let Err(error) = release {
@@ -393,7 +435,7 @@ impl OwnerHixlService {
             // Keep the file result authoritative even if recycling failed.
             let _ = self.quarantine_pending(&mut registry, true);
         }
-        result
+        result.map(CommitStep::Complete)
     }
 
     fn consume_write_window(
@@ -441,7 +483,10 @@ impl OwnerHixlService {
                 fingerprint,
                 engine_generation: request.engine_generation,
                 finish_fingerprint: Some(fingerprint),
-                state: WriteState::Committing(target.clone()),
+                state: WriteState::Committing {
+                    target: target.clone(),
+                    waiters: None,
+                },
             },
         );
         session.last_used = Instant::now();
@@ -451,8 +496,8 @@ impl OwnerHixlService {
         &self,
         peer: &str,
         target: &WriteTarget,
+        data: &mut Vec<u8>,
     ) -> Result<OwnerCommitWriteHixlReply, Status> {
-        let mut data = Vec::new();
         data.try_reserve_exact(target.length)
             .map_err(|_| exhausted("OwnerFs HIXL write snapshot allocation failed"))?;
         for (slot, length) in target.window.prefix(target.length) {
@@ -467,7 +512,7 @@ impl OwnerHixlService {
             };
             data.extend_from_slice(bytes);
         }
-        if target.checksum.digest(&data) != target.digest {
+        if !target.checksum.matches(data, &target.digest) {
             return Err(coded_status(
                 afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_CHECKSUM,
                 "OwnerFs HIXL write payload checksum mismatch",
@@ -480,7 +525,7 @@ impl OwnerHixlService {
                 &target.access,
                 &target.file,
                 target.offset,
-                &data,
+                data,
                 target.options,
             )
             .map_err(error_to_status)?;
@@ -525,7 +570,7 @@ impl OwnerHixlService {
                     record.finish_fingerprint = Some(fingerprint);
                     target.clone()
                 }
-                WriteState::Committing(_) => {
+                WriteState::Committing { .. } => {
                     // A short-lived recovery poll must not occupy a blocking
                     // worker for the duration of the original file write.
                     return Err(Status::deadline_exceeded(
@@ -764,6 +809,17 @@ impl OwnerHixlService {
         // has no local borrow, and Commit has finished all its borrows before releasing.
         unsafe { self.provider.release_exports(target.lane, slots) }.map_err(runtime_status)
     }
+}
+
+async fn wait_for_receipt(mut receiver: watch::Receiver<Option<CommitReceipt>>) -> CommitReceipt {
+    tokio::time::timeout(OWNER_HIXL_EXPORT_DEADLINE, receiver.changed())
+        .await
+        .map_err(|_| Status::deadline_exceeded("OwnerFs HIXL write is still in progress"))?
+        .map_err(|_| Status::internal("OwnerFs HIXL write receipt was lost"))?;
+    receiver
+        .borrow()
+        .clone()
+        .ok_or_else(|| Status::internal("OwnerFs HIXL write receipt is absent"))?
 }
 
 fn recovery_receipt(

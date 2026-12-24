@@ -15,6 +15,32 @@ use std::ffi::OsStr;
 
 use afs_error::{Error, Result};
 
+/// An input borrowed for the call, or an immutable body whose allocation
+/// and admission charge can be retained by an asynchronous transfer.
+#[derive(Clone, Copy)]
+pub enum WriteInput<'a> {
+    Borrowed(&'a [u8]),
+    Shared(&'a prost::bytes::Bytes),
+}
+
+impl WriteInput<'_> {
+    pub fn to_bytes(self) -> prost::bytes::Bytes {
+        match self {
+            Self::Borrowed(data) => prost::bytes::Bytes::copy_from_slice(data),
+            Self::Shared(data) => data.clone(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for WriteInput<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
+}
+
 /// FUSE write admission controls the lifetime of the borrowed request body.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteAdmissionMode {
@@ -401,6 +427,19 @@ pub trait Backend: Send + Sync {
             return Err(unsupported("write kill_suidgid"));
         }
         self.write(ctx, handle, offset, data)
+    }
+
+    /// Dispatch an admitted write. Synchronous backends only need the slice;
+    /// an asynchronous backend may retain the shared allocation until completion.
+    fn write_input(
+        &self,
+        ctx: &types::RequestContext,
+        handle: types::FileHandle,
+        offset: u64,
+        input: WriteInput<'_>,
+        options: types::WriteOptions,
+    ) -> Result<usize> {
+        self.write_with_options(ctx, handle, offset, input.as_ref(), options)
     }
 
     /// Copy file data, allowing a backend to share immutable chunks via COW.

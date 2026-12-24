@@ -419,6 +419,18 @@ pub trait RemoteFiles: Send + Sync {
         self.write(grant, file, offset, data)
     }
 
+    /// Retain an already owned input when the transport outlives the caller.
+    fn write_input(
+        &self,
+        grant: &RootGrant,
+        file: &RemoteFile,
+        offset: u64,
+        input: crate::node::vfs::WriteInput<'_>,
+        options: WriteOptions,
+    ) -> Result<usize> {
+        self.write_with_options(grant, file, offset, input.as_ref(), options)
+    }
+
     /// Close-time flush is the error-reporting data durability boundary for
     /// prior writes on this remote handle. Directory entry durability remains
     /// separate and still requires fsyncdir.

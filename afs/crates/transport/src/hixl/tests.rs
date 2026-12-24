@@ -252,7 +252,7 @@ fn queued_writes_observe_the_preceding_ub_disconnect_result() {
         let status = Arc::new(RwLock::new(core.status()));
         let (sender, receiver) = mpsc::sync_channel(2);
         let (close, closed) = mpsc::sync_channel(1);
-        let (write, written) = mpsc::sync_channel(1);
+        let (write, written) = tokio::sync::oneshot::channel();
         sender
             .send(Command::Disconnect {
                 peer: "peer".into(),
@@ -264,7 +264,7 @@ fn queued_writes_observe_the_preceding_ub_disconnect_result() {
             .send(Command::WriteBatch {
                 peer: "peer".into(),
                 windows: vec![(0xfeed, 4)],
-                bytes: vec![0; 4],
+                bytes: vec![0; 4].into(),
                 deadline,
                 reply: write,
             })
@@ -277,7 +277,7 @@ fn queued_writes_observe_the_preceding_ub_disconnect_result() {
         } else {
             HixlErrorKind::InvalidState
         };
-        assert_eq!(written.recv().unwrap().unwrap_err().kind, expected);
+        assert_eq!(written.blocking_recv().unwrap().unwrap_err().kind, expected);
     }
 }
 
@@ -762,14 +762,52 @@ fn completed_read_release_marks_disconnected_owner_quarantined() {
 
 #[test]
 #[cfg(feature = "hixl")]
-fn lost_owner_reply_preserves_read_and_write_uncertainty() {
-    for phase in [HixlPhase::CompleteRead, HixlPhase::WriteBatch] {
-        let (reply, receiver) = mpsc::sync_channel::<Result<(), super::HixlError>>(1);
-        drop(reply);
-        let error = super::recv_reply(receiver, phase).unwrap_err();
-        assert_eq!(error.kind, HixlErrorKind::EnginePoisoned);
-        assert!(error.read_may_be_in_flight);
-    }
+fn lost_owner_reply_preserves_read_uncertainty() {
+    let (reply, receiver) = mpsc::sync_channel::<Result<(), super::HixlError>>(1);
+    drop(reply);
+    let error = super::recv_reply(receiver, HixlPhase::CompleteRead).unwrap_err();
+    assert_eq!(error.kind, HixlErrorKind::EnginePoisoned);
+    assert!(error.read_may_be_in_flight);
+}
+
+#[cfg(feature = "hixl")]
+#[tokio::test]
+async fn only_accepted_writes_have_uncertain_dma_when_the_owner_disappears() {
+    let core = RuntimeCore::new(FakeBackend::default(), options()).unwrap();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let runtime = HixlRuntime {
+        capabilities: Default::default(),
+        info: core.info(),
+        sender,
+        status: Arc::new(RwLock::new(core.status())),
+        owner: Mutex::new(None),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let write = || {
+        runtime.write_batch(
+            "peer".into(),
+            vec![(0x1000, 4)],
+            vec![0; 4].into(),
+            deadline,
+        )
+    };
+    let mut accepted = std::pin::pin!(write());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(accepted.as_mut().poll(&mut cx).is_pending());
+
+    let full = write().await.unwrap_err();
+    assert_eq!(full.kind, HixlErrorKind::ResourceExhausted);
+    assert!(!full.read_may_be_in_flight);
+
+    drop(receiver);
+    let lost = accepted.await.unwrap_err();
+    assert_eq!(lost.phase, HixlPhase::WriteBatch);
+    assert_eq!(lost.kind, HixlErrorKind::EnginePoisoned);
+    assert!(lost.read_may_be_in_flight);
+
+    let closed = write().await.unwrap_err();
+    assert_eq!(closed.kind, HixlErrorKind::InvalidState);
+    assert!(!closed.read_may_be_in_flight);
 }
 
 #[test]
@@ -2140,17 +2178,19 @@ fn write_batch_quarantines_only_when_native_outcome_is_uncertain() {
 }
 
 #[cfg(feature = "hixl")]
-#[test]
-fn write_batch_runs_through_the_owner_thread() {
+#[tokio::test]
+async fn write_batch_runs_through_the_owner_thread() {
+    fn assert_send<T: Send>(_: &T) {}
+
     let runtime = runtime_with_fake_backend(FakeBackend::default(), options());
-    runtime
-        .write_batch(
-            "peer",
-            &[(0x1000, 4)],
-            b"data".to_vec(),
-            Instant::now() + Duration::from_secs(1),
-        )
-        .unwrap();
+    let write = runtime.write_batch(
+        "peer".into(),
+        vec![(0x1000, 4)],
+        bytes::Bytes::from_static(b"data"),
+        Instant::now() + Duration::from_secs(1),
+    );
+    assert_send(&write);
+    write.await.unwrap();
     assert_eq!(runtime.status().receive_slots_in_use, 0);
     runtime.shutdown().unwrap();
 }
