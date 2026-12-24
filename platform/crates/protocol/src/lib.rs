@@ -818,6 +818,11 @@ pub mod runtime {
 }
 pub mod runtime_stream;
 
+/// External audit collector contract. One unary Export per audit record.
+pub mod egress_audit {
+    tonic::include_proto!("adx.egress.audit.v1");
+}
+
 /// Node-local control contract of the Egress data plane
 /// (`egress_control.proto`). The node control plane is the only client; the
 /// server is the Egress data plane hosted by Relay.
