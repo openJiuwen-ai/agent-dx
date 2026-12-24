@@ -21,6 +21,9 @@ A full queue, unavailable writer or failed write increments
 `execd_stdout_log_dropped_total` or `execd_stderr_log_dropped_total` on
 `/metrics`. The subset of dropped HTTP request and action access records also
 increments `execd_access_log_dropped_total`. Even error logs are best effort.
+If a writer thread fails to start, the next record arriving at least one
+second after the failed attempt retries startup for that stream. Concurrent
+records arriving during startup are counted and dropped without waiting.
 Pending records can be lost at exit.
 
 PID 1 setup, seed waiting and initial environment refresh precede these writers.
