@@ -72,6 +72,8 @@ struct Backend {
     quiesce_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     quiesce_entered: tokio::sync::Notify,
     suspend_keeps_streams: Mutex<bool>,
+    runtime_unavailable: Mutex<bool>,
+    lost_detach_reply: Mutex<bool>,
     idle_race: Mutex<bool>,
     recovery_profile: Mutex<Option<BTreeMap<String, String>>>,
     measurement_error: Mutex<Option<Error>>,
@@ -415,12 +417,19 @@ impl Readiness for Backend {
 }
 #[async_trait]
 impl Routes for Backend {
+    async fn runtime_admission(&self, _: &EnvironmentRecord) -> Option<bool> {
+        (*self.runtime_unavailable.lock().unwrap()).then_some(true)
+    }
+
     async fn suspend(&self, _: &EnvironmentRecord) -> Result<()> {
         self.event("suspend");
         let mut activity = self.proxy_activity.lock().unwrap();
         activity.2 = true;
         if !*self.suspend_keeps_streams.lock().unwrap() {
             activity.1 = 0;
+        }
+        if std::mem::take(&mut *self.lost_detach_reply.lock().unwrap()) {
+            return Err(Error::Unavailable("lost route suspension reply".into()));
         }
         Ok(())
     }
@@ -468,6 +477,7 @@ impl Routes for Backend {
     }
     async fn retire(&self, _: &EnvironmentRecord) -> Result<()> {
         self.event("retire");
+        *self.runtime_unavailable.lock().unwrap() = false;
         Ok(())
     }
 }
@@ -636,6 +646,32 @@ async fn assert_pending<F: Future>(future: &mut Pin<Box<F>>) {
         Poll::Ready(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn pause_rollback_after_lost_route_reply_keeps_runtime_admission_closed() {
+    let (_temp, backend, node, spec, assignment) = fixture();
+    let handle = node.environment(spec, assignment).unwrap();
+    let running = handle.create().await.unwrap().record;
+    *backend.runtime_unavailable.lock().unwrap() = true;
+    *backend.lost_detach_reply.lock().unwrap() = true;
+
+    assert!(matches!(
+        handle.pause(pause(running.revision)).await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(*backend.runtime_unavailable.lock().unwrap());
+    assert!(backend
+        .running
+        .lock()
+        .unwrap()
+        .contains(&running.runtime.id));
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|event| event != "checkpoint"));
 }
 
 #[tokio::test]

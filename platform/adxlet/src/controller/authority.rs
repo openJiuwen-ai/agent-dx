@@ -136,6 +136,7 @@ impl Controller {
     pub(super) async fn check_authority(
         &mut self,
         check: AuthorityCheck,
+        deferral: &mut Option<RecoveryDeferral>,
     ) -> Result<AuthorityResult> {
         let Some(record) = check.record else {
             self.discard_execution(check.references.as_deref()).await?;
@@ -212,6 +213,18 @@ impl Controller {
         if self.durability == Some(Durability::Published) {
             self.pause_publication_pending = false;
         }
+        let same_running_execution = record.state == EnvironmentState::Running
+            && self.record.state == EnvironmentState::Running
+            && record.resources_held
+            && self.record.resources_held
+            && record.runtime == self.record.runtime
+            && [&record, &self.record]
+                .iter()
+                .all(|r| r.observation.as_ref().is_none_or(|o| o.intent.is_none()));
+        if self.events.runtime_fence != RuntimeFence::None && record.revision < self.record.revision
+        {
+            return Ok(AuthorityResult::Stale);
+        }
         let comparison = self.compare_authority(&record)?;
         let recover_released_failed = check.recover
             && self.record.state == EnvironmentState::Failed
@@ -225,7 +238,7 @@ impl Controller {
             if recover_released_failed {
                 self.tick().await?;
             } else if check.recover && !terminal(&self.record) {
-                self.reconcile().await?;
+                self.reconcile(deferral, same_running_execution).await?;
             }
             return Ok(AuthorityResult::Stale);
         }
@@ -257,7 +270,7 @@ impl Controller {
                 self.tick().await?;
             }
             if check.recover && !self.record.execution_artifacts.is_empty() {
-                self.reconcile().await?;
+                self.reconcile(deferral, false).await?;
             }
             // Authority supersedes the old outcome, not the stop proof just
             // obtained by cleaning a late execution with an exclusive volume.
@@ -270,7 +283,7 @@ impl Controller {
         }
         self.align_authority(record.clone()).await?;
         if comparison != AuthorityComparison::Published || check.recover {
-            let result = self.reconcile().await?;
+            let result = self.reconcile(deferral, same_running_execution).await?;
             if result.durability != Durability::Published {
                 return Err(Error::Unavailable(
                     "reconciliation state is not published".into(),

@@ -47,6 +47,7 @@ impl Controller {
             match running {
                 Err(error) => {
                     self.idle = None;
+                    self.note_backend_unavailable(&error, false);
                     return Err(error);
                 }
                 Ok(status) if !status.running => {
@@ -93,15 +94,8 @@ impl Controller {
             if services_require_health && runtime_activity.is_err() {
                 return self.unexpected_exit().await;
             }
-            if let Some(threshold) = self.services.health_failure_threshold {
-                if runtime_activity.is_ok() {
-                    self.health_failures = 0;
-                } else {
-                    self.health_failures = self.health_failures.saturating_add(1);
-                    if self.health_failures >= threshold {
-                        return self.unexpected_exit().await;
-                    }
-                }
+            if self.runtime_health_failed(runtime_activity.is_ok()) {
+                return self.unexpected_exit().await;
             }
             if self.record.spec.lifecycle.idle_timeout_seconds == 0 {
                 return Ok(());
@@ -249,6 +243,18 @@ impl Controller {
         } else {
             self.unexpected_exit().await
         }
+    }
+
+    pub(super) fn runtime_health_failed(&mut self, healthy: bool) -> bool {
+        let Some(threshold) = self.services.health_failure_threshold else {
+            return false;
+        };
+        self.health_failures = if healthy {
+            0
+        } else {
+            self.health_failures.saturating_add(1)
+        };
+        self.health_failures >= threshold
     }
 
     pub(super) async fn unexpected_exit(&mut self) -> Result<()> {

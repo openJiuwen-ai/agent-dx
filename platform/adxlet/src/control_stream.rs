@@ -52,6 +52,7 @@ struct Slot {
     control_token_hash: [u8; 32],
     session: Mutex<Option<Session>>,
     status: watch::Sender<Option<RuntimeStatus>>,
+    observed_session: AtomicU64,
     retired: AtomicBool,
 }
 struct Inner {
@@ -89,6 +90,7 @@ impl RuntimeControlHub {
                 control_token_hash,
                 session: Mutex::default(),
                 status: watch::channel(None).0,
+                observed_session: AtomicU64::new(0),
                 retired: AtomicBool::new(false),
             })
         });
@@ -128,6 +130,18 @@ impl RuntimeControlHub {
     }
     pub fn observed(&self, identity: &RuntimeIdentity) -> Result<Option<RuntimeStatus>> {
         Ok(self.slot(identity)?.status.borrow().clone())
+    }
+    pub(crate) fn disconnected_session(&self, identity: &RuntimeIdentity) -> Option<u64> {
+        self.session_with_status(identity, false)
+    }
+    pub(crate) fn connected_session(&self, identity: &RuntimeIdentity) -> Option<u64> {
+        self.session_with_status(identity, true)
+    }
+    fn session_with_status(&self, identity: &RuntimeIdentity, connected: bool) -> Option<u64> {
+        let slot = self.slot(identity).ok()?;
+        let status = slot.status.borrow();
+        let session = slot.observed_session.load(Ordering::Relaxed);
+        (status.is_some() == connected && session != 0).then_some(session)
     }
     pub async fn wait_connected(&self, identity: &RuntimeIdentity) -> Result<()> {
         let slot = self.slot(identity)?;
@@ -312,7 +326,10 @@ impl RuntimeControlHub {
                 .required_services
                 .values()
                 .any(|service| service.phase == adx_core::runtime::RequiredServicePhase::Failed);
-        slot.status.send_replace(Some(status));
+        slot.status.send_modify(|published| {
+            slot.observed_session.store(session_id, Ordering::Relaxed);
+            *published = Some(status);
+        });
         drop(session);
         if pending {
             // A bounded wakeup hint. Status remains in the slot if full; the

@@ -10,6 +10,14 @@ use tokio::time::timeout;
 
 mod authority;
 mod events;
+use events::RuntimeFence;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryDeferral {
+    RuntimeCheck,
+    FencedRuntimeCheck,
+}
+
 mod lifecycle;
 pub(super) use authority::{AuthorityCheck, AuthorityResult};
 mod monitor;
@@ -623,10 +631,11 @@ fn spawn_controller(
             let record = controller.record.clone();
             let routes = controller.services.routes.clone();
             let proxy_stamp = controller.proxy_stamp();
-            let running = record.state == EnvironmentState::Running
-                && !controller.authority_fenced
-                && !stopping
-                && !controller.retired;
+            let active =
+                record.state == EnvironmentState::Running && !stopping && !controller.retired;
+            let running = active && !controller.authority_fenced;
+            let watch_control =
+                active && (running || controller.events.runtime_fence == RuntimeFence::Polling);
             enum Wake {
                 Command(Option<Envelope>),
                 Delete(Option<Envelope>),
@@ -649,7 +658,7 @@ fn spawn_controller(
                     } => Wake::RunDeadline,
                     command = rx.recv(), if commands_open => Wake::Command(command),
                     status = async {
-                        if !running { return std::future::pending().await; }
+                        if !watch_control { return std::future::pending().await; }
                         let Some(changes) = observers.control.as_mut() else {
                             return std::future::pending().await;
                         };
@@ -722,6 +731,13 @@ fn spawn_controller(
                         .is_some_and(|changes| changes.has_changed().is_err())
                     {
                         observers.control = None;
+                    }
+                    if controller.authority_fenced {
+                        if status.is_some() {
+                            controller.note_control_recovered();
+                        }
+                        controller.refresh_stream_disconnect();
+                        continue;
                     }
                     let result = controller.control_observed(status).await;
                     controller.trace_observation_error("runtime.control", &result);
@@ -852,6 +868,9 @@ impl Controller {
             }
             Command::PreserveTimer(ack) => {
                 self.authority_fenced = true;
+                if self.events.runtime_fence == RuntimeFence::Polling {
+                    self.events.runtime_fence = RuntimeFence::Held;
+                }
                 self.recovery_pending = true;
                 let _ = ack.send(self.handoff_timer());
                 return;
@@ -899,7 +918,18 @@ impl Controller {
                 let before_retired = self.retired;
                 let authority = check.record.clone();
                 self.authority_fenced = true;
-                let result = self.check_authority(*check).await;
+                let previous_fence = self.events.runtime_fence;
+                let mut deferral = None;
+                let result = self.check_authority(*check, &mut deferral).await;
+                let stale = matches!(&result, Ok(AuthorityResult::Stale));
+                let poll_runtime = match deferral {
+                    Some(RecoveryDeferral::FencedRuntimeCheck) => true,
+                    Some(RecoveryDeferral::RuntimeCheck) => {
+                        previous_fence != RuntimeFence::None
+                            || self.durability != Some(Durability::Published)
+                    }
+                    None => false,
+                };
                 let changed_diff = before_record
                     .as_ref()
                     .and_then(|before| authority::first_record_diff(before, &self.record));
@@ -929,7 +959,7 @@ impl Controller {
                         error = %adx_core::observation::bounded_detail(&error.to_string()),
                         "Environment authority reconciliation failed"
                     );
-                    if let Some(authority) = authority {
+                    if let Some(authority) = authority.filter(|_| deferral.is_none()) {
                         let route = if self.record.assignment == authority.assignment
                             && self.record.revision >= authority.revision
                         {
@@ -974,11 +1004,21 @@ impl Controller {
                         "Environment authority reconciliation updated"
                     );
                 }
-                self.authority_fenced = result.is_err();
+                // A stale catalog or another failure cannot complete pending recovery.
+                self.events.runtime_fence = if poll_runtime {
+                    RuntimeFence::Polling
+                } else if stale {
+                    previous_fence
+                } else if result.is_err() && previous_fence != RuntimeFence::None {
+                    RuntimeFence::Held
+                } else {
+                    RuntimeFence::None
+                };
+                self.authority_fenced = self.events.runtime_fence != RuntimeFence::None
+                    || (result.is_err() && deferral.is_none());
                 // Retry suspended Running bindings and preserve takeover recovery.
                 // A live Pending claim must remain available to its first Create.
-                self.recovery_pending = (recovering
-                    && (result.is_err() || matches!(&result, Ok(AuthorityResult::Stale))))
+                self.recovery_pending = (recovering && (result.is_err() || stale))
                     || (self.record.state == EnvironmentState::Running && result.is_err());
                 self.authority_recovery_due = match &result {
                     Err(_) => Some((reason_label, reason_diff.or(changed_diff))),
@@ -1666,7 +1706,11 @@ impl Controller {
         Ok(())
     }
 
-    async fn reconcile(&mut self) -> Result<OperationResult> {
+    async fn reconcile(
+        &mut self,
+        deferral: &mut Option<RecoveryDeferral>,
+        same_running_execution: bool,
+    ) -> Result<OperationResult> {
         // Quarantine preserves authoritative records without reopening old executions.
         if self.record.state != EnvironmentState::Paused
             && self
@@ -1706,13 +1750,26 @@ impl Controller {
             self.cleanup_failed().await?;
             return self.replay_or_sync().await;
         }
+        let mut runtime_admission = None;
         let observation = if self.record.state == EnvironmentState::Running {
-            Some(
-                self.services
-                    .runtime
-                    .observe(&self.record.runtime.id)
-                    .await?,
-            )
+            if (same_running_execution || self.durability == Some(Durability::Published))
+                && self
+                    .record
+                    .observation
+                    .as_ref()
+                    .is_none_or(|o| o.intent.is_none())
+            {
+                runtime_admission = self.services.routes.runtime_admission(&self.record).await;
+            }
+            match self.services.runtime.observe(&self.record.runtime.id).await {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    if runtime_admission.is_some() && self.note_backend_unavailable(&error, false) {
+                        *deferral = Some(RecoveryDeferral::RuntimeCheck);
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -1725,7 +1782,15 @@ impl Controller {
                 control.expect_runtime(&self.record)?;
                 // Reconnect must deliver a full snapshot before pending-operation reconciliation.
                 if control.uses_stream() {
-                    control.status(&self.record).await?;
+                    if let Err(error) = control.status(&self.record).await {
+                        let retain_route = runtime_admission
+                            .is_some_and(|closed| closed || same_running_execution);
+                        if retain_route && self.note_control_unavailable(&error) {
+                            *deferral = Some(RecoveryDeferral::FencedRuntimeCheck);
+                        }
+                        return Err(error);
+                    }
+                    self.note_control_recovered();
                 }
             }
             if self.runtime_probe_failure().await? {
@@ -1736,8 +1801,17 @@ impl Controller {
                 return self.sync().await;
             }
             self.retain_inputs().await?;
-            tokio::time::timeout(self.services.operation_timeout, async {
+            let result = tokio::time::timeout(self.services.operation_timeout, async {
                 self.services.readiness.wait_ready(&self.record).await?;
+                let gated =
+                    self.services.routes.runtime_admission(&self.record).await == Some(true);
+                let control_session = self.connected_control_session();
+                if gated {
+                    self.services
+                        .readiness
+                        .check_data_plane(&self.record)
+                        .await?;
+                }
                 if let Some(control) = &self.services.runtime_control {
                     if control.uses_stream() {
                         // A previous node process may have lost the idle barrier reply.
@@ -1745,10 +1819,39 @@ impl Controller {
                     }
                 }
                 let _lease = self.services.execution(&self.record, "route").await?;
-                self.services.routes.recover_running(&self.record).await
+                if gated && self.control_stream_disconnected() {
+                    return Err(Error::Unavailable(
+                        "runtime control disconnected during recovery".into(),
+                    ));
+                }
+                self.services.routes.recover_running(&self.record).await?;
+                if self.services.routes.runtime_admission(&self.record).await == Some(true) {
+                    if !gated {
+                        self.services
+                            .readiness
+                            .check_data_plane(&self.record)
+                            .await?;
+                    }
+                    self.set_runtime_unavailable(false, control_session).await?;
+                }
+                Ok(())
             })
             .await
-            .map_err(|_| Error::Unavailable("recovery readiness timed out".into()))??;
+            .unwrap_or_else(|_| Err(Error::Unavailable("recovery readiness timed out".into())));
+            if let Err(error) = result {
+                if let Error::ProbeFailed(failure) = error {
+                    self.record.failure = Some(failure.into());
+                    self.unexpected_exit().await?;
+                    return self.sync().await;
+                }
+                if runtime_admission == Some(true) && self.note_backend_unavailable(&error, false) {
+                    *deferral = Some(RecoveryDeferral::RuntimeCheck);
+                }
+                return Err(error);
+            }
+            if runtime_admission == Some(true) {
+                self.runtime_admission_recovered();
+            }
         } else if self.record.state == EnvironmentState::Paused {
             let restorable = self
                 .record
