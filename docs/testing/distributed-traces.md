@@ -35,7 +35,7 @@ sandboxd 是独立运行时服务。本版本在 adxlet→sandboxd 的 gRPC 边�
 
 ## 入口相关性 ID 与 Span 内容边界
 
-HTTP 入口同时接受 W3C `traceparent`/`tracestate`。`traceparent` 能解析出有效远端上下文时，入口 Span 使用该上下文作为父节点；没有有效 `traceparent`（缺失、格式非法或超长）时，入口按 `X-Trace-Id`（其次 `X-Request-Id`）确定性地派生 32 位十六进制 Trace ID；两个头都不存在时仍生成新的根 Trace。处于记录态的请求在响应中回写 `X-Trace-Id`，便于用同一编号检索日志与 Trace；关闭态不添加该响应头。
+HTTP 入口同时接受 W3C `traceparent`/`tracestate`。提取前对 version 为 `00` 的 `traceparent` 校验恰好 4 段、trace ID 32 位/span ID 16 位/flags 2 位小写十六进制，再将其 flags 归一化为 `flags & 0x01`（例如 `03` → `01`、`02` → `00`），以兼容 OTel Rust 0.31 对 sampled 位的限制；不满足该格式的 version `00` 头视为无效并忽略，其他 version 保持原样交由传播器规则处理。`traceparent` 能解析出有效远端上下文时，入口 Span 使用该上下文作为父节点；没有有效 `traceparent`（缺失、格式非法或超长）时，入口按 `X-Trace-Id`（其次 `X-Request-Id`）确定性地派生 32 位十六进制 Trace ID；两个头都不存在时仍生成新的根 Trace。处于记录态的请求在响应中回写 `X-Trace-Id`，便于用同一编号检索日志与 Trace；关闭态不添加该响应头。
 
 Span 字符串属性超过 1024 字节时保留首尾并插入省略号；请求体、文件内容、URL 和凭据不得写入属性。失败 Span 可记录 `exception` 事件（`exception.type` / `exception.message`），并使用有界错误描述作为状态消息。
 
@@ -100,7 +100,7 @@ API 请求日志包含 Trace ID 和 Span ID；adxlet 操作完成日志包含 `t
 
 ## 验收
 
-真实 Redis 合约测试验证连续心跳和资源不足的调度轮次不导出 Span，而创建请求保留调用方 Trace ID、排队期限与超时清理；用例纳入 `control-rpc` / `api-control` 组件套件。组件测试覆盖跨任务/队列的并发隔离、调用方取消后已接受操作继续关联、采样关闭、导出端不可用时提交不阻塞、失败计数与退出时间。真实部署验收检查完整创建链路的Trace ID，以及每个 `environment.execute` 的父Span确为同Trace内的 `environment.queue`，同时核对EXECD收到远端上下文。
+真实 Redis 合约测试验证连续心跳和资源不足的调度轮次不导出 Span，而创建请求保留调用方 Trace ID、排队期限与超时清理；用例纳入 `control-rpc` / `api-control` 组件套件。组件测试覆盖跨任务/队列的并发隔离、调用方取消后已接受操作继续关联、采样关闭、导出端不可用时提交不阻塞、失败计数与退出时间；`traceparent_flags` 用例验证非标准 flags 的父链与采样位归一化。真实部署验收检查完整创建链路的Trace ID，以及每个 `environment.execute` 的父Span确为同Trace内的 `environment.queue`，同时核对EXECD收到远端上下文。
 
 本地与Rust API Server重写后的 [Buildkite #24 正式验收](2026-09-17-rust-apiserver-k8s.md) 已通过；统一实时队列满丢弃指标后置，详见 [事项清单](control-plane-remaining.json)。节点恢复后产生新的后台Trace，以Environment/代次/状态关联，不承诺跨进程重启续接已结束的Span。
 
