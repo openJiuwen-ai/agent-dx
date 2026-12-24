@@ -20,7 +20,9 @@ JSON、SSE 和内嵌创建共用此埋点；重放也记录本次调用耗时，
 `environment.create.outcome` 区分 success、failure、unknown、cancelled，失败结果标记 Error；
 unknown/cancelled 不表示已确认实例创建失败。`environment_create_completed` 日志使用同一服务边界。
 创建终结时同时写入 `result`、`error.code`、`error.message`、`instance_id`、`user.id`（当前取租户）
-与 `newly_created`；阶段 Span（`apiserver.create`、`coordinator.create_environment`、`node.create_environment`、
+与 `newly_created`；创建 Span 另写入 `adx.environment_id`，成功时写入 `adx.rootfs.missing=false`，
+失败时写入 `adx.rootfs.missing`（布尔值）、`adx.create.stage`（与错误契约 `stage` 一致，缺失时为
+`unknown`）、`adx.error.code`（稳定错误码）、`adx.error.retry` 与 `adx.error.outcome`。阶段 Span（`apiserver.create`、`coordinator.create_environment`、`node.create_environment`、
 `environment.execute`、`environment.runtime.*`、`environment.state.commit`）写入 `environment.id`，
 失败分支写入 `result=fail` 与有界错误信息。`environment.runtime.start` 内部另有 `sandbox.create` Span，
 记录 `sandbox.backend`、`environment.id` 与结果。
