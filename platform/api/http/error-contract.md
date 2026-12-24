@@ -147,6 +147,15 @@ API Server 的已完成创建响应使用 600 秒 TTL 与 `cache_entries` 容量
 sandboxd 应用明确返回的 Start 超时使用 gRPC `DeadlineExceeded`，并携带内部 trailer
 `sandboxd-start-failure: true`。adxlet 保留其阶段和原因，将节点失败结果按既有机制发布；
 发布确认后 HTTP/JSON 与 SSE final 均为 `DEADLINE_EXCEEDED / never / terminal`。
+本地 rootfs 缺失（sandboxd 明确报告 rootfs preparation 失败且本地 rootfs path 不存在，
+非 `Unavailable`/`DeadlineExceeded`/`ResourceExhausted` 等瞬时分类）由 adxlet 识别，但仅在
+记录已发布 `Failed` 且无 `restart_pending` 时按平台确认终态处理：以 `FailedPrecondition` 返回并携带
+`adx-backend-failure: true` 与 `adx-create-terminal: true`，API 返回 HTTP 409 及
+`UNAVAILABLE / never / terminal`。未发布、仅 `Journaled` 或 `restart_pending` 时保留原始后端错误分类
+（例如 `BackendFailure(Unknown)` 保持 `Unknown`），不附加终态标记，继续按
+`OUTCOME_UNKNOWN / same_operation / unknown` 语义允许原身份恢复。API Server 不跨 Request ID 缓存
+rootfs 失败；重复 Create 保持 Coordinator 成功回执优先、未知结果按原身份刷新权威归属，以及同名重建后重放
+重新读取当前环境并返回新环境的既有语义。
 非超时 Start 失败保留后端 gRPC 分类和原始 message，不统一转换成 `Unavailable`。
 镜像无效请求、认证失败、权限拒绝、不存在和限流分别映射为 `InvalidArgument`、
 `Unauthenticated`、`PermissionDenied`、`NotFound` 和 `ResourceExhausted`，公开错误

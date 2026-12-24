@@ -2593,6 +2593,83 @@ mod error_contract_tests {
     }
 
     #[tokio::test]
+    async fn rootfs_failure_preserves_unconfirmed_and_terminal_json_sse_contracts() {
+        let message =
+            "sandboxd: failed to stat local rootfs path /x.img: no such file or directory";
+        let mut unconfirmed = adx_protocol::create_status(
+            adx_protocol::status(adx_core::Error::BackendFailure {
+                code: adx_core::BackendFailureCode::Unknown,
+                message: message.into(),
+            }),
+            adx_core::observation::CreateStage::RuntimeStart,
+        );
+        unconfirmed
+            .metadata_mut()
+            .insert("adx-create-reason", "runtime_error".parse().unwrap());
+        let response = error_response(
+            unconfirmed.clone(),
+            "create-a",
+            None,
+            Some("environment-a"),
+            true,
+        );
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let value = error_body(response).await;
+        assert_eq!(value["error"]["code"], "OUTCOME_UNKNOWN");
+        assert_eq!(value["error"]["retry"], "same_operation");
+        assert_eq!(value["error"]["outcome"], "unknown");
+        let frame = sse(
+            "final",
+            create_error_event(&unconfirmed, "create-a", "environment-a"),
+        );
+        let data = frame.into_data().unwrap();
+        let text = std::str::from_utf8(&data).unwrap();
+        let streamed: Value =
+            serde_json::from_str(text.strip_prefix("event: final\ndata: ").unwrap().trim())
+                .unwrap();
+        assert_eq!(streamed["status"], "failed");
+        assert_eq!(streamed["errorCode"], 500);
+        assert_eq!(streamed["error"], value["error"]);
+
+        let mut terminal = Status::failed_precondition(message);
+        terminal
+            .metadata_mut()
+            .insert("adx-backend-failure", "true".parse().unwrap());
+        terminal =
+            adx_protocol::create_status(terminal, adx_core::observation::CreateStage::RuntimeStart);
+        terminal
+            .metadata_mut()
+            .insert("adx-create-reason", "runtime_error".parse().unwrap());
+        terminal
+            .metadata_mut()
+            .insert("adx-create-terminal", "true".parse().unwrap());
+        let response = error_response(
+            terminal.clone(),
+            "create-a",
+            None,
+            Some("environment-a"),
+            true,
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let value = error_body(response).await;
+        assert_eq!(value["error"]["code"], "UNAVAILABLE");
+        assert_eq!(value["error"]["retry"], "never");
+        assert_eq!(value["error"]["outcome"], "terminal");
+        let frame = sse(
+            "final",
+            create_error_event(&terminal, "create-a", "environment-a"),
+        );
+        let data = frame.into_data().unwrap();
+        let text = std::str::from_utf8(&data).unwrap();
+        let streamed: Value =
+            serde_json::from_str(text.strip_prefix("event: final\ndata: ").unwrap().trim())
+                .unwrap();
+        assert_eq!(streamed["status"], "failed");
+        assert_eq!(streamed["errorCode"], 409);
+        assert_eq!(streamed["error"], value["error"]);
+    }
+
+    #[tokio::test]
     async fn confirmed_create_timeout_serializes_phase_and_terminal_contract() {
         let message = "create deadline exceeded during Execd readiness";
         let response = error_response(
