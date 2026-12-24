@@ -10,6 +10,7 @@ pub mod control_stream;
 mod controller;
 pub mod egress_config;
 pub mod egress_control;
+pub mod egress_targets;
 pub mod execd_history;
 mod local;
 pub use local::LocalReservation;

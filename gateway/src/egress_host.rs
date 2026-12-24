@@ -93,6 +93,8 @@ impl EgressHost {
         Ok(Some(EgressServiceConfig {
             endpoint,
             control_socket,
+            lease_tick_seconds: 10,
+            tls: None,
             head_read_timeout_seconds: seconds(&lookup, HEAD_READ_TIMEOUT_SECONDS_ENV, 10)?,
             internal_endpoints: match setting(&lookup, INTERNAL_ENDPOINTS_ENV) {
                 Some(value) => value
