@@ -209,14 +209,19 @@ impl AgentState {
                 ));
             }
             let current = saved_pool.as_ref().map_or(0, |p| p.active_members(version));
-            let (draining_by_version, allocated_by_version) = saved_pool
-                .map(|p| (p.draining_by_version, p.allocated_by_version))
+            let (mut control, draining_by_version, allocated_by_version) = saved_pool
+                .map(|p| (p.control, p.draining_by_version, p.allocated_by_version))
                 .unwrap_or_default();
+            control.capacity = Default::default();
+            control.pending_creates.clear();
+            control
+                .startup_ms
+                .retain(|v, _| config.versions.iter().any(|entry| entry.version == *v));
             let intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
                 version: version.to_owned(),
                 target: policy.reserved_replicas.max(current),
-                control: Default::default(),
+                control,
                 config: config.clone(),
                 draining_by_version,
                 allocated_by_version,

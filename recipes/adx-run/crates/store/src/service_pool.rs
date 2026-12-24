@@ -249,12 +249,28 @@ impl AgentState {
             {
                 return Ok(());
             }
-            let checks = vec![check(&key, &record)];
+            let mut checks = vec![check(&key, &record)];
             let mut writes = Vec::new();
             if phase != ServiceMemberPhase::Ready {
                 member.idle_since_ms = None;
             } else if member.ready_ms.is_none() {
-                member.ready_ms = Some(self.store.time_ms().await?);
+                let now = self.store.time_ms().await?;
+                member.ready_ms = Some(now);
+                let binding = &member.binding;
+                let pool_key = member.pool_key()?;
+                let (row, mut pool) = self
+                    .load::<PoolIntent>(&pool_key)
+                    .await?
+                    .ok_or_else(|| Error::Conflict("pool removed".into()))?;
+                let history = pool
+                    .control
+                    .startup_ms
+                    .entry(binding.template_ref.name().into())
+                    .or_default();
+                history.push(now.saturating_sub(member.created_ms));
+                history.drain(..history.len().saturating_sub(32));
+                checks.push(check(&pool_key, &row));
+                writes.push(put(&pool_key, &pool)?);
             }
             member.phase = phase;
             member.draining_ready = draining_ready;

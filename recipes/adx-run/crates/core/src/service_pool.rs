@@ -1,6 +1,7 @@
 //! Shared service capacity configuration owned by one template alias.
 use crate::{alias::VersionWeight, ValidationResult};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,8 @@ pub struct ScaleControl {
     pub capacity: Capacity,
     /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
     pub pending_creates: Vec<String>,
+    /// Creation to first routable observation, oldest first per version.
+    pub startup_ms: BTreeMap<String, Vec<u64>>,
     pub demand_sequence: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
