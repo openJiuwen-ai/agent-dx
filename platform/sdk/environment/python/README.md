@@ -1097,6 +1097,14 @@ tracked process. The `run()` and `wait()` call signatures are unchanged. Use SDK
 0.1.0rc18 or later for foreground runs: after the local execution deadline it
 allows one normal observation interval to retrieve a result still being
 published. This does not renew the execution or output-capture budget.
+If `kill()` returns `False` and this final interval expires without a terminal
+result, foreground `run()` raises `EnvironmentError` with
+`code="COMMAND_STATE_UNAVAILABLE"`, `retry="same_operation"` and `outcome="unknown"`.
+If a retryable read exception exhausts this interval, the SDK preserves its
+`request_id` and chains the original exception. Nonretryable errors and reads
+that exhaust their retry attempts before the deadline still raise the original error.
+Use `environment.commands.get(error.operation_id)` in the environment identified
+by `error.environment_id` to resume observation. Do not submit the command again.
 
 `CommandResult.output_complete` reports whether both streams reached EOF;
 output size limits can still make `truncated=True` when `output_complete=True`.
@@ -1143,26 +1151,43 @@ the running command; automatic idle checkpointing waits for client activity to e
 For watch-backed waits with a positive `timeout`, the initial registry read,
 watch intervals, subsequent reads and transport retries share the same deadline.
 For `wait_async()`, this includes waiting for a thread to run the registry read.
-Transient failures of the initial status read get at most three read attempts,
-one second apart, within the existing 30-second read-retry ceiling and caller
-deadline. Each attempt is capped at the 10-second poll interval. These reads
-query the same command ID and do not resubmit the command; underlying transport
-retries still share each attempt's budget. The first successful read needs no
-additional RPC. Exhaustion preserves the read exception; an async timer expiry
-before the first observation reports `COMMAND_STATE_UNAVAILABLE` with an unknown
-outcome. HTTP request timeouts are enforced per network phase. Retryable failures
-in periodic reads during a checkpoint or transport interruption keep their
-30-second retry ceiling within the caller's remaining budget. If the command was
-last observed pending or running and the caller's wait deadline expires during
-the watch or a retryable periodic read, the wait returns
-`CommandResult(status=RUNNING, error_code="WAIT_TIMEOUT", exit_code=None)` using
-the last observed output. This also applies when an async periodic read is still
-queued for a worker. This result ends only the local wait; it does not confirm
-the command's current state. The same handle can wait again for its authoritative
-result. Terminal and nonretryable errors, and read retries exhausted before the
-caller's wait deadline, preserve their exception metadata. `wait(0)` and
-`wait_async(0)` remain one-shot registry queries without opening a watch or
-adding these initial-read retries.
+
+When a `process.get` returns HTTP 504 with `code="PROCESSING_DEADLINE_EXCEEDED"`,
+`requestForwarded=true` and an explicit `outcome="unknown"` in the original
+response's `error` object, a wait can issue a new
+read for the same command ID within its remaining budget. Each read gets a
+fresh request ID. Foreground polling uses the same rule within its execution
+deadline. Submission and generic invoke retries are unchanged.
+
+If this 504 exhausts a positive wait timeout on the initial read, both
+`wait()` and `wait_async()` return
+`CommandResult(status=RUNNING, error_code="WAIT_TIMEOUT", exit_code=None)`
+with empty stdout and stderr. Here `RUNNING` means the wait ended without a
+terminal result. The SDK has no current snapshot and does not reuse output
+from a previous call. It logs the command ID, request ID and error code and
+increments `command_wait_initial_504_total`.
+
+For example, three successive `handle.wait(timeout=2)` calls can return
+`WAIT_TIMEOUT` after a normal watch interval, `WAIT_TIMEOUT` after a two-second
+initial read hits that 504, then `SUCCEEDED` with the original command output.
+Keep an overall deadline across calls so a sustained outage cannot extend the
+task indefinitely.
+
+Transient initial reads have at most three attempts, one second apart, within
+the 30-second read-retry ceiling and caller deadline. Each attempt is capped
+at ten seconds. Exhausting attempts or the retry ceiling before the caller
+deadline preserves the read error. Other initial read failures still raise.
+If the async timer expires before an HTTP response is available, the initial
+read reports `COMMAND_STATE_UNAVAILABLE` with an unknown outcome. HTTP request
+timeouts apply per network phase. `wait(0)` and `wait_async(0)` remain one-shot
+queries without a watch or additional initial-read attempts.
+
+Once a wait has observed a pending or running command, a watch timeout or
+retryable periodic read reaching the caller deadline returns `WAIT_TIMEOUT`
+with the last output observed during that call. This includes an async periodic
+read still queued for a worker. Periodic reads retain their 30-second retry
+ceiling. Terminal and nonretryable errors preserve their exception metadata.
+
 A client restart also
 does not terminate the remote command. `CommandHandle.kill()` and
 `environment.commands.kill()` return `False` when the command is absent or already

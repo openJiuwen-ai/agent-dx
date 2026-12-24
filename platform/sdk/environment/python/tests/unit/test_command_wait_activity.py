@@ -4,12 +4,13 @@ import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
 import pytest
-from adx_environment import ConnectionConfig, _command_watch, _transport, commands
+from adx_environment import ConnectionConfig, _command_metrics, _command_watch, _transport, commands
 from adx_environment._transport import EnvironmentError as SDKEnvironmentError
 from adx_environment.commands import CommandHandle, Commands, CommandWaitTimeout
 from adx_environment.types import CommandStatus
@@ -180,22 +181,16 @@ def test_initial_read_failure_respects_retry_limits(
     assert service.waits == []
 
 
-def test_registry_read_retries_share_the_wait_deadline(service, monkeypatch):
+def test_registry_read_retries_share_the_wait_deadline(service, direct_client, monkeypatch):
     requests = []
-
-    def advance(seconds):
-        service.now += seconds
 
     def handler(request):
         requests.append(request)
-        advance(0.5 if len(requests) == 1 else 2 - service.now)
+        service.now = 0.5 if len(requests) == 1 else 2
         raise httpx.ReadTimeout("response delayed", request=request)
 
-    monkeypatch.setattr(_transport, "time", SimpleNamespace(monotonic=lambda: service.now, sleep=advance))
     monkeypatch.setattr(_transport, "_DIRECT_RETRY_BACKOFF_SECONDS", 0.125)
-    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
-        monkeypatch.setattr(_transport, "acquire_shared_http_client", lambda *_: http)
-        client = _transport.EnvironmentClient(connection=ConnectionConfig(server_address="ingress", token="test-token"))
+    with direct_client(handler) as client:
         with pytest.raises(SDKEnvironmentError) as raised:
             CommandHandle("cmd-active", client, "environment").wait(2)
 
@@ -207,24 +202,237 @@ def test_registry_read_retries_share_the_wait_deadline(service, monkeypatch):
     assert not service.waits
 
 
+@pytest.fixture(name="direct_client")
+def direct_command_client(service, monkeypatch):
+    monkeypatch.setattr(_transport, "time", commands.time)
+
+    @contextmanager
+    def connect(handler):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            monkeypatch.setattr(_transport, "acquire_shared_http_client", lambda *_: http)
+            connection = ConnectionConfig(server_address="ingress", token="test-token")
+            yield _transport.EnvironmentClient(connection=connection)
+
+    return connect
+
+
+def processing_timeout(request, outcome="unknown"):
+    detail = {
+        "code": "PROCESSING_DEADLINE_EXCEEDED", "retry": "never",
+        "requestForwarded": True, "requestId": request.headers["X-ADX-Request-ID"],
+    }
+    if outcome is not None:
+        detail["outcome"] = outcome
+    return httpx.Response(504, json={"error": detail})
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("outcome", ["terminal", "not_started", None])
+@pytest.mark.parametrize("elapsed", [0, 2], ids=["budget-left", "deadline"])
+def test_forwarded_504_requires_explicit_unknown_outcome(
+    service, direct_client, monkeypatch, asynchronous, outcome, elapsed,
+):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        service.now += elapsed
+        return processing_timeout(request, outcome)
+
+    monkeypatch.setattr(commands, "_POLL_RETRY_DELAY", 0)
+    with direct_client(handler) as client:
+        handle = CommandHandle("cmd-active", client, "environment")
+        with pytest.raises(_transport.EnvironmentHTTPError) as raised:
+            if asynchronous:
+                asyncio.run(handle.wait_async(2))
+            else:
+                handle.wait(2)
+
+    assert [req["action"] for req in requests] == ["process.get"]
+    assert raised.value.status_code == 504
+    assert raised.value.request_id == requests[0]["requestId"]
+    assert raised.value.retry == "never"
+    assert raised.value.outcome == "unknown"  # Normalized by direct transport.
+    assert raised.value.payload["error"].get("outcome") == outcome
+    assert not service.waits
+
+
+@pytest.mark.parametrize(("final_read", "timeout_error"), [
+    ("forwarded-504", None),
+    ("still-pending", None),
+    ("read-timeout", httpx.ReadTimeout),
+    ("connect-timeout", httpx.ConnectTimeout),
+    ("504-then-timeout", httpx.ReadTimeout),
+])
+def test_foreground_final_wait_requires_terminal_result(
+    service, direct_client, monkeypatch, final_read, timeout_error,
+):
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        action = body["action"]
+        if action == "process.kill":
+            assert service.now == 31
+            return httpx.Response(400, json={"error_code": "COMMAND_NOT_RUNNING"})
+        if action == "process.get" and 31 <= service.now < 41:
+            remaining = 41 - service.now
+            assert int(request.headers["X-ADX-Processing-Timeout-Ms"]) == remaining * 1000
+            if final_read == "504-then-timeout" and service.now == 31:
+                service.now += 1
+                return processing_timeout(request)
+            if timeout_error is not None:
+                service.now += remaining
+                raise timeout_error("final status read timed out", request=request)
+            if final_read == "forwarded-504":
+                service.now += remaining
+                return processing_timeout(request)
+        response = service.request("environment", action, body["args"])
+        if action == "process.get":
+            response["command_id"] = body["args"]["command_id"]
+        return httpx.Response(200, json=response)
+
+    monkeypatch.setattr(commands.random, "random", lambda: 0.5)
+    with direct_client(handler) as client:
+        collection = Commands(client, "environment")
+        with pytest.raises(SDKEnvironmentError) as raised:
+            collection.run("sleep 31", timeout=31)
+
+        error = raised.value
+        assert error.code == "COMMAND_STATE_UNAVAILABLE"
+        assert error.retry == "same_operation" and error.outcome == "unknown"
+        assert error.environment_id == "environment"
+        assert service.now == 41
+        actions = [req["action"] for req in requests]
+        assert actions[:2] == ["process.capabilities", "process.start"]
+        final_reads = 2 if final_read == "504-then-timeout" else 1
+        assert actions[2:] == ["process.get"] * 4 + ["process.kill"] + ["process.get"] * final_reads
+        assert error.operation_id == requests[1]["args"]["command_id"]
+        assert all(req["args"]["command_id"] == error.operation_id for req in requests[1:])
+        if timeout_error is not None:
+            assert error.request_id == requests[-1]["requestId"]
+            assert isinstance(error.__cause__, SDKEnvironmentError)
+            assert error.__cause__.request_id == error.request_id
+            assert isinstance(error.__cause__.__cause__, timeout_error)
+        if final_reads == 2:
+            assert requests[-2]["requestId"] != requests[-1]["requestId"]
+
+        service.finishes_at = service.now
+        result = collection.get(error.operation_id).wait(2)
+        assert result.status == CommandStatus.SUCCEEDED and result.stdout == "done"
+        assert [req["action"] for req in requests[len(actions):]] == ["process.get", "process.get"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("timeout", [2, 15])
+def test_forwarded_timeout_only_rereads_existing_command_within_budget(
+    service, direct_client, monkeypatch, asynchronous, timeout, caplog,
+):
+    requests = []
+
+    async def sleep(seconds):
+        service.now += seconds
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return httpx.Response(200, json={"command_id": "cmd-active", "status": "RUNNING", "stdout": "partial"})
+        if len(requests) == 2:
+            budget = min(timeout, 10)
+            assert int(request.headers["X-ADX-Processing-Timeout-Ms"]) == budget * 1000
+            service.now += budget
+            return processing_timeout(request)
+        return httpx.Response(200, json={
+            "command_id": "cmd-active", "status": "SUCCEEDED", "exit_code": 0, "stdout": "done",
+        })
+
+    def wait(seconds):
+        return asyncio.run(handle.wait_async(seconds)) if asynchronous else handle.wait(seconds)
+
+    monkeypatch.setattr(commands.asyncio, "sleep", sleep)
+    with direct_client(handler) as client:
+        handle = CommandHandle("cmd-active", client, "environment")
+
+        # A normal watch timeout, then a 504 on the next wait's first read.
+        before = _command_metrics.snapshot()["command_wait_initial_504_total"]
+        first = wait(2)
+        assert first.error_code == "WAIT_TIMEOUT"
+        assert first.stdout == "partial"
+        result = wait(timeout)
+        if timeout == 2:
+            assert result.status == CommandStatus.RUNNING
+            assert result.error_code == "WAIT_TIMEOUT"
+            assert result.exit_code is None
+            assert result.stdout == result.stderr == ""
+            assert "PROCESSING_DEADLINE_EXCEEDED" in caplog.text
+            assert requests[1]["requestId"] in caplog.text
+            assert "cmd-active" in caplog.text
+            assert len(requests) == 2
+            assert service.now == 4
+            result = wait(2)
+
+    assert result.status == CommandStatus.SUCCEEDED
+    assert result.exit_code == 0
+    assert result.stdout == "done"
+    assert _command_metrics.snapshot()["command_wait_initial_504_total"] - before == (1 if timeout == 2 else 0)
+    assert service.now == (4 if timeout == 2 else 13)
+    assert service.waits == [2]
+    assert len(requests) == len({req["requestId"] for req in requests}) == 3
+    assert all(req["action"] == "process.get" and req["args"] == {"command_id": "cmd-active"} for req in requests)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("timeout", "code", "attempts"), [
+    (0, "PROCESSING_DEADLINE_EXCEEDED", 1),
+    (60, "PROCESSING_DEADLINE_EXCEEDED", 3),
+    (2, "OTHER_TIMEOUT", 1),
+])
+def test_initial_504_preserves_one_shot_retry_exhaustion_and_other_errors(
+    service, monkeypatch, asynchronous, timeout, code, attempts,
+):
+    error = _transport.EnvironmentHTTPError(
+        504, {"error": {"outcome": "unknown"}}, "gateway timeout", code=code, request_id="failed-read",
+        outcome="unknown", retry="never", request_forwarded=True,
+    )
+
+    def invoke(_environment, action, _args, **kwargs):
+        assert action == "process.get"
+        if timeout == 2:
+            service.now = kwargs["_deadline"]
+        raise error
+
+    service.invoke = Mock(side_effect=invoke)
+    monkeypatch.setattr(commands, "_POLL_RETRY_DELAY", 0)
+    handle = CommandHandle("cmd-active", service, "environment")
+    with pytest.raises(_transport.EnvironmentHTTPError) as raised:
+        if asynchronous:
+            asyncio.run(handle.wait_async(timeout))
+        else:
+            handle.wait(timeout)
+    assert raised.value is error
+    assert service.invoke.call_count == attempts
+    assert not service.waits
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("remaining", [0.056, 2.105])
+@pytest.mark.parametrize("forwarded_timeout", [False, True])
 def test_periodic_read_deadline_returns_timeout_and_handle_can_wait_again(
-    service, monkeypatch, asynchronous, remaining
+    service, direct_client, monkeypatch, asynchronous, remaining, forwarded_timeout
 ):
     requests = []
 
     def notify(_environment, _command, _timeout):
         service.now = 60 - remaining
 
-    def advance(seconds):
-        service.now += seconds
-
     def handler(request):
         requests.append(json.loads(request.content))
         if len(requests) == 2:
             assert request.extensions["timeout"]["read"] == pytest.approx(remaining)
             service.now = 60
+            if forwarded_timeout:
+                return processing_timeout(request)
             raise httpx.ReadTimeout("wait deadline reached during process.get", request=request)
         snapshot = {"command_id": "cmd-active", "status": "RUNNING", "stdout": "partial"}
         if len(requests) > 2:
@@ -232,10 +440,7 @@ def test_periodic_read_deadline_returns_timeout_and_handle_can_wait_again(
         return httpx.Response(200, json=snapshot)
 
     monkeypatch.setattr(service, "wait", notify)
-    monkeypatch.setattr(_transport, "time", SimpleNamespace(monotonic=lambda: service.now, sleep=advance))
-    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
-        monkeypatch.setattr(_transport, "acquire_shared_http_client", lambda *_: http)
-        client = _transport.EnvironmentClient(connection=ConnectionConfig(server_address="ingress", token="test-token"))
+    with direct_client(handler) as client:
         handle = CommandHandle("cmd-active", client, "environment")
 
         result = asyncio.run(handle.wait_async(60)) if asynchronous else handle.wait(60)

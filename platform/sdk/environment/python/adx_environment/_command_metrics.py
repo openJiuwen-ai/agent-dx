@@ -28,6 +28,7 @@ def snapshot() -> Dict[str, float]:
             "command_submit_total": float(_COUNTERS["command_submit_total"]),
             "command_get_total": float(_COUNTERS["command_get_total"]),
             "command_wait_total": float(_COUNTERS["command_wait_total"]),
+            "command_wait_initial_504_total": float(_COUNTERS["command_wait_initial_504_total"]),
             "command_wait_reconnect_total": float(
                 _COUNTERS["command_wait_reconnect_total"]
             ),
