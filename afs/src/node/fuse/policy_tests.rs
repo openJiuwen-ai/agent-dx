@@ -8,6 +8,161 @@ impl Backend for EmptyBackend {
     }
 }
 
+fn getattr_mount(threads: u16) -> AfsFuse {
+    AfsFuse::with_mount_options(
+        Arc::new(EmptyBackend),
+        FuseExecOptions {
+            fuse_threads: threads,
+            fuse_workers: 2,
+            ..FuseExecOptions::default()
+        },
+    )
+}
+
+fn getattr_runs_inline(fs: &AfsFuse) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    fs.submit_remote_getattr(move || tx.send(thread::current().id()).unwrap());
+    rx.recv_timeout(Duration::from_secs(5)).unwrap() == thread::current().id()
+}
+
+#[test]
+fn remote_getattr_only_borrows_last_receiver_for_idle_input() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let fs = getattr_mount(4);
+    // Model three concurrent peer RPCs without relying on thread timing.
+    let busy = fs.inline_peer_getattr.try_acquire_many(3).unwrap();
+    assert!(!getattr_runs_inline(&fs));
+    fs.dispatch.drain();
+
+    let (mut input, mut writer) = UnixStream::pair().unwrap();
+    fs.fuse_input
+        .set(input.try_clone().unwrap().into())
+        .unwrap();
+    assert!(getattr_runs_inline(&fs));
+    writer.write_all(b"x").unwrap();
+    assert!(!getattr_runs_inline(&fs));
+    fs.dispatch.drain();
+    // The readiness check must not consume a pending request.
+    input.set_nonblocking(true).unwrap();
+    let mut buf = [0];
+    input.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"x");
+    assert!(getattr_runs_inline(&fs));
+
+    drop(writer);
+    assert!(!getattr_runs_inline(&fs));
+    drop(busy);
+    assert!(getattr_runs_inline(&fs));
+    assert_eq!(fs.inline_peer_getattr.available_permits(), 4);
+}
+
+#[test]
+fn remote_getattr_counts_the_borrowed_receiver_until_it_returns() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let fs = getattr_mount(2);
+    let (input, mut writer) = UnixStream::pair().unwrap();
+    fs.fuse_input.set(input.into()).unwrap();
+    let first = fs.inline_peer_getattr.try_acquire().unwrap();
+    thread::scope(|scope| {
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let fs = &fs;
+        scope.spawn(move || {
+            let receiver = thread::current().id();
+            fs.submit_remote_getattr(move || {
+                started.send(thread::current().id() == receiver).unwrap();
+                let _ = wait.recv();
+            });
+        });
+        assert!(ready.recv_timeout(Duration::from_secs(5)).unwrap());
+        drop(first);
+        // The second request is still running when the first receiver returns.
+        writer.write_all(b"x").unwrap();
+        assert!(!getattr_runs_inline(fs));
+        release.send(()).unwrap();
+    });
+    assert_eq!(fs.inline_peer_getattr.available_permits(), 2);
+}
+
+#[test]
+fn remote_getattr_keeps_receiving_while_workers_are_busy() {
+    use std::os::unix::net::UnixStream;
+
+    for threads in [1, 2] {
+        let fs = getattr_mount(threads);
+        let (input, _writer) = UnixStream::pair().unwrap();
+        fs.fuse_input.set(input.into()).unwrap();
+        let _held = fs
+            .inline_peer_getattr
+            .try_acquire_many((threads - 1).into())
+            .unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        fs.dispatch.submit(move || {
+            let _ = wait.recv();
+        });
+        assert!(!getattr_runs_inline(&fs));
+        release.send(()).unwrap();
+        fs.dispatch.drain();
+        assert_eq!(getattr_runs_inline(&fs), threads > 1);
+    }
+}
+
+#[test]
+fn remote_getattr_runs_inline_when_keyed_jobs_fill_the_queue() {
+    for (threads, workers, capacity) in [(1, 1, 1), (4, 32, 256)] {
+        let fs = AfsFuse::with_mount_options(
+            Arc::new(EmptyBackend),
+            FuseExecOptions {
+                fuse_threads: threads,
+                fuse_workers: workers,
+                fuse_max_tasks: Some(capacity),
+                ..FuseExecOptions::default()
+            },
+        );
+        let _held = fs
+            .inline_peer_getattr
+            .try_acquire_many((threads - 1).into())
+            .unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        fs.dispatch.submit_keyed(1, move || {
+            let _ = wait.recv();
+        });
+        for _ in 1..capacity {
+            fs.dispatch.submit_keyed(1, || {});
+        }
+
+        thread::scope(|scope| {
+            let (done, completed) = std::sync::mpsc::channel();
+            let fs = &fs;
+            scope.spawn(move || {
+                let receiver = thread::current().id();
+                fs.submit_remote_getattr(move || {
+                    done.send(thread::current().id() == receiver).unwrap();
+                });
+            });
+            let result = completed.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+            assert_eq!(result, Ok(true), "fuse_threads={threads}");
+        });
+    }
+}
+
+#[test]
+fn remote_getattr_drops_the_reply_when_dispatch_is_closed() {
+    let fs = getattr_mount(1);
+    fs.dispatch.close_and_drain();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fs.submit_remote_getattr(move || tx.send(()).unwrap());
+    assert_eq!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+}
+
 const PRIVATE_ROOT: u64 = 10;
 const SHARED_ROOT: u64 = 20;
 const REMOTE: u64 = 30;

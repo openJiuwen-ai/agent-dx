@@ -66,6 +66,10 @@ impl FuseMountPolicy for OwnerFsFusePolicy {
         self.0.is_local_inode(inode)
     }
 
+    fn dispatch_getattr(&self, inode: BackendInode) -> bool {
+        inode.value != super::OWNERFS_ROOT_INODE && !self.inline_local(inode)
+    }
+
     fn with_cache_policy(&self, inode: BackendInode, reply: &mut dyn FnMut(Duration, bool)) {
         self.0.with_fuse_cache_policy(inode, reply);
     }
@@ -85,7 +89,11 @@ impl FuseMountPolicy for OwnerFsFusePolicy {
 /// OwnerFs consumes only the shared execution settings; DFS-only settings
 /// are neither validated nor applied.
 fn ownerfs_mount_plan(options: FuseMountOptions) -> Result<(FuseExecOptions, FuseMountFeatures)> {
-    Ok((options.exec.validate()?, FuseMountFeatures::default()))
+    let features = FuseMountFeatures {
+        poll_peer_getattr: true,
+        ..FuseMountFeatures::default()
+    };
+    Ok((options.exec.validate()?, features))
 }
 
 pub fn mount_ownerfs(ownerfs: Arc<OwnerFs>, path: &Path) -> Result<MountedFuse> {
@@ -144,6 +152,7 @@ mod tests {
         options.dfs.read_pipeline.max_rpcs = 0;
         let (exec, features) = ownerfs_mount_plan(options).unwrap();
         assert_eq!(exec.fuse_workers, options.exec.fuse_workers);
+        assert!(features.poll_peer_getattr);
         assert!(features.write_queue_bytes.is_none());
         assert!(features.read_pipeline.is_none());
         assert!(features.fd_bridge.is_none());
