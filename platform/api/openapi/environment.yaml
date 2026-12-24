@@ -262,7 +262,9 @@ paths:
         "200":
           description: >-
             Authenticated capability document without an envelope.
-            inline-access-v1 indicates API support. Node readiness is checked separately.
+            inline-access-v1 indicates API support for inline access configuration;
+            egress-policy-access-v1 indicates API support for policy-managed access
+            configuration. Node readiness is checked separately.
           content:
             application/json:
               schema:
@@ -281,6 +283,7 @@ paths:
                   - host-path-lookup-v1
                   - workspace-quota-termination-v1
                   - inline-access-v1
+                  - egress-policy-access-v1
         default: {$ref: "#/components/responses/Error"}
   /global-scheduler/resources:
     get:
@@ -696,6 +699,151 @@ paths:
                 allOf:
                   - $ref: "#/components/schemas/Envelope"
                   - $ref: "#/components/schemas/SuccessEnvelopeData"
+        "4XX":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/environment/v1/environments/{environmentId}/access:grant:
+    post:
+      tags: [Environments]
+      operationId: grantEnvironmentAccess
+      summary: Grant one published policy version to one Environment
+      description: |
+        A create-time `policyAccess` node makes the Environment
+        policy-access-managed; only managed Environments accept access
+        changes. The requestId in the body is the idempotency key of one
+        logical change: every retry reuses it, and a committed change replays
+        with HTTP 200 and the original receipt instead of repeating the
+        change. Responses are raw JSON receipts with Cache-Control: no-store,
+        never the base64 envelope. The change is durable before the response;
+        the runtime-side application is observed separately.
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GrantAccessRequest"
+      responses:
+        "201":
+          description: Fresh change accepted; the persisted receipt is returned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccessUpdateReceipt"
+        "200":
+          description: Idempotent replay of an earlier accepted request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccessUpdateReceipt"
+        "4XX":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/environment/v1/environments/{environmentId}/access:revoke:
+    post:
+      tags: [Environments]
+      operationId: revokeEnvironmentAccess
+      summary: Revoke one attached policy reference from one Environment
+      description: |
+        policyRef may pin the exact `id@version` or name only the policy id
+        (any attached version). Idempotent-replay, raw-JSON and durability
+        semantics match grantEnvironmentAccess.
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeAccessRequest"
+      responses:
+        "201":
+          description: Fresh change accepted; the persisted receipt is returned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccessUpdateReceipt"
+        "200":
+          description: Idempotent replay of an earlier accepted request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccessUpdateReceipt"
+        "4XX":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/environment/v1/environments/{environmentId}/access:
+    get:
+      tags: [Environments]
+      operationId: getEnvironmentAccess
+      summary: Read one policy-access-managed Environment's access state
+      description: |
+        Answers the expected configuration (revision, attached policy
+        references) and the last runtime observation in one view. Before any
+        runtime report the observation is absent: appliedRevision is 0, the
+        state is persisted and runtimeIdentity is null. Unmanaged, missing or
+        foreign-tenant environments answer 404. Responses are raw JSON with
+        Cache-Control: no-store, never the base64 envelope.
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentId"
+      responses:
+        "200":
+          description: The environment's access view at read time.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnvironmentAccessView"
+        "4XX":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/environment/v1/environments/{environmentId}/access/updates/{operationId}:
+    get:
+      tags: [Environments]
+      operationId: getAccessUpdate
+      summary: Read one access change receipt, optionally waiting for completion
+      description: |
+        Reads the receipt of one earlier grant or revoke (the operationId is
+        the requestId the caller chose). Terminal receipts answer immediately;
+        waitSeconds bounds a server-side wait, after which the non-terminal
+        observation answers with timedOut true. The environment-level
+        observation (appliedRevision, runtimeIdentity) is captured at answer
+        time, not persisted with the receipt. Missing receipts, foreign
+        tenants and unmanaged environments answer 404. Responses are raw JSON
+        with Cache-Control: no-store, never the base64 envelope.
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentId"
+        - name: operationId
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+          description: The receipt's operation id; identical to the change's requestId.
+        - name: waitSeconds
+          in: query
+          schema:
+            type: integer
+            format: int32
+            minimum: 0
+            maximum: 120
+            default: 30
+          description: |
+            Bounded server-side wait for a terminal receipt state. 0 reads
+            once without waiting; the API Server's whole RPC budget grows by
+            this amount.
+      responses:
+        "200":
+          description: The receipt observation at answer time.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccessUpdateObservation"
         "4XX":
           $ref: "#/components/responses/Error"
         default:
@@ -1314,6 +1462,17 @@ components:
             requires inline authorization permission. Snapshot creation and
             clones do not inherit source access; a new Environment must pass
             access explicitly.
+        policyAccess:
+          $ref: "#/components/schemas/CreatePolicyAccessNode"
+          description: >-
+            Egress access management opt-in using published policies. Presence
+            makes the Environment policy-access-managed; an empty policyRefs
+            list stays managed. Mutually exclusive with inline access. Every
+            referenced policy version must exist in the caller's tenant
+            namespace. Policy rules apply as selective HTTP egress rules over
+            the Environment's network ACL; unselected destinations keep their
+            network permissions. Absence keeps the Environment policy-unmanaged
+            unless the cluster default-managed switch applies.
         extra_config:
           type: object
           additionalProperties: true
@@ -1734,6 +1893,12 @@ components:
             revision: {type: integer, format: int64, minimum: 1}
             appliedRevision: {type: integer, format: int64, minimum: 1}
             state: {type: string, const: applied}
+        accessUpdate:
+          $ref: "#/components/schemas/AccessUpdateReceipt"
+          description: >-
+            Reported for policy-access-managed creates only. The receipt was
+            written by the admission path using the create's request ID as the
+            operation ID; the response only reports it.
     InstanceView:
       type: object
       required: [id, tenant_id, status, required_cpu, required_mem, image]
@@ -1953,6 +2118,210 @@ components:
           pattern: "^/[^?]*$"
           maxLength: 1024
           description: Optional exact request path without query string; omitted means unrestricted.
+    CreatePolicyAccessNode:
+      type: object
+      additionalProperties: false
+      required: [policyRefs]
+      properties:
+        policyRefs:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/AccessPolicyRequest"}
+      examples:
+        - policyRefs:
+            - policyRef: model-access@1
+              ttlSeconds: 3600
+    AccessPolicyRequest:
+      type: object
+      additionalProperties: false
+      required: [policyRef]
+      properties:
+        policyRef:
+          type: string
+          description: Compact `id@version` reference to a policy published under /api/access/v1/.
+        ttlSeconds:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 2592000
+          description: Bounded attachment lifetime; omitted attachments are permanent.
+      examples:
+        - policyRef: model-access@1
+        - policyRef: model-access@1
+          ttlSeconds: 3600
+    GrantAccessRequest:
+      type: object
+      additionalProperties: false
+      required: [requestId, creationRequestId, expectedRevision, policyRef]
+      properties:
+        requestId:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Idempotency key of one logical change; every retry reuses it.
+        creationRequestId:
+          type: string
+          minLength: 1
+          description: Request ID of the logical create that owns this Environment; a recreated same-name Environment does not accept stale calls.
+        expectedRevision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Current access revision; a mismatch answers 409 stale.
+        policyRef:
+          type: string
+          minLength: 1
+          description: Exact `id@version` of the tenant's own published policy.
+        ttlSeconds:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 2592000
+      examples:
+        - requestId: access-grant-01
+          creationRequestId: create-01
+          expectedRevision: 1
+          policyRef: model-access@1
+          ttlSeconds: 3600
+    RevokeAccessRequest:
+      type: object
+      additionalProperties: false
+      required: [requestId, creationRequestId, expectedRevision, policyRef]
+      properties:
+        requestId:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Idempotency key of one logical change; every retry reuses it.
+        creationRequestId:
+          type: string
+          minLength: 1
+          description: Request ID of the logical create that owns this Environment.
+        expectedRevision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Current access revision; a mismatch answers 409 stale.
+        policyRef:
+          type: string
+          minLength: 1
+          description: Exact `id@version`, or a bare policy id revoking any attached version.
+        reason:
+          type: string
+          maxLength: 256
+          description: Sanitized free-text cause kept with the receipt.
+      examples:
+        - requestId: access-revoke-01
+          creationRequestId: create-01
+          expectedRevision: 2
+          policyRef: model-access
+          reason: rotated
+    AccessUpdateReceipt:
+      type: object
+      required: [operationId, desiredRevision, state]
+      properties:
+        operationId:
+          type: string
+          description: The logical change's operation identity; identical to its requestId on grant/revoke.
+        desiredRevision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Revision the change produced; pass it as expectedRevision for the next change.
+        state:
+          type: string
+          enum: [persisted, applying, applied, failed, superseded]
+          description: Durable receipt state. The create-time receipt reports persisted; runtime application is a separate observation.
+      examples:
+        - operationId: access-grant-01
+          desiredRevision: 2
+          state: persisted
+    AccessPolicyRefView:
+      type: object
+      additionalProperties: false
+      required: [id, version, expiresAtUnixMs]
+      properties:
+        id: {type: string}
+        version:
+          type: integer
+          format: int64
+          minimum: 1
+        expiresAtUnixMs:
+          type: [integer, "null"]
+          format: int64
+          description: Attachment expiry; null for permanent attachments.
+    RuntimeIdentityView:
+      type: object
+      additionalProperties: false
+      required: [environmentId, runtimeId, ownershipGeneration]
+      properties:
+        environmentId: {type: string}
+        runtimeId: {type: string}
+        ownershipGeneration: {type: integer, format: int64, minimum: 1}
+    EnvironmentAccessView:
+      type: object
+      additionalProperties: false
+      required: [environmentId, creationRequestId, revision, policyRefs, appliedRevision, state, runtimeIdentity]
+      properties:
+        environmentId: {type: string}
+        creationRequestId:
+          type: string
+          description: Creation anchor of the environment lifetime this view describes.
+        revision:
+          type: integer
+          format: int64
+          description: Revision of the expected configuration written by grant and revoke.
+        policyRefs:
+          type: array
+          items:
+            $ref: "#/components/schemas/AccessPolicyRefView"
+        appliedRevision:
+          type: integer
+          format: int64
+          description: Revision of the last runtime report; 0 before the first report.
+        state:
+          type: string
+          enum: [persisted, applying, applied]
+          description: |
+            Derived view state: persisted before any runtime report, applying
+            while the observation trails the expected revision, applied once
+            they match.
+        runtimeIdentity:
+          oneOf:
+            - $ref: "#/components/schemas/RuntimeIdentityView"
+            - title: absent
+              type: "null"
+          description: Runtime that produced the observation; null before the first report.
+    AccessUpdateObservation:
+      type: object
+      additionalProperties: false
+      required: [operationId, desiredRevision, state, reason, appliedRevision, runtimeIdentity, timedOut]
+      properties:
+        operationId: {type: string}
+        desiredRevision:
+          type: integer
+          format: int64
+          minimum: 1
+        state:
+          type: string
+          enum: [persisted, applying, applied, failed, superseded]
+          description: Receipt state at answer time.
+        reason:
+          type: [string, "null"]
+          description: Sanitized failure cause; only set in the failed state.
+        appliedRevision:
+          type: integer
+          format: int64
+          description: Environment-level observation at answer time; 0 before the first runtime report.
+        runtimeIdentity:
+          oneOf:
+            - $ref: "#/components/schemas/RuntimeIdentityView"
+            - title: absent
+              type: "null"
+          description: Runtime of the environment-level observation; null before the first report.
+        timedOut:
+          type: boolean
+          description: True when the bounded wait expired without a terminal state.
     PauseRequest:
       type: object
       additionalProperties: false

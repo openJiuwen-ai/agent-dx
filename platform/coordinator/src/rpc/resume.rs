@@ -779,6 +779,20 @@ impl CoordinatorRpc {
             let mut client =
                 pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel));
             let transferred = stored.recovery.as_ref().is_some_and(|r| r.pending);
+            // Access travels with every start-class directive: assembled at
+            // directive time so the node always receives the freshest
+            // configuration, whether the environment resumes, restarts, or
+            // recovers from a transfer.
+            let start_access = {
+                let session_store = self.0.state.lock().await.session.clone();
+                Box::pin(super::access_control::assemble_start_access(
+                    &session_store,
+                    &stored.spec.id,
+                    &stored.spec.tenant_id,
+                    stored.access.as_ref(),
+                ))
+                .await?
+            };
             let result = if transferred {
                 client
                     .recover_environment(pb::RecoverEnvironmentRequest {
@@ -786,6 +800,7 @@ impl CoordinatorRpc {
                         record: Some(record.try_into().map_err(status)?),
                         node_session_id: session.clone(),
                         coordinator_epoch,
+                        access_config: start_access,
                     })
                     .await
             } else {
@@ -797,6 +812,7 @@ impl CoordinatorRpc {
                         node_session_id: session.clone(),
                         expected_revision: None,
                         coordinator_epoch,
+                        access_config: start_access,
                     })
                     .await
             };

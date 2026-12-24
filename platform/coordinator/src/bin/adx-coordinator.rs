@@ -30,11 +30,23 @@ struct Bootstrap {
     #[serde(flatten)]
     credential: Credential,
 }
+/// Access-control deployment configuration.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct AccessControlConfig {
+    /// Cluster-level egress switch: when true, every create without an
+    /// explicit access request defaults to policy access, so the runtime
+    /// denies all egress until the admin grants policies.
+    #[serde(default)]
+    egress_default_managed: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
     memory: memory_service::MemorySettings,
+    #[serde(default)]
+    access_control: AccessControlConfig,
     #[serde(default)]
     storage_domains: std::collections::BTreeMap<String, adx_core::volumes::StorageDomain>,
     #[serde(default)]
@@ -487,6 +499,11 @@ async fn run_primary(
     let rpc = rpc
         .with_volume_domains(config.storage_domains.clone())?
         .with_reclaimers(reclaimers);
+    rpc.set_egress_default_managed(config.access_control.egress_default_managed);
+    // Access management needs the finished Coordinator state handle, so the
+    // control RPC is built after all builder methods have run.
+    let access_control =
+        adx_coordinator::rpc::AccessControlRpc::new(session.clone(), peers, rpc.clone());
     let metrics_listener = match config.metrics_listen {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
@@ -812,6 +829,9 @@ async fn run_primary(
                 auth.clone(),
             ))
             .add_service(pb::auth_service_server::AuthServiceServer::new(auth))
+            .add_service(
+                pb::access_control_service_server::AccessControlServiceServer::new(access_control),
+            )
             .add_service(
                 pb::route_service_server::RouteServiceServer::new(routes.clone())
                     .max_encoding_message_size(64 * 1024 * 1024),

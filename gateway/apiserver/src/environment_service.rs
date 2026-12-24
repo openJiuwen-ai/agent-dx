@@ -289,11 +289,8 @@ impl EnvironmentService {
         caller: &pb::CallerContext,
         request_id: &str,
     ) -> Result<pb::EnvironmentSpec, Status> {
-        if request_id.is_empty() || request_id.len() > 256 {
-            return Err(Status::invalid_argument(
-                "request ID must contain 1 to 256 bytes",
-            ));
-        }
+        adx_core::access_control::validate_access_request_id(request_id)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         if input
             .get("name")
             .is_none_or(|name| name.as_str().is_some_and(str::is_empty))
@@ -506,11 +503,8 @@ impl EnvironmentService {
         deadline: Option<Deadline>,
         attempt: &mut Attempt<'_>,
     ) -> Result<Value, Status> {
-        if request_id.is_empty() || request_id.len() > 256 {
-            return Err(Status::invalid_argument(
-                "request ID must contain 1 to 256 bytes",
-            ));
-        }
+        adx_core::access_control::validate_access_request_id(request_id)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let create_key = (caller.tenant_id.clone(), request_id.to_string());
         let (operation, retry_pending) = {
             let mut creates = self.creates.lock().await;
@@ -874,6 +868,13 @@ fn existing_running_response(
             "revision": 1,
             "appliedRevision": 1,
             "state": "applied",
+        });
+    }
+    if confirmed_spec.policy_access.is_some() {
+        response["accessUpdate"] = json!({
+            "operationId": record.creation_request_id,
+            "desiredRevision": 1,
+            "state": "persisted",
         });
     }
     if input.pointer("/tunnel/enabled").and_then(Value::as_bool) == Some(true) {
@@ -1264,6 +1265,33 @@ mod tests {
         let error =
             existing_running_response(&json!({"access": {}}), &unmanaged_record).unwrap_err();
         assert_eq!(error.code(), Code::FailedPrecondition);
+    }
+
+    #[test]
+    fn managed_policy_create_reports_the_persisted_access_update() {
+        let record = pb::EnvironmentRecord {
+            spec: Some(pb::EnvironmentSpec {
+                id: "tenant-worker".into(),
+                tenant_id: "tenant".into(),
+                policy_access: Some(pb::EnvironmentAccessRequest {
+                    policy_refs: vec![],
+                }),
+                ..Default::default()
+            }),
+            creation_request_id: "create-policy".into(),
+            state: pb::EnvironmentState::Running as i32,
+            ..Default::default()
+        };
+        let response = existing_running_response(&json!({}), &record).unwrap();
+        assert_eq!(
+            response["accessUpdate"],
+            json!({
+                "operationId": "create-policy",
+                "desiredRevision": 1,
+                "state": "persisted",
+            })
+        );
+        assert!(response.get("access").is_none());
     }
 
     #[test]

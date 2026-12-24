@@ -65,6 +65,42 @@ struct Create {
     tunnel: Tunnel,
     /// Optional HTTP constraints over an existing network policy.
     access: Option<adx_core::inline_access::EnvironmentAccessConfig>,
+    /// Policy-based access attachment. Mutually exclusive with inline access.
+    #[serde(rename = "policyAccess")]
+    policy_access: Option<AccessNodeInput>,
+}
+
+/// Create-time policy access node. Items use the compact `id@version` policy
+/// reference shared with grant requests.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AccessNodeInput {
+    #[serde(default)]
+    policy_refs: Vec<AccessPolicyInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AccessPolicyInput {
+    policy_ref: String,
+    ttl_seconds: Option<u64>,
+}
+
+/// Parse the compact `id@version` policy reference. The exact version must be
+/// published in the tenant's own artifacts; the Coordinator re-checks.
+pub(crate) fn parse_policy_ref(input: &str) -> Result<(String, u64), Status> {
+    let (id, version) = input
+        .split_once('@')
+        .ok_or_else(|| invalid("policyRef must be id@version"))?;
+    if id.is_empty() {
+        return Err(invalid("policyRef id required"));
+    }
+    let version = version
+        .parse::<u64>()
+        .ok()
+        .filter(|version| *version != 0)
+        .ok_or_else(|| invalid("policyRef version must be a positive number"))?;
+    Ok((id.to_string(), version))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -828,6 +864,12 @@ pub fn create_spec_with_oversubscription(
     {
         return Err(invalid("access must be an object when present"));
     }
+    if body
+        .as_object()
+        .is_some_and(|object| object.get("policyAccess").is_some_and(Value::is_null))
+    {
+        return Err(invalid("policyAccess must be an object when present"));
+    }
     let mut r: Create =
         serde_json::from_value(body).map_err(|_| invalid("invalid create request"))?;
     if caller.tenant_id.is_empty() {
@@ -837,6 +879,9 @@ pub fn create_spec_with_oversubscription(
         return Err(Status::permission_denied(
             "administrator permission required to configure inline access rules",
         ));
+    }
+    if r.access.is_some() && r.policy_access.is_some() {
+        return Err(invalid("access and policyAccess cannot be combined"));
     }
     let rootfs_value = std::mem::take(&mut r.rootfs);
     let mut root = rootfs(rootfs_value, &r.image)?;
@@ -1251,6 +1296,23 @@ pub fn create_spec_with_oversubscription(
             Ok(config.into())
         })
         .transpose()?;
+    // Policy-based access: shape-check the node's items here; admission and
+    // the durable write stay with the Coordinator.
+    let policy_access = r
+        .policy_access
+        .map(|node| -> Result<pb::EnvironmentAccessRequest, Status> {
+            let mut refs = Vec::with_capacity(node.policy_refs.len());
+            for reference in node.policy_refs {
+                let (id, version) = parse_policy_ref(&reference.policy_ref)?;
+                refs.push(pb::AccessPolicyRequest {
+                    id,
+                    version,
+                    ttl_seconds: reference.ttl_seconds,
+                });
+            }
+            Ok(pb::EnvironmentAccessRequest { policy_refs: refs })
+        })
+        .transpose()?;
     Ok(pb::EnvironmentSpec {
         snapshot_oversubscription: oversubscription
             .filter(|_| snapshot.is_some())
@@ -1261,6 +1323,7 @@ pub fn create_spec_with_oversubscription(
         compatibility: None,
         runtime_profile,
         access,
+        policy_access,
         id: format!("{}-{}", r.namespace, r.name),
         tenant_id: caller.tenant_id.clone(),
         image: root.imageurl.trim().into(),
