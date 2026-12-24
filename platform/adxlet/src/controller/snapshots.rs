@@ -1,3 +1,4 @@
+use super::capture_inputs::CaptureInputs;
 use super::*;
 use crate::checkpoint::{SnapshotRequest, SnapshotResult};
 use adx_core::{
@@ -29,7 +30,7 @@ pub(super) struct SnapshotPublication {
     pub(super) request: SnapshotRequest,
     snapshot: Snapshot,
     staged: PathBuf,
-    retains_capture: bool,
+    inputs: CaptureInputs,
     stage: PublicationStage,
 }
 
@@ -235,15 +236,14 @@ impl Controller {
             self.capture_preparation = None;
             return Err(error);
         }
-        let retains_capture = self
-            .services
-            .runtime
-            .retains_capture_files(&self.record.spec.runtime_class);
+        let inputs = self
+            .capture_inputs(services.store.as_ref(), &staged)
+            .await?;
         self.snapshot_publication = Some(SnapshotPublication {
             request,
             snapshot,
             staged,
-            retains_capture,
+            inputs,
             stage: PublicationStage::Captured,
         });
         self.finish_snapshot_publication(deadline).await
@@ -278,7 +278,7 @@ impl Controller {
                 PublicationStage::Captured => {
                     // Firecracker may still use this capture as its incremental
                     // base. Preserve the existing background-restore input too.
-                    if pending.retains_capture {
+                    if matches!(pending.inputs, CaptureInputs::Keep) {
                         let captured = services.store.retain_staged(&pending.staged).await?;
                         let access = services.store.prepare_restore(&captured).await?;
                         self.hold_artifact(captured, access);
@@ -307,6 +307,7 @@ impl Controller {
                         .await
                         .map_err(|error| step_error("prepare-artifact-hold", error))?;
                     self.hold_artifact(pending.snapshot.artifact.clone(), access);
+                    self.rotate_inputs(&pending.inputs);
                     self.record.revision =
                         self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
                     pending.stage = PublicationStage::HoldRecorded;
@@ -333,7 +334,7 @@ impl Controller {
                 }
                 PublicationStage::CatalogPublished => {
                     services.store.committed(&pending.snapshot.artifact).await?;
-                    if !pending.retains_capture {
+                    if matches!(pending.inputs, CaptureInputs::Release) {
                         self.record.execution_artifacts.retain(|artifact| {
                             artifact != &pending.snapshot.artifact
                                 && artifact.location != pending.staged.to_string_lossy()

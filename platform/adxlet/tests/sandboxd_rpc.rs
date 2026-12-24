@@ -52,6 +52,7 @@ struct Server {
     start_timeout: Option<String>,
     list_unavailable: Arc<std::sync::atomic::AtomicBool>,
     wait_pending: bool,
+    retry_reserved: Arc<Mutex<Option<String>>>,
 }
 impl Default for Server {
     fn default() -> Self {
@@ -85,6 +86,7 @@ impl Default for Server {
             start_timeout: None,
             list_unavailable: Arc::default(),
             wait_pending: false,
+            retry_reserved: Arc::default(),
         }
     }
 }
@@ -236,13 +238,24 @@ impl sandbox_service_server::SandboxService for Server {
         &self,
         request: Request<CheckpointRequest>,
     ) -> Result<Response<CheckpointResponse>, Status> {
+        assert_eq!(
+            request.metadata().get("x-checkpoint-retention").unwrap(),
+            "execution-v1"
+        );
         let r = request.into_inner();
         assert_eq!(r.id, "generated-backend-id");
         self.requests
             .lock()
             .unwrap()
             .push(format!("checkpoint:leave_running={}", r.leave_running));
-        assert_eq!(r.timeout_seconds, 60);
+        if let Some(path) = self.retry_reserved.lock().unwrap().take() {
+            assert!(!r.leave_running);
+            assert_eq!(path, r.checkpoint_dir);
+            return Err(Status::failed_precondition(
+                "CHECKPOINT_RETRY_RESERVED: interrupted publish",
+            ));
+        }
+        assert!(r.timeout_seconds > 0 && r.timeout_seconds <= 60);
         assert_eq!(r.snapshot_type, "Full");
         std::fs::write(
             std::path::Path::new(&r.checkpoint_dir).join("memory"),
@@ -3398,4 +3411,31 @@ async fn historical_execd_survives_restore_recapture_and_restart() {
         );
         assert_eq!(request.mounts[1].target, "/__adx_init");
     }
+}
+
+#[tokio::test]
+async fn stopped_checkpoint_retry_uses_the_same_reservation() {
+    let server = Server::default();
+    let (adapter, _harness) = connect(server.clone()).await;
+    adapter
+        .start((&spec()).into(), "i-1", 1, &[])
+        .await
+        .unwrap();
+    let checkpoint = tempfile::tempdir().unwrap();
+    *server.retry_reserved.lock().unwrap() = Some(checkpoint.path().to_str().unwrap().to_string());
+    adapter
+        .checkpoint("i-1", checkpoint.path(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(checkpoint.path().join("memory").is_file());
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.as_str() == "checkpoint:leave_running=false")
+            .count(),
+        2
+    );
 }

@@ -1,5 +1,5 @@
 //! Runtime-originated recovery points; serialized with all lifecycle work.
-use super::{Controller, EgressTeardown};
+use super::{capture_inputs::CaptureInputs, Controller, EgressTeardown};
 use crate::Durability;
 use adx_core::{runtime::RuntimePhase, Error, Event, RestorePoint, Result};
 use std::{
@@ -290,11 +290,11 @@ impl Controller {
             services.store.discard_staged(&staged).await?;
             return Err(error);
         }
-        let retained = self
-            .services
-            .runtime
-            .retains_capture_files(&self.record.spec.runtime_class);
-        if retained {
+        let inputs = self
+            .capture_inputs(services.store.as_ref(), &staged)
+            .await?;
+        let retained = !matches!(inputs, CaptureInputs::Release);
+        if matches!(inputs, CaptureInputs::Keep) {
             let original = services.store.retain_staged(&staged).await?;
             self.hold_artifact(
                 original.clone(),
@@ -328,18 +328,14 @@ impl Controller {
                 return Err(error);
             }
         };
-        // Firecracker keeps a running capture's memory as its next incremental
-        // base. Pin the original local path before authoritative commit admits
-        // it to the cache. runsc does not retain its capture inputs.
-        if self
-            .services
-            .runtime
-            .retains_capture_files(&self.record.spec.runtime_class)
-        {
+        // Shared captures already have a published UUID reservation. Rotate
+        // in the same revision as promotion of the sealed execution input.
+        if retained {
             self.hold_artifact(
                 artifact.clone(),
                 services.store.prepare_restore(&artifact).await?,
             );
+            self.rotate_inputs(&inputs);
         }
         self.record
             .execution_artifacts

@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 mod authority;
+mod capture_inputs;
 mod events;
 use events::RuntimeFence;
 
