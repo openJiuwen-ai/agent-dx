@@ -878,6 +878,7 @@ async fn delete_timeout_releases_capacity_before_runtime_cleanup() {
             record: Some(record),
             references: None,
             recover: false,
+            absent_from_startup_inventory: false,
         };
         if first_commit_fails {
             let published = hooks.published.lock().unwrap().clone().unwrap();

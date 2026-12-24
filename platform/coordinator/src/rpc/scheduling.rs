@@ -202,6 +202,9 @@ impl Reservation {
                         source.inspected = false;
                     }
                 }
+                if self.previous.is_none() && create_recovery::ordinary_create(&record.spec) {
+                    state.track_central_assignment(&record.assignment);
+                }
                 state.remember_environment(record);
                 Ok(())
             }

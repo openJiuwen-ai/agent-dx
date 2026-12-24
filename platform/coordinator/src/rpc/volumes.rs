@@ -97,7 +97,8 @@ impl VolumePreparationEvidence {
             || state.specs.get(&self.id) != self.spec.as_ref()
             || !same_environment
             || (self.environment.is_none()
-                && (state.scheduling_deadlines.get(&self.id).copied() != self.scheduling_deadline
+                && (state.scheduling_deadlines.get(&self.id).copied().flatten()
+                    != self.scheduling_deadline
                     || !same_request))
         {
             return Err(Error::Conflict);
@@ -146,7 +147,7 @@ impl CoordinatorRpc {
                 // Queue-only expiry can run without publication: retain its
                 // per-ID deadline/request identity rather than the unrelated
                 // global scheduler generation.
-                scheduling_deadline: state.scheduling_deadlines.get(&spec.id).copied(),
+                scheduling_deadline: state.scheduling_deadlines.get(&spec.id).copied().flatten(),
                 requests: state.lifecycle.requests.get(&spec.id),
                 environment,
                 spec: state.specs.get(&spec.id).cloned(),

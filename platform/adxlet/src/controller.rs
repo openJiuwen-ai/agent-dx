@@ -1097,7 +1097,7 @@ impl Controller {
                 let result = if self.retired || self.authority_fenced {
                     Err(Error::Conflict)
                 } else {
-                    self.tick().await
+                    self.tick(false).await
                 };
                 self.trace_observation_error("tick", &result);
                 let _ = ack.send(result);
@@ -1703,7 +1703,7 @@ impl Controller {
             return self.sync().await;
         }
         if self.record.state == EnvironmentState::Failed && !self.record.restart_pending {
-            self.cleanup_failed().await?;
+            self.cleanup_failed(false).await?;
             return self.replay_or_sync().await;
         }
         let observation = if self.record.state == EnvironmentState::Running {
@@ -2363,13 +2363,14 @@ impl Controller {
     }
 
     async fn cleanup(&mut self, egress: EgressTeardown) -> Result<()> {
-        self.cleanup_runtime(egress, false).await
+        self.cleanup_runtime(egress, false, false).await
     }
 
     async fn cleanup_runtime(
         &mut self,
         egress: EgressTeardown,
         terminal_failure: bool,
+        absent_from_startup_inventory: bool,
     ) -> Result<()> {
         let can_release = terminal_failure
             && terminal_can_release_before_stop(&self.record)
@@ -2410,7 +2411,13 @@ impl Controller {
                 control.retire(&self.record);
             }
             traffic_retired = egress_retired;
-            self.services.runtime.remove(&self.record.runtime.id).await
+            let runtime = &self.services.runtime;
+            let id = &self.record.runtime.id;
+            if can_release && absent_from_startup_inventory {
+                runtime.remove_after_inventory_absence(id).await
+            } else {
+                runtime.remove(id).await
+            }
         })
         .await
         .map_err(|_| Error::Unavailable("environment cleanup timed out".into()))
@@ -2506,7 +2513,10 @@ impl Controller {
         if self.record.state != EnvironmentState::Deleting {
             self.transition(Event::Delete)?;
         }
-        if let Err(error) = self.cleanup_runtime(EgressTeardown::Terminal, true).await {
+        if let Err(error) = self
+            .cleanup_runtime(EgressTeardown::Terminal, true, false)
+            .await
+        {
             if let Some(failure) = termination {
                 self.record.failure = Some(failure);
             }

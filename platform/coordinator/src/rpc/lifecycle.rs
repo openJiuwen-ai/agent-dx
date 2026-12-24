@@ -208,12 +208,20 @@ impl<T> Catalog<T> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ReservationKind {
+    Local,
+    Central { failed: bool, node_session: String },
+}
+
+pub(super) type ReservationDeadline = (adx_core::Assignment, tokio::time::Instant, ReservationKind);
+
 /// Payloads detached by one committed deletion. Existing bounded drainers
 /// retain these until State unlock; there is no separate destruction queue.
 pub(super) struct RetiredDelete {
     pub(super) _environment: Option<Arc<StoredEnvironment>>,
     pub(super) _spec: Option<EnvironmentSpec>,
-    pub(super) _deadline: Option<Arc<(adx_core::Assignment, tokio::time::Instant)>>,
+    pub(super) _deadline: Option<Arc<ReservationDeadline>>,
     pub(super) _requests: Option<Arc<BTreeSet<String>>>,
 }
 
@@ -231,7 +239,7 @@ pub(super) struct Lifecycle {
     recovery_view: RwLock<RecoveryView>,
     pub(super) environments: EnvironmentCatalog,
     pub(super) requests: Catalog<BTreeSet<String>>,
-    pub(super) deadlines: Catalog<(adx_core::Assignment, tokio::time::Instant)>,
+    pub(super) deadlines: Catalog<ReservationDeadline>,
     // Even versions admit independent writes. All global repairs mark an
     // odd version before touching the catalog or its matching allocations.
     version: RwLock<u64>,
@@ -249,6 +257,155 @@ pub(super) struct Preflight {
 }
 
 impl Lifecycle {
+    pub(super) fn track_central_deadline(
+        &self,
+        assignment: &adx_core::Assignment,
+        node_session: &str,
+    ) {
+        let id = &assignment.environment_id;
+        let mut shard = write(self.deadlines.shard(id));
+        // Reinstalling an assignment cannot reset its dispatch or failure.
+        if shard
+            .get(id)
+            .is_none_or(|entry| entry.0.generation < assignment.generation)
+        {
+            shard.insert(
+                id.clone(),
+                Arc::new((
+                    assignment.clone(),
+                    tokio::time::Instant::now(),
+                    ReservationKind::Central {
+                        failed: false,
+                        node_session: node_session.into(),
+                    },
+                )),
+            );
+        }
+    }
+
+    pub(super) fn validate_pending_dispatch(
+        &self,
+        assignment: &adx_core::Assignment,
+        session: &str,
+        validate: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
+        self.environments
+            .inspect(&assignment.environment_id, |owner| {
+                if !owner.is_some_and(|owner| {
+                    owner.assignment == *assignment
+                        && owner.result.is_none()
+                        && !owner.invalidated
+                        && owner.recovery.is_none()
+                }) {
+                    return Ok(false);
+                }
+                validate()?;
+                if !self.central_session_matches(assignment, Some(session)) {
+                    return Err(Error::Unavailable(
+                        "central create requires reconciliation after node session change".into(),
+                    ));
+                }
+                Ok(true)
+            })
+    }
+
+    pub(super) fn mark_central_create_failed(
+        &self,
+        assignment: &adx_core::Assignment,
+        not_before: Option<tokio::time::Instant>,
+    ) {
+        let id = &assignment.environment_id;
+        let mut shard = write(self.deadlines.shard(id));
+        if let Some(entry) = shard.get_mut(id).filter(|entry| entry.0 == *assignment) {
+            let entry = Arc::make_mut(entry);
+            if let ReservationKind::Central { failed, .. } = &mut entry.2 {
+                *failed = true;
+                if let Some(not_before) = not_before {
+                    entry.1 = entry.1.max(not_before);
+                }
+            }
+        }
+    }
+
+    pub(super) fn central_session_matches(
+        &self,
+        assignment: &adx_core::Assignment,
+        session: Option<&str>,
+    ) -> bool {
+        self.deadlines.inspect(&assignment.environment_id, |entry| {
+            !entry.is_some_and(|entry| {
+                entry.0 == *assignment
+                    && matches!(&entry.2, ReservationKind::Central { node_session, .. }
+                        if Some(node_session.as_str()) != session)
+            })
+        })
+    }
+
+    pub(super) fn tracks_central_assignment(&self, assignment: &adx_core::Assignment) -> bool {
+        self.deadlines.inspect(&assignment.environment_id, |entry| {
+            entry.is_some_and(|entry| {
+                entry.0 == *assignment && matches!(entry.2, ReservationKind::Central { .. })
+            })
+        })
+    }
+
+    pub(super) fn clear_central_deadline(&self, assignment: &adx_core::Assignment) {
+        let id = &assignment.environment_id;
+        let mut deadlines = write(self.deadlines.shard(id));
+        if deadlines.get(id).is_some_and(|entry| {
+            entry.0 == *assignment && matches!(entry.2, ReservationKind::Central { .. })
+        }) {
+            deadlines.remove(id);
+        }
+    }
+
+    pub(super) fn defer_central_check(&self, id: &str, checked: &Arc<ReservationDeadline>) {
+        if let Some(entry) = write(self.deadlines.shard(id)).get_mut(id) {
+            if Arc::ptr_eq(entry, checked) {
+                Arc::make_mut(entry).1 =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            }
+        }
+    }
+
+    pub(super) fn expired_local_reservations(
+        &self,
+        now: tokio::time::Instant,
+    ) -> impl Iterator<Item = (String, Arc<ReservationDeadline>)> {
+        let mut local = BTreeMap::new();
+        for shard in &self.deadlines.shards {
+            local.extend(
+                read(shard)
+                    .iter()
+                    .filter(|(_, entry)| entry.1 <= now && entry.2 == ReservationKind::Local)
+                    .map(|(id, entry)| (id.clone(), Arc::clone(entry))),
+            );
+        }
+        local.into_iter()
+    }
+
+    pub(super) fn expired_central_reservations(
+        &self,
+        now: tokio::time::Instant,
+    ) -> impl Iterator<Item = (String, Arc<ReservationDeadline>)> {
+        let mut central = BTreeMap::new();
+        for shard in &self.deadlines.shards {
+            for (id, entry) in read(shard).iter().filter(|(_, entry)| {
+                entry.1 <= now && matches!(entry.2, ReservationKind::Central { failed: true, .. })
+            }) {
+                if central.last_key_value().is_none_or(|((time, last), _)| {
+                    central.len() < 4 || (entry.1, id) < (*time, last)
+                }) {
+                    if central.len() == 4 {
+                        central.pop_last();
+                    }
+                    central.insert((entry.1, id.clone()), Arc::clone(entry));
+                }
+            }
+        }
+        central.into_iter().map(|((_, id), entry)| (id, entry))
+    }
+
     pub(super) fn recovery_view(&self) -> Result<RecoveryView> {
         self.recovery_view
             .read()
@@ -325,6 +482,22 @@ impl Lifecycle {
         operation(*version)
     }
 
+    pub(super) fn try_validate_live_dispatch(
+        &self,
+        assignment: &adx_core::Assignment,
+        session: &str,
+        version: u64,
+        timeout: Duration,
+    ) -> Option<Result<bool>> {
+        self.while_authorized(&assignment.node_id, session, timeout, |current| {
+            if current == version {
+                Some(self.validate_pending_dispatch(assignment, session, || Ok(())))
+            } else {
+                Some(Ok(false))
+            }
+        })
+    }
+
     pub(super) fn prepare(
         &self,
         record: &EnvironmentRecord,
@@ -351,6 +524,9 @@ impl Lifecycle {
                     return None;
                 }
                 let initial = stored.result.is_none();
+                if initial && !self.central_session_matches(&record.assignment, Some(session)) {
+                    return None;
+                }
                 Some(Preflight {
                     creation: stored.creation.clone(),
                     request_ids: self

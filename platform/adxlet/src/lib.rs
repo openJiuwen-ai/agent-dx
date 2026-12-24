@@ -390,6 +390,14 @@ pub trait RuntimeDriver: Send + Sync {
     /// A transport-lost create may materialize later; such backends must collect
     /// late resources on repeated authoritative reconciliation before reuse.
     async fn remove(&self, runtime_id: &str) -> Result<()>;
+
+    /// Remove an ordinary terminal execution omitted by the current complete
+    /// startup inventory. Drivers may reuse that observation after serializing
+    /// against Start, while still performing backend-specific host cleanup.
+    /// Cleanup failures are returned as in `remove`.
+    async fn remove_after_inventory_absence(&self, runtime_id: &str) -> Result<()> {
+        self.remove(runtime_id).await
+    }
 }
 
 pub struct RestoreSource<'a> {

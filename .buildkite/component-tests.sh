@@ -37,6 +37,27 @@ if [[ $component == platform ]]; then
   cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --test on_demand \
     -- --ignored --exact planned_migration_running_bind_to_new_version
   bash build/release/tests/execd_history.sh
+  echo '--- :test_tube: Redis central Create recovery'
+  cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --lib -- --ignored --test-threads=1 \
+    failed_create_before_queue_submission_forgets_request_id \
+    terminal_queued_create_does_not_return_after_scheduler_recovery \
+    abandoned_assignment_is_withdrawn_after_recovery \
+    central_expiry_rotates_past_creates_holding_their_guards \
+    retry_cannot_remove_a_success_being_published \
+    recovered_publication_accepts_current_node_session \
+    failed_central_reservation_can_be_withdrawn_after_worker_replacement \
+    expiry_adopts_durable_result_without_contacting_worker \
+    expired_create_withdraws_before_a_late_commit \
+    prepared_dispatch_retains_session_channel_and_fences_unready_owners
+  (
+    tls_root=$(mktemp -d)
+    export ADX_TEST_TLS_DIR="$tls_root/tls"
+    trap 'rm -rf -- "$tls_root"' EXIT
+    python3 build/ci/rpc_certificates.py "$ADX_TEST_TLS_DIR"
+    cargo test --locked -j "${JOBS:-4}" --package=adx-coordinator --test rpc -- --ignored --test-threads=1 \
+      network::create_retries_ready_delivery_and_lost_response_within_original_deadline \
+      lifecycle_rpc_persists_before_execution_and_retries_only_the_result
+  )
   echo '--- :test_tube: Redis snapshot retirement and inventory recovery'
   cargo test --locked --package=adx-coordinator --lib --test snapshots -j "${JOBS:-4}" \
     -- --ignored --test-threads=1 snapshot_retirement collection_removes_only_finished_agent_families

@@ -352,7 +352,8 @@ struct State {
     live: BTreeMap<String, LiveNode>,
     recovering: BTreeMap<String, RecoveryWatch>,
     retired_sessions: BTreeSet<(String, String)>,
-    scheduling_deadlines: BTreeMap<String, tokio::time::Instant>,
+    // None marks a terminated Create whose queue entry recovery must drop.
+    scheduling_deadlines: BTreeMap<String, Option<tokio::time::Instant>>,
     // Local ownership CAS batches run outside the state lock. Cancellation must
     // wait until their result has been synchronized or authoritatively fenced.
     claims_in_flight: BTreeMap<String, BTreeMap<String, usize>>,
@@ -532,7 +533,11 @@ impl State {
         } else {
             self.failed_environments.remove(&id);
         }
+        let published = stored.result.as_ref().map(|_| stored.assignment.clone());
         self.lifecycle.environments.insert(id, stored);
+        if let Some(assignment) = published {
+            self.lifecycle.clear_central_deadline(&assignment);
+        }
     }
     fn in_process_maintenance(&self, id: &str) -> bool {
         self.nodes
@@ -1460,32 +1465,24 @@ impl CoordinatorRpc {
     }
 
     async fn expire_local_reservations(&self) -> Result<()> {
-        let expired: Vec<_> = self
+        for (id, entry) in self
             .0
-            .state
-            .lock()
-            .await
             .lifecycle
-            .deadlines
-            .snapshot()
-            .into_iter()
-            .filter(|(_, entry)| entry.1 <= tokio::time::Instant::now())
-            .map(|(id, entry)| (id, entry.0.clone()))
-            .collect();
-        for (id, assignment) in expired {
+            .expired_local_reservations(tokio::time::Instant::now())
+        {
+            let assignment = &entry.0;
             let _publication = self.create_guard(format!("publication:{id}")).await;
             let state = self.0.state.lock().await;
             state.healthy()?;
-            if state
-                .lifecycle
-                .deadlines
-                .get(&id)
-                .is_none_or(|entry| entry.0 != assignment || entry.1 > tokio::time::Instant::now())
-            {
+            if state.lifecycle.deadlines.get(&id).is_none_or(|entry| {
+                entry.2 != lifecycle::ReservationKind::Local
+                    || entry.0 != *assignment
+                    || entry.1 > tokio::time::Instant::now()
+            }) {
                 continue;
             }
             let spec = match state.lifecycle.environments.get(&id) {
-                Some(record) if record.assignment == assignment && record.result.is_none() => {
+                Some(record) if record.assignment == *assignment && record.result.is_none() => {
                     Some(record.spec.clone())
                 }
                 None => state.specs.get(&id).cloned(),
@@ -1503,7 +1500,7 @@ impl CoordinatorRpc {
             // cannot erase a result or a replacement assignment.
             let session = state.session.clone();
             drop(state);
-            if let Err(error) = session.abandon_initial(&assignment).await {
+            if let Err(error) = session.abandon_initial(assignment).await {
                 self.0.state.lock().await.set_recovery(true);
                 return Err(error);
             }
@@ -1512,6 +1509,19 @@ impl CoordinatorRpc {
             }
         }
         Ok(())
+    }
+
+    /// Sweep the bounded central batch separately from heartbeat maintenance.
+    /// Failed reservations are resolved against durable publication.
+    pub async fn expire_central_reservations(&self) {
+        let candidates = self
+            .0
+            .lifecycle
+            .expired_central_reservations(tokio::time::Instant::now());
+        futures_util::future::join_all(candidates.map(|(_, entry)| async move {
+            self.expire_central_reservation(&entry).await;
+        }))
+        .await;
     }
 
     /// Probe the registering service before changing the predecessor's ownership.
@@ -1741,7 +1751,15 @@ impl CoordinatorRpc {
         };
         if outcome.is_err() {
             if let Some(spec) = &prepared_spec {
-                self.discard_unconfirmed(spec).await;
+                if create_recovery::ordinary_create(spec) {
+                    let failed = self.0.state.lock().await.fail_ordinary_create(spec);
+                    self.0.changed.notify_waiters();
+                    if let Some(failed) = failed {
+                        self.withdraw_failed_central_reservation(&failed).await;
+                    }
+                } else {
+                    self.discard_unconfirmed(spec).await;
+                }
             }
         }
         outcome
@@ -1903,7 +1921,7 @@ impl CoordinatorRpc {
         }
         *prepared_spec = Some(spec.clone());
         let (inspection, mut schedule_deadline, prepared_dispatch) =
-            if missing && spec.snapshot_id.is_none() && !crate::storage::has_volumes(&spec) {
+            if missing && create_recovery::ordinary_create(&spec) {
                 let (deadline, plan) = self
                     .0
                     .batch_admit(
@@ -2058,7 +2076,8 @@ impl CoordinatorRpc {
                     *state
                         .scheduling_deadlines
                         .entry(spec.id.clone())
-                        .or_insert_with(|| {
+                        .or_default()
+                        .get_or_insert_with(|| {
                             (tokio::time::Instant::now() + schedule_timeout)
                                 .min(create_deadline.instant())
                         })
@@ -2069,7 +2088,9 @@ impl CoordinatorRpc {
                 stats.submitted();
                 let deadline =
                     (tokio::time::Instant::now() + schedule_timeout).min(create_deadline.instant());
-                state.scheduling_deadlines.insert(spec.id.clone(), deadline);
+                state
+                    .scheduling_deadlines
+                    .insert(spec.id.clone(), Some(deadline));
                 schedule_deadline.get_or_insert(deadline);
             }
             let skip = std::mem::take(&mut first_batched_round)
@@ -2173,14 +2194,15 @@ impl CoordinatorRpc {
                         && live.report.node_address == node.address)
                         .then(|| Arc::clone(&live.create_channel))
                 });
-                drop(state);
                 let plan = create_dispatch::Plan {
                     stored,
                     node,
                     session_id,
                     shared,
                     coordinator_epoch,
+                    lifecycle_version: state.lifecycle.version(),
                 };
+                drop(state);
                 if let Some(result) = self
                     .dispatch_prepared(&spec, plan, snapshot, create_deadline, &stats)
                     .await?
@@ -2227,7 +2249,7 @@ impl CoordinatorRpc {
             ));
         }
         if state.lifecycle.environments.contains_key(&spec.id)
-            || state.scheduling_deadlines.get(&spec.id) != Some(&deadline)
+            || state.scheduling_deadlines.get(&spec.id) != Some(&Some(deadline))
         {
             return Ok(None);
         }
@@ -2238,6 +2260,7 @@ impl CoordinatorRpc {
         }
         state.specs.remove(&spec.id);
         state.scheduling_deadlines.remove(&spec.id);
+        state.lifecycle.requests.remove(&spec.id);
         state.forget_volume_waiter(&spec.id);
         let session = state.session.clone();
         drop(state);
@@ -2835,6 +2858,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 },
             );
             let inner = self.0.clone();
+            let inspection_session = r.session_id.clone();
             let view = tokio::task::spawn_blocking(move || -> Result<_> {
                 use prost::Message;
                 let references = inner.inspection_sync.references(key, || {
@@ -2847,7 +2871,14 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 let records = node
                     .records
                     .iter()
-                    .filter(|i| requires_node_reconciliation(i))
+                    .filter(|entry| {
+                        requires_node_reconciliation(entry)
+                            && (entry.result.is_some()
+                                || lifecycle.central_session_matches(
+                                    &entry.assignment,
+                                    Some(&inspection_session),
+                                ))
+                    })
                     .map(|s| s.as_ref().try_into())
                     .collect::<Result<Vec<_>>>()?;
                 let snapshots = snapshots
@@ -3822,7 +3853,9 @@ mod cancellation_tests {
             assert_eq!(state.claims_in_flight[&spec.id]["node"], 1);
             state.scheduler.submit(spec.clone()).unwrap();
             state.specs.insert(spec.id.clone(), spec.clone());
-            state.scheduling_deadlines.insert(spec.id.clone(), deadline);
+            state
+                .scheduling_deadlines
+                .insert(spec.id.clone(), Some(deadline));
         }
         let uncertain = rpc.expire_pending(&spec, deadline).await.unwrap_err();
         assert_eq!(uncertain.code(), tonic::Code::DeadlineExceeded);
@@ -3848,8 +3881,12 @@ mod cancellation_tests {
             state.scheduler.submit(cancelled.clone()).unwrap();
             state.specs.insert(cancelled.id.clone(), cancelled.clone());
             state
+                .lifecycle
+                .requests
+                .insert(cancelled.id.clone(), BTreeSet::from(["expired".into()]));
+            state
                 .scheduling_deadlines
-                .insert(cancelled.id.clone(), deadline);
+                .insert(cancelled.id.clone(), Some(deadline));
         }
         let failure = rpc
             .expire_pending(&cancelled, deadline)
@@ -3861,6 +3898,7 @@ mod cancellation_tests {
             session.get(&cancelled.id).await.unwrap_err(),
             Error::NotFound
         );
+        assert!(rpc.0.lifecycle.requests.get(&cancelled.id).is_none());
         assert_eq!(rpc.0.state.lock().await.scheduler.pending(0).unwrap(), 0);
         redis.crash();
     }

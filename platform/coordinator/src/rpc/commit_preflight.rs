@@ -147,7 +147,12 @@ async fn prepare(
                     stored.creation.clone(),
                 )
             });
-    if initial && !matching {
+    if initial
+        && (!matching
+            || !state
+                .lifecycle
+                .central_session_matches(&record.assignment, Some(session_id)))
+    {
         return Err(Error::Conflict);
     }
     Ok(Prepared {

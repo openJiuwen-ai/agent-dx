@@ -58,8 +58,8 @@ impl Prepared {
         owners: BTreeMap<String, Option<adx_core::volumes::Occupancy>>,
     ) -> Result<Self> {
         let current = lifecycle.environments.snapshot();
-        // Preserve dispatched, not-yet-published assignments only when both
-        // the durable and live node sessions still match their original owner.
+        // Keep a central owner through recovery until its failed-Create
+        // sweep can resolve publication under the instance's publication lock.
         for (id, record) in &current {
             if saved.environments.contains_key(id)
                 || record.result.is_some()
@@ -69,22 +69,26 @@ impl Prepared {
                 continue;
             }
             let node = &record.assignment.node_id;
-            let same_session = saved.nodes.get(node).is_some_and(|saved| {
-                saved.retirement.is_none()
-                    && saved.shard_id == record.assignment.shard_id
-                    && saved.session.as_ref().is_some_and(|session| {
-                        inputs
-                            .nodes
+            let registered = saved
+                .nodes
+                .get(node)
+                .filter(|worker| {
+                    worker.retirement.is_none() && worker.shard_id == record.assignment.shard_id
+                })
+                .and_then(|worker| worker.session.as_ref());
+            let retain = lifecycle.tracks_central_assignment(&record.assignment)
+                || registered.is_some_and(|worker| {
+                    inputs
+                        .nodes
+                        .get(node)
+                        .and_then(|previous| previous.session.as_ref())
+                        .is_some_and(|previous| previous.id == worker.id)
+                        && inputs
+                            .live
                             .get(node)
-                            .and_then(|node| node.session.as_ref())
-                            .is_some_and(|previous| previous.id == session.id)
-                            && inputs
-                                .live
-                                .get(node)
-                                .is_some_and(|live| !live.expired && live.session == session.id)
-                    })
-            });
-            if same_session {
+                            .is_some_and(|live| !live.expired && live.session == worker.id)
+                });
+            if retain {
                 saved.generation = saved.generation.max(record.assignment.generation);
                 saved
                     .environments
@@ -307,6 +311,36 @@ impl Inner {
             state.live = old.live;
             state.recovering = old.recovering;
             let old_catalog = lifecycle.environments.install(next.environments);
+            let abandoned: Vec<_> = state
+                .scheduling_deadlines
+                .iter()
+                .filter(|(_, deadline)| deadline.is_none())
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in abandoned {
+                state.cancel_ordinary_queue(&id);
+                state.scheduling_deadlines.remove(&id);
+            }
+            // Losing a worker session can turn its old assignment back into
+            // a queue entry. A failed Create has no waiter to dispatch it.
+            for (id, deadline) in lifecycle.deadlines.snapshot() {
+                let lifecycle::ReservationKind::Central { failed, .. } = &deadline.2 else {
+                    continue;
+                };
+                if let Some(owner) = lifecycle.environments.get(&id) {
+                    if owner.assignment == deadline.0 && owner.result.is_some() {
+                        lifecycle.clear_central_deadline(&owner.assignment);
+                    }
+                } else {
+                    let same = old_catalog.get(&id).is_some_and(|owner| {
+                        owner.assignment == deadline.0 && state.specs.get(&id) == Some(&owner.spec)
+                    });
+                    if *failed && same && state.cancel_ordinary_queue(&id) {
+                        state.scheduling_deadlines.remove(&id);
+                    }
+                    lifecycle.clear_central_deadline(&deadline.0);
+                }
+            }
             metrics_result = state.metrics.install(&next.metrics);
             state.recovery_backoff = claims::RecoveryBackoff::default();
             state.set_recovery(false);
