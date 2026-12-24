@@ -41,12 +41,22 @@ pub struct AdmissionRequest {
     pub service: ServiceSelector,
     pub ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    #[serde(default)]
+    pub transient: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_digest: Option<String>,
 }
 
 impl AdmissionRequest {
     pub fn validate(&self) -> ValidationResult {
         self.scope.validate()?;
+        if self.transient && (self.member_id.is_none() || self.ttl_seconds != Some(0)) {
+            return Err("transient requests require a member and zero TTL".into());
+        }
+        if let Some(id) = &self.member_id {
+            crate::identifier(id, "member ID")?;
+        }
         crate::identifier(&self.request_id, "request ID")?;
         crate::identifier(&self.owner, "entrance incarnation")?;
         if !matches!(self.service.protocol, Protocol::Http | Protocol::Ws) {
