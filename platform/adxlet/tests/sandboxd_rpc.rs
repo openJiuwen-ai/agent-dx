@@ -2435,6 +2435,11 @@ async fn exited_backend_uses_wait_reason_before_deletion_and_not_exit_code_alone
         ("new wording", Some("oom_killed"), "OomKilled"),
         (legacy, Some("exited"), "Exited"),
         (legacy, Some("runtime_stopped"), "RuntimeStopped"),
+        (
+            "sandbox root image mount was disconnected",
+            Some("image_mount_lost"),
+            "RuntimeStopped",
+        ),
         (legacy, Some("future"), "Exited"),
     ] {
         let server = Server {
@@ -2458,6 +2463,9 @@ async fn exited_backend_uses_wait_reason_before_deletion_and_not_exit_code_alone
         assert!(!status.running);
         let failure = status.failure.unwrap();
         assert_eq!(serde_json::to_value(failure.reason).unwrap(), reason);
+        if exit_reason == Some("image_mount_lost") {
+            assert_eq!(failure.message, message);
+        }
         assert_eq!(failure.exit_code, Some(137));
         assert!(server
             .requests
