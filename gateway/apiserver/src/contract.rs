@@ -2,6 +2,7 @@
 use adx_protocol::control as pb;
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use tonic::Status;
 
@@ -1251,7 +1252,22 @@ pub fn create_spec_with_oversubscription(
             Ok(config.into())
         })
         .transpose()?;
+    let mut fingerprint = Sha256::new();
+    for value in [
+        r.cpu,
+        r.cpu_limit,
+        r.memory,
+        r.mem_limit,
+        r.storage.unwrap_or_default(),
+        r.storage_limit_mb,
+    ] {
+        fingerprint.update(value.to_le_bytes());
+    }
     Ok(pb::EnvironmentSpec {
+        creation_resource_policy: Some(pb::CreationResourcePolicy {
+            ratios: oversubscription.copied().map(Into::into),
+            request_resources_digest: fingerprint.finalize().to_vec(),
+        }),
         snapshot_oversubscription: oversubscription
             .filter(|_| snapshot.is_some())
             .copied()

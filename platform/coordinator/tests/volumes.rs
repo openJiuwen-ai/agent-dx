@@ -260,6 +260,7 @@ async fn claimant(
         .await
         .unwrap();
     adx_coordinator::storage::LocalClaim {
+        resource_policy: None,
         request_id: String::new(),
         node_id: id.into(),
         node_session_id: format!("boot-{id}"),

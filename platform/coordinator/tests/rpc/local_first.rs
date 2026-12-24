@@ -2871,7 +2871,28 @@ async fn default_local_create_persists_only_success() {
     let task = tokio::spawn(async move {
         let mut request = Rig::request("unpublished-central", 0);
         request.persist_claim = false;
-        request.create.as_mut().unwrap().request_id = "local-memory-request".into();
+        let create = request.create.as_mut().unwrap();
+        create.request_id = "local-memory-request".into();
+        create
+            .spec
+            .as_mut()
+            .unwrap()
+            .execution
+            .as_mut()
+            .unwrap()
+            .limits = Some(pb::ResourceLimits {
+            cpu_millis: 200,
+            memory_bytes: 128,
+            disk_bytes: 0,
+        });
+        create.spec.as_mut().unwrap().creation_resource_policy = Some(pb::CreationResourcePolicy {
+            ratios: Some(pb::ResourceOversubscription {
+                cpu: 2.0,
+                memory: 1.0,
+                disk: 1.0,
+            }),
+            request_resources_digest: vec![1; 32],
+        });
         node.create_local_environment(request).await
     });
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -2892,6 +2913,12 @@ async fn default_local_create_persists_only_success() {
         [1, 0, 0]
     );
     assert_eq!(record.assignment.as_ref().unwrap().node_id, "a");
+    let stored = rig.session.get("unpublished-central").await.unwrap();
+    assert_eq!(stored.spec.resources.cpu_millis, 100);
+    assert_eq!(stored.spec.execution.limits.cpu_millis, 200);
+    let policy: pb::CreationResourcePolicy =
+        stored.creation.unwrap().resource_policy.unwrap().into();
+    assert_eq!(policy.ratios.unwrap().cpu, 2.0);
     assert_eq!(
         rig.session
             .published_request("tenant", "local-memory-request")
@@ -2903,9 +2930,14 @@ async fn default_local_create_persists_only_success() {
         "unpublished-central"
     );
     let deadline = adx_transport::deadline::Deadline::after(Duration::from_secs(2)).unwrap();
+    let mut new_spec: pb::EnvironmentSpec = spec("fresh-name-with-existing-receipt").into();
+    new_spec.creation_resource_policy = Some(pb::CreationResourcePolicy {
+        ratios: None,
+        request_resources_digest: vec![1; 32],
+    });
     let replay = rig.claimants[0]
         .reserve_local_environment(pb::ClaimEnvironmentRequest {
-            spec: Some(spec("fresh-name-with-existing-receipt").into()),
+            spec: Some(new_spec),
             caller: caller(),
             node_session_id: "boot-a".into(),
             devices: vec![],

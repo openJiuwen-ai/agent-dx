@@ -258,6 +258,7 @@ async fn request_identity_is_settled_by_success_across_optional_claims() {
             (
                 spec(id),
                 adx_coordinator::storage::LocalClaim {
+                    resource_policy: None,
                     request_id: "same-request".into(),
                     node_id: "node".into(),
                     node_session_id: "boot".into(),

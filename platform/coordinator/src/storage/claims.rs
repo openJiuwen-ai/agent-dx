@@ -46,10 +46,31 @@ return 1
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalClaim {
     pub request_id: String,
+    pub resource_policy: Option<CreationResourcePolicy>,
     pub node_id: String,
     pub node_session_id: String,
     /// Cards already tentatively held by the node's shared Admission ledger.
     pub devices: Vec<DeviceAllocation>,
+}
+
+impl LocalClaim {
+    fn matches(&self, existing: &StoredEnvironment, spec: &EnvironmentSpec) -> bool {
+        if &existing.spec == spec {
+            return true;
+        }
+        if existing.result.is_some() || existing.invalidated || existing.recovery.is_some() {
+            return false;
+        }
+        let mut retry = spec.clone();
+        existing.creation.as_ref().is_some_and(|creation| {
+            creation.restore_admitted_resources(
+                &existing.spec,
+                &mut retry,
+                &self.request_id,
+                self.resource_policy.as_ref(),
+            )
+        }) && existing.spec == retry
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,7 +166,7 @@ impl Session {
             if let Some(environment_value) = &environment_value {
                 let existing: StoredEnvironment = decode(environment_value)?;
                 existing.validate()?;
-                if existing.spec != spec {
+                if !candidate.matches(&existing, &spec) {
                     return Err(Error::Conflict);
                 }
                 if existing.assignment.node_id != candidate.node_id
@@ -182,7 +203,10 @@ impl Session {
             let generation = self.next_generation()?;
             let record = StoredEnvironment {
                 creation_generation: generation,
-                creation: Some(CreationSummary::new(&candidate.request_id)?),
+                creation: Some(CreationSummary::with_policy(
+                    &candidate.request_id,
+                    candidate.resource_policy.clone(),
+                )?),
                 last_interruption: None,
                 volume_execution: None,
                 resume: None,
@@ -357,7 +381,7 @@ impl Session {
                         return Err(Error::Conflict);
                     }
                     if let Some(existing) = environments.get(&spec.id) {
-                        if existing.spec != *spec {
+                        if !candidate.matches(existing, spec) {
                             return Err(Error::Conflict);
                         }
                         if existing.assignment.node_id != candidate.node_id
@@ -389,7 +413,10 @@ impl Session {
 
                     let record = StoredEnvironment {
                         creation_generation: generation,
-                        creation: Some(CreationSummary::new(&candidate.request_id)?),
+                        creation: Some(CreationSummary::with_policy(
+                            &candidate.request_id,
+                            candidate.resource_policy.clone(),
+                        )?),
                         last_interruption: None,
                         volume_execution: None,
                         resume: None,

@@ -362,6 +362,7 @@ async fn new_primary_resumes_closed_session_members_without_waiting_for_probes()
         old.claim(
             spec,
             &crate::storage::LocalClaim {
+                resource_policy: None,
                 request_id: String::new(),
                 node_id: "lost".into(),
                 node_session_id: "boot".into(),

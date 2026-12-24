@@ -200,11 +200,12 @@ impl EnvironmentService {
         {
             return Err(Status::invalid_argument("invalid seed launch geometry"));
         }
+        let oversubscription = self.clients.oversubscription();
         let mut spec = crate::contract::create_spec_with_oversubscription(
             input.environment,
             caller,
             self.clients.config.runtime_profile.as_ref(),
-            self.clients.config.oversubscription.as_ref(),
+            oversubscription.as_ref(),
         )?;
         // Preparation seed metadata is reusable and must never carry inline
         // access rules or header values toward snapshot templates.

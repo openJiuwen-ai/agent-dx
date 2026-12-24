@@ -32,6 +32,17 @@ message EnvironmentSpec {
   // Static inline access configuration. Absent means the environment is
   // not access-managed.
   optional EnvironmentAccessConfig access = 18;
+  // Create-only provenance. Coordinator saves it with creation metadata.
+  // Absent from normalized specs and instance responses.
+  CreationResourcePolicy creation_resource_policy = 19;
+}
+
+// Policy selected by the API Server for this creation. An empty ratios field
+// means the system policy was disabled. A missing message means unrecorded.
+message CreationResourcePolicy {
+  ResourceOversubscription ratios = 1;
+  // Stable fingerprint of the caller's resource inputs before policy conversion.
+  bytes request_resources_digest = 2;
 }
 
 message ResourceOversubscription {

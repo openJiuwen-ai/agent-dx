@@ -45,7 +45,8 @@ mod observability;
 use observability::CounterUpdate;
 mod recovery;
 pub use observability::{
-    BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
+    BusinessCounters, CreationResourcePolicy, CreationResult, CreationSummary, InterruptionSummary,
+    RecoveryState,
 };
 pub(crate) use recovery::scoped_migration_receiver;
 pub(crate) use recovery::validate_checkpoint_target;
@@ -2528,6 +2529,16 @@ impl Session {
         assignment: Assignment,
         request_id: &str,
     ) -> Result<StoredEnvironment> {
+        self.reserve_observed(spec, assignment, CreationSummary::new(request_id)?)
+            .await
+    }
+
+    pub(crate) async fn reserve_observed(
+        &self,
+        spec: EnvironmentSpec,
+        assignment: Assignment,
+        creation: CreationSummary,
+    ) -> Result<StoredEnvironment> {
         self.pin_volumes(&spec).await?;
         if let Some(id) = &spec.snapshot_id {
             let snapshot = self.get_snapshot(id).await?;
@@ -2543,7 +2554,7 @@ impl Session {
         }
         let record = StoredEnvironment {
             creation_generation: assignment.generation,
-            creation: Some(CreationSummary::new(request_id)?),
+            creation: Some(creation),
             last_interruption: None,
             volume_execution: None,
             resume: None,
@@ -2975,6 +2986,11 @@ impl Session {
             // runtime, while every placement and resource field remains
             // fenced by `next_result` above.
             let previous_observation = stored_environment.last_interruption.clone();
+            let first_running = result.state == EnvironmentState::Running
+                && stored_environment.creation.as_ref().map_or_else(
+                    || stored_environment.result.is_none(),
+                    |creation| creation.result == CreationResult::Unsettled,
+                );
             stored_environment.observe_result(&result, &mut counters.value)?;
             stored_environment.spec = result.spec.clone();
             stored_environment.result = Some(result.clone());
@@ -3034,6 +3050,9 @@ impl Session {
                 Err(error) => return Err(error),
             };
             if applied {
+                if first_running {
+                    stored_environment.trace_creation_resources();
+                }
                 stored_environment.log_observation_change(previous_observation.as_ref());
                 let stored =
                     (result.state != EnvironmentState::Deleted).then_some(stored_environment);

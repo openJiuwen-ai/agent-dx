@@ -21,8 +21,8 @@ adx-observability = { path = "../../crates/observability" }
 data-plane-gateway = { path = ".." }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "process"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "process", "fs"] }
 tonic = { version = "0.12", features = ["tls"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -39,7 +39,11 @@ futures-util = "0.3"
 tokio-stream = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 tracing = "0.1"
 opentelemetry = { version = "0.31", features = ["trace"] }

@@ -1,6 +1,6 @@
 //! Stage capacity under State, persist outside it, then revalidate the exact owner.
 use super::*;
-use crate::storage::{scoped_migration_receiver, CreationSummary, UpgradeOperation, UpgradeTask};
+use crate::storage::{scoped_migration_receiver, UpgradeOperation, UpgradeTask};
 use futures_util::{stream, StreamExt};
 use std::sync::atomic::AtomicBool;
 
@@ -12,7 +12,7 @@ struct Reservation {
     spec: EnvironmentSpec,
     assignment: adx_core::Assignment,
     previous: Option<Arc<StoredEnvironment>>,
-    request_id: String,
+    creation: CreationSummary,
     epoch: u64,
     recovery_generation: u64,
     target: Option<create_recovery::WorkerEvidence>,
@@ -133,10 +133,10 @@ impl Reservation {
             return Err(Error::Conflict);
         }
         if crate::storage::has_volumes(&self.spec) {
-            return Box::pin(session.reserve_with_request(
+            return Box::pin(session.reserve_observed(
                 self.spec.clone(),
                 self.assignment.clone(),
-                &self.request_id,
+                self.creation.clone(),
             ))
             .await
             .map(|record| PublishedReservation {
@@ -147,7 +147,7 @@ impl Reservation {
         Ok(PublishedReservation {
             record: StoredEnvironment {
                 creation_generation: self.assignment.generation,
-                creation: Some(CreationSummary::new(&self.request_id)?),
+                creation: Some(self.creation.clone()),
                 last_interruption: None,
                 volume_execution: None,
                 resume: None,
@@ -251,14 +251,20 @@ impl State {
         let source = previous.as_ref().and_then(|old| {
             create_recovery::WorkerEvidence::capture(self, &old.assignment.node_id)
         });
+        let creation = match self.specs.queued_creation(&spec.id) {
+            Some(creation) => creation.clone(),
+            None => CreationSummary::new(
+                &self
+                    .lifecycle
+                    .requests
+                    .get(&spec.id)
+                    .and_then(|ids| ids.iter().next().cloned())
+                    .unwrap_or_default(),
+            )?,
+        };
         Ok(Reservation {
             target: create_recovery::WorkerEvidence::capture(self, &assignment.node_id),
-            request_id: self
-                .lifecycle
-                .requests
-                .get(&spec.id)
-                .and_then(|ids| ids.iter().next().cloned())
-                .unwrap_or_default(),
+            creation,
             epoch: self.session.epoch(),
             recovery_generation: self.recovery_generation,
             spec,

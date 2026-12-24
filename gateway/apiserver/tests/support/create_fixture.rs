@@ -34,6 +34,7 @@ struct State {
     deadlines: Mutex<Vec<u64>>,
     timeout_phase: Mutex<Option<String>>,
     snapshot: Mutex<Option<pb::ReusableSnapshot>>,
+    creation_resource_policies: Mutex<Vec<Option<pb::CreationResourcePolicy>>>,
     snapshot_resource_policies: Mutex<Vec<Option<pb::ResourceOversubscription>>>,
     snapshot_calls: AtomicUsize,
     snapshot_error: AtomicUsize,
@@ -157,6 +158,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
         self.0.create_calls.fetch_add(1, Ordering::SeqCst);
         let request = request.into_inner();
         let mut spec = request.spec.unwrap();
+        self.0.creation_resource_policies.lock().unwrap().push(spec.creation_resource_policy.take());
         // Observe the create-only handoff; resource normalization itself is
         // covered by Coordinator tests, not this transport fixture.
         self.0.snapshot_resource_policies.lock().unwrap().push(spec.snapshot_oversubscription.take());

@@ -158,7 +158,7 @@ sandbox_network:
 ## Cluster resource oversubscription
 
 The default `oversubscription: null` preserves caller requests and limits.
-Set a top-level object to enable the policy for all API Server replicas:
+Set a top-level object to enable the policy for all API Server replicas.
 
 ```yaml
 oversubscription:
@@ -168,11 +168,16 @@ oversubscription:
 ```
 
 An explicit object, including `{}` or all ratios set to 1, enables limit-based
-requests. Each omitted ratio in that object defaults to 1 and must be at least 1;
-fractional ratios are supported. Setting the value to `null` disables the policy.
-The chart passes these values to API Server in standalone, embedded and disabled
-Ingress modes. For fresh Environment requests, API Server preserves execution
+requests. Each omitted ratio in that object defaults to 1. Ratios can be fractional
+and must be at least 1. Setting the value to `null` disables the policy.
+
+Run `helm upgrade` with the updated values. Ratio-only changes update the
+`adx-oversubscription` ConfigMap without restarting API Server Pods. Each
+replica reloads the policy as kubelet projects the update, so replicas can
+apply the change at different times. An invalid update retains the last policy.
+
+For fresh Environment requests, API Server preserves execution
 limits and reserves `ceil(limit / ratio)` for scheduling. A supplied positive
-limit wins over the request; when only request is supplied it becomes the limit.
+limit wins over the request. When only a request is supplied, it becomes the limit.
 Existing Environments and snapshot restores keep their saved resource values.
 See the [API contract](../../platform/api/http/environment-create.md).
