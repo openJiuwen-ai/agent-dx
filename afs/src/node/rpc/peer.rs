@@ -890,7 +890,7 @@ fn owner_hixl_write_unsupported() -> afs_error::Error {
 fn owner_hixl_direct_unsupported() -> afs_error::Error {
     afs_error::Error::coded(
         afs_error::NODE_TRANSFER_UNSUPPORTED,
-        "OwnerFs HIXL O_DIRECT requires a configured body transport",
+        "OwnerFs HIXL direct I/O is unsupported",
     )
 }
 
@@ -1448,9 +1448,9 @@ impl RemoteFiles for OwnerPeerClient {
         expected_parent: &FileIdentity,
         options: OpenOptions,
     ) -> afs_error::Result<RemoteCreatedFile> {
-        // Preflight the Create operation even if FUSE omitted O_CREAT.
-        // Pass the original flags to Home; Create has no inline prefetch.
-        self.before_body_open(grant, flags | libc::O_CREAT)?;
+        // Create can mutate Home before the first write. Apply the same
+        // transport checks as Open, but Create has no inline read payload.
+        self.before_body_open(grant, flags)?;
         let reply = owner_rpc!(
             self,
             create,

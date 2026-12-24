@@ -479,7 +479,7 @@ RoCE 和 HCCS 中转仅支持同步传输，无论是否共享，所有接收槽
 
 Linux、HDK 版本和 `GetCapability` 结果仅供诊断。启动快照不进入协商协议或读写热路径。`GetCapability` 返回 0 时无法区分不支持与未识别的特性，仍由实际 SDK 调用判断传输路径是否可用。见[启动探测与诊断](../deployment/afs.md#hixl-启动探测与诊断)。
 
-Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。主模块 `libafs_hixl.so` 从自身所在目录加载 `libafs_hixl_fabric.so`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v2。`NegotiateHixl` 请求和应答均须显式携带有类型的 `memory_kind`，并在两端匹配；缺省、`unspecified`（`0`）和未知值均会被拒绝。Fabric 协商还须确认 HCCS、无中转池、相同 super-pod、lane 数及引擎代际。运行时健康状态报告实际窗口内存模式。
+Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。主模块 `libafs_hixl.so` 从自身所在目录加载 `libafs_hixl_fabric.so`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。`NegotiateHixl` 请求和应答均须显式携带有类型的 `memory_kind`，并在两端匹配；缺省、`unspecified`（`0`）和未知值均会被拒绝。Fabric 协商还须确认 HCCS、无中转池、相同 super-pod、lane 数及引擎代际。运行时健康状态报告实际窗口内存模式。
 
 所有 HIXL 模式的本地接收槽和导出槽均固定为每槽 4 MiB。每条 lane 默认使用 256 个接收槽和 `32 × 8` 个导出槽（`export_slots_per_session × ownerfs_sessions_per_home`），合计 2 GiB 窗口内存。FabricMem 的接收池和导出池分别按 1 GiB 向上取整后分配、注册并计入 Host 预算，填充区不增加逻辑槽数。启用中转池时另计默认 64 MiB HBM/lane；Fabric 不使用该中转池。配置校验和运行时启动共用 Host 窗口预算检查：全部 lane 的 Host 窗口总量超限时，在启动第一条 lane 前拒绝。
 
@@ -498,7 +498,7 @@ Home 排空超时后隔离 runtime 并保留未确认槽，返回 `NODE_TRANSFER
 的占用与隔离状态，清理错误计入停机失败。HIXL 构建的进程级看门狗覆盖 SDK 清理和 C/C++ 退出处理器。
 
 双方默认提供 HIXL 缓冲写能力，仍须协商能力并校验写授权。`auto` 仅在明确不支持且可安全回退时选择下一通道，不因写失败或结果未知而重放正文。显式 HIXL 不回退。
-显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。即使只读，带 `O_DIRECT` 的 `Create` 也会在创建文件名前确认可用的 HIXL 读会话，不要求缓冲写能力。HIXL v2 的协商请求和应答都校验代际，v1 的缓冲写声明不能证明支持直接 I/O。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
+显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。显式 HIXL 的 `O_DIRECT` 请求还须在 `Open`、`Create` 前确认 `OwnerNegotiateHixlReply.direct_io_supported`。只读且不截断时只需读会话和直接 I/O 能力，不要求缓冲写能力。该字段缺省为 `false`，不影响普通缓冲读写；它表示 Home 能处理直接 I/O 缓冲区，不保证底层文件系统接受任意偏移和长度。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
 
 显式 `hixl` 与 gRPC 将 `Open`、`Create` 的原始标志交给 Home。请求 `O_DIRECT` 时，只读句柄默认在 Home 使用缓冲 I/O，设置 `ownerfs_peer_forward_o_direct = true` 后保留 `O_DIRECT`；可写句柄始终保留 `O_DIRECT`。显式 HIXL 在访问节点绕过页缓存、OPEN 内联、快照窗口、预取和目录批读，按需传输正文。`auto` 的 `O_DIRECT` 仍走原有非 HIXL 路径。
 
@@ -589,7 +589,7 @@ Bao sidecar、Peer cache 条目与目录标记、外部对象 key 前缀、Owner
   停机升级后所有 Node 都是新 session，旧记录不会再被重放比对。
 - **未上线不做兼容**：旧格式直接拒绝，不提供迁移或旧版本识别分支。
 - **协议**：`RegisterNodeRequest.protocol_version` 是集群线协议代际（Node↔Meta 注册、Node↔Node service
-  布局），当前为 15（5 为 `ReadDir` 分页，6 为降级写策略，7 为代理同步回执携带代理句柄的已提交版本，8 为元数据复合操作：setattr 可不带客户端 revision、create 并入首个写代引用、复合打开，9 为 OwnerFs Workspace API RPCs，10 为 workspace 准备携带调用者身份、请求内 `uid`/`gid` 仅 root 可作为不同属主，11 为 workspace 删除 tombstone：`ListOwnerRoots` 返回 tombstone、新增 `MarkRootTombstonesIsolated` 与 `ClearRootTombstones`，同时覆盖 Node 间新增的 `OwnerControl.WorkspaceOutletLayouts`，12 为 DFS 版本持有者：共享读者登记、持有者授权与 `ReadRanges` 的持有者形态，13 为 OwnerFS workspace 磁盘硬配额：Node 间新增 `OwnerControl.WorkspaceQuota` 配额查询与 `OwnerControl.WorkspaceQuotaUpdate` 动态调额转发，Meta 侧新增 `OwnerRoots.UpdateRootQuota` 调额持久化，14 为 OwnerFs 同一 Home 的区间复制 `OwnerFiles.CopyFileRange`，15 要求 Home 支持远端直接 I/O 的缓冲区对齐与短读处理），定义在 `afs_protocol::CLUSTER_PROTOCOL_VERSION`；由 Node 填当前版本，Meta 在读写任何状态前校验，
+  布局），当前为 14（5 为 `ReadDir` 分页，6 为降级写策略，7 为代理同步回执携带代理句柄的已提交版本，8 为元数据复合操作：setattr 可不带客户端 revision、create 并入首个写代引用、复合打开，9 为 OwnerFs Workspace API RPCs，10 为 workspace 准备携带调用者身份、请求内 `uid`/`gid` 仅 root 可作为不同属主，11 为 workspace 删除 tombstone：`ListOwnerRoots` 返回 tombstone、新增 `MarkRootTombstonesIsolated` 与 `ClearRootTombstones`，同时覆盖 Node 间新增的 `OwnerControl.WorkspaceOutletLayouts`，12 为 DFS 版本持有者：共享读者登记、持有者授权与 `ReadRanges` 的持有者形态，13 为 OwnerFS workspace 磁盘硬配额：Node 间新增 `OwnerControl.WorkspaceQuota` 配额查询与 `OwnerControl.WorkspaceQuotaUpdate` 动态调额转发，Meta 侧新增 `OwnerRoots.UpdateRootQuota` 调额持久化，14 为 OwnerFs 同一 Home 的区间复制 `OwnerFiles.CopyFileRange`），定义在 `afs_protocol::CLUSTER_PROTOCOL_VERSION`；由 Node 填当前版本，Meta 在读写任何状态前校验，
   不符（含缺省 0）返回 `META_NODE_PROTOCOL_VERSION`（`0x03050001`，FailedPrecondition）且不登记会话，
   Node 初始注册不重试该错误。DFS 与 OwnerFs Node 走同一注册路径。Node↔Node 通道本身不握手，
   依赖经 Meta 准入的同版本部署，service 布局或节点间消息语义变化必须升代际；RDMA 握手版本沿用 `NODE_RDMA_HANDSHAKE_VERSION`。

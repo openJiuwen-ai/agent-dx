@@ -42,25 +42,36 @@ impl OwnerReadSession {
         runtime: &OwnerRuntime,
         client: &OwnerFilesClient<Channel>,
         grant: &RootGrant,
-        needs_write: bool,
+        flags: i32,
     ) -> afs_error::Result<()> {
         let access = root_access(grant);
         let deadline = self.reader.operation_deadline()?;
+        let needs_write = flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
+        let purpose = if needs_write {
+            LeaseUse::Write(None)
+        } else {
+            LeaseUse::Read
+        };
         runtime.block_on(async {
-            if !needs_write {
-                return self
-                    .reader
-                    .acquire(&self.home, client, &access, deadline)
-                    .await?
-                    .map(|_| ())
-                    .ok_or_else(super::unsupported_read);
+            let lease = self
+                .reader
+                .acquire_for(&self.home, client, &access, deadline, purpose)
+                .await?;
+            let Some(lease) = lease else {
+                return Err(if needs_write {
+                    crate::node::rpc::peer::owner_hixl_write_unsupported()
+                } else {
+                    super::unsupported_read()
+                });
+            };
+            // A missing capability only rules out direct handles, not this session.
+            if flags & libc::O_DIRECT != 0 && !lease.session.reply.direct_io_supported {
+                return Err(crate::node::rpc::peer::owner_hixl_direct_unsupported());
             }
-            self.reader
-                .acquire_for(&self.home, client, &access, deadline, LeaseUse::Write(None))
-                .await?
-                .filter(|lease| lease.session.reply.buffered_write_supported)
-                .map(|_| ())
-                .ok_or_else(crate::node::rpc::peer::owner_hixl_write_unsupported)
+            if needs_write && !lease.session.reply.buffered_write_supported {
+                return Err(crate::node::rpc::peer::owner_hixl_write_unsupported());
+            }
+            Ok(())
         })
     }
 

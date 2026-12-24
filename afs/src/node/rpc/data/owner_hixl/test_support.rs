@@ -264,6 +264,7 @@ pub(crate) struct MemorySource {
     pub(crate) data: Mutex<Vec<u8>>,
     /// Non-empty source reads; empty reads are pure authorization checks.
     pub(crate) reads: AtomicUsize,
+    pub(crate) direct_io_supported: bool,
     pub(super) deny_writes: AtomicBool,
     pub(super) deny_reads: AtomicBool,
     pub(super) append_writes: AtomicBool,
@@ -498,6 +499,7 @@ impl MemorySource {
         Self {
             data: Mutex::new(data),
             reads: AtomicUsize::new(0),
+            direct_io_supported: true,
             deny_writes: AtomicBool::new(false),
             deny_reads: AtomicBool::new(false),
             append_writes: AtomicBool::new(false),
@@ -580,6 +582,10 @@ impl MemorySource {
 }
 
 impl OwnerWindowSource for MemorySource {
+    fn supports_direct_io(&self) -> bool {
+        self.direct_io_supported
+    }
+
     fn authorize_transport(
         &self,
         _peer: &str,

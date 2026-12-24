@@ -73,21 +73,18 @@ async fn explicit_hixl_create_rejects_unsupported_io_before_home_mutation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_preflight_rejects_v1_before_truncation_or_create() {
+async fn direct_preflight_requires_home_support_before_open_or_create() {
     let original = vec![42; 4089];
     let truncate = libc::O_RDWR | libc::O_DIRECT | libc::O_TRUNC | libc::O_DSYNC;
     for (create, flags) in [
         (false, truncate),
+        (false, libc::O_RDONLY | libc::O_DIRECT),
         (true, truncate),
         (true, libc::O_RDONLY | libc::O_DIRECT),
     ] {
-        let fixture = fixture_with(
-            policy(DataMode::Hixl),
-            true,
-            MemorySource::new(original.clone(), SLOT),
-        )
-        .await;
-        fixture.v1_only.store(true, Ordering::SeqCst);
+        let mut source = MemorySource::new(original.clone(), SLOT);
+        source.direct_io_supported = false;
+        let fixture = fixture_with(policy(DataMode::Hixl), true, source).await;
         let result = fixture
             .with_client(move |client| {
                 if create {
@@ -108,6 +105,27 @@ async fn direct_preflight_rejects_v1_before_truncation_or_create() {
         );
         assert_eq!(fixture.native_writes(), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_preflight_keeps_buffered_writes_on_the_same_session() {
+    let mut source = MemorySource::new(content(), SLOT);
+    source.direct_io_supported = false;
+    let fixture = fixture_with(policy(DataMode::Hixl), true, source).await;
+    fixture
+        .with_client(|client| {
+            let file = open(&client, libc::O_RDWR);
+            let error = create_lock(&client, libc::O_WRONLY | libc::O_DIRECT).unwrap_err();
+            assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
+            assert_eq!(client.write(&grant(), &file, 0, b"abc").unwrap(), 3);
+            assert_eq!(read(&client, &file, 0, 3).unwrap(), b"abc");
+            client.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.native_writes(), 1);
+    fixture.wait_released().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

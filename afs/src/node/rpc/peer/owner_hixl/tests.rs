@@ -419,7 +419,6 @@ struct ReadReleaseProbe {
 
 struct Fixture {
     channel: tonic::transport::Channel,
-    v1_only: Arc<AtomicBool>,
     reject_next_negotiation: Arc<AtomicBool>,
     reject_next_read_prepare: Arc<AtomicBool>,
     read_release_probe: Arc<StdMutex<Option<ReadReleaseProbe>>>,
@@ -751,8 +750,6 @@ async fn fixture_with_runtime(
     let lose_release_replies = lost_read_release_replies.clone();
     let open_reply_pause = Arc::new(StdMutex::new(None::<OpenReplyPause>));
     let pause_open_reply = open_reply_pause.clone();
-    let v1_only = Arc::new(AtomicBool::new(false));
-    let legacy_home = v1_only.clone();
     let reject_next_negotiation = Arc::new(AtomicBool::new(false));
     let reject_negotiation = reject_next_negotiation.clone();
     let reject_next_read_prepare = Arc::new(AtomicBool::new(false));
@@ -772,7 +769,6 @@ async fn fixture_with_runtime(
                     let lose_release_replies = lose_release_replies.clone();
                     let pause_open_reply = pause_open_reply.clone();
                     let probe_read_release = probe_read_release.clone();
-                    let legacy_home = legacy_home.clone();
                     let reject_negotiation = reject_negotiation.clone();
                     let reject_read_prepare = reject_read_prepare.clone();
                     tower::service_fn(move |request: axum::http::Request<tonic::body::Body>| {
@@ -813,38 +809,11 @@ async fn fixture_with_runtime(
                         let probe_read_release = probe_read_release.clone();
                         let inspect_release = probe_read_release.lock().unwrap().is_some();
                         let path = request.uri().path();
-                        let legacy =
-                            path.ends_with("/NegotiateHixl") && legacy_home.load(Ordering::SeqCst);
                         let negotiation_refused = path.ends_with("/NegotiateHixl")
                             && reject_negotiation.swap(false, Ordering::SeqCst);
                         let prepare_refused = path.ends_with("/PrepareReadHixl")
                             && reject_read_prepare.swap(false, Ordering::SeqCst);
                         async move {
-                            // Model the v1 Home's exact-version gate on the actual unary request.
-                            let request = if legacy {
-                                let (parts, body) = request.into_parts();
-                                let wire = axum::body::to_bytes(axum::body::Body::new(body), 4096)
-                                    .await
-                                    .unwrap();
-                                assert_eq!(wire[0], 0);
-                                let hello = <OwnerNegotiateHixlRequest as prost::Message>::decode(
-                                    &wire[5..],
-                                )
-                                .unwrap();
-                                if hello.protocol_version != 1 {
-                                    return Ok(afs_transport::grpc::error_status::coded_status(
-                                        afs_error::NODE_TRANSFER_UNSUPPORTED,
-                                        "v1 Home rejects this protocol",
-                                    )
-                                    .into_http());
-                                }
-                                axum::http::Request::from_parts(
-                                    parts,
-                                    tonic::body::Body::new(axum::body::Body::from(wire)),
-                                )
-                            } else {
-                                request
-                            };
                             if negotiation_refused || prepare_refused {
                                 let (code, message) = if negotiation_refused {
                                     (
@@ -1015,7 +984,6 @@ async fn fixture_with_runtime(
     Fixture {
         channel,
         client: Arc::new(client),
-        v1_only,
         reject_next_negotiation,
         reject_next_read_prepare,
         read_release_probe,
@@ -1481,7 +1449,7 @@ async fn classic_reader_checks_version_memory_and_window_capacity_before_connect
     let reply = OwnerNegotiateHixlReply {
         session_id: 1,
         home_session_id: access.home_session_id.clone(),
-        protocol_version: crate::node::rpc::hixl::HIXL_PROTOCOL_VERSION,
+        protocol_version: 1,
         transport: HixlTransport::Roce as i32,
         memory_kind: HixlMemoryKind::ClassicHost as i32,
         slot_checksum_algorithm: HixlSlotChecksumAlgorithm::Blake3 as i32,
@@ -1519,7 +1487,7 @@ async fn classic_reader_checks_version_memory_and_window_capacity_before_connect
         .reader
         .validate_negotiation(&small, &access)
         .unwrap();
-    for (version, kind) in [(1, 1), (3, 1), (2, 0), (2, 2), (2, i32::MAX)] {
+    for (version, kind) in [(2, 1), (3, 1), (1, 0), (1, 2), (1, i32::MAX)] {
         let invalid = OwnerNegotiateHixlReply {
             protocol_version: version,
             memory_kind: kind,
@@ -1543,7 +1511,7 @@ async fn classic_reader_checks_version_memory_and_window_capacity_before_connect
 }
 
 #[tokio::test]
-async fn fabric_reader_requires_matching_v2_memory_link_pool_and_domain() {
+async fn fabric_reader_requires_matching_v1_memory_link_pool_and_domain() {
     use afs_protocol::node_data::{HixlMemoryKind, HixlSlotChecksumAlgorithm, HixlTransport};
     use afs_transport::hixl::ReadTransport;
 
@@ -1563,7 +1531,7 @@ async fn fabric_reader_requires_matching_v2_memory_link_pool_and_domain() {
     let reply = OwnerNegotiateHixlReply {
         session_id: 1,
         home_session_id: access.home_session_id.clone(),
-        protocol_version: crate::node::rpc::hixl::HIXL_PROTOCOL_VERSION,
+        protocol_version: 1,
         transport: HixlTransport::Hccs as i32,
         memory_kind: HixlMemoryKind::FabricHost as i32,
         hccs_domain_id: Some(7),
@@ -1579,7 +1547,7 @@ async fn fabric_reader_requires_matching_v2_memory_link_pool_and_domain() {
     };
     for invalid in [
         OwnerNegotiateHixlReply {
-            protocol_version: 1,
+            protocol_version: 2,
             ..reply.clone()
         },
         OwnerNegotiateHixlReply {

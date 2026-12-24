@@ -373,7 +373,7 @@ mod hixl_health_tests {
             })
         );
         #[cfg(feature = "ownerfs")]
-        assert_eq!(check.body["internal_protocol_version"], 2);
+        assert_eq!(check.body["internal_protocol_version"], 1);
         assert_eq!(check.body["relay_hbm_budget_bytes"], 128 * MIB);
         assert_eq!(check.body["receive_slots_in_use"], 3);
         assert_eq!(check.body["export_slots_in_use"], 2);
@@ -434,10 +434,10 @@ mod hixl_health_tests {
         );
         assert_eq!(check.body["transport"], "roce");
         assert_eq!(check.body["actual_mode"], "hccs_fabric");
-        assert_eq!(check.body["internal_protocol_version"], 2);
+        assert_eq!(check.body["internal_protocol_version"], 1);
         assert_eq!(check.body["lanes"][0]["fabric_mem"], true);
         assert_eq!(check.body["lanes"][0]["actual_mode"], "hccs_fabric");
-        assert_eq!(check.body["lanes"][0]["internal_protocol_version"], 2);
+        assert_eq!(check.body["lanes"][0]["internal_protocol_version"], 1);
         assert_eq!(check.body["lanes"][0]["relay_hbm_budget_bytes"], 0);
     }
 

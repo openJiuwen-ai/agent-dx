@@ -825,6 +825,9 @@ message OwnerNegotiateHixlReply {
   reserved "write_checksum_negotiated";
   bool buffered_write_supported = 12;
   HixlMemoryKind memory_kind = 13;
+  // Home can stage direct file I/O with aligned buffers. Absent means false.
+  // This does not imply write permission or filesystem support for a given range.
+  bool direct_io_supported = 14;
 }
 
 // read_id is reader-generated and stays identical across transport retries of

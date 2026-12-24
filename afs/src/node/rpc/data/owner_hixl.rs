@@ -65,6 +65,8 @@ const MAX_OWNER_HIXL_BATCH_SNAPSHOT_BYTES: usize = 1024 * 1024;
 /// The Home file boundary used by prepare and commit. Production delegates to the
 /// OwnerFs peer executor so each transfer uses the regular file-operation authority.
 pub(crate) trait OwnerWindowSource: Send + Sync {
+    fn supports_direct_io(&self) -> bool;
+
     fn authorize_transport(
         &self,
         peer: &str,
@@ -163,6 +165,10 @@ pub(crate) trait OwnerBatchSource: Send {
 }
 
 impl OwnerWindowSource for OwnerFsPeerExecutor {
+    fn supports_direct_io(&self) -> bool {
+        true
+    }
+
     fn authorize_transport(
         &self,
         peer: &str,
@@ -813,6 +819,7 @@ impl OwnerHixlService {
             lanes,
             slot_checksum_algorithm: checksum.wire() as i32,
             buffered_write_supported: true,
+            direct_io_supported: self.source.supports_direct_io(),
         })
     }
 

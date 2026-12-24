@@ -39,8 +39,7 @@ impl SlotChecksum {
     }
 }
 
-// V2 requires Home to support direct I/O staging before a mutating Open/Create.
-pub(crate) const HIXL_PROTOCOL_VERSION: u32 = 2;
+pub(crate) const HIXL_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TransportParameters {
@@ -125,16 +124,16 @@ mod tests {
 
     #[cfg(feature = "ownerfs")]
     #[test]
-    fn ub_ctp_is_classic_v2_and_rejects_other_modes() {
+    fn ub_ctp_is_classic_v1_and_rejects_other_modes() {
         let mut info = super::test_support::engine("192.0.2.1:7920", 1, 4096);
         info.transport = ReadTransport::UbCtp;
         assert!(super::transport_parameters(&info).is_err());
         info.hccs_domain_id = Some(0);
         let ub = super::transport_parameters(&info).unwrap();
-        assert!(ub.matches_wire(2, 3, 1, 0, 0, Some(0)));
-        assert!(!ub.matches_wire(2, 3, 1, 0, 0, Some(1)));
-        assert!(!ub.matches_wire(2, 3, 1, 0, 0, None));
-        assert!(!ub.matches_wire(2, 3, 2, 0, 0, Some(0)));
+        assert!(ub.matches_wire(1, 3, 1, 0, 0, Some(0)));
+        assert!(!ub.matches_wire(1, 3, 1, 0, 0, Some(1)));
+        assert!(!ub.matches_wire(1, 3, 1, 0, 0, None));
+        assert!(!ub.matches_wire(1, 3, 2, 0, 0, Some(0)));
         info.buffer_pool_count = 4;
         info.buffer_pool_size_mib = 8;
         assert!(super::transport_parameters(&info).is_err());
@@ -150,7 +149,7 @@ mod tests {
         info.buffer_pool_size_mib = 8;
         let relay = super::transport_parameters(&info).unwrap();
         assert!(relay.matches_wire(
-            2,
+            1,
             afs_protocol::node_data::HixlTransport::Roce as i32,
             afs_protocol::node_data::HixlMemoryKind::ClassicHost as i32,
             4,
@@ -164,7 +163,7 @@ mod tests {
 
     #[cfg(feature = "ownerfs")]
     #[test]
-    fn v2_encodes_explicit_classic_memory_kind() {
+    fn v1_encodes_explicit_classic_memory_kind() {
         use afs_protocol::node_data::{
             HixlMemoryKind, HixlTransport, OwnerNegotiateHixlReply, OwnerNegotiateHixlRequest,
         };
@@ -176,28 +175,28 @@ mod tests {
                 0,
                 0,
                 None,
-                &[0x20, 2, 0x28, 1, 0x58, 1][..],
-                &[0x18, 2, 0x20, 1, 0x68, 1][..],
+                &[0x20, 1, 0x28, 1, 0x58, 1][..],
+                &[0x18, 1, 0x20, 1, 0x68, 1][..],
             ),
             (
                 HixlTransport::UbCtp,
                 0,
                 0,
                 Some(7),
-                &[0x20, 2, 0x28, 3, 0x40, 7, 0x58, 1][..],
-                &[0x18, 2, 0x20, 3, 0x38, 7, 0x68, 1][..],
+                &[0x20, 1, 0x28, 3, 0x40, 7, 0x58, 1][..],
+                &[0x18, 1, 0x20, 3, 0x38, 7, 0x68, 1][..],
             ),
             (
                 HixlTransport::Hccs,
                 4,
                 8,
                 Some(7),
-                &[0x20, 2, 0x28, 2, 0x30, 4, 0x38, 8, 0x40, 7, 0x58, 1][..],
-                &[0x18, 2, 0x20, 2, 0x28, 4, 0x30, 8, 0x38, 7, 0x68, 1][..],
+                &[0x20, 1, 0x28, 2, 0x30, 4, 0x38, 8, 0x40, 7, 0x58, 1][..],
+                &[0x18, 1, 0x20, 2, 0x28, 4, 0x30, 8, 0x38, 7, 0x68, 1][..],
             ),
         ] {
             let request = OwnerNegotiateHixlRequest {
-                protocol_version: super::HIXL_PROTOCOL_VERSION,
+                protocol_version: 1,
                 transport: transport as i32,
                 buffer_pool_count: count,
                 buffer_pool_size_mib: size,
@@ -206,7 +205,7 @@ mod tests {
                 ..Default::default()
             };
             let reply = OwnerNegotiateHixlReply {
-                protocol_version: super::HIXL_PROTOCOL_VERSION,
+                protocol_version: 1,
                 transport: transport as i32,
                 buffer_pool_count: count,
                 buffer_pool_size_mib: size,
