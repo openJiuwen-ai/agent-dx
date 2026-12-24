@@ -246,6 +246,9 @@ pub(super) struct Preflight {
     pub(super) initial: bool,
     pub(super) first_create: bool,
     pub(super) version: u64,
+    // The volume-less central reservation never reached Redis; its access
+    // authority must ride the first publication into the durable record.
+    pub(super) reserved_access: Option<adx_core::access_control::EnvironmentAccess>,
 }
 
 impl Lifecycle {
@@ -344,6 +347,7 @@ impl Lifecycle {
                         request_ids: BTreeSet::new(),
                         initial: false,
                         first_create: false,
+                        reserved_access: None,
                         version,
                     });
                 }
@@ -358,6 +362,7 @@ impl Lifecycle {
                         .inspect(&record.spec.id, |ids| ids.cloned().unwrap_or_default()),
                     initial,
                     first_create: initial,
+                    reserved_access: stored.access.clone(),
                     version,
                 })
             })

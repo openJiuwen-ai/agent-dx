@@ -142,6 +142,7 @@ enum Command {
         adx_core::runtime::RuntimeIdentity,
         oneshot::Sender<Result<()>>,
     ),
+    RefreshAccess(oneshot::Sender<Result<()>>),
 }
 
 impl Command {
@@ -314,6 +315,16 @@ impl EnvironmentHandle {
             expected_revision,
         })
         .await
+    }
+    /// Rebuild the network policy of a running policy-managed execution
+    /// after its resolved access targets changed. Inert for every other
+    /// state or mode, and never persists a new revision.
+    pub(crate) async fn refresh_access_network(&self) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        let (unused, _) = oneshot::channel();
+        self.enqueue(Command::RefreshAccess(tx), unused).await?;
+        rx.await
+            .map_err(|_| Error::Unavailable("environment controller stopped".into()))?
     }
     pub async fn reload(
         &self,
@@ -1017,6 +1028,37 @@ impl Controller {
                 let _ = ack.send(result);
                 return;
             }
+            Command::RefreshAccess(ack) => {
+                let result = if self.retired
+                    || self.authority_fenced
+                    || self.record.state != EnvironmentState::Running
+                    || self.record.spec.policy_access.is_none()
+                {
+                    Ok(())
+                } else {
+                    let services = self.services.clone();
+                    let runtime_id = self.record.runtime.id.clone();
+                    let spec = self.record.spec.clone();
+                    tokio::time::timeout(
+                        services.operation_timeout,
+                        services.runtime.apply_network(&runtime_id, &spec),
+                    )
+                    .await
+                    .map_err(|_| {
+                        Error::Unavailable("policy access network refresh timed out".into())
+                    })
+                    .and_then(|result| result)
+                };
+                if let Err(error) = &result {
+                    adx_observability::warn!(
+                        environment_id=%self.record.spec.id,
+                        %error,
+                        "policy access network refresh failed"
+                    );
+                }
+                let _ = ack.send(result);
+                return;
+            }
             Command::Tick(ack) => {
                 let result = if self.retired || self.authority_fenced {
                     Err(Error::Conflict)
@@ -1103,7 +1145,8 @@ impl Controller {
             | Command::ReapOrphan(_, _)
             | Command::Expire(_, _)
             | Command::Tick(_)
-            | Command::RuntimeEvent(_, _) => unreachable!(),
+            | Command::RuntimeEvent(_, _)
+            | Command::RefreshAccess(_) => unreachable!(),
             Command::Pause(request) => {
                 let result = self.pause(request).await;
                 if result.is_ok() && self.record.state == EnvironmentState::Paused {
@@ -2312,7 +2355,7 @@ impl Controller {
             // removal. A crash-pending restart keeps the entry's truth for
             // the local restart; every other teardown deletes the entry
             // and the next start-class directive re-creates it.
-            if self.record.spec.access.is_some() {
+            if self.record.spec.access_managed() {
                 match egress {
                     EgressTeardown::RestartPending => {
                         self.services

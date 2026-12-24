@@ -92,7 +92,7 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1","inline-access-v1"]}` (authenticated; no envelope); node readiness is checked separately |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1","inline-access-v1","egress-policy-access-v1"]}` (authenticated; no envelope); node readiness is checked separately |
 | Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId`, `failover` and `access` | `{"environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested; access-managed Environments include `access` with the applied state |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
@@ -305,6 +305,9 @@ Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
 Configuring `access` requires an administrator API key. Callers without that
 permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
 node must advertise the requested runtime in `ADX_INLINE_ACCESS` (for example `v1:runc,runsc`). Legacy `v1` covers runsc only. Use a stateful network policy.
+Configuring `policyAccess` requires `egress-policy-access-v1` from the Coordinator and a
+node advertising the requested runtime in `ADX_EGRESS_ACCESS` (same value grammar); nodes
+reporting only `ADX_INLINE_ACCESS` are excluded fail-closed.
 Access selects a domain and TCP port, not a node alias. The sandbox must resolve
 the name through sandboxd. New connections follow the IPv4 answers learned for
 that sandbox until replaced or expired. Without a live match the original ACL

@@ -438,7 +438,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
             .map_err(|_| Status::internal("environment registry unavailable"))?
             .get(&assignment.environment_id)
             .cloned();
-        let (_, owner, handle) = controller.ok_or_else(|| {
+        let (spec, owner, handle) = controller.ok_or_else(|| {
             // The Coordinator owns existence and assignment. A restarted
             // adxlet may not have adopted that assignment into its local catalog.
             self.manager.reconciliation_requested.notify_one();
@@ -456,6 +456,17 @@ impl pb::node_service_server::NodeService for NodeRpc {
         if !*gate || self.manager.is_draining() || self.manager.is_stopping() {
             return Err(Status::unavailable("node is reconciling or draining"));
         }
+        // The resolved policy access configuration travels with every
+        // start-class directive and is staged before the start chain consumes
+        // it. Inline access travels in the spec and installs at the start gate.
+        self.manager
+            .stage_directive_access(
+                &assignment.environment_id,
+                spec.policy_access.is_some(),
+                r.access_config,
+            )
+            .await
+            .map_err(status)?;
         let controller_started = Instant::now();
         let result = if let Some(expected_revision) = r.expected_revision {
             handle
@@ -566,6 +577,14 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .record
                     .ok_or_else(|| Status::invalid_argument("recovery record required"))?
                     .try_into()
+                    .map_err(status)?;
+                self.manager
+                    .stage_directive_access(
+                        &record.spec.id,
+                        record.spec.policy_access.is_some(),
+                        r.access_config,
+                    )
+                    .await
                     .map_err(status)?;
                 response(
                     self.manager
@@ -792,6 +811,10 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .assignment
                     .ok_or_else(|| Status::invalid_argument("assignment required"))?
                     .try_into()
+                    .map_err(status)?;
+                self.manager
+                    .stage_directive_access(&spec.id, spec.policy_access.is_some(), r.access_config)
+                    .await
                     .map_err(status)?;
                 let handle = self.manager.environment(spec, assignment).map_err(status)?;
                 let result = match r.snapshot {
@@ -1165,6 +1188,11 @@ pub struct CoordinatorStateSink {
     client: Arc<
         std::sync::RwLock<pb::coordinator_service_client::CoordinatorServiceClient<RpcChannel>>,
     >,
+    access: Arc<
+        std::sync::RwLock<
+            pb::access_control_service_client::AccessControlServiceClient<RpcChannel>,
+        >,
+    >,
     inspection_version: Arc<std::sync::Mutex<String>>,
     session_id: String,
     timeout: Duration,
@@ -1189,6 +1217,9 @@ impl CoordinatorStateSink {
             )),
             client: Arc::new(std::sync::RwLock::new(
                 pb::coordinator_service_client::CoordinatorServiceClient::new(channel.clone()),
+            )),
+            access: Arc::new(std::sync::RwLock::new(
+                pb::access_control_service_client::AccessControlServiceClient::new(channel),
             )),
             inspection_version: Arc::default(),
             session_id: String::new(),
@@ -1215,6 +1246,65 @@ impl CoordinatorStateSink {
             .write()
             .map_err(|_| Error::Unavailable("Coordinator RPC client unavailable".into()))? =
             pb::coordinator_service_client::CoordinatorServiceClient::new(channel.clone());
+        *self
+            .access
+            .write()
+            .map_err(|_| Error::Unavailable("Access RPC client unavailable".into()))? =
+            pb::access_control_service_client::AccessControlServiceClient::new(channel);
+        Ok(())
+    }
+
+    /// Open this node's access configuration stream. The stream ends on
+    /// Coordinator-side ownership or health changes; the caller reconnects,
+    /// and every stream starts with the Coordinator's full first frame.
+    pub async fn watch_access_config(
+        &self,
+    ) -> Result<tonic::codec::Streaming<pb::AccessConfigFrame>> {
+        let mut client = self
+            .access
+            .read()
+            .expect("shared state lock poisoned")
+            .clone();
+        let mut request = Request::new(pb::WatchAccessConfigRequest {
+            node_session_id: self.session_id.clone(),
+        });
+        adx_observability::trace::inject_metadata(request.metadata_mut());
+        client
+            .watch_access_config(request)
+            .await
+            .map_err(dependency_status)
+            .map(|response| response.into_inner())
+    }
+}
+
+/// The confirmations of the Egress data plane's actions travel to the
+/// Coordinator through the node's RPC sink.
+#[async_trait::async_trait]
+impl crate::egress_control::ConfirmationReporter for CoordinatorStateSink {
+    async fn report_access_applied(
+        &self,
+        report: adx_protocol::egress_control::EgressConfirmation,
+    ) -> Result<()> {
+        let mut client = self
+            .access
+            .read()
+            .expect("shared state lock poisoned")
+            .clone();
+        let mut request = Request::new(pb::RecordAccessAppliedRequest {
+            environment_id: report.environment_id,
+            node_session_id: self.session_id.clone(),
+            runtime_id: report.runtime_id,
+            ownership_generation: report.ownership_generation,
+            desired_revision: report.revision,
+            applied: report.applied,
+            reason: report.reason,
+        });
+        adx_observability::trace::inject_metadata(request.metadata_mut());
+        request.set_timeout(self.timeout);
+        tokio::time::timeout(self.timeout, client.record_access_applied(request))
+            .await
+            .map_err(|_| Error::Unavailable("access applied report timed out".into()))?
+            .map_err(dependency_status)?;
         Ok(())
     }
 }

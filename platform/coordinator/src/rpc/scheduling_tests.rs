@@ -31,6 +31,7 @@ fn pending(spec: EnvironmentSpec, assignment: adx_core::Assignment) -> StoredEnv
         failed_since_unix_seconds: None,
         recovery: None,
         invalidated: false,
+        access: None,
         spec,
         assignment,
         result: None,

@@ -82,6 +82,9 @@ spec:
           name: credentials
         - mountPath: /registry
           name: registry
+        - mountPath: /lib/modules
+          name: host-modules
+          readOnly: true
       dnsPolicy: ClusterFirst
       enableServiceLinks: false
       restartPolicy: Always
@@ -113,6 +116,10 @@ spec:
       - name: registry
         secret:
           defaultMode: 256
+      - hostPath:
+          path: /lib/modules
+          type: Directory
+        name: host-modules
   updateStrategy:
     type: {{ .Values.node.update_strategy }}
     {{- if eq .Values.node.update_strategy "RollingUpdate" }}

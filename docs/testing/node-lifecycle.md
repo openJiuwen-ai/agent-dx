@@ -157,7 +157,7 @@ CPU 或内存为零的新鲜样本仍可保持这两个标志为真，但不满�
 维护、压力、升级与停机等准入条件独立生效。
 
 配置 Egress 时，adxlet 周期读取 Relay 监听实例及 sandboxd 各 runtime 的选择性引流能力。
-监听就绪且策略重放成功后，按实际可用的 runtime 上报，例如 `ADX_INLINE_ACCESS=v1:runc,runsc`。旧节点的 `v1` 仅代表 runsc。单独的 Egress 故障只影响
+监听就绪且策略重放成功后，按实际可用的 runtime 上报，例如 `ADX_INLINE_ACCESS=v1:runc,runsc` 与 `ADX_EGRESS_ACCESS=v1:runc,runsc`。旧值 `v1` 仅代表 runsc。只上报 `ADX_INLINE_ACCESS` 的旧节点不会被调度策略托管环境。单独的 Egress 故障只影响
 Access 的新调度，不修改节点的通用准入条件。
 
 `pressure` 为可选配置，`memory_enabled` 和 `disk_enabled` 分别控制内存和磁盘，默认均为 `true`。

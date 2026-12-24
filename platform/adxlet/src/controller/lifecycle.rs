@@ -762,7 +762,7 @@ impl Controller {
         // asynchronous exit notification. Idempotent remove is the stop barrier.
         // Withdraw the old IP before sandboxd can reuse it. Resume installs
         // the policy from the retained spec for its new execution.
-        if self.record.spec.access.is_some() {
+        if self.record.spec.access_managed() {
             let _ = self.services.drop_egress(&self.record.spec.id).await;
         }
         // Source deletion must be confirmed before releasing local resources.

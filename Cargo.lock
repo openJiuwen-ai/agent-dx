@@ -178,6 +178,7 @@ dependencies = [
  "adx-transport",
  "async-trait",
  "hyper-util",
+ "prost 0.13.5",
  "serde",
  "serde_json",
  "socket2 0.6.5",

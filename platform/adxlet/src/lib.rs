@@ -10,6 +10,8 @@ pub mod control_stream;
 mod controller;
 pub mod egress_config;
 pub mod egress_control;
+pub mod egress_targets;
+pub mod egress_watch;
 pub mod execd_history;
 mod local;
 pub use local::LocalReservation;
@@ -360,7 +362,7 @@ pub trait RuntimeDriver: Send + Sync {
     }
     /// Use the same effective network as create/restore when replacing an ACL.
     async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
-        if spec.access.is_some() {
+        if spec.access_managed() {
             return Err(Error::Invalid(
                 "runtime does not support selective egress".into(),
             ));
@@ -689,6 +691,9 @@ pub(crate) struct Services {
     /// Only map lookup holds the node lock. Each controller serializes its
     /// own installs and releases with Relay replay through a separate slot.
     egress_bindings: Mutex<BTreeMap<String, EgressSlot>>,
+    /// Exact proxy-marked endpoints of policy-managed environments; shared
+    /// with the sandboxd runtime driver.
+    access_targets: Arc<egress_targets::AccessTargets>,
 }
 
 // A queued replay can outlive removal from the map. Clearing the slot
@@ -698,7 +703,26 @@ type EgressSlot = Arc<tokio::sync::Mutex<Option<EgressBinding>>>;
 struct EgressBinding {
     identity: adx_core::runtime::RuntimeIdentity,
     sandbox_ip: Option<std::net::IpAddr>,
-    config: adx_core::inline_access::EnvironmentAccessConfig,
+    mode: EgressMode,
+}
+
+enum EgressMode {
+    Inline(adx_core::inline_access::EnvironmentAccessConfig),
+    Policy,
+}
+
+impl EgressBinding {
+    fn of(record: &EnvironmentRecord) -> Self {
+        let mode = match &record.spec.access {
+            Some(config) => EgressMode::Inline(config.clone()),
+            None => EgressMode::Policy,
+        };
+        Self {
+            identity: execution_identity(record),
+            sandbox_ip: record.runtime.ip,
+            mode,
+        }
+    }
 }
 
 impl Services {
@@ -726,9 +750,9 @@ impl Services {
     /// transient failure so both Relay replay and controller recovery can
     /// retry it. Failed starts withdraw it through normal cleanup.
     async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<()> {
-        let Some(config) = &record.spec.access else {
+        if !record.spec.access_managed() {
             return Ok(());
-        };
+        }
         let control = self.egress.as_ref().ok_or_else(|| {
             Error::Invalid(
                 "access-managed environment requires the egress data plane; configure egress"
@@ -743,11 +767,7 @@ impl Services {
             .or_default()
             .clone();
         let mut current = slot.lock().await;
-        let binding = current.insert(EgressBinding {
-            identity: execution_identity(record),
-            sandbox_ip: record.runtime.ip,
-            config: config.clone(),
-        });
+        let binding = current.insert(EgressBinding::of(record));
         Box::pin(binding.install(control)).await
     }
 
@@ -781,7 +801,9 @@ impl Services {
             .as_ref()
             .ok_or_else(|| Error::Unavailable("egress control is not configured".into()))?;
         self.forget_egress(environment_id, None).await;
-        control.drop_environment(environment_id).await
+        let result = control.drop_environment(environment_id).await;
+        self.access_targets.remove(environment_id);
+        result
     }
 
     async fn drop_egress_binding(&self, environment_id: &str) {
@@ -798,13 +820,65 @@ impl Services {
             control.drop_runtime(&runtime.runtime_id).await;
         }
     }
+
+    async fn hold_egress_binding(&self, binding: EgressBinding) {
+        let slot = self
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .entry(binding.identity.environment_id.clone())
+            .or_default()
+            .clone();
+        *slot.lock().await = Some(binding);
+    }
+
+    /// Register a recovered policy-managed execution for re-install from
+    /// the watch stream. Inline bindings re-install from their immutable
+    /// spec at the controller recovery gate.
+    async fn note_egress_adoption(&self, record: &EnvironmentRecord) -> Result<()> {
+        if record.spec.policy_access.is_none() {
+            return Ok(());
+        }
+        let control = self.egress.as_ref().ok_or_else(|| {
+            Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )
+        })?;
+        let binding = EgressBinding::of(record);
+        control
+            .note_adopted(&binding.identity, binding.sandbox_ip)
+            .await?;
+        self.hold_egress_binding(binding).await;
+        Ok(())
+    }
 }
 
 impl EgressBinding {
     async fn install(&self, control: &egress_control::EgressControl) -> Result<()> {
-        control
-            .install(&self.identity, self.sandbox_ip, self.config.clone())
-            .await
+        match &self.mode {
+            EgressMode::Inline(config) => {
+                control
+                    .install_inline(&self.identity, self.sandbox_ip, config.clone())
+                    .await
+            }
+            EgressMode::Policy => {
+                control
+                    .install_policy(&self.identity, self.sandbox_ip)
+                    .await
+            }
+        }
+    }
+
+    async fn replay(&self, control: &egress_control::EgressControl) -> Result<()> {
+        match &self.mode {
+            EgressMode::Inline(config) => {
+                control
+                    .install_inline(&self.identity, self.sandbox_ip, config.clone())
+                    .await
+            }
+            EgressMode::Policy => control.note_adopted(&self.identity, self.sandbox_ip).await,
+        }
     }
 }
 
@@ -936,6 +1010,7 @@ impl Adxlet {
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
                 egress: None,
                 egress_bindings: Mutex::new(BTreeMap::new()),
+                access_targets: Arc::new(egress_targets::AccessTargets::new()),
             }),
             environments: Arc::default(),
             reconciliation_overflow: Arc::default(),
@@ -1001,6 +1076,18 @@ impl Adxlet {
         Ok(self)
     }
 
+    /// Share the node's policy access target registry with the runtime
+    /// driver (sandboxd translates those targets into PROXY-marked ACL rules).
+    pub fn with_access_targets(
+        mut self,
+        targets: Arc<egress_targets::AccessTargets>,
+    ) -> Result<Self> {
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .access_targets = targets;
+        Ok(self)
+    }
+
     /// Replay every live binding after Relay restarts. Bound concurrent
     /// connections and finish other environments even if one is refused.
     pub async fn replay_egress_adoption(&self) -> Result<()> {
@@ -1021,7 +1108,7 @@ impl Adxlet {
             .map(|slot| async move {
                 let current = slot.lock().await;
                 match current.as_ref() {
-                    Some(binding) => binding.install(control).await,
+                    Some(binding) => binding.replay(control).await,
                     None => Ok(()),
                 }
             })
@@ -1031,6 +1118,124 @@ impl Adxlet {
             result = result.and(outcome);
         }
         result
+    }
+
+    /// Convert and stage the resolved access configuration of one start
+    /// directive. Every RPC path that starts a prepared environment carries
+    /// the same wire shape, so the conversion and identity checks live here
+    /// once.
+    pub async fn stage_directive_access(
+        &self,
+        environment_id: &str,
+        policy_managed: bool,
+        access: Option<adx_protocol::control::AccessConfigEnvironment>,
+    ) -> Result<()> {
+        let access = access.map(TryInto::try_into).transpose()?;
+        self.stage_access(environment_id, policy_managed, access)
+            .await
+    }
+
+    /// Stage the resolved policy access configuration a start-class
+    /// directive carries for a policy-managed environment. Inline and
+    /// unmanaged environments stage nothing: the selective data plane
+    /// installs inline rules directly from the spec.
+    pub async fn stage_access(
+        &self,
+        environment_id: &str,
+        managed: bool,
+        access: Option<adx_core::access_control::AccessConfigEnvironment>,
+    ) -> Result<()> {
+        if !managed {
+            return Ok(());
+        }
+        let Some(access) = access else {
+            return Err(Error::Invalid(
+                "access-managed environment carries no resolved access configuration".into(),
+            ));
+        };
+        if access.environment_id != environment_id {
+            return Err(Error::Invalid(
+                "access configuration identity mismatch".into(),
+            ));
+        }
+        let targets = egress_targets::ProxyTarget::from_config(&access);
+        match &self.services.egress {
+            Some(control) => {
+                control.stage_access(access).await?;
+                if self.services.access_targets.set(environment_id, targets) {
+                    self.refresh_policy_network(environment_id);
+                }
+                Ok(())
+            }
+            None => Err(Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Apply a watch frame's resolved configurations to the policy target
+    /// registry and rebuild the network policy of any running environment
+    /// whose proxy-marked endpoints changed. The data plane has already
+    /// installed the frame on the caller's path, so a grant only adds the
+    /// sandboxd PROXY rule after the front door can adjudicate it.
+    pub(crate) fn observe_access_entries(
+        &self,
+        entries: &[adx_core::access_control::AccessConfigEnvironment],
+        released: &[String],
+    ) {
+        for entry in entries {
+            let changed = if entry.removed {
+                self.services.access_targets.remove(&entry.environment_id)
+            } else {
+                let targets = egress_targets::ProxyTarget::from_config(entry);
+                self.services
+                    .access_targets
+                    .set(&entry.environment_id, targets)
+            };
+            if changed {
+                self.refresh_policy_network(&entry.environment_id);
+            }
+        }
+        for environment_id in released {
+            if self.services.access_targets.remove(environment_id) {
+                self.refresh_policy_network(environment_id);
+            }
+        }
+    }
+
+    fn refresh_policy_network(&self, environment_id: &str) {
+        let environment_id = environment_id.to_string();
+        let handle = self
+            .environments
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(&environment_id)
+            .map(|(_, _, handle)| handle.clone());
+        let Some(handle) = handle else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(error) = handle.refresh_access_network().await {
+                adx_observability::warn!(
+                    environment_id=%environment_id,
+                    %error,
+                    "policy access network refresh deferred"
+                );
+            }
+        });
+    }
+
+    /// Re-register a recovered policy-managed binding with the data plane
+    /// and ask the watch to rebuild its session.
+    pub(crate) async fn adopt_egress_execution(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.services.note_egress_adoption(record).await?;
+        if record.spec.policy_access.is_some() {
+            if let Some(control) = &self.services.egress {
+                control.request_resync();
+            }
+        }
+        Ok(())
     }
 
     pub fn with_runtime_control(

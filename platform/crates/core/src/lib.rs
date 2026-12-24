@@ -251,6 +251,10 @@ pub struct EnvironmentSpec {
     /// the spec through checkpoint and resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<inline_access::EnvironmentAccessConfig>,
+    /// Policy-based access attachment. Presence marks the environment as
+    /// policy-managed and is mutually exclusive with `access`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_access: Option<access_control::EnvironmentAccessRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_policy: Option<environment_control::RunPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +292,12 @@ impl EnvironmentSpec {
         self.execution.rootfs.is_some() || !self.image.is_empty()
     }
 
+    /// Whether the environment carries an access configuration, inline or
+    /// policy-based.
+    pub fn access_managed(&self) -> bool {
+        self.access.is_some() || self.policy_access.is_some()
+    }
+
     pub fn execd_bind(&self) -> Option<&runtime_profile::Bootstrap> {
         let bootstrap = &self.runtime_profile.as_ref()?.bootstrap;
         (bootstrap.r#type == "bind").then_some(bootstrap)
@@ -316,6 +326,14 @@ impl EnvironmentSpec {
         }
         if let Some(access) = &self.access {
             access.validate()?;
+        }
+        if let Some(access) = &self.policy_access {
+            access.validate()?;
+            if self.access.is_some() {
+                return Err(Error::Invalid(
+                    "inline access and policy access are mutually exclusive".into(),
+                ));
+            }
         }
         if let Some(compatibility) = &self.compatibility {
             compatibility.validate()?;

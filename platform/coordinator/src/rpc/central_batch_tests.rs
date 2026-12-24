@@ -314,6 +314,7 @@ fn completed(spec: EnvironmentSpec) -> StoredEnvironment {
     let (reply, _result) = oneshot::channel();
     let ticket = Ticket {
         spec,
+        access: None,
         creation: CreationSummary::new("old-request").unwrap(),
         deadline: tokio::time::Instant::now() + Duration::from_secs(4),
         stats: Arc::new(ScheduleStats::default()),
@@ -406,6 +407,7 @@ fn queued_ticket(
     (
         Ticket {
             spec: spec(id),
+            access: None,
             creation: CreationSummary::new(id).unwrap(),
             deadline,
             stats: Arc::new(ScheduleStats::default()),

@@ -20,6 +20,7 @@ fn placed_recovery() -> (Coordinator, EnvironmentSpec, Assignment) {
         .unwrap();
     let spec = EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

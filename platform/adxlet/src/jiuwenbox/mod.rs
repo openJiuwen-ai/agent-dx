@@ -506,7 +506,7 @@ impl Jiuwenbox {
         }
         // The backend image binding uses the runtime profile PATH.
         let mut request =
-            sandboxd::build_start_request(launch, id, generation, devices, &common, false)?;
+            sandboxd::build_start_request(launch, id, generation, devices, &common, false, &[])?;
         request.envs.remove("ADX_CHECKPOINT_HANDOFF_FILE");
         request.envs.remove("ADX_ENV_FILE");
         request.envs.remove("ADX_EXECD_CONTROL_SOCKET_PATH");

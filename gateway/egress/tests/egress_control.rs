@@ -19,6 +19,7 @@ fn config(directory: &Path) -> EgressServiceConfig {
             .join("egress-control.sock")
             .to_string_lossy()
             .into_owned(),
+        lease_tick_seconds: 10,
         head_read_timeout_seconds: 10,
         internal_endpoints: Vec::new(),
     }
@@ -167,6 +168,49 @@ async fn install_and_teardown_are_idempotent_best_effort_operations() {
         })
         .await
         .unwrap();
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn malformed_access_frame_is_rejected_whole() {
+    let mut running = run().await;
+    let rejected = running
+        .client
+        .push_access_frame(pb::PushAccessFrameRequest {
+            session_valid_until_unix_ms: u64::MAX,
+            full_snapshot: false,
+            entries: vec![
+                control::AccessConfigEnvironment {
+                    environment_id: "env-good".into(),
+                    access_revision: 1,
+                    removed: false,
+                    policies: Vec::new(),
+                    bindings: Vec::new(),
+                },
+                control::AccessConfigEnvironment {
+                    environment_id: "env-bad".into(),
+                    access_revision: 0,
+                    removed: false,
+                    policies: Vec::new(),
+                    bindings: Vec::new(),
+                },
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), Code::InvalidArgument);
+    let missing = running
+        .client
+        .install_egress(pb::InstallEgressRequest {
+            environment_id: "env-good".into(),
+            runtime_id: "env-good-1-r1".into(),
+            ownership_generation: 1,
+            sandbox_ip: Some("10.233.16.10".into()),
+            config: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), Code::InvalidArgument);
     stop(running).await;
 }
 

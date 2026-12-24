@@ -1,3 +1,5 @@
+#[path = "storage/access_control.rs"]
+mod access_control;
 #[path = "storage/artifact_lifecycle.rs"]
 mod artifact_lifecycle;
 #[path = "storage/checkpoint_cleanup.rs"]
@@ -50,6 +52,7 @@ use std::time::Duration;
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         access: None,
+        policy_access: None,
         envd: None,
         run_policy: None,
         compatibility: None,
