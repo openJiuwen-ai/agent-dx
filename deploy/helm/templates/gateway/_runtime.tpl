@@ -11,7 +11,7 @@
   "ADX_DATA_PLANE_INGRESS_TLS_BIND" "0.0.0.0:8443" "ADX_DATA_PLANE_INGRESS_PLAIN_BIND" "0.0.0.0:8080" "ADX_DATA_PLANE_INGRESS_HEALTH_BIND" "0.0.0.0:18080"
   "ADX_DATA_PLANE_INGRESS_TLS_CERT" "/secrets/ingress.pem" "ADX_DATA_PLANE_INGRESS_TLS_KEY" "/secrets/ingress.key" "ADX_DATA_PLANE_INGRESS_ALLOWED_CLIENT_CIDRS" "0.0.0.0/0"
   "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS" "https://apiserver:8888" "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_CA_FILE" "/secrets/ca.pem"
-  "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ROUTES" "prefix:/api/environment,exact:/api/instances,exact:/global-scheduler/resources" "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "mtls"
+  "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ROUTES" "prefix:/api/environment,prefix:/api/access,exact:/api/instances,exact:/global-scheduler/resources" "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "mtls"
   "ADX_DATA_PLANE_INGRESS_NODE_TLS_CA" "/secrets/ca.pem" "ADX_DATA_PLANE_INGRESS_NODE_TLS_SERVER_NAME" "adx.internal" "ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_CERT" "/secrets/ingress.pem" "ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_KEY" "/secrets/ingress.key" -}}
 {{- if eq $v.internal_security "network" -}}
 {{- $listeners := list (dict "listen" "0.0.0.0:8080" "tls" false "allow_http_credentials" true) -}}

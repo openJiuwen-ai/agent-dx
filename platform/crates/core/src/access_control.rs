@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 
 /// Artifact naming rule shared by every access-control artifact family:
 /// lowercase letters, digits and hyphens, 1..64 characters.
+/// Capability advertised by a Coordinator that understands the policy-based
+/// access control stack (`policy_access` create field, watch frames and
+/// receipts). Older Coordinators ignore the field and must be refused.
+pub const EGRESS_POLICY_ACCESS_CAPABILITY_V1: &str = "egress-policy-access-v1";
 pub const MAX_RULES: usize = 100;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_HOST_BYTES: usize = 253;
@@ -473,14 +477,6 @@ pub struct AccessPolicyRef {
     pub expires_at_unix_ms: Option<u64>,
 }
 
-impl AccessPolicyRef {
-    /// Whether the reference has expired at `now_unix_ms`.
-    pub fn expired(&self, now_unix_ms: u64) -> bool {
-        self.expires_at_unix_ms
-            .is_some_and(|expires| expires <= now_unix_ms)
-    }
-}
-
 /// Last execution-side confirmation observed by the Coordinator. Serves the
 /// read model; the runtime remains the authority on its own state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,7 +494,6 @@ pub struct AccessAppliedObservation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EnvironmentAccess {
-    pub managed: bool,
     pub revision: u64,
     #[serde(default)]
     pub policy_refs: Vec<AccessPolicyRef>,
@@ -530,7 +525,6 @@ impl EnvironmentAccess {
             });
         }
         Ok(Self {
-            managed: true,
             revision: 1,
             policy_refs,
             operation_id: operation_id.to_string(),
@@ -641,18 +635,25 @@ pub enum AccessUpdateState {
 }
 
 impl AccessUpdateState {
-    /// Terminal receipts never advance again; late reports are ignored.
+    /// Terminal receipts settle polling and trigger reconciliation stops;
+    /// only `Failed` may still converge to `Applied` for the same revision,
+    /// and a newer revision may supersede any receipt.
     pub fn terminal(self) -> bool {
         matches!(self, Self::Applied | Self::Failed | Self::Superseded)
     }
 
-    /// Which live states may advance into `self`.
+    /// Which states may advance into `self`. A same-revision failure later
+    /// confirmed successful converges to `Applied`; an `Applied` receipt is
+    /// never reverted to `Failed`; a newer revision supersedes the old one.
     pub fn accepts_from(self, from: AccessUpdateState) -> bool {
         match self {
             Self::Applying => from == Self::Persisted,
-            Self::Applied | Self::Failed | Self::Superseded => {
-                matches!(from, Self::Persisted | Self::Applying)
-            }
+            Self::Applied => matches!(from, Self::Persisted | Self::Applying | Self::Failed),
+            Self::Failed => matches!(from, Self::Persisted | Self::Applying),
+            Self::Superseded => matches!(
+                from,
+                Self::Persisted | Self::Applying | Self::Failed | Self::Applied
+            ),
             Self::Persisted => false,
         }
     }
@@ -709,12 +710,6 @@ pub struct ResolvedAccessPolicy {
 }
 
 impl ResolvedAccessPolicy {
-    /// Whether the policy has expired at `now_unix_ms`.
-    pub fn expired(&self, now_unix_ms: u64) -> bool {
-        self.expires_at_unix_ms
-            .is_some_and(|expires| expires <= now_unix_ms)
-    }
-
     /// Shape validation for frame consumers.
     pub fn validate(&self) -> Result<()> {
         validate_artifact_id(&self.id)?;
@@ -1306,7 +1301,6 @@ mod tests {
     #[test]
     fn initial_access_materializes_revision_one() {
         let access = EnvironmentAccess::initial(&access_request(), "create-req-1", 1_000).unwrap();
-        assert!(access.managed);
         assert_eq!(access.revision, 1);
         assert_eq!(access.operation_id, "create-req-1");
         assert_eq!(access.policy_refs.len(), 2);
@@ -1317,8 +1311,6 @@ mod tests {
         );
         assert_eq!(access.policy_refs[1].expires_at_unix_ms, None);
         assert!(access.validate().is_ok());
-        assert!(access.policy_refs[0].expired(1_000 + 3_600_000));
-        assert!(!access.policy_refs[1].expired(u64::MAX));
 
         // Operation ids tolerate restart-lost create ids; only length is bounded.
         assert!(EnvironmentAccess::initial(&access_request(), "", 1).is_ok());
@@ -1397,7 +1389,7 @@ mod tests {
     #[test]
     fn access_json_uses_the_requirement_contract_names() {
         let raw = r#"{
-            "managed": true, "revision": 1, "operationId": "create-req-1",
+            "revision": 1, "operationId": "create-req-1",
             "policyRefs": [{"id": "code-pr", "version": 2, "expiresAtUnixMs": 3601000}]
         }"#;
         let access: EnvironmentAccess = serde_json::from_str(raw).unwrap();
@@ -1417,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn receipt_states_form_a_one_way_lifecycle() {
+    fn receipt_states_converge_and_supersede() {
         use AccessUpdateState::*;
         assert!(!Persisted.terminal());
         assert!(!Applying.terminal());
@@ -1430,26 +1422,27 @@ mod tests {
         assert!(Applying.accepts_from(Persisted));
         assert!(!Applying.accepts_from(Applying));
         assert!(!Persisted.accepts_from(Applying));
+        assert!(
+            Applied.accepts_from(Failed),
+            "same-revision failure converges"
+        );
+        assert!(
+            !Failed.accepts_from(Applied),
+            "applied never reverts to failed"
+        );
+        for from in [Persisted, Applying, Failed, Applied] {
+            assert!(
+                Superseded.accepts_from(from),
+                "a new revision supersedes {from:?}"
+            );
+        }
+        assert!(!Applied.accepts_from(Superseded));
 
         assert_eq!(Persisted.as_str(), "persisted");
         assert_eq!(Applying.as_str(), "applying");
         assert_eq!(Applied.as_str(), "applied");
         assert_eq!(Failed.as_str(), "failed");
         assert_eq!(Superseded.as_str(), "superseded");
-    }
-
-    #[test]
-    fn resolved_policies_report_expiry_at_the_boundary() {
-        let policy = resolved_policy(
-            "code-pr",
-            1,
-            vec![http_rule("r", "a.example.com")],
-            Some(2_000),
-        );
-        assert!(!policy.expired(1_999));
-        assert!(policy.expired(2_000));
-        let permanent = resolved_policy("code-pr", 1, vec![http_rule("r", "a.example.com")], None);
-        assert!(!permanent.expired(u64::MAX));
     }
 
     #[test]

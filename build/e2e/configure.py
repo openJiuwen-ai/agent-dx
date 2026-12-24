@@ -37,6 +37,9 @@ def parse_args():
 
 
 BASE = pathlib.Path('/opt/adx')
+CURRENT = BASE / 'current'
+if not CURRENT.exists():
+    CURRENT.symlink_to(BASE / 'package')
 PRIVATE = pathlib.Path('/secrets')
 EVIDENCE = pathlib.Path('/evidence')
 P = pathlib.Path('/tmp/adx-e2e')
@@ -135,6 +138,18 @@ if egress_flag not in ('0', '1'):
     raise ValueError('invalid E2E egress mode')
 egress_needs_runsc = os.getenv('ADX_TEST_RUNTIME', 'runsc') == 'runsc'
 egress_enabled = egress_flag == '1' and (not egress_needs_runsc or runsc_node in ('', node))
+policy_flag = os.getenv('ADX_E2E_POLICY_ACCESS', '0')
+if policy_flag not in ('0', '1'):
+    raise ValueError('invalid E2E policy access mode')
+policy_enabled = policy_flag == '1'
+default_managed_flag = os.getenv('ADX_E2E_DEFAULT_MANAGED', '0')
+if default_managed_flag not in ('0', '1'):
+    raise ValueError('invalid E2E default managed mode')
+default_managed = default_managed_flag == '1'
+if default_managed and not policy_enabled:
+    raise ValueError('default managed E2E mode requires policy access')
+if policy_enabled and not egress_enabled:
+    raise ValueError('policy access E2E mode requires egress')
 runsc_enabled = runsc_node == node or (egress_enabled and egress_needs_runsc)
 if runsc_enabled and not pathlib.Path('/usr/local/bin/runsc').is_file():
     raise RuntimeError('selected heterogeneous runtime worker has no runsc binary')
@@ -217,7 +232,17 @@ capacity = {
     'memory_bytes': min(memory // 2, 1536 * 1024**2),
     'disk_bytes': min(shutil.disk_usage(P).free // 4, 2 * 1024**3),
 }
+capacity_memory = os.getenv('ADX_E2E_CAPACITY_MEMORY_BYTES', '')
+if capacity_memory:
+    if not capacity_memory.isdecimal() or int(capacity_memory) < 1:
+        raise ValueError('invalid E2E capacity memory override')
+    capacity['memory_bytes'] = int(capacity_memory)
 (P / 'capacity-base.json').write_text(json.dumps(capacity))
+egress_data_plane = None
+if policy_enabled:
+    egress_data_plane = {
+        'head_read_timeout_seconds': 2,
+    }
 services = []
 
 
@@ -276,6 +301,10 @@ if node == 'node1':
     }
     if use_journal:
         coordinator_config['heartbeat_timeout_seconds'] = 90
+    if policy_enabled:
+        coordinator_config['access_control'] = {
+            'egress_default_managed': default_managed,
+        }
     add('coordinator', 'coordinator', coordinator_config)
 ingress_peer = os.getenv('ADX_E2E_INGRESS_IP')
 ingress_cidrs = (
@@ -344,7 +373,15 @@ node_config['runtime_control'] = {
 }
 relay_env = np.copy()
 if egress_enabled:
-    configure_egress(node_config, relay_env, f'{socket.gethostbyname(host)}:14317')
+    if policy_enabled:
+        configure_egress(
+            node_config,
+            relay_env,
+            f'{socket.gethostbyname(host)}:14317',
+            data_plane=egress_data_plane,
+        )
+    else:
+        configure_egress(node_config, relay_env, f'{socket.gethostbyname(host)}:14317')
 add(node, 'adxlet', node_config, np)
 if relay_mode == 'standalone':
     add('relay', 'relay', {}, relay_env)
@@ -368,6 +405,7 @@ if node == 'node1':
             'cache_entries': 1000,
             'auth_cache_ttl_seconds': 10,
             'allowed_host_paths': ['*'],
+            'allowed_local_rootfs_dirs': [str(BASE / 'package/runtime'), str(BASE / 'e2e')],
         },
     )
     ee = {
@@ -423,7 +461,7 @@ d = {
         'max_age_seconds': 3600,
         'max_total_bytes': 1048576,
     },
-    'package_dir': str(BASE / 'package'),
+    'package_dir': str(CURRENT),
     'state_dir': str(P / 'state'),
     'redis_url': f'redis://:{redis_key.read_text().strip()}@{redis_host}:6379/',
     'namespace': 'acceptance',
@@ -431,7 +469,7 @@ d = {
     'stop_timeout_seconds': 30,
     'services': services,
 }
-runtime_artifact = BASE / 'package/runtime/adx-runtime-rootfs.img'
+runtime_artifact = CURRENT / 'runtime/adx-runtime-rootfs.img'
 runtime_image = PRIVATE / 'runtime-image'
 if os.getenv('ADX_E2E_KUBERNETES'):
     if not runtime_image.is_file():

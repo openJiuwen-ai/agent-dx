@@ -235,6 +235,17 @@ impl NodeRpc {
                 self.manager
                     .observe_coordinator_epoch(owned.coordinator_epoch);
                 let first_generation = owner.generation;
+                // The durable claim's start request carries the resolved
+                // policy access configuration; stage it before the local
+                // start consumes it.
+                self.manager
+                    .stage_directive_access(
+                        &spec.id,
+                        spec.policy_access.is_some(),
+                        owned.access_config,
+                    )
+                    .await
+                    .map_err(status)?;
                 let handle = self.manager.environment(spec, owner).map_err(status)?;
                 let result = match owned.snapshot {
                     Some(snapshot) => {
