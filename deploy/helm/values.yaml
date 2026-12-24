@@ -8,6 +8,10 @@ coordinator:
   metrics:
     export_environment_labels: false
     environment_labels_max_bytes: 512
+  # Optional deployment-wide access-control assembly passed unchanged to
+  # Coordinator's `access_control` config. Example:
+  # access_control:
+  #   egress_default_managed: false
 
 kubernetes_scheduling:
   node_names: []

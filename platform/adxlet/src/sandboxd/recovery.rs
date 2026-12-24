@@ -284,6 +284,7 @@ mod tests {
             starts: Default::default(),
             backend_ids: Default::default(),
             overlaybd_connector: None,
+            access_targets: std::sync::Arc::new(crate::egress_targets::AccessTargets::new()),
         };
         let spec = serde_json::from_value(serde_json::json!({
             "id":"environment", "tenant_id":"tenant", "runtime_class":"runsc", "image":"",

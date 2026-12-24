@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use adx_core::access_control::AccessErrorCode;
+use adx_core::access_control::{
+    AccessConfigEnvironment, AccessErrorCode, CredentialBindingRef, MonitorBinding,
+};
 use adx_core::inline_access::EnvironmentAccessConfig;
 
 /// One outbound HTTP request for adjudication. `path` is the request-target
@@ -32,9 +34,9 @@ impl Denial {
     }
 }
 
-const REASON_LIMIT: usize = 256;
+pub(crate) const REASON_LIMIT: usize = 256;
 
-fn sanitize(reason: String) -> String {
+pub(crate) fn sanitize(reason: String) -> String {
     let filtered: String = reason
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ' || *c == '\t')
@@ -50,6 +52,13 @@ fn sanitize(reason: String) -> String {
 pub struct Authorization {
     pub set_request_headers: BTreeMap<String, String>,
     pub rule_index: Option<usize>,
+    pub access_revision: u64,
+    pub policy_id: Option<String>,
+    pub policy_version: Option<u64>,
+    pub rule_id: Option<String>,
+    pub rule_ids: Vec<String>,
+    pub binding_ref: Option<CredentialBindingRef>,
+    pub monitors: Vec<MonitorBinding>,
 }
 
 impl std::fmt::Debug for Authorization {
@@ -61,6 +70,13 @@ impl std::fmt::Debug for Authorization {
                 &self.set_request_headers.keys().collect::<Vec<_>>(),
             )
             .field("rule_index", &self.rule_index)
+            .field("access_revision", &self.access_revision)
+            .field("policy", &self.policy_id)
+            .field("policy_version", &self.policy_version)
+            .field("rule_id", &self.rule_id)
+            .field("rule_ids", &self.rule_ids)
+            .field("binding_ref", &self.binding_ref)
+            .field("monitor_count", &self.monitors.len())
             .finish()
     }
 }
@@ -112,47 +128,273 @@ pub fn normalize(request: &EgressRequest) -> Result<EgressRequest, Denial> {
     })
 }
 
-/// Adjudicate a normalized request against one environment's rules. A
-/// method or path miss is `PERMISSION_DENIED`; matching rules that disagree
-/// on request header settings are refused (creation validation rejects such
-/// configurations, and this remains the forward-plane defence).
-pub fn adjudicate(config: &EnvironmentAccessConfig, request: &EgressRequest) -> Decision {
-    let rules = config.rules();
-    let first = rules.iter().enumerate().find(|(_, rule)| {
-        rule.matches(&request.host, request.port, &request.method, &request.path)
-    });
-    let Some((rule_index, first_rule)) = first else {
-        // TC steers an IP:port, not a Host. A different virtual host on
-        // that endpoint retains ordinary HTTP service after destination checks.
-        // Never apply this case to a method/path miss on a managed target.
-        if rules.iter().any(|r| r.r#match.port == request.port)
-            && !rules.iter().any(|r| {
-                r.r#match.port == request.port && r.r#match.host.eq_ignore_ascii_case(&request.host)
+/// One rule compiled from either an inline environment configuration or a
+/// resolved policy. Inline and policy rules share the same matching,
+/// conflict, header and monitor-union semantics; `terminates_tls` on the
+/// enclosing [`CompiledAccess`] keeps the two configuration kinds'
+/// connection-level differences (inline refuses TLS, policy terminates it).
+#[derive(Clone, Debug, PartialEq)]
+struct CompiledRule {
+    scheme: String,
+    host: String,
+    port: u16,
+    method: Option<String>,
+    path_exact: Option<String>,
+    set_request_headers: BTreeMap<String, String>,
+    binding_ref: Option<CredentialBindingRef>,
+    monitors: Vec<MonitorBinding>,
+    policy_id: Option<String>,
+    policy_version: Option<u64>,
+    rule_id: Option<String>,
+    rule_index: Option<usize>,
+    expires_at_unix_ms: Option<u64>,
+}
+
+/// One environment's effective access configuration compiled at install
+/// time from either the inline create-time configuration or the resolved
+/// policy frame. Adjudication runs one scan over these rules; the origin
+/// only controls TLS capability and inline virtual-host passthrough.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompiledAccess {
+    access_revision: u64,
+    terminates_tls: bool,
+    rules: Vec<CompiledRule>,
+    bindings: Vec<adx_core::access_control::ResolvedCredentialBinding>,
+}
+
+impl CompiledAccess {
+    /// Compile a static inline environment configuration. Inline access is
+    /// plain HTTP only (`terminates_tls` false) and fixed at revision 1.
+    pub fn from_inline(config: &EnvironmentAccessConfig) -> adx_core::Result<Self> {
+        config.validate()?;
+        let rules = config
+            .rules()
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| CompiledRule {
+                scheme: rule.r#match.scheme.to_ascii_lowercase(),
+                host: rule.r#match.host.to_ascii_lowercase(),
+                port: rule.r#match.port,
+                method: rule
+                    .r#match
+                    .method
+                    .as_ref()
+                    .map(|method| method.to_ascii_uppercase()),
+                path_exact: rule.r#match.path_exact.clone(),
+                set_request_headers: rule.set_request_headers.clone(),
+                binding_ref: None,
+                monitors: Vec::new(),
+                policy_id: None,
+                policy_version: None,
+                rule_id: None,
+                rule_index: Some(index),
+                expires_at_unix_ms: None,
             })
-        {
-            return Decision::Allow(Authorization {
-                set_request_headers: BTreeMap::new(),
-                rule_index: None,
-            });
-        }
-        return Decision::Deny(Denial::new(
-            AccessErrorCode::PermissionDenied,
-            "no rule authorizes this request",
-        ));
-    };
-    if rules.iter().any(|rule| {
-        rule.matches(&request.host, request.port, &request.method, &request.path)
-            && !same_request_headers(&rule.set_request_headers, &first_rule.set_request_headers)
-    }) {
-        return Decision::Deny(Denial::new(
-            AccessErrorCode::InvalidArgument,
-            "conflicting request header settings",
-        ));
+            .collect();
+        Ok(Self {
+            access_revision: 1,
+            terminates_tls: false,
+            rules,
+            bindings: Vec::new(),
+        })
     }
-    Decision::Allow(Authorization {
-        set_request_headers: first_rule.set_request_headers.clone(),
-        rule_index: Some(rule_index),
-    })
+
+    /// Compile a resolved policy access configuration. Policy configurations
+    /// terminate TLS and carry credential bindings and monitors.
+    pub fn from_policy(config: &AccessConfigEnvironment) -> adx_core::Result<Self> {
+        config.validate()?;
+        let mut rules = Vec::new();
+        for policy in &config.policies {
+            for rule in &policy.definition.rules {
+                rules.push(CompiledRule {
+                    scheme: rule.match_.scheme.to_ascii_lowercase(),
+                    host: rule.match_.host.to_ascii_lowercase(),
+                    port: rule.match_.port,
+                    method: rule
+                        .match_
+                        .method
+                        .as_ref()
+                        .map(|method| method.to_ascii_uppercase()),
+                    path_exact: rule.match_.path_exact.clone(),
+                    set_request_headers: BTreeMap::new(),
+                    binding_ref: rule.credential_binding_ref.clone(),
+                    monitors: rule.monitors.clone(),
+                    policy_id: Some(policy.id.clone()),
+                    policy_version: Some(policy.version),
+                    rule_id: Some(rule.id.clone()),
+                    rule_index: None,
+                    expires_at_unix_ms: policy.expires_at_unix_ms,
+                });
+            }
+        }
+        Ok(Self {
+            access_revision: config.access_revision,
+            terminates_tls: true,
+            rules,
+            bindings: config.bindings.clone(),
+        })
+    }
+
+    /// Empty policy-shaped access used before the first frame arrives for an
+    /// adopted runtime: denies every request until truth is installed.
+    pub(crate) fn empty_policy() -> Self {
+        Self {
+            access_revision: 1,
+            terminates_tls: true,
+            rules: Vec::new(),
+            bindings: Vec::new(),
+        }
+    }
+
+    pub fn access_revision(&self) -> u64 {
+        self.access_revision
+    }
+
+    /// Whether this configuration's encrypted connections are terminated by
+    /// the Relay front door. Inline configurations do not terminate TLS.
+    pub fn terminates_tls(&self) -> bool {
+        self.terminates_tls
+    }
+
+    /// Whether any rule carries a credential binding or monitor, i.e. the
+    /// configuration protects material that must not be cached or run after
+    /// its lease lapses.
+    pub fn protects(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.binding_ref.is_some() || !rule.monitors.is_empty())
+    }
+
+    pub fn bindings(&self) -> &[adx_core::access_control::ResolvedCredentialBinding] {
+        &self.bindings
+    }
+
+    pub fn credential_binding(
+        &self,
+        reference: &CredentialBindingRef,
+    ) -> Option<&adx_core::access_control::ResolvedCredentialBinding> {
+        self.bindings
+            .iter()
+            .find(|binding| binding.id == reference.id && binding.version == reference.version)
+    }
+
+    /// Adjudicate one normalized request. Expired policy rules are skipped;
+    /// a request covered only by expired rules is refused as expired.
+    /// Matching rules must agree on the credential binding and request
+    /// header settings; monitor bindings are unioned in match order.
+    pub fn adjudicate(&self, scheme: &str, request: &EgressRequest, now_ms: u64) -> Decision {
+        let mut matches: Vec<&CompiledRule> = Vec::new();
+        let mut expired_matches = 0usize;
+        for rule in &self.rules {
+            if !rule.matches(scheme, request) {
+                continue;
+            }
+            if rule
+                .expires_at_unix_ms
+                .is_some_and(|expires| expires <= now_ms)
+            {
+                expired_matches += 1;
+            } else {
+                matches.push(rule);
+            }
+        }
+        let Some(first) = matches.first().copied() else {
+            if expired_matches > 0 {
+                return Decision::Deny(Denial::new(
+                    AccessErrorCode::PermissionDenied,
+                    "policy expired",
+                ));
+            }
+            // Inline access steers an IP:port, not a Host. A different
+            // virtual host on that endpoint retains ordinary HTTP service
+            // after destination checks. Never apply this case to a
+            // method/path miss on a managed target or to policy snapshots.
+            if !self.terminates_tls
+                && scheme.eq_ignore_ascii_case("http")
+                && self.rules.iter().any(|rule| rule.port == request.port)
+                && !self.rules.iter().any(|rule| {
+                    rule.port == request.port && rule.host.eq_ignore_ascii_case(&request.host)
+                })
+            {
+                return Decision::Allow(Authorization {
+                    set_request_headers: BTreeMap::new(),
+                    rule_index: None,
+                    access_revision: self.access_revision,
+                    policy_id: None,
+                    policy_version: None,
+                    rule_id: None,
+                    rule_ids: Vec::new(),
+                    binding_ref: None,
+                    monitors: Vec::new(),
+                });
+            }
+            return Decision::Deny(Denial::new(
+                AccessErrorCode::PermissionDenied,
+                "no rule authorizes this request",
+            ));
+        };
+        let first_binding = first
+            .binding_ref
+            .as_ref()
+            .map(|reference| (reference.id.clone(), reference.version));
+        if matches.iter().any(|rule| {
+            rule.binding_ref
+                .as_ref()
+                .map(|reference| (reference.id.clone(), reference.version))
+                != first_binding
+        }) {
+            return Decision::Deny(Denial::new(
+                AccessErrorCode::InvalidArgument,
+                "conflicting credential bindings",
+            ));
+        }
+        if matches.iter().any(|rule| {
+            !same_request_headers(&rule.set_request_headers, &first.set_request_headers)
+        }) {
+            return Decision::Deny(Denial::new(
+                AccessErrorCode::InvalidArgument,
+                "conflicting request header settings",
+            ));
+        }
+        let mut monitors: Vec<MonitorBinding> = Vec::new();
+        for rule in &matches {
+            for binding in &rule.monitors {
+                if !monitors.contains(binding) {
+                    monitors.push(binding.clone());
+                }
+            }
+        }
+        Decision::Allow(Authorization {
+            set_request_headers: first.set_request_headers.clone(),
+            rule_index: first.rule_index,
+            access_revision: self.access_revision,
+            policy_id: first.policy_id.clone(),
+            policy_version: first.policy_version,
+            rule_id: first.rule_id.clone(),
+            rule_ids: matches
+                .iter()
+                .filter_map(|rule| rule.rule_id.clone())
+                .collect(),
+            binding_ref: first.binding_ref.clone(),
+            monitors,
+        })
+    }
+}
+
+impl CompiledRule {
+    fn matches(&self, scheme: &str, request: &EgressRequest) -> bool {
+        scheme.eq_ignore_ascii_case(&self.scheme)
+            && self.host.eq_ignore_ascii_case(&request.host)
+            && self.port == request.port
+            && self
+                .method
+                .as_deref()
+                .is_none_or(|method| request.method.eq_ignore_ascii_case(method))
+            && self
+                .path_exact
+                .as_deref()
+                .is_none_or(|path| request.path == path)
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +440,14 @@ mod tests {
                 ],
             }),
         }
+    }
+
+    fn compiled(config: &EnvironmentAccessConfig) -> CompiledAccess {
+        CompiledAccess::from_inline(config).unwrap()
+    }
+
+    fn adjudicate(config: &EnvironmentAccessConfig, request: &EgressRequest) -> Decision {
+        compiled(config).adjudicate("http", request, 0)
     }
 
     fn request(host: &str, port: u16, method: &str, path: &str) -> EgressRequest {
@@ -299,6 +549,65 @@ mod tests {
                 rule_index: Some(1),
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn compiled_policy_skips_expired_rules_and_unions_monitors() {
+        use adx_core::access_control::{
+            HttpMatch, PolicyDefinition, PolicyRule, ResolvedAccessPolicy,
+        };
+        let policy = |id: &str, expires: Option<u64>, monitor: &str| ResolvedAccessPolicy {
+            id: id.into(),
+            version: 1,
+            expires_at_unix_ms: expires,
+            definition: PolicyDefinition {
+                id: id.into(),
+                rules: vec![PolicyRule {
+                    id: format!("{id}-rule"),
+                    match_: HttpMatch {
+                        scheme: "https".into(),
+                        host: "api.example.test".into(),
+                        port: 443,
+                        method: Some("GET".into()),
+                        path_exact: None,
+                    },
+                    credential_binding_ref: None,
+                    monitors: vec![MonitorBinding {
+                        name: monitor.into(),
+                        config: serde_json::json!({}),
+                    }],
+                }],
+            },
+        };
+        let access = CompiledAccess::from_policy(&AccessConfigEnvironment {
+            environment_id: "env-1".into(),
+            access_revision: 2,
+            removed: false,
+            policies: vec![policy("live", None, "m1"), policy("stale", Some(10), "m2")],
+            bindings: Vec::new(),
+        })
+        .unwrap();
+        let Decision::Allow(authorization) =
+            access.adjudicate("https", &request("api.example.test", 443, "GET", "/"), 20)
+        else {
+            panic!("expected allow");
+        };
+        assert_eq!(authorization.access_revision, 2);
+        assert_eq!(authorization.rule_ids, vec!["live-rule".to_string()]);
+        assert_eq!(authorization.monitors.len(), 1);
+        assert_eq!(authorization.monitors[0].name, "m1");
+        let expired_only = CompiledAccess::from_policy(&AccessConfigEnvironment {
+            environment_id: "env-1".into(),
+            access_revision: 2,
+            removed: false,
+            policies: vec![policy("stale", Some(10), "m2")],
+            bindings: Vec::new(),
+        })
+        .unwrap();
+        assert!(matches!(
+            expired_only.adjudicate("https", &request("api.example.test", 443, "GET", "/"), 20),
+            Decision::Deny(Denial { reason, .. }) if reason == "policy expired"
         ));
     }
 

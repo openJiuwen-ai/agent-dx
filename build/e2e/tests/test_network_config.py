@@ -41,7 +41,7 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
         runtime = "10.231.32.1:19003"
         self.assertCountEqual(self.network.sandboxd_network("node2", True).splitlines(), [
             'ip_range = "10.231.32.1/20"',
-            'nat_backend = "bpfnat"',
+            'nat_backend = "iptables"',
             "enable_local_dnat = true",
             "enable_network_acl = true",
             "selective_egress_port = 19004",
@@ -63,6 +63,33 @@ class SandboxdNetworkConfigTests(unittest.TestCase):
                     "ADX_EGRESS_INTERNAL_ENDPOINTS": collector,
                 })
 
+    def test_data_plane_settings_follow_the_relay_host(self):
+        runtime = "10.231.16.1:19003"
+        endpoint = "0.0.0.0:19004"
+        collector = "10.0.0.2:14317"
+        data_plane = {
+            "head_read_timeout_seconds": 2,
+            "lease_tick_seconds": 30,
+        }
+        embedded = {"proxy_mode": "embedded", "runtime_control": {"advertised_address": f"http://{runtime}"}}
+        embedded_env = {}
+        self.network.configure_egress(embedded, embedded_env, collector, data_plane=data_plane)
+        self.assertEqual(embedded_env, {})
+        self.assertEqual(embedded["egress"], {
+            "endpoint": endpoint, "internal_endpoints": [collector], **data_plane,
+        })
+        standalone = {"proxy_mode": "standalone", "runtime_control": {"advertised_address": f"http://{runtime}"}}
+        standalone_env = {}
+        self.network.configure_egress(standalone, standalone_env, collector, data_plane=data_plane)
+        self.assertEqual(standalone["egress"], {})
+        self.assertEqual(standalone_env, {
+            "ADX_EGRESS_ENDPOINT": endpoint,
+            "ADX_EGRESS_INTERNAL_ENDPOINTS": collector,
+            "ADX_EGRESS_HEAD_READ_TIMEOUT_SECONDS": "2",
+            "ADX_EGRESS_LEASE_TICK_SECONDS": "30",
+        })
+        with self.assertRaises(ValueError):
+            self.network.configure_egress(embedded, {}, collector, data_plane={"unknown": True})
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,8 +10,10 @@
 
 pub mod egress_control;
 pub mod egress_engine;
+pub mod egress_fence;
 pub mod egress_manager;
 mod egress_pool;
 pub mod egress_proxy;
 pub mod egress_service;
 pub mod egress_source;
+mod wire;

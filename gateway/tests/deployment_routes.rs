@@ -37,6 +37,20 @@ fn default_routes_forward_key_management_to_authenticated_frontend() {
 }
 
 #[test]
+fn default_routes_forward_access_control_to_the_api_server() {
+    let routes = parse_static_routes(DEFAULT_CONTROL_PLANE_ROUTES).unwrap();
+    for path in [
+        "/api/access/v1/policies",
+        "/api/access/v1/credential-bindings",
+    ] {
+        assert!(
+            routes.iter().any(|r| r.matches(path)),
+            "missing route {path}"
+        );
+    }
+}
+
+#[test]
 fn shipped_example_routes_reach_its_frontend_listener() {
     let config = example();
     let services = config["services"].as_array().unwrap();
@@ -56,6 +70,7 @@ fn shipped_example_routes_reach_its_frontend_listener() {
     for path in [
         "/api/instances",
         "/api/environment/v1/snapshots",
+        "/api/access/v1/policies",
         "/api/admin/v1/keys",
         "/api/admin/v1/host-path-denylist",
     ] {

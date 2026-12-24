@@ -3,15 +3,22 @@ syntax = "proto3";
 package adx.egress.control.v1;
 
 import "environment_types.proto";
+import "access_control.proto";
 
 // Node-local control contract of the Egress data plane. The node control
 // plane (adxlet) is the only client; the server is the Egress data plane,
 // hosted by Relay over a node-local Unix-domain socket with 0600
 // permissions.
 service EgressControlService {
-  // Install or replace the static access configuration for one runtime
-  // before the runtime may become ready. Unmanaged environments never call
-  // it.
+  // Register the access configuration carried by a start-class directive
+  // as the environment's policy truth on this node. The configuration is
+  // required.
+  rpc StageAccess(StageAccessRequest) returns (StageAccessResponse);
+
+  // Start gate of an access-managed runtime: install the effective access
+  // snapshot before the runtime may become ready. The inline configuration
+  // field installs the static inline model directly; without it the
+  // runtime installs from staged policy truth.
   rpc InstallEgress(InstallEgressRequest) returns (InstallEgressResponse);
 
   // Terminal teardown (pause, destroy, reassignment): release the whole
@@ -24,6 +31,17 @@ service EgressControlService {
 
   // Orphan recovery: release every entry still bound to the runtime.
   rpc DropRuntime(DropRuntimeRequest) returns (DropRuntimeResponse);
+
+  // Node recovery: register an execution still running on this node as a
+  // binding-only entry; the first live frame completes it.
+  rpc NoteEgressAdopted(NoteEgressAdoptedRequest) returns (NoteEgressAdoptedResponse);
+
+  // Forward one Coordinator watch frame: refresh the session lease,
+  // maintain the truth of existing entries, delete tombstoned entries,
+  // adopt the frame as a full snapshot when `full_snapshot` is set (pruning
+  // watch-managed entries the snapshot does not carry), and advance every
+  // snapshot lagging its truth.
+  rpc PushAccessFrame(PushAccessFrameRequest) returns (PushAccessFrameResponse);
 
   // Listener identity lets adxlet replay bindings only after Relay restarts.
   rpc GetDiversionState(GetDiversionStateRequest)
@@ -46,7 +64,51 @@ message InstallEgressRequest {
   adx.control.v1.EnvironmentAccessConfig config = 5;
 }
 
-message InstallEgressResponse {}
+message StageAccessRequest {
+  string environment_id = 1;
+  adx.control.v1.AccessConfigEnvironment config = 2;
+}
+
+message StageAccessResponse {}
+
+message InstallEgressResponse {
+  // One entry for an install that took effect; empty for a repeat install
+  // already running the current revision.
+  repeated EgressConfirmation confirmations = 1;
+}
+
+message EgressConfirmation {
+  string environment_id = 1;
+  string runtime_id = 2;
+  uint64 ownership_generation = 3;
+  uint64 revision = 4;
+  bool applied = 5;
+  optional string reason = 6;
+}
+
+message EgressControlFailure {
+  repeated EgressConfirmation confirmations = 1;
+}
+
+message NoteEgressAdoptedRequest {
+  string environment_id = 1;
+  string runtime_id = 2;
+  uint64 ownership_generation = 3;
+  optional string sandbox_ip = 4;
+}
+
+message NoteEgressAdoptedResponse {}
+
+message PushAccessFrameRequest {
+  uint64 session_valid_until_unix_ms = 1;
+  repeated adx.control.v1.AccessConfigEnvironment entries = 2;
+  bool full_snapshot = 3;
+}
+
+message PushAccessFrameResponse {
+  repeated EgressConfirmation confirmations = 1;
+  repeated string released_environments = 2;
+}
 
 message DropEnvironmentRequest {
   string environment_id = 1;
