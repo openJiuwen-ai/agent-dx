@@ -428,6 +428,10 @@ impl Session {
         id: &str,
         change: impl Fn(&mut Snapshot) -> Result<()>,
     ) -> Result<Snapshot> {
+        // A burst of restores can otherwise consume the entire retry
+        // budget with stale reads of the same parent. Redis CAS still
+        // fences retirement, epoch changes and external writers.
+        let _owners = self.inspection.snapshot_owners(id).await;
         for _ in 0..ATTEMPTS {
             let raw = self.snapshot_raw(id).await?.ok_or(Error::NotFound)?;
             let mut next = Self::decode_snapshot(id, &raw)?;
@@ -485,6 +489,7 @@ impl Session {
         if candidates.is_empty() {
             return Ok(());
         }
+        let _owners = self.inspection.snapshot_owners(snapshot_id).await;
         let fields: Vec<_> = candidates
             .iter()
             .map(|(id, _)| format!("environment:{id}"))

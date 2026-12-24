@@ -154,6 +154,13 @@ impl InspectionCache {
             })
     }
 
+    /// Queue read-modify-write operations on one snapshot before reading
+    /// its revision. This key is separate from the inventory writer acquired
+    /// inside snapshot_cas. Other snapshots can progress independently.
+    pub(super) async fn snapshot_owners(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.object_lock(format!("owners:{id}")).lock_owned().await
+    }
+
     pub(super) async fn begin(&self, key: String) -> InspectionWrite<'_> {
         self.writer(self.object_lock(key).lock_owned().await)
     }
