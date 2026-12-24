@@ -101,7 +101,7 @@ Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{
 }
 ```
 
-`reserved_replicas` 是全池保底，可为零。共享池必须只有一个正权重版本，规则只能指向该版本。普通别名仍支持多版本。`max_replicas` 限制跨版本可服务实例数。创建中和仍能服务原会话的排空成员预占名额，已隔离且排空、仅待清理的成员不占名额。`target_concurrency` 限制单实例转发并发。准入时预留一个名额，HTTP 流、SSE 或 WebSocket 转发结束后归还。在线调低不会中断存量转发。
+`reserved_replicas` 是全池保底，可为零。`max_replicas` 限制跨版本可服务实例数。`target_concurrency` 限制单实例转发并发。共享池还可按别名配置弹性参数：`scale_in_window_seconds`（默认 60）、`scale_out_cooldown_seconds`（默认 0）、`scale_in_cooldown_seconds`（默认 0），均通过现有别名更新接口在线调整并参与别名修订校验；未配置时使用默认值。共享池必须只有一个正权重版本，规则只能指向该版本。普通别名仍支持多版本。创建中和仍能服务原会话的排空成员预占名额，已隔离且排空、仅待清理的成员不占名额。准入时预留一个名额，HTTP 流、SSE 或 WebSocket 转发结束后归还。在线调低不会中断存量转发。
 
 ### 自动扩缩容及运维配置
 
@@ -109,7 +109,7 @@ Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{
 
 每池一个 Redis FIFO 队列。新会话与已绑定会话竞争同一成员时按入队顺序准入。已绑定到其他成员的等待请求不阻塞当前成员。首次绑定后，同会话其余请求保留原排队位置。跨入口通知丢失时定期复查。
 
-会话空闲到期解绑后，成员连续 60 秒无会话、在途转发和待服务需求，且回收后仍满足保底，才进入空闲回收。
+会话空闲到期解绑后，成员连续 `scale_in_window_seconds` 秒无会话、在途转发和待服务需求，且 `scale_in_cooldown_seconds` 允许缩容、回收后仍满足保底，才进入空闲回收。扩容计划撤销但未实际下发创建任务时不消耗 `scale_out_cooldown_seconds`；空池且无待创建任务时可以立即冷启动。排空成员的告警观察阈值由 Activator 运维配置 `drain_alert_seconds`（默认 60 秒）控制，超过阈值后由周期扫描输出告警日志。
 
 Run Ingress 启动时读取 `ADX_RUN_SESSION_QUEUE_LIMIT`（默认 32）和 `ADX_RUN_POOL_QUEUE_LIMIT`（默认 1000）。前者限制每个会话的等待请求数，后者限制每池等待请求总数。两个值均为正的 32 位无符号整数，非法值导致启用共享池的入口启动失败。所有入口副本须保持一致，修改后重启生效。
 

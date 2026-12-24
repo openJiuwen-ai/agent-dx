@@ -20,6 +20,8 @@ run:
   redis_host: ''
   redis_db: 1
   timeout_seconds: 120
+  # Draining member alert threshold for the Activator operational scan (seconds).
+  drain_alert_seconds: 60
   # Set shared_pool: {} to enable Session routing.
 
 secrets:

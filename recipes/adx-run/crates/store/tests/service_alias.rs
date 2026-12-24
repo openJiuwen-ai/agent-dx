@@ -1,7 +1,7 @@
 #![cfg(feature = "test-memory")]
 mod support;
 use adx_agent_core::activator::{AliasSnapshot, AliasUpdate};
-use adx_agent_store::{AgentState, MemoryRepository, Repository};
+use adx_agent_store::{AgentState, Key, MemoryRepository, Repository};
 use serde_json::json;
 use std::sync::{atomic::Ordering, Arc};
 use support::{allocate, read_pool, redis_clients, shared_draft, LoseCommitReply};
@@ -206,4 +206,121 @@ async fn independent_pools_never_enter_the_ordinary_binding_index() {
     prod["config"]["versions"] = json!([{"version":"1","weight":0},{"version":"2","weight":1}]);
     let switched = update_alias(&a, prod).await.unwrap();
     assert!(allocate(&a, &switched, "2").await.is_none());
+}
+
+#[tokio::test]
+async fn elastic_policy_is_per_alias_and_tenant_scoped_with_audit() {
+    let repo = Arc::new(MemoryRepository::default());
+    let state = AgentState::new(repo.clone());
+    state.publish("tenant", &shared_draft(0)).await.unwrap();
+    state.publish("other", &shared_draft(0)).await.unwrap();
+
+    let prod_body = json!({
+        "rules_omitted": true,
+        "config": {
+            "tenant": "tenant", "template": "chat", "alias": "prod",
+            "seed": "seed", "versions": [{"version": "1", "weight": 1}]
+        },
+        "operation_id": "prod-create",
+        "actor": "operator-1",
+        "service_pool": {
+            "reserved_replicas": 1, "max_replicas": 3, "target_concurrency": 2,
+            "scale_in_window_seconds": 7,
+            "scale_out_cooldown_seconds": 11,
+            "scale_in_cooldown_seconds": 13
+        }
+    });
+    let prod = update_alias(&state, prod_body.clone()).await.unwrap();
+    let prod_policy = prod.service_pool.clone().unwrap();
+    assert_eq!(prod_policy.scale_in_window_seconds, 7);
+    assert_eq!(prod_policy.scale_out_cooldown_seconds, 11);
+    assert_eq!(prod_policy.scale_in_cooldown_seconds, 13);
+
+    let beta_body = json!({
+        "rules_omitted": true,
+        "config": {
+            "tenant": "tenant", "template": "chat", "alias": "beta",
+            "seed": "seed", "versions": [{"version": "1", "weight": 1}]
+        },
+        "operation_id": "beta-create",
+        "service_pool": {"reserved_replicas": 1, "max_replicas": 2, "target_concurrency": 1}
+    });
+    let beta = update_alias(&state, beta_body).await.unwrap();
+    let beta_policy = beta.service_pool.clone().unwrap();
+    assert_eq!(beta_policy.scale_in_window_seconds, 60);
+    assert_eq!(beta_policy.scale_out_cooldown_seconds, 0);
+    assert_eq!(beta_policy.scale_in_cooldown_seconds, 0);
+
+    let other_body = json!({
+        "rules_omitted": true,
+        "config": {
+            "tenant": "other", "template": "chat", "alias": "prod",
+            "seed": "seed", "versions": [{"version": "1", "weight": 1}]
+        },
+        "operation_id": "other-prod-create",
+        "service_pool": {
+            "reserved_replicas": 1, "max_replicas": 2, "target_concurrency": 1,
+            "scale_in_window_seconds": 99
+        }
+    });
+    let other = update_alias(&state, other_body).await.unwrap();
+    assert_eq!(other.service_pool.unwrap().scale_in_window_seconds, 99);
+    assert_eq!(
+        state
+            .service_pool("tenant", "chat", "prod")
+            .await
+            .unwrap()
+            .unwrap()
+            .policy
+            .scale_out_cooldown_seconds,
+        11
+    );
+    assert_eq!(
+        state
+            .service_pool("tenant", "chat", "beta")
+            .await
+            .unwrap()
+            .unwrap()
+            .policy
+            .scale_in_window_seconds,
+        60
+    );
+
+    let audit_key = Key::new(
+        "service-pool-audit",
+        &["tenant", "chat", "prod", prod.revision.as_str()],
+    )
+    .unwrap();
+    let record = repo.get(&audit_key).await.unwrap().unwrap();
+    let audit: serde_json::Value = record.decode().unwrap();
+    assert_eq!(audit["actor"], "operator-1");
+    assert_eq!(audit["tenant"], "tenant");
+    assert_eq!(audit["template"], "chat");
+    assert_eq!(audit["alias"], "prod");
+    assert_eq!(audit["previous_revision"], serde_json::Value::Null);
+    assert_eq!(audit["after"]["scale_in_window_seconds"], 7);
+    assert_eq!(audit["before"], serde_json::Value::Null);
+
+    let mut prod_update = prod_body;
+    prod_update["operation_id"] = json!("prod-update");
+    prod_update["expected_revision"] = json!(prod.revision);
+    prod_update["actor"] = json!("operator-2");
+    prod_update["service_pool"]["scale_in_window_seconds"] = json!(17);
+    let updated = update_alias(&state, prod_update).await.unwrap();
+    let audit_key = Key::new(
+        "service-pool-audit",
+        &["tenant", "chat", "prod", updated.revision.as_str()],
+    )
+    .unwrap();
+    let audit: serde_json::Value = repo
+        .get(&audit_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(audit["actor"], "operator-2");
+    assert_eq!(audit["previous_revision"], prod.revision);
+    assert_eq!(audit["before"]["scale_in_window_seconds"], 7);
+    assert_eq!(audit["after"]["scale_in_window_seconds"], 17);
 }

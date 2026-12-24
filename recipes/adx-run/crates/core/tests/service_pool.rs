@@ -29,3 +29,30 @@ fn shared_alias_admits_only_one_active_version() {
     assert!(p.validate(&versions(0, 0)).is_err());
     assert!(p.validate(&versions(0, 1)).is_ok());
 }
+
+#[test]
+fn elastic_policy_defaults_and_validation_are_per_alias() {
+    let defaults = policy();
+    assert_eq!(defaults.scale_in_window_seconds, 60);
+    assert_eq!(defaults.scale_out_cooldown_seconds, 0);
+    assert_eq!(defaults.scale_in_cooldown_seconds, 0);
+
+    let custom: ServicePoolPolicy = serde_json::from_value(json!({
+        "reserved_replicas": 1, "max_replicas": 3, "target_concurrency": 2,
+        "scale_in_window_seconds": 5,
+        "scale_out_cooldown_seconds": 10,
+        "scale_in_cooldown_seconds": 20
+    }))
+    .unwrap();
+    assert!(custom.validate(&versions(0, 1)).is_ok());
+    assert_eq!(custom.scale_in_window_seconds, 5);
+    assert_eq!(custom.scale_out_cooldown_seconds, 10);
+    assert_eq!(custom.scale_in_cooldown_seconds, 20);
+
+    let zero_window: ServicePoolPolicy = serde_json::from_value(json!({
+        "reserved_replicas": 1, "max_replicas": 3, "target_concurrency": 2,
+        "scale_in_window_seconds": 0
+    }))
+    .unwrap();
+    assert!(zero_window.validate(&versions(0, 1)).is_err());
+}

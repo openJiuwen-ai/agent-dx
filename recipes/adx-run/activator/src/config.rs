@@ -25,10 +25,16 @@ pub struct ActivatorConfig {
     pub registration: Option<RegistrationConfig>,
     /// Docker config for publish-time OCI tag resolution. Only listed registries are queried.
     pub image_registry_auth_file: Option<PathBuf>,
+    #[serde(default = "default_drain_alert_seconds")]
+    pub drain_alert_seconds: u32,
 }
 
 fn default_request_timeout_seconds() -> u64 {
     limits::ENVIRONMENT_REQUEST_TIMEOUT.as_secs()
+}
+
+fn default_drain_alert_seconds() -> u32 {
+    crate::DEFAULT_DRAIN_ALERT_SECONDS
 }
 
 impl ActivatorConfig {
@@ -48,11 +54,17 @@ impl ActivatorConfig {
     ) -> Result<(Arc<Activator>, RedisRepository)> {
         let redis_url = self.resolved_redis_url()?;
         let store = RedisRepository::connect(&redis_url, &self.namespace, REDIS_TIMEOUT).await?;
+        if self.drain_alert_seconds == 0 {
+            return Err(crate::Error::Invalid(
+                "activator drain_alert_seconds must be positive".into(),
+            ));
+        }
         let mut activator = Activator::with_cache(
             AgentState::new(Arc::new(store.clone())),
             environment,
             self.binding_cache,
-        )?;
+        )?
+        .with_drain_alert_seconds(self.drain_alert_seconds);
         activator.image_resolver = self
             .image_registry_auth_file
             .as_deref()
