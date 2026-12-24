@@ -325,10 +325,24 @@ impl Snapshot {
             self.state = SnapshotState::Deleting;
         }
     }
+    /// Distributed runsc artifacts remain in the durable inventory after
+    /// withdrawal. Restore owners and execution holds fence physical GC.
+    /// Template bindings keep their existing explicit retirement contract.
+    pub fn can_defer_reclamation(&self) -> bool {
+        self.kind == SnapshotKind::Regular
+            && self.template.runtime_class == "runsc"
+            && self.artifact.storage != "local"
+            && self.artifact.scope.starts_with("fs:")
+            && self
+                .references
+                .iter()
+                .all(|owner| matches!(owner, Reference::Restore { .. }))
+    }
+
     pub fn delete(&mut self, tenant: &str) -> Result<()> {
         self.authorize(tenant)?;
         if self.state == SnapshotState::Ready {
-            if !self.references.is_empty() {
+            if !self.references.is_empty() && !self.can_defer_reclamation() {
                 return Err(Error::SnapshotInUse {
                     sandbox_ids: self
                         .references
@@ -430,6 +444,49 @@ mod tests {
             });
         }
         spec
+    }
+
+    #[test]
+    fn shared_runsc_delete_keeps_existing_restores_until_release() {
+        let mut snapshot = Snapshot::new(
+            "snapshot".into(),
+            vec![],
+            spec(false),
+            "node".into(),
+            "source-1".into(),
+            CheckpointArtifact {
+                storage: "shared".into(),
+                scope: "fs:84647dad-dc48-48ed-8c33-177f85cafe19".into(),
+                location: "8f19a683-3658-4625-a3c4-50acdabdd03f".into(),
+                size_bytes: 1,
+            },
+        )
+        .unwrap();
+        let child = Reference::Restore {
+            environment_id: "child".into(),
+        };
+        snapshot.acquire("tenant", child.clone()).unwrap();
+        let mut local = snapshot.clone();
+        local.artifact.storage = "local".into();
+        assert!(matches!(
+            local.delete("tenant"),
+            Err(Error::SnapshotInUse { .. })
+        ));
+        snapshot.delete("tenant").unwrap();
+        assert_eq!(snapshot.state, SnapshotState::Deleting);
+        assert!(!snapshot.collectable());
+        assert!(snapshot
+            .acquire(
+                "tenant",
+                Reference::Restore {
+                    environment_id: "new".into()
+                }
+            )
+            .is_err());
+        snapshot.acquire("tenant", child.clone()).unwrap();
+        snapshot.release(&child).unwrap();
+        assert!(snapshot.collectable());
+        snapshot.deleted(snapshot.revision).unwrap();
     }
 
     #[test]

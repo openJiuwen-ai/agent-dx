@@ -194,7 +194,19 @@ local-only 沿用异步写回语义，不强制 fsync，也不承诺主机断电
 API Server 即使配置 `local_first`，带 `snapshotId` 的创建也直接进入 Coordinator，
 避免任意入口节点绕过偏好。SDK 调用保持 `Environment.create(snapshot_id, ...)`。
 
-Snapshot 使用中删除立即返回 HTTP 409：
+分布式文件系统上的普通 runsc Snapshot 支持逻辑删除。删除请求通过 Redis CAS 关闭新引用，
+已获取恢复引用的执行仍可重试。名称可重新使用，底层 UUID 不重复使用。Coordinator 在
+所有恢复、执行与失联节点的保护引用释放后才能回收。Golden 和模板绑定沿用原有规则。
+
+在双挂载模式下，先初始化同一前缀的 `store-id` 和 `store-scope`，再启动匹配的 sandboxd。
+给 runsc 配置 `checkpoint_mode = "incremental"`，`checkpoint_rw_root` 指向该前缀，
+`checkpoint_ro_root` 指向独立只读客户端上的同一前缀。保持本机可写层和重试目录私有。
+adxlet 在捕获前持久化预留引用，并随请求声明 `x-checkpoint-retention: execution-v1`。
+成功后核对 `runsc/reference.json` 中的存储范围、当前目录、原始输入和前一代。
+保留仍需按需读取的原始输入，确认新一代后才替换旧基线。停止式重试沿用原目录和期限。
+不确定的捕获保持受保护，不能按超时直接删除。升级前排空实验版捕获和运行实例。
+
+其他 Snapshot 使用中删除立即返回 HTTP 409。
 
 ```json
 {"code":409,"message":"snapshot is in use","error":{"code":"SNAPSHOT_IN_USE","retry":"never","outcome":"not_started","requestId":"request-id","sandbox_ids":["sandbox-a","sandbox-b"],"template_ids":["node/base"]}}

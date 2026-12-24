@@ -550,7 +550,7 @@ impl Session {
         // transfer. Recheck empty results under exclusion through the Redis CAS.
         let _guard = self.guard_snapshot_input(&snapshot.artifact).await?;
         let users = self.snapshot_input_users(&snapshot.artifact).await?;
-        if !users.is_empty() {
+        if !users.is_empty() && !snapshot.can_defer_reclamation() {
             return Err(Error::SnapshotInUse {
                 sandbox_ids: users.into_iter().collect(),
                 template_ids: Vec::new(),
