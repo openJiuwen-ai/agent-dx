@@ -314,7 +314,7 @@ async fn stalled_authority_report_is_bounded_and_keeps_admission_closed() {
     authority.start_reporting(&node, Duration::from_millis(20), Duration::from_millis(10));
     let result = adxlet::node_reconciliation::reconcile_node(
         &mut authority.client,
-        authority.reporting.as_ref().unwrap(),
+        authority.reporting.as_mut().unwrap(),
         &node,
         None,
         Duration::from_millis(20),
@@ -547,7 +547,7 @@ async fn blocked_inventory_keeps_heartbeats_during_startup_and_live_comparison()
             // Use a longer comparison budget here to test independent report cadence.
             adxlet::node_reconciliation::reconcile_node(
                 &mut fixture.client,
-                fixture.reporting.as_ref().unwrap(),
+                fixture.reporting.as_mut().unwrap(),
                 &other,
                 None,
                 Duration::from_secs(2),

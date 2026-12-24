@@ -60,7 +60,6 @@ pub(crate) struct LiveState {
     audit_cursor: Option<String>,
     inventory: VecDeque<crate::RuntimeObservation>,
     auditing: bool,
-    pub stale: super::stats::StaleSeries,
     pub retry: bool,
     pub interval: Duration,
     pub batch: usize,
@@ -82,7 +81,6 @@ impl Default for LiveState {
             audit_cursor: None,
             inventory: VecDeque::new(),
             auditing: false,
-            stale: Default::default(),
             retry: false,
             interval: Duration::from_secs(60),
             batch: 128,
@@ -445,7 +443,10 @@ impl Adxlet {
         if state.pending.ids.is_empty() {
             state.enqueued = state.received.clone();
         }
-        if matches!(outcome, ReconciliationOutcome::Complete) && state.drained() {
+        if matches!(outcome, ReconciliationOutcome::Complete) {
+            if !state.drained() {
+                return Ok(ReconciliationOutcome::Backlog);
+            }
             state.applied = state.received.clone();
         }
         Ok(outcome)

@@ -649,17 +649,27 @@ async fn a_healthy_inventory_larger_than_the_batch_does_not_close_node_admission
             running: true,
         })
         .collect();
-    n.compare_live(
-        basis(true, inventory),
-        incoming(&records, 1, "refs-1"),
-        Duration::from_millis(10),
-    )
-    .await
-    .unwrap();
+    let outcome = n
+        .compare_live(
+            basis(true, inventory),
+            incoming(&records, 1, "refs-1"),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
     assert!(n.live_reconciliation.lock().await.inventory.len() >= 272);
-    // Even when the selected controllers finish, the unprocessed inventory
-    // must keep this cycle out of the last-success timestamp.
-    n.observe_cycle(super::super::Cycle::Complete, None).await;
+    assert!(matches!(
+        outcome,
+        ReconciliationOutcome::Backlog | ReconciliationOutcome::Pending
+    ));
+    n.observe_cycle(
+        &mut Default::default(),
+        crate::node_reconciliation::Observation {
+            comparison: Some(outcome),
+            retry_report: None,
+        },
+        None,
+    );
     let metrics = n.metrics();
     assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"pending\"} 1\n"));
     assert!(metrics.contains("adx_node_reconciliation_last_success_timestamp_seconds 0\n"));

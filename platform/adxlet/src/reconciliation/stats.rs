@@ -1,5 +1,6 @@
 //! Node-wide work counters; no per-Environment metric series.
-use super::StaleReason;
+use super::{ReconciliationOutcome, StaleReason};
+use crate::node_reconciliation::Observation;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -38,16 +39,6 @@ impl crate::Adxlet {
     }
 }
 
-pub(crate) enum Cycle {
-    Complete,
-    Pending,
-    Stale { reason: StaleReason, live: bool },
-    Incomplete,
-    Error,
-    ReportFailed(Box<Status>),
-    ReportOnly,
-}
-
 impl Counters {
     pub(crate) fn render(&self, text: &mut adx_observability::metrics::Text) {
         for (outcome, count) in [
@@ -73,9 +64,8 @@ impl Counters {
 }
 
 // Owned by the live session, so a new handshake never inherits its warnings.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct StaleSeries {
-    consecutive: u64,
     warned: Option<Instant>,
     started: Option<Instant>,
     rounds: u64,
@@ -85,8 +75,7 @@ impl StaleSeries {
     fn advance(&mut self, now: Instant) -> bool {
         self.started.get_or_insert(now);
         self.rounds = self.rounds.saturating_add(1);
-        self.consecutive = self.consecutive.saturating_add(1);
-        if self.consecutive < 3
+        if self.rounds < 3
             || self
                 .warned
                 .is_some_and(|last| now.duration_since(last) < Duration::from_secs(60))
@@ -99,33 +88,21 @@ impl StaleSeries {
 }
 
 impl crate::Adxlet {
-    pub(crate) async fn observe_cycle(&self, outcome: Cycle, error: Option<&Status>) {
-        if matches!(outcome, Cycle::ReportOnly) {
-            if let Some(error) = error {
-                adx_observability::warn!(accepting_allocations=self.accepting_allocations(), %error, "authoritative node reconciliation incomplete");
-            }
-            return;
-        }
+    pub(crate) fn observe_cycle(
+        &self,
+        series: &mut StaleSeries,
+        observation: Observation,
+        error: Option<&Status>,
+    ) {
         let counters = &self.reconciliation_counters;
-        let mut state = self.live_reconciliation.lock().await;
-        let local = matches!(
-            outcome,
-            Cycle::Stale {
-                reason: StaleReason::LocalChange,
-                ..
-            }
-        );
-        if !local {
-            state.stale.consecutive = 0;
-        }
         let Some(error) = error else {
-            // A successful RPC can still leave a batch, audit or controller pending.
-            if matches!(outcome, Cycle::Pending) || !state.drained() {
+            if matches!(
+                observation.comparison,
+                Some(ReconciliationOutcome::Pending | ReconciliationOutcome::Backlog)
+            ) {
                 counters.pending.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let series = std::mem::take(&mut state.stale);
-            drop(state);
             counters.complete.fetch_add(1, Ordering::Relaxed);
             counters.last_success.store(
                 SystemTime::now()
@@ -134,6 +111,7 @@ impl crate::Adxlet {
                     .as_secs(),
                 Ordering::Relaxed,
             );
+            let series = std::mem::take(series);
             if let (Some(since), Some(_)) = (series.started, series.warned) {
                 adx_observability::info!(
                     event = "node_reconciliation",
@@ -146,48 +124,46 @@ impl crate::Adxlet {
             return;
         };
 
-        let (counter, reason) = match outcome {
-            Cycle::Stale {
-                reason: StaleReason::LocalChange,
-                ..
-            } => (&counters.stale_catalog, "local_change"),
-            Cycle::Stale {
-                reason: StaleReason::VersionRegression,
-                ..
-            } => (&counters.stale_catalog, "version_regression"),
-            Cycle::Stale {
-                reason: StaleReason::AuthorityChanged,
-                ..
-            } => (&counters.stale_catalog, "authority_changed"),
-            Cycle::Incomplete => (&counters.incomplete, "incomplete"),
-            Cycle::ReportFailed(_) => (&counters.error, "retry_report_failed"),
-            _ => (&counters.error, "error"),
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        let warn = local && state.stale.advance(Instant::now());
-        let consecutive = state.stale.consecutive;
-        drop(state);
         let accepting_allocations = self.accepting_allocations() && !self.is_draining();
-        if local
-            && matches!(outcome, Cycle::Stale { live: true, .. })
-            && accepting_allocations
-            && !warn
-        {
-            adx_observability::debug!(
-                event = "node_reconciliation", accepting_allocations, reason, consecutive, %error,
-                "authoritative node reconciliation incomplete"
-            );
-        } else if let Cycle::ReportFailed(report_error) = outcome {
-            adx_observability::warn!(
-                event = "node_reconciliation", accepting_allocations, reason, %error, %report_error,
-                "authoritative node reconciliation incomplete"
-            );
-        } else {
-            adx_observability::warn!(
-                event = "node_reconciliation", accepting_allocations, reason, consecutive, %error,
-                "authoritative node reconciliation incomplete"
-            );
-        }
+        let reason = match (observation.comparison, observation.retry_report) {
+            (_, Some(Err(report_error))) => {
+                counters.error.fetch_add(1, Ordering::Relaxed);
+                adx_observability::warn!(
+                    event = "node_reconciliation", accepting_allocations, reason = "retry_report_failed",
+                    %error, %report_error, "authoritative node reconciliation incomplete"
+                );
+                return;
+            }
+            (Some(ReconciliationOutcome::StaleCatalog(reason)), Some(Ok(live))) => {
+                counters.stale_catalog.fetch_add(1, Ordering::Relaxed);
+                match reason {
+                    StaleReason::LocalChange => {
+                        if !series.advance(Instant::now()) && live && accepting_allocations {
+                            adx_observability::debug!(
+                                event = "node_reconciliation", accepting_allocations, reason = "local_change",
+                                stale_rounds = series.rounds, %error, "authoritative node reconciliation incomplete"
+                            );
+                            return;
+                        }
+                        "local_change"
+                    }
+                    StaleReason::VersionRegression => "version_regression",
+                    StaleReason::AuthorityChanged => "authority_changed",
+                }
+            }
+            (Some(ReconciliationOutcome::Incomplete(_)), _) => {
+                counters.incomplete.fetch_add(1, Ordering::Relaxed);
+                "incomplete"
+            }
+            _ => {
+                counters.error.fetch_add(1, Ordering::Relaxed);
+                "error"
+            }
+        };
+        adx_observability::warn!(
+            event = "node_reconciliation", accepting_allocations, reason,
+            stale_rounds = series.rounds, %error, "authoritative node reconciliation incomplete"
+        );
     }
 }
 

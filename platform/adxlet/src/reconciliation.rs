@@ -21,7 +21,7 @@ pub(crate) use periodic::ComparisonBasis;
 pub(crate) use periodic::{ReconciliationOutcome, StaleReason};
 pub(crate) use queue::AuthorityTasks;
 pub use stats::ReconciliationStats;
-pub(crate) use stats::{Counters, Cycle};
+pub(crate) use stats::{Counters, StaleSeries};
 
 fn terminal_without_execution(record: &EnvironmentRecord) -> bool {
     matches!(

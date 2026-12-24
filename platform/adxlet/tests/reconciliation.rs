@@ -1068,20 +1068,119 @@ async fn periodic_revoked_ownership_still_drains_accepted_work() {
     }
 }
 
+async fn running_catalog(ids: &[&str], batch: usize) -> (Adxlet, authority::Fixture) {
+    let backend = Arc::new(Backend::default());
+    *backend.actual.lock().unwrap() = ids.iter().map(|id| observed(id)).collect();
+    let node = manager(&backend)
+        .with_reconciliation_policy(Duration::from_secs(3600), batch)
+        .unwrap();
+    let mut fixture = authority::Fixture::new().await;
+    *fixture.authority.records.lock().unwrap() = ids
+        .iter()
+        .map(|id| record(id, EnvironmentState::Running).try_into().unwrap())
+        .collect();
+    fixture.start_reporting(&node, Duration::from_secs(2), Duration::from_secs(60));
+    assert!(node
+        .metrics()
+        .contains("adx_node_reconciliation_last_success_timestamp_seconds 0\n"));
+    fixture.cycle(&node).await.unwrap();
+    (node, fixture)
+}
+
+fn stale_record(id: &str) -> adx_protocol::control::EnvironmentRecord {
+    let mut stale = record(id, EnvironmentState::Pending);
+    stale.runtime.ip = None;
+    stale.try_into().unwrap()
+}
+
+#[tokio::test]
+async fn pending_batches_preserve_stale_warnings_until_a_new_session() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
+    let (node, mut fixture) = running_catalog(&["a", "b", "c", "d", "e"], 1).await;
+    let running = fixture.authority.records.lock().unwrap().clone();
+    // FIFO with a one-object budget alternates stale records and healthy peers.
+    // A successful batch still has queued work, including stale retries.
+    for (index, id) in [(0, "a"), (2, "c"), (4, "e")] {
+        fixture.authority.records.lock().unwrap()[index] = stale_record(id);
+    }
+    for stale in [true, false, true, false, true] {
+        let result = fixture.cycle(&node).await;
+        if stale {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::Aborted);
+        } else {
+            result.unwrap();
+        }
+        assert!(node.accepting_allocations());
+    }
+    let metrics = node.metrics();
+    for (outcome, value) in [("complete", 1), ("pending", 2), ("stale_catalog", 3)] {
+        assert!(metrics.contains(&format!(
+            "adx_node_reconciliation_total{{outcome=\"{outcome}\"}} {value}\n"
+        )));
+    }
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2]["level"], "WARN");
+
+    // A new handshake discards the old warning without a spurious recovery.
+    *fixture.authority.records.lock().unwrap() = running;
+    fixture
+        .authority
+        .requires_handshake
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        fixture.cycle(&node).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(fixture.registration.reconciling);
+    assert!(!node.accepting_allocations());
+    fixture.cycle(&node).await.unwrap();
+    fixture.authority.records.lock().unwrap()[0] = stale_record("a");
+    assert_eq!(
+        fixture.cycle(&node).await.unwrap_err().code(),
+        tonic::Code::Aborted
+    );
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[3]["level"], "WARN");
+    assert_eq!(events[4]["level"], "DEBUG");
+    assert_eq!(events[4]["fields"]["stale_rounds"], 1);
+}
+
+#[tokio::test]
+async fn a_conflict_takes_precedence_over_stale_in_the_same_batch() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
+    let (node, mut fixture) = running_catalog(&["old", "peer"], 2).await;
+    let mut conflict = record("peer", EnvironmentState::Running);
+    conflict.spec.image = "changed".into();
+    *fixture.authority.records.lock().unwrap() =
+        vec![stale_record("old"), conflict.try_into().unwrap()];
+    assert_eq!(
+        fixture.cycle(&node).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(node.accepting_allocations());
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["level"], "WARN");
+    assert_eq!(events[0]["fields"]["reason"], "incomplete");
+    let metrics = node.metrics();
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"incomplete\"} 1\n"));
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"stale_catalog\"} 0\n"));
+}
+
 #[tokio::test]
 async fn stale_catalog_logs_only_warn_when_persistent_and_recover_once() {
     use tracing_subscriber::util::SubscriberInitExt;
     let logs = log_buffer::LogBuffer::default();
     let _guard = logs.subscriber().set_default();
-    let backend = Arc::new(Backend::default());
-    *backend.actual.lock().unwrap() = vec![observed("kept")];
-    let node = manager(&backend);
-    let mut fixture = authority::Fixture::new().await;
-    let running = record("kept", EnvironmentState::Running);
-    *fixture.authority.records.lock().unwrap() = vec![running.clone().try_into().unwrap()];
+    let (node, mut fixture) = running_catalog(&["kept"], 128).await;
+    let running = fixture.authority.records.lock().unwrap().clone();
     let last_success = "adx_node_reconciliation_last_success_timestamp_seconds";
-    assert!(node.metrics().contains(&format!("{last_success} 0\n")));
-    fixture.cycle(&node).await.unwrap();
     let metrics = node.metrics();
     assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"complete\"} 1\n"));
     assert!(
@@ -1094,9 +1193,7 @@ async fn stale_catalog_logs_only_warn_when_persistent_and_recover_once() {
             > 0
     );
     for rounds in [1, 4, 1] {
-        let mut stale = record("kept", EnvironmentState::Pending);
-        stale.runtime.ip = None;
-        *fixture.authority.records.lock().unwrap() = vec![stale.try_into().unwrap()];
+        *fixture.authority.records.lock().unwrap() = vec![stale_record("kept")];
         for _ in 0..rounds {
             assert_eq!(
                 fixture.cycle(&node).await.unwrap_err().code(),
@@ -1104,7 +1201,7 @@ async fn stale_catalog_logs_only_warn_when_persistent_and_recover_once() {
             );
             assert!(node.accepting_allocations());
         }
-        *fixture.authority.records.lock().unwrap() = vec![running.clone().try_into().unwrap()];
+        *fixture.authority.records.lock().unwrap() = running.clone();
         fixture.cycle(&node).await.unwrap();
         fixture.cycle(&node).await.unwrap();
     }
@@ -1117,7 +1214,7 @@ async fn stale_catalog_logs_only_warn_when_persistent_and_recover_once() {
         levels,
         ["DEBUG", "DEBUG", "DEBUG", "WARN", "DEBUG", "INFO", "DEBUG"]
     );
-    assert_eq!(events[3]["fields"]["consecutive"], 3);
+    assert_eq!(events[3]["fields"]["stale_rounds"], 3);
     assert_eq!(events[5]["fields"]["stale_rounds"], 4);
     assert!(node
         .metrics()

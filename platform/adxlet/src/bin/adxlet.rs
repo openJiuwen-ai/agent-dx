@@ -820,7 +820,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let (reporting, reporting_task) = adxlet::node_reconciliation::NodeReporting::new(
+    let (mut reporting, reporting_task) = adxlet::node_reconciliation::NodeReporting::new(
         (*manager).clone(),
         coordinator.clone(),
         registration.clone(),
@@ -855,7 +855,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The cycle logs its typed result before returning the RPC status.
             let _ = adxlet::node_reconciliation::reconcile_node(
                 &mut coordinator,
-                &reporting,
+                &mut reporting,
                 &manager,
                 journal.as_deref(),
                 report_timeout,

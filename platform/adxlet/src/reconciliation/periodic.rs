@@ -34,6 +34,8 @@ pub(crate) enum StaleReason {
 
 pub(crate) enum ReconciliationOutcome {
     Complete,
+    // The selected batch completed, but more objects or audit work remain.
+    Backlog,
     Pending,
     StaleCatalog(StaleReason),
     Incomplete(Error),

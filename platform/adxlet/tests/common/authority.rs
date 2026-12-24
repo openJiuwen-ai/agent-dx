@@ -419,7 +419,7 @@ impl Fixture {
             self.registration = registration;
         }
         self.start_reporting(manager, Duration::from_secs(2), Duration::from_millis(10));
-        let reporting = self.reporting.as_ref().unwrap();
+        let reporting = self.reporting.as_mut().unwrap();
         let result = adxlet::node_reconciliation::reconcile_node(
             &mut self.client,
             reporting,

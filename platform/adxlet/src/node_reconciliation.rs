@@ -1,9 +1,5 @@
 //! Backend-independent node authority cycle, shared by startup and periodic reports.
-use crate::{
-    journal::JournalSink,
-    reconciliation::{Cycle, ReconciliationOutcome},
-    Adxlet,
-};
+use crate::{journal::JournalSink, reconciliation::ReconciliationOutcome, Adxlet};
 use adx_protocol::{control as pb, status};
 use adx_transport::rpc::RpcChannel;
 use std::{future::Future, sync::atomic::Ordering, time::Duration};
@@ -103,15 +99,33 @@ async fn inspect(
 /// Live comparisons enqueue at most one task per Environment, so a slow or failed
 /// controller cannot close other Environments' admission. An unavailable catalog
 /// is never interpreted as empty; ordinary read failures preserve admission.
+/// Reuse the same reporter across cycles to retain session-local warning history.
 pub async fn reconcile_node(
     coordinator: &mut Coordinator,
-    reporting: &NodeReporter,
+    reporting: &mut NodeReporter,
     manager: &Adxlet,
     journal: Option<&JournalSink>,
     timeout: Duration,
     report_interval: Duration,
 ) -> Result<(), Status> {
-    let mut outcome = Cycle::Error;
+    if manager.is_stopping() {
+        let mut state = reporting.state();
+        return report(
+            manager,
+            reporting,
+            state.generation,
+            &mut state.registration,
+            &mut false,
+        )
+        .await
+        .inspect_err(|error| {
+            adx_observability::warn!(
+                accepting_allocations = manager.accepting_allocations(), %error,
+                "authoritative node reconciliation incomplete"
+            );
+        });
+    }
+    let mut observation = Observation::default();
     let result = run_cycle(
         coordinator,
         reporting,
@@ -119,36 +133,33 @@ pub async fn reconcile_node(
         journal,
         timeout,
         report_interval,
-        &mut outcome,
+        &mut observation,
     )
     .await;
-    manager.observe_cycle(outcome, result.as_ref().err()).await;
+    manager.observe_cycle(&mut reporting.stale, observation, result.as_ref().err());
     result
+}
+
+// Keep diagnostics separate from the RPC result. A failed retry must not
+// replace the original comparison error seen by the caller.
+#[derive(Default)]
+pub(crate) struct Observation {
+    pub comparison: Option<ReconciliationOutcome>,
+    pub retry_report: Option<Result<bool, Status>>,
 }
 
 async fn run_cycle(
     coordinator: &mut Coordinator,
-    reporting: &NodeReporter,
+    reporting: &mut NodeReporter,
     manager: &Adxlet,
     journal: Option<&JournalSink>,
     timeout: Duration,
     report_interval: Duration,
-    outcome: &mut Cycle,
+    observation: &mut Observation,
 ) -> Result<(), Status> {
     let state = reporting.state();
     let generation = state.generation;
     let mut registration = state.registration;
-    if manager.is_stopping() {
-        *outcome = Cycle::ReportOnly;
-        return report(
-            manager,
-            reporting,
-            generation,
-            &mut registration,
-            &mut false,
-        )
-        .await;
-    }
     let was_live = *manager.lifecycle_ready.read().await;
     // Admission can close after a failed cleanup/report. That does not make
     // already recovered controllers need startup recovery again.
@@ -166,9 +177,9 @@ async fn run_cycle(
     }
     let mut catalog_received = false;
     let mut catalog_retry = false;
-    let mut stale = None;
     let mut handshake_required = false;
     if !periodic {
+        reporting.stale = Default::default();
         manager.authority_reconciling.store(true, Ordering::Release);
         pause_lifecycle_reporting(manager).await;
         reporting.begin_recovery(generation, false).await?;
@@ -192,16 +203,16 @@ async fn run_cycle(
         reporting.begin_recovery(generation, true).await?;
         let recovery = async {
             if let Some(basis) = basis {
-                match manager
+                let outcome = manager
                     .compare_live(basis, catalog, report_interval)
                     .await
                     .map_err(|error| {
                         manager.authority_reconciling.store(true, Ordering::Release);
                         catalog_retry = true;
                         status(error)
-                    })? {
-                    ReconciliationOutcome::Complete => {
-                        *outcome = Cycle::Complete;
+                    })?;
+                match observation.comparison.insert(outcome) {
+                    ReconciliationOutcome::Complete | ReconciliationOutcome::Backlog => {
                         if !manager.recovery_complete.load(Ordering::Acquire) {
                             let state = manager.live_reconciliation.lock().await;
                             if state.applied.is_some() && state.applied == state.received {
@@ -209,21 +220,19 @@ async fn run_cycle(
                             }
                         }
                     }
-                    ReconciliationOutcome::Pending => *outcome = Cycle::Pending,
-                    ReconciliationOutcome::StaleCatalog(reason) => {
-                        stale = Some(reason);
+                    ReconciliationOutcome::Pending => (),
+                    ReconciliationOutcome::StaleCatalog(_) => {
                         catalog_retry = true;
                         return Err(Status::aborted("node authority catalog advanced"));
                     }
                     ReconciliationOutcome::Incomplete(error) => {
-                        *outcome = Cycle::Incomplete;
                         if !manager.recovery_complete.load(Ordering::Acquire) {
                             manager
                                 .record_recovery_result(&Err(error.clone()))
                                 .map_err(status)?;
                         }
                         catalog_retry = true;
-                        return Err(status(error));
+                        return Err(status(error.clone()));
                     }
                 }
                 Ok(())
@@ -253,7 +262,6 @@ async fn run_cycle(
                     catalog_retry = true;
                     status(error)
                 })?;
-                *outcome = Cycle::Complete;
                 let result = manager
                     .reconcile_recovery(records, snapshots, retained.artifacts.clone(), journal)
                     .await
@@ -287,28 +295,17 @@ async fn run_cycle(
         // Never turn a transport failure into an empty catalog or node outage.
         registration.reconciling = false;
         if catalog_retry {
-            match report(
+            let retry = report(
                 manager,
                 reporting,
                 generation,
                 &mut registration,
                 &mut handshake_required,
             )
-            .await
-            {
-                // Only a confirmed live report can make an ordinary stale read benign.
-                Ok(()) => {
-                    if let Some(reason) = stale {
-                        *outcome = Cycle::Stale {
-                            reason,
-                            live: was_live
-                                && !registration.reconciling
-                                && registration.accepting_allocations,
-                        };
-                    }
-                }
-                Err(error) => *outcome = Cycle::ReportFailed(Box::new(error)),
-            }
+            .await;
+            observation.retry_report = Some(retry.map(|()| {
+                was_live && !registration.reconciling && registration.accepting_allocations
+            }));
             if handshake_required {
                 manager.authority_reconciling.store(true, Ordering::Release);
                 manager.reconciliation_requested.notify_one();
