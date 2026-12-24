@@ -293,6 +293,18 @@ impl EnvironmentSpec {
         (bootstrap.r#type == "bind").then_some(bootstrap)
     }
 
+    /// Starts from snapshots and Coordinator recovery placements keep
+    /// the captured bootstrap. Only fresh VM starts may use the node's drive.
+    pub fn restoring_runtime(&self) -> bool {
+        self.scheduling.recovering || self.snapshot_id.is_some()
+    }
+
+    pub fn vm_bootstrap(&self) -> Option<&str> {
+        let boot = &self.runtime_profile.as_ref()?.bootstrap;
+        (runtime_profile::uses_vm_bootstrap(&self.runtime_class) && boot.r#type == "erofs")
+            .then_some(boot.root.as_str())
+    }
+
     /// Keep the packaged path in the profile. Only runsc splits the guest mount.
     pub fn envd_bind(&self) -> Option<&runtime_profile::RuntimeProfile> {
         self.envd.as_ref()?;
@@ -334,7 +346,8 @@ impl EnvironmentSpec {
         }
         if let Some(environment) = &self.runtime_profile {
             environment.validate()?;
-            if environment.bootstrap.r#type == "bind" {
+            let bind = environment.bootstrap.r#type == "bind";
+            if bind {
                 if self.runtime_class != environment.rootfs.runtime_class {
                     return Err(Error::Invalid("Execd bind runtime mismatch".into()));
                 }
@@ -344,20 +357,22 @@ impl EnvironmentSpec {
                         "Execd-only bind cannot supply additional guest services".into(),
                     ));
                 }
-                if self.execution.mounts.iter().any(|mount| {
+            }
+            if (bind || self.vm_bootstrap().is_some())
+                && self.execution.mounts.iter().any(|mount| {
                     let path = std::path::Path::new(&mount.target);
-                    ["/__adx", "/__adx_init"]
-                        .into_iter()
-                        .chain(envd.then_some("/__envd"))
+                    std::iter::once(environment.bootstrap.target.as_str())
+                        .chain(bind.then_some("/__adx_init"))
+                        .chain(self.envd_bind().map(|_| "/__envd"))
                         .any(|target| {
                             path.starts_with(target)
                                 || std::path::Path::new(target).starts_with(path)
                         })
-                }) {
-                    return Err(Error::Invalid(
-                        "mount conflicts with a platform bootstrap directory".into(),
-                    ));
-                }
+                })
+            {
+                return Err(Error::Invalid(
+                    "mount conflicts with a platform bootstrap directory".into(),
+                ));
             }
         } else if self.image.trim().is_empty() && self.execution.rootfs.is_none() {
             return Err(Error::Invalid(

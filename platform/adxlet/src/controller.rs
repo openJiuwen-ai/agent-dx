@@ -2076,6 +2076,21 @@ impl Controller {
         Ok(result)
     }
 
+    // Keep the recorded spec intact for Coordinator and replay. Explicit execution
+    // roots still take precedence over this deployment default in sandboxd.
+    fn select_vm_artifacts(&self, execution: &mut EnvironmentSpec) {
+        if execution.restoring_runtime() || execution.vm_bootstrap().is_none() {
+            return;
+        }
+        if let (Some(profile), Some((root, drive))) = (
+            execution.runtime_profile.as_mut(),
+            self.services.runtime.vm_artifacts(),
+        ) {
+            root.clone_into(&mut profile.rootfs.path);
+            drive.clone_into(&mut profile.bootstrap.root);
+        }
+    }
+
     async fn start_attempt(
         &mut self,
         restart: bool,
@@ -2158,12 +2173,16 @@ impl Controller {
                     .await?;
             }
             let token = self.prepare_runtime_control()?;
-            let execution = self
+            let mut execution = self
                 .services
                 .sink
                 .prepare_execution(&self.record, &previous_runtime_id)
                 .await?;
             self.create_stage(adx_core::observation::CreateStage::RuntimeStart);
+            let restoring = restore_checkpoint || self.record.spec.snapshot_id.is_some();
+            if !restart && !restoring {
+                self.select_vm_artifacts(&mut execution);
+            }
             let launch = crate::RuntimeLaunch {
                 spec: &execution,
                 control_token: Some(&token),
@@ -2180,7 +2199,7 @@ impl Controller {
                             "restart.count",
                             self.record.restart_attempts.to_string(),
                         );
-                        if restore_checkpoint || self.record.spec.snapshot_id.is_some() {
+                        if restoring {
                             let cp = self
                                 .record
                                 .checkpoint

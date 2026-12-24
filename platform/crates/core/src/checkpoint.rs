@@ -11,6 +11,9 @@ pub const RECOVERY_OCI_NODE: &str = "ADX_RECOVERY_OCI";
 /// root in the artifact's shared storage scope.
 pub const RECOVERY_EXECD_HISTORY: &str = "ADX_RECOVERY_EXECD_HISTORY";
 
+/// Node label for the deployment-owned VM bootstrap drive, not checkpoint evidence.
+pub const VM_BOOTSTRAP: &str = "ADX_RECOVERY_VM_BOOTSTRAP";
+
 /// Verified host tree for the fixed read-only bind at /__adx.
 pub const RECOVERY_EXECD_BIND: &str = "ADX_RECOVERY_EXECD_BIND";
 /// Digest of the measured executable inside that tree.

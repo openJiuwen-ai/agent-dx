@@ -16,6 +16,7 @@ fn runtime_profile(
             image: rootfs_image.into(),
             readonly: false,
         },
+        vm_bootstrap: None,
         bootstrap: Bootstrap {
             r#type: bootstrap_type.into(),
             root: root.into(),
@@ -131,4 +132,23 @@ fn bind_is_specific_to_the_digest_tree_and_runtime_entrypoint() {
     value.bootstrap.root = root;
     value.bootstrap.entrypoint = vec!["/__adx/bin/sh".into()];
     assert!(value.validate().is_err());
+}
+
+#[test]
+fn vm_bootstrap_requires_a_separate_absolute_drive_and_a_known_runtime() {
+    let root = format!("/opt/adx/runtime/execd/{}", "a".repeat(64));
+    let mut profile = runtime_profile("local", "/root.img", "", "bind", &root, "");
+    for invalid in ["boot.img", "/root.img", "/tmp/../boot.img"] {
+        profile.vm_bootstrap = Some(invalid.into());
+        assert!(profile.validate().is_err());
+    }
+    profile.vm_bootstrap = Some("/boot.img".into());
+    profile.validate().unwrap();
+    for runtime in ["runc", "runsc", "supervisor", "conch", "unknown"] {
+        let mut selected = profile.clone();
+        selected.select_runtime(runtime);
+        assert_eq!(selected.bootstrap.r#type, "bind");
+        assert_eq!(selected.bootstrap.root, root);
+        assert_eq!(selected.validate().is_ok(), runtime != "unknown");
+    }
 }

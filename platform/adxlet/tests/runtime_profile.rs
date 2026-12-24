@@ -525,3 +525,44 @@ fn independent_erofs_bootstrap_is_mounted_for_both_roots() {
         }
     }
 }
+
+#[test]
+fn vm_bootstrap_uses_only_the_node_drive_for_both_roots() {
+    let mut value = serde_json::to_value(bind_profile()).unwrap();
+    let drive = "/opt/adx/runtime/bootstrap.erofs";
+    value["vm_bootstrap"] = json!(drive);
+    let profile: RuntimeProfile = serde_json::from_value(value).unwrap();
+    let config = Config {
+        runtime_profile: Some(profile.clone()),
+        ..Default::default()
+    };
+    for class in ["kata", "firecracker", "firecracker-pvm"] {
+        for image in ["", "ubuntu:24.04"] {
+            let mut wanted = spec(image);
+            wanted.runtime_class = class.into();
+            let mut selected = profile.clone();
+            selected.select_runtime(class);
+            wanted.runtime_profile = Some(selected);
+            let request = start_request((&wanted).into(), "i", 1, &[], &config).unwrap();
+            assert_eq!(request.runtime, class);
+            assert_eq!(request.command, [adx_core::runtime_profile::EXECD_ENTRY]);
+            assert_eq!(request.mounts.len(), if class == "kata" { 2 } else { 1 });
+            let boot = &request.mounts[0];
+            assert_eq!(boot.r#type, "erofs");
+            assert_eq!(boot.options, ["ro"]);
+            assert_eq!(boot.target, "/__adx");
+            assert_eq!(
+                boot.source,
+                Some(proto::mount::Source::HostPath(drive.into()))
+            );
+            if class == "kata" {
+                assert_eq!(request.mounts[1].target, "/dev/pts");
+            }
+            wanted.execution.mounts = vec![host_mount("/__adx/usr/local/bin")];
+            assert!(start_request((&wanted).into(), "i", 1, &[], &config).is_err());
+            wanted.execution.mounts.clear();
+            wanted.runtime_profile.as_mut().unwrap().bootstrap.root = "/other.img".into();
+            assert!(start_request((&wanted).into(), "i", 1, &[], &config).is_err());
+        }
+    }
+}

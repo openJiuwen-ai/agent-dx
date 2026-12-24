@@ -483,6 +483,28 @@ fn runtime_dir(package: &Path) -> PathBuf {
         .join("runtime")
 }
 
+fn local_bootstrap(package: &Path, class: &str) -> Result<adx_core::runtime_profile::Bootstrap> {
+    use adx_core::runtime_profile::{bind_entry, uses_vm_bootstrap, EXECD_ENTRY};
+    let (kind, root, entry) = if uses_vm_bootstrap(class) {
+        (
+            "erofs",
+            runtime_dir(package).join("execd/bootstrap"),
+            EXECD_ENTRY,
+        )
+    } else {
+        let entry = bind_entry(class).ok_or("unsupported runtime class for local bootstrap")?;
+        ("bind", runtime_dir(package).join("execd"), entry)
+    };
+    Ok(adx_core::runtime_profile::Bootstrap {
+        r#type: kind.into(),
+        root: root.display().to_string(),
+        image: String::new(),
+        target: "/__adx".into(),
+        entrypoint: vec![entry.into()],
+        image_process_config: adx_core::runtime_profile::DEFAULT_IMAGE_PROCESS_CONFIG.into(),
+    })
+}
+
 impl Deployment {
     pub fn load(path: &Path) -> Result<Self> {
         if !matches!(
@@ -509,14 +531,11 @@ impl Deployment {
             let runtime = &value["runtime_profile"];
             if runtime.get("bootstrap").is_none() && runtime["rootfs"]["type"] == "local" {
                 let package = value["package_dir"].as_str().ok_or("missing package_dir")?;
-                let entry = runtime["rootfs"]["runtime_class"]
+                let class = runtime["rootfs"]["runtime_class"]
                     .as_str()
-                    .and_then(adx_core::runtime_profile::bind_entry)
-                    .ok_or("unsupported runtime class for local bootstrap")?;
-                value["runtime_profile"]["bootstrap"] = serde_json::json!({
-                    "type": "bind", "root": runtime_dir(Path::new(package)).join("execd"),
-                    "target": "/__adx", "entrypoint": [entry]
-                });
+                    .unwrap_or_default();
+                value["runtime_profile"]["bootstrap"] =
+                    serde_json::to_value(local_bootstrap(Path::new(package), class)?)?;
             }
             serde_json::from_value(value)
                 .map_err(|error| format!("invalid deployment configuration: {error}"))?
@@ -580,9 +599,7 @@ impl Deployment {
         let Some(runtime) = &mut self.runtime_profile else {
             return Ok(());
         };
-        let Some(entry) = bind_entry(&runtime.rootfs.runtime_class) else {
-            return Ok(());
-        };
+        let class = &runtime.rootfs.runtime_class;
         let boot = &mut runtime.bootstrap;
         let image = &runtime.rootfs.path;
         let packaged = boot.r#type == "erofs"
@@ -599,6 +616,10 @@ impl Deployment {
         let metadata = self.package_dir.join("runtime/adx-runtime-rootfs.json");
         let root = match fs::read(metadata) {
             Ok(bytes) if serde_json::from_slice::<Value>(&bytes)?["layout"] == "split-v1" => {
+                if adx_core::runtime_profile::uses_vm_bootstrap(class) {
+                    *boot = local_bootstrap(&self.package_dir, class)?;
+                    return Ok(());
+                }
                 runtime_dir(&self.package_dir).join("execd")
             }
             Ok(_) => return Ok(()),
@@ -611,6 +632,9 @@ impl Deployment {
                 bundled.join("execd")
             }
             Err(error) => return Err(error.into()),
+        };
+        let Some(entry) = bind_entry(class) else {
+            return Ok(());
         };
         boot.r#type = "bind".into();
         boot.root = root.display().to_string();
@@ -1004,11 +1028,13 @@ impl Deployment {
         });
         if let Some(profile) = &mut runtime {
             let boot = &mut profile.bootstrap;
-            if let Some(root) = boot
-                .root
-                .strip_suffix("/execd")
-                .filter(|_| boot.r#type == "bind")
-            {
+            let installed = runtime_dir(&self.package_dir);
+            let drives = installed.join("execd/bootstrap");
+            // Like a bind parent, the default VM directory is resolved only at render time.
+            // Explicit EROFS files (including managed runtime paths) stay untouched.
+            let packaged_vm = boot.r#type == "erofs" && Path::new(&boot.root) == drives;
+            let bind = boot.r#type == "bind" && boot.root.ends_with("/execd");
+            if bind || packaged_vm {
                 let manifest: Value =
                     serde_json::from_slice(&fs::read(self.package_dir.join("manifest.json"))?)?;
                 let digest = |key: &str| {
@@ -1020,7 +1046,7 @@ impl Deployment {
                 if Path::new(&profile.rootfs.path)
                     == self.package_dir.join("runtime/adx-runtime-rootfs.img")
                 {
-                    profile.rootfs.path = runtime_dir(&self.package_dir)
+                    profile.rootfs.path = installed
                         .join(format!(
                             "{}.erofs",
                             digest("runtime/adx-runtime-rootfs.img")?
@@ -1028,7 +1054,25 @@ impl Deployment {
                         .display()
                         .to_string();
                 }
-                boot.root = format!("{root}/execd/{}", digest("runtime/adx-execd")?);
+                let drive = || -> Result<String> {
+                    Ok(drives
+                        .join(format!("{}.erofs", digest("runtime/adx-bootstrap.img")?))
+                        .display()
+                        .to_string())
+                };
+                if packaged_vm {
+                    boot.root = drive()?;
+                } else {
+                    // Custom bind trees and older packages retain their own configuration.
+                    if profile.vm_bootstrap.is_none()
+                        && Path::new(&boot.root) == installed.join("execd")
+                        && manifest["files"].get("runtime/adx-bootstrap.img").is_some()
+                    {
+                        profile.vm_bootstrap = Some(drive()?);
+                    }
+                    boot.root.push('/');
+                    boot.root.push_str(digest("runtime/adx-execd")?);
+                }
                 profile.validate()?;
             }
         }
@@ -1300,6 +1344,9 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             &mut deployment.runtime_profile,
             patch["rootfs"]["runtime_class"].as_str(),
         ) {
+            if adx_core::runtime_profile::uses_vm_bootstrap(class) {
+                runtime.bootstrap = local_bootstrap(&deployment.package_dir, class)?;
+            }
             runtime.select_runtime(class);
         }
         let mut environment = serde_json::to_value(&deployment.runtime_profile)?;

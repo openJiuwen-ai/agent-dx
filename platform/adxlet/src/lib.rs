@@ -176,6 +176,11 @@ pub trait RuntimeDriver: Send + Sync {
         None
     }
 
+    /// Deployment-owned (default RootFS, EROFS bootstrap) paths for fresh VMs.
+    fn vm_artifacts(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// Unknown or non-local defaults cannot establish cross-node rootfs compatibility.
     fn runtime_rootfs_identity(&self) -> Option<RuntimeRootfsIdentity> {
         None

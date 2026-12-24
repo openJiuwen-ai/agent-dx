@@ -234,15 +234,22 @@ def install_execd(prefix: Path, source: Path, digest: str) -> Path:
 def install_runtime(prefix: Path, package: Path, files: dict) -> None:
     """Keep each executable in its own read-only bind directory."""
     runtime = prefix / "runtime"
-    if runtime.resolve() != runtime:
+    # Node images copy runtime/execd but may supply their own rootfs.
+    drives = runtime / "execd/bootstrap"
+    if drives.resolve() != drives:
         raise ValueError("invalid runtime directory")
-    image = files["runtime/adx-runtime-rootfs.img"]
-    artifacts = {"runtime/adx-init": runtime / "init/adx-init",
-                 "runtime/adx-runtime-rootfs.img": runtime / (image + ".erofs")}
+    drives.mkdir(exist_ok=True)
+    rootfs = "runtime/adx-runtime-rootfs.img"
+    bootstrap = "runtime/adx-bootstrap.img"
+    artifacts = {
+        "runtime/adx-init": runtime / "init/adx-init",
+        rootfs: runtime / (files[rootfs] + ".erofs"),
+        bootstrap: drives / (files[bootstrap] + ".erofs"),
+    }
     if ENVD_BINARY in files:
         artifacts[ENVD_BINARY] = runtime / "envd/envd"
     for name, path in artifacts.items():
-        executable = path.parent != runtime
+        executable = name not in (rootfs, bootstrap)
         if executable:
             directory = path.parent
             if directory.is_symlink():
