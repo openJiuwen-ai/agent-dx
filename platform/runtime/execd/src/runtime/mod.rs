@@ -38,6 +38,7 @@ mod envd;
 mod file_search;
 mod fs;
 mod httpserver;
+mod logging;
 mod probes;
 mod tunnel;
 mod upload_part;
@@ -175,7 +176,7 @@ impl control::CheckpointHooks for RuntimeHooks {
         Box::pin(async move {
             let path = crate::startup::restore_environment_file_path()
                 .ok_or_else(|| std::io::Error::other("restore environment is required"))?;
-            let environment = crate::startup::read_environment_file(&path)?;
+            let environment = crate::startup::read_environment_file(&path, log_warn)?;
             // The mask is checkpointed process state; reject a restore that
             // would keep a different mask than the environment now advertises.
             let saved = std::env::var_os(crate::umask::ENV);
@@ -492,16 +493,25 @@ async fn wait_for_runtime_ready(
     }
 }
 
+fn record_micros(key: &'static str, duration: Duration) {
+    use opentelemetry::{trace::TraceContextExt, Context, KeyValue};
+    Context::map_current(|context| {
+        context
+            .span()
+            .set_attribute(KeyValue::new(key, duration.as_micros() as i64));
+    });
+}
+
 pub(crate) fn log_info(args: std::fmt::Arguments<'_>) {
-    log_stdout("INFO", args);
+    logging::log(logging::Level::Info, args);
 }
 
 pub(crate) fn log_warn(args: std::fmt::Arguments<'_>) {
-    log_stderr("WARN", args);
+    logging::log(logging::Level::Warn, args);
 }
 
 pub(crate) fn log_error(args: std::fmt::Arguments<'_>) {
-    log_stderr("ERROR", args);
+    logging::log(logging::Level::Error, args);
 }
 
 /// Execd logs are written directly to stdout/stderr instead of going through
@@ -515,16 +525,6 @@ fn trace_suffix() -> String {
     } else {
         format!(" trace_id={trace_id} span_id={span_id}")
     }
-}
-
-fn log_stdout(level: &str, args: std::fmt::Arguments<'_>) {
-    let ts = format_local_timestamp();
-    println!("[{ts} {level}] {args}{}", trace_suffix());
-}
-
-fn log_stderr(level: &str, args: std::fmt::Arguments<'_>) {
-    let ts = format_local_timestamp();
-    eprintln!("[{ts} {level}] {args}{}", trace_suffix());
 }
 
 fn format_local_timestamp() -> String {
