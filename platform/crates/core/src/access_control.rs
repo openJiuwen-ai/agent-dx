@@ -37,14 +37,6 @@ pub fn validate_artifact_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Compile-time built-in runtime traffic monitors (Egress requirement,
-/// module M13). Single source for both consumers: the node-side monitor
-/// registry registers them on every node without deployment config, and
-/// the publish-time reference check accepts policies binding these names
-/// without cluster registration. Extending the list is a compile-time
-/// change: implement the in-process monitor contract and add one entry.
-pub const BUILTIN_MONITORS: &[&str] = &["byte_budget", "byte_rate", "duration", "token_budget"];
-
 /// Monitor-name shape shared by the node-side registry and policy
 /// bindings: lowercase letters, digits, `-` and `_`, 1..64 characters
 /// (module M13).
@@ -68,12 +60,12 @@ pub const MAX_MONITORS_PER_RULE: usize = 8;
 pub const MAX_MONITOR_CONFIG_BYTES: usize = 64 * 1024;
 
 /// One runtime traffic monitor bound to a rule (module M13): the monitor
-/// name — a compile-time built-in or a cluster-registered remote monitor —
-/// plus the binding's configuration object. The configuration is opaque to
-/// access control: its meaning is defined by the named monitor, and remote
-/// monitors receive it verbatim. Only the HTTP rule family may bind
-/// monitors; the shape is checked by [`MonitorBinding::validate`], the
-/// name's registration by the Coordinator's publish-time reference check.
+/// name — a monitor configured on the deployment — plus the binding's
+/// configuration object. The configuration is opaque to access control: its
+/// meaning is defined by the named monitor, and configured monitors receive
+/// it verbatim. Only the HTTP rule family may bind monitors; the shape is
+/// checked by [`MonitorBinding::validate`], the name's registration by the
+/// Coordinator's publish-time reference check.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MonitorBinding {
@@ -938,17 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn builtin_monitor_names_are_well_formed_and_unique() {
-        for name in BUILTIN_MONITORS {
-            assert!(validate_monitor_name(name).is_ok(), "{name}");
-        }
-        let mut sorted = BUILTIN_MONITORS.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), BUILTIN_MONITORS.len());
-    }
-
-    #[test]
     fn monitor_name_shape_is_enforced() {
         assert!(validate_monitor_name("byte-budget_2").is_ok());
         assert!(validate_monitor_name(&"m".repeat(64)).is_ok());
@@ -974,8 +955,8 @@ mod tests {
     fn http_rules_bind_monitors_within_the_published_bounds() {
         let mut policy = definition("code-pr", vec![http_rule("create-pr", "code.example.com")]);
         policy.rules[0].monitors = vec![
-            monitor_binding("byte_budget", serde_json::json!({"maxRequestBytes": 1024})),
-            monitor_binding("duration", serde_json::json!({})),
+            monitor_binding("ext_budget", serde_json::json!({"maxRequestBytes": 1024})),
+            monitor_binding("ext_duration", serde_json::json!({})),
         ];
         assert!(policy.validate().is_ok());
 
@@ -989,14 +970,14 @@ mod tests {
                 },
                 "credentialBindingRef": {"id": "cb-code-pr", "version": 1},
                 "monitors": [
-                    {"name": "byte_budget", "config": {"maxRequestBytes": 1048576}},
-                    {"name": "token_budget", "config": {"maxTokens": 4096}}
+                    {"name": "ext_budget", "config": {"maxRequestBytes": 1048576}},
+                    {"name": "ext_tokens", "config": {"maxTokens": 4096}}
                 ]
             }]
         }"#;
         let parsed: PolicyDefinition = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.rules[0].monitors.len(), 2);
-        assert_eq!(parsed.rules[0].monitors[0].name, "byte_budget");
+        assert_eq!(parsed.rules[0].monitors[0].name, "ext_budget");
         assert!(parsed.validate().is_ok());
 
         // Rules without monitors serialize without the field.
@@ -1022,13 +1003,13 @@ mod tests {
             serde_json::json!([1, 2]),
             serde_json::Value::Null,
         ] {
-            policy.rules[0].monitors = vec![monitor_binding("byte_budget", config.clone())];
+            policy.rules[0].monitors = vec![monitor_binding("ext_budget", config.clone())];
             assert!(policy.validate().is_err(), "{config}");
         }
 
         // Serialized config is bounded at 64 KiB.
         policy.rules[0].monitors = vec![monitor_binding(
-            "byte_budget",
+            "ext_budget",
             serde_json::json!({"payload": "x".repeat(MAX_MONITOR_CONFIG_BYTES)}),
         )];
         assert!(policy.validate().is_err());
