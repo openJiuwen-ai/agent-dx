@@ -568,6 +568,7 @@ impl PeerBatchDirectory {
         max_entries: usize,
         max_bytes: usize,
     ) -> Result<Option<Vec<OsString>>> {
+        let _change = self._root_use.directory_change();
         self.directory
             .read_dir_bounded(max_entries, max_bytes)
             .map_err(Error::from)
@@ -846,6 +847,40 @@ impl OwnerFsPeerExecutor {
     ) -> Result<()> {
         self.local
             .peer_release_file_lock_session(peer, access, scope)
+    }
+
+    /// Validate a batch of cached directory observations. The caller has
+    /// frozen its batch before sending this request. No future request can
+    /// use this confirmation, so revocation never waits for a remote ACK.
+    pub(in crate::node) fn directory_query(
+        &self,
+        peer: &str,
+        access: &PresentedRootAccess,
+        known: u64,
+        read: impl FnOnce() -> Result<files::OwnerEntry>,
+    ) -> Result<(Option<files::OwnerEntry>, u64)> {
+        let enabled = self.local.roots.directory_cache && !self.local.native_home_enabled();
+        if enabled && known != 0 {
+            // Includes the first-share invalidation barrier. The following
+            // locked version sample is the entire local read: no disk access
+            // or in-flight guard can outlive this observation.
+            self.local.validate_peer(access, peer, RootRight::Lookup)?;
+        }
+        let version = if enabled {
+            self.local.roots.directory_version(&access.id)
+        } else {
+            0
+        };
+        if known != 0 && known == version {
+            return Ok((None, known));
+        }
+        let entry = read()?;
+        let version = if entry.attributes.kind == FileKind::Directory {
+            version
+        } else {
+            0
+        };
+        Ok((Some(entry), version))
     }
 
     pub fn lookup(
@@ -3425,7 +3460,7 @@ impl LocalOwnerFs {
         path: &OsStr,
         expected: &files::FileIdentity,
         right: RootRight,
-    ) -> Result<(StoragePath, FileAttributes)> {
+    ) -> Result<(StoragePath, FileAttributes, root::RootUse)> {
         self.validate_peer(access, peer_node_id, right)?;
         let relative = storage_path_from_os(path)?;
         let _namespace_guard = self.namespace_lock.lock().map_err(|_| poisoned())?;
@@ -3435,7 +3470,7 @@ impl LocalOwnerFs {
             .data_dir()
             .join_path(&relative)
             .map_err(Error::from)?;
-        Ok((physical, entry.attributes))
+        Ok((physical, entry.attributes, root_use))
     }
 
     fn peer_getxattr(
@@ -3448,7 +3483,7 @@ impl LocalOwnerFs {
         name: &OsStr,
     ) -> Result<Vec<u8>> {
         validate_user_xattr_name(name)?;
-        let (physical, attributes) =
+        let (physical, attributes, _root) =
             self.peer_xattr_target(peer_node_id, access, path, expected, RootRight::Read)?;
         authorize_read(ctx, &attributes)?;
         self.disk.get_xattr(&physical, name).map_err(Error::from)
@@ -3462,7 +3497,7 @@ impl LocalOwnerFs {
         path: &OsStr,
         expected: &files::FileIdentity,
     ) -> Result<Vec<u8>> {
-        let (physical, attributes) =
+        let (physical, attributes, _root) =
             self.peer_xattr_target(peer_node_id, access, path, expected, RootRight::Read)?;
         authorize_read(ctx, &attributes)?;
         let list = self.disk.list_xattr(&physical).map_err(Error::from)?;
@@ -3482,7 +3517,7 @@ impl LocalOwnerFs {
         flags: i32,
     ) -> Result<()> {
         validate_user_xattr_name(name)?;
-        let (physical, attributes) =
+        let (physical, attributes, _root) =
             self.peer_xattr_target(peer_node_id, access, path, expected, RootRight::Write)?;
         authorize_write(ctx, &attributes)?;
         self.disk
@@ -3500,7 +3535,7 @@ impl LocalOwnerFs {
         name: &OsStr,
     ) -> Result<()> {
         validate_user_xattr_name(name)?;
-        let (physical, attributes) =
+        let (physical, attributes, _root) =
             self.peer_xattr_target(peer_node_id, access, path, expected, RootRight::Write)?;
         authorize_write(ctx, &attributes)?;
         self.disk.remove_xattr(&physical, name).map_err(Error::from)
@@ -3711,7 +3746,7 @@ impl LocalOwnerFs {
             .roots
             .local_root_data_dir(&access.id)?
             .ok_or_else(|| Error::coded(afs_error::NODE_VFS_NOT_FOUND, "root not found on Home"))?;
-        self.ensure_root_empty(&data_dir)?;
+        self.ensure_root_empty(&access.id, &data_dir)?;
         afs_logging::info!(
             "ownerfs.peer_rmdir_root.accepted";
             "root_id" => ?access.id, "peer_node_id" => peer_node_id, "uid" => ctx.uid
@@ -3916,6 +3951,7 @@ impl LocalOwnerFs {
             let OpenLocalDirectory::Local(open) = &directory.handle else {
                 return Err(stale("peer directory handle is not local to Home"));
             };
+            let _change = self.roots.directory_change(&open.root_id);
             state.local_directory_page(directory.inode, open, cookie, max_entries)?
         };
         self.peer_readdir_entries(peer_node_id, access, &parent, names)
@@ -4059,7 +4095,9 @@ impl LocalOwnerFs {
         };
         self.validate_peer(access, peer_node_id, right)?;
         let relative = storage_path_from_os(path)?;
-        let root_use = self.roots.enter_root(&access.id, right)?;
+        let root_use = self
+            .roots
+            .enter_open(&access.id, right, flags, options.kill_suidgid)?;
         let physical = root_use
             .data_dir()
             .join_path(&relative)
@@ -4317,9 +4355,10 @@ impl LocalOwnerFs {
         let _share = self.share_lock.lock().map_err(|_| poisoned())?;
         let (notifier, next_fuse_ino) = {
             let mut cache = self.private_cache.lock().map_err(|_| poisoned())?;
-            if !cache.shared_roots.insert(access.id.clone()) {
+            if cache.shared_roots.contains(&access.id) {
                 return Ok(grant);
             }
+            cache.shared_roots.insert(access.id.clone());
             (cache.notifier.clone(), cache.next_fuse_ino)
         };
         // The shared bit is visible to new replies. The separate share lock
@@ -4642,6 +4681,8 @@ impl LocalOwnerFs {
                     if change.size.is_some() {
                         file.check_no_fatal_sync_error()?;
                     }
+                    let _change = (current.kind == FileKind::Directory)
+                        .then(|| self.roots.directory_change(&file.handle.root_id));
                     apply_local_file_attr_change(&file.handle.file, &change)?;
                     if options.kill_suidgid
                         && (kernel_mode_clear || apply_killpriv_to_change(&change))
@@ -4752,7 +4793,7 @@ impl LocalOwnerFs {
         &self,
         inode: BackendInode,
         right: RootRight,
-    ) -> Result<(StoragePath, FileAttributes)> {
+    ) -> Result<(StoragePath, FileAttributes, root::RootUse)> {
         self.check_inode_namespace(inode)?;
         if inode.value == OWNERFS_ROOT_INODE {
             return Err(Error::coded(
@@ -4779,7 +4820,7 @@ impl LocalOwnerFs {
         let identity = identity_from_metadata(&metadata)?;
         check_expected_identity(Some(&record.identity), &identity)?;
         let attributes = attributes_from_metadata(metadata)?;
-        Ok((physical, attributes))
+        Ok((physical, attributes, root_use))
     }
 
     fn remote_entry_for_xattr(
@@ -4827,7 +4868,7 @@ impl LocalOwnerFs {
                 name,
             );
         }
-        let (physical, attributes) = self.local_entry_for_xattr(inode, RootRight::Read)?;
+        let (physical, attributes, _root) = self.local_entry_for_xattr(inode, RootRight::Read)?;
         authorize_read(ctx, &attributes)?;
         self.disk.get_xattr(&physical, name).map_err(Error::from)
     }
@@ -4841,7 +4882,7 @@ impl LocalOwnerFs {
                 &record.identity,
             );
         }
-        let (physical, attributes) = self.local_entry_for_xattr(inode, RootRight::Read)?;
+        let (physical, attributes, _root) = self.local_entry_for_xattr(inode, RootRight::Read)?;
         authorize_read(ctx, &attributes)?;
         let list = self.disk.list_xattr(&physical).map_err(Error::from)?;
         Ok(filter_user_xattr_list(list))
@@ -4867,7 +4908,7 @@ impl LocalOwnerFs {
                 flags,
             );
         }
-        let (physical, attributes) = self.local_entry_for_xattr(inode, RootRight::Write)?;
+        let (physical, attributes, _root) = self.local_entry_for_xattr(inode, RootRight::Write)?;
         authorize_write(ctx, &attributes)?;
         self.disk
             .set_xattr(&physical, name, value, flags)
@@ -4885,7 +4926,7 @@ impl LocalOwnerFs {
                 name,
             );
         }
-        let (physical, attributes) = self.local_entry_for_xattr(inode, RootRight::Write)?;
+        let (physical, attributes, _root) = self.local_entry_for_xattr(inode, RootRight::Write)?;
         authorize_write(ctx, &attributes)?;
         self.disk.remove_xattr(&physical, name).map_err(Error::from)
     }
@@ -5099,33 +5140,41 @@ impl LocalOwnerFs {
         } else {
             RootRight::Write
         };
-        let root_use = match self.roots.enter_root(&record.root_id, right) {
-            Ok(root_use) => root_use,
-            Err(error) if error.code() == afs_error::NODE_OWNER_GRANT_UNAVAILABLE => {
-                let mut opened = None;
-                let (remote, ()) =
-                    self.with_remote_root_retry(&record.root_id, record.epoch, right, |remote| {
-                        let (file, _attributes) = remote.files.open_with_options(
-                            &remote.grant,
-                            record.relative.as_path().as_os_str(),
-                            flags,
-                            Some(&record.identity),
-                            options,
-                        )?;
-                        opened = Some(file);
-                        Ok(())
-                    })?;
-                let mut state = self.state.lock().map_err(|_| poisoned())?;
-                return Ok(state.insert_remote_file_handle(
-                    remote.grant,
-                    remote.files,
-                    opened.ok_or_else(|| stale("remote open did not return a file handle"))?,
-                    flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0,
-                    flags_allow_write(flags),
-                ));
-            }
-            Err(error) => return Err(error),
-        };
+        let root_use =
+            match self
+                .roots
+                .enter_open(&record.root_id, right, flags, options.kill_suidgid)
+            {
+                Ok(root_use) => root_use,
+                Err(error) if error.code() == afs_error::NODE_OWNER_GRANT_UNAVAILABLE => {
+                    let mut opened = None;
+                    let (remote, ()) = self.with_remote_root_retry(
+                        &record.root_id,
+                        record.epoch,
+                        right,
+                        |remote| {
+                            let (file, _attributes) = remote.files.open_with_options(
+                                &remote.grant,
+                                record.relative.as_path().as_os_str(),
+                                flags,
+                                Some(&record.identity),
+                                options,
+                            )?;
+                            opened = Some(file);
+                            Ok(())
+                        },
+                    )?;
+                    let mut state = self.state.lock().map_err(|_| poisoned())?;
+                    return Ok(state.insert_remote_file_handle(
+                        remote.grant,
+                        remote.files,
+                        opened.ok_or_else(|| stale("remote open did not return a file handle"))?,
+                        flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0,
+                        flags_allow_write(flags),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
         let physical = root_use
             .data_dir()
             .join_path(&record.relative)
@@ -5466,8 +5515,10 @@ impl LocalOwnerFs {
             match &directory.handle {
                 OpenLocalDirectory::OwnerRoot => drop(state),
                 OpenLocalDirectory::Local(open) => {
-                    let (parent, names) =
-                        state.local_directory_page(directory.inode, open, cookie, max_entries)?;
+                    let (parent, names) = {
+                        let _change = self.roots.directory_change(&open.root_id);
+                        state.local_directory_page(directory.inode, open, cookie, max_entries)?
+                    };
                     drop(state);
                     let mut selected = Vec::with_capacity(names.len());
                     for (next_cookie, name) in names {
@@ -6001,7 +6052,7 @@ impl LocalOwnerFs {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(Error::from(error)),
                 }
-                self.ensure_root_empty(&data_dir)?;
+                self.ensure_root_empty(&root_id, &data_dir)?;
                 self.delete_local_root(&root_id, Some(epoch), Some(&root_identity), false)
             }
             None => self.rmdir_remote_root(ctx, &root_id, &root_identity),
@@ -6011,7 +6062,8 @@ impl LocalOwnerFs {
     /// 快速失败：明显非空的 workspace 不必卸载 bind 就拒绝。判空与删除不是原子的，
     /// 正确性由 `delete_root` 在物理目录一步的原子判空和失败回滚保证；目录已不存在
     /// 时交给 `delete_root` 收敛残留记录。
-    fn ensure_root_empty(&self, data_dir: &StoragePath) -> Result<()> {
+    fn ensure_root_empty(&self, id: &RootId, data_dir: &StoragePath) -> Result<()> {
+        let _change = self.roots.directory_change(id);
         match self.disk.read_dir(data_dir) {
             Ok(entries) if !entries.is_empty() => Err(Error::coded(
                 afs_error::IO_DIRECTORY_NOT_EMPTY,
@@ -10548,6 +10600,13 @@ mod tests {
     }
 
     fn fixture_with_rights(rights: Vec<RootRight>) -> (tempfile::TempDir, OwnerFs, RequestContext) {
+        local_fixture(rights, false)
+    }
+
+    fn local_fixture(
+        rights: Vec<RootRight>,
+        directory_cache: bool,
+    ) -> (tempfile::TempDir, OwnerFs, RequestContext) {
         let temp = tempfile::tempdir().unwrap();
         let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
         let meta = Arc::new(LocalMeta {
@@ -10560,14 +10619,10 @@ mod tests {
             rights,
             prepare_ids: Mutex::new(HashMap::new()),
         });
-        let roots = Arc::new(RootManager::new(
-            "node-a".into(),
-            "session-a".into(),
-            meta,
-            disk.clone(),
-        ));
+        let mut roots = RootManager::new("node-a".into(), "session-a".into(), meta, disk.clone());
+        roots.directory_cache = directory_cache;
         let ctx = test_context_for_path(temp.path());
-        (temp, OwnerFs::new_local(roots, disk), ctx)
+        (temp, OwnerFs::new_local(Arc::new(roots), disk), ctx)
     }
 
     fn fixture() -> (tempfile::TempDir, OwnerFs, RequestContext) {
@@ -13708,8 +13763,191 @@ mod tests {
         }
     }
 
+    #[test]
+    fn directory_version_survives_overwriting_an_existing_file_only() {
+        let (_temp, fs, ctx) = local_fixture(all_local_rights(), true);
+        let root = backend_inode(OWNERFS_ROOT_INODE);
+        let workspace = fs
+            .mkdir(&ctx, root, OsStr::new("job-a"), 0o755)
+            .unwrap()
+            .inode;
+        let id = root::root_id_from_name(OsStr::new("job-a")).unwrap();
+        let roots = fs.root_manager().unwrap();
+        let before = roots.directory_version(&id);
+        let file = fs
+            .create(&ctx, workspace, OsStr::new("file"), 0o600, libc::O_RDWR)
+            .unwrap();
+        fs.release(&ctx, file.handle).unwrap();
+        let version = roots.directory_version(&id);
+        assert_ne!(before, version);
+        assert_ne!(version, 0);
+        let handle = fs
+            .open(&ctx, file.entry.inode, libc::O_RDWR | libc::O_TRUNC)
+            .unwrap();
+        fs.write(&ctx, handle, 0, b"new").unwrap();
+        fs.release(&ctx, handle).unwrap();
+        assert_eq!(roots.directory_version(&id), version);
+        fs.unlink(&ctx, workspace, OsStr::new("file")).unwrap();
+        assert_ne!(roots.directory_version(&id), version);
+    }
+
+    #[test]
+    fn directory_version_requires_live_home_and_stable_namespace() {
+        use crate::node::storage::localfs::PATH_METADATA_CALLS;
+        use afs_protocol::node_data::{OwnerLookupRequest, RootAccess};
+
+        for (native, enabled) in [(false, false), (true, true), (false, true)] {
+            let (_temp, fs, ctx, _disk) =
+                native_home_tests::fixture_with_directory_cache(native, enabled);
+            let workspace = fs
+                .mkdir(
+                    &ctx,
+                    backend_inode(OWNERFS_ROOT_INODE),
+                    OsStr::new("job-a"),
+                    0o755,
+                )
+                .unwrap();
+            let local = fs.require_local().unwrap();
+            let id = local.record(workspace.inode.value).unwrap().root_id.clone();
+            let grant = test_grant(id.clone());
+            let executor = fs.peer_executor().unwrap();
+            let handler = crate::node::rpc::data::make_owner_files_handler(executor);
+            let lookup = |version| {
+                handler.lookup(
+                    "node-b",
+                    OwnerLookupRequest {
+                        access: Some(RootAccess {
+                            root_id: id.0.clone(),
+                            root_epoch: grant.epoch,
+                            access_generation: grant.access_generation,
+                            holder_node_id: grant.holder_node_id.clone(),
+                            home_node_id: grant.home_node_id.clone(),
+                            session_id: grant.session_id.clone(),
+                            fencing_token: grant.fencing_token.clone(),
+                            home_session_id: grant.home_session_id.clone(),
+                        }),
+                        if_directory_version: version,
+                        ..Default::default()
+                    },
+                )
+            };
+            let first = lookup(0).unwrap();
+            let version = first.directory_version;
+            assert!(first.attr.is_some());
+            if !enabled {
+                assert!(local.roots.directory_change(&id).is_none());
+            }
+            if native || !enabled {
+                assert_eq!(version, 0);
+                assert!(lookup(1).unwrap().attr.is_some());
+                continue;
+            }
+            assert_ne!(version, 0);
+            let calls = PATH_METADATA_CALLS.get();
+            assert!(lookup(version).unwrap().attr.is_none());
+            assert_eq!(PATH_METADATA_CALLS.get(), calls);
+            let writer = local.roots.enter_root(&id, RootRight::Write).unwrap();
+            let second = local.roots.enter_root(&id, RootRight::Write).unwrap();
+            drop(writer);
+            let during = lookup(version).unwrap();
+            assert_eq!(during.directory_version, 0);
+            assert!(during.attr.is_some());
+            drop(second);
+            let refreshed = lookup(version).unwrap();
+            assert_ne!(refreshed.directory_version, version);
+            assert!(refreshed.attr.is_some());
+            fs.mkdir(&ctx, workspace.inode, OsStr::new("child"), 0o755)
+                .unwrap();
+            let changed = lookup(refreshed.directory_version).unwrap();
+            assert!(changed.attr.is_some());
+            assert_ne!(changed.directory_version, refreshed.directory_version);
+            let handle = fs.opendir(&ctx, workspace.inode).unwrap();
+            fs.readdir(&ctx, handle, 0, 16).unwrap();
+            fs.releasedir(&ctx, handle).unwrap();
+            let listed = lookup(changed.directory_version).unwrap();
+            assert!(listed.attr.is_some());
+            assert_ne!(listed.directory_version, changed.directory_version);
+            local.roots.on_watch_disconnected();
+            assert_eq!(
+                lookup(listed.directory_version).unwrap_err().code(),
+                afs_error::NODE_OWNER_GRANT_UNAVAILABLE
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_version_grpc_revalidates_chmod_rename_and_session_fence() {
+        use super::remote::RemoteFiles as _;
+
+        let (_temp, fs, ctx) = local_fixture(all_local_rights(), true);
+        let root = backend_inode(OWNERFS_ROOT_INODE);
+        let workspace = fs
+            .mkdir(&ctx, root, OsStr::new("job-a"), 0o755)
+            .unwrap()
+            .inode;
+        let path = OsStr::new("src");
+        let src = fs.mkdir(&ctx, workspace, path, 0o755).unwrap().inode;
+        let grant = test_grant(root::root_id_from_name(OsStr::new("job-a")).unwrap());
+        let executor = fs.peer_executor().unwrap();
+        let (client, server) = start_peer_server_with_executor(executor).await;
+        crate::node::bridge::spawn_blocking(move || {
+            let root = client.lookup(&grant, OsStr::new(""), None).unwrap();
+            let lookup = || client.lookup(&grant, path, Some(&root.identity));
+            let original = lookup().unwrap();
+            let attr = || client.getattr(&grant, path, Some(&original.identity), None);
+            assert_eq!(attr().unwrap(), original);
+            fs.setattr(
+                &ctx,
+                src,
+                None,
+                &AttributeChange {
+                    mode: Some(0o700),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(attr().unwrap().attributes.mode & 0o777, 0o700);
+            fs.rename(
+                &ctx,
+                workspace,
+                path,
+                workspace,
+                OsStr::new("old"),
+                RenameFlags(0),
+            )
+            .unwrap();
+            assert_eq!(lookup().unwrap_err().code(), afs_error::IO_NOT_FOUND);
+            fs.mkdir(&ctx, workspace, path, 0o755).unwrap();
+            assert_eq!(
+                attr().unwrap_err().code(),
+                afs_error::NODE_OWNER_STALE_HANDLE
+            );
+            assert_ne!(lookup().unwrap().identity, original.identity);
+            fs.root_manager()
+                .unwrap()
+                .fence_peer_session("node-b", "session-b")
+                .unwrap();
+            assert_eq!(
+                lookup().unwrap_err().code(),
+                afs_error::NODE_OWNER_INVALID_GRANT
+            );
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
     async fn start_peer_server(
         fs: &OwnerFs,
+    ) -> (
+        crate::node::rpc::peer::OwnerPeerClient,
+        tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
+    ) {
+        start_peer_server_with_executor(fs.peer_executor().unwrap()).await
+    }
+
+    async fn start_peer_server_with_executor(
+        executor: OwnerFsPeerExecutor,
     ) -> (
         crate::node::rpc::peer::OwnerPeerClient,
         tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
@@ -13729,7 +13967,7 @@ mod tests {
             }
         }
 
-        let handler = make_owner_files_handler(fs.peer_executor().unwrap());
+        let handler = make_owner_files_handler(executor);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(

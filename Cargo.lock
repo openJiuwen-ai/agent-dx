@@ -380,6 +380,7 @@ dependencies = [
  "etcd-client 0.21.1",
  "fuser",
  "futures-util",
+ "hashlink",
  "http-body",
  "hyper-util",
  "im",

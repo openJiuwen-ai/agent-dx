@@ -297,6 +297,7 @@ async fn owner_files_attr_dir_and_fsync_rpcs_are_registered_but_not_faked() {
     assert_owner_unimplemented(
         client
             .get_attr(OwnerGetAttrRequest {
+                if_directory_version: 0,
                 access: Some(root_access()),
                 path: b"notes.txt".to_vec(),
                 expected_file_identity: None,

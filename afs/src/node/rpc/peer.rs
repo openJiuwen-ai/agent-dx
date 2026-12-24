@@ -23,6 +23,8 @@ pub mod owner_hixl;
 #[cfg(feature = "ownerfs")]
 mod owner_hixl_adapter;
 #[cfg(feature = "ownerfs")]
+mod owner_metadata;
+#[cfg(feature = "ownerfs")]
 mod owner_unary;
 #[cfg(feature = "ownerfs")]
 mod owner_write_id;
@@ -327,6 +329,7 @@ pub struct OwnerPeerClient {
     // Per-open read snapshot and file identity returned by OwnerFiles.Open. It is
     // removed at release and never reused for another open of the same path.
     prefetched_reads: Arc<StdMutex<PrefetchedOwnerReads>>,
+    directories: owner_metadata::DirectoryCache,
     uncertain: Arc<owner_hixl::UncertainWrites>,
     pending_releases: Arc<AtomicUsize>,
     rdma_admission: Arc<tokio::sync::Semaphore>,
@@ -420,6 +423,7 @@ impl OwnerPeerClient {
             channels,
             runtime,
             prefetched_reads: Arc::default(),
+            directories: Default::default(),
             uncertain: Arc::default(),
             pending_releases: Arc::new(AtomicUsize::new(0)),
             rdma_admission: Arc::new(tokio::sync::Semaphore::new(OWNER_RDMA_MAX_CLIENT_WINDOWS)),
@@ -1271,16 +1275,26 @@ impl RemoteFiles for OwnerPeerClient {
         path: &OsStr,
         expected_parent: Option<&FileIdentity>,
     ) -> afs_error::Result<OwnerEntry> {
-        let reply = owner_rpc!(
-            self,
-            lookup,
-            OwnerLookupRequest {
+        let prepare = || {
+            let mut request = OwnerLookupRequest {
                 access: Some(root_access(grant)),
                 path: path.as_bytes().to_vec(),
                 expected_parent_identity: expected_parent.map(file_identity),
+                if_directory_version: 0,
+            };
+            move |version| {
+                request.if_directory_version = version;
+                let reply = owner_rpc!(self, lookup, request);
+                Ok((reply.attr, reply.directory_version, reply.owner_session_id))
             }
-        );
-        owner_entry(grant, reply.attr)
+        };
+        self.directories.read_prepared(
+            grant,
+            path,
+            owner_metadata::Query::Lookup(expected_parent),
+            self.metrics.as_ref(),
+            prepare,
+        )
     }
 
     fn getattr(
@@ -1290,17 +1304,30 @@ impl RemoteFiles for OwnerPeerClient {
         expected_identity: Option<&FileIdentity>,
         file: Option<&RemoteFile>,
     ) -> afs_error::Result<OwnerEntry> {
-        let reply = owner_rpc!(
-            self,
-            get_attr,
-            OwnerGetAttrRequest {
+        let prepare = || {
+            let mut request = OwnerGetAttrRequest {
                 access: Some(root_access(grant)),
                 path: path.as_bytes().to_vec(),
                 expected_file_identity: expected_identity.map(file_identity),
                 handle: file.map(file_handle),
+                if_directory_version: 0,
+            };
+            move |version| {
+                request.if_directory_version = version;
+                let reply = owner_rpc!(self, get_attr, request);
+                Ok((reply.attr, reply.directory_version, reply.owner_session_id))
             }
-        );
-        owner_entry(grant, reply.attr)
+        };
+        if file.is_some() {
+            return owner_entry(grant, prepare()(0)?.0);
+        }
+        self.directories.read_prepared(
+            grant,
+            path,
+            owner_metadata::Query::GetAttr(expected_identity),
+            self.metrics.as_ref(),
+            prepare,
+        )
     }
 
     fn statfs(

@@ -236,7 +236,8 @@ pub(super) async fn assemble(
                     recovery_disk,
                 )
             })
-            .await??,
+            .await??
+            .with_directory_events(owner_rpc_metrics.directory_events.clone()),
         );
         if let Some(settings) = quota_settings {
             roots.set_quota_settings(settings);

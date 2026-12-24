@@ -722,14 +722,22 @@ impl OwnerFilesHandler for OwnerFsPeerHandler {
                 "OwnerLookupRequest missing expected_parent_identity",
             )?)
         };
-        let entry = self.executor.lookup(
+        let (entry, directory_version) = self.executor.directory_query(
             authenticated_peer_node_id,
             &access,
-            &path_os(request.path),
-            expected_parent.as_ref(),
+            request.if_directory_version,
+            || {
+                self.executor.lookup(
+                    authenticated_peer_node_id,
+                    &access,
+                    &path_os(request.path),
+                    expected_parent.as_ref(),
+                )
+            },
         )?;
         Ok(OwnerLookupReply {
-            attr: Some(owner_attr(entry.identity, entry.attributes)),
+            directory_version,
+            attr: entry.map(|entry| owner_attr(entry.identity, entry.attributes)),
             owner_session_id: access.home_session_id,
         })
     }
@@ -746,15 +754,28 @@ impl OwnerFilesHandler for OwnerFsPeerHandler {
         let remote = request
             .handle
             .map(|handle| remote_file_for_handle(&access, handle.opaque));
-        let entry = self.executor.getattr(
-            authenticated_peer_node_id,
-            &access,
-            &path_os(request.path),
-            expected.as_ref(),
-            remote.as_ref(),
-        )?;
+        let read = || {
+            self.executor.getattr(
+                authenticated_peer_node_id,
+                &access,
+                &path_os(request.path),
+                expected.as_ref(),
+                remote.as_ref(),
+            )
+        };
+        let (entry, directory_version) = if remote.is_some() {
+            (Some(read()?), 0)
+        } else {
+            self.executor.directory_query(
+                authenticated_peer_node_id,
+                &access,
+                request.if_directory_version,
+                read,
+            )?
+        };
         Ok(OwnerGetAttrReply {
-            attr: Some(owner_attr(entry.identity, entry.attributes)),
+            directory_version,
+            attr: entry.map(|entry| owner_attr(entry.identity, entry.attributes)),
             owner_session_id: access.home_session_id,
         })
     }

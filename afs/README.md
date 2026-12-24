@@ -143,6 +143,9 @@ DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 
 必要正确性边界仍需保留：读写新鲜度、close-to-open、权限和 suid/sgid 清除、错误传播、持久化屏障、direct-I/O mmap 能力协商、正常卸载和受管引用排空。
 
+纯 FUSE 且所有目录变更都经过 OwnerFs 时，Home 可设置 `AFS_OWNERFS_DIRECTORY_CACHE=1`，
+让远端读端缓存目录属性，按批向 Home 确认版本。默认关闭，见[目录属性验证](../docs/architecture/afs.md#ownerfs-远端目录属性验证)。
+
 OwnerFs 的关闭语义与上一条边界的关系需要单独说明，因为默认行为已改变：
 
 - 独占本地 root（本节点持有 local grant 且没有任何 peer 校验过该 root）上的普通 `close`/`flush`

@@ -214,13 +214,21 @@ impl RootMeta for NativeHomeMeta {
 pub(crate) fn fixture(
     native_home_eligible: bool,
 ) -> (tempfile::TempDir, OwnerFs, RequestContext, Arc<LocalFs>) {
-    let (temp, fs, ctx, disk, _meta) = fixture_with_meta(native_home_eligible);
+    fixture_with_directory_cache(native_home_eligible, false)
+}
+
+pub(super) fn fixture_with_directory_cache(
+    native_home_eligible: bool,
+    enabled: bool,
+) -> (tempfile::TempDir, OwnerFs, RequestContext, Arc<LocalFs>) {
+    let (temp, fs, ctx, disk, _) = fixture_with_meta(native_home_eligible, enabled);
     (temp, fs, ctx, disk)
 }
 
 /// `fixture` 的变体，额外返回共享 Meta 句柄（用于故障注入断言）。
 fn fixture_with_meta(
     native_home_eligible: bool,
+    directory_cache: bool,
 ) -> (
     tempfile::TempDir,
     OwnerFs,
@@ -231,12 +239,14 @@ fn fixture_with_meta(
     let temp = tempfile::tempdir().unwrap();
     let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
     let meta = Arc::new(NativeHomeMeta::new());
-    let roots = Arc::new(RootManager::new(
+    let mut roots = RootManager::new(
         "node-a".into(),
         "session-a".into(),
         meta.clone(),
         disk.clone(),
-    ));
+    );
+    roots.directory_cache = directory_cache;
+    let roots = Arc::new(roots);
     let metadata = fs::metadata(temp.path()).unwrap();
     let ctx = RequestContext {
         uid: metadata.uid(),
@@ -733,7 +743,7 @@ fn rmdir_root_missing_data_dir_still_converges() {
 /// 此时同名普通 rmdir 必须返回 ENOENT，不能把删除转发给 Home 自己。
 #[test]
 fn rmdir_root_after_recursive_meta_failure_is_not_forwarded_to_self() {
-    let (temp, owner, ctx, _disk, meta) = fixture_with_meta(false);
+    let (temp, owner, ctx, _disk, meta) = fixture_with_meta(false, false);
     mkdir_root(&owner, &ctx, "d-self");
     let (root_id, _data_dir) = root_snapshot(&owner, temp.path(), "d-self");
     let location = owner
@@ -793,7 +803,7 @@ fn rmdir_root_resolved_before_same_name_recreate_keeps_new_workspace() {
 /// 重建，本机作为入口已经 lookup 到新版本。本机的清理只能回收被删版本的记录。
 #[test]
 fn rmdir_root_cleanup_keeps_new_version_published_during_delete() {
-    let (_temp, owner, ctx, _disk, meta) = fixture_with_meta(false);
+    let (_temp, owner, ctx, _disk, meta) = fixture_with_meta(false, false);
     let owner = Arc::new(owner);
     let root = mkdir_root(&owner, &ctx, "d-switch");
     let created = Backend::create(
@@ -978,7 +988,7 @@ fn concurrent_rmdir_root_single_winner() {
 /// Meta 记录与缓存保留（不再准入），故障恢复后重试同一 rmdir 完成下线。
 #[test]
 fn rmdir_root_meta_deactivate_failure_returns_error_and_retry_completes() {
-    let (temp, owner, ctx, _disk, meta) = fixture_with_meta(false);
+    let (temp, owner, ctx, _disk, meta) = fixture_with_meta(false, false);
     mkdir_root(&owner, &ctx, "d6");
     let (root_id, data_dir) = root_snapshot(&owner, temp.path(), "d6");
 
@@ -1366,7 +1376,7 @@ struct RemoteCreateFixture {
 
 impl RemoteCreateFixture {
     fn new(egress_root: Option<PathBuf>) -> Self {
-        let (temp, base, ctx, disk, meta) = fixture_with_meta(true);
+        let (temp, base, ctx, disk, meta) = fixture_with_meta(true, false);
         let owner = Arc::new(match egress_root {
             Some(path) => OwnerFs::new_local_with_mount_manager(
                 base.root_manager().unwrap(),

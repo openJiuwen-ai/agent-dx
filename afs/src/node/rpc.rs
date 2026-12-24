@@ -35,21 +35,23 @@ pub struct OwnerRpcMetrics {
     duration_seconds: HistogramVec,
     payload_bytes_total: IntCounterVec,
     release_failures_total: IntCounterVec,
+    pub(crate) directory_events: IntCounterVec,
+    directory_confirmation: afs_metrics::Histogram,
 }
 
 #[cfg(feature = "ownerfs")]
 impl OwnerRpcMetrics {
     pub fn register(registry: &Registry) -> Result<Self, MetricsError> {
         registry.get_or_register(|registry| {
+            let buckets = vec![
+                0.000_05, 0.000_1, 0.000_2, 0.000_4, 0.000_8, 0.001_6, 0.003_2, 0.006_4, 0.012_8,
+            ];
             let duration_seconds = HistogramVec::new(
                 HistogramOpts::new(
                     "afs_ownerfiles_rpc_duration_seconds",
                     "OwnerFiles client round trip and Home handler duration by method.",
                 )
-                .buckets(vec![
-                    0.000_05, 0.000_1, 0.000_2, 0.000_4, 0.000_8, 0.001_6, 0.003_2, 0.006_4,
-                    0.012_8,
-                ]),
+                .buckets(buckets.clone()),
                 &["side", "method"],
             )?;
             let payload_bytes_total = IntCounterVec::new(
@@ -66,6 +68,22 @@ impl OwnerRpcMetrics {
                 ),
                 &["method"],
             )?;
+            let directory_events = IntCounterVec::new(
+                Opts::new(
+                    "afs_ownerfiles_directory_cache_total",
+                    "OwnerFiles directory cache decisions on Access and revocations on Home.",
+                ),
+                &["event"],
+            )?;
+            let directory_confirmation = afs_metrics::Histogram::with_opts(
+                HistogramOpts::new(
+                    "afs_ownerfiles_directory_confirmation_seconds",
+                    "Access round trip for a conditional directory request, including stale versions.",
+                )
+                .buckets(buckets),
+            )?;
+            register_collector(registry, &directory_events)?;
+            register_collector(registry, &directory_confirmation)?;
             register_collector(registry, &release_failures_total)?;
             register_collector(registry, &duration_seconds)?;
             register_collector(registry, &payload_bytes_total)?;
@@ -80,6 +98,8 @@ impl OwnerRpcMetrics {
                 duration_seconds,
                 payload_bytes_total,
                 release_failures_total,
+                directory_events,
+                directory_confirmation,
             })
         })
     }

@@ -1684,8 +1684,21 @@ reader 仍通过 HIXL 拉取导出槽中的数据并校验槽摘要。
 | 变量 | 默认 | 作用与代价 |
 |---|---|---|
 | `AFS_OWNERFS_CLOSE_SYNC` | 未设置（关闭不同步） | 未设置时，独占本地 root 上的普通 `close`/`flush` 不执行 `fdatasync`，`close` 成功只表示数据进入本机页缓存，掉电或内核崩溃可能丢失最近写入。设为 `1`/`true` 恢复逐 handle 的 `fdatasync`。peer 共享的 root 始终同步，不受该开关影响。 |
+| `AFS_OWNERFS_DIRECTORY_CACHE` | 未设置（关闭） | 仅在所有目录变更都经过 OwnerFs 的 Home 上设为 `1` 或 `true` 并重启该节点。允许读端缓存目录正向查询结果，每批仍在线校验。原生 Home、workspace bind 和纳管的存量根不启用。底层目录另有外部写者时保持关闭。取消变量并重启 Home 即可回退。 |
 | `AFS_OWNERFS_CACHE_TTL_MS` | `1000` | 独占本地 root 的 attr/entry TTL（毫秒）。调大可减少 `getattr`/`lookup` 往返，代价是外部并发变更的可见延迟变长；该 root 一旦被 peer 校验过就不再算独占。 |
 | `AFS_FUSE_TRACE` | 未设置 | 设为 `1`/`true` 时打印逐请求 trace 与 `create` 阶段计时，仅用于诊断，不要在生产常开。 |
+
+启用目录缓存后可在节点 `/metrics` 查看 `afs_ownerfiles_directory_cache_total` 的 `event` 标签。
+
+| 节点 | 事件 | 计数范围 |
+|---|---|---|
+| Access | `miss`、`stale` | 无候选时取得带版本的完整目录属性，或携带旧版本后收到完整目录属性 |
+| Access | `confirmed`、`coalesced` | 发起确认并复用属性的请求，以及共用该确认的其他请求 |
+| Access | `evicted` | 容量不足时淘汰的目录记录数 |
+| Home | `invalidate_write`、`invalidate_metadata`、`invalidate_grant` | 写准入、目录枚举等元数据操作和根授权状态变化实际撤销的非零版本数 |
+
+`afs_ownerfiles_directory_confirmation_seconds` 统计 Access 发出的带版本请求的往返耗时，包含失效回退和 RPC 失败。
+同一时间窗口内，`confirmed` 与 `coalesced` 的增量之和是复用缓存的请求数，除以 `confirmed` 增量可得每次成功确认覆盖的平均请求数。
 
 关闭语义的完整说明见 `afs/README.md` 的「OwnerFs 关闭语义」一节，性能归因见
 `afs/docs/perf/ownerfs-perf-summary.md`。
