@@ -1,6 +1,7 @@
 //! Shared transport mechanics for ADX HTTP and gRPC boundaries.
 
 pub mod deadline;
+pub mod endpoint;
 pub mod listener;
 pub mod request;
 pub mod rpc;

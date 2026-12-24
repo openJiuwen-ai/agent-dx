@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package adx.egress.monitor.v1;
+
+// Runtime traffic monitor plugin protocol (Egress requirement, module M13).
+// One bidirectional Watch stream per monitored connection per remote
+// monitor: adxlet forwards the connection's events in wire order, the
+// plugin answers one verdict per event. The plugin judges only — adxlet
+// enforces; a verdict never rewrites traffic. The plugin process is
+// deployment-owned third-party software (registered per node in the
+// adxlet egress monitor config); this protocol is the whole contract it
+// sees. Endpoints are node-local: Unix-domain socket paths or
+// node-reachable addresses, never authenticated in this revision.
+service EgressMonitor {
+  // Judge one connection's traffic. The stream opens with the Start
+  // event, ends with the End event; every event carries the stream's
+  // sequence number and the plugin answers one verdict per event.
+  rpc Watch(stream MonitorEvent) returns (stream MonitorVerdict);
+}
+
+// One observed event, in wire order. Chunks are bounded at 64 KiB each.
+message MonitorEvent {
+  // Sequence within this stream, starting at 1; verdicts echo it.
+  uint64 seq = 1;
+  oneof event {
+    StartEvent start = 2;
+    // Request body bytes exactly as read from the sandbox.
+    bytes request_chunk = 3;
+    // Upstream response head bytes exactly as received.
+    bytes response_head = 4;
+    // Response body bytes after framing removal.
+    bytes response_chunk = 5;
+    EndEvent end = 6;
+  }
+}
+
+// The connection summary opening every monitored stream. The request
+// head is the sandbox's original head: injected credentials never cross
+// this protocol.
+message StartEvent {
+  string environment_id = 1;
+  string operation_id = 2;
+  // `id@version` of the authorizing policy.
+  string policy = 3;
+  // Every matched rule that contributed to the authorization.
+  repeated string rule_ids = 4;
+  string method = 5;
+  string host = 6;
+  uint32 port = 7;
+  string path = 8;
+  // The sandbox's original request head, without injected credentials.
+  bytes request_head = 9;
+  // This binding's config object from the policy, serialized JSON.
+  bytes config_json = 10;
+}
+
+// Terminal cause of the monitored connection.
+message EndEvent {
+  // completed | client_closed | upstream_closed | terminated | error
+  string cause = 1;
+}
+
+// The plugin's answer to one event. `terminate` stops the connection;
+// adxlet applies the first terminating verdict of the chain.
+message MonitorVerdict {
+  // Sequence of the event being answered.
+  uint64 seq = 1;
+  bool terminate = 2;
+  // 1..64 bytes, lowercase letter first, then lowercase letters, digits
+  // and underscores. Malformed verdicts are treated as monitor errors.
+  string reason_code = 3;
+  string detail = 4;
+}

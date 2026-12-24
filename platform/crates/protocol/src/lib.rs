@@ -818,6 +818,13 @@ pub mod runtime {
 }
 pub mod runtime_stream;
 
+/// Remote egress traffic monitor plugin contract. Node-local
+/// bidirectional streams: the Egress data plane forwards connection
+/// events, the plugin answers one verdict per event.
+pub mod egress_monitor {
+    tonic::include_proto!("adx.egress.monitor.v1");
+}
+
 /// Node-local control contract of the Egress data plane
 /// (`egress_control.proto`). The node control plane is the only client; the
 /// server is the Egress data plane hosted by Relay.
