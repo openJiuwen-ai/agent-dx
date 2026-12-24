@@ -12,6 +12,8 @@
 | `adx_coordinator_node_reachable` | shard_id, node_id | 当前会话是否已报到且未超出心跳期限，不等同于可调度 |
 | `adx_coordinator_node_heartbeat_age_seconds` | shard_id, node_id | 最近接受的心跳年龄；未报到时不提供时间值 |
 | `adx_node_accepting_allocations` | 无 | adxlet本机准入开关 |
+| `adx_node_reconciliation_total` | outcome | adxlet 节点对账轮次，按 complete、pending、stale_catalog、incomplete、error 分类。停机期间仅维持心跳的上报不计入 |
+| `adx_node_reconciliation_last_success_timestamp_seconds` | 无 | 最近一次完整对账并成功上报的 Unix 秒，进程启动后首次成功前为 0。详见[节点对账诊断](node-lifecycle.md#节点对账诊断) |
 | `adx_node_resource_observation_fresh` / `adx_node_device_observation_fresh` | 无 | 本机容量/设备观测是否仍在有效期内 |
 | `adx_node_managed_environments` | 无 | adxlet当前持有完整生命周期控制器的Environment数量；Published删除、空闲回收、恢复点过期或节点drain完成后立即减少 |
 | `adx_node_retired_environment_tombstones` | 无 | 为丢失删除响应和旧代次隔离而暂存的轻量终态数量；保留期为两倍节点操作超时，过期自动清理 |

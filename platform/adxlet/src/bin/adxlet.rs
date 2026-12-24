@@ -852,7 +852,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // Every poll receives complete authority. Unchanged versions reuse
             // converted records; local events and budgeted audits select work.
-            match adxlet::node_reconciliation::reconcile_node(
+            // The cycle logs its typed result before returning the RPC status.
+            let _ = adxlet::node_reconciliation::reconcile_node(
                 &mut coordinator,
                 &reporting,
                 &manager,
@@ -860,13 +861,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 report_timeout,
                 period,
             )
-            .await
-            {
-                Ok(()) => (),
-                Err(error) => {
-                    adx_observability::warn!(accepting_allocations=manager.accepting_allocations(), %error, "authoritative node reconciliation incomplete")
-                }
-            }
+            .await;
         }
         #[allow(unreachable_code)]
         Ok::<(), Box<dyn std::error::Error>>(())

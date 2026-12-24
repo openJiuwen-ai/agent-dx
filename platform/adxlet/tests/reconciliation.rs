@@ -4,6 +4,8 @@ mod authority;
 mod failure_domains;
 #[path = "reconciliation/isolation.rs"]
 mod isolation;
+#[path = "common/log_buffer.rs"]
+mod log_buffer;
 #[path = "reconciliation/recovery_phases.rs"]
 mod recovery_phases;
 use adx_core::{
@@ -683,6 +685,9 @@ async fn periodic_current_spec_conflict_remains_fenced_until_authority_matches()
     conflict.spec.image = "conflicting-image".into();
     *authority.authority.records.lock().unwrap() = vec![conflict.try_into().unwrap()];
     assert!(authority.cycle(&node).await.is_err());
+    assert!(node
+        .metrics()
+        .contains("adx_node_reconciliation_total{outcome=\"incomplete\"} 1\n"));
     assert!(matches!(
         handle.delete().await,
         Err(adx_core::Error::Unavailable(_))
@@ -1061,6 +1066,62 @@ async fn periodic_revoked_ownership_still_drains_accepted_work() {
         }
         assert!(node.accepting_allocations());
     }
+}
+
+#[tokio::test]
+async fn stale_catalog_logs_only_warn_when_persistent_and_recover_once() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
+    let backend = Arc::new(Backend::default());
+    *backend.actual.lock().unwrap() = vec![observed("kept")];
+    let node = manager(&backend);
+    let mut fixture = authority::Fixture::new().await;
+    let running = record("kept", EnvironmentState::Running);
+    *fixture.authority.records.lock().unwrap() = vec![running.clone().try_into().unwrap()];
+    let last_success = "adx_node_reconciliation_last_success_timestamp_seconds";
+    assert!(node.metrics().contains(&format!("{last_success} 0\n")));
+    fixture.cycle(&node).await.unwrap();
+    let metrics = node.metrics();
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"complete\"} 1\n"));
+    assert!(
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{last_success} ")))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    for rounds in [1, 4, 1] {
+        let mut stale = record("kept", EnvironmentState::Pending);
+        stale.runtime.ip = None;
+        *fixture.authority.records.lock().unwrap() = vec![stale.try_into().unwrap()];
+        for _ in 0..rounds {
+            assert_eq!(
+                fixture.cycle(&node).await.unwrap_err().code(),
+                tonic::Code::Aborted
+            );
+            assert!(node.accepting_allocations());
+        }
+        *fixture.authority.records.lock().unwrap() = vec![running.clone().try_into().unwrap()];
+        fixture.cycle(&node).await.unwrap();
+        fixture.cycle(&node).await.unwrap();
+    }
+    let events = logs.events("node_reconciliation");
+    let levels: Vec<_> = events
+        .iter()
+        .map(|event| event["level"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        levels,
+        ["DEBUG", "DEBUG", "DEBUG", "WARN", "DEBUG", "INFO", "DEBUG"]
+    );
+    assert_eq!(events[3]["fields"]["consecutive"], 3);
+    assert_eq!(events[5]["fields"]["stale_rounds"], 4);
+    assert!(node
+        .metrics()
+        .contains("adx_node_reconciliation_total{outcome=\"stale_catalog\"} 6\n"));
 }
 
 #[tokio::test]
@@ -1818,7 +1879,16 @@ async fn pressure_sampling_failure_is_published_to_coordinator() {
 #[tokio::test]
 async fn periodic_catalog_retry_reports_current_admission_without_closing_on_transport_failure() {
     use std::sync::atomic::Ordering;
-    for mode in ["ready", "unavailable", "fenced", "heartbeat-fenced"] {
+    use tracing_subscriber::util::SubscriberInitExt;
+    for mode in [
+        "ready",
+        "closed",
+        "unavailable",
+        "fenced",
+        "heartbeat-fenced",
+    ] {
+        let logs = log_buffer::LogBuffer::default();
+        let _guard = logs.subscriber().set_default();
         let backend = Arc::new(Backend::default());
         *backend.actual.lock().unwrap() = vec![observed("kept")];
         let node = Arc::new(manager(&backend));
@@ -1857,7 +1927,7 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
         });
         control.inspect_entered.notified().await;
         node.set_pressure_state(&adxlet::resources::PressureUpdate {
-            accepting: true,
+            accepting: mode != "closed",
             state: adxlet::resources::NodePressureState::default(),
         });
         if mode == "unavailable" {
@@ -1888,7 +1958,26 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
             )),
             _ => assert_eq!(code, tonic::Code::Aborted),
         }
-        if matches!(mode, "fenced" | "heartbeat-fenced") {
+        let events = logs.events("node_reconciliation");
+        assert_eq!(events.len(), 1, "{mode}: {events:?}");
+        assert_eq!(
+            events[0]["level"],
+            if mode == "ready" { "DEBUG" } else { "WARN" }
+        );
+        if mode == "unavailable" {
+            assert!(events[0]["fields"]["report_error"]
+                .as_str()
+                .unwrap()
+                .contains("ready report rejected"));
+            assert!(node
+                .metrics()
+                .contains("adx_node_reconciliation_total{outcome=\"error\"} 1\n"));
+        }
+        if mode == "closed" {
+            assert!(!node.accepting_allocations());
+            assert!(!fixture.registration.accepting_allocations);
+            assert!(!fixture.registration.reconciling);
+        } else if matches!(mode, "fenced" | "heartbeat-fenced") {
             assert!(!node.accepting_allocations());
             assert!(fixture.registration.reconciling);
         } else {

@@ -385,7 +385,7 @@ async fn identity_changes_force_conversion_and_regression_keeps_previous_authori
         n.compare_live(basis(false, vec![]), bad, Duration::ZERO)
             .await
             .unwrap(),
-        ReconciliationOutcome::StaleCatalog
+        ReconciliationOutcome::StaleCatalog(StaleReason::VersionRegression)
     ));
     assert_eq!(
         n.live_reconciliation
@@ -491,7 +491,7 @@ async fn epoch_or_recovery_change_requests_a_sample_before_applying_new_authorit
         n.compare_live(basis(false, vec![]), next, Duration::ZERO)
             .await
             .unwrap(),
-        ReconciliationOutcome::StaleCatalog
+        ReconciliationOutcome::StaleCatalog(StaleReason::AuthorityChanged)
     ));
     assert!(n.live_basis(Duration::from_millis(10)).await.full);
     assert_eq!(
@@ -657,6 +657,12 @@ async fn a_healthy_inventory_larger_than_the_batch_does_not_close_node_admission
     .await
     .unwrap();
     assert!(n.live_reconciliation.lock().await.inventory.len() >= 272);
+    // Even when the selected controllers finish, the unprocessed inventory
+    // must keep this cycle out of the last-success timestamp.
+    n.observe_cycle(super::super::Cycle::Complete, None).await;
+    let metrics = n.metrics();
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"pending\"} 1\n"));
+    assert!(metrics.contains("adx_node_reconciliation_last_success_timestamp_seconds 0\n"));
     assert!(n.accepting_allocations());
 }
 

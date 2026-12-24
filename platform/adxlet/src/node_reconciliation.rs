@@ -1,5 +1,9 @@
 //! Backend-independent node authority cycle, shared by startup and periodic reports.
-use crate::{journal::JournalSink, reconciliation::ReconciliationOutcome, Adxlet};
+use crate::{
+    journal::JournalSink,
+    reconciliation::{Cycle, ReconciliationOutcome},
+    Adxlet,
+};
 use adx_protocol::{control as pb, status};
 use adx_transport::rpc::RpcChannel;
 use std::{future::Future, sync::atomic::Ordering, time::Duration};
@@ -107,10 +111,35 @@ pub async fn reconcile_node(
     timeout: Duration,
     report_interval: Duration,
 ) -> Result<(), Status> {
+    let mut outcome = Cycle::Error;
+    let result = run_cycle(
+        coordinator,
+        reporting,
+        manager,
+        journal,
+        timeout,
+        report_interval,
+        &mut outcome,
+    )
+    .await;
+    manager.observe_cycle(outcome, result.as_ref().err()).await;
+    result
+}
+
+async fn run_cycle(
+    coordinator: &mut Coordinator,
+    reporting: &NodeReporter,
+    manager: &Adxlet,
+    journal: Option<&JournalSink>,
+    timeout: Duration,
+    report_interval: Duration,
+    outcome: &mut Cycle,
+) -> Result<(), Status> {
     let state = reporting.state();
     let generation = state.generation;
     let mut registration = state.registration;
     if manager.is_stopping() {
+        *outcome = Cycle::ReportOnly;
         return report(
             manager,
             reporting,
@@ -137,6 +166,7 @@ pub async fn reconcile_node(
     }
     let mut catalog_received = false;
     let mut catalog_retry = false;
+    let mut stale = None;
     let mut handshake_required = false;
     if !periodic {
         manager.authority_reconciling.store(true, Ordering::Release);
@@ -171,6 +201,7 @@ pub async fn reconcile_node(
                         status(error)
                     })? {
                     ReconciliationOutcome::Complete => {
+                        *outcome = Cycle::Complete;
                         if !manager.recovery_complete.load(Ordering::Acquire) {
                             let state = manager.live_reconciliation.lock().await;
                             if state.applied.is_some() && state.applied == state.received {
@@ -178,12 +209,14 @@ pub async fn reconcile_node(
                             }
                         }
                     }
-                    ReconciliationOutcome::Pending => (),
-                    ReconciliationOutcome::StaleCatalog => {
+                    ReconciliationOutcome::Pending => *outcome = Cycle::Pending,
+                    ReconciliationOutcome::StaleCatalog(reason) => {
+                        stale = Some(reason);
                         catalog_retry = true;
                         return Err(Status::aborted("node authority catalog advanced"));
                     }
                     ReconciliationOutcome::Incomplete(error) => {
+                        *outcome = Cycle::Incomplete;
                         if !manager.recovery_complete.load(Ordering::Acquire) {
                             manager
                                 .record_recovery_result(&Err(error.clone()))
@@ -220,6 +253,7 @@ pub async fn reconcile_node(
                     catalog_retry = true;
                     status(error)
                 })?;
+                *outcome = Cycle::Complete;
                 let result = manager
                     .reconcile_recovery(records, snapshots, retained.artifacts.clone(), journal)
                     .await
@@ -253,14 +287,28 @@ pub async fn reconcile_node(
         // Never turn a transport failure into an empty catalog or node outage.
         registration.reconciling = false;
         if catalog_retry {
-            let _ = report(
+            match report(
                 manager,
                 reporting,
                 generation,
                 &mut registration,
                 &mut handshake_required,
             )
-            .await;
+            .await
+            {
+                // Only a confirmed live report can make an ordinary stale read benign.
+                Ok(()) => {
+                    if let Some(reason) = stale {
+                        *outcome = Cycle::Stale {
+                            reason,
+                            live: was_live
+                                && !registration.reconciling
+                                && registration.accepting_allocations,
+                        };
+                    }
+                }
+                Err(error) => *outcome = Cycle::ReportFailed(Box::new(error)),
+            }
             if handshake_required {
                 manager.authority_reconciling.store(true, Ordering::Release);
                 manager.reconciliation_requested.notify_one();

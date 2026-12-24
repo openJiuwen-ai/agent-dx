@@ -1,5 +1,7 @@
 #[path = "common/authority.rs"]
 mod authority;
+#[path = "common/log_buffer.rs"]
+mod log_buffer;
 #[path = "node_reconciliation/reference_recovery.rs"]
 mod reference_recovery;
 use adx_core::{EnvironmentSpec, Error, Result};
@@ -1036,6 +1038,9 @@ async fn live_inventory_failure_preserves_admission_and_observed_executions() {
 
 #[tokio::test]
 async fn regressed_directory_retries_without_closing_live_admission_or_authorizing_cleanup() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
     let runtime = Arc::new(Runtime::default());
     let node = authority::manager(runtime.clone());
     let mut fixture = authority::Fixture::new().await;
@@ -1055,6 +1060,10 @@ async fn regressed_directory_retries_without_closing_live_admission_or_authorizi
             ..Default::default()
         }];
     assert!(fixture.cycle(&node).await.is_err());
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["level"], "WARN");
+    assert_eq!(events[0]["fields"]["reason"], "version_regression");
     assert!(
         node.accepting_allocations(),
         "a stale view must retain last trusted live admission"

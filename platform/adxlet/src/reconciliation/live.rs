@@ -1,6 +1,6 @@
 //! Receive, enqueue and complete are separate checkpoints. Only a complete
 //! inspection can replace cached authority; only drained successful work is applied.
-use super::{Catalog, ComparisonBasis, ReconciliationOutcome};
+use super::{Catalog, ComparisonBasis, ReconciliationOutcome, StaleReason};
 use crate::{node_reconciliation::references, Adxlet};
 use adx_core::{Error, Result};
 use std::{
@@ -60,9 +60,15 @@ pub(crate) struct LiveState {
     audit_cursor: Option<String>,
     inventory: VecDeque<crate::RuntimeObservation>,
     auditing: bool,
+    pub stale: super::stats::StaleSeries,
     pub retry: bool,
     pub interval: Duration,
     pub batch: usize,
+}
+impl LiveState {
+    pub(crate) fn drained(&self) -> bool {
+        self.pending.ids.is_empty() && !self.auditing && self.inventory.is_empty()
+    }
 }
 impl Default for LiveState {
     fn default() -> Self {
@@ -76,6 +82,7 @@ impl Default for LiveState {
             audit_cursor: None,
             inventory: VecDeque::new(),
             auditing: false,
+            stale: Default::default(),
             retry: false,
             interval: Duration::from_secs(60),
             batch: 128,
@@ -201,7 +208,9 @@ impl Adxlet {
             state.retry = true;
             // Discard the stale response and resample before the next apply.
             // The last validated authority still owns this live session.
-            return Ok(ReconciliationOutcome::StaleCatalog);
+            return Ok(ReconciliationOutcome::StaleCatalog(
+                StaleReason::VersionRegression,
+            ));
         }
         if !basis.full
             && state.received.as_ref().is_some_and(|old| {
@@ -212,7 +221,9 @@ impl Adxlet {
         {
             state.retry = true;
             self.reconciliation_requested.notify_one();
-            return Ok(ReconciliationOutcome::StaleCatalog);
+            return Ok(ReconciliationOutcome::StaleCatalog(
+                StaleReason::AuthorityChanged,
+            ));
         }
         let retrying = state.retry;
         // A cancelled/failed conversion, inventory validation or route apply
@@ -424,7 +435,7 @@ impl Adxlet {
         state.pending.extend(during_work).await;
         if matches!(
             outcome,
-            ReconciliationOutcome::Incomplete(_) | ReconciliationOutcome::StaleCatalog
+            ReconciliationOutcome::Incomplete(_) | ReconciliationOutcome::StaleCatalog(_)
         ) {
             state.retry = true;
             for id in retry_ids {
@@ -434,11 +445,7 @@ impl Adxlet {
         if state.pending.ids.is_empty() {
             state.enqueued = state.received.clone();
         }
-        if matches!(outcome, ReconciliationOutcome::Complete)
-            && state.pending.ids.is_empty()
-            && !state.auditing
-            && state.inventory.is_empty()
-        {
+        if matches!(outcome, ReconciliationOutcome::Complete) && state.drained() {
             state.applied = state.received.clone();
         }
         Ok(outcome)
