@@ -4,6 +4,8 @@ mod catalog;
 pub(crate) use catalog::{PublicationReset, PublicationValue};
 mod checkpoint_cleanup;
 mod claims;
+mod credential_binding;
+pub use credential_binding::{ArtifactVersion, CredentialBindingRecord, PublishOutcome};
 mod publication;
 pub(crate) use publication::{CreateIdentity, CreateInspection};
 mod transport;

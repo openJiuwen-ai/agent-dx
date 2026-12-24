@@ -4,6 +4,8 @@ use adx_transport::rpc::RpcClient;
 type RpcFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
 
 mod artifacts;
+mod credential_binding;
+pub use credential_binding::CredentialBindingRpc;
 mod authoritative_recovery;
 #[cfg(test)]
 mod authoritative_recovery_tests;
