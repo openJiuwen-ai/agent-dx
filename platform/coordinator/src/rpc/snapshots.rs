@@ -684,8 +684,8 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     .clone();
                 let mut attempted = false;
                 loop {
-                    let (snapshot, tombstone) =
-                        session.lookup_snapshot(&r.id).await.map_err(status)?;
+                    let (_owners, snapshot, tombstone) =
+                        session.begin_snapshot_delete(&r.id).await.map_err(status)?;
                     let Some((snapshot, raw)) = snapshot else {
                         return deletion_ack(r.id, r.caller.as_ref(), tombstone);
                     };

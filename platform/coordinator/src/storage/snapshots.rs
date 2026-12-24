@@ -550,6 +550,22 @@ impl Session {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Serialize the first read with local owner updates. Keep the guard
+    /// through the delete CAS. A conflicting external write can still mean
+    /// that this ID has been reused, so never retarget a failed delete.
+    pub(crate) async fn begin_snapshot_delete(
+        &self,
+        id: &str,
+    ) -> Result<(
+        tokio::sync::OwnedMutexGuard<()>,
+        Option<(Snapshot, String)>,
+        Option<SnapshotTombstone>,
+    )> {
+        let owners = self.inspection.snapshot_owners(id).await;
+        let (snapshot, tombstone) = self.lookup_snapshot(id).await?;
+        Ok((owners, snapshot, tombstone))
+    }
+
     // Do not retry an old external DELETE against another incarnation.
     pub(crate) async fn delete_observed_snapshot(
         &self,
@@ -641,15 +657,8 @@ impl Session {
     }
 }
 
-// A restore deletion may already have removed the Environment in Redis. A
-// brief reference-status scan must not fail its owned completion.
 #[cfg(test)]
-#[tokio::test]
-#[ignore = "requires isolated real Redis"]
-async fn retired_reader_waits_for_artifact_inspection() {
-    let rig = transport_test_redis::Redis::new().await;
-    let session = rig.store().await.begin(1).await.unwrap();
-    session.refresh_inspection_inventory().await.unwrap();
+async fn publish_reader_input(session: &Session, scope: &str) -> adx_core::CheckpointArtifact {
     let template = serde_json::from_value(serde_json::json!({
         "id": "source", "tenant_id": "tenant", "image": "image",
         "runtime_class": "runsc", "priority": 0,
@@ -658,7 +667,7 @@ async fn retired_reader_waits_for_artifact_inspection() {
     .unwrap();
     let artifact = adx_core::CheckpointArtifact {
         storage: "shared".into(),
-        scope: String::new(),
+        scope: scope.into(),
         location: "slot".into(),
         size_bytes: 1,
     };
@@ -672,6 +681,51 @@ async fn retired_reader_waits_for_artifact_inspection() {
     )
     .unwrap();
     session.publish_snapshot(snapshot).await.unwrap();
+    artifact
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn deletion_observes_the_restore_joining_before_it() {
+    let rig = transport_test_redis::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session.refresh_inspection_inventory().await.unwrap();
+    publish_reader_input(&session, "fs:a6718340-43ac-421e-94a3-1753df70835f").await;
+    let updating = session.inspection.snapshot_owners("input").await;
+    let mut deletion = Box::pin(session.begin_snapshot_delete("input"));
+    assert!(futures_util::poll!(tokio::task::unconstrained(deletion.as_mut())).is_pending());
+    let (mut current, raw) = session.lookup_snapshot("input").await.unwrap().0.unwrap();
+    let reader = Reference::Restore {
+        environment_id: "reader".into(),
+    };
+    current.acquire("tenant", reader.clone()).unwrap();
+    assert!(session
+        .snapshot_cas("input", Some(&raw), &mut current)
+        .await
+        .unwrap());
+    drop(updating);
+    let (_owners, observed, _) = deletion.await.unwrap();
+    let (snapshot, raw) = observed.unwrap();
+    assert!(snapshot.references.contains(&reader));
+    let retired = session
+        .delete_observed_snapshot(snapshot, &raw)
+        .await
+        .unwrap();
+    assert!(!retired.collectable());
+    assert!(retired.references.contains(&reader));
+}
+
+// A restore deletion may already have removed the Environment in Redis. A
+// brief reference-status scan must not fail its owned completion.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn retired_reader_waits_for_artifact_inspection() {
+    let rig = transport_test_redis::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session.refresh_inspection_inventory().await.unwrap();
+    let artifact = publish_reader_input(&session, "").await;
     let owner = Reference::Restore {
         environment_id: "reader".into(),
     };
