@@ -30,9 +30,7 @@ impl CheckpointAccess for ReservedStore {
         Some(SCOPE)
     }
     async fn begin_capture(&self) -> Result<PathBuf> {
-        let path = self.local.begin_capture().await?;
-        std::fs::create_dir(path.join("runsc")).unwrap();
-        Ok(path)
+        self.local.begin_capture().await
     }
     fn capture_references(&self, path: &Path) -> Result<Vec<CheckpointArtifact>> {
         Ok(vec![CheckpointArtifact {
@@ -70,6 +68,9 @@ fn shared_node(
     spec: &EnvironmentSpec,
     fail_retention: bool,
 ) -> Adxlet {
+    backend
+        .declared_capture
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let store = ReservedStore {
         local: LocalCheckpointStore::new(temp.path().into()).unwrap(),
         root: temp.path().into(),
@@ -92,7 +93,7 @@ fn shared_node(
 }
 
 #[tokio::test]
-async fn workload_marker_failure_rejects_once_and_protects_live_inputs() {
+async fn workload_declaration_failure_rejects_once_and_protects_live_inputs() {
     let (temp, backend, _, mut spec, assignment) = fixture();
     spec.runtime_class = "runsc".into();
     let node = shared_node(&temp, &backend, &spec, false);
@@ -155,7 +156,7 @@ async fn unprotected_workload_input_survives_an_unconfirmed_stop() {
 }
 
 #[tokio::test]
-async fn shared_marker_failure_retries_publication_in_reserved_slot() {
+async fn shared_declaration_failure_retries_publication_in_reserved_slot() {
     let (temp, backend, _, mut spec, assignment) = fixture();
     spec.runtime_class = "runsc".into();
     let node = shared_node(&temp, &backend, &spec, false);
@@ -177,14 +178,14 @@ async fn shared_marker_failure_retries_publication_in_reserved_slot() {
         panic!("expected a single reservation")
     };
     assert_eq!(slot.size_bytes, 0);
-    let marker = temp
+    let declaration = temp
         .path()
         .join(&slot.location)
-        .join("runsc/reference.json");
-    let receipt =
-        serde_json::json!({"Scope": &SCOPE[3..], "Slot": slot.location,"Origin":"","Previous":""});
-    std::fs::write(marker, receipt.to_string()).unwrap();
+        .join("checkpoint-dependencies.json");
+    let receipt = serde_json::json!({"version":1,"execution":reservation.runtime.id, "scope":SCOPE,"output":slot.location,"retained":[slot.location],"released":[],"deferred_reclamation":true});
+    std::fs::write(declaration, receipt.to_string()).unwrap();
     let saved = h.snapshot(request).await.unwrap();
+    assert!(saved.snapshot.deferred_reclamation);
     assert_eq!(saved.snapshot.artifact.location, slot.location);
     assert_eq!(
         saved.environment.record.execution_artifacts,
@@ -202,4 +203,48 @@ async fn shared_marker_failure_retries_publication_in_reserved_slot() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn uncertain_running_capture_preserves_the_reservation_without_a_second_capture() {
+    for workload in [true, false] {
+        let (temp, backend, _, spec, assignment) = fixture();
+        let node = shared_node(&temp, &backend, &spec, false);
+        let h = node.environment(spec, assignment).unwrap();
+        let running = h.create().await.unwrap();
+        *backend.fail_workload_checkpoint.lock().unwrap() = true;
+        let request = SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "ambiguous".into(),
+            expected_revision: running.record.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        };
+        if workload {
+            *backend.workload_request.lock().unwrap() = Some("ambiguous".into());
+            assert!(h.tick().await.is_err());
+            assert!(backend.workload_request.lock().unwrap().is_none());
+            h.tick().await.unwrap();
+        } else {
+            assert!(h.snapshot(request.clone()).await.is_err());
+            assert!(h.snapshot(request).await.is_err());
+        }
+        let prior = backend.committed_records.lock().unwrap()["environment"].clone();
+        assert_eq!(prior.state, EnvironmentState::Running);
+        assert!(prior.checkpoint.is_none());
+        assert!(matches!(prior.execution_artifacts.as_slice(), [a] if a.size_bytes==0));
+        assert!(backend.snapshots.lock().unwrap().is_empty());
+        assert_eq!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| *s == "checkpoint-running")
+                .count(),
+            1
+        );
+        assert!(!backend.events.lock().unwrap().iter().any(|e| e == "remove"));
+        h.delete().await.unwrap();
+    }
 }

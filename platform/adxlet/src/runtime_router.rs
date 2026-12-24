@@ -120,9 +120,14 @@ impl RuntimeDriver for RuntimeRouter {
         self.class(class)
             .is_ok_and(|r| r.retains_checkpoint_files(class))
     }
-    fn retains_capture_files(&self, class: &str) -> bool {
-        self.class(class)
-            .is_ok_and(|r| r.retains_capture_files(class))
+    async fn running_capture_policy(
+        &self,
+        class: &str,
+        runtime_id: &str,
+    ) -> Result<crate::CapturePolicy> {
+        self.class(class)?
+            .running_capture_policy(class, runtime_id)
+            .await
     }
     async fn start(
         &self,

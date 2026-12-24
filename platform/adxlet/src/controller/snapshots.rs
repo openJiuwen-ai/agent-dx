@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 #[derive(Clone)]
 enum PublicationStage {
-    Captured,
+    Captured(crate::CapturePolicy),
     CaptureRecorded(CaptureInputs),
     ReadyToSeal(CaptureInputs),
     Sealed(CaptureInputs),
@@ -145,9 +145,10 @@ impl Controller {
                 size_bytes: 1,
             },
         )?;
-        self.services
+        let policy = self
+            .services
             .runtime
-            .checkpoint_supported(&self.record.spec.runtime_class)
+            .running_capture_policy(&self.record.spec.runtime_class, &self.record.runtime.id)
             .await?;
         snapshot.recovery_profile = tokio::time::timeout_at(
             deadline,
@@ -164,11 +165,7 @@ impl Controller {
                 LifecycleKind::Snapshot,
             )
             .await?;
-        for reference in services.store.capture_references(&staged)? {
-            if !self.record.execution_artifacts.contains(&reference) {
-                self.record.execution_artifacts.push(reference);
-            }
-        }
+        self.reserve_running_inputs(&policy, services.store.as_ref(), &staged, false)?;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
         self.publish_snapshot_state(deadline).await?;
         let prepared = services
@@ -228,7 +225,14 @@ impl Controller {
                 error = %error,
                 "Reusable snapshot step failed"
             );
-            // Outcome may be unknown: stop the writer before touching its files.
+            if matches!(policy, crate::CapturePolicy::DeclaredV1 { .. })
+                && !matches!(error, Error::ProbeFailed(_))
+            {
+                // A running capture may already have switched dependencies.
+                // The published reservation protects both outcomes.
+                return Err(error);
+            }
+            // Without a durable reservation, stop the writer before touching files.
             self.cleanup(EgressTeardown::Terminal).await?;
             self.transition(Event::Fail)?;
             self.sync().await?;
@@ -242,7 +246,7 @@ impl Controller {
             request,
             snapshot,
             staged,
-            stage: PublicationStage::Captured,
+            stage: PublicationStage::Captured(policy),
         });
         self.finish_snapshot_publication(deadline).await
     }
@@ -273,13 +277,13 @@ impl Controller {
         };
         loop {
             match pending.stage {
-                PublicationStage::Captured => {
+                PublicationStage::Captured(policy) => {
                     let inputs = self
-                        .capture_inputs(services.store.as_ref(), &pending.staged)
+                        .capture_inputs(&policy, services.store.as_ref(), &pending.staged)
                         .await
                         .map_err(|error| step_error("capture-inputs", error))?;
-                    // Firecracker may still use this capture as its incremental
-                    // base. Preserve the existing background-restore input too.
+                    // Unknown drivers may keep captured files separately from the
+                    // sealed artifact. Preserve existing restore inputs too.
                     if matches!(inputs, CaptureInputs::Keep) {
                         let captured = services.store.retain_staged(&pending.staged).await?;
                         let access = services.store.prepare_restore(&captured).await?;
@@ -288,7 +292,7 @@ impl Controller {
                     // A verified in-place shared capture is still protected by
                     // exactly the reservation published before entering the runtime.
                     // Nothing has changed until seal promotes the slot.
-                    if matches!(inputs, CaptureInputs::Shared { .. }) {
+                    if matches!(inputs, CaptureInputs::Declared { .. }) {
                         pending.stage = PublicationStage::ReadyToSeal(inputs);
                     } else {
                         self.record.revision =
@@ -308,6 +312,9 @@ impl Controller {
                         .seal(&pending.staged)
                         .await
                         .map_err(|error| step_error("seal-artifact", error))?;
+                    let deferred = inputs.validate_seal(&pending.snapshot.artifact)?;
+                    pending.snapshot.deferred_reclamation = deferred
+                        && pending.snapshot.kind == adx_core::snapshots::SnapshotKind::Regular;
                     pending.stage = PublicationStage::Sealed(inputs);
                 }
                 PublicationStage::Sealed(inputs) => {
@@ -346,7 +353,7 @@ impl Controller {
                 }
                 PublicationStage::CatalogPublished(inputs) => {
                     services.store.committed(&pending.snapshot.artifact).await?;
-                    if matches!(inputs, CaptureInputs::Release) {
+                    if !inputs.keep_output() {
                         self.record.execution_artifacts.retain(|artifact| {
                             artifact != &pending.snapshot.artifact
                                 && artifact.location != pending.staged.to_string_lossy()
