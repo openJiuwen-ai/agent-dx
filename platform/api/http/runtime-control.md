@@ -140,6 +140,13 @@ Backend result uncertainty is never translated into success or a second capture;
 Adxlet retires the uncertain execution. External pause/snapshot requests
 cannot prepare a different operation while a local request is pending.
 
+For shared runsc captures, a successful handoff can precede a missing or
+invalid execution-input receipt. Adxlet reports failure to Execd and does
+not publish a recovery point. It retains the new directory as a live input
+alongside the existing holds. If it cannot protect the input, it retires
+the writer before releasing the reservation. An unconfirmed stop keeps
+the reservation for reconciliation.
+
 On Adxlet restart, a prepared workload request without a matching committed
 recovery point is retired during reconciliation before routes become ready. A
 committed point survives and its completion acknowledgement may be retried.
