@@ -1517,6 +1517,17 @@ impl CoordinatorRpc {
                 continue;
             }
             if restore_source {
+                // Access travels with the directive: assembled at directive
+                // time so the restored source node receives the freshest
+                // configuration.
+                let start_access = super::access_control::assemble_start_access(
+                    &session,
+                    &stored.spec.id,
+                    &stored.spec.tenant_id,
+                    stored.access.as_ref(),
+                )
+                .await
+                .map_err(adx_protocol::dependency_status)?;
                 let result = client
                     .ensure_environment_running(pb::EnsureEnvironmentRunningRequest {
                         assignment: Some(stored.assignment.clone().try_into()?),
@@ -1525,6 +1536,7 @@ impl CoordinatorRpc {
                         run_timeout_seconds: None,
                         expected_revision: None,
                         coordinator_epoch: session.epoch(),
+                        access_config: start_access,
                     })
                     .await
                     .map_err(adx_protocol::dependency_status)?
@@ -2766,6 +2778,17 @@ impl CoordinatorRpc {
             } else {
                 local.revision
             };
+            // Access travels with the directive: assembled at directive
+            // time so the deferred source node receives the freshest
+            // configuration.
+            let start_access = super::access_control::assemble_start_access(
+                &session,
+                &stored.spec.id,
+                &stored.spec.tenant_id,
+                stored.access.as_ref(),
+            )
+            .await
+            .map_err(adx_protocol::dependency_status)?;
             let result = client
                 .ensure_environment_running(pb::EnsureEnvironmentRunningRequest {
                     assignment: Some(stored.assignment.clone().try_into()?),
@@ -2774,6 +2797,7 @@ impl CoordinatorRpc {
                     run_timeout_seconds: None,
                     expected_revision: Some(expected_revision),
                     coordinator_epoch: session.epoch(),
+                    access_config: start_access,
                 })
                 .await
                 .map_err(adx_protocol::dependency_status)?
@@ -3577,6 +3601,17 @@ impl CoordinatorRpc {
                     .await?;
                 let node = self.migration_target_node(&op).await?;
                 self.node_view(&node, "").await?;
+                // Access travels with the directive: assembled at directive
+                // time so the migration target receives the freshest
+                // configuration.
+                let start_access = super::access_control::assemble_start_access(
+                    &session,
+                    &stored.spec.id,
+                    &stored.spec.tenant_id,
+                    stored.access.as_ref(),
+                )
+                .await
+                .map_err(adx_protocol::dependency_status)?;
                 self.recover_record(
                     node,
                     stored.result.clone().ok_or(Error::Conflict)?,
@@ -3587,6 +3622,7 @@ impl CoordinatorRpc {
                     Duration::from_secs(600),
                     true,
                     session.epoch(),
+                    start_access,
                 )
                 .await?;
                 stored = session.get(&r.environment_id).await?;

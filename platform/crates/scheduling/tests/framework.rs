@@ -23,6 +23,7 @@ fn request() -> EnvironmentSpec {
         compatibility: None,
         runtime_profile: None,
         access: None,
+        policy_access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),
@@ -141,6 +142,51 @@ fn runtime_filter_rejects_unsupported_or_unreported_backend() {
     node.runtime_classes = vec!["runsc".into()];
     assert!(select(&node));
 }
+#[test]
+fn inline_access_fit_requires_the_policy_capability_for_policy_environments() {
+    let mut request = request();
+    request.policy_access = Some(Default::default());
+    let snapshot = Default::default();
+    let framework = Framework::builtin(Placement::Pack);
+    let mut node = Node {
+        id: "n".into(),
+        capacity: request.resources,
+        available: true,
+        labels: [(
+            adx_core::scheduling::NODE_INLINE_ACCESS_LABEL.into(),
+            "v1:runsc".into(),
+        )]
+        .into_iter()
+        .collect(),
+        devices: vec![],
+        runtime_classes: vec!["runsc".into()],
+    };
+    let select = |node: &Node| {
+        framework
+            .select(
+                &request,
+                [Candidate {
+                    node,
+                    available: node.capacity,
+                    devices: &[],
+                    snapshot: &snapshot,
+                    prepared: None,
+                }],
+            )
+            .unwrap()
+            .is_some()
+    };
+    assert!(
+        !select(&node),
+        "a legacy inline-only node cannot host a policy-managed environment"
+    );
+    node.labels.insert(
+        adx_core::scheduling::NODE_EGRESS_ACCESS_LABEL.into(),
+        "v1:runsc".into(),
+    );
+    assert!(select(&node));
+}
+
 struct FailingFilter;
 impl Filter for FailingFilter {
     fn name(&self) -> &'static str {

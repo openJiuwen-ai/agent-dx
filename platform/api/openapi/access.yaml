@@ -1,0 +1,67 @@
+openapi: "3.1.0"
+info:
+  title: ADX Access Control API
+  version: "1.0.0"
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: |
+    Tenant-scoped publication of egress access policies.
+    Access policies are immutable, version-appended artifacts: publishing a
+    changed definition appends the next version, and replaying the identical
+    latest definition is an idempotent 200. Failed publications never leave a
+    partial artifact, so every error answers with outcome not_started and the
+    same request can be retried unchanged.
+
+    This deployment supports HTTP policy rules without credential bindings or
+    monitors. Rules using HTTPS, credential binding references or monitors are
+    rejected explicitly with HTTP 501.
+
+    Publication uses the authenticated caller's tenant identity: artifacts
+    are stored in that tenant's namespace and are visible only to that
+    tenant. Tenant API Keys and administrator API Keys both act within their
+    own tenant namespace.
+
+    The API Server is a thin boundary: it shape-checks the payload, then the
+    Coordinator repeats every validation before adjudication. Artifacts never
+    touch an Environment; runtime enforcement is a separate read path.
+servers:
+  - url: https://{address}
+    variables:
+      address:
+        default: adx.example.com
+security:
+  - bearerAuth: []
+  - xAuth: []
+tags:
+  - name: Policies
+    description: Tenant-scoped publication of HTTP access policies.
+paths:
+  /api/access/v1/policies:
+    post:
+      tags:
+      - Policies
+      operationId: publishPolicy
+      summary: Publish one access policy version (tenant-scoped)
+      description: |
+        Publishes into the authenticated caller's tenant namespace. Appends the
+        next immutable version. Publication runs in-store checks after the
+        idempotent replay short-circuit. Only HTTP rules without credential
+        binding references or monitors are accepted on this deployment; rules
+        using HTTPS, a credential binding reference or monitors are rejected
+        with HTTP 501.
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyDefinition'
+            examples:
+    HttpPolicyExample:
+      value:
+        id: code-pr
+        rules:
+          - id: create-pr
+            match: {scheme: http, host: code.example.com, port: 80, method: POST, pathExact: /repos/demo/app/pulls}

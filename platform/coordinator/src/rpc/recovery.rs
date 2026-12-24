@@ -326,20 +326,41 @@ impl CoordinatorRpc {
                             .resume
                             .as_ref()
                             .and_then(|intent| intent.run_timeout_seconds),
+                        record.access.clone(),
                     ))
                 })
                 .collect()
         };
-        let results = stream::iter(work.into_iter().map(|(node, record, timeout)| {
-            self.recover_record(
-                node,
-                record,
-                timeout,
-                self.0.timeout,
-                false,
-                coordinator_epoch,
+        // Access travels with the directive: assembled at directive time so
+        // the recovery target receives the freshest configuration.
+        let session_store = self.0.state.lock().await.session.clone();
+        let mut assembled = Vec::with_capacity(work.len());
+        for (node, record, timeout, access) in work {
+            let start_access = super::access_control::assemble_start_access(
+                &session_store,
+                &record.spec.id,
+                &record.spec.tenant_id,
+                access.as_ref(),
             )
-        }))
+            .await
+            .map_err(adx_protocol::dependency_status)?;
+            assembled.push((node, record, timeout, start_access));
+        }
+        let results = stream::iter(
+            assembled
+                .into_iter()
+                .map(|(node, record, timeout, access)| {
+                    self.recover_record(
+                        node,
+                        record,
+                        timeout,
+                        self.0.timeout,
+                        false,
+                        coordinator_epoch,
+                        access,
+                    )
+                }),
+        )
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
@@ -368,6 +389,7 @@ impl CoordinatorRpc {
         timeout: Duration,
         require_running: bool,
         coordinator_epoch: u64,
+        access: Option<pb::AccessConfigEnvironment>,
     ) -> RpcFuture<'_, EnvironmentRecord> {
         Box::pin(async move {
             let assignment = record.assignment.clone();
@@ -389,6 +411,7 @@ impl CoordinatorRpc {
                         record: Some(record.try_into()?),
                         node_session_id: session.clone(),
                         coordinator_epoch,
+                        access_config: access,
                     })
                     .await
                     .map_err(adx_protocol::dependency_status)?

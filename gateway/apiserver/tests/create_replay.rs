@@ -130,6 +130,37 @@ async fn inline_access_rejects_duplicate_exact_header_keys_at_http_boundary() {
 }
 
 #[tokio::test]
+async fn access_and_policy_access_cannot_be_combined_at_http_boundary() {
+    let fixture = Fixture::new().await;
+    let headers = [
+        (
+            "Authorization",
+            "Bearer admin-detail-key-00000000000000000000".into(),
+        ),
+        ("Content-Type", "application/json".into()),
+    ];
+    let body = json!({
+        "image": "tools:1",
+        "access": {
+            "inlinePolicy": {
+                "rules": [{"match": {"host": "api.example.com"}}]
+            }
+        },
+        "policyAccess": {"policyRefs": []}
+    });
+    let response = http::request(
+        fixture.api.clone(),
+        "POST",
+        "/api/environment/v1/environments",
+        &headers,
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 400, "{:?}", response.body());
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn empty_access_is_rejected_and_valid_access_uses_existing_transport() {
     let fixture = Fixture::new().await;
     let headers = [

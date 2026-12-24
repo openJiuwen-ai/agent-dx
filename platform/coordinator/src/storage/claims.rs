@@ -181,6 +181,14 @@ impl Session {
                     return Err(Error::Conflict);
                 }
                 claim_admission(&node)?;
+                if let Some(access) = &existing.access {
+                    self.ensure_create_access_receipt(
+                        &existing.spec.tenant_id,
+                        &existing.spec.id,
+                        access,
+                    )
+                    .await?;
+                }
                 return Ok(ClaimOutcome::Owned(existing));
             }
             claim_admission(&node)?;
@@ -211,6 +219,7 @@ impl Session {
                 failed_since_unix_seconds: None,
                 recovery: None,
                 invalidated: false,
+                access: initial_access(spec.policy_access.as_ref(), &candidate.request_id)?,
                 spec: spec.clone(),
                 result: None,
                 assignment: Assignment {
@@ -253,6 +262,14 @@ impl Session {
             let applied = self.store.query::<u8>(command).await? == 1;
             write.finish(applied, values);
             if applied {
+                if let Some(access) = &record.access {
+                    self.ensure_create_access_receipt(
+                        &record.spec.tenant_id,
+                        &record.spec.id,
+                        access,
+                    )
+                    .await?;
+                }
                 return Ok(ClaimOutcome::Owned(record));
             }
         }
@@ -421,6 +438,7 @@ impl Session {
                         failed_since_unix_seconds: None,
                         recovery: None,
                         invalidated: false,
+                        access: initial_access(spec.policy_access.as_ref(), &candidate.request_id)?,
                         spec: spec.clone(),
                         result: None,
                         assignment: Assignment {
@@ -505,6 +523,18 @@ impl Session {
                     .collect(),
             );
             if applied {
+                for result in &results {
+                    if let Ok(ClaimOutcome::Owned(record)) = result {
+                        if let Some(access) = &record.access {
+                            self.ensure_create_access_receipt(
+                                &record.spec.tenant_id,
+                                &record.spec.id,
+                                access,
+                            )
+                            .await?;
+                        }
+                    }
+                }
                 return Ok(results);
             }
         }
