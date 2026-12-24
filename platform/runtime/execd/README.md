@@ -9,6 +9,48 @@ without an incoming trace context do not create spans. Requests carrying a trace
 context, business operations, and control mutations retain HTTP tracing. See
 [distributed traces](../../../docs/testing/distributed-traces.md).
 
+Runtime INFO, HTTP request and action access logs share a bounded stdout queue
+(64 records). WARN and ERROR use a separate stderr queue (16 records). Each
+stream starts one writer on first use with a 128 KiB requested stack. Producers
+capture timestamps and trace context before a nonblocking enqueue. Each line is
+limited to 1024 bytes plus trace context. The two streams can reorder messages.
+A stdout write taking at least one second reports `queue_us` and `write_us` on
+stderr after it returns. The stderr writer never logs its own slow writes.
+
+A full queue, unavailable writer or failed write increments
+`execd_stdout_log_dropped_total` or `execd_stderr_log_dropped_total` on
+`/metrics`. The subset of dropped HTTP request and action access records also
+increments `execd_access_log_dropped_total`. Even error logs are best effort.
+If a writer thread fails to start, the next record arriving at least one
+second after the failed attempt retries startup for that stream. Concurrent
+records arriving during startup are counted and dropped without waiting.
+Pending records can be lost at exit.
+
+PID 1 setup, seed waiting and initial environment refresh precede these writers.
+Early startup diagnostics remain synchronous. Workload stdout and stderr keep
+their existing forwarding paths. Checkpoint preparation does not wait on log
+I/O. Process restore retains the queues, counters and writers without creating
+another pair. Pending diagnostics may appear after restore with the original
+timestamp and trace context.
+
+For `process.get` (normalized to `cmd_get`), a recording `POST /invoke` span
+carries up to four integer timings in microseconds. With tracing off or an
+unsampled request, Execd skips the extra timers and uses the ordinary response
+write path. The existing access log still measures dispatch for `duration_ms`.
+
+| Field | Measurement |
+| --- | --- |
+| `execd.blocking_queue_us` | Submission to start of blocking work |
+| `execd.dispatch_us` | Action dispatch through registry lookup and result construction |
+| `execd.header_write_us` | Time to write through the final header byte to the local socket |
+| `execd.response_headers_us` | From the HTTP span's recording decision through the response header write |
+
+The total starts after initial request header parsing and trace extraction.
+It includes body handling, scheduling, deduplication and serialization.
+A cached reply skips dispatch and its access log. A failed header write leaves
+the two header measurements absent. Socket acceptance does not confirm receipt
+by Ingress.
+
 When `ADX_ENVIRONMENT_ID` is configured, the reverse-tunnel WebSocket handshake
 must carry the same `X-Environment-ID`. A mismatched client is rejected before it
 can replace the active connection. Restore refreshes this identity for the new

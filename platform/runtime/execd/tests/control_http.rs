@@ -9,6 +9,7 @@ use std::{
     ffi::CString,
     fs::OpenOptions,
     io::Write,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -95,6 +96,9 @@ fn record(generation: u64) -> EnvironmentRecord {
 }
 impl Runtime {
     async fn start() -> Self {
+        Self::start_with_logs(None).await
+    }
+    async fn start_with_logs(sinks: Option<(Stdio, Stdio)>) -> Self {
         // These process tests share the host network namespace. Keep ephemeral
         // port selection and child readiness in one critical section so a
         // concurrently starting fixture cannot claim a released reservation.
@@ -118,7 +122,10 @@ impl Runtime {
                 .open(&fifo)
                 .unwrap(),
         );
-        let log = std::fs::File::create(temp.path().join("execd.log")).unwrap();
+        let (stdout, stderr) = sinks.unwrap_or_else(|| {
+            let log = std::fs::File::create(temp.path().join("execd.log")).unwrap();
+            (Stdio::from(log.try_clone().unwrap()), Stdio::from(log))
+        });
         std::fs::write(
             temp.path().join("env"),
             "ADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-1\nADX_OWNERSHIP_GENERATION=1\n",
@@ -138,8 +145,8 @@ impl Runtime {
             .env("ADX_EXECD_CONTROL_SOCKET_PATH", temp.path())
             .env("ADX_ENV_FILE", temp.path().join("env"))
             .env("ADX_CHECKPOINT_HANDOFF_FILE", &fifo)
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
+            .stdout(stdout)
+            .stderr(stderr)
             .spawn()
             .unwrap();
         let runtime = Self {
@@ -348,6 +355,104 @@ async fn same_owner_restore_accepts_new_execution_and_rejects_source_control_ide
     .await
     .unwrap();
     assert!(restored.status(&record(1)).await.is_err());
+}
+
+#[tokio::test]
+async fn blocked_stdout_does_not_stall_stderr_or_restore() {
+    check_blocked_log(true).await;
+}
+
+#[tokio::test]
+async fn blocked_stderr_does_not_stall_stdout_or_restore() {
+    check_blocked_log(false).await;
+}
+
+async fn check_blocked_log(block_stdout: bool) {
+    let (mut sink, reader) = UnixStream::pair().unwrap();
+    let (other, other_reader) = UnixStream::pair().unwrap();
+    let blocked = Stdio::from(OwnedFd::from(sink.try_clone().unwrap()));
+    let free = Stdio::from(OwnedFd::from(other));
+    let sinks = if block_stdout {
+        (blocked, free)
+    } else {
+        (free, blocked)
+    };
+    let mut runtime = Runtime::start_with_logs(Some(sinks)).await;
+
+    // Fill only after readiness. The child must see a blocking descriptor.
+    sink.set_nonblocking(true).unwrap();
+    for size in [4096, 1] {
+        let bytes = vec![b'.'; size];
+        loop {
+            match sink.write(&bytes) {
+                Ok(0) => panic!("closed log socket"),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    sink.set_nonblocking(false).unwrap();
+    let fail = r#"{"action":"process.exec","args":{"cmd":"true","cwd":"/dev/null/missing"}}"#;
+    let result = runtime.raw("/invoke", "before", fail).await;
+    assert!(result.contains(r#""exit_code":-1"#), "{result}");
+    let stdout = "phase=spawn_start";
+    let stderr = "phase=spawn_failed";
+    let (blocked_marker, free_marker) = if block_stdout {
+        (stdout, stderr)
+    } else {
+        (stderr, stdout)
+    };
+    let mut other_reader = log_reader(other_reader);
+    wait_for_log(&mut other_reader, free_marker).await;
+
+    let client = runtime.client("before");
+    let status = client.status(&record(1)).await.unwrap();
+    client
+        .prepare(&record(1), "blocked-log", status.revision)
+        .await
+        .unwrap();
+    // An invalid optional entry also exercises a restore-time warning.
+    runtime.handoff(
+        "INVALID_ENTRY\nADX_ENVIRONMENT_ID=i\nADX_RUNTIME_ID=i-2\nADX_OWNERSHIP_GENERATION=2\nEXECD_HTTP_TOKEN=after\n",
+        "restore",
+    );
+    let restored = runtime.client("after");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while restored.status(&record(2)).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let result = runtime.raw("/invoke", "after", fail).await;
+    assert!(result.contains(r#""exit_code":-1"#), "{result}");
+    wait_for_log(&mut other_reader, free_marker).await;
+    // Draining must deliver both the original and post-restore writes.
+    let mut reader = log_reader(reader);
+    wait_for_log(&mut reader, blocked_marker).await;
+    wait_for_log(&mut reader, blocked_marker).await;
+}
+
+fn log_reader(stream: UnixStream) -> tokio::io::BufReader<tokio::net::UnixStream> {
+    stream.set_nonblocking(true).unwrap();
+    tokio::io::BufReader::new(tokio::net::UnixStream::from_std(stream).unwrap())
+}
+
+async fn wait_for_log(stream: &mut (impl tokio::io::AsyncBufRead + Unpin), marker: &str) {
+    use tokio::io::AsyncBufReadExt;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line.contains(marker) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn local_checkpoint(path: std::path::PathBuf) -> String {

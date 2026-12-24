@@ -144,12 +144,15 @@ pub(crate) fn access_command_summary(
     }
 }
 
-pub(crate) fn log_access(trace_id: &str, command: &str, started: Instant) {
-    execd_info!(
-        "[execd-access] traceid={} command={} duration_ms={}",
-        sanitize_log_field(trace_id),
-        sanitize_log_field(command),
-        started.elapsed().as_millis()
+fn log_access(trace_id: &str, command: &str, elapsed: Duration) {
+    super::logging::log(
+        super::logging::Level::Access,
+        format_args!(
+            "[execd-access] traceid={} command={} duration_ms={}",
+            sanitize_log_field(trace_id),
+            sanitize_log_field(command),
+            elapsed.as_millis()
+        ),
     );
 }
 
@@ -634,7 +637,15 @@ pub(crate) fn execute_environment_action(
     let command = access_command_summary(method, kw);
     let result = dispatch_runtime_action_with_trace(method, kw, trace_id)
         .ok_or_else(|| format!("unsupported environment action: {action}"));
-    log_access(trace_id, &command, started);
+    // Reuse the duration already required by the access log.
+    let elapsed = started.elapsed();
+    log_access(trace_id, &command, elapsed);
+    if method == "cmd_get" {
+        use opentelemetry::{trace::TraceContextExt, Context};
+        if Context::map_current(|context| context.span().is_recording()) {
+            super::record_micros("execd.dispatch_us", elapsed);
+        }
+    }
     result
 }
 

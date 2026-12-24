@@ -1,7 +1,7 @@
 use super::handle_one_request;
 use crate::runtime::control::{self, CheckpointHooks, Controller, Handoff};
 use adx_core::runtime::RuntimeIdentity;
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider};
 use std::{io, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -49,7 +49,7 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
     if std::env::var_os(ISOLATED).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("runtime::httpserver::trace_tests::passive_polls_do_not_export_but_requests_keep_context")
-            .args(["--exact", "--test-threads=1"])
+            .args(["--exact", "--test-threads=1", "--nocapture"])
             .env(ISOLATED, "1")
             .status()
             .unwrap();
@@ -70,6 +70,7 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
     .unwrap();
     let exporter = InMemorySpanExporter::default();
     let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOn)))
         .with_simple_exporter(exporter.clone())
         .build();
     opentelemetry::global::set_tracer_provider(provider.clone());
@@ -106,5 +107,76 @@ async fn passive_polls_do_not_export_but_requests_keep_context() {
         .attributes
         .iter()
         .any(|a| a.key.as_str() == "http.response.status_code" && a.value.to_string() == "200"));
+    assert!(!spans[2]
+        .attributes
+        .iter()
+        .any(|a| a.key.as_str().starts_with("execd.")));
+
+    let body = r#"{"action":"process.get","requestId":"trace-read","args":{"command_id":"missing-test-command"}}"#;
+    exporter.reset();
+    for cached in [false, true] {
+        let response = request("POST", "/invoke", Some(parent), body).await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.name, "POST /invoke");
+        let mut expected = vec![
+            "execd.blocking_queue_us",
+            "execd.header_write_us",
+            "execd.response_headers_us",
+        ];
+        if !cached {
+            expected.push("execd.dispatch_us");
+        }
+        let mut actual = Vec::new();
+        for attr in &span.attributes {
+            if attr.key.as_str().starts_with("execd.") {
+                assert!(
+                    matches!(attr.value, opentelemetry::Value::I64(n) if n >= 0),
+                    "{attr:?}"
+                );
+                actual.push(attr.key.as_str());
+            }
+        }
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        exporter.reset();
+    }
+    let unsampled = "00-11111111111111111111111111111111-2222222222222222-00";
+    let response = request(
+        "POST",
+        "/invoke",
+        Some(unsampled),
+        r#"{"action":"process.get","args":{"command_id":"missing-test-command"}}"#,
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    provider.force_flush().unwrap();
+    assert!(exporter.get_finished_spans().unwrap().is_empty());
     provider.shutdown().unwrap();
+
+    // Hold stdout in this isolated process until the HTTP response arrives.
+    // --nocapture ensures a synchronous println! would hit the same lock.
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, done) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = io::stdout().lock();
+        locked.send(()).unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+    });
+    ready.await.unwrap();
+    let response = request(
+        "POST",
+        "/invoke",
+        None,
+        r#"{"action":"process.get","args":{"command_id":"blocked-stdout"}}"#,
+    )
+    .await;
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
 }

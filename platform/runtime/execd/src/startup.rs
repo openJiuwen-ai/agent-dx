@@ -58,7 +58,7 @@ fn wait_for_seed_file() -> io::Result<()> {
 }
 
 fn refresh_environment_from_file(path: &Path) {
-    let environment = match read_environment_file(path) {
+    let environment = match read_environment_file(path, |args| eprintln!("{args}")) {
         Ok(environment) => environment,
         Err(error) => {
             eprintln!(
@@ -147,7 +147,10 @@ fn read_checkpoint_outcome(mut handoff: CheckpointHandoff) -> io::Result<Checkpo
     }
 }
 
-pub(crate) fn read_environment_file(path: &Path) -> io::Result<HashMap<String, String>> {
+pub(crate) fn read_environment_file(
+    path: &Path,
+    warn: fn(std::fmt::Arguments<'_>),
+) -> io::Result<HashMap<String, String>> {
     let content = std::fs::read(path)?;
     let nul_separated = content.contains(&0);
     let entries: Vec<&[u8]> = if nul_separated {
@@ -174,11 +177,11 @@ pub(crate) fn read_environment_file(path: &Path) -> io::Result<HashMap<String, S
         }
 
         let Some((raw_key, raw_value)) = line.split_once('=') else {
-            eprintln!(
+            warn(format_args!(
                 "[adx-execd] invalid environment entry {}:{}: missing '='",
                 path.display(),
                 line_number
-            );
+            ));
             continue;
         };
         let key = raw_key.trim();
@@ -188,11 +191,11 @@ pub(crate) fn read_environment_file(path: &Path) -> io::Result<HashMap<String, S
             strip_quotes(raw_value.trim())
         };
         if key.is_empty() || key.contains('\0') || value.contains('\0') {
-            eprintln!(
+            warn(format_args!(
                 "[adx-execd] invalid environment entry {}:{}",
                 path.display(),
                 line_number
-            );
+            ));
             continue;
         }
 
