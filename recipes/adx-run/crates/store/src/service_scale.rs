@@ -79,11 +79,14 @@ impl AgentState {
         };
         // A revoked undispatched plan must not consume the scale-out cooldown;
         // an empty pool with no pending creation can always cold start.
-        let out =
-            cooled(pool.control.last_scale_out_ms, pool.policy.scale_out_cooldown_seconds)
-                || (base == 0 && active == 0 && previous == 0);
-        let inward =
-            cooled(pool.control.last_scale_in_ms, pool.policy.scale_in_cooldown_seconds);
+        let out = cooled(
+            pool.control.last_scale_out_ms,
+            pool.policy.scale_out_cooldown_seconds,
+        ) || (base == 0 && active == 0 && previous == 0);
+        let inward = cooled(
+            pool.control.last_scale_in_ms,
+            pool.policy.scale_in_cooldown_seconds,
+        );
         let planned = cap.additional(base, concurrency).min(budget);
         let added = if out {
             planned
@@ -110,8 +113,7 @@ impl AgentState {
             let before = m.idle_since_ms;
             m.idle_since_ms = idle.then_some(before.unwrap_or(now));
             let eligible = m.idle_since_ms.is_some_and(|start| {
-                now.saturating_sub(start)
-                    >= u64::from(pool.policy.scale_in_window_seconds) * 1000
+                now.saturating_sub(start) >= u64::from(pool.policy.scale_in_window_seconds) * 1000
                     && inward
             });
             let cancel = m.phase == Phase::Starting

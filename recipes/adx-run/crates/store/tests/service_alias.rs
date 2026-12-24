@@ -213,10 +213,7 @@ async fn elastic_policy_is_per_alias_and_tenant_scoped_with_audit() {
     let repo = Arc::new(MemoryRepository::default());
     let state = AgentState::new(repo.clone());
     state.publish("tenant", &shared_draft(0)).await.unwrap();
-    state
-        .publish("other", &shared_draft(0))
-        .await
-        .unwrap();
+    state.publish("other", &shared_draft(0)).await.unwrap();
 
     let prod_body = json!({
         "rules_omitted": true,
@@ -233,7 +230,7 @@ async fn elastic_policy_is_per_alias_and_tenant_scoped_with_audit() {
             "scale_in_cooldown_seconds": 13
         }
     });
-    let prod = update_alias(&state, prod_body).await.unwrap();
+    let prod = update_alias(&state, prod_body.clone()).await.unwrap();
     let prod_policy = prod.service_pool.clone().unwrap();
     assert_eq!(prod_policy.scale_in_window_seconds, 7);
     assert_eq!(prod_policy.scale_out_cooldown_seconds, 11);
@@ -304,7 +301,7 @@ async fn elastic_policy_is_per_alias_and_tenant_scoped_with_audit() {
     assert_eq!(audit["after"]["scale_in_window_seconds"], 7);
     assert_eq!(audit["before"], serde_json::Value::Null);
 
-    let mut prod_update = prod_body.clone();
+    let mut prod_update = prod_body;
     prod_update["operation_id"] = json!("prod-update");
     prod_update["expected_revision"] = json!(prod.revision);
     prod_update["actor"] = json!("operator-2");

@@ -6,7 +6,7 @@ use crate::{
 use adx_agent_core::{
     activator::{AliasSnapshot, AliasUpdate},
     alias::AliasConfig,
-    service_pool::ServicePoolPolicy,
+    service_pool::{ScaleControl, ServicePoolPolicy},
     AgentBinding, BindingPhase, EnvironmentRef, Scope, SecondaryEnv, SecondaryIntent, TemplateRef,
 };
 
@@ -219,11 +219,19 @@ impl AgentState {
                     )
                 })
                 .unwrap_or_default();
+            let control = saved_pool
+                .as_ref()
+                .filter(|pool| pool.version == version)
+                .map_or_else(ScaleControl::default, |pool| ScaleControl {
+                    last_scale_out_ms: pool.control.last_scale_out_ms,
+                    last_scale_in_ms: pool.control.last_scale_in_ms,
+                    ..Default::default()
+                });
             let intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
                 version: version.to_owned(),
                 target: policy.reserved_replicas.max(current),
-                control: Default::default(),
+                control,
                 config: config.clone(),
                 draining_by_version,
                 allocated_by_version,
@@ -350,11 +358,11 @@ impl AgentState {
             .update_alias(&AliasUpdate {
                 rules_omitted: false,
                 config: config.clone(),
-            expected_revision: expected.map(|value| value.as_str().to_owned()),
-            service_pool: None,
-            operation_id: None,
-            actor: None,
-        })
+                expected_revision: expected.map(|value| value.as_str().to_owned()),
+                service_pool: None,
+                operation_id: None,
+                actor: None,
+            })
             .await?;
         Revision::parse(&snapshot.revision)
     }

@@ -915,6 +915,59 @@ async fn revoked_undispatched_scale_does_not_consume_cooldown() {
 }
 
 #[tokio::test]
+async fn unrelated_alias_update_preserves_active_scale_cooldowns() {
+    let (state, clock) = timed_pool(10_000).await;
+    let mut initial = read_pool(&state, "prod").await;
+    initial.policy.max_replicas = 4;
+    initial.policy.scale_out_cooldown_seconds = 60;
+    let alias = apply_pool(&state, initial, "cooldown").await;
+    let get = || read_pool(&state, "prod");
+
+    let _held = fill_member(&state, 100_000).await;
+    let waiting = request("tenant", "prod", "waiting", "waiting", None);
+    assert!(matches!(
+        state.try_admit_service(&waiting, 100_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    clock.store(10_100, Ordering::SeqCst);
+    assert!(state.plan_service_capacity(&get().await).await.unwrap());
+    let second = allocate(&state, &alias, "1").await.unwrap();
+    mark_ready(&state, &second, "runtime2").await;
+    assert_eq!(get().await.control.last_scale_out_ms, Some(10_100));
+
+    // 填满第二个成员并制造排队，确认冷却期内规划保持目标数 2
+    let _second_held = reserve(&state, &waiting, 100_000).await;
+    for n in 0..7 {
+        let r = request("tenant", "prod", "second", &n.to_string(), None);
+        reserve(&state, &r, 100_000).await;
+    }
+    let overflow = request("tenant", "prod", "overflow", "overflow", None);
+    assert!(matches!(
+        state.try_admit_service(&overflow, 100_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    clock.store(10_200, Ordering::SeqCst);
+    state.plan_service_capacity(&get().await).await.unwrap();
+    let cooled = get().await;
+    assert_eq!(cooled.target, 2);
+    assert_eq!(cooled.control.last_scale_out_ms, Some(10_100));
+
+    // 只修改回收窗口，不得清空正在生效的扩容冷却
+    let mut updated = cooled;
+    updated.policy.scale_in_window_seconds = 120;
+    let _ = apply_pool(&state, updated, "window").await;
+    let after_update = get().await;
+    assert_eq!(after_update.target, 2);
+    assert_eq!(after_update.control.last_scale_out_ms, Some(10_100));
+
+    clock.store(10_300, Ordering::SeqCst);
+    state.plan_service_capacity(&get().await).await.unwrap();
+    let after = get().await;
+    assert_eq!(after.target, 2);
+    assert!(after.control.pending_creates.is_empty());
+}
+
+#[tokio::test]
 async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page() {
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     ready_pool(&state, "tenant", "prod").await;
