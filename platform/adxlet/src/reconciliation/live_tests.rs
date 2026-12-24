@@ -2,7 +2,7 @@ use super::*;
 use crate::{Durability, Readiness, Routes, RuntimeDriver, StateSink};
 use adx_core::{
     scheduling::{Device, DeviceAllocation, DeviceKind, DeviceRequest},
-    EnvironmentRecord, EnvironmentSpec, Resources,
+    EnvironmentRecord, Resources,
 };
 use async_trait::async_trait;
 use std::sync::{
@@ -30,7 +30,7 @@ impl RuntimeDriver for Hooks {
     }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: crate::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],

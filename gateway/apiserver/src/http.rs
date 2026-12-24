@@ -2141,6 +2141,7 @@ mod error_contract_tests {
                         ..Default::default()
                     }),
                     runtime: Some(pb::Runtime {
+                        control_token_hash: vec![1; 32],
                         id: "runtime-7".into(),
                         ip: "100.96.1.7".into(),
                     }),

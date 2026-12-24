@@ -643,6 +643,7 @@ mod tests {
                 devices: vec![],
             },
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: runtime.into(),
                 ip: None,
             },

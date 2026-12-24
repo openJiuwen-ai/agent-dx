@@ -585,6 +585,9 @@ pub struct Assignment {
 pub struct Runtime {
     pub id: String,
     pub ip: Option<std::net::IpAddr>,
+    /// SHA-256 of this execution's Execd bearer token. Pending records have no credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_token_hash: Option<[u8; 32]>,
 }
 
 /// The backend's terminal observation for one execution, retained before cleanup.

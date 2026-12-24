@@ -218,11 +218,12 @@ impl RuntimeDriver for Backend {
 
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         _: &[DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         // Observe real Redis at the instant the execution boundary is crossed.
         match self.session.get(&spec.id).await {
             Ok(allocation) => {
@@ -328,13 +329,14 @@ impl RuntimeDriver for Backend {
     }
     async fn restore_from(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         path: &std::path::Path,
         origin: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         if let Some(origin) = origin {
             assert_ne!(origin.environment_id, spec.id);
             let snapshot = self
@@ -348,11 +350,11 @@ impl RuntimeDriver for Backend {
                     environment_id: spec.id.clone()
                 }));
         }
-        self.restore(spec, id, generation, devices, path).await
+        self.restore(launch, id, generation, devices, path).await
     }
     async fn restore(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
@@ -362,7 +364,7 @@ impl RuntimeDriver for Backend {
             std::fs::read(path.join("memory")).unwrap(),
             b"saved runtime state"
         );
-        self.start(spec, id, generation, devices).await
+        self.start(launch, id, generation, devices).await
     }
     async fn is_running(&self, id: &str) -> Result<bool> {
         Ok(self.running.lock().unwrap().contains(id))
@@ -1511,6 +1513,7 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "held-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -2000,6 +2003,7 @@ async fn coordinator_restart_retains_silent_nodes_until_a_probe_declares_them_lo
             state: EnvironmentState::Running,
             revision: 2,
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: "held-1".into(),
                 ip: Some("10.0.0.2".parse().unwrap()),
             },
@@ -2264,6 +2268,7 @@ async fn published_routes_drive_real_gateway_streams_and_reconnect_to_new_coordi
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "routed-1".into(),
             ip: Some("127.0.0.1".parse().unwrap()),
         },
@@ -3944,7 +3949,7 @@ impl RuntimeDriver for RecoveryBackend {
     }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[DeviceAllocation],
@@ -3959,13 +3964,14 @@ impl RuntimeDriver for RecoveryBackend {
     }
     async fn restore_from(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         path: &std::path::Path,
         origin: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         let origin = origin.expect("source checkpoint identity required");
         assert_eq!(origin.environment_id, spec.id);
         assert!(origin.ownership_generation < generation);
@@ -3973,7 +3979,7 @@ impl RuntimeDriver for RecoveryBackend {
             std::fs::read(path.join("memory")).unwrap(),
             b"saved runtime state"
         );
-        self.0.start(spec, id, generation, devices).await
+        self.0.start(launch, id, generation, devices).await
     }
 }
 #[tokio::test]
@@ -4320,6 +4326,7 @@ async fn shared_checkpoint_recovery(
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "held-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -4773,6 +4780,7 @@ async fn a_continuing_node_survives_a_primary_change_without_reconciliation() {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "held-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -4931,6 +4939,7 @@ async fn a_real_two_step_registration_survives_a_primary_change_without_reconcil
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "held-1".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

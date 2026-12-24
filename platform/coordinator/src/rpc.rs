@@ -3548,6 +3548,7 @@ mod reconciliation_tests {
                 state: EnvironmentState::Failed,
                 revision: 2,
                 runtime: adx_core::Runtime {
+                    control_token_hash: None,
                     id: "failed-1".into(),
                     ip: None,
                 },
@@ -4064,6 +4065,7 @@ mod cancellation_tests {
             if change == "running" {
                 let mut running = outcome.record().effective_record();
                 running.state = EnvironmentState::Running;
+                running.runtime.control_token_hash = Some([1; 32]);
                 running.revision = 1;
                 running.runtime.ip = Some(std::net::Ipv4Addr::new(10, 0, 0, 1).into());
                 session

@@ -127,6 +127,7 @@ async fn metrics_scraping_under_lifecycle_load() {
                 state: EnvironmentState::Running,
                 revision: 1,
                 runtime: adx_core::Runtime {
+                    control_token_hash: Some([1; 32]),
                     id: runtime_id,
                     ip: Some("10.0.0.2".parse().unwrap()),
                 },

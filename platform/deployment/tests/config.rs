@@ -1541,10 +1541,7 @@ fn node_control_stream_example_survives_profile_expansion_and_render() {
         node.config["runtime_control"]["advertised_address"],
         "http://192.0.2.10:19003"
     );
-    assert_eq!(
-        node.config["runtime_control"]["key_file"],
-        "/opt/adx/data/runtime-control-key"
-    );
+    assert!(node.config["runtime_control"].get("key_file").is_none());
     assert_eq!(node.config["node_id"], "worker-stream");
     let output = root.path().join("rendered");
     deployment.render(&output).unwrap();

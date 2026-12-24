@@ -901,6 +901,7 @@ impl Controller {
             .reserve(&runtime_id, &self.record.spec, &self.record.assignment)
             .map_err(ResumeFailure::admission)?;
         self.record.runtime.id = runtime_id;
+        let previous_hash = self.record.runtime.control_token_hash.take();
         self.held = true;
         self.record.resources_held = true;
         self.transition(Event::Resume)?;
@@ -914,7 +915,7 @@ impl Controller {
         let mut execution_admitted = false;
         let submissions = self.submissions.clone();
         let initialization = async {
-            self.services.readiness.expect_runtime(&self.record)?;
+            let token = self.prepare_runtime_control()?;
             let execution = self
                 .services
                 .sink
@@ -922,12 +923,16 @@ impl Controller {
                 .await
                 .map_err(ResumeFailure::admission)?;
             execution_admitted = true;
+            let launch = crate::RuntimeLaunch {
+                spec: &execution,
+                control_token: Some(&token),
+            };
             let runtime_started = Instant::now();
             self.record.runtime.ip = Some(
                 self.services
                     .runtime
                     .restore_from(
-                        &execution,
+                        launch,
                         &self.record.runtime.id,
                         self.record.assignment.generation,
                         &self.record.assignment.devices,
@@ -990,6 +995,7 @@ impl Controller {
                         // Admission refused before granting this attempt. Keep
                         // the previous identity for the next Paused retry.
                         self.record.runtime.id = previous_runtime_id;
+                        self.record.runtime.control_token_hash = previous_hash;
                     }
                     self.transition(Event::Rollback)?;
                 }

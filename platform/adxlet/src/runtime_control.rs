@@ -212,7 +212,10 @@ impl RuntimeControlClient {
     }
     pub fn expect_runtime(&self, record: &EnvironmentRecord) -> Result<()> {
         if let Some(stream) = &self.stream {
-            stream.expect(&Self::identity(record))?;
+            let hash = record.runtime.control_token_hash.ok_or_else(|| {
+                Error::Invalid("execution is missing its runtime control token hash".into())
+            })?;
+            stream.expect(&Self::identity(record), hash)?;
         }
         Ok(())
     }
@@ -635,6 +638,7 @@ mod tests {
             state: EnvironmentState::Running,
             revision: 2,
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: "runtime-a".into(),
                 ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             },
