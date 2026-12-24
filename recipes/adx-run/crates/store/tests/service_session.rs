@@ -1108,7 +1108,11 @@ async fn directed_new_session_rejects_retired_pool_version_before_draining() {
         state.try_admit_service(&fresh_directed, 1_000_000).await,
         Err(adx_agent_store::Error::Unavailable(_))
     ));
-    assert!(state.session(&fresh_directed.scope).await.unwrap().is_none());
+    assert!(state
+        .session(&fresh_directed.scope)
+        .await
+        .unwrap()
+        .is_none());
 
     // 已有 Session 仍可按旧亲和访问原成员
     let mut existing_directed = request("tenant", "prod", "existing", "old-1", Some(120));
