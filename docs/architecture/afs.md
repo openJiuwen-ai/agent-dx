@@ -498,7 +498,11 @@ Home 排空超时后隔离 runtime 并保留未确认槽，返回 `NODE_TRANSFER
 的占用与隔离状态，清理错误计入停机失败。HIXL 构建的进程级看门狗覆盖 SDK 清理和 C/C++ 退出处理器。
 
 双方默认提供 HIXL 缓冲写能力，仍须协商能力并校验写授权。`auto` 仅在明确不支持且可安全回退时选择下一通道，不因写失败或结果未知而重放正文。显式 HIXL 不回退。
-显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。显式 HIXL 不支持远端 `O_DIRECT`。FUSE 在 `Create` 和 `Open` 遇到不支持的传输请求时返回 `EOPNOTSUPP`，避免内核收到 `ENOSYS` 后改用不带 `O_DIRECT` 的 `mknod` 重试创建，留下空文件。
+显式 HIXL 在可写或截断的 `Open`、`Create` 前确认写能力，能力缺失时不向 Home 发送对应请求。显式 HIXL 的 `O_DIRECT` 请求还须在 `Open`、`Create` 前确认 `OwnerNegotiateHixlReply.direct_io_supported`。只读且不截断时只需读会话和直接 I/O 能力，不要求缓冲写能力。该字段缺省为 `false`，不影响普通缓冲读写；它表示 Home 能处理直接 I/O 缓冲区，不保证底层文件系统接受任意偏移和长度。`Create` 通过 gRPC 控制面创建普通文件，返回的句柄与 `Open` 共用 HIXL 读写登记逻辑。FUSE 用 `mknod` 创建普通文件时复用 `Create`，刷新并释放临时句柄，只向调用方返回目录项。特殊节点走 gRPC `Mknod`，只返回目录项，不登记 HIXL 句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
+
+显式 `hixl` 与 gRPC 将 `Open`、`Create` 的原始标志交给 Home。请求 `O_DIRECT` 时，只读句柄默认在 Home 使用缓冲 I/O，设置 `ownerfs_peer_forward_o_direct = true` 后保留 `O_DIRECT`；可写句柄始终保留 `O_DIRECT`。显式 HIXL 在访问节点绕过页缓存、OPEN 内联、快照窗口、预取和目录批读，按需传输正文。`auto` 的 `O_DIRECT` 仍走原有非 HIXL 路径。
+
+Home 对直接 I/O 的内部缓冲区按文件描述符报告的内存对齐要求分配，无法获取时按系统页大小对齐。文件偏移和长度不变，底层文件系统可拒绝未对齐的请求（例如返回 `EINVAL`）。`O_DIRECT` 不代替 `fsync`。HIXL 将写入数据直接复制到对齐的私有快照中，在同一份快照上校验和写文件；直接读先读入对齐的普通内存，再复制到导出槽，避免存储设备无法直接访问加速器映射内存。文件末尾的短读返回实际字节数。
 默认每次读从 Home 获取当前数据，避免跨节点写入后重用旧字节或 EOF。只有数据不可变、打开期间授权稳定的
 部署才启用 `ownerfs_snapshot_reads`（默认关闭），允许只读句柄使用预读窗口和小文件目录批量。
 Writer 以 `PrepareWriteHixl` 申请 Home 的目标槽，绑定授权、句柄、偏移、长度、写选项及正文摘要。写摘要沿用会话协商的槽校验算法：优先 CRC32C（4 字节小端），否则使用 BLAKE3。Writer 和 Home 分别校验传输前后的有效字节；请求重放指纹只覆盖控制消息。
@@ -1285,9 +1289,9 @@ Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容�
 说明我们的号被人改过，失败关闭。代价是 Meta 记录已注销的 tombstone 不再清账，残留由运维
 `setquota -P <projid> 0 0` 清零。
 
-跨节点文件访问走 gRPC 时，只读 `O_DIRECT` 请求绕过访问节点的 OPEN 预读缓存。
+跨节点文件访问走 gRPC 或显式 HIXL 时，只读 `O_DIRECT` 请求绕过访问节点的 OPEN 预读缓存。
 Home 默认清除只读句柄的 `O_DIRECT`，允许使用本地页缓存。远端 CREATE 首次打开和
-重开都按原始请求的访问模式处理。显式 HIXL 模式不支持 `O_DIRECT`。
+重开都按原始请求的访问模式处理。
 
 设置 `ownerfs_peer_forward_o_direct = true` 可恢复只读透传。可写句柄始终保留
 请求中的 `O_DIRECT`。实际直接 I/O 行为和对齐要求由底层文件系统决定。

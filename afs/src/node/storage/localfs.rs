@@ -58,7 +58,10 @@ impl LocalFs {
         name: &OsStr,
         spec: OpenSpec,
     ) -> io::Result<LocalFile> {
-        open_child_file(&directory.dir, name, spec).map(|file| LocalFile { file })
+        open_child_file(&directory.dir, name, spec).map(|file| LocalFile {
+            file,
+            peer_alignment: 1,
+        })
     }
 
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
@@ -205,7 +208,10 @@ impl FileStore for LocalFs {
     fn open_file(&self, path: &StoragePath, spec: OpenSpec) -> io::Result<Self::File> {
         let (parent, leaf) = self.open_parent(path)?;
         let file = open_child_file(&parent, &leaf, spec)?;
-        Ok(LocalFile { file })
+        Ok(LocalFile {
+            file,
+            peer_alignment: 1,
+        })
     }
 
     fn open_dir(&self, path: &StoragePath) -> io::Result<Self::Directory> {
@@ -367,9 +373,25 @@ impl FileStore for LocalFs {
 #[derive(Debug)]
 pub struct LocalFile {
     file: File,
+    // RPC buffers lose the application address. Only direct peer descriptors
+    // need an aligned replacement; 1 leaves ordinary I/O untouched.
+    peer_alignment: usize,
 }
 
 impl LocalFile {
+    #[cfg(feature = "ownerfs")]
+    pub(crate) fn for_peer(mut self, flags: i32) -> Self {
+        if flags & libc::O_DIRECT != 0 {
+            self.peer_alignment = direct_memory_alignment(&self.file);
+        }
+        self
+    }
+
+    #[cfg(feature = "ownerfs")]
+    pub(crate) fn peer_alignment(&self) -> usize {
+        self.peer_alignment
+    }
+
     /// Copy once without changing either open file description's cursor.
     #[cfg(feature = "ownerfs")]
     #[allow(unsafe_code)]
@@ -402,17 +424,92 @@ impl LocalFile {
     pub(crate) fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             file: self.file.try_clone()?,
+            peer_alignment: self.peer_alignment,
         })
     }
 }
 
+/// Query the actual descriptor, not the mount path. Older filesystems may
+/// omit DIOALIGN; page alignment is a best effort and never changes the fd.
+#[cfg(feature = "ownerfs")]
+#[allow(unsafe_code)]
+fn direct_memory_alignment(file: &File) -> usize {
+    // SAFETY: statx accepts a zero-initialized output struct, a live borrowed
+    // descriptor and the static empty C string; it retains no pointers.
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: all arguments remain valid until statx returns.
+    let rc = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_DIOALIGN,
+            &mut stat,
+        )
+    };
+    if rc == 0
+        && stat.stx_mask & libc::STATX_DIOALIGN != 0
+        && stat.stx_dio_mem_align > 1
+        && stat.stx_dio_mem_align.is_power_of_two()
+    {
+        return stat.stx_dio_mem_align as usize;
+    }
+    // SAFETY: sysconf takes only a constant selector and no pointers.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(page)
+        .ok()
+        .filter(|size| size.is_power_of_two())
+        .unwrap_or(4096)
+}
+
+/// Reserve a payload plus a prefix so subsequent appends cannot move the
+/// aligned start. The prefix is never included in file I/O or checksums.
+pub(crate) fn aligned_payload(
+    storage: &mut Vec<u8>,
+    len: usize,
+    alignment: usize,
+) -> io::Result<usize> {
+    if !alignment.is_power_of_two() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    storage.clear();
+    let capacity = len
+        .checked_add(alignment - 1)
+        .ok_or(io::ErrorKind::OutOfMemory)?;
+    storage
+        .try_reserve_exact(capacity)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    let start = storage.as_ptr().align_offset(alignment);
+    storage.resize(start, 0);
+    Ok(start)
+}
+
 impl FileHandle for LocalFile {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
-        self.file.read_at(buffer, offset)
+        // Even aligned accelerator mappings can reject disk DMA with EFAULT.
+        // Keep the direct fd, but read through ordinary aligned memory.
+        if self.peer_alignment == 1 || buffer.is_empty() {
+            return self.file.read_at(buffer, offset);
+        }
+        let mut storage = Vec::new();
+        let start = aligned_payload(&mut storage, buffer.len(), self.peer_alignment)?;
+        storage.resize(start + buffer.len(), 0);
+        let count = self.file.read_at(&mut storage[start..], offset)?;
+        buffer[..count].copy_from_slice(&storage[start..start + count]);
+        Ok(count)
     }
 
     fn write_at(&self, offset: u64, buffer: &[u8]) -> io::Result<usize> {
-        self.file.write_at(buffer, offset)
+        if self.peer_alignment == 1
+            || buffer.is_empty()
+            || buffer.as_ptr().addr().is_multiple_of(self.peer_alignment)
+        {
+            return self.file.write_at(buffer, offset);
+        }
+        let mut storage = Vec::new();
+        let start = aligned_payload(&mut storage, buffer.len(), self.peer_alignment)?;
+        storage.extend_from_slice(buffer);
+        self.file.write_at(&storage[start..], offset)
     }
 
     fn metadata(&self) -> io::Result<fs::Metadata> {

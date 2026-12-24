@@ -128,7 +128,8 @@ DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 ## 当前能力边界
 
 - OwnerFs workspace bind mount 默认 OFF；当前实际试用场景需要显式配置 ON。
-- Home 默认以缓冲方式打开远端只读句柄。设置 `ownerfs_peer_forward_o_direct = true` 可恢复透传 `O_DIRECT`。
+- 显式 HIXL 与 gRPC 使用相同的远端 `O_DIRECT` 规则：Home 默认清除只读句柄的 `O_DIRECT`，设置 `ownerfs_peer_forward_o_direct = true` 可保留；可写句柄始终保留。偏移和长度须满足底层文件系统要求。
+- 显式 HIXL 在远端 `O_DIRECT` 打开或创建前检查 Home 的 `direct_io_supported` 能力；未声明时返回 `EOPNOTSUPP`，不创建或截断文件。直接读取不使用 OPEN 内联、快照缓存、预取或目录批读。
 - OwnerFs 远端 FUSE 访问和 DFS 一写多读代码路径保留，目标仓二进制需要按受影响范围补 Linux 运行证据。
 - 中心 Meta `local-file` 是当前可重启恢复基线；`memory` 只适合一次性演示。
 - 多 Meta、高可用、完整 POSIX、复杂可靠性和大规模长时间测试后置；etcd／Redis 只作操作日志后端。

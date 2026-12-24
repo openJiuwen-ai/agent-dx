@@ -890,7 +890,7 @@ fn owner_hixl_write_unsupported() -> afs_error::Error {
 fn owner_hixl_direct_unsupported() -> afs_error::Error {
     afs_error::Error::coded(
         afs_error::NODE_TRANSFER_UNSUPPORTED,
-        "OwnerFs HIXL does not support O_DIRECT opens",
+        "OwnerFs HIXL direct I/O is unsupported",
     )
 }
 
