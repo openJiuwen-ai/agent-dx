@@ -247,20 +247,51 @@ async fn unavailable_authority_does_not_become_an_empty_catalog() {
 
 #[tokio::test]
 async fn failed_orphan_delete_is_retried_by_the_next_authority_cycle() {
-    let runtime = Arc::new(Runtime::default());
-    let node = authority::manager(runtime.clone());
-    node.reconcile(vec![]).await.unwrap();
-    runtime.actual.lock().unwrap().push(orphan("unowned"));
-    runtime.fail_remove.store(true, Ordering::SeqCst);
-    let mut authority = authority::Fixture::new().await;
-    assert!(authority.cycle(&node).await.is_err());
-    assert!(node.accepting_allocations());
-    assert!(authority.registration.accepting_allocations);
-    assert_eq!(runtime.actual.lock().unwrap().len(), 1);
-    runtime.fail_remove.store(false, Ordering::SeqCst);
-    authority.cycle(&node).await.unwrap();
-    assert!(runtime.actual.lock().unwrap().is_empty());
-    assert!(node.accepting_allocations());
+    use tracing_subscriber::util::SubscriberInitExt;
+    for reject_ready in [false, true] {
+        let logs = log_buffer::LogBuffer::default();
+        let _guard = logs.subscriber().set_default();
+        let runtime = Arc::new(Runtime::default());
+        let node = authority::manager(runtime.clone());
+        node.reconcile(vec![]).await.unwrap();
+        runtime.actual.lock().unwrap().push(orphan("unowned"));
+        runtime.fail_remove.store(true, Ordering::SeqCst);
+        let mut authority = authority::Fixture::new().await;
+        authority
+            .authority
+            .reject_ready
+            .store(reject_ready, Ordering::SeqCst);
+        let error = authority.cycle(&node).await.unwrap_err();
+        assert_eq!(node.accepting_allocations(), !reject_ready);
+        if reject_ready {
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            assert_eq!(error.message(), "ready report rejected");
+            let events = logs.events("node_reconciliation");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["level"], "WARN");
+            let fields = &events[0]["fields"];
+            assert_eq!(fields["reason"], "retry_report_failed");
+            assert!(fields["error"].as_str().unwrap().contains("delete failed"));
+            assert!(fields["report_error"]
+                .as_str()
+                .unwrap()
+                .contains(error.message()));
+            assert!(node
+                .metrics()
+                .contains("adx_node_reconciliation_total{outcome=\"error\"} 1\n"));
+            authority
+                .authority
+                .reject_ready
+                .store(false, Ordering::SeqCst);
+        } else {
+            assert!(authority.registration.accepting_allocations);
+        }
+        assert_eq!(runtime.actual.lock().unwrap().len(), 1);
+        runtime.fail_remove.store(false, Ordering::SeqCst);
+        authority.cycle(&node).await.unwrap();
+        assert!(runtime.actual.lock().unwrap().is_empty());
+        assert!(node.accepting_allocations());
+    }
 }
 
 #[tokio::test]

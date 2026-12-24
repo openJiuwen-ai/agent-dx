@@ -1094,6 +1094,92 @@ fn stale_record(id: &str) -> adx_protocol::control::EnvironmentRecord {
 }
 
 #[tokio::test]
+async fn inventory_requested_during_inspection_defers_recovery() {
+    use std::sync::atomic::Ordering;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
+    let (node, mut fixture) = running_catalog(&["kept"], 128).await;
+    let control = fixture.authority.clone();
+    let running = std::mem::replace(
+        &mut control.records.lock().unwrap()[0],
+        stale_record("kept"),
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            fixture.cycle(&node).await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+    }
+    control.records.lock().unwrap()[0] = running;
+    control.block_inspect.store(true, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(fixture.cycle(&node), async {
+        tokio::time::timeout(Duration::from_secs(2), control.inspect_entered.notified())
+            .await
+            .expect("InspectNode must start after sampling");
+        node.observe_runtime_event(&adx_core::runtime::RuntimeIdentity {
+            environment_id: "unknown".into(),
+            runtime_id: "unknown-1".into(),
+            ownership_generation: 1,
+        })
+        .await
+        .unwrap();
+        control.block_inspect.store(false, Ordering::SeqCst);
+        control.inspect_release.notify_one();
+    });
+    result.unwrap();
+    assert!(node.accepting_allocations());
+    let metrics = node.metrics();
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"pending\"} 1\n"));
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"complete\"} 1\n"));
+    assert_eq!(logs.events("node_reconciliation").len(), 3);
+
+    let scans = node.reconciliation_stats().inventories;
+    fixture.cycle(&node).await.unwrap();
+    assert_eq!(node.reconciliation_stats().inventories, scans + 1);
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3]["fields"]["outcome"], "recovered");
+    assert_eq!(events[3]["fields"]["stale_rounds"], 3);
+}
+
+#[tokio::test]
+async fn authority_change_during_full_retry_keeps_stale_warning() {
+    use std::sync::atomic::Ordering;
+    use tracing_subscriber::util::SubscriberInitExt;
+    for change_epoch in [true, false] {
+        let logs = log_buffer::LogBuffer::default();
+        let _guard = logs.subscriber().set_default();
+        let (node, mut fixture) = running_catalog(&["kept"], 128).await;
+        fixture.authority.records.lock().unwrap()[0] = stale_record("kept");
+        assert_eq!(
+            fixture.cycle(&node).await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+        let scans = node.reconciliation_stats().inventories;
+        if change_epoch {
+            fixture.authority.epoch.store(1, Ordering::SeqCst);
+        } else {
+            fixture
+                .authority
+                .recovery_generation
+                .store(1, Ordering::SeqCst);
+        }
+        assert_eq!(
+            fixture.cycle(&node).await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+        assert_eq!(node.reconciliation_stats().inventories, scans + 1);
+        assert!(node.accepting_allocations());
+        let events = logs.events("node_reconciliation");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["level"], "DEBUG");
+        assert_eq!(events[1]["level"], "WARN");
+        assert_eq!(events[1]["fields"]["reason"], "authority_changed");
+    }
+}
+
+#[tokio::test]
 async fn pending_batches_preserve_stale_warnings_until_a_new_session() {
     use tracing_subscriber::util::SubscriberInitExt;
     let logs = log_buffer::LogBuffer::default();

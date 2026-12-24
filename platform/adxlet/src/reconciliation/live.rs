@@ -197,12 +197,16 @@ impl Adxlet {
         let mut state = self.live_reconciliation.lock().await;
         let had_catalog = state.catalog.is_some();
         let version = incoming.version.clone();
-        if state.received.as_ref().is_some_and(|old| {
-            old.session == version.session
-                && old.epoch == version.epoch
-                && old.recovery == version.recovery
-                && (version.directory < old.directory || version.snapshots < old.snapshots)
-        }) {
+        let authority_changed = state.received.as_ref().is_some_and(|old| {
+            old.session != version.session
+                || old.epoch != version.epoch
+                || old.recovery != version.recovery
+        });
+        if !authority_changed
+            && state.received.as_ref().is_some_and(|old| {
+                version.directory < old.directory || version.snapshots < old.snapshots
+            })
+        {
             state.retry = true;
             // Discard the stale response and resample before the next apply.
             // The last validated authority still owns this live session.
@@ -210,13 +214,7 @@ impl Adxlet {
                 StaleReason::VersionRegression,
             ));
         }
-        if !basis.full
-            && state.received.as_ref().is_some_and(|old| {
-                old.session != version.session
-                    || old.epoch != version.epoch
-                    || old.recovery != version.recovery
-            })
-        {
+        if !basis.full && authority_changed {
             state.retry = true;
             self.reconciliation_requested.notify_one();
             return Ok(ReconciliationOutcome::StaleCatalog(
@@ -235,11 +233,9 @@ impl Adxlet {
             let counters = self.reconciliation_counters.clone();
             let (catalog, changed) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let same_directory = old_version.as_ref().is_some_and(|old| {
-                    old.session == incoming.version.session
-                        && old.epoch == incoming.version.epoch
+                    !authority_changed
                         && old.directory == incoming.version.directory
                         && old.snapshots == incoming.version.snapshots
-                        && old.recovery == incoming.version.recovery
                 });
                 let catalog = if same_directory && !basis.full && !retrying {
                     let previous = previous.as_ref().ok_or(Error::Conflict)?;
@@ -271,10 +267,7 @@ impl Adxlet {
                     )?)
                 };
                 let references_changed = old_version.as_ref().is_none_or(|old| {
-                    old.references != incoming.version.references
-                        || old.session != incoming.version.session
-                        || old.epoch != incoming.version.epoch
-                        || old.recovery != incoming.version.recovery
+                    authority_changed || old.references != incoming.version.references
                 });
                 let changed = catalog
                     .records
@@ -413,6 +406,11 @@ impl Adxlet {
             .await;
         let mut state = self.live_reconciliation.lock().await;
         let outcome = match outcome {
+            Ok(ReconciliationOutcome::StaleCatalog(StaleReason::LocalChange))
+                if authority_changed =>
+            {
+                ReconciliationOutcome::StaleCatalog(StaleReason::AuthorityChanged)
+            }
             Ok(outcome) => outcome,
             Err(error) => {
                 state.retry = true;

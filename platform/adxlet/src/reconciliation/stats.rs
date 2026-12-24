@@ -96,10 +96,13 @@ impl crate::Adxlet {
     ) {
         let counters = &self.reconciliation_counters;
         let Some(error) = error else {
-            if matches!(
-                observation.comparison,
-                Some(ReconciliationOutcome::Pending | ReconciliationOutcome::Backlog)
-            ) {
+            // An unknown Runtime event can request a new sample after live_basis().
+            if self.reconciliation_overflow.load(Ordering::Acquire)
+                || matches!(
+                    observation.comparison,
+                    Some(ReconciliationOutcome::Pending | ReconciliationOutcome::Backlog)
+                )
+            {
                 counters.pending.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -126,7 +129,7 @@ impl crate::Adxlet {
 
         let accepting_allocations = self.accepting_allocations() && !self.is_draining();
         let reason = match (observation.comparison, observation.retry_report) {
-            (_, Some(Err(report_error))) => {
+            (_, Some(Err((error, report_error)))) => {
                 counters.error.fetch_add(1, Ordering::Relaxed);
                 adx_observability::warn!(
                     event = "node_reconciliation", accepting_allocations, reason = "retry_report_failed",

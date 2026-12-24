@@ -140,12 +140,11 @@ pub async fn reconcile_node(
     result
 }
 
-// Keep diagnostics separate from the RPC result. A failed retry must not
-// replace the original comparison error seen by the caller.
+// On retry failure log both errors, independent of which one the caller receives.
 #[derive(Default)]
 pub(crate) struct Observation {
     pub comparison: Option<ReconciliationOutcome>,
-    pub retry_report: Option<Result<bool, Status>>,
+    pub retry_report: Option<Result<bool, (Status, Status)>>,
 }
 
 async fn run_cycle(
@@ -290,54 +289,51 @@ async fn run_cycle(
         error = reporting.invalidated(generation) => Err(error),
     };
     handshake_required |= reporting.state().generation != generation;
-    if result.is_err() && periodic && !handshake_required {
-        // A failed live comparison leaves the last validated authority in force.
-        // Never turn a transport failure into an empty catalog or node outage.
+    let Err(error) = result else {
+        return Ok(());
+    };
+    let live = periodic && !handshake_required;
+    if catalog_retry {
+        // Publish restored admission even when local recovery failed.
         registration.reconciling = false;
-        if catalog_retry {
-            let retry = report(
-                manager,
-                reporting,
-                generation,
-                &mut registration,
-                &mut handshake_required,
-            )
-            .await;
-            observation.retry_report = Some(retry.map(|()| {
-                was_live && !registration.reconciling && registration.accepting_allocations
-            }));
-            if handshake_required {
-                manager.authority_reconciling.store(true, Ordering::Release);
-                manager.reconciliation_requested.notify_one();
-            }
+        let retry = report(
+            manager,
+            reporting,
+            generation,
+            &mut registration,
+            &mut handshake_required,
+        )
+        .await;
+        if live && handshake_required {
+            manager.authority_reconciling.store(true, Ordering::Release);
+            manager.reconciliation_requested.notify_one();
         }
-        return result;
+        if let Err(report_error) = retry {
+            // Live comparison keeps its original error. Startup must fence
+            // admission and return the failed readiness report instead.
+            let returned = if live {
+                error.clone()
+            } else {
+                manager.authority_reconciling.store(true, Ordering::Release);
+                pause_lifecycle_reporting(manager).await;
+                report_error.clone()
+            };
+            observation.retry_report = Some(Err((error, report_error)));
+            return Err(returned);
+        }
+        if live {
+            observation.retry_report = Some(Ok(was_live
+                && !registration.reconciling
+                && registration.accepting_allocations));
+        }
+        return Err(error);
     }
-    if result.is_err() {
-        if handshake && !catalog_retry && !handshake_required {
+    if !live {
+        if handshake && !handshake_required {
             // An unconfirmed startup readiness report must retry full recovery,
             // rather than treating the locally initialized ledger as a live session.
             reporting.retry_handshake().await?;
             handshake_required = true;
-        }
-        if catalog_retry {
-            // Even a fast local failure must publish restored node admission;
-            // otherwise Coordinator only sees the earlier closed report.
-            registration.reconciling = false;
-            if let Err(error) = report(
-                manager,
-                reporting,
-                generation,
-                &mut registration,
-                &mut handshake_required,
-            )
-            .await
-            {
-                manager.authority_reconciling.store(true, Ordering::Release);
-                pause_lifecycle_reporting(manager).await;
-                return Err(error);
-            }
-            return result;
         }
         manager.authority_reconciling.store(true, Ordering::Release);
         pause_lifecycle_reporting(manager).await;
@@ -349,14 +345,10 @@ async fn run_cycle(
         }
         if was_live
             && !catalog_received
-            && result.as_ref().is_err_and(|error| {
-                matches!(
-                    error.code(),
-                    tonic::Code::Unavailable
-                        | tonic::Code::DeadlineExceeded
-                        | tonic::Code::Cancelled
-                )
-            })
+            && matches!(
+                error.code(),
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+            )
         {
             // Do not invent a catalog or inspect/delete unknown resources. Existing
             // controllers may still perform their previously authorized operations.
@@ -366,7 +358,7 @@ async fn run_cycle(
             }
         }
     }
-    result
+    Err(error)
 }
 
 #[cfg(test)]
