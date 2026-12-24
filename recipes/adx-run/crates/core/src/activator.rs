@@ -233,6 +233,9 @@ pub struct AliasUpdate {
     pub service_pool: Option<crate::service_pool::ServicePoolPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Authenticated caller recorded in the service-pool audit trail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 impl AliasUpdate {
     /// Stable fingerprint of the update and its compare revision.

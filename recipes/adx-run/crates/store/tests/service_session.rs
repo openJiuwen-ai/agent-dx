@@ -52,6 +52,7 @@ async fn apply_pool(
             service_pool: Some(pool.policy),
             expected_revision: Some(pool.alias_revision),
             operation_id: Some(op.into()),
+            actor: None,
         })
         .await
         .unwrap()
@@ -759,6 +760,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
             service_pool: Some(config.policy),
             expected_revision: None,
             operation_id: Some("cold".into()),
+            actor: None,
         })
         .await
         .unwrap();
@@ -846,6 +848,123 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
     assert_eq!(state.committed_slots(), 2);
     assert_eq!(state.control.pending_creates.len(), 1);
     assert_eq!(state.target, 2);
+}
+
+#[tokio::test]
+async fn revoked_undispatched_scale_does_not_consume_cooldown() {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+    state.publish("tenant", &shared_draft(0)).await.unwrap();
+    let update: AliasUpdate = serde_json::from_value(json!({
+        "rules_omitted": true,
+        "config": {
+            "tenant": "tenant", "template": "chat", "alias": "cold",
+            "seed": "seed", "versions": [{"version": "1", "weight": 1}]
+        },
+        "operation_id": "cold-cooldown",
+        "service_pool": {
+            "reserved_replicas": 0, "max_replicas": 4,
+            "target_concurrency": 4,
+            "scale_out_cooldown_seconds": 60
+        }
+    }))
+    .unwrap();
+    let alias = state.update_alias(&update).await.unwrap();
+    let get = || read_pool(&state, "cold");
+
+    let first = request("tenant", "cold", "s1", "r1", Some(120));
+    assert!(matches!(
+        state.try_admit_service(&first, 100_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    clock.store(10_100, Ordering::SeqCst);
+    assert!(state.plan_service_capacity(&get().await).await.unwrap());
+    let planned = get().await;
+    assert_eq!(planned.target, 1);
+    assert_eq!(planned.control.pending_creates.len(), 1);
+    assert_eq!(planned.control.last_scale_out_ms, None);
+
+    // 取消尚未下发创建的请求，下一轮规划撤销 pending 任务，不能留下扩容冷却
+    clock.store(10_200, Ordering::SeqCst);
+    assert!(state.cancel_wait(&first).await.unwrap());
+    clock.store(10_300, Ordering::SeqCst);
+    assert!(state.plan_service_capacity(&get().await).await.unwrap());
+    let revoked = get().await;
+    assert_eq!(revoked.target, 0);
+    assert!(revoked.control.pending_creates.is_empty());
+    assert_eq!(revoked.control.last_scale_out_ms, None);
+
+    // 新请求到达时仍能触发冷启动，而不是命中已被撤销计划的冷却
+    clock.store(10_400, Ordering::SeqCst);
+    let second = request("tenant", "cold", "s2", "r2", Some(120));
+    assert!(matches!(
+        state.try_admit_service(&second, 100_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    clock.store(10_500, Ordering::SeqCst);
+    assert!(state.plan_service_capacity(&get().await).await.unwrap());
+    let restarted = get().await;
+    assert_eq!(restarted.target, 1);
+    assert_eq!(restarted.control.pending_creates.len(), 1);
+    assert_eq!(restarted.control.last_scale_out_ms, None);
+
+    // 实际下发创建后才开始记录扩容冷却
+    let member = allocate(&state, &alias, "1").await.unwrap();
+    assert_eq!(member.binding.template_ref.name(), "1");
+    assert_eq!(get().await.control.last_scale_out_ms, Some(10_500));
+}
+
+#[tokio::test]
+async fn unrelated_alias_update_preserves_active_scale_cooldowns() {
+    let (state, clock) = timed_pool(10_000).await;
+    let mut initial = read_pool(&state, "prod").await;
+    initial.policy.max_replicas = 4;
+    initial.policy.scale_out_cooldown_seconds = 60;
+    let alias = apply_pool(&state, initial, "cooldown").await;
+    let get = || read_pool(&state, "prod");
+
+    let _held = fill_member(&state, 100_000).await;
+    let waiting = request("tenant", "prod", "waiting", "waiting", None);
+    assert!(matches!(
+        state.try_admit_service(&waiting, 100_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    clock.store(10_100, Ordering::SeqCst);
+    assert!(state.plan_service_capacity(&get().await).await.unwrap());
+    let second = allocate(&state, &alias, "1").await.unwrap();
+    mark_ready(&state, &second, "runtime2").await;
+    assert_eq!(get().await.control.last_scale_out_ms, Some(10_100));
+
+    // 填满第二个成员并制造排队，确认冷却期内规划保持目标数 2
+    let _second_held = reserve(&state, &waiting, 100_000).await;
+    for n in 0..7 {
+        let r = request("tenant", "prod", "second", &n.to_string(), None);
+        reserve(&state, &r, 100_000).await;
+    }
+    let overflow = request("tenant", "prod", "overflow", "overflow", None);
+    assert!(matches!(
+        state.try_admit_service(&overflow, 100_000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    clock.store(10_200, Ordering::SeqCst);
+    state.plan_service_capacity(&get().await).await.unwrap();
+    let cooled = get().await;
+    assert_eq!(cooled.target, 2);
+    assert_eq!(cooled.control.last_scale_out_ms, Some(10_100));
+
+    // 只修改回收窗口，不得清空正在生效的扩容冷却
+    let mut updated = cooled;
+    updated.policy.scale_in_window_seconds = 120;
+    let _ = apply_pool(&state, updated, "window").await;
+    let after_update = get().await;
+    assert_eq!(after_update.target, 2);
+    assert_eq!(after_update.control.last_scale_out_ms, Some(10_100));
+
+    clock.store(10_300, Ordering::SeqCst);
+    state.plan_service_capacity(&get().await).await.unwrap();
+    let after = get().await;
+    assert_eq!(after.target, 2);
+    assert!(after.control.pending_creates.is_empty());
 }
 
 #[tokio::test]

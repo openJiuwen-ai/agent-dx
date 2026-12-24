@@ -370,6 +370,7 @@ async fn omitted_rules_cannot_silently_clear_a_target() {
         rules_omitted: true,
         service_pool: None,
         operation_id: None,
+        actor: None,
     };
     assert!(state.update_alias(&update).await.is_err());
     update.rules_omitted = false;

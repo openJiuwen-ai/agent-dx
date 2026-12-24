@@ -468,6 +468,7 @@ impl AgentApi {
                 expected_revision: input.expected_revision,
                 service_pool: input.service_pool,
                 operation_id: input.operation_id,
+                actor: Some(tenant.to_owned()),
             };
             return alias_response(managed.update_alias(ctx, &request).await?);
         }

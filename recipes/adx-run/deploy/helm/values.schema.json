@@ -71,6 +71,10 @@
         "timeout_seconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "drain_alert_seconds": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
