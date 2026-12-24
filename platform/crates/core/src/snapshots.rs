@@ -108,6 +108,9 @@ pub struct Snapshot {
     /// Actual capture dependencies. Older snapshots predate this evidence.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub recovery_profile: std::collections::BTreeMap<String, String>,
+    /// A verified capture contract permits withdrawal while durable holds fence GC.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_reclamation: bool,
     pub artifact: CheckpointArtifact,
     pub revision: u64,
     pub state: SnapshotState,
@@ -166,6 +169,7 @@ impl Snapshot {
             source_runtime_id,
             artifact,
             recovery_profile: Default::default(),
+            deferred_reclamation: false,
             revision: 1,
             state: SnapshotState::Ready,
             references: BTreeSet::new(),
@@ -186,6 +190,7 @@ impl Snapshot {
             || self.artifact.storage.is_empty()
             || self.artifact.location.is_empty()
             || self.artifact.size_bytes == 0
+            || (self.deferred_reclamation && !self.supports_deferred_reclamation())
             || self.names.len() > 16
             || self.names.iter().any(|n| !valid_id(n))
             || self.names.iter().collect::<BTreeSet<_>>().len() != self.names.len()
@@ -325,14 +330,27 @@ impl Snapshot {
             self.state = SnapshotState::Deleting;
         }
     }
-    /// Distributed runsc artifacts remain in the durable inventory after
-    /// withdrawal. Restore owners and execution holds fence physical GC.
-    /// Template bindings keep their existing explicit retirement contract.
-    pub fn can_defer_reclamation(&self) -> bool {
+    fn supports_deferred_reclamation(&self) -> bool {
+        let canonical = |id: &str| {
+            uuid::Uuid::parse_str(id)
+                .is_ok_and(|uuid| !uuid.is_nil() && uuid.hyphenated().to_string() == id)
+        };
         self.kind == SnapshotKind::Regular
-            && self.template.runtime_class == "runsc"
+            && !self.artifact.storage.is_empty()
             && self.artifact.storage != "local"
-            && self.artifact.scope.starts_with("fs:")
+            && self
+                .artifact
+                .scope
+                .strip_prefix("fs:")
+                .is_some_and(canonical)
+            && canonical(&self.artifact.location)
+    }
+
+    /// Public withdrawal never bypasses template ownership or physical GC.
+    /// Existing records and drivers without an explicit contract default to false.
+    pub fn can_defer_reclamation(&self) -> bool {
+        self.deferred_reclamation
+            && self.supports_deferred_reclamation()
             && self
                 .references
                 .iter()
@@ -402,6 +420,7 @@ impl Snapshot {
             && self.source_node_id == other.source_node_id
             && self.source_runtime_id == other.source_runtime_id
             && self.recovery_profile == other.recovery_profile
+            && self.deferred_reclamation == other.deferred_reclamation
             && self.artifact == other.artifact
     }
 
@@ -447,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_runsc_delete_keeps_existing_restores_until_release() {
+    fn shared_delete_requires_persisted_capability_and_keeps_active_restores() {
         let mut snapshot = Snapshot::new(
             "snapshot".into(),
             vec![],
@@ -466,6 +485,20 @@ mod tests {
             environment_id: "child".into(),
         };
         snapshot.acquire("tenant", child.clone()).unwrap();
+        // A class name cannot opt in undeclared or older records.
+        assert!(matches!(
+            snapshot.clone().delete("tenant"),
+            Err(Error::SnapshotInUse { .. })
+        ));
+        snapshot.template.runtime_class = "another-runtime".into();
+        snapshot.deferred_reclamation = true;
+        let durable = serde_json::to_vec(&snapshot).unwrap();
+        let mut snapshot: Snapshot = serde_json::from_slice(&durable).unwrap();
+        snapshot.validate().unwrap();
+        let mut template = snapshot.clone();
+        template.kind = SnapshotKind::Golden;
+        assert!(!template.can_defer_reclamation());
+        assert!(template.validate().is_err());
         let mut local = snapshot.clone();
         local.artifact.storage = "local".into();
         assert!(matches!(

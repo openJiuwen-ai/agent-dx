@@ -575,12 +575,14 @@ impl Session {
         // The optimistic owner scan can straddle an Environment -> hold
         // transfer. Recheck empty results under exclusion through the Redis CAS.
         let _guard = self.guard_snapshot_input(&snapshot.artifact).await?;
-        let users = self.snapshot_input_users(&snapshot.artifact).await?;
-        if !users.is_empty() && !snapshot.can_defer_reclamation() {
-            return Err(Error::SnapshotInUse {
-                sandbox_ids: users.into_iter().collect(),
-                template_ids: Vec::new(),
-            });
+        if !snapshot.can_defer_reclamation() {
+            let users = self.snapshot_input_users(&snapshot.artifact).await?;
+            if !users.is_empty() {
+                return Err(Error::SnapshotInUse {
+                    sandbox_ids: users.into_iter().collect(),
+                    template_ids: Vec::new(),
+                });
+            }
         }
         let tenant = snapshot.template.tenant_id.clone();
         snapshot.delete(&tenant)?;
@@ -668,10 +670,10 @@ async fn publish_reader_input(session: &Session, scope: &str) -> adx_core::Check
     let artifact = adx_core::CheckpointArtifact {
         storage: "shared".into(),
         scope: scope.into(),
-        location: "slot".into(),
+        location: "59fe98f8-6244-478a-9a85-13fca7db06e8".into(),
         size_bytes: 1,
     };
-    let snapshot = Snapshot::new(
+    let mut snapshot = Snapshot::new(
         "input".into(),
         vec![],
         template,
@@ -680,6 +682,7 @@ async fn publish_reader_input(session: &Session, scope: &str) -> adx_core::Check
         artifact.clone(),
     )
     .unwrap();
+    snapshot.deferred_reclamation = !scope.is_empty();
     session.publish_snapshot(snapshot).await.unwrap();
     artifact
 }
