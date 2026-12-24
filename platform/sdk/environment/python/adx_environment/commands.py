@@ -32,8 +32,22 @@ _COMMAND_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _WaitResult = TypeVar("_WaitResult")
 
 
+def _forwarded_processing_timeout(error: EnvironmentError) -> bool:
+    if not isinstance(error, EnvironmentHTTPError) or error.status_code != 504:
+        return False
+    return (
+        error.code == "PROCESSING_DEADLINE_EXCEEDED"
+        and error.outcome == "unknown"
+        and error.request_forwarded is True
+    )
+
+
 def _retryable_wait_read(error: Union[httpx.TransportError, EnvironmentError]) -> bool:
     if isinstance(error, httpx.TransportError):
+        return True
+    # A forwarded invoke cannot be replayed. A wait can issue a fresh
+    # read for the same command without repeating the original submission.
+    if _forwarded_processing_timeout(error):
         return True
     if error.outcome == "terminal" or error.retry not in ("after_backoff", "same_operation"):
         return False
@@ -242,7 +256,7 @@ def _result(snapshot: dict) -> CommandResult:
 
 
 def _wait_timeout_result(snapshot: dict) -> CommandResult:
-    """A wait deadline leaves the remote command running and recoverable."""
+    """End the local wait without inferring a terminal result or stopping the command."""
     timeout_snapshot = dict(snapshot)
     timeout_snapshot["status"] = "RUNNING"
     timeout_snapshot["error_code"] = "WAIT_TIMEOUT"
@@ -453,14 +467,25 @@ class CommandHandle:
                 if time.monotonic() >= retry_deadline:
                     raise
 
+    def _initial_wait_error(self, error: EnvironmentHTTPError, deadline: Optional[float]) -> CommandResult:
+        if deadline is None or time.monotonic() < deadline or not _forwarded_processing_timeout(error):
+            raise error
+        # No snapshot was obtained in this wait. RUNNING is the existing
+        # WAIT_TIMEOUT convention, not an observation of the remote process.
+        increment("command_wait_initial_504_total")
+        logger.warning(
+            "process.get HTTP 504 at wait deadline (command_id=%s request_id=%s code=%s)",
+            self.command_id, error.request_id, error.code,
+        )
+        return _wait_timeout_result({"error_message": "Command status query exceeded wait deadline"})
+
     def wait(self, timeout: Optional[float] = None) -> CommandResult:
         """Wait with periodic activity reads without killing the command.
 
-        Deadline expiry during a retryable periodic read returns the last
-        observed running state with ``WAIT_TIMEOUT``. Watch-backed waits make
-        at most three initial read attempts within the existing retry budget;
-        exhausted reads and nonretryable errors still raise. A zero timeout
-        remains a one-shot status query.
+        A forwarded processing timeout (HTTP 504) at the wait deadline
+        returns ``WAIT_TIMEOUT`` even on the initial read, with empty output.
+        A retryable periodic read at the deadline preserves the last observed
+        output. A zero timeout remains a one-shot status query.
         """
         increment("command_wait_total")
         started = time.monotonic()
@@ -470,10 +495,15 @@ class CommandHandle:
         # foreground execution to recover a terminal result).
         read_deadline = started + _POLL_INTERVAL if deadline == started else deadline
         try:
-            if connection is None or deadline == started:
-                snapshot = self._raw_snapshot(deadline=read_deadline if connection is not None else None)
-            else:
-                snapshot = self._wait_snapshot(deadline, max_attempts=_WAIT_INITIAL_READ_ATTEMPTS)
+            try:
+                if connection is None or deadline == started:
+                    snapshot = self._raw_snapshot(deadline=read_deadline if connection is not None else None)
+                else:
+                    snapshot = self._wait_snapshot(deadline, max_attempts=_WAIT_INITIAL_READ_ATTEMPTS)
+            except EnvironmentHTTPError as error:
+                if deadline == started:
+                    raise
+                return self._initial_wait_error(error, deadline)
             if str(snapshot.get("status", "")).upper() in ("PENDING", "RUNNING"):
                 if connection is None:
                     try:
@@ -526,7 +556,8 @@ class CommandHandle:
         caller activity visible while the remote command is still running.
         A retryable periodic read reaching the wait deadline returns the last
         observed running state with ``WAIT_TIMEOUT``, as in :meth:`wait`.
-        Initial reads use the same bounded retries and zero-timeout behavior.
+        Initial reads follow :meth:`wait` for forwarded processing timeouts,
+        bounded retries and one-shot zero-timeout queries.
         """
         started = time.monotonic()
         deadline = None if timeout is None else started + max(0, timeout)
@@ -542,9 +573,12 @@ class CommandHandle:
                     partial(self._raw_snapshot, deadline=read_deadline), read_deadline,
                 )
             else:
-                snapshot = await self._wait_snapshot_async(
-                    deadline, max_attempts=_WAIT_INITIAL_READ_ATTEMPTS,
-                )
+                try:
+                    snapshot = await self._wait_snapshot_async(
+                        deadline, max_attempts=_WAIT_INITIAL_READ_ATTEMPTS,
+                    )
+                except EnvironmentHTTPError as error:
+                    return self._initial_wait_error(error, deadline)
             if str(snapshot.get("status", "")).upper() in ("PENDING", "RUNNING"):
                 from ._command_watch import manager_for
 
@@ -776,21 +810,12 @@ class Commands:
             except TimeoutError:
                 continue
             except (httpx.TransportError, EnvironmentError) as error:
-                if isinstance(error, EnvironmentError):
-                    if (
-                        error.outcome == "terminal"
-                        or error.code
-                        in (
-                            "ENVIRONMENT_EXITED",
-                            "SCHEDULE_FAILED",
-                            "ENVIRONMENT_SCHEDULE_FAILED",
-                            "SCHEDULING_FAILED",
-                            "INSTANCE_FAILED",
-                        )
-                        or error.retry not in ("after_backoff", "same_operation")
-                    ):
-                        raise
-                logger.warning("command wait failed (command_id=%s): %s", handle.id, error)
+                if not _retryable_wait_read(error):
+                    raise
+                logger.warning(
+                    "command wait failed (command_id=%s request_id=%s error=%s)",
+                    handle.id, getattr(error, "request_id", None), getattr(error, "code", None) or type(error).__name__,
+                )
                 retry_delay = min(_POLL_RETRY_DELAY, deadline - time.monotonic())
                 if retry_delay > 0:
                     time.sleep(retry_delay)

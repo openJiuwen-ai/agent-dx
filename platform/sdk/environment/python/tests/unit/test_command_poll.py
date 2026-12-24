@@ -103,6 +103,10 @@ def test_long_command_client_closed_exits_without_retry_or_kill(clock, running, 
         httpx.ReadTimeout("timeout"),
         httpx.ConnectError("reset"),
         EnvironmentError("gateway unavailable", retry="after_backoff"),
+        EnvironmentHTTPError(
+            504, {}, "processing deadline", code="PROCESSING_DEADLINE_EXCEEDED",
+            retry="never", outcome="unknown", request_forwarded=True,
+        ),
     ],
 )
 def test_wait_error_retries_then_returns_result(clock, running, error):
@@ -122,6 +126,9 @@ def test_wait_error_retries_then_returns_result(clock, running, error):
         EnvironmentError("environment exited", code="ENVIRONMENT_EXITED", retry="after_backoff", request_id="req-3"),
         EnvironmentHTTPError(409, {}, "scheduling failed", code="SCHEDULE_FAILED", retry="never"),
         EnvironmentHTTPError(403, {}, "forbidden", request_id="req-2"),
+        EnvironmentHTTPError(504, {}, "gateway timeout", retry="never", outcome="unknown"),
+        EnvironmentHTTPError(504, {}, "terminal", code="PROCESSING_DEADLINE_EXCEEDED", outcome="terminal"),
+        EnvironmentHTTPError(500, {}, "server error", code="PROCESSING_DEADLINE_EXCEEDED", retry="never"),
         RuntimeError("unexpected response"),
         ValueError("bad data"),
     ],
