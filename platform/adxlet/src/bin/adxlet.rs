@@ -490,6 +490,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         network_baseline: config.network_baseline,
         network_peer_aliases: config.network_peer_aliases,
         platform_ingress_sources: config.platform_ingress_sources,
+        egress_ca_distribution: node_egress
+            .as_ref()
+            .and_then(|egress| egress.ca_distribution().cloned()),
     };
     let jiuwenbox = match config.jiuwenbox {
         Some(backend) => Some(Jiuwenbox::connect(backend, runtime_config.clone()).await?),

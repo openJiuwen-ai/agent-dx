@@ -28,9 +28,9 @@ service AccessControlService {
   rpc RevokeAccess(RevokeAccessRequest) returns (AccessUpdateResponse);
   // Stream this node's resolved access configuration. The node session
   // leases the stream; frames carry the session lease deadline and one
-  // entry per environment assigned to the node. A revision leaving the
-  // stream counts as applying: server-streaming RPCs carry no node
-  // acknowledgement, so RecordAccessApplied is the only confirmation.
+  // entry per environment assigned to the node. The first frame of each
+  // session is a full snapshot. A revision leaving the stream marks its
+  // receipt applying; RecordAccessApplied is the terminal confirmation.
   rpc WatchAccessConfig(WatchAccessConfigRequest) returns (stream AccessConfigFrame);
   // Execution-side confirmation of one access revision. Stale or foreign
   // reports are ignored silently; only the current revision's runtime
@@ -253,8 +253,6 @@ message WatchAccessConfigRequest {
   // Node session the stream leases; the node identity itself comes from the
   // authenticated principal.
   string node_session_id = 1;
-  // Unused in call 2; reserved for future resume semantics.
-  uint64 cursor = 2;
 }
 
 // One attached policy resolved to its published definition.
@@ -288,8 +286,6 @@ message AccessConfigEnvironment {
 }
 
 message AccessConfigFrame {
-  // Monotonic per-stream frame sequence.
-  uint64 cursor = 1;
   // The stream lease: frames stay valid until this deadline.
   uint64 session_valid_until_unix_ms = 2;
   repeated AccessConfigEnvironment environments = 3;

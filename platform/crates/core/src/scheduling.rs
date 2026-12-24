@@ -8,12 +8,16 @@ pub const NODE_HOST_UUID_LABEL: &str = "ADX_NODE_HOST_UUID";
 /// Reserved registration label reported by an adxlet whose Egress data plane
 /// has confirmed node-level diversion and can enforce inline access rules.
 pub const NODE_INLINE_ACCESS_LABEL: &str = "ADX_INLINE_ACCESS";
+/// Reserved registration label reported by an adxlet that understands the
+/// policy-based access protocol (`policy_access` environments, watch frames
+/// and confirmations) and can execute it. Distinct from the inline label so
+/// a mixed-version cluster never schedules a policy-managed environment onto
+/// an older node that would ignore the field and fail open.
+pub const NODE_EGRESS_ACCESS_LABEL: &str = "ADX_EGRESS_ACCESS";
 pub const NODE_INLINE_ACCESS_V1: &str = "v1";
 
-/// Older adxlets only verified runsc. A scoped report is an exact set,
-/// never a node-wide grant for other runtime classes.
-pub fn supports_inline_access(labels: &BTreeMap<String, String>, runtime: &str) -> bool {
-    match labels.get(NODE_INLINE_ACCESS_LABEL).map(String::as_str) {
+fn supports_scoped_access(label: Option<&String>, runtime: &str) -> bool {
+    match label.map(String::as_str) {
         Some(NODE_INLINE_ACCESS_V1) => runtime == "runsc",
         Some(value) => {
             !runtime.is_empty()
@@ -23,6 +27,19 @@ pub fn supports_inline_access(labels: &BTreeMap<String, String>, runtime: &str) 
         }
         None => false,
     }
+}
+
+/// Older adxlets only verified runsc. A scoped report is an exact set,
+/// never a node-wide grant for other runtime classes.
+pub fn supports_inline_access(labels: &BTreeMap<String, String>, runtime: &str) -> bool {
+    supports_scoped_access(labels.get(NODE_INLINE_ACCESS_LABEL), runtime)
+}
+
+/// Whether the node reported the policy-access capability for `runtime`.
+/// Older nodes lack this label entirely and are excluded from policy
+/// scheduling and create admission.
+pub fn supports_egress_access(labels: &BTreeMap<String, String>, runtime: &str) -> bool {
+    supports_scoped_access(labels.get(NODE_EGRESS_ACCESS_LABEL), runtime)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -590,6 +607,26 @@ mod tests {
         assert!(ledger.available().is_empty());
         ledger.release("a").unwrap();
         assert_eq!(ledger.available().len(), 1);
+    }
+
+    #[test]
+    fn policy_access_capability_is_distinct_from_inline_access() {
+        let mut labels = BTreeMap::new();
+        labels.insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:runc".into());
+        assert!(supports_inline_access(&labels, "runc"));
+        assert!(
+            !supports_egress_access(&labels, "runc"),
+            "an inline-only node must not be scheduled a policy environment"
+        );
+        labels.insert(NODE_EGRESS_ACCESS_LABEL.into(), "v1:runc".into());
+        assert!(supports_egress_access(&labels, "runc"));
+        assert!(!supports_egress_access(&labels, "runsc"));
+        labels.insert(
+            NODE_EGRESS_ACCESS_LABEL.into(),
+            NODE_INLINE_ACCESS_V1.into(),
+        );
+        assert!(supports_egress_access(&labels, "runsc"));
+        assert!(!supports_egress_access(&labels, "runc"));
     }
 }
 
