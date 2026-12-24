@@ -209,6 +209,28 @@ impl AuthRpc {
     }
 }
 
+/// Adjudication gate for tenant-level control services: the RPC must arrive
+/// with the API Server transport identity and a caller context naming a
+/// valid tenant. The caller tenant namespace scopes every artifact it
+/// publishes.
+#[allow(clippy::result_large_err)] // Tonic RPC authentication preserves Status.
+pub(crate) fn require_tenant<T>(
+    peers: &Peers,
+    request: &Request<T>,
+    caller: Option<&pb::CallerContext>,
+) -> std::result::Result<(), Status> {
+    if !peers
+        .authenticate(request)?
+        .satisfies(&Principal::ApiServer)
+    {
+        return Err(Status::permission_denied("Frontend identity required"));
+    }
+    if !caller.is_some_and(|c| adx_core::is_valid_tenant_id(&c.tenant_id)) {
+        return Err(Status::permission_denied("tenant identity required"));
+    }
+    Ok(())
+}
+
 /// Adjudication gate for administrator-only control services: the RPC must
 /// arrive with the API Server's transport identity and a caller context whose
 /// tenant administrator claim is revalidated here, never trusted from the
