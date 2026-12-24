@@ -76,6 +76,24 @@ async fn nonstandard_traceparent_flags_keep_the_real_parent_and_sampled_bit() {
         .expect("http span");
     assert_eq!(http.span_context.trace_id().to_string(), trace_id);
     assert_eq!(http.parent_span_id.to_string(), parent_span);
+    let malformed = spans
+        .iter()
+        .find(|span| {
+            span.name == "POST /api/environment/v1/environments"
+                && span.span_context.trace_id().to_string()
+                    == trace::derived_trace_id("e2e-correlation")
+        })
+        .expect("malformed fallback span");
+    assert_eq!(malformed.parent_span_id.to_string(), "0000000000000000");
+    assert!(!malformed.parent_span_is_remote);
+    assert!(malformed.attributes.iter().any(|attribute| {
+        attribute.key.as_str() == "adx.parent.source"
+            && attribute.value.to_string() == "invalid_traceparent"
+    }));
+    assert!(malformed.attributes.iter().any(|attribute| {
+        attribute.key.as_str() == "adx.correlation_id"
+            && attribute.value.to_string() == "e2e-correlation"
+    }));
     let rpc = spans
         .iter()
         .find(|span| span.name == "coordinator.create_environment")
