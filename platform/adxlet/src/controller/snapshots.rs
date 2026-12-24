@@ -13,13 +13,14 @@ use std::{
 };
 use tokio::time::Instant;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PublicationStage {
     Captured,
-    CaptureRecorded,
-    Sealed,
-    HoldRecorded,
-    CatalogPublished,
+    CaptureRecorded(CaptureInputs),
+    ReadyToSeal(CaptureInputs),
+    Sealed(CaptureInputs),
+    HoldRecorded(CaptureInputs),
+    CatalogPublished(CaptureInputs),
     Completed,
 }
 
@@ -30,7 +31,6 @@ pub(super) struct SnapshotPublication {
     pub(super) request: SnapshotRequest,
     snapshot: Snapshot,
     staged: PathBuf,
-    inputs: CaptureInputs,
     stage: PublicationStage,
 }
 
@@ -236,14 +236,12 @@ impl Controller {
             self.capture_preparation = None;
             return Err(error);
         }
-        let inputs = self
-            .capture_inputs(services.store.as_ref(), &staged)
-            .await?;
+        // Reading the runtime receipt is fallible. Retain the captured slot
+        // first so a transient read error can never trigger another capture.
         self.snapshot_publication = Some(SnapshotPublication {
             request,
             snapshot,
             staged,
-            inputs,
             stage: PublicationStage::Captured,
         });
         self.finish_snapshot_publication(deadline).await
@@ -276,29 +274,43 @@ impl Controller {
         loop {
             match pending.stage {
                 PublicationStage::Captured => {
+                    let inputs = self
+                        .capture_inputs(services.store.as_ref(), &pending.staged)
+                        .await
+                        .map_err(|error| step_error("capture-inputs", error))?;
                     // Firecracker may still use this capture as its incremental
                     // base. Preserve the existing background-restore input too.
-                    if matches!(pending.inputs, CaptureInputs::Keep) {
+                    if matches!(inputs, CaptureInputs::Keep) {
                         let captured = services.store.retain_staged(&pending.staged).await?;
                         let access = services.store.prepare_restore(&captured).await?;
                         self.hold_artifact(captured, access);
                     }
-                    self.record.revision =
-                        self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-                    pending.stage = PublicationStage::CaptureRecorded;
+                    // A verified in-place shared capture is still protected by
+                    // exactly the reservation published before entering the runtime.
+                    // Nothing has changed until seal promotes the slot.
+                    if matches!(inputs, CaptureInputs::Shared { .. }) {
+                        pending.stage = PublicationStage::ReadyToSeal(inputs);
+                    } else {
+                        self.record.revision =
+                            self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+                        pending.stage = PublicationStage::CaptureRecorded(inputs);
+                    }
                 }
-                PublicationStage::CaptureRecorded => {
+                PublicationStage::CaptureRecorded(inputs) => {
                     self.publish_snapshot_state(deadline)
                         .await
                         .map_err(|error| step_error("capture-state-commit", error))?;
+                    pending.stage = PublicationStage::ReadyToSeal(inputs);
+                }
+                PublicationStage::ReadyToSeal(inputs) => {
                     pending.snapshot.artifact = services
                         .store
                         .seal(&pending.staged)
                         .await
                         .map_err(|error| step_error("seal-artifact", error))?;
-                    pending.stage = PublicationStage::Sealed;
+                    pending.stage = PublicationStage::Sealed(inputs);
                 }
-                PublicationStage::Sealed => {
+                PublicationStage::Sealed(inputs) => {
                     // Even a runtime that does not retain output needs a
                     // published temporary hold before catalog publication.
                     let access = services
@@ -307,12 +319,12 @@ impl Controller {
                         .await
                         .map_err(|error| step_error("prepare-artifact-hold", error))?;
                     self.hold_artifact(pending.snapshot.artifact.clone(), access);
-                    self.rotate_inputs(&pending.inputs);
+                    self.rotate_inputs(&inputs);
                     self.record.revision =
                         self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-                    pending.stage = PublicationStage::HoldRecorded;
+                    pending.stage = PublicationStage::HoldRecorded(inputs);
                 }
-                PublicationStage::HoldRecorded => {
+                PublicationStage::HoldRecorded(inputs) => {
                     self.publish_snapshot_state(deadline)
                         .await
                         .map_err(|error| step_error("artifact-hold-commit", error))?;
@@ -330,11 +342,11 @@ impl Controller {
                     )
                     .await
                     .map_err(|_| Error::Unavailable("snapshot publication timed out".into()))??;
-                    pending.stage = PublicationStage::CatalogPublished;
+                    pending.stage = PublicationStage::CatalogPublished(inputs);
                 }
-                PublicationStage::CatalogPublished => {
+                PublicationStage::CatalogPublished(inputs) => {
                     services.store.committed(&pending.snapshot.artifact).await?;
-                    if matches!(pending.inputs, CaptureInputs::Release) {
+                    if matches!(inputs, CaptureInputs::Release) {
                         self.record.execution_artifacts.retain(|artifact| {
                             artifact != &pending.snapshot.artifact
                                 && artifact.location != pending.staged.to_string_lossy()

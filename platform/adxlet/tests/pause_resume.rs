@@ -21,6 +21,8 @@ use std::{
 mod egress;
 #[path = "pause_resume/publication_budget.rs"]
 mod publication_budget;
+#[path = "pause_resume/shared_runsc.rs"]
+mod shared_runsc;
 #[path = "pause_resume/upgrade_idle.rs"]
 mod upgrade_idle;
 

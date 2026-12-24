@@ -1,0 +1,127 @@
+use super::*;
+use adx_core::CheckpointArtifact;
+use adxlet::checkpoint::{CheckpointAccess, RestoreAccess, SnapshotRequest};
+use std::path::PathBuf;
+
+const SCOPE: &str = "fs:a6718340-43ac-421e-94a3-1753df70835f";
+
+struct ReservedStore {
+    local: LocalCheckpointStore,
+    root: PathBuf,
+}
+
+impl ReservedStore {
+    fn local_artifact(&self, a: &CheckpointArtifact) -> CheckpointArtifact {
+        CheckpointArtifact {
+            storage: "local".into(),
+            scope: String::new(),
+            location: self.root.join(&a.location).to_string_lossy().into_owned(),
+            size_bytes: a.size_bytes,
+        }
+    }
+}
+#[async_trait]
+impl CheckpointAccess for ReservedStore {
+    fn storage_alias(&self) -> &str {
+        "shared"
+    }
+    fn shared_scope(&self) -> Option<&str> {
+        Some(SCOPE)
+    }
+    async fn begin_capture(&self) -> Result<PathBuf> {
+        let path = self.local.begin_capture().await?;
+        std::fs::create_dir(path.join("runsc")).unwrap();
+        Ok(path)
+    }
+    fn capture_references(&self, path: &Path) -> Result<Vec<CheckpointArtifact>> {
+        Ok(vec![CheckpointArtifact {
+            storage: "shared".into(),
+            scope: SCOPE.into(),
+            location: path.file_name().unwrap().to_string_lossy().into_owned(),
+            size_bytes: 0,
+        }])
+    }
+    async fn discard_staged(&self, path: &Path) -> Result<()> {
+        self.local.discard_staged(path).await
+    }
+    async fn retain_staged(&self, path: &Path) -> Result<CheckpointArtifact> {
+        self.seal(path).await
+    }
+    async fn seal(&self, path: &Path) -> Result<CheckpointArtifact> {
+        let mut artifact = self.capture_references(path)?.remove(0);
+        artifact.size_bytes = self.local.seal(path).await?.size_bytes;
+        Ok(artifact)
+    }
+    async fn prepare_restore(&self, a: &CheckpointArtifact) -> Result<RestoreAccess> {
+        self.local.prepare_restore(&self.local_artifact(a)).await
+    }
+    async fn release(&self, a: &CheckpointArtifact) -> Result<()> {
+        self.local.release(&self.local_artifact(a)).await
+    }
+}
+
+#[tokio::test]
+async fn shared_marker_failure_retries_publication_in_reserved_slot() {
+    let (temp, backend, _, mut spec, assignment) = fixture();
+    spec.runtime_class = "runsc".into();
+    let store = ReservedStore {
+        local: LocalCheckpointStore::new(temp.path().into()).unwrap(),
+        root: temp.path().into(),
+    };
+    let node = Adxlet::new(
+        "node".into(),
+        backend.clone(),
+        backend.clone(),
+        backend.clone(),
+        backend.clone(),
+    )
+    .with_checkpointing(Arc::new(store), backend.clone())
+    .unwrap()
+    .with_snapshot_catalog(backend.clone())
+    .unwrap();
+    node.update_capacity(spec.resources, Duration::from_secs(60))
+        .unwrap();
+    let h = node.environment(spec, assignment).unwrap();
+    let created = h.create().await.unwrap();
+    let request = SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "snapshot-a".into(),
+        expected_revision: created.record.revision,
+        names: vec!["base".into()],
+        timeout_seconds: 60,
+    };
+    assert!(matches!(
+        h.snapshot(request.clone()).await,
+        Err(Error::Unavailable(_))
+    ));
+    let reservation = backend.committed_records.lock().unwrap()["environment"].clone();
+    let [slot] = reservation.execution_artifacts.as_slice() else {
+        panic!("expected a single reservation")
+    };
+    assert_eq!(slot.size_bytes, 0);
+    let marker = temp
+        .path()
+        .join(&slot.location)
+        .join("runsc/reference.json");
+    let receipt =
+        serde_json::json!({"Scope": &SCOPE[3..], "Slot": slot.location,"Origin":"","Previous":""});
+    std::fs::write(marker, receipt.to_string()).unwrap();
+    let saved = h.snapshot(request).await.unwrap();
+    assert_eq!(saved.snapshot.artifact.location, slot.location);
+    assert_eq!(
+        saved.environment.record.execution_artifacts,
+        vec![saved.snapshot.artifact]
+    );
+    // Only the sealed hold and the completed operation change the reservation.
+    assert_eq!(saved.environment.record.revision, reservation.revision + 2);
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.as_str() == "checkpoint-running")
+            .count(),
+        1
+    );
+}
