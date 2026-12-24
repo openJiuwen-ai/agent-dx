@@ -35,7 +35,7 @@ sandboxd 是独立运行时服务。本版本在 adxlet→sandboxd 的 gRPC 边�
 
 ## 入口相关性 ID 与 Span 内容边界
 
-HTTP 入口同时接受 W3C `traceparent`/`tracestate`。提取前对 version 为 `00` 的 `traceparent` 校验恰好 4 段、trace ID 32 位/span ID 16 位/flags 2 位小写十六进制，再将其 flags 归一化为 `flags & 0x01`（例如 `03` → `01`、`02` → `00`），以兼容 OTel Rust 0.31 对 sampled 位的限制；不满足该格式的 version `00` 头视为无效并忽略，其他 version 保持原样交由传播器规则处理。`traceparent` 能解析出有效远端上下文时，入口 Span 使用该上下文作为父节点；没有有效 `traceparent`（缺失、格式非法或超长）时，入口按 `X-Trace-Id`（其次 `X-Request-Id`）确定性地派生 32 位十六进制 Trace ID；两个头都不存在时仍生成新的根 Trace。处于记录态的请求在响应中回写 `X-Trace-Id`，便于用同一编号检索日志与 Trace；关闭态不添加该响应头。
+HTTP 入口同时接受 W3C `traceparent`/`tracestate`。提取前对 version 为 `00` 的 `traceparent` 校验恰好 4 段、trace ID 32 位/span ID 16 位/flags 2 位小写十六进制，再将其 flags 归一化为 `flags & 0x01`（例如 `03` → `01`、`02` → `00`），以兼容 OTel Rust 0.31 对 sampled 位的限制；不满足该格式的 version `00` 头视为无效并忽略，其他 version 保持原样交由传播器规则处理。`traceparent` 能解析出有效远端上下文时，入口 Span 使用该上下文作为父节点；没有有效 `traceparent`（缺失、格式非法或超长）时，入口按 `X-Trace-Id`（其次 `X-Request-Id`）确定性地派生 32 位十六进制 Trace ID，并创建真实根 Span（不设置远端父 Span ID）；仅当 correlation 本身为完整的 32 位非零十六进制时才直接复用为 Trace ID，其余值（包括数字型、短十六进制或其他字符串）使用 SHA-256 派生，避免短 ID 补零后低位偏斜采样。两个头都不存在时仍生成新的根 Trace。入口 Span 通过 `adx.parent.source` 记录来源（`traceparent`、`missing_traceparent`、`invalid_traceparent`）：仅未提供 `traceparent` 头时记为 `missing_traceparent`，提供但为空值、非法或无法解码时记为 `invalid_traceparent`；按 correlation 回退时另记录 `adx.correlation_id`。派生根 Span 遵循服务采样配置（`ADX_TRACE_SAMPLE_RATIO < 1` 时按比例采样）。处于记录态的请求在响应中回写 `X-Trace-Id`，便于用同一编号检索日志与 Trace；关闭态不添加该响应头。
 
 Span 字符串属性超过 1024 字节时保留首尾并插入省略号；请求体、文件内容、URL 和凭据不得写入属性。失败 Span 可记录 `exception` 事件（`exception.type` / `exception.message`），并使用有界错误描述作为状态消息。
 
