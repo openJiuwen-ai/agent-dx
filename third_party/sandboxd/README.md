@@ -24,7 +24,11 @@ the corresponding backend bundles are published.
 
 [`artifacts.json`](artifacts.json) pins OBS bundles for
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, using the same sandboxd
-revision as `source.json`.
+repository and revision as `source.json`. The same manifest's `gvisor` section records the
+source repository, commit, optional upstream release tag, OBS URLs, sizes, SHA256 and SHA512 for both architectures.
+The [independent runtime pipeline](../../.buildkite/README.md#independent-runtime-releases)
+generates an updated manifest for review without changing the other component's
+pins when only one is selected.
 The archive contains sandboxd, sbox, runc, runc-shim, sandbox-logger, redis-cli
 and their backend manifest. It contains no ADX platform or Execd binaries.
 

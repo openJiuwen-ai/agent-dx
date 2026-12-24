@@ -18,9 +18,65 @@ struct Local {
     buffering: bool,
     initialized: bool,
     bindings: BTreeMap<String, UpdateBindingRequest>,
+    // Confirmed gates in a live epoch, replay candidates while buffering.
+    closed_runtime: BTreeMap<String, (u64, String)>,
     admission_revision: u64,
     takeover: Option<pb::BindingState>,
     pending_takeover: Option<pb::TakeoverBindingsRequest>,
+}
+impl Local {
+    fn begin_snapshot(&mut self, session: pb::BindingState) {
+        // A replacement Relay has no memory of this controller's closed
+        // gates. Seed only matching executions from the next catalog.
+        self.closed_runtime
+            .extend(self.bindings.iter().filter_map(|(id, binding)| {
+                let (generation, runtime) = execution_key(binding)?;
+                binding
+                    .runtime_unavailable
+                    .then(|| (id.clone(), (generation, runtime.into())))
+            }));
+        self.bindings.clear();
+        self.session = Some(session);
+        self.buffering = true;
+    }
+
+    fn closed_execution(&self, id: &str) -> Option<(u64, &str)> {
+        self.closed_runtime
+            .get(id)
+            .map(|(generation, runtime)| (*generation, runtime.as_str()))
+    }
+
+    fn confirmed_closed(&self, record: &EnvironmentRecord) -> bool {
+        self.closed_execution(&record.spec.id)
+            == Some((record.assignment.generation, record.runtime.id.as_str()))
+    }
+
+    fn in_epoch(&self, state: &pb::BindingState) -> bool {
+        self.initialized
+            && !self.buffering
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|known| same_epoch(known, state))
+    }
+
+    fn active_binding(&mut self, record: &EnvironmentRecord) -> Result<&mut UpdateBindingRequest> {
+        self.bindings
+            .get_mut(&record.spec.id)
+            .filter(|binding| {
+                matches!(binding.binding, Some(Binding::Active(_)))
+                    && execution_key(binding)
+                        == Some((record.assignment.generation, record.runtime.id.as_str()))
+            })
+            .ok_or(Error::Conflict)
+    }
+
+    fn runtime_admission(&self, record: &EnvironmentRecord) -> Option<bool> {
+        let binding = self.bindings.get(&record.spec.id)?;
+        (execution_key(binding) == Some((record.assignment.generation, record.runtime.id.as_str()))
+            && (binding.runtime_unavailable || matches!(binding.binding, Some(Binding::Active(_)))))
+        .then_some(binding.runtime_unavailable)
+    }
 }
 #[derive(Clone)]
 pub struct UdsRoutes {
@@ -47,15 +103,12 @@ impl UdsRoutes {
         .await;
         let s = self.local.lock().await;
         remote.is_ok_and(|remote| {
-            s.initialized
-                && !s.buffering
+            s.in_epoch(&remote)
                 && remote.ready
                 && remote.controller_session_id == self.owner
-                && s.session.as_ref().is_some_and(|known| {
-                    known.proxy_session_id == remote.proxy_session_id
-                        && known.sync_epoch == remote.sync_epoch
-                        && known.controller_session_id == remote.controller_session_id
-                })
+                && s.session
+                    .as_ref()
+                    .is_some_and(|known| known.controller_session_id == self.owner)
         })
     }
     pub fn new(path: PathBuf, timeout: Duration) -> Result<Self> {
@@ -107,6 +160,7 @@ impl UdsRoutes {
         close: bool,
         drain: bool,
         idle: Option<(&str, u64)>,
+        runtime_unavailable_generation: u64,
     ) -> Result<(pb::BindingState, bool)> {
         let mut client = self.connect().await?;
         let state = self.remote(&mut client).await?;
@@ -115,16 +169,20 @@ impl UdsRoutes {
         }
         let revision = {
             let mut local = self.local.lock().await;
-            if !state.ready
-                || state.controller_session_id != self.owner
-                || !local.initialized
-                || local.buffering
-                || local.session.as_ref().is_none_or(|known| {
-                    known.proxy_session_id != state.proxy_session_id
-                        || known.sync_epoch != state.sync_epoch
-                })
+            if !state.ready || state.controller_session_id != self.owner || !local.in_epoch(&state)
             {
                 return Err(Error::Conflict);
+            }
+            if runtime_unavailable_generation != 0 {
+                let binding = local.active_binding(record)?;
+                if close && !binding.runtime_unavailable {
+                    return Err(Error::Conflict);
+                }
+                // Full replay may have confirmed the gate while connecting.
+                if close && local.confirmed_closed(record) {
+                    return Ok((state, true));
+                }
+                local.closed_runtime.remove(&record.spec.id);
             }
             local.admission_revision = local
                 .admission_revision
@@ -142,6 +200,7 @@ impl UdsRoutes {
                 activity_revision: idle.map_or(0, |(_, revision)| revision),
                 close,
                 drain,
+                runtime_unavailable_generation,
             }))
             .await
             .map_err(rpc_error)?
@@ -164,12 +223,33 @@ impl UdsRoutes {
             .into_inner())
     }
     async fn remote(&self, client: &mut RelayServiceClient<Channel>) -> Result<pb::BindingState> {
-        Ok(client
+        let state = client
             .get_binding_state(self.request(pb::GetBindingStateRequest {}))
             .await
             .map_err(rpc_error)?
-            .into_inner())
+            .into_inner();
+        if !state.runtime_admission_supported {
+            return Err(unavailable(
+                "paired Relay upgrade required for runtime admission",
+            ));
+        }
+        Ok(state)
     }
+    fn takeover_request(
+        &self,
+        baseline: &pb::BindingState,
+        bindings: Vec<UpdateBindingRequest>,
+    ) -> pb::TakeoverBindingsRequest {
+        pb::TakeoverBindingsRequest {
+            proxy_session_id: baseline.proxy_session_id.clone(),
+            expected_sync_epoch: baseline.sync_epoch,
+            expected_controller_session_id: baseline.controller_session_id.clone(),
+            new_controller_session_id: self.owner.clone(),
+            runtime_admission_supported: true,
+            bindings,
+        }
+    }
+
     async fn full(&self, s: &mut Local, client: &mut RelayServiceClient<Channel>) -> Result<()> {
         let session = s.session.clone().ok_or(Error::Conflict)?;
         let bindings = s
@@ -186,16 +266,10 @@ impl UdsRoutes {
                 r
             })
             .collect();
-        let accepted = if let Some(baseline) = &s.takeover {
+        let mut accepted = if let Some(baseline) = &s.takeover {
             let request = s
                 .pending_takeover
-                .get_or_insert_with(|| pb::TakeoverBindingsRequest {
-                    proxy_session_id: baseline.proxy_session_id.clone(),
-                    expected_sync_epoch: baseline.sync_epoch,
-                    expected_controller_session_id: baseline.controller_session_id.clone(),
-                    new_controller_session_id: self.owner.clone(),
-                    bindings,
-                })
+                .get_or_insert_with(|| self.takeover_request(baseline, bindings))
                 .clone();
             match client.takeover_bindings(self.request(request)).await {
                 Ok(response) => response.into_inner(),
@@ -231,12 +305,14 @@ impl UdsRoutes {
         }
         // Replay the successful request verbatim, then catch up facts buffered
         // after its lost reply before declaring this session synchronized.
-        if let Some(request) = &s.pending_takeover {
-            let sent: BTreeMap<_, _> = request
+        let sent = s.pending_takeover.as_ref().map(|request| {
+            request
                 .bindings
                 .iter()
                 .map(|binding| (binding.environment_id.clone(), binding))
-                .collect();
+                .collect::<BTreeMap<_, _>>()
+        });
+        if let Some(sent) = &sent {
             for (id, binding) in &s.bindings {
                 if !sent.get(id).is_some_and(|old| {
                     old.ownership_generation == binding.ownership_generation
@@ -252,10 +328,27 @@ impl UdsRoutes {
                 }
             }
         }
+        s.closed_runtime.clear();
+        for id in std::mem::take(&mut accepted.runtime_unavailable) {
+            if let Some(binding) = s.bindings.get_mut(&id).filter(|binding| {
+                sent.as_ref().is_none_or(|sent| {
+                    sent.get(&id)
+                        .is_some_and(|old| same_execution(old, binding))
+                })
+            }) {
+                if let Some((generation, runtime)) = execution_key(binding) {
+                    let key = (generation, runtime.to_owned());
+                    binding.runtime_unavailable = true;
+                    s.closed_runtime.insert(id, key);
+                }
+            }
+        }
         s.session = Some(accepted);
         s.takeover = None;
         s.pending_takeover = None;
         s.admission_revision = 0;
+        s.buffering = false;
+        s.initialized = true;
         Ok(())
     }
     async fn ensure(&self, s: &mut Local, client: &mut RelayServiceClient<Channel>) -> Result<()> {
@@ -269,6 +362,9 @@ impl UdsRoutes {
                 {
                     return Err(Error::Conflict);
                 }
+                if !same_epoch(old, &remote) || !remote.ready {
+                    s.closed_runtime.clear();
+                }
                 s.session = Some(remote.clone());
                 if remote.ready {
                     return Ok(());
@@ -277,6 +373,7 @@ impl UdsRoutes {
             }
         }
         remote.controller_session_id = self.owner.clone();
+        s.closed_runtime.clear();
         s.session = Some(
             client
                 .begin_bindings(self.request(remote))
@@ -321,12 +418,23 @@ impl UdsRoutes {
                 let availability = matches!((&old.binding, &r.binding),
                     (Some(Binding::Active(a)), Some(Binding::Suspended(b)))
                     | (Some(Binding::Suspended(a)), Some(Binding::Active(b))) if a == b);
+                if same_execution(old, &r) {
+                    r.runtime_unavailable = old.runtime_unavailable;
+                }
                 if b < a || (b == a && old.binding != r.binding && !availability) {
                     return Err(Error::Conflict);
                 }
             }
             if !s.initialized && !s.buffering {
                 return Err(unavailable("binding catalog not initialized"));
+            }
+            if s.buffering {
+                let prior = s.closed_execution(&r.environment_id);
+                r.runtime_unavailable |= prior.is_some() && prior == execution_key(&r);
+            } else if s.bindings.get(&r.environment_id).is_none_or(|old| {
+                old.ownership_generation != r.ownership_generation || old.binding != r.binding
+            }) {
+                s.closed_runtime.remove(&r.environment_id);
             }
             s.bindings.insert(r.environment_id.clone(), r.clone());
             if s.buffering {
@@ -387,6 +495,23 @@ impl UdsRoutes {
         .await
     }
 }
+fn execution_key(binding: &UpdateBindingRequest) -> Option<(u64, &str)> {
+    match &binding.binding {
+        Some(Binding::Active(target) | Binding::Suspended(target)) => {
+            Some((binding.ownership_generation, &target.runtime_id))
+        }
+        _ => None,
+    }
+}
+
+fn same_execution(a: &UpdateBindingRequest, b: &UpdateBindingRequest) -> bool {
+    execution_key(a).is_some_and(|key| Some(key) == execution_key(b))
+}
+
+fn same_epoch(a: &pb::BindingState, b: &pb::BindingState) -> bool {
+    a.proxy_session_id == b.proxy_session_id && a.sync_epoch == b.sync_epoch
+}
+
 fn unavailable(e: impl std::fmt::Display) -> Error {
     Error::Unavailable(format!("Relay: {e}"))
 }
@@ -399,8 +524,52 @@ fn rpc_error(s: tonic::Status) -> Error {
 }
 #[async_trait]
 impl Routes for UdsRoutes {
+    async fn set_runtime_unavailable(
+        &self,
+        record: &EnvironmentRecord,
+        closed: bool,
+    ) -> Result<()> {
+        {
+            let mut local = self.local.lock().await;
+            if !local.initialized || local.buffering {
+                return Err(unavailable(
+                    "runtime admission requires a synchronized catalog",
+                ));
+            }
+            if closed && local.confirmed_closed(record) {
+                return Ok(());
+            }
+            let binding = local.active_binding(record)?;
+            // A lost close reply must replay closed.
+            if closed {
+                binding.runtime_unavailable = true;
+            }
+        }
+        let (state, accepted) = self
+            .set_admission(record, closed, false, None, record.assignment.generation)
+            .await?;
+        if accepted != closed {
+            return Err(unavailable("Relay did not apply runtime admission"));
+        }
+        let mut local = self.local.lock().await;
+        if !local.in_epoch(&state) {
+            return Err(Error::Conflict);
+        }
+        local.active_binding(record)?.runtime_unavailable = closed;
+        if closed {
+            local.closed_runtime.insert(
+                record.spec.id.clone(),
+                (record.assignment.generation, record.runtime.id.clone()),
+            );
+        }
+        Ok(())
+    }
+    async fn runtime_admission(&self, record: &EnvironmentRecord) -> Option<bool> {
+        self.local.lock().await.runtime_admission(record)
+    }
+
     async fn drain(&self, record: &EnvironmentRecord) -> Result<()> {
-        let (state, closed) = self.set_admission(record, true, true, None).await?;
+        let (state, closed) = self.set_admission(record, true, true, None, 0).await?;
         if !closed {
             return Err(unavailable("proxy did not close stream admission"));
         }
@@ -425,12 +594,12 @@ impl Routes for UdsRoutes {
         session: &str,
         revision: u64,
     ) -> Result<bool> {
-        self.set_admission(record, true, false, Some((session, revision)))
+        self.set_admission(record, true, false, Some((session, revision)), 0)
             .await
             .map(|(_, closed)| closed)
     }
     async fn reopen(&self, record: &EnvironmentRecord) -> Result<()> {
-        self.set_admission(record, false, false, None)
+        self.set_admission(record, false, false, None, 0)
             .await
             .map(|_| ())
     }
@@ -478,8 +647,6 @@ impl Routes for UdsRoutes {
         // Complete the identical request first after a lost takeover reply.
         if s.pending_takeover.is_some() {
             self.full(&mut s, &mut client).await?;
-            s.buffering = false;
-            s.initialized = true;
             remote = self.remote(&mut client).await?;
         }
         if let Some(old) = &s.session {
@@ -492,24 +659,14 @@ impl Routes for UdsRoutes {
                 return Err(Error::Conflict);
             }
         }
-        if s.initialized
-            && !s.buffering
-            && remote.ready
-            && remote.controller_session_id == self.owner
-            && s.session.as_ref().is_some_and(|old| {
-                old.proxy_session_id == remote.proxy_session_id
-                    && old.sync_epoch == remote.sync_epoch
-            })
-        {
+        if s.in_epoch(&remote) && remote.ready && remote.controller_session_id == self.owner {
             // A validated live session refreshes bindings by version. Starting
             // another full synchronization would interrupt valid active streams.
             return Ok(());
         }
         if remote.ready && remote.sync_epoch > 0 && remote.controller_session_id != self.owner {
             s.takeover = Some(remote.clone());
-            s.session = Some(remote);
-            s.buffering = true;
-            s.bindings.clear();
+            s.begin_snapshot(remote);
             return Ok(());
         }
         remote.controller_session_id = self.owner.clone();
@@ -519,9 +676,7 @@ impl Routes for UdsRoutes {
             .map_err(rpc_error)?
             .into_inner();
         s.takeover = None;
-        s.session = Some(session);
-        s.buffering = true;
-        s.bindings.clear();
+        s.begin_snapshot(session);
         Ok(())
     }
     async fn finish_reconcile(&self) -> Result<()> {
@@ -534,10 +689,7 @@ impl Routes for UdsRoutes {
         if !s.buffering {
             return self.ensure(&mut s, &mut client).await;
         }
-        self.full(&mut s, &mut client).await?;
-        s.buffering = false;
-        s.initialized = true;
-        Ok(())
+        self.full(&mut s, &mut client).await
     }
     async fn complete_reconcile(&self) -> Result<()> {
         let _sync = self.sync.lock().await;
@@ -545,8 +697,6 @@ impl Routes for UdsRoutes {
         if s.takeover.is_some() {
             let mut client = self.connect().await?;
             self.full(&mut s, &mut client).await?;
-            s.buffering = false;
-            s.initialized = true;
         }
         Ok(())
     }
@@ -728,17 +878,12 @@ mod takeover_tests {
                 sync_epoch: 1,
                 ready: true,
                 controller_session_id: "predecessor".into(),
+                ..Default::default()
             };
             local.session = Some(baseline.clone());
             local.takeover = Some(baseline.clone());
             local.buffering = true;
-            local.pending_takeover = Some(pb::TakeoverBindingsRequest {
-                proxy_session_id: baseline.proxy_session_id,
-                expected_sync_epoch: 1,
-                expected_controller_session_id: baseline.controller_session_id,
-                new_controller_session_id: next.owner.clone(),
-                bindings: vec![],
-            });
+            local.pending_takeover = Some(next.takeover_request(&baseline, vec![]));
         }
         next.begin_reconcile().await.unwrap();
         assert!(!next.takeover_buffering().await);
@@ -760,14 +905,10 @@ mod takeover_tests {
             .unwrap();
         let request = {
             let mut local = next.local.lock().await;
-            let baseline = local.takeover.clone().unwrap();
-            let request = pb::TakeoverBindingsRequest {
-                proxy_session_id: baseline.proxy_session_id,
-                expected_sync_epoch: baseline.sync_epoch,
-                expected_controller_session_id: baseline.controller_session_id,
-                new_controller_session_id: next.owner.clone(),
-                bindings: local.bindings.values().cloned().collect(),
-            };
+            let request = next.takeover_request(
+                local.takeover.as_ref().unwrap(),
+                local.bindings.values().cloned().collect(),
+            );
             local.pending_takeover = Some(request.clone());
             request
         };

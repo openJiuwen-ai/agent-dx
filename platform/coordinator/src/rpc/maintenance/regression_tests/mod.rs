@@ -52,6 +52,7 @@ async fn reserve(session: &Session, spec: EnvironmentSpec) -> StoredEnvironment 
 async fn running(session: &Session, stored: StoredEnvironment) -> EnvironmentRecord {
     let mut record = stored.effective_record();
     record.state = EnvironmentState::Running;
+    record.runtime.control_token_hash = Some([1; 32]);
     record.revision = 2;
     record.runtime.ip = Some("10.0.0.2".parse().unwrap());
     session.commit(record.clone()).await.unwrap();

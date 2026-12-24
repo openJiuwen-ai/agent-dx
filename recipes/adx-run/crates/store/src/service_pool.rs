@@ -626,6 +626,11 @@ impl AgentState {
             {
                 return Ok(None);
             }
+            if task.is_some() {
+                // Cooldown starts when an elastic creation task is actually dispatched,
+                // not when a plan merely queues it and may later revoke it.
+                pool.control.last_scale_out_ms = Some(self.store.time_ms().await?);
+            }
             *pool.allocated_by_version.entry(version.into()).or_default() += 1;
             checks.extend(records.iter().map(|put| Check {
                 key: put.key.clone(),

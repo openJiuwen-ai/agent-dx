@@ -28,6 +28,8 @@ services:
 - 节点归属已失效、资源已释放且记录不再持有 checkpoint 时，Coordinator 可以原子退役 Failed。仍有 checkpoint（包括已过期）的记录保留到所属节点返回并清理，避免丢失对象存储引用；这可能延长保留期。此时不声称旧节点的物理执行已经停止；旧节点返回后按权威目录清理旧执行，旧 generation 不能再发布 Running。
 - 成功后移除 Redis 主目录、Coordinator 调度目录以及在线 adxlet 控制任务。沿用 600 秒 DeletedReceipt，包含结果摘要与规范化 cleanup payload 摘要；不另留永久 cleanup 回执。同名创建获得新 generation，旧清理确认不能删除新一代任务或恢复旧归属。
 
+普通实例确定进入终态 Failed 后，路由及受管出站配置均已确认撤销即可归还本地预留。删除 Runtime 或查询停止结果仍可能返回错误，节点发布 `Failed + resources_held=false`，Coordinator 接受该版本后释放中央预留。Delete 仍返回清理错误，物理 Runtime 由既有对账或孤儿清理继续回收。记账释放可能早于实际停止，因此一段时间内旧 Runtime 与新分配可能同时占用节点资源。路由或受管出站撤销尚未确认、实例正在重启或配置了故障恢复，以及实例持有独占设备、受管 Volume、快照、检查点或执行输入引用时，保留预留直到确认后端停止。重启恢复时，同一 generation、同一 Runtime 的已发布或已授权 journal Failed 释放结果沿用已经归还的额度，既有对账继续确认物理停止。
+
 ## Deleted 后的持久对象清理
 
 `CommitEnvironmentRequest.cleanup_artifacts` 只允许出现在 Deleted 提交中，保存节点仍持有的旧制品清理列表。任务包含完整 Assignment、Deleted revision 和制品列表，以 Environment ID 长度前缀、generation、revision 标识；该任务不进入公开 Sandbox 或 Snapshot 目录。

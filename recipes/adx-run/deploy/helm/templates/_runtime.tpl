@@ -1,7 +1,7 @@
 {{- define "adxrun.runtime.activatorFiles" -}}
 {{- $v := .config -}}
 {{- $registration := dict "instance_id_env" "POD_NAME" "advertise_ip_env" "POD_IP" "advertise_port" 8091 "lease_seconds" 15 "heartbeat_seconds" 5 -}}
-{{- $activator := dict "listen" "0.0.0.0:8091" "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "environment_url" $v.core.apiserver_url "allow_plaintext_transport" true "request_timeout_seconds" ($v.run.timeout_seconds | int) "registration" $registration -}}
+    {{- $activator := dict "listen" "0.0.0.0:8091" "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "environment_url" $v.core.apiserver_url "allow_plaintext_transport" true "request_timeout_seconds" ($v.run.timeout_seconds | int) "drain_alert_seconds" ($v.run.drain_alert_seconds | int) "registration" $registration -}}
 {{- if ne $v.core.internal_security "network" -}}
 {{- $_ := set $activator "environment_ca_file" "/secrets/ca.pem" -}}
 {{- end -}}

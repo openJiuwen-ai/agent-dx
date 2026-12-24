@@ -14,6 +14,7 @@ use crate::node::vfs::Backend;
 use afs_error::{Error, Result};
 use fuser::{BackgroundSession, Config, InitFlags, MountOption, SessionACL};
 use std::io;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -479,8 +480,18 @@ pub(crate) fn mount_with_policy(
     let _ = features.read_pipeline;
     let cleanup_error = fs.cleanup_error.clone();
     let fs_name = format!("afs-{}", policy.label());
-    let session = fuser::spawn_mount(fs, &path, &configured_mount(&fs_name, true, exec))
+    let input = fs.fuse_input.clone();
+    let session = fuser::Session::new(fs, &path, &configured_mount(&fs_name, true, exec))
         .map_err(Error::from)?;
+    // The duplicate is for polling only. If unavailable, keep the last
+    // receiver free without making a successful mount depend on another fd.
+    if features.poll_peer_getattr
+        && exec.fuse_threads > 1
+        && let Ok(fd) = session.as_fd().try_clone_to_owned()
+    {
+        let _ = input.set(fd);
+    }
+    let session = session.spawn().map_err(Error::from)?;
     #[cfg(target_os = "linux")]
     if features.kernel_cache {
         configure_mount_readahead(&path, exec.fuse_max_readahead_bytes);

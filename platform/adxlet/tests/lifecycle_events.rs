@@ -2,14 +2,14 @@
 use adx_core::{
     runtime::*, Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Resources, Result,
 };
-use adx_protocol::{runtime as pb, runtime_stream::execution_token};
+use adx_protocol::{runtime as pb, runtime_stream::token_hash};
 use adxlet::{
     control_stream::RuntimeControlHub, runtime_control::RuntimeControlClient, Adxlet, Durability,
     Readiness, Routes, RuntimeDriver, StateSink,
 };
 use async_trait::async_trait;
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -18,11 +18,25 @@ use tokio::sync::{mpsc, watch};
 #[path = "lifecycle_events/recovered_idle.rs"]
 mod recovered_idle;
 
-const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+type ControlConnection = (
+    mpsc::Sender<pb::RuntimeEvent>,
+    tonic::Streaming<pb::RuntimeCommand>,
+);
 struct Backend {
+    token: std::sync::Mutex<String>,
     live: watch::Sender<bool>,
     records: watch::Sender<Option<EnvironmentRecord>>,
     observations: AtomicUsize,
+    observe_delay: AtomicU64,
+    backend_unavailable: watch::Sender<bool>,
+    wait_unavailable: watch::Sender<bool>,
+    wait_disconnected: tokio::sync::Notify,
+    execd_unavailable: watch::Sender<bool>,
+    stall_data_plane: AtomicBool,
+    data_plane_delay: AtomicU64,
+    data_plane_completed: AtomicBool,
+    runtime_admission: watch::Sender<bool>,
+    data_plane_checked: tokio::sync::Notify,
     stats: AtomicUsize,
     stats_delay: AtomicU64,
     cleanup_failures: AtomicUsize,
@@ -37,9 +51,20 @@ struct Backend {
 impl Default for Backend {
     fn default() -> Self {
         Self {
+            token: Default::default(),
             live: watch::channel(false).0,
             records: watch::channel(None).0,
             observations: AtomicUsize::new(0),
+            observe_delay: AtomicU64::new(0),
+            backend_unavailable: watch::channel(false).0,
+            wait_unavailable: watch::channel(false).0,
+            wait_disconnected: tokio::sync::Notify::new(),
+            execd_unavailable: watch::channel(false).0,
+            stall_data_plane: AtomicBool::new(false),
+            data_plane_delay: AtomicU64::new(0),
+            data_plane_completed: AtomicBool::new(false),
+            runtime_admission: watch::channel(false).0,
+            data_plane_checked: tokio::sync::Notify::new(),
             stats: AtomicUsize::new(0),
             stats_delay: AtomicU64::new(0),
             cleanup_failures: AtomicUsize::new(0),
@@ -63,9 +88,20 @@ impl RuntimeDriver for Backend {
         self.live.send_replace(false);
         Ok(())
     }
+    async fn start_with_deadline(
+        &self,
+        launch: adxlet::RuntimeLaunch<'_>,
+        id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        _: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        *self.token.lock().unwrap() = launch.control_token.unwrap().to_owned();
+        self.start(launch, id, generation, devices).await
+    }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -88,12 +124,29 @@ impl RuntimeDriver for Backend {
     }
     async fn is_running(&self, _: &str) -> Result<bool> {
         self.observations.fetch_add(1, Ordering::SeqCst);
+        let delay = self.observe_delay.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if *self.backend_unavailable.borrow() {
+            return Err(adx_core::Error::Unavailable("backend unavailable".into()));
+        }
         Ok(*self.live.borrow())
     }
     async fn wait_exit(&self, _: &str) -> Result<adx_core::RuntimeFailure> {
         let mut live = self.live.subscribe();
+        let mut unavailable = self.backend_unavailable.subscribe();
+        let mut wait_unavailable = self.wait_unavailable.subscribe();
         while *live.borrow_and_update() {
-            live.changed().await.unwrap();
+            if *unavailable.borrow_and_update() || *wait_unavailable.borrow_and_update() {
+                self.wait_disconnected.notify_one();
+                return Err(adx_core::Error::Unavailable("backend unavailable".into()));
+            }
+            tokio::select! {
+                changed = live.changed() => changed.unwrap(),
+                changed = unavailable.changed() => changed.unwrap(),
+                changed = wait_unavailable.changed() => changed.unwrap(),
+            }
         }
         Ok(adx_core::RuntimeFailure {
             reason: adx_core::RuntimeFailureReason::Exited,
@@ -131,14 +184,45 @@ impl RuntimeDriver for Backend {
         })
     }
 }
+struct EventReadiness(RuntimeControlClient, Arc<Backend>);
+
 #[async_trait]
-impl Readiness for Backend {
+impl Readiness for EventReadiness {
+    fn expect_runtime(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.0.expect_runtime(record)
+    }
+    async fn check_data_plane(&self, _: &EnvironmentRecord) -> Result<()> {
+        let backend = &self.1;
+        backend.data_plane_checked.notify_one();
+        let delay = backend.data_plane_delay.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if backend.stall_data_plane.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if *backend.execd_unavailable.borrow() {
+            return Err(adx_core::Error::Unavailable("Execd unreachable".into()));
+        }
+        backend.data_plane_completed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     async fn wait_ready(&self, _: &EnvironmentRecord) -> Result<()> {
         Ok(())
     }
 }
 #[async_trait]
 impl Routes for Backend {
+    async fn runtime_admission(&self, _: &EnvironmentRecord) -> Option<bool> {
+        Some(*self.runtime_admission.borrow())
+    }
+
+    async fn set_runtime_unavailable(&self, _: &EnvironmentRecord, closed: bool) -> Result<()> {
+        self.runtime_admission.send_replace(closed);
+        Ok(())
+    }
+
     async fn activate(&self, _: &EnvironmentRecord) -> Result<()> {
         self.activations.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -223,19 +307,24 @@ impl Fixture {
         Self::with_lifecycle(serde_json::json!({})).await
     }
     async fn with_lifecycle(lifecycle: serde_json::Value) -> Self {
+        Self::with_health(lifecycle, None).await
+    }
+    async fn with_health(lifecycle: serde_json::Value, threshold: Option<u32>) -> Self {
         let backend = Arc::new(Backend::default());
-        let hub = RuntimeControlHub::new(SECRET.to_vec(), Duration::from_secs(1)).unwrap();
+        let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
         let control = RuntimeControlClient::new(50090, Duration::from_secs(1))
             .unwrap()
             .with_stream(hub.clone());
         let node = Adxlet::new(
             "node".into(),
             backend.clone(),
-            backend.clone(),
+            Arc::new(EventReadiness(control.clone(), backend.clone())),
             backend.clone(),
             backend.clone(),
         )
         .with_runtime_control(control)
+        .unwrap()
+        .with_health_check(threshold)
         .unwrap();
         node.update_capacity(
             Resources {
@@ -250,12 +339,6 @@ impl Fixture {
             "id":"event", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc", "priority":0, "lifecycle": lifecycle,
             "resources":{"cpu_millis":1,"memory_bytes":1024,"disk_bytes":0}
         })).unwrap();
-        hub.expect(&RuntimeIdentity {
-            environment_id: "event".into(),
-            runtime_id: "event-1".into(),
-            ownership_generation: 1,
-        })
-        .unwrap();
         let handle = node
             .environment(
                 spec,
@@ -270,6 +353,9 @@ impl Fixture {
             .unwrap();
         let record = handle.create().await.unwrap().record;
         let identity = RuntimeControlClient::identity(&record);
+        let hash = token_hash(&backend.token.lock().unwrap());
+        assert_eq!(record.runtime.control_token_hash, Some(hash));
+        assert!(hub.subscribe(&identity).is_ok());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let server_hub = hub.clone();
@@ -300,34 +386,23 @@ impl Fixture {
             activity_revision: 1,
         }
     }
-    async fn connect(
-        &self,
-        status: RuntimeStatus,
-    ) -> (
-        mpsc::Sender<pb::RuntimeEvent>,
-        tonic::Streaming<pb::RuntimeCommand>,
-    ) {
+    async fn connect(&self, status: RuntimeStatus) -> ControlConnection {
         self.connect_result(status).await.unwrap()
     }
     async fn connect_result(
         &self,
         status: RuntimeStatus,
-    ) -> std::result::Result<
-        (
-            mpsc::Sender<pb::RuntimeEvent>,
-            tonic::Streaming<pb::RuntimeCommand>,
-        ),
-        tonic::Status,
-    > {
+    ) -> std::result::Result<ControlConnection, tonic::Status> {
         let mut client = pb::runtime_control_service_client::RuntimeControlServiceClient::connect(
             self.address.clone(),
         )
         .await
         .unwrap();
         let (send, receive) = mpsc::channel(16);
+        let token = self.backend.token.lock().unwrap().clone();
         send.send(pb::RuntimeEvent {
             event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
-                token: execution_token(SECRET, &self.identity).unwrap(),
+                token,
                 status_json: serde_json::to_vec(&status).unwrap(),
             })),
         })
@@ -380,6 +455,351 @@ async fn backend_exit_commits_failure_without_polling() {
     assert_eq!(record.failure.unwrap().exit_code, Some(137));
     assert!(!record.resources_held);
 }
+async fn disconnect(
+    connection: ControlConnection,
+    status: &mut watch::Receiver<Option<RuntimeStatus>>,
+) {
+    drop(connection);
+    tokio::time::timeout(Duration::from_secs(1), status.wait_for(Option::is_none))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn wait_for_admission(admission: &mut watch::Receiver<bool>, closed: bool) {
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        admission.wait_for(|actual| *actual == closed),
+    )
+    .await
+    .expect("runtime admission did not converge")
+    .unwrap();
+}
+
+async fn status_request(commands: &mut tonic::Streaming<pb::RuntimeCommand>) -> u64 {
+    let command = tokio::time::timeout(Duration::from_secs(15), commands.message())
+        .await
+        .expect("missing active Status request")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_slice(&command.operation_json).unwrap(),
+        adx_protocol::runtime_stream::ControlOperation::Status
+    ));
+    command.request_id
+}
+
+async fn answer_status(connection: &mut ControlConnection, status: RuntimeStatus) {
+    let request_id = status_request(&mut connection.1).await;
+    connection
+        .0
+        .send(pb::RuntimeEvent {
+            event: Some(pb::runtime_event::Event::Reply(pb::RuntimeReply {
+                request_id,
+                status_json: serde_json::to_vec(&status).unwrap(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn control_loss_admission_smoke() {
+    for sustained in [false, true] {
+        let test = Fixture::new().await;
+        let mut status = test.hub.subscribe(&test.identity).unwrap();
+        let mut admission = test.backend.runtime_admission.subscribe();
+        let mut connection = test.connect(test.status()).await;
+        tokio::time::pause();
+        test.backend.execd_unavailable.send_replace(true);
+        disconnect(connection, &mut status).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!admission.has_changed().unwrap());
+        if sustained {
+            wait_for_admission(&mut admission, true).await;
+            assert!(*test.backend.live.borrow());
+        }
+        test.backend.execd_unavailable.send_replace(false);
+        tokio::time::resume();
+        connection = test.connect(test.status()).await;
+        if sustained {
+            answer_status(&mut connection, test.status()).await;
+            wait_for_admission(&mut admission, false).await;
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            test.backend.backend_unavailable.send_replace(true);
+            test.backend.execd_unavailable.send_replace(true);
+            assert!(tokio::time::timeout(
+                Duration::from_secs(2),
+                admission.wait_for(|closed| *closed),
+            )
+            .await
+            .is_err());
+            test.backend.backend_unavailable.send_replace(false);
+            test.backend.execd_unavailable.send_replace(false);
+            tokio::time::resume();
+        }
+    }
+}
+
+#[tokio::test]
+async fn backend_loss_admission_smoke() {
+    let test = Fixture::new().await;
+    let mut admission = test.backend.runtime_admission.subscribe();
+    let mut connection = test.connect(test.status()).await;
+    test.backend.backend_unavailable.send_replace(true);
+    answer_status(&mut connection, test.status()).await;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        test.backend.data_plane_checked.notified(),
+    )
+    .await
+    .unwrap();
+    test.backend.execd_unavailable.send_replace(true);
+    status_request(&mut connection.1).await;
+    assert!(!admission.has_changed().unwrap());
+    wait_for_admission(&mut admission, true).await;
+    assert!(test.hub.observed(&test.identity).unwrap().is_some());
+    assert!(*test.backend.live.borrow());
+    test.backend.backend_unavailable.send_replace(false);
+    test.backend.execd_unavailable.send_replace(false);
+    answer_status(&mut connection, test.status()).await;
+    wait_for_admission(&mut admission, false).await;
+}
+
+#[tokio::test]
+async fn fenced_reconnect_and_loss_admission_smoke() {
+    for threshold in [None, Some(3)] {
+        let test = Fixture::with_health(serde_json::json!({}), threshold).await;
+        let mut status = test.hub.subscribe(&test.identity).unwrap();
+        let mut admission = test.backend.runtime_admission.subscribe();
+        let record = test.backend.records.borrow().clone().unwrap();
+        let connection = test.connect(test.status()).await;
+        tokio::time::pause();
+        disconnect(connection, &mut status).await;
+        assert!(test.node.reconcile(vec![record.clone()]).await.is_err());
+
+        tokio::time::resume();
+        let mut connection = test.connect(test.status()).await;
+        tokio::time::pause();
+        tokio::time::timeout(
+            Duration::from_secs(16),
+            test.backend.data_plane_checked.notified(),
+        )
+        .await
+        .unwrap();
+        tokio::time::resume();
+        let mut snapshot = test.status();
+        snapshot.revision = 2;
+        answer_status(&mut connection, snapshot).await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            status.wait_for(|value| value.as_ref().is_some_and(|status| status.revision == 2)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!*admission.borrow_and_update());
+        test.backend.execd_unavailable.send_replace(true);
+        tokio::time::pause();
+        disconnect(connection, &mut status).await;
+        wait_for_admission(&mut admission, true).await;
+        let handle = test
+            .node
+            .environment(record.spec, record.assignment)
+            .unwrap();
+        assert!(matches!(
+            handle.delete().await,
+            Err(adx_core::Error::Unavailable(_))
+        ));
+        assert!(
+            test.backend
+                .records
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .resources_held
+        );
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn configured_health_cleanup_handles_both_control_failures() {
+    for disconnected in [false, true] {
+        let test = Fixture::with_health(
+            serde_json::json!({
+                "restart":{"max_attempts":1,"initial_backoff_seconds":1,"max_backoff_seconds":1}
+            }),
+            Some(3),
+        )
+        .await;
+        let mut status = test.hub.subscribe(&test.identity).unwrap();
+        let mut admission = test.backend.runtime_admission.subscribe();
+        let mut records = test.backend.records.subscribe();
+        let runtime_id = records.borrow().as_ref().unwrap().runtime.id.clone();
+        let mut connection = Some(test.connect(test.status()).await);
+        test.backend
+            .cleanup_failures
+            .store(usize::MAX, Ordering::SeqCst);
+        for recover in [true, false] {
+            tokio::time::pause();
+            if disconnected {
+                disconnect(connection.take().unwrap(), &mut status).await;
+            }
+            test.backend.backend_unavailable.send_replace(true);
+            test.backend.execd_unavailable.send_replace(true);
+            wait_for_admission(&mut admission, true).await;
+            drop(admission.borrow_and_update());
+            tokio::time::timeout(Duration::from_secs(8), admission.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                records.borrow().as_ref().unwrap().state,
+                EnvironmentState::Running
+            );
+            if recover {
+                test.backend.backend_unavailable.send_replace(false);
+                test.backend.execd_unavailable.send_replace(false);
+                tokio::time::resume();
+                let mut restored = test.connect(test.status()).await;
+                answer_status(&mut restored, test.status()).await;
+                wait_for_admission(&mut admission, false).await;
+                connection = Some(restored);
+            }
+        }
+        tokio::time::timeout(
+            Duration::from_secs(38),
+            records.wait_for(|record| {
+                record
+                    .as_ref()
+                    .is_some_and(|record| record.state == EnvironmentState::Failed)
+            }),
+        )
+        .await
+        .expect("configured control failure must enter cleanup")
+        .unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let current = records.borrow();
+        let current = current.as_ref().unwrap();
+        assert_eq!(current.runtime.id, runtime_id);
+        assert!(current.resources_held);
+        assert_eq!(current.restart_attempts, 0);
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn availability_check_cannot_delay_the_configured_disconnect_check() {
+    for stalled in [false, true] {
+        let test = Fixture::with_health(serde_json::json!({}), Some(1)).await;
+        let connection = test.connect(test.status()).await;
+        let mut status = test.hub.subscribe(&test.identity).unwrap();
+        let mut records = test.backend.records.subscribe();
+        tokio::time::pause();
+        test.backend.wait_unavailable.send_replace(true);
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            test.backend.wait_disconnected.notified(),
+        )
+        .await
+        .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        disconnect(connection, &mut status).await;
+        test.backend.execd_unavailable.send_replace(true);
+        test.backend
+            .stall_data_plane
+            .store(stalled, Ordering::SeqCst);
+        tokio::time::timeout(
+            Duration::from_millis(5500),
+            records.wait_for(|record| {
+                record
+                    .as_ref()
+                    .is_some_and(|record| record.state == EnvironmentState::Failed)
+            }),
+        )
+        .await
+        .expect("HTTP must not extend the configured disconnect deadline")
+        .unwrap();
+        assert!(!records.borrow().as_ref().unwrap().resources_held);
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn slow_backend_preserves_the_http_probe_budget() {
+    for stalled in [false, true] {
+        let test = Fixture::with_health(
+            serde_json::json!({
+                "restart":{"max_attempts":1,"initial_backoff_seconds":1,"max_backoff_seconds":1}
+            }),
+            Some(1),
+        )
+        .await;
+        let connection = test.connect(test.status()).await;
+        let mut status = test.hub.subscribe(&test.identity).unwrap();
+        let mut records = test.backend.records.subscribe();
+        let runtime_id = records.borrow().as_ref().unwrap().runtime.id.clone();
+        test.backend.observe_delay.store(6000, Ordering::SeqCst);
+        test.backend.data_plane_delay.store(10, Ordering::SeqCst);
+        test.backend
+            .stall_data_plane
+            .store(stalled, Ordering::SeqCst);
+        test.backend
+            .cleanup_failures
+            .store(usize::MAX, Ordering::SeqCst);
+        tokio::time::pause();
+        test.backend.backend_unavailable.send_replace(true);
+        disconnect(connection, &mut status).await;
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            test.backend.data_plane_checked.notified(),
+        )
+        .await
+        .unwrap();
+        let probe_started = tokio::time::Instant::now();
+        let deadline = if stalled {
+            probe_started + Duration::from_millis(5500)
+        } else {
+            started + Duration::from_secs(20)
+        };
+        let failed = tokio::time::timeout_at(
+            deadline,
+            records.wait_for(|record| {
+                record
+                    .as_ref()
+                    .is_some_and(|record| record.state == EnvironmentState::Failed)
+            }),
+        )
+        .await
+        .is_ok();
+        assert_eq!(failed, stalled);
+        assert_eq!(
+            test.backend.data_plane_completed.load(Ordering::SeqCst),
+            !stalled
+        );
+        if stalled {
+            assert!(probe_started.elapsed() >= Duration::from_secs(5));
+            tokio::time::advance(Duration::from_secs(3)).await;
+        }
+        let current = records.borrow();
+        let current = current.as_ref().unwrap();
+        assert_eq!(current.runtime.id, runtime_id);
+        assert!(current.resources_held);
+        assert_eq!(current.restart_attempts, 0);
+        if !stalled {
+            assert_eq!(current.state, EnvironmentState::Running);
+            assert!(!*test.backend.runtime_admission.borrow());
+            assert_eq!(test.backend.retirements.load(Ordering::SeqCst), 0);
+        }
+        tokio::time::resume();
+    }
+}
+
 #[tokio::test]
 async fn explicit_control_failure_commits_without_a_monitor_tick() {
     let test = Fixture::new().await;

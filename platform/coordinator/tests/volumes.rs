@@ -475,6 +475,7 @@ async fn failed_result_without_cleanup_proof_keeps_occupancy_and_stale_release_c
         spec,
         assignment: assigned,
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: runtime_id.clone(),
             ip: None,
         },
@@ -564,6 +565,7 @@ async fn shared_initialization_is_coordinated_and_failed_attributes_are_not_read
         let record = adx_core::EnvironmentRecord {
             observation: None,
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: format!("{id}-{}", assignment.generation),
                 ip: None,
             },
@@ -621,6 +623,7 @@ fn starting(
     adx_core::EnvironmentRecord {
         observation: None,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: format!("{}-{}", spec.id, assignment.generation),
             ip: None,
         },
@@ -1767,6 +1770,7 @@ async fn volume_claim_batch_and_delete_preserve_request_identity_and_creation_su
             spec: stored.spec,
             assignment: stored.assignment,
             runtime: Runtime {
+                control_token_hash: Some([1; 32]),
                 id: runtime_id.clone(),
                 ip: None,
             },
@@ -2081,6 +2085,7 @@ async fn initial_publications(independent: bool) {
             .clone();
         let mut record = EnvironmentRecord {
             runtime: Runtime {
+                control_token_hash: Some([1; 32]),
                 id: format!("{}-{}", stored.spec.id, stored.assignment.generation),
                 ip: None,
             },

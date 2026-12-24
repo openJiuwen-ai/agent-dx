@@ -151,6 +151,25 @@ pub struct RuntimeRootfsIdentity {
     pub sha256: String,
 }
 
+/// Inputs scoped to one Start/Restore. Forward the entire launch through adapters.
+/// Replaying the same execution must reuse the original token. Drivers may return
+/// a cached address without updating the credentials of the running Execd.
+/// Only callers without a control endpoint may omit the token. Never persist it in the spec.
+#[derive(Clone, Copy)]
+pub struct RuntimeLaunch<'a> {
+    pub spec: &'a EnvironmentSpec,
+    pub control_token: Option<&'a str>,
+}
+
+impl<'a> From<&'a EnvironmentSpec> for RuntimeLaunch<'a> {
+    fn from(spec: &'a EnvironmentSpec) -> Self {
+        Self {
+            spec,
+            control_token: None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
     fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
@@ -182,7 +201,7 @@ pub trait RuntimeDriver: Send + Sync {
     /// Cold restart of an existing execution bound to a verified historical tree.
     async fn restart_with_execd(
         &self,
-        _spec: &EnvironmentSpec,
+        _launch: RuntimeLaunch<'_>,
         _record: &adx_core::EnvironmentRecord,
         _tree: &crate::execd_history::VerifiedTree,
         _deadline: tokio::time::Instant,
@@ -193,19 +212,22 @@ pub trait RuntimeDriver: Send + Sync {
     /// Prepare and start within the create deadline rather than the node RPC cap.
     async fn start_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         deadline: tokio::time::Instant,
     ) -> Result<std::net::IpAddr> {
-        tokio::time::timeout_at(deadline, self.start(spec, runtime_id, generation, devices))
-            .await
-            .map_err(|_| Error::Unavailable("runtime start deadline exceeded".into()))?
+        tokio::time::timeout_at(
+            deadline,
+            self.start(launch, runtime_id, generation, devices),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("runtime start deadline exceeded".into()))?
     }
     async fn restore_from_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
@@ -215,7 +237,7 @@ pub trait RuntimeDriver: Send + Sync {
         tokio::time::timeout_at(
             deadline,
             self.restore_from(
-                spec,
+                launch,
                 runtime_id,
                 generation,
                 devices,
@@ -267,7 +289,7 @@ pub trait RuntimeDriver: Send + Sync {
     }
     async fn restore(
         &self,
-        _spec: &EnvironmentSpec,
+        _launch: RuntimeLaunch<'_>,
         _runtime_id: &str,
         _generation: u64,
         _devices: &[DeviceAllocation],
@@ -277,7 +299,7 @@ pub trait RuntimeDriver: Send + Sync {
     }
     async fn restore_from(
         &self,
-        spec: &EnvironmentSpec,
+        launch: RuntimeLaunch<'_>,
         runtime_id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
@@ -289,7 +311,7 @@ pub trait RuntimeDriver: Send + Sync {
                 "runtime does not support snapshot cloning".into(),
             ));
         }
-        self.restore(spec, runtime_id, generation, devices, path)
+        self.restore(launch, runtime_id, generation, devices, path)
             .await
     }
     /// Read-only inventory of managed runtimes. Failure is never an empty list.
@@ -322,7 +344,7 @@ pub trait RuntimeDriver: Send + Sync {
     /// removed by targeted cleanup retries, never adopted as a successful create.
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: RuntimeLaunch<'_>,
         runtime_id: &str,
         ownership_generation: u64,
         devices: &[DeviceAllocation],
@@ -399,12 +421,32 @@ pub trait Readiness: Send + Sync {
             Ok(())
         }
     }
+    /// Actively verify the same execution's Execd endpoint from this node.
+    async fn check_data_plane(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.wait_ready(record).await
+    }
     /// Runtime execution and the platform runtime service must both be ready.
     async fn wait_ready(&self, record: &EnvironmentRecord) -> Result<()>;
 }
 
 #[async_trait]
 pub trait Routes: Send + Sync {
+    /// Control new CONNECT admission for an unavailable execution.
+    async fn set_runtime_unavailable(
+        &self,
+        _record: &EnvironmentRecord,
+        _closed: bool,
+    ) -> Result<()> {
+        Err(Error::Unavailable(
+            "runtime admission is unsupported".into(),
+        ))
+    }
+    /// Whether runtime admission is closed for this execution. A closed gate
+    /// remains observable while its binding is suspended.
+    async fn runtime_admission(&self, _record: &EnvironmentRecord) -> Option<bool> {
+        None
+    }
+
     /// Close new business streams and wait for already accepted streams to end.
     /// A caller-supplied deadline bounds the wait; failure may leave admission
     /// closed, so callers retaining a Running execution must reopen it.
@@ -753,11 +795,13 @@ impl Services {
         }
     }
 
-    async fn drop_egress(&self, environment_id: &str) {
-        if let Some(control) = &self.egress {
-            self.forget_egress(environment_id, None).await;
-            control.drop_environment(environment_id).await;
-        }
+    async fn drop_egress(&self, environment_id: &str) -> Result<()> {
+        let control = self
+            .egress
+            .as_ref()
+            .ok_or_else(|| Error::Unavailable("egress control is not configured".into()))?;
+        self.forget_egress(environment_id, None).await;
+        control.drop_environment(environment_id).await
     }
 
     async fn drop_egress_binding(&self, environment_id: &str) {

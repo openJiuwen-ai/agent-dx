@@ -21,8 +21,9 @@ use crate::node::rpc::peer::{
 use crate::node::vfs::ownerfs::remote::RemoteFiles;
 use crate::node::vfs::ownerfs::root::{RootId, RootRight};
 use afs_protocol::node_data::{
-    OwnerFileAttr, OwnerFileKind, OwnerOpenReply, OwnerOpenRequest, OwnerReadReply,
-    OwnerReadRequest, OwnerWriteReply, OwnerWriteRequest, owner_files_server::OwnerFilesServer,
+    OwnerCreateReply, OwnerCreateRequest, OwnerFileAttr, OwnerFileKind, OwnerOpenReply,
+    OwnerOpenRequest, OwnerReadReply, OwnerReadRequest, OwnerWriteReply, OwnerWriteRequest,
+    owner_files_server::OwnerFilesServer,
 };
 use afs_transport::hixl::{
     EngineInfo, HixlError, HixlErrorKind, HixlPhase, HixlReadOutcome, HixlReadTiming,
@@ -273,6 +274,7 @@ struct FileHandler {
     grpc_reads: AtomicUsize,
     grpc_writes: AtomicUsize,
     opens: AtomicUsize,
+    open_flags: std::sync::atomic::AtomicU32,
     disable_prefetch: AtomicBool,
     provide_open_prefetch: AtomicBool,
 }
@@ -287,6 +289,35 @@ impl OwnerFilesHandler for FileHandler {
             afs_error::CLIENT_DEADLINE_EXCEEDED,
             "copy still running on Home",
         ))
+    }
+
+    fn create(
+        &self,
+        peer: &str,
+        request: OwnerCreateRequest,
+    ) -> afs_error::Result<OwnerCreateReply> {
+        assert_eq!(request.path, b".git/index.lock");
+        let exclusive = (libc::O_CREAT | libc::O_EXCL) as u32;
+        assert_eq!(request.flags & exclusive, exclusive);
+        assert_eq!(request.expected_parent.unwrap().opaque, b"parent");
+        assert_eq!(request.access, Some(root_access(&grant())));
+        assert_eq!(request.mode, 0o600);
+        assert!(request.caller.is_some());
+        // Reuse the fixture's handle allocator and file attributes.
+        let opened = self.open(
+            peer,
+            OwnerOpenRequest {
+                path: request.path,
+                flags: request.flags,
+                disable_prefetch: true,
+                ..Default::default()
+            },
+        )?;
+        Ok(OwnerCreateReply {
+            handle: opened.handle,
+            attr: opened.attr,
+            owner_session_id: opened.owner_session_id,
+        })
     }
 
     fn open(&self, peer: &str, request: OwnerOpenRequest) -> afs_error::Result<OwnerOpenReply> {
@@ -309,6 +340,7 @@ impl OwnerFilesHandler for FileHandler {
         };
         let identity = afs_protocol::node_data::FileIdentity { opaque: identity };
         // Every OPEN is a distinct Home handle, like the real executor.
+        self.open_flags.store(request.flags, Ordering::SeqCst);
         self.disable_prefetch
             .store(request.disable_prefetch, Ordering::SeqCst);
         let open = self.opens.fetch_add(1, Ordering::SeqCst);
@@ -693,6 +725,7 @@ async fn fixture_with_runtime(
         grpc_reads: AtomicUsize::new(0),
         grpc_writes: AtomicUsize::new(0),
         opens: AtomicUsize::new(0),
+        open_flags: Default::default(),
         disable_prefetch: AtomicBool::new(false),
         provide_open_prefetch: AtomicBool::new(false),
     });
@@ -1751,21 +1784,87 @@ async fn explicit_hixl_disables_inline_payload_for_writers_and_truncation() {
                     assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
                 }
             }
-            let error = client
-                .open(
-                    &grant(),
-                    OsStr::new("file"),
-                    libc::O_RDONLY | libc::O_DIRECT,
-                    None,
-                )
-                .unwrap_err();
-            assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNSUPPORTED);
         })
         .await;
     assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 3);
     assert!(fixture.handler.disable_prefetch.load(Ordering::SeqCst));
     assert_eq!(fixture.grpc_reads(), 0);
     assert!(fixture.source.data.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_hixl_direct_reads_bypass_inline_and_snapshot_data() {
+    let fixture = fixture_with(
+        batch_policy(DataMode::Hixl),
+        true,
+        MemorySource::new(vec![3; 4096], SLOT),
+    )
+    .await;
+    fixture
+        .handler
+        .provide_open_prefetch
+        .store(true, Ordering::SeqCst);
+    let source = fixture.source.clone();
+    fixture
+        .with_open(libc::O_RDONLY | libc::O_DIRECT, move |client, file| {
+            assert_eq!(read(&client, &file, 1, 3).unwrap(), [3; 3]);
+            source.data.lock().unwrap()[1] = 7;
+            let bytes = client.read_reply(&grant(), &file, 1, 3).unwrap();
+            assert_eq!(bytes.as_ref(), &[7, 3, 3]);
+            client.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert!(fixture.handler.disable_prefetch.load(Ordering::SeqCst));
+    assert_eq!(
+        fixture.handler.open_flags.load(Ordering::SeqCst),
+        (libc::O_RDONLY | libc::O_DIRECT) as u32
+    );
+    assert_eq!(fixture.native_read_batches(), 2);
+    assert_eq!(fixture.grpc_reads(), 0);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_hixl_direct_open_preserves_truncate_and_sync() {
+    let fixture = fixture(policy(DataMode::Hixl), true).await;
+    let flags = libc::O_RDWR | libc::O_TRUNC | libc::O_SYNC;
+    fixture
+        .with_open(flags | libc::O_DIRECT, move |client, file| {
+            assert_eq!(client.write(&grant(), &file, 0, b"new").unwrap(), 3);
+            assert_eq!(read(&client, &file, 0, 8).unwrap(), b"new");
+            client.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert_eq!(
+        fixture.handler.open_flags.load(Ordering::SeqCst),
+        (flags | libc::O_DIRECT) as u32
+    );
+    assert_eq!(fixture.native_writes(), 1);
+    assert_eq!(fixture.native_read_batches(), 1);
+    assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.grpc_reads(), 0);
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_direct_open_preserves_home_flags_and_ordinary_transport() {
+    let fixture = fixture(policy(DataMode::Auto), true).await;
+    let flags = libc::O_RDWR | libc::O_DIRECT;
+    fixture
+        .with_open(flags, move |client, file| {
+            assert_eq!(client.write(&grant(), &file, 0, b"abc").unwrap(), 3);
+            assert_eq!(read(&client, &file, 0, 3).unwrap(), b"abc");
+            client.release(&grant(), file).unwrap();
+        })
+        .await;
+    assert_eq!(
+        fixture.handler.open_flags.load(Ordering::SeqCst),
+        flags as u32
+    );
+    assert_eq!(fixture.native_writes(), 0);
+    assert_eq!(fixture.native_read_batches(), 0);
+    assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.grpc_reads(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

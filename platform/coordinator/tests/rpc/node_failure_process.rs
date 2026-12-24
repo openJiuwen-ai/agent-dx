@@ -180,6 +180,7 @@ async fn coordinator_sigkill_after_128_resumes_remaining_172_without_double_rele
             state: EnvironmentState::Running,
             revision: 2,
             runtime: Runtime {
+                control_token_hash: Some([1; 32]),
                 id: format!("{name}-{}", index + 1),
                 ip: Some("127.0.0.1".parse().unwrap()),
             },

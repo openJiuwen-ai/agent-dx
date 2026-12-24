@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let result: adx_core::Result<Value> = match input["action"].as_str().unwrap_or("") {
             "start" => {
                 let spec: adx_core::EnvironmentSpec = serde_json::from_value(input["spec"].clone())?;
-                driver.start_with_deadline(&spec,id,1,&[],Instant::now()+Duration::from_millis(input["deadline_ms"].as_u64().unwrap_or(90000))).await.map(|ip|json!({"ip":ip}))
+                driver.start_with_deadline((&spec).into(),id,1,&[],Instant::now()+Duration::from_millis(input["deadline_ms"].as_u64().unwrap_or(90000))).await.map(|ip|json!({"ip":ip}))
             }
             "remove" => driver.remove(id).await.map(|_|json!({"deleted":true})),
             "reconcile" => {

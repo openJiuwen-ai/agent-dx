@@ -295,6 +295,7 @@ mod tests {
                     environment_id: "env".into(),
                     ownership_generation: 1,
                     binding_revision: 1,
+                    runtime_unavailable: false,
                     binding: Some(pb::update_binding_request::Binding::Active(
                         pb::RuntimeTarget {
                             runtime_id: "runtime".into(),

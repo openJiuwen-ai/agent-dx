@@ -28,7 +28,13 @@ if [[ ${ADX_OBS_UPLOAD_CHANNEL:-daily} == nightly ]]; then
   }
 fi
 
-if [[ ${ADX_PYTHON_IMAGE_SYNC_ONLY:-0} == 1 || ${ADX_COLLECTOR_SYNC_ONLY:-0} == 1 || ${ADX_K8S_NODE_PREPARE_ONLY:-0} == 1 || ${ADX_BUILD_IMAGE_SYNC_ONLY:-0} == 1 ]]; then
+if [[ ${BUILDKITE_PIPELINE_SLUG:-} == agent-dx-runtime ]]; then
+  case "${ADX_RUNTIME_COMPONENT:-both}" in
+    sandboxd|gvisor|both) ;;
+    *) echo 'ADX_RUNTIME_COMPONENT must be sandboxd, gvisor or both' >&2; exit 2 ;;
+  esac
+  file=.buildkite/pipeline-runtime.yml
+elif [[ ${ADX_PYTHON_IMAGE_SYNC_ONLY:-0} == 1 || ${ADX_COLLECTOR_SYNC_ONLY:-0} == 1 || ${ADX_K8S_NODE_PREPARE_ONLY:-0} == 1 || ${ADX_BUILD_IMAGE_SYNC_ONLY:-0} == 1 ]]; then
   file=.buildkite/pipeline-maintenance.yml
 else
   case "${BUILDKITE_PIPELINE_SLUG:-agent-dx}" in

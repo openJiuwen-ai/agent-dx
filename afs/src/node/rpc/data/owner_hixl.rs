@@ -65,17 +65,20 @@ const MAX_OWNER_HIXL_BATCH_SNAPSHOT_BYTES: usize = 1024 * 1024;
 /// The Home file boundary used by prepare and commit. Production delegates to the
 /// OwnerFs peer executor so each transfer uses the regular file-operation authority.
 pub(crate) trait OwnerWindowSource: Send + Sync {
+    fn supports_direct_io(&self) -> bool;
+
     fn authorize_transport(
         &self,
         peer: &str,
         access: &PresentedRootAccess,
     ) -> afs_error::Result<()>;
+    /// Returns the authorized handle's required memory alignment (1 for buffered I/O).
     fn authorize_write(
         &self,
         peer: &str,
         access: &PresentedRootAccess,
         file: &RemoteFile,
-    ) -> afs_error::Result<()>;
+    ) -> afs_error::Result<usize>;
     fn write(
         &self,
         peer: &str,
@@ -94,7 +97,7 @@ pub(crate) trait OwnerWindowSource: Send + Sync {
         offset: u64,
         out: &mut [u8],
     ) -> afs_error::Result<usize>;
-    /// A local multi-slot prepare can authorize and duplicate the handle once.
+    /// A local prepare can authorize and duplicate the handle once.
     /// Returning `None` leaves both authorization and reads on the ordinary path.
     fn read_window(
         &self,
@@ -162,6 +165,10 @@ pub(crate) trait OwnerBatchSource: Send {
 }
 
 impl OwnerWindowSource for OwnerFsPeerExecutor {
+    fn supports_direct_io(&self) -> bool {
+        true
+    }
+
     fn authorize_transport(
         &self,
         peer: &str,
@@ -175,8 +182,8 @@ impl OwnerWindowSource for OwnerFsPeerExecutor {
         peer: &str,
         access: &PresentedRootAccess,
         file: &RemoteFile,
-    ) -> afs_error::Result<()> {
-        self.authorize_data_write(peer, access, file)
+    ) -> afs_error::Result<usize> {
+        self.authorize_data_write_alignment(peer, access, file)
     }
 
     fn write(
@@ -812,6 +819,7 @@ impl OwnerHixlService {
             lanes,
             slot_checksum_algorithm: checksum.wire() as i32,
             buffered_write_supported: true,
+            direct_io_supported: self.source.supports_direct_io(),
         })
     }
 
@@ -991,7 +999,7 @@ impl OwnerHixlService {
         rollback_failed: &Cell<bool>,
     ) -> Result<OwnerPrepareReadHixlReply, Status> {
         // A rejected caller never pins slots another read could use.
-        let window = self.authorize_read(peer, access, file, length > window_bytes)?;
+        let window = self.authorize_read(peer, access, file, true)?;
         let capacities = (0..length.div_ceil(window_bytes))
             .map(|index| (length - index * window_bytes).min(window_bytes));
         let mut pending = self.reserve_exports(lane_id, capacities, rollback_failed)?;
@@ -1093,10 +1101,10 @@ impl OwnerHixlService {
         peer: &str,
         access: &PresentedRootAccess,
         file: &RemoteFile,
-        multi_slot: bool,
+        pin_window: bool,
     ) -> Result<Option<HixlReadWindow>, Status> {
         let started = Instant::now();
-        let result = if multi_slot {
+        let result = if pin_window {
             self.source.read_window(peer, access, file)
         } else {
             Ok(None)
@@ -1461,6 +1469,11 @@ impl OwnerHixlService {
                     return Err(Status::internal("OwnerFs source read exceeded its buffer"));
                 }
                 filled += read;
+                // A short direct read can end on an unaligned file tail. Do
+                // not turn it into EINVAL by retrying the remaining suffix.
+                if window.as_ref().is_some_and(HixlReadWindow::is_direct) {
+                    break;
+                }
             }
             Ok((filled, checksum.digest(&out[..filled])))
         };

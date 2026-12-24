@@ -1,6 +1,37 @@
 //! Published identities may be replayed while their original response is in flight.
 use super::*;
 
+impl State {
+    /// A retry via another API Server can resolve a different soft preference
+    /// for the same Local mount. Keep the admitted choice and compare every
+    /// other field, including the tenant, mounts and hard placement rules.
+    pub(super) fn restore_pending_preference(&self, spec: &mut EnvironmentSpec, request_id: &str) {
+        use adx_core::execution::{MountSource, StorageSource};
+        let Some(stored) = self.lifecycle.environments.get(&spec.id) else {
+            return;
+        };
+        if stored.result.is_none()
+            && !stored.invalidated
+            && stored.recovery.is_none()
+            && !request_id.is_empty()
+            && stored.spec.tenant_id == spec.tenant_id
+            && stored
+                .creation
+                .as_ref()
+                .is_some_and(|c| c.request_id == request_id)
+            && spec
+                .execution
+                .mounts
+                .iter()
+                .any(|mount| matches!(mount.source, MountSource::Inline(StorageSource::Local(_))))
+        {
+            spec.scheduling
+                .preferred_node
+                .clone_from(&stored.spec.scheduling.preferred_node);
+        }
+    }
+}
+
 impl CoordinatorRpc {
     /// Only durable results may bypass a contended identity guard. A miss is
     /// discarded: after acquiring the guard the caller inspects again.
@@ -86,7 +117,7 @@ mod tests {
             "spec":{"id":"published","tenant_id":"tenant","image":"image","runtime_class":"runsc",
                 "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}},
             "assignment":{"environment_id":"published","node_id":"node","shard_id":0,"generation":1,"devices":[]},
-            "state":"Running","revision":1,"runtime":{"id":"published-1","ip":"10.0.0.1"},
+            "state":"Running","revision":1,"runtime":{"id":"published-1","ip":"10.0.0.1","control_token_hash":vec![1u8;32]},
             "resources_held":true,"restart_attempts":0,"restart_pending":false
         }))
         .unwrap();

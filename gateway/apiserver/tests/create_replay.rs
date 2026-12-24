@@ -28,6 +28,82 @@ use tonic::{Request, Response, Status};
 include!("support/create_fixture.rs");
 
 #[tokio::test]
+async fn workspace_lookup_consumes_the_http_create_budget() {
+    use adx_transport::deadline::Deadline;
+    let fixture = Fixture::new().await;
+    let afs = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = fixture.clients.config.clone();
+    config.allowed_host_paths = vec!["*".into()];
+    config.workspace_affinity = Some(
+        serde_json::from_value(json!({
+            "root":"/public", "endpoints":[format!("http://{}", afs.local_addr().unwrap())],
+            "timeout_seconds":90, "on_error":"fail_open"
+        }))
+        .unwrap(),
+    );
+    let api = Api::new(Clients::new(config).unwrap()).unwrap();
+    for (path, accept, expire) in [
+        ("/public/alice", "application/json", false),
+        ("/data/alice", "text/event-stream", false),
+        ("/etc/ssl", "application/json", true),
+        ("/public/bob", "text/event-stream", true),
+    ] {
+        let body = json!({
+            "image":"tools:1", "createTimeoutSeconds":61, "scheduleTimeoutSeconds":1,
+            "mounts":[{"type":"bind","host_path":path,"target":"/work"}]
+        })
+        .to_string();
+        let headers = [
+            ("Authorization", format!("Bearer {}", "k".repeat(32))),
+            ("Content-Type", "application/json".into()),
+            ("Accept", accept.to_owned()),
+        ];
+        let create = http::request(
+            api.clone(),
+            "POST",
+            "/api/environment/v1/environments",
+            &headers,
+            &body,
+        );
+        tokio::pin!(create);
+        let mut socket = tokio::select! {
+            socket = afs.accept() => socket.unwrap().0,
+            response = &mut create => panic!("lookup skipped: {response:?}"),
+        };
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        let latest = Deadline::after(Duration::from_secs(61))
+            .unwrap()
+            .unix_millis();
+        if expire {
+            // Keep AFS blocked past the create budget, before its own 90s timeout.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(62)).await;
+            tokio::time::resume();
+        } else {
+            socket
+                .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        let response = tokio::time::timeout(Duration::from_secs(3), create)
+            .await
+            .unwrap();
+        let deadlines = &mut *fixture.state.deadlines.lock().unwrap();
+        if expire {
+            assert_eq!(response.status(), 504);
+            assert!(deadlines.is_empty(), "expired create reached Coordinator");
+        } else {
+            assert_eq!(response.status(), 200, "{:?}", response.body());
+            assert!(
+                deadlines.pop().unwrap() <= latest,
+                "lookup extended create deadline"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn inline_access_rejects_duplicate_exact_header_keys_at_http_boundary() {
     let fixture = Fixture::new().await;
     let headers = [
@@ -497,6 +573,144 @@ async fn cancelled_schedule_is_cached_without_resubmission_or_runtime_start() {
         .unwrap_err();
     assert!(adx_protocol::scheduling_failure(&old).is_some());
     assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), calls);
+}
+
+async fn prime_rootfs_failure(fixture: &Fixture) {
+    fixture
+        .state
+        .response_error
+        .store(tonic::Code::FailedPrecondition as usize, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(true, Ordering::SeqCst);
+    fixture
+        .state
+        .response_cacheable
+        .store(true, Ordering::SeqCst);
+    fixture.state.response_generation.store(1, Ordering::SeqCst);
+    fixture.state.pending_response.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .create("bad", "root-failure")
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    let mut failed = fixture.state.owners.lock().unwrap()["bad"].clone();
+    {
+        let record = failed.record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Failed as i32;
+        record.revision = 2;
+        record.resources_held = false;
+    }
+    fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .insert("bad".into(), failed.clone());
+    fixture.clients.put_owner(failed).await.unwrap();
+    fixture
+        .state
+        .pending_response
+        .store(false, Ordering::SeqCst);
+    fixture.state.response_error.store(0, Ordering::SeqCst);
+    fixture
+        .state
+        .response_terminal
+        .store(false, Ordering::SeqCst);
+    fixture
+        .state
+        .response_cacheable
+        .store(false, Ordering::SeqCst);
+    fixture.state.response_generation.store(0, Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn success_receipt_wins_over_other_environment_failure() {
+    let fixture = Fixture::new().await;
+    let peer = EnvironmentService::new(fixture.clients.clone());
+    let created = peer
+        .create(spec("good"), json!({"name":"good"}), "original", &caller())
+        .await
+        .unwrap();
+    assert_eq!(created["environmentId"], "good");
+    prime_rootfs_failure(&fixture).await;
+
+    let replay = fixture
+        .create("bad", "original")
+        .await
+        .expect("coordinator success receipt must win over another environment failure");
+    assert_eq!(replay["environmentId"], "good");
+}
+
+#[tokio::test]
+async fn unknown_retry_refreshes_authoritative_replacement() {
+    let fixture = Fixture::new().await;
+    fixture
+        .state
+        .response_error
+        .store(tonic::Code::Unavailable as usize, Ordering::SeqCst);
+    fixture.state.pending_response.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fixture.create("bad", "unknown").await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+    fixture.state.owners.lock().unwrap().remove("bad");
+    prime_rootfs_failure(&fixture).await;
+    {
+        let mut owners = fixture.state.owners.lock().unwrap();
+        let record = owners.get_mut("bad").unwrap().record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Running as i32;
+        record.resources_held = true;
+        record.assignment.as_mut().unwrap().generation = 2;
+        record.revision = 3;
+        record.creation_request_id = "replacement".into();
+    }
+    let before = fixture.state.lookups.load(Ordering::SeqCst);
+    let replay = fixture
+        .create("bad", "unknown")
+        .await
+        .expect("unknown retry must refresh the authoritative replacement");
+    assert_eq!(replay["environmentId"], "bad");
+    assert_eq!(replay["requestId"], "replacement");
+    assert!(
+        fixture.state.lookups.load(Ordering::SeqCst) > before,
+        "unknown retry must perform an authoritative lookup"
+    );
+}
+
+#[tokio::test]
+async fn terminal_failure_replay_rechecks_replacement_environment() {
+    let fixture = Fixture::new().await;
+    prime_rootfs_failure(&fixture).await;
+    assert_eq!(
+        fixture.create("bad", "retry").await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    let mut running = fixture.state.owners.lock().unwrap()["bad"].clone();
+    {
+        let record = running.record.as_mut().unwrap();
+        record.state = pb::EnvironmentState::Running as i32;
+        record.resources_held = true;
+        record.assignment.as_mut().unwrap().generation = 2;
+        record.revision = 3;
+        record.creation_request_id = "replacement".into();
+    }
+    fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .insert("bad".into(), running.clone());
+    fixture.clients.put_owner(running).await.unwrap();
+    let replay = fixture
+        .create("bad", "retry")
+        .await
+        .expect("terminal replay must observe the replacement environment");
+    assert_eq!(replay["requestId"], "replacement");
 }
 
 #[tokio::test]
@@ -2649,6 +2863,7 @@ async fn instance_details_preserve_visibility_configuration_and_read_only_lookup
                 ..Default::default()
             }),
             runtime: Some(pb::Runtime {
+                control_token_hash: vec![1; 32],
                 id: "other-api+agent-7".into(),
                 ip: "100.64.1.2".into(),
             }),

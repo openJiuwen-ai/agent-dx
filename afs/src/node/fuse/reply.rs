@@ -395,7 +395,7 @@ impl FuseOp {
 }
 
 /// Grades a failed FUSE request by `op × errno`. `errno` must be
-/// `crate::error::errno(error)`; `error` disambiguates errnos shared by
+/// the result of [`reply_errno`]; `error` disambiguates errnos shared by
 /// unrelated kinds (EACCES from an authentication fault is not a POSIX
 /// permission answer).
 pub(super) fn fuse_failure_grade(op: FuseOp, errno: i32, error: &Error) -> FailureGrade {
@@ -443,9 +443,6 @@ pub(super) fn fuse_failure_grade(op: FuseOp, errno: i32, error: &Error) -> Failu
     }
 }
 
-/// Maps a backend error to the kernel errno for `op` and records it at the
-/// grade chosen by [`fuse_failure_grade`]. The errno is exactly
-/// `crate::error::errno(&error)`.
 impl FuseOp {
     /// The kernel latches ENOSYS from these callbacks for the whole mount
     /// (`no_rename2` for RENAME2), although the operation itself is supported
@@ -458,12 +455,19 @@ impl FuseOp {
     }
 }
 
-/// The errno a callback replies with: the edge mapping, except that ENOSYS
-/// for a supported operation becomes EINVAL (see
-/// [`FuseOp::enosys_latches_supported_operation`]).
+/// Keep request-specific rejections distinct from an unsupported FUSE operation.
 pub(super) fn reply_errno(op: FuseOp, error: &Error) -> i32 {
     let errno = crate::error::errno(error);
-    if errno == libc::ENOSYS && op.enosys_latches_supported_operation() {
+    if errno != libc::ENOSYS {
+        return errno;
+    }
+    // Linux retries CREATE on ENOSYS as MKNOD + OPEN, losing O_DIRECT and
+    // leaving an empty file. Only the requested transfer is unsupported.
+    if matches!(op, FuseOp::Create | FuseOp::Open)
+        && error.code() == afs_error::NODE_TRANSFER_UNSUPPORTED
+    {
+        libc::EOPNOTSUPP
+    } else if op.enosys_latches_supported_operation() {
         libc::EINVAL
     } else {
         errno

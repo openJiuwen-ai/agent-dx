@@ -44,6 +44,8 @@ object_store = { version = "0.14", default-features = false, features = ["aws-ba
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 futures-util = "0.3"
 sha2 = "0.10"
+getrandom = "0.4"
+hex = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -55,8 +57,9 @@ tonic-build = "0.12"
 
 [dev-dependencies]
 adx-egress = { path = "../../gateway/egress" }
+data-plane-gateway = { path = "../../gateway", features = ["mock-e2e"] }
 opentelemetry = { version = "0.31", features = ["trace"] }
 opentelemetry_sdk = { version = "0.31", features = ["trace", "testing"] }
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", features = ["json"] }

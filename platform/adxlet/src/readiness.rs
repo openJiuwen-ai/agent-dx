@@ -120,6 +120,11 @@ impl Readiness for ExecdReadiness {
             Err(error) => Err(error),
         }
     }
+    async fn check_data_plane(&self, record: &EnvironmentRecord) -> Result<()> {
+        let status = self.client.fresh_http_status(record).await?;
+        self.validate_status(record, &status)
+    }
+
     async fn wait_ready(&self, record: &EnvironmentRecord) -> Result<()> {
         // Execd enforces the probe deadline from `init_timeout_seconds`. Wait a
         // little longer here so the terminal probe failure notification wins the

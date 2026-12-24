@@ -736,6 +736,7 @@ mod tests {
         let stored = session.reserve(spec, assignment).await.unwrap();
         let mut record = stored.effective_record();
         record.state = EnvironmentState::Running;
+        record.runtime.control_token_hash = Some([1; 32]);
         record.runtime.ip = Some("10.0.0.2".parse().unwrap());
         record.resources_held = true;
         record.revision = 2;

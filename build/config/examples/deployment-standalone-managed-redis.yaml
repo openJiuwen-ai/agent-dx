@@ -71,7 +71,6 @@ services:
       runtime_control:
         listen: 0.0.0.0:19003
         advertised_address: http://10.0.0.10:19003
-        key_file: /opt/adx/data/runtime-control-key
       execd_env: {}
       checkpoint_dir: /opt/adx/data/checkpoints
       max_concurrent_checkpoints: 100

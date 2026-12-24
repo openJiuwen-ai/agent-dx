@@ -2,6 +2,7 @@
 use crate::{
     clients::{authorize, Clients},
     contract,
+    errors::DenialDetail,
     metrics::Attempt,
     operations::{Kind, Operations},
     ownership::Cache,
@@ -257,6 +258,9 @@ impl EnvironmentService {
                         policy_revision = decision.revision,
                         "host_path denied by the Coordinator policy"
                     );
+                    if let Some(denial) = decision.denial {
+                        return Err(denial_status(denial));
+                    }
                     return Err(Status::permission_denied(
                         "host_path is denied by denied_host_paths",
                     ));
@@ -307,7 +311,7 @@ impl EnvironmentService {
     }
 
     /// Create admission with the Workspace owner as a soft node preference.
-    /// A missing Workspace mount leaves the request unchanged.
+    /// When no public path matches, try one best-effort batch of Local sources.
     pub async fn prepare_create_with_workspace_affinity(
         &self,
         input: Value,
@@ -325,13 +329,49 @@ impl EnvironmentService {
             .unwrap_or_default();
         let owner = match workspace_affinity::derive_owner(resolver.root(), mounts) {
             Ok(Some(owner)) => owner,
-            Ok(None) => return Ok(spec),
+            Ok(None) => {
+                let paths: Vec<_> = workspace_affinity::local_paths(mounts).collect();
+                if !paths.is_empty() {
+                    use workspace_affinity::ResolutionFailure;
+                    // A path outside the public root could be any ordinary bind mount.
+                    // This branch must never turn a previously valid create into a rejection.
+                    let result =
+                        resolver
+                            .resolve_paths(&paths, request_id)
+                            .await
+                            .and_then(|node| {
+                                workspace_affinity::prefer_node(
+                                    spec.scheduling.get_or_insert_with(Default::default),
+                                    &node,
+                                )
+                                .map_err(|_| ResolutionFailure::Conflict)
+                            });
+                    let outcome = match result {
+                        Ok(()) => "hit",
+                        Err(error) => {
+                            if !matches!(
+                                error,
+                                ResolutionFailure::Miss | ResolutionFailure::Unsupported
+                            ) {
+                                adx_observability::warn!(
+                                    request_id = request_id,
+                                    reason = error.label(),
+                                    "Workspace path resolution skipped"
+                                );
+                            }
+                            error.label()
+                        }
+                    };
+                    self.creation_metrics.workspace_resolution(outcome);
+                }
+                return Ok(spec);
+            }
             Err(error) => return self.fall_back_without_affinity(spec, resolver, None, error),
         };
         let node_id = match resolver.node_id(&owner).await {
             Ok(node_id) => node_id,
             Err(error) => {
-                return self.fall_back_without_affinity(spec, resolver, Some(&owner), error)
+                return self.fall_back_without_affinity(spec, resolver, Some(&owner), error);
             }
         };
         match workspace_affinity::prefer_node(
@@ -375,6 +415,18 @@ impl EnvironmentService {
         request_id: &str,
         caller: &pb::CallerContext,
     ) -> Result<Value, Status> {
+        self.create_with_deadline(spec, input, request_id, caller, None)
+            .await
+    }
+
+    pub(crate) async fn create_with_deadline(
+        &self,
+        spec: pb::EnvironmentSpec,
+        input: Value,
+        request_id: &str,
+        caller: &pb::CallerContext,
+        deadline: Option<Deadline>,
+    ) -> Result<Value, Status> {
         self.validate_host_mounts(&spec)
             .inspect_err(|error| self.creation_metrics.rejection(error))?;
         let trace = adx_observability::trace::Trace::child("environment.create");
@@ -393,6 +445,7 @@ impl EnvironmentService {
                 input,
                 request_id,
                 caller,
+                deadline,
                 &mut attempt,
             )))
             .await;
@@ -450,6 +503,7 @@ impl EnvironmentService {
         input: Value,
         request_id: &str,
         caller: &pb::CallerContext,
+        deadline: Option<Deadline>,
         attempt: &mut Attempt<'_>,
     ) -> Result<Value, Status> {
         if request_id.is_empty() || request_id.len() > 256 {
@@ -469,9 +523,12 @@ impl EnvironmentService {
                     spec,
                     result: None,
                     created_at: Instant::now(),
-                    deadline: Deadline::after(Duration::from_secs(contract::create_timeout(
-                        &input,
-                    )?))?,
+                    deadline: match deadline {
+                        Some(deadline) => deadline,
+                        None => {
+                            Deadline::after(Duration::from_secs(contract::create_timeout(&input)?))?
+                        }
+                    },
                     unknown_since: None,
                     assignment: None,
                 }));
@@ -927,6 +984,14 @@ pub(super) fn owner_covers_create(
             && cached.revision >= created.revision
             && cached.state == pb::EnvironmentState::Running as i32,
     )
+}
+
+pub(crate) fn denial_status(denial: DenialDetail) -> Status {
+    let message = denial.message.clone();
+    match serde_json::to_vec(&serde_json::json!({ "denial": denial })) {
+        Ok(details) => Status::with_details(Code::PermissionDenied, message, details.into()),
+        Err(_) => Status::internal("denial detail encoding failed"),
+    }
 }
 
 fn map_create_owner_error(error: Status) -> Status {

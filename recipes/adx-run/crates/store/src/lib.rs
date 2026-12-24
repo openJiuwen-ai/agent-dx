@@ -90,6 +90,7 @@ impl Key {
                 | "alias"
                 | "service-pool"
                 | "service-pool-operation"
+                | "service-pool-audit"
                 | "service-member"
                 | "service-binding"
                 | "service-member-environment"

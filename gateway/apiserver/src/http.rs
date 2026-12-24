@@ -8,7 +8,7 @@ use crate::{
 };
 use adx_observability::trace;
 use adx_protocol::control as pb;
-use adx_transport::request::RequestContext;
+use adx_transport::{deadline::Deadline, request::RequestContext};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
@@ -179,7 +179,7 @@ impl Api {
         let context = trace.scope(trace::traceparent).unwrap_or_default();
         let mut response = trace
             .run(async {
-                let mut response = Box::pin(self.handle(request)).await;
+                let mut response = Box::pin(self.handle(request, started)).await;
                 trace::attribute(
                     "http.response.status_code",
                     response.status().as_u16().to_string(),
@@ -211,7 +211,11 @@ impl Api {
         );
         Ok(response)
     }
-    async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
+    async fn handle(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+        started: Instant,
+    ) -> Response<Body> {
         let create_route = request.method() == hyper::Method::POST
             && percent_encoding::percent_decode_str(request.uri().path())
                 .decode_utf8()
@@ -312,7 +316,7 @@ impl Api {
             // frame; both protocols share this listener on default stacks.
             return Box::pin(crate::e2b::http::handle(self.clone(), request, caller)).await;
         }
-        Box::pin(self.handle_native(request, caller, request_id, rejection)).await
+        Box::pin(self.handle_native(request, caller, request_id, rejection, started)).await
     }
 
     async fn handle_native(
@@ -321,6 +325,7 @@ impl Api {
         caller: pb::CallerContext,
         request_id: String,
         mut rejection: crate::metrics::Rejection<'_>,
+        started: Instant,
     ) -> Response<Body> {
         let path = match percent_encoding::percent_decode_str(request.uri().path()).decode_utf8() {
             Ok(path) => path.trim_end_matches('/').to_string(),
@@ -331,7 +336,7 @@ impl Api {
                     None,
                     None,
                     false,
-                )
+                );
             }
         };
         let method = request.method().as_str().to_string();
@@ -694,28 +699,29 @@ impl Api {
                     object.remove("runtime");
                 }
             }
-            let spec = match self
-                .environment_service
-                .prepare_create_with_workspace_affinity(input.clone(), &caller, &request_id)
+            let (spec, deadline) = match self
+                .prepare_http_create(&input, &caller, &request_id, started)
                 .await
             {
-                Ok(spec) => spec,
+                Ok(prepared) => prepared,
                 Err(error) => return error_response(error, &request_id, None, None, false),
             };
             rejection.accepted();
             if stream && path.ends_with("environments") {
                 return self
                     .clone()
-                    .create_stream(spec, input, request_id, caller)
+                    .create_stream(spec, input, request_id, caller, deadline)
                     .await;
             }
             let environment_id = spec.id.clone();
-            let result =
-                Box::pin(
-                    self.environment_service
-                        .create(spec, input, &request_id, &caller),
-                )
-                .await;
+            let result = Box::pin(self.environment_service.create_with_deadline(
+                spec,
+                input,
+                &request_id,
+                &caller,
+                Some(deadline),
+            ))
+            .await;
             return response(
                 if path == "/api/environment/create" {
                     result.map(|v| json!({"instance_id":v["environmentId"]}))
@@ -826,12 +832,36 @@ impl Api {
         )
     }
 
+    async fn prepare_http_create(
+        &self,
+        input: &Value,
+        caller: &pb::CallerContext,
+        request_id: &str,
+        started: Instant,
+    ) -> Result<(pb::EnvironmentSpec, Deadline), Status> {
+        // Both Workspace lookups and downstream execution share the HTTP budget.
+        let budget = Duration::from_secs(contract::create_timeout(input)?);
+        let deadline = Deadline::after(budget.saturating_sub(started.elapsed()))?;
+        let spec = tokio::time::timeout_at(
+            deadline.instant(),
+            self.environment_service
+                .prepare_create_with_workspace_affinity(input.clone(), caller, request_id),
+        )
+        .await
+        .map_err(|_| {
+            Status::deadline_exceeded("create deadline exceeded during Workspace lookup")
+        })??;
+        deadline.remaining()?;
+        Ok((spec, deadline))
+    }
+
     async fn create_stream(
         self: Arc<Self>,
         spec: pb::EnvironmentSpec,
         input: Value,
         request_id: String,
         caller: pb::CallerContext,
+        deadline: Deadline,
     ) -> Response<Body> {
         let (sender, receiver) = mpsc::channel::<Result<Frame<Bytes>, Error>>(4);
         let response = Response::builder()
@@ -862,7 +892,7 @@ impl Api {
             let instance_id = spec.id.clone();
             let create = self
                 .environment_service
-                .create(spec, input, &request_id, &caller);
+                .create_with_deadline(spec, input, &request_id, &caller, Some(deadline));
             tokio::pin!(create);
             let result = loop {
                 tokio::select! {
@@ -1062,7 +1092,8 @@ impl Api {
     ) -> Result<(u16, Value), Status> {
         let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
             self.clients.coordinator().await?,
-        );
+        )
+        .max_decoding_message_size(64 * 1024 * 1024);
         match method {
             "POST" => {
                 #[derive(serde::Deserialize)]
@@ -1073,10 +1104,29 @@ impl Api {
                     reason: String,
                     #[serde(default)]
                     comment: String,
+                    #[serde(default)]
+                    denial: Option<DenialInput>,
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct DenialInput {
+                    code: String,
+                    message: String,
                 }
                 let input: Input = serde_json::from_value(body)
                     .map_err(|_| Status::invalid_argument("invalid denied host path request"))?;
                 contract::validate_denied_host_path(&input.path)?;
+                let denial = input
+                    .denial
+                    .map(|denial| {
+                        contract::validate_denial(&denial.code, &denial.message).map(|_| {
+                            pb::DenialDetail {
+                                code: denial.code,
+                                message: denial.message,
+                            }
+                        })
+                    })
+                    .transpose()?;
                 let result = self
                     .clients
                     .rpc(
@@ -1086,6 +1136,7 @@ impl Api {
                             path: input.path.clone(),
                             reason: input.reason.clone(),
                             comment: input.comment.clone(),
+                            denial: denial.clone(),
                         })),
                     )
                     .await?;
@@ -1093,6 +1144,11 @@ impl Api {
                     .entry
                     .filter(|entry| entry.path == input.path)
                     .ok_or_else(|| Status::data_loss("invalid denied host path response"))?;
+                if denial.is_some() && entry.denial != denial {
+                    return Err(Status::invalid_argument(
+                        "Coordinator does not support denial detail",
+                    ));
+                }
                 adx_observability::info!(
                     action = "add_denied_host_path",
                     host_path = %entry.path,
@@ -1255,12 +1311,16 @@ fn key_value(key: &pb::TenantKey) -> Value {
     })
 }
 fn denied_host_path_value(entry: &pb::DeniedHostPath) -> Value {
-    json!({
+    let mut value = json!({
         "path": entry.path,
         "reason": entry.reason,
         "comment": entry.comment,
         "createdAtUnixMillis": entry.created_at_unix_millis,
-    })
+    });
+    if let Some(denial) = &entry.denial {
+        value["denial"] = json!({"code": denial.code, "message": denial.message});
+    }
+    value
 }
 fn snapshot_kind(query: &HashMap<String, String>) -> Result<Option<pb::SnapshotKind>, Status> {
     match query.get("kind").map(String::as_str) {
@@ -2013,6 +2073,27 @@ mod error_contract_tests {
         .expect("JSON error body")
     }
 
+    #[tokio::test]
+    async fn denial_detail_is_exposed_in_message_and_error_denial() {
+        let message =
+            "Workspace quota exceeded for the requested host path (used 12.0 GiB, limit 10.0 GiB).";
+        let status = crate::environment_service::denial_status(crate::errors::DenialDetail {
+            code: "WorkspaceQuotaExceeded".into(),
+            message: message.into(),
+        });
+        let response = error_response(status, "req-1", None, None, false);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = error_body(response).await;
+        assert_eq!(body["message"], message);
+        assert_eq!(body["error"]["code"], "PERMISSION_DENIED");
+        assert_eq!(body["error"]["retry"], "never");
+        assert_eq!(body["error"]["outcome"], "not_started");
+        assert_eq!(
+            body["error"]["denial"],
+            json!({"code": "WorkspaceQuotaExceeded", "message": message})
+        );
+    }
+
     #[test]
     fn request_body_rejects_duplicate_object_keys() {
         assert!(parse_json_body(br#"{"a":1,"a":2}"#).is_err());
@@ -2060,6 +2141,7 @@ mod error_contract_tests {
                         ..Default::default()
                     }),
                     runtime: Some(pb::Runtime {
+                        control_token_hash: vec![1; 32],
                         id: "runtime-7".into(),
                         ip: "100.96.1.7".into(),
                     }),
@@ -2508,6 +2590,83 @@ mod error_contract_tests {
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         let value = error_body(response).await;
         assert_eq!(value["error"], streamed_detail);
+    }
+
+    #[tokio::test]
+    async fn rootfs_failure_preserves_unconfirmed_and_terminal_json_sse_contracts() {
+        let message =
+            "sandboxd: failed to stat local rootfs path /x.img: no such file or directory";
+        let mut unconfirmed = adx_protocol::create_status(
+            adx_protocol::status(adx_core::Error::BackendFailure {
+                code: adx_core::BackendFailureCode::Unknown,
+                message: message.into(),
+            }),
+            adx_core::observation::CreateStage::RuntimeStart,
+        );
+        unconfirmed
+            .metadata_mut()
+            .insert("adx-create-reason", "runtime_error".parse().unwrap());
+        let response = error_response(
+            unconfirmed.clone(),
+            "create-a",
+            None,
+            Some("environment-a"),
+            true,
+        );
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let value = error_body(response).await;
+        assert_eq!(value["error"]["code"], "OUTCOME_UNKNOWN");
+        assert_eq!(value["error"]["retry"], "same_operation");
+        assert_eq!(value["error"]["outcome"], "unknown");
+        let frame = sse(
+            "final",
+            create_error_event(&unconfirmed, "create-a", "environment-a"),
+        );
+        let data = frame.into_data().unwrap();
+        let text = std::str::from_utf8(&data).unwrap();
+        let streamed: Value =
+            serde_json::from_str(text.strip_prefix("event: final\ndata: ").unwrap().trim())
+                .unwrap();
+        assert_eq!(streamed["status"], "failed");
+        assert_eq!(streamed["errorCode"], 500);
+        assert_eq!(streamed["error"], value["error"]);
+
+        let mut terminal = Status::failed_precondition(message);
+        terminal
+            .metadata_mut()
+            .insert("adx-backend-failure", "true".parse().unwrap());
+        terminal =
+            adx_protocol::create_status(terminal, adx_core::observation::CreateStage::RuntimeStart);
+        terminal
+            .metadata_mut()
+            .insert("adx-create-reason", "runtime_error".parse().unwrap());
+        terminal
+            .metadata_mut()
+            .insert("adx-create-terminal", "true".parse().unwrap());
+        let response = error_response(
+            terminal.clone(),
+            "create-a",
+            None,
+            Some("environment-a"),
+            true,
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let value = error_body(response).await;
+        assert_eq!(value["error"]["code"], "UNAVAILABLE");
+        assert_eq!(value["error"]["retry"], "never");
+        assert_eq!(value["error"]["outcome"], "terminal");
+        let frame = sse(
+            "final",
+            create_error_event(&terminal, "create-a", "environment-a"),
+        );
+        let data = frame.into_data().unwrap();
+        let text = std::str::from_utf8(&data).unwrap();
+        let streamed: Value =
+            serde_json::from_str(text.strip_prefix("event: final\ndata: ").unwrap().trim())
+                .unwrap();
+        assert_eq!(streamed["status"], "failed");
+        assert_eq!(streamed["errorCode"], 409);
+        assert_eq!(streamed["error"], value["error"]);
     }
 
     #[tokio::test]

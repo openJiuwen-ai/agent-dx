@@ -25,7 +25,7 @@ async fn running(session: &Session, id: &str) -> EnvironmentRecord {
         .unwrap();
     let record: EnvironmentRecord = serde_json::from_value(serde_json::json!({
         "spec":spec, "assignment":assignment, "state":EnvironmentState::Running, "revision":2,
-        "runtime":{"id":format!("{id}-1"),"ip":"10.0.0.2"}, "resources_held":true,
+        "runtime":{"id":format!("{id}-1"),"ip":"10.0.0.2","control_token_hash":vec![1u8;32]}, "resources_held":true,
         "restart_attempts":0,"restart_pending":false,"execution_artifacts":[]
     }))
     .unwrap();
