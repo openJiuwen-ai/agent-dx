@@ -72,7 +72,7 @@ def test_foreground_default_deadline_is_preserved(monkeypatch, options, expected
     poll = Mock(return_value=CommandResult("done", "", 0))
     monkeypatch.setattr(collection, "_run_with_poll", poll)
     collection.run("sleep 120", **options)
-    poll.assert_called_once_with("sleep 120", None, None, expected_timeout)
+    poll.assert_called_once_with("sleep 120", None, None, expected_timeout, True)
 
 
 @pytest.fixture(name="running")
@@ -140,7 +140,7 @@ def test_terminal_wait_error_is_not_retried_or_replaced(clock, running, error):
 def test_persistent_failure_is_paced_within_deadline(clock, running):
     collection, handle = running
 
-    def wait(_timeout):
+    def wait(_timeout, *, download_output=True):
         clock.now += 0.1
         raise httpx.ReadTimeout("request failed")
 
@@ -156,7 +156,7 @@ def test_persistent_failure_is_paced_within_deadline(clock, running):
 def test_failure_after_deadline_does_not_delay(clock, running):
     collection, handle = running
 
-    def wait(_timeout):
+    def wait(_timeout, *, download_output=True):
         clock.now += 3
         raise httpx.ReadTimeout("request failed")
 
@@ -277,7 +277,7 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
     collection, handle = running
     terminal = CommandResult("done", "", 0, status=CommandStatus.SUCCEEDED)
 
-    def wait(timeout):
+    def wait(timeout, *, download_output=True):
         if clock.now < 3:
             clock.now += 3
             return CommandResult("", "", None, status=CommandStatus.RUNNING, error_code="WAIT_TIMEOUT")
@@ -292,7 +292,7 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
     handle.kill.return_value = False
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
     handle.kill.assert_called_once_with()
-    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
+    assert handle.wait.call_args_list == [mock_call(3, download_output=True), mock_call(10, download_output=True)]
     assert clock.now == pytest.approx(3.02)
 
 
@@ -307,7 +307,7 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
     collection, handle = running
     waits = []
 
-    def wait(timeout):
+    def wait(timeout, *, download_output=True):
         waits.append(timeout)
         if len(waits) == 1:
             clock.now += 3
@@ -331,7 +331,7 @@ def test_local_deadline_preserves_other_kill_errors(clock, running, code, payloa
     error = EnvironmentHTTPError(code, payload, "kill rejected")
     handle.kill.side_effect = error
 
-    def wait(_timeout):
+    def wait(_timeout, *, download_output=True):
         clock.now += 3
         raise TimeoutError("notification wait expired")
 
