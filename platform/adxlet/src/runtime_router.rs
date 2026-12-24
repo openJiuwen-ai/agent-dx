@@ -110,6 +110,10 @@ impl RuntimeDriver for RuntimeRouter {
             .recovery_profile(spec, verified)
     }
 
+    fn vm_artifacts(&self) -> Option<(&str, &str)> {
+        self.sandboxd.as_ref().and_then(RuntimeDriver::vm_artifacts)
+    }
+
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.sandboxd
             .as_ref()

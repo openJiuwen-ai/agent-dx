@@ -2078,18 +2078,16 @@ impl Controller {
 
     // Keep the recorded spec intact for Coordinator and replay. Explicit execution
     // roots still take precedence over this deployment default in sandboxd.
-    fn select_vm_default_root(&self, execution: &mut EnvironmentSpec) {
-        if execution.scheduling.recovering || execution.vm_bootstrap().is_none() {
+    fn select_vm_artifacts(&self, execution: &mut EnvironmentSpec) {
+        if execution.restoring_runtime() || execution.vm_bootstrap().is_none() {
             return;
         }
-        if let (Some(profile), Some(local)) = (
-            execution
-                .runtime_profile
-                .as_mut()
-                .filter(|p| p.rootfs.r#type == "local"),
-            self.services.runtime.runtime_rootfs_identity(),
+        if let (Some(profile), Some((root, drive))) = (
+            execution.runtime_profile.as_mut(),
+            self.services.runtime.vm_artifacts(),
         ) {
-            profile.rootfs.path = local.path;
+            root.clone_into(&mut profile.rootfs.path);
+            drive.clone_into(&mut profile.bootstrap.root);
         }
     }
 
@@ -2183,7 +2181,7 @@ impl Controller {
             self.create_stage(adx_core::observation::CreateStage::RuntimeStart);
             let restoring = restore_checkpoint || self.record.spec.snapshot_id.is_some();
             if !restart && !restoring {
-                self.select_vm_default_root(&mut execution);
+                self.select_vm_artifacts(&mut execution);
             }
             let launch = crate::RuntimeLaunch {
                 spec: &execution,

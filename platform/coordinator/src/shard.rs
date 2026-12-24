@@ -178,6 +178,13 @@ impl WorkerRelease {
         lock_resources(&self.resources).release(&self.assignment)
     }
 }
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BootstrapKey {
+    Bind(String),
+    LocalVm,
+    PinnedVm(String),
+}
+
 /// IDs, tenant and priority control queue order, not placement in the eligible
 /// builtin scalar profile. They stay on each queued request, not its computation
 /// signature. Execution environment and scalar demand remain distinct.
@@ -185,9 +192,8 @@ impl WorkerRelease {
 struct Signature {
     image: String,
     runtime: String,
-    // RuntimeFit distinguishes the bind tree or VM drive, custom roots
-    // and snapshots that may use archived Execd instead of an exact match.
-    execd_root: Option<String>,
+    // Mirror RuntimeFit. Only fresh EROFS VMs share candidates across drives.
+    bootstrap: Option<BootstrapKey>,
     custom_rootfs: bool,
     snapshot: bool,
     cpu: u64,
@@ -198,10 +204,13 @@ impl From<&EnvironmentSpec> for Signature {
         Self {
             image: r.image.clone(),
             runtime: r.runtime_class.clone(),
-            execd_root: r
-                .execd_bind()
-                .map(|bind| bind.root.clone())
-                .or_else(|| r.vm_bootstrap().map(str::to_owned)),
+            bootstrap: match r.vm_bootstrap() {
+                Some(drive) if r.restoring_runtime() => Some(BootstrapKey::PinnedVm(drive.into())),
+                Some(_) => Some(BootstrapKey::LocalVm),
+                None => r
+                    .execd_bind()
+                    .map(|bind| BootstrapKey::Bind(bind.root.clone())),
+            },
             custom_rootfs: r.custom_rootfs(),
             snapshot: r.snapshot_id.is_some(),
             cpu: r.resources.cpu_millis,

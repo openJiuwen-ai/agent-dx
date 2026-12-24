@@ -183,7 +183,7 @@ Proxy 首次启动关闭 Environment 准入，adxlet 完成权威对账与全量
 
 Rust 共用根 Cargo workspace，Python 工具独立打包；外部 sandboxd 按其锁定版本构建。`adxctl` 是平台运维 CLI，支持 validate/render/run/start/status/stop；`adxadmin` 是只访问公开 HTTPS API 的平台无关 Python 管理 CLI。统一平台包带控制面、Gateway、`adxctl`、静态 Execd、Environment SDK、EROFS 运行环境和锁定 Redis；`adxadmin` 以独立 wheel 发布。平台可选择外部 Redis，sandboxd 始终由部署环境托管。运行环境也可使用不可变 OCI image；本地 runsc 部署对默认根和自定义用户镜像都只读挂载独立的 `/__adx` 和 `/__adx_init`。
 
-Linux 包只构建一份不含 Execd 的根文件系统。普通 runsc 节点对默认根和自定义根均[独立挂载](../deployment/runtime-environment.md)只读 init 和按 SHA-256 安装的 Execd。只有 PID 1 进入 sealed memfd。标准 bind 部署也提供按摘要安装的 EROFS 启动盘。API Server 在创建 Kata 或 Firecracker 实例时选择该盘，Coordinator 按节点声明的路径调度，adxlet 核对本机配置后只读挂载到 `/__adx`。
+Linux 包只构建一份不含 Execd 的根文件系统。普通 runsc 节点对默认根和自定义根均[独立挂载](../deployment/runtime-environment.md)只读 init 和按 SHA-256 安装的 Execd。只有 PID 1 进入 sealed memfd。标准 bind 部署也提供按摘要安装的 EROFS 启动盘。普通创建 Kata 或 Firecracker 实例时，Coordinator 检查节点是否支持该运行时并上报了启动盘，adxlet 将本机配置的启动盘只读挂载到 `/__adx`。
 
 本地 runsc bind 部署使用分布式文件系统或固定 endpoint 的 S3 快照后端时默认启用历史归档。节点在共享 checkpoint 时将实例实际挂载的 Execd 按 ELF 的 SHA-256 归档到同一存储范围。归档先于运行时 Prepare，升级迁移时还先于停止接收新连接。Coordinator 在 Pause 前依据源节点归档能力和实例所用版本预选目标，在提交归属时复核实际恢复点。只有确认归档的共享恢复点才允许选用提供历史下载能力的其他版本节点。目标 Adxlet 在实际恢复时按需下载原始 ELF，并与快照记录的 SHA-256 核对。恢复和再次拍快照都沿用原版本。
 

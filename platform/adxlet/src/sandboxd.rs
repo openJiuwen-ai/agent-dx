@@ -46,15 +46,21 @@ pub struct Config {
 }
 
 impl Config {
+    fn vm_artifacts(&self) -> Option<(&str, &str)> {
+        let profile = self.runtime_profile.as_ref()?;
+        let boot = &profile.bootstrap;
+        let drive = profile
+            .vm_bootstrap
+            .as_deref()
+            .or_else(|| (boot.r#type == "erofs").then_some(boot.root.as_str()))?;
+        Some((&profile.rootfs.path, drive))
+    }
+
     pub(crate) fn add_execd_labels(&self, labels: &mut BTreeMap<String, String>) {
         if let Some(profile) = &self.runtime_profile {
             let bootstrap = &profile.bootstrap;
-            if let Some(path) = profile
-                .vm_bootstrap
-                .as_ref()
-                .or_else(|| (bootstrap.r#type == "erofs").then_some(&bootstrap.root))
-            {
-                labels.insert(adx_core::checkpoint::VM_BOOTSTRAP.into(), path.clone());
+            if let Some((_, drive)) = self.vm_artifacts() {
+                labels.insert(adx_core::checkpoint::VM_BOOTSTRAP.into(), drive.into());
             }
             if let Some(digest) = bootstrap.execd_digest() {
                 labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
@@ -1857,6 +1863,10 @@ impl RuntimeDriver for Sandboxd {
     async fn sandbox_id(&self, runtime_id: &str) -> Option<String> {
         self.physical_id(runtime_id).await.ok().flatten()
     }
+    fn vm_artifacts(&self) -> Option<(&str, &str)> {
+        self.config.vm_artifacts()
+    }
+
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.rootfs_identity.clone()
     }

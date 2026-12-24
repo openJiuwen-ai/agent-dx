@@ -293,6 +293,12 @@ impl EnvironmentSpec {
         (bootstrap.r#type == "bind").then_some(bootstrap)
     }
 
+    /// Starts from snapshots and Coordinator recovery placements keep
+    /// the captured bootstrap. Only fresh VM starts may use the node's drive.
+    pub fn restoring_runtime(&self) -> bool {
+        self.scheduling.recovering || self.snapshot_id.is_some()
+    }
+
     pub fn vm_bootstrap(&self) -> Option<&str> {
         let boot = &self.runtime_profile.as_ref()?.bootstrap;
         (runtime_profile::uses_vm_bootstrap(&self.runtime_class) && boot.r#type == "erofs")

@@ -82,14 +82,14 @@ API Server 把合并后的配置放入 `EnvironmentSpec.runtime_profile`（`Runt
 
 ### 在同一套部署中选择 Kata 或 Firecracker
 
-标准 Linux 安装包使用 runsc 或 runc 作为默认后端时，保留原 bind 配置。执行 `install.sh` 会同时将 `runtime/adx-bootstrap.img` 按自身 SHA-256 安装到 `<prefix>/runtime/execd/bootstrap/<启动盘摘要>.erofs`。当 bind 目录是 `<prefix>/runtime/execd` 时，`adxctl render` 把该绝对路径写入 API Server 和 adxlet 的 `runtime_profile.vm_bootstrap`。自定义 bind 目录或直接启动服务时，可在两端显式设置这一字段，指向同一份独立只读启动镜像。部署方负责提供不可变路径。
+标准 Linux 安装包使用 runsc 或 runc 作为默认后端时，保留原 bind 配置。执行 `install.sh` 会同时将 `runtime/adx-bootstrap.img` 按自身 SHA-256 安装到 `<prefix>/runtime/execd/bootstrap/<启动盘摘要>.erofs`。当 bind 目录是 `<prefix>/runtime/execd` 时，`adxctl render` 把该绝对路径写入 API Server 和 adxlet 的 `runtime_profile.vm_bootstrap`。自定义 bind 目录或直接启动服务时，可在两端显式设置这一字段，分别指向部署提供的只读启动镜像。部署方负责提供不可变路径。
 
-AKernel 等使用自有 RootFS 的镜像可以沿用现有的 `runtime/execd/` 目录复制规则。该目录下的 `<Execd 摘要>/` 只包含供 bind 挂载的 Execd，旁边的 `bootstrap/` 保存 VM 启动盘。控制面和节点需要使用同一版本的 ADX 发布包和配套运行时制品。
+AKernel 等使用自有 RootFS 的镜像可以沿用现有的 `runtime/execd/` 目录复制规则。该目录下的 `<Execd 摘要>/` 只包含供 bind 挂载的 Execd，旁边的 `bootstrap/` 保存 VM 启动盘。每台节点需安装与本机 ADX 配套的运行时制品。
 
-- 请求指定 `runtime: kata`、`firecracker` 或 `firecracker-pvm` 时，API Server 选择这份启动盘。实例只保存选中的 bootstrap。启动盘挂到 `/__adx`，直接运行 `/__adx/usr/local/bin/adx-execd`。用户挂载不能覆盖该目录、其父目录或子路径。
-- 普通新建 VM 时，如果两端的部署默认根都是 local，adxlet 只在执行副本中使用本机配置的默认根路径，保留请求的只读设置。请求显式指定的镜像、S3 或本地根仍优先。Coordinator 保存原请求，滚动升级期间不同节点的默认根版本可以不同。启动盘、入口和部署环境变量仍须匹配。冷重启和快照恢复仍执行原有校验，默认根路径不一致时可能被拒绝。runsc 和 runc 的创建及恢复规则不变。
-- 节点需要安装并启用相应的 sandboxd 后端。Kata 需要可用的 EROFS loop 挂载和 virtiofs，Firecracker 将启动盘作为只读块设备。标准摘要启动盘要求节点声明对应的 runtime，且 `ADX_RECOVERY_VM_BOOTSTRAP` 标签与请求路径完全一致。缺少标签的旧节点不能承接这类请求。对于非标准路径的历史独立 EROFS 配置，仍允许未上报启动盘标签且没有 Execd bind 标签的节点参与调度。adxlet 复核本机配置。此标签只用于选择启动盘，不代表跨节点快照恢复能力。
-- 升级时先安装配套制品，更新 Coordinator 和节点，再切换 API Server。旧进程不能读取带新字段的配置，回滚时用原版本的 `adxctl` 重新渲染。已经显式配置独立 EROFS 或 OCI 的部署沿用原设置。仅部署 VM 时可以省略整个 `bootstrap`，不要把示例中的 runsc bind 配置原样用于 VM。
+- 请求指定 `runtime: kata`、`firecracker` 或 `firecracker-pvm` 时，API Server 在实例规格中记录 EROFS 配置。普通创建时，Coordinator 检查节点是否声明对应 runtime，且 `ADX_RECOVERY_VM_BOOTSTRAP` 上报了绝对路径。不同节点的启动盘路径和版本可以不同。缺少标签的旧节点不能承接这些请求，包括显式配置独立 EROFS 的节点。
+- adxlet 只在执行副本中换成本机配置的启动盘和默认 RootFS，保留原规格和只读设置。请求显式指定的镜像、S3 或本地根仍优先。启动盘只读挂到 `/__adx`，直接运行 `/__adx/usr/local/bin/adx-execd`。挂载目标、入口和部署环境变量仍须匹配。用户挂载不能覆盖该目录、其父目录或子路径。
+- 节点需要安装并启用相应的 sandboxd 后端。Kata 需要可用的 EROFS loop 挂载和 virtiofs，Firecracker 将启动盘作为只读块设备。启动盘标签不代表跨节点快照恢复能力。冷重启、checkpoint 和快照恢复沿用严格校验，本机启动盘或默认根路径与记录不一致时可能被拒绝。runsc 和 runc 的创建及恢复规则不变。
+- 升级时先安装配套制品并升级 adxlet，确认节点已上报启动盘后再更新 Coordinator 和 API Server。旧进程不能读取带新字段的配置，回滚时用原版本的 `adxctl` 重新渲染。已经显式配置独立 EROFS 或 OCI 的部署沿用原设置。仅部署 VM 时可以省略整个 `bootstrap`，不要把示例中的 runsc bind 配置原样用于 VM。
 
 #### Checkpoint 兼容性
 

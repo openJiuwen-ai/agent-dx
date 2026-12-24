@@ -417,6 +417,7 @@ fn queued_volume_request_uses_a_newly_accessible_node_on_another_shard() {
 fn vm_spec(id: &str, runtime: &str, image: &str, drive: &str) -> EnvironmentSpec {
     let mut r = spec(id, "t", 0);
     r.image = image.into();
+    r.resources.disk_bytes = 0;
     r.runtime_class = runtime.into();
     r.runtime_profile = Some(
         serde_json::from_value(serde_json::json!({
@@ -430,12 +431,12 @@ fn vm_spec(id: &str, runtime: &str, image: &str, drive: &str) -> EnvironmentSpec
 }
 
 #[test]
-fn vm_bootstrap_matches_the_drive_on_mixed_version_nodes() {
+fn vm_bootstrap_shares_candidates_across_local_drive_versions() {
     for runtime in ["kata", "firecracker", "firecracker-pvm"] {
         for image in ["", "app:v1"] {
             let mut c = Coordinator::new(1, Placement::Pack).unwrap();
             for id in ["legacy", "a", "b"] {
-                let mut n = node(id, 4);
+                let mut n = node(id, 1);
                 n.runtime_classes = vec![runtime.into()];
                 n.labels
                     .insert("ADX_RECOVERY_EXECD_BIND".into(), "/opt/execd".into());
@@ -446,25 +447,36 @@ fn vm_bootstrap_matches_the_drive_on_mixed_version_nodes() {
                 c.register(n).unwrap();
             }
             for id in ["a", "b"] {
-                let r = vm_spec(id, runtime, image, &format!("/{id}.img"));
-                c.submit(r).unwrap();
+                c.submit(vm_spec(id, runtime, image, &format!("/api-{id}.img")))
+                    .unwrap();
             }
-            for id in ["a", "b"] {
-                assert_eq!(c.schedule(0).unwrap().unwrap().node_id, id);
-            }
+            let round = c.schedule_round(0).unwrap();
+            assert_eq!(
+                round
+                    .assignments
+                    .iter()
+                    .map(|a| a.node_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "b"]
+            );
+            assert_eq!(c.stats(0).unwrap().cache_builds, 1);
+            assert_eq!(c.stats(0).unwrap().cache_hits, 1);
         }
     }
 }
 
 #[test]
-fn vm_bootstrap_requires_positive_evidence_for_packaged_drives() {
+fn vm_bootstrap_requires_capability_and_pins_restores() {
     let packaged = format!("/opt/adx/runtime/execd/bootstrap/{}.erofs", "a".repeat(64));
     for runtime in ["kata", "firecracker", "firecracker-pvm"] {
-        for (drive, label, fits) in [
-            (packaged.as_str(), None, false),
-            (&packaged, Some("/other.img"), false),
-            (&packaged, Some(packaged.as_str()), true),
-            ("/legacy/boot.img", None, true),
+        for (drive, label, snapshot, recovering, fits) in [
+            (packaged.as_str(), None, false, false, false),
+            (&packaged, Some(""), false, false, false),
+            (&packaged, Some("/other.img"), false, false, true),
+            (&packaged, Some(packaged.as_str()), false, false, true),
+            ("/legacy/boot.img", None, false, false, false),
+            (&packaged, Some("/other.img"), true, false, false),
+            (&packaged, Some("/other.img"), false, true, false),
         ] {
             let mut c = Coordinator::new(1, Placement::Pack).unwrap();
             let mut n = node("candidate", 4);
@@ -474,7 +486,10 @@ fn vm_bootstrap_requires_positive_evidence_for_packaged_drives() {
                     .insert("ADX_RECOVERY_VM_BOOTSTRAP".into(), path.into());
             }
             c.register(n).unwrap();
-            c.submit(vm_spec("vm", runtime, "", drive)).unwrap();
+            let mut request = vm_spec("vm", runtime, "", drive);
+            request.snapshot_id = snapshot.then(|| "snap".into());
+            request.scheduling.recovering = recovering;
+            c.submit(request).unwrap();
             assert_eq!(
                 c.schedule(0).unwrap().is_some(),
                 fits,

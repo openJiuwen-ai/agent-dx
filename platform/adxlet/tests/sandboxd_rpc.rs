@@ -1488,7 +1488,7 @@ impl StateSink for LifecycleHooks {
     }
 }
 
-fn lifecycle_node(adapter: Sandboxd, hooks: &Arc<LifecycleHooks>) -> Adxlet {
+fn lifecycle_node(adapter: impl RuntimeDriver + 'static, hooks: &Arc<LifecycleHooks>) -> Adxlet {
     let node = Adxlet::new(
         "n".into(),
         Arc::new(adapter),
@@ -1534,7 +1534,8 @@ async fn vm_local_default_is_used_only_for_new_execution_and_preserves_the_spec(
             "image",
             "local",
             "s3",
-            "wrong-drive",
+            "drive-only",
+            "wrong-entry",
             "recovering",
         ] {
             let config = Config {
@@ -1546,13 +1547,16 @@ async fn vm_local_default_is_used_only_for_new_execution_and_preserves_the_spec(
             let mut wanted = spec();
             wanted.runtime_class = class.into();
             let mut requested = local.clone();
-            requested.rootfs.path = "/api/other.img".into();
+            requested.bootstrap.root = "/api/boot.img".into();
+            if !matches!(case, "drive-only" | "recovering") {
+                requested.rootfs.path = "/api/other.img".into();
+            }
             requested.rootfs.readonly = true;
             if case != "image" {
                 wanted.image.clear();
             }
             match case {
-                "wrong-drive" => requested.bootstrap.root = "/other/boot.img".into(),
+                "wrong-entry" => requested.bootstrap.entrypoint = vec!["/__adx/wrong".into()],
                 "recovering" => wanted.scheduling.recovering = true,
                 "local" => {
                     wanted.execution.rootfs = Some(adx_core::execution::Rootfs {
@@ -1565,12 +1569,13 @@ async fn vm_local_default_is_used_only_for_new_execution_and_preserves_the_spec(
             }
             wanted.runtime_profile = Some(requested);
             assert!(adapter.recovery_profile(&wanted, None).is_err());
-            let node = lifecycle_node(adapter, &Arc::new(LifecycleHooks::default()));
+            let router = adxlet::runtime_router::RuntimeRouter::new(Some(adapter), None).unwrap();
+            let node = lifecycle_node(router, &Arc::new(LifecycleHooks::default()));
             let handle = node
                 .environment(wanted.clone(), lifecycle_assignment())
                 .unwrap();
             let created = handle.create().await;
-            if matches!(class, "runsc" | "runc") || matches!(case, "wrong-drive" | "recovering") {
+            if matches!(class, "runsc" | "runc") || matches!(case, "wrong-entry" | "recovering") {
                 assert!(matches!(created, Err(adx_core::Error::Invalid(_))));
                 assert!(server.starts.lock().unwrap().is_empty());
                 continue;
@@ -1582,13 +1587,15 @@ async fn vm_local_default_is_used_only_for_new_execution_and_preserves_the_spec(
                 let starts = server.starts.lock().unwrap();
                 assert_eq!(starts.len(), 1);
                 let sent = starts[0].rootfs.as_ref().unwrap();
-                assert_eq!(sent.readonly, case == "default");
+                assert_eq!(sent.readonly, matches!(case, "default" | "drive-only"));
                 use rootfs_config::Source;
                 match (case, sent.source.as_ref().unwrap()) {
                     ("image", Source::ImageUrl(url)) => assert_eq!(url, &wanted.image),
                     ("local", Source::Path(path)) => assert_eq!(path, "/caller.img"),
                     ("s3", Source::S3Config(s3)) => assert_eq!(s3.object, "app.erofs"),
-                    ("default", Source::Path(path)) => assert_eq!(path, root.to_str().unwrap()),
+                    ("default" | "drive-only", Source::Path(path)) => {
+                        assert_eq!(path, root.to_str().unwrap())
+                    }
                     _ => panic!("unexpected rootfs for {class} {case}"),
                 }
                 assert_eq!(
