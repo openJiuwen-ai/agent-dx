@@ -72,6 +72,73 @@ async fn explicit_hixl_create_rejects_unsupported_io_before_home_mutation() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_preflight_rejects_v1_before_truncation_or_create() {
+    let original = vec![42; 4089];
+    let truncate = libc::O_RDWR | libc::O_DIRECT | libc::O_TRUNC | libc::O_DSYNC;
+    for (create, flags) in [
+        (false, truncate),
+        (true, truncate),
+        (true, libc::O_RDONLY | libc::O_DIRECT),
+    ] {
+        let fixture = fixture_with(
+            policy(DataMode::Hixl),
+            true,
+            MemorySource::new(original.clone(), SLOT),
+        )
+        .await;
+        fixture.v1_only.store(true, Ordering::SeqCst);
+        let result = fixture
+            .with_client(move |client| {
+                if create {
+                    create_lock(&client, flags)
+                } else {
+                    client
+                        .open(&grant(), OsStr::new("file"), flags, None)
+                        .map(|(file, _)| file)
+                }
+            })
+            .await;
+        assert_eq!(fixture.source.data.lock().unwrap().len(), original.len());
+        assert_eq!(*fixture.source.data.lock().unwrap(), original);
+        assert_eq!(fixture.handler.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            result.unwrap_err().code(),
+            afs_error::NODE_TRANSFER_UNSUPPORTED
+        );
+        assert_eq!(fixture.native_writes(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_preflight_checks_read_only_create_before_home_mutation() {
+    for enabled in [false, true] {
+        let fixture = fixture(policy(DataMode::Hixl), enabled).await;
+        fixture
+            .with_client(move |client| {
+                let result = create_lock(&client, libc::O_RDONLY | libc::O_DIRECT);
+                if enabled {
+                    let file = result.unwrap();
+                    assert_eq!(read(&client, &file, 0, 4096).unwrap(), content()[..4096]);
+                    client.release(&grant(), file).unwrap();
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().code(),
+                        afs_error::NODE_TRANSFER_UNSUPPORTED
+                    );
+                }
+            })
+            .await;
+        assert_eq!(
+            fixture.handler.opens.load(Ordering::SeqCst),
+            usize::from(enabled)
+        );
+        assert_eq!(fixture.grpc_reads(), 0);
+        assert_eq!(fixture.native_writes(), 0);
+        fixture.wait_released().await;
+    }
+}
+
 // One request slot is enough to consume both directions sequentially. The
 // session count must be independent of the window admission limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

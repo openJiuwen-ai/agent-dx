@@ -1390,6 +1390,8 @@ cargo test --locked -p afs --lib node::data_plane
 cargo test --locked -p afs --test config_contract --test node_health_contract
 ```
 
+直接 I/O 预检回归：使用 HIXL v1 协商对端，检查 `O_RDWR | O_DIRECT | O_TRUNC | O_DSYNC` 在发送 Open 前失败，原 4089 字节保持不变；Home 未启用 HIXL 时，用 `O_RDONLY | O_CREAT | O_DIRECT` 分别带和不带 `O_EXCL` 创建，确认返回 `EOPNOTSUPP`，Home 无新文件。使用 ext4 等实际拒绝未对齐直接读写的文件系统，先用非对齐偏移和长度验证 `EINVAL`，不以 tmpfs 的结果代替。对照同代 Home 的读写、空文件 EOF 和重复排他创建。
+
 强制 HIXL 的 Create 回环测试通过 `OwnerFiles.Create` 创建 `.git/index.lock`，验证只写和读写句柄使用 HIXL 正文传输、普通 gRPC 正文读写计数为零，并检查写能力缺失时 Home 未执行可写创建。`O_DIRECT` 回环测试核对 Home 收到的打开标志、截断行为、禁用内联和快照复用，以及 `auto` 保持原有路径。FUSE 的 `unsupported_transfer_on_create_and_open_does_not_trigger_kernel_fallback` 测试检查 `Create` 和 `Open` 对不支持的传输返回 `EOPNOTSUPP`。在真实挂载上用 `O_CREAT | O_EXCL | O_RDWR | O_DIRECT` 创建远端普通文件，使用对齐缓冲区写入并读回，执行 `fsync`，验证重复排他创建返回 `EEXIST`、缓冲重开与 Home 文件内容一致，并核对 HIXL 与普通 gRPC 正文计数。分别用 gRPC 和显式 HIXL，在 Home 上关闭、开启 `ownerfs_peer_forward_o_direct`，通过 `/proc/<pid>/fdinfo` 核对只读和可写句柄的 `O_DIRECT` 位。使用要求直接 I/O 对齐的文件系统，比较非对齐长度、偏移、文件尾短读和 EOF 的返回结果。
 
 组件测试也覆盖重启后同号会话拒绝旧 Close、默认按需读在同一 fd 上看到远端覆盖和追加，以及写等待者超时后迟到的设备完成不能触发 Commit。RoCE、HCCS、多 lane 和 FUSE 真挂载各需独立 Linux 运行证据。组件测试验证软件契约。HIXL 回归还覆盖释放 RPC 短暂失败后的重试、禁用快照读时的 Auto OPEN、批量目录路径失效、Commit 响应超时后回收回执，以及关闭文件时有界地清理写槽。

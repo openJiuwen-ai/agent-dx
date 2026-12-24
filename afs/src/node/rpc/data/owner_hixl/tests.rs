@@ -437,7 +437,7 @@ fn negotiate_authorizes_the_presented_grant_and_reports_lanes() {
         .negotiate_blocking("node-b", negotiate_request("root-x"))
         .unwrap_err();
     assert!(denied.message().contains("unknown root"));
-    for version in [0, 2, 3] {
+    for version in [0, 1, 3] {
         let mut unknown = negotiate_request("root-a");
         unknown.protocol_version = version;
         let error = service.negotiate_blocking("node-b", unknown).unwrap_err();
@@ -455,7 +455,7 @@ fn negotiate_authorizes_the_presented_grant_and_reports_lanes() {
 }
 
 #[test]
-fn fabric_home_admits_only_authorized_v1_hccs_in_its_verified_domain() {
+fn fabric_home_admits_only_authorized_v2_hccs_in_its_verified_domain() {
     use afs_protocol::node_data::{HixlMemoryKind, HixlTransport};
     use afs_transport::hixl::ReadTransport;
 
@@ -527,7 +527,7 @@ fn fabric_home_admits_only_authorized_v1_hccs_in_its_verified_domain() {
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     let reply = service.negotiate_blocking("node-b", request).unwrap();
-    assert_eq!(reply.protocol_version, 1);
+    assert_eq!(reply.protocol_version, HIXL_PROTOCOL_VERSION);
     assert_eq!(reply.memory_kind, HixlMemoryKind::FabricHost as i32);
     assert_eq!(reply.transport, HixlTransport::Hccs as i32);
     assert_eq!(reply.buffer_pool_count, 0);
@@ -2099,7 +2099,7 @@ fn ub_ctp_refuses_mixed_peers_before_creating_a_session() {
     request.hccs_domain_id = Some(7);
     let reply = service.negotiate_blocking("node-b", request).unwrap();
     assert_eq!(reply.transport, 3);
-    assert_eq!(reply.protocol_version, 1);
+    assert_eq!(reply.protocol_version, HIXL_PROTOCOL_VERSION);
     assert_eq!(reply.memory_kind, HixlMemoryKind::ClassicHost as i32);
     assert_eq!(reply.hccs_domain_id, Some(7));
     assert_eq!(

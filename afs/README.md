@@ -123,12 +123,13 @@ DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 
 ### HCCS FabricMem 直传
 
-两端设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true` 才启用 Fabric。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，AFS 在分配和注册两块 ADXL slab 期间，临时将 lane 的 owner 线程限制在本卡 PCI NUMA 节点与该线程原允许 CPU 的交集，随后恢复；无法确定或设置时沿用原亲和。此举不指定物理页节点，页落点和页型仍由 SDK 管理。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
+两端设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true` 才启用 Fabric。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v2。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，AFS 在分配和注册两块 ADXL slab 期间，临时将 lane 的 owner 线程限制在本卡 PCI NUMA 节点与该线程原允许 CPU 的交集，随后恢复；无法确定或设置时沿用原亲和。此举不指定物理页节点，页落点和页型仍由 SDK 管理。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
 
 ## 当前能力边界
 
 - OwnerFs workspace bind mount 默认 OFF；当前实际试用场景需要显式配置 ON。
 - 显式 HIXL 与 gRPC 使用相同的远端 `O_DIRECT` 规则：Home 默认清除只读句柄的 `O_DIRECT`，设置 `ownerfs_peer_forward_o_direct = true` 可保留；可写句柄始终保留。偏移和长度须满足底层文件系统要求。
+- 集群线协议 15、OwnerFs HIXL 线协议 v2 不与旧版本混用。升级和回退时全停并成套替换 Meta 和所有 Node。显式 HIXL 在只读 `O_DIRECT` 创建前检查读会话，在可写或截断操作前检查写能力。
 - 显式 HIXL 的 `O_DIRECT` 读取不使用 OPEN 内联、快照缓存、预取或目录批读。
 - OwnerFs 远端 FUSE 访问和 DFS 一写多读代码路径保留，目标仓二进制需要按受影响范围补 Linux 运行证据。
 - 中心 Meta `local-file` 是当前可重启恢复基线；`memory` 只适合一次性演示。

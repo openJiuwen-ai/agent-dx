@@ -36,16 +36,25 @@ const WRITE_RECOVERY_RPC_TIMEOUT: Duration = Duration::from_millis(500);
 const WRITE_RECOVERY_BACKOFF: Duration = Duration::from_millis(250);
 
 impl OwnerReadSession {
-    /// Confirms a usable session before sending a potentially truncating Open.
+    /// Check the required transport before Home can create or truncate a file.
     pub(in crate::node::rpc::peer) fn ensure_session_for_open(
         &self,
         runtime: &OwnerRuntime,
         client: &OwnerFilesClient<Channel>,
         grant: &RootGrant,
+        needs_write: bool,
     ) -> afs_error::Result<()> {
         let access = root_access(grant);
         let deadline = self.reader.operation_deadline()?;
         runtime.block_on(async {
+            if !needs_write {
+                return self
+                    .reader
+                    .acquire(&self.home, client, &access, deadline)
+                    .await?
+                    .map(|_| ())
+                    .ok_or_else(super::unsupported_read);
+            }
             self.reader
                 .acquire_for(&self.home, client, &access, deadline, LeaseUse::Write(None))
                 .await?

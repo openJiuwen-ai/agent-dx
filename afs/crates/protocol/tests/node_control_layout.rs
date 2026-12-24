@@ -97,7 +97,8 @@ fn service_paths_keep_the_package() {
 /// (`WorkspaceQuota` accounting lookup and `WorkspaceQuotaUpdate` limit
 /// adjustment), so mixed-version nodes must not interact.
 /// Generation 14 adds OwnerFiles.CopyFileRange for same-Home copies.
+/// Generation 15 requires Home to honor direct I/O on OwnerFiles transfers.
 #[test]
 fn cluster_protocol_generation_includes_the_split_layout() {
-    assert_eq!(CLUSTER_PROTOCOL_VERSION, 14);
+    assert_eq!(CLUSTER_PROTOCOL_VERSION, 15);
 }

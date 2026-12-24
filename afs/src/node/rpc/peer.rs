@@ -1448,9 +1448,9 @@ impl RemoteFiles for OwnerPeerClient {
         expected_parent: &FileIdentity,
         options: OpenOptions,
     ) -> afs_error::Result<RemoteCreatedFile> {
-        // Create can mutate Home before the first write. Apply the same
-        // transport checks as Open, but Create has no inline read payload.
-        self.before_body_open(grant, flags)?;
+        // Preflight the Create operation even if FUSE omitted O_CREAT.
+        // Pass the original flags to Home; Create has no inline prefetch.
+        self.before_body_open(grant, flags | libc::O_CREAT)?;
         let reply = owner_rpc!(
             self,
             create,

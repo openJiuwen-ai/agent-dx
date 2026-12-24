@@ -473,7 +473,7 @@ OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 
 AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集群停机替换。纯 OwnerFs 部署、纯 DFS 部署和同时开两者的混合 Node 都一样：所有 Node 都经同一个 Meta 注册、受同一个注册协议版本约束，所以同一 Meta 下的全部 Node 与 Meta 必须全停后配套换成同一版本：
 
-- **集群线协议**：Node 注册带 `protocol_version`（当前 14，`afs_protocol::CLUSTER_PROTOCOL_VERSION`），Meta 严格比较，不符（含旧 Node 缺省的 0）返回 `META_NODE_PROTOCOL_VERSION`，Node 直接启动失败；Node 之间的通道不握手，依赖经 Meta 准入的同版本部署。
+- **集群线协议**：Node 注册带 `protocol_version`（当前 15，`afs_protocol::CLUSTER_PROTOCOL_VERSION`），Meta 严格比较，不符（含旧 Node 缺省的 0）返回 `META_NODE_PROTOCOL_VERSION`，Node 直接启动失败；Node 之间的通道不握手，依赖经 Meta 准入的同版本部署。
 - **持久格式**：Meta 数据目录（`CURRENT`、WAL 信封、记录决策、状态 image 等）、Redis／etcd key 布局、Node catalog、外部对象 key 前缀，版本不符一律 `STORAGE_FORMAT_INCOMPATIBLE`，不迁移、不自动删除（[规则](../architecture/afs.md#持久格式与协议版本规则)）。
 
 从默认值为 `local-file` 的旧版本升级时，如果部署没有显式写 `meta_store`，新版本会按默认选择 `etcd`，并在缺少 `meta_etcd_endpoints` 时拒绝启动。继续使用本地文件的部署必须在升级前显式设置 `meta_store = "local-file"`；改用 etcd 的部署需要提供 endpoint，并按下面的步骤新建元数据，旧的本地日志不会自动迁移。
@@ -487,6 +487,10 @@ AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集�
 5. 用**同一版本**的二进制先启动 Meta，再启动全部 Node。
 
 回滚只能用旧二进制配旧的完整数据目录与旧桶，不得让旧二进制打开新目录。
+
+#### 协议 14→15（OwnerFs 远端直接 I/O）
+
+本次只改线协议，不改变持久格式。升级或回退时，先按第 1、2 步排空、卸载并全停，备份并沿用原数据目录和存储根，再按第 4、5 步成套替换 Meta、所有 Node 和配套模块，包括纯 DFS 节点。禁止滚动替换。新旧 Node 与 Meta 注册代际不匹配时拒绝注册。OwnerFs 的 HIXL 协商另从 v1 升为 v2，避免只声明缓冲写能力的旧 Home 在直接写之前已创建或截断文件；原生模块 ABI 不变。
 
 #### 协议 13→14（OwnerFs 同一 Home 内复制）
 
@@ -1061,7 +1065,7 @@ Meta 注册回复提供实际已持久化租约的相对剩余期限 `lease_rema
 需配套升级 Meta 与 Node。旧 Meta 未返回相对期限时，新 Node 明确拒绝注册授权，
 不回退到跨机墙钟或任意30秒授权。Meta persistence readiness 的判定保持独立。
 
-注册请求携带集群线协议代际 `protocol_version`（当前为 14，`afs_protocol::CLUSTER_PROTOCOL_VERSION`，涵盖 Node↔Meta 注册与 Node↔Node service
+注册请求携带集群线协议代际 `protocol_version`（当前为 15，`afs_protocol::CLUSTER_PROTOCOL_VERSION`，涵盖 Node↔Meta 注册与 Node↔Node service
 布局）。Meta 在登记会话前校验，
 不符或缺省（0，旧 Node）返回 `META_NODE_PROTOCOL_VERSION`（`0x03050001`，FailedPrecondition），
 不写入任何状态；该错误不属于首次注册的可重试类别，Node 直接启动失败。DFS 与 OwnerFs Node
@@ -1398,7 +1402,7 @@ uid/gid/mode。
 
 ### HIXL 启动探测与诊断
 
-`afs-node` 和 `libafs_hixl.so` 必须来自同一次构建（原生模块 ABI v1）。升级或回退时一起替换，FabricMem 还要同步替换 `libafs_hixl_fabric.so`。模块 ABI 与节点间的 OwnerFs HIXL 线协议 v1 相互独立。
+`afs-node` 和 `libafs_hixl.so` 必须来自同一次构建（原生模块 ABI v1）。升级或回退时一起替换，FabricMem 还要同步替换 `libafs_hixl_fabric.so`。模块 ABI 与节点间的 OwnerFs HIXL 线协议 v2 相互独立。
 
 Node 在每条 lane 的 ACL 上下文就绪后、初始化 HIXL 引擎前检查本机能力。`grpc`、`rdma` 和未配置设备的 `auto` 不加载模块，也不触发探测。
 
@@ -1445,7 +1449,7 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 `auto` 仅在本地或对端明确报告不支持且可安全回退时选择下一候选。普通 gRPC 的只读 OPEN 预取规则不变。
 显式 HIXL 不回退。鉴权、协议、校验失败、临时资源不足和提交结果未知均返回错误，不换通道重放失败的写入。
 
-配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端默认提供缓冲写能力，仍须协议协商，读写授权分别校验。显式 HIXL 在远端可写或截断的 `Open`、`Create` 前确认写能力，协商失败时不创建或截断文件。远端 `create` 通过 gRPC 控制面创建普通文件，返回的句柄用于 HIXL 缓冲读写。`mknod` 也走 gRPC 控制面，不向应用返回文件句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
+配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端默认提供缓冲写能力，仍须协议协商，读写授权分别校验。显式 HIXL 在远端可写或截断的 `Open`、`Create` 前确认写能力，只读 `O_DIRECT` 创建前还要确认 HIXL 读会话。协商失败时不创建或截断文件。远端 `create` 通过 gRPC 控制面创建普通文件，返回的句柄用于 HIXL 缓冲读写。`mknod` 也走 gRPC 控制面，不向应用返回文件句柄。不支持的传输请求在 FUSE `Create` 和 `Open` 边界返回 `EOPNOTSUPP`，避免内核按 `ENOSYS` 回退到 `mknod` 并创建空文件。
 
 显式 `hixl` 与 gRPC 将 `Open`、`Create` 的原始标志交给 Home。请求 `O_DIRECT` 时，只读句柄默认在 Home 使用缓冲 I/O，设置 `ownerfs_peer_forward_o_direct = true` 后保留 `O_DIRECT`；可写句柄始终保留 `O_DIRECT`。显式 HIXL 在访问节点绕过页缓存、OPEN 内联、快照窗口、预取和目录批读，按需传输正文。`auto` 的 `O_DIRECT` 仍走原有非 HIXL 路径。
 
@@ -1460,7 +1464,7 @@ HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）�
 如果 Home 正在提交原写入，恢复查询立即返回可重试状态，由客户端在当前预算内间隔查询。
 后台仅收尾原票据，不重放正文或修改应用已经收到的结果。仍无法确认时，旧会话和未释放的槽继续按原规则隔离。
 
-普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1，协商阶段对其他版本报告不支持。
+普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v2，协商阶段对其他版本报告不支持。
 两种模式都要求请求与应答显式携带有类型的 `memory_kind`；缺省、`unspecified`（`0`）、未知值或两端不一致时均拒绝协商。
 Auto 可在明确报告能力不足时切换到 RDMA 或 gRPC；显式 Fabric HIXL 要求双方配置匹配。Close 必须携带 Home 代际；空代际
 会被拒绝，未收尾会话由过期流程保守处理。原生 engine endpoint 被新进程复用时，已绑定旧代际的 reader 会拒绝复用连接，恢复前需退出旧 reader runtime。
@@ -1504,7 +1508,7 @@ RoCE 直传出现 `roce:device Initialize failed` 时，先保留 SDK 状态码�
 | `fabric_mem_unfold` | `aicpu` 或 `host`。 |
 | `fabric_mem_max_transfer_count_per_batch` | 1–1920，限制 AICPU 内部分批，不控制 AFS 读组大小。 |
 
-OwnerFs HIXL v1 要求双方显式提供 `memory_kind`；不要混部未上线的旧协议原型。切换前先排空并停止双方 Node，再同步更新配置和进程环境后重启。回退 Fabric 时按同样顺序操作，恢复原 RoCE 配置，或将两端恢复为 `transport = "hccs"`、`buffer_pool = true`、`fabric_mem = false`，并移除所有显式的 `fabric_mem_*` 调优字段。如同时回退二进制，恢复与该版本配套的模块及配置（旧版本使用 `export_slots`）。
+OwnerFs HIXL v2 要求双方显式提供 `memory_kind`；不要混部未上线的旧协议原型。切换前先排空并停止双方 Node，再同步更新配置和进程环境后重启。回退 Fabric 时按同样顺序操作，恢复原 RoCE 配置，或将两端恢复为 `transport = "hccs"`、`buffer_pool = true`、`fabric_mem = false`，并移除所有显式的 `fabric_mem_*` 调优字段。如同时回退二进制，恢复与该版本配套的模块及配置（旧版本使用 `export_slots`）。
 
 **A3 双卡 FabricMem**：同一 super-pod 内的两端从[通用 node.toml](../../build/config/examples/afs/node.toml)出发，先核对[版本与配套要求](#hixl-版本与配套要求)，将配套的 `libafs_hixl_fabric.so` 放在 `libafs_hixl.so` 旁。
 
