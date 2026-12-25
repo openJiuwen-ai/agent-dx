@@ -70,7 +70,7 @@ impl UpgradeIndex {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct UpgradeNode {
     pub node_id: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -171,7 +171,7 @@ pub struct UpgradeTask {
 // Only fully settled legacy terminal records may be replaced by a new task.
 // Their probe history is read as evidence, never carried into the v3 workflow.
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct UpgradeTaskWire {
     disconnect_streams_after_seconds: Option<u64>,
     protocol_version: u32,

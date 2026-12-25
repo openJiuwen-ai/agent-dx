@@ -26,6 +26,15 @@ async fn upgrade_authority_fences_scope_revision_session_and_accepted_work() {
         assignment_generation: 2,
         actions: vec!["pause".into(), "resume".into()],
     });
+    // An unknown constraint on a grant must never silently expand its scope.
+    let mut wire = serde_json::to_value(&granted).unwrap();
+    wire["future"] = true.into();
+    assert_eq!(
+        serde_json::from_value::<NodeControl>(wire.clone()).unwrap(),
+        granted
+    );
+    wire["grants"][0]["future_constraint"] = true.into();
+    assert!(serde_json::from_value::<NodeControl>(wire).is_err());
     let mut unversioned = granted.clone();
     unversioned.grants[0].assignment_generation = 0;
     assert!(gate.apply(unversioned).await.is_err());
@@ -46,6 +55,11 @@ async fn upgrade_authority_fences_scope_revision_session_and_accepted_work() {
     assert!(gate.check("business", 2, "pause").is_err());
     drop(accepted);
     closing.await.unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["future"] = true.into();
+    saved["control"]["future"] = true.into();
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     let restarted = UpgradeGate::open(path, "second".into()).unwrap();
     assert!(restarted.may_have_executed().unwrap());
     assert_eq!(restarted.control().unwrap().unwrap().phase, "isolated");

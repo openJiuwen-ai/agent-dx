@@ -2,7 +2,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct LifecyclePolicy {
     /// Zero disables the idle action; this is not an Environment maximum lifetime.
     pub idle_timeout_seconds: u64,
@@ -28,7 +28,7 @@ pub enum CheckpointStorage {
     Shared,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PausePolicy {
     pub retention: RetentionPolicy,
     pub timeout_seconds: u64,
@@ -55,7 +55,7 @@ impl PausePolicy {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RetentionPolicy {
     Ttl { ttl_seconds: u64 },
     Forever,
@@ -86,7 +86,6 @@ impl RetentionPolicy {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RestartPolicy {
     pub max_attempts: u32,
     pub initial_backoff_seconds: u64,

@@ -13,7 +13,6 @@ const fn default_timeout_seconds() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HttpGetProbe {
     pub port: u16,
     #[serde(default = "default_path")]
@@ -21,13 +20,11 @@ pub struct HttpGetProbe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TcpSocketProbe {
     pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecProbe {
     pub command: Vec<String>,
 }
@@ -40,7 +37,6 @@ pub enum ProbeAction<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ReadinessProbe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_get: Option<HttpGetProbe>,
@@ -123,7 +119,6 @@ impl ReadinessProbe {
 
 /// Periodic workload health check evaluated by Platform, never by Activator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Healthcheck {
     #[serde(flatten)]
     pub probe: ReadinessProbe,
@@ -133,6 +128,27 @@ pub struct Healthcheck {
 const fn default_failure_threshold() -> u32 {
     3
 }
+// Flattening buffers the probe fields. Check unmatched top-level keys here
+// and check the action's fields when the buffered probe is deserialized.
+pub(crate) fn healthcheck_input<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Healthcheck>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        #[serde(flatten, deserialize_with = "crate::reject_ignored_fields")]
+        probe: ReadinessProbe,
+        #[serde(default = "default_failure_threshold")]
+        failure_threshold: u32,
+    }
+    Ok(
+        Option::<Input>::deserialize(input)?.map(|value| Healthcheck {
+            probe: value.probe,
+            failure_threshold: value.failure_threshold,
+        }),
+    )
+}
+
 impl Healthcheck {
     pub fn validate(&self) -> ValidationResult {
         self.probe.validate()?;

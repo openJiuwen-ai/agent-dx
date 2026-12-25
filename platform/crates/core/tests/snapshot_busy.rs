@@ -284,3 +284,20 @@ fn catalog_accepts_agent_identifier_byte_limit() {
     .validate()
     .is_err());
 }
+
+#[test]
+fn rolling_upgrade_snapshot_ignores_extensions_but_checks_known_fields() {
+    let expected = snapshot();
+    let mut wire = serde_json::to_value(&expected).unwrap();
+    wire["future"] = true.into();
+    wire["template"]["lifecycle"]["future"] = true.into();
+    wire["template"]["scheduling"]["future"] = true.into();
+    let decoded: Snapshot = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(decoded, expected);
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+    wire["template"]["lifecycle"]["idle_action"] = "unsupported".into();
+    assert!(serde_json::from_value::<Snapshot>(wire).is_err());
+}

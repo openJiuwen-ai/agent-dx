@@ -837,3 +837,50 @@ fn legacy_upgrade_tasks_require_settled_terminal_evidence() {
         legacy["cleaned_canaries"] = serde_json::json!(["old-probe"]);
     }
 }
+
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn rolling_upgrade_accepts_nested_extensions_on_takeover() {
+    let (rig, session, record) = paused_fixture().await;
+    let mut env = serde_json::to_value(session.get("sleep").await.unwrap()).unwrap();
+    env["spec"]["lifecycle"]["future"] = true.into();
+    env["result"]["spec"]["scheduling"]["future"] = true.into();
+    env["spec"]["runtime_profile"]["bootstrap"]["future"] = true.into();
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let _: usize = redis::cmd("HSET")
+        .arg("adx:{test}:control:v1")
+        .arg("environment:sleep")
+        .arg(env.to_string())
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let next = rig.store().await.begin(1).await.unwrap();
+    assert_eq!(next.get("sleep").await.unwrap().result, Some(record));
+    next.request_resume("sleep", 1).await.unwrap();
+    let raw: String = redis::cmd("HGET")
+        .arg("adx:{test}:control:v1")
+        .arg("environment:sleep")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let rewritten: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(rewritten["spec"]["lifecycle"].get("future").is_none());
+    assert!(next.get("sleep").await.unwrap().resume.is_some());
+}
+
+#[test]
+fn rolling_upgrade_task_accepts_extensions_within_protocol() {
+    use adx_coordinator::storage::UpgradeTask;
+    let expected = maintenance_task(false);
+    let mut wire = serde_json::to_value(&expected).unwrap();
+    wire["future"] = true.into();
+    wire["nodes"]["source"]["future"] = true.into();
+    assert_eq!(
+        serde_json::from_value::<UpgradeTask>(wire.clone()).unwrap(),
+        expected
+    );
+    wire["protocol_version"] = 4.into();
+    assert!(serde_json::from_value::<UpgradeTask>(wire).is_err());
+}

@@ -7,7 +7,6 @@ pub const SESSION_TTL_HEADER: &str = "x-adx-session-ttl-seconds";
 pub const DEFAULT_SESSION_TTL_SECONDS: u32 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionScope {
     pub tenant: String,
     pub template: String,
@@ -33,7 +32,6 @@ impl SessionScope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdmissionRequest {
     pub scope: SessionScope,
     pub request_id: String,

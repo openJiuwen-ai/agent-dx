@@ -4,7 +4,7 @@ use crate::ValidationResult;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct LifecyclePolicy {
     /// Zero disables idle reclamation. Open business streams count as activity.
     pub idle_timeout_seconds: u64,
@@ -44,7 +44,7 @@ pub enum IdleAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct PausePolicy {
     pub retention: RetentionPolicy,
     pub timeout_seconds: u64,

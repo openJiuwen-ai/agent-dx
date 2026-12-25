@@ -16,6 +16,8 @@ Hello 验证成功后的 Running 状态就是 Ready 通知。adxlet 等待通知
 
 ## 双向消息
 
+控制流的 `operation_json` 和 `status_json` 内嵌 JSON。Prepare、Abort、Finish 和探针失败信息允许附加字段，接收方只使用已知字段。新增操作类型、改变执行身份或修订号语义仍需单独处理兼容性。
+
 - Execd → adxlet：完整控制状态变化，包括 Initializing、Ready、probe 最终 failure、checkpoint 请求/绝对截止时间、Prepared、Resumed、Restored、Failed；重连始终发送完整快照。
 - adxlet → Execd：Status、Quiesce、Prepare、Abort、Finish。消息复用现有控制状态机，携带原有 identity、operation_id、expected_revision。
 - Execd → adxlet：按 request_id 返回控制结果或稳定错误类别 INVALID / CONFLICT / UNAVAILABLE。

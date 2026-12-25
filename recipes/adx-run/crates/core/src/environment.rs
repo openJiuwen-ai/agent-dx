@@ -27,12 +27,15 @@ pub struct ExecutionSpec {
     pub working_dir: String,
     pub user: Option<String>,
     pub env: BTreeMap<String, String>,
+    #[serde(deserialize_with = "crate::reject_ignored_fields")]
     pub resources: Resources,
     #[serde(
         default,
+        deserialize_with = "crate::reject_ignored_fields",
         skip_serializing_if = "crate::lifecycle::LifecyclePolicy::is_default"
     )]
     pub lifecycle: crate::lifecycle::LifecyclePolicy,
+    #[serde(deserialize_with = "crate::reject_ignored_fields")]
     pub service: Vec<Service>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::network::TemplateNetwork>,
@@ -40,9 +43,17 @@ pub struct ExecutionSpec {
     pub mounts: Vec<crate::mounts::Mount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_timeout_seconds: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::reject_ignored_fields",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub readiness_probe: Option<crate::probes::ReadinessProbe>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::probes::healthcheck_input",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub healthcheck: Option<crate::probes::Healthcheck>,
 }
 impl From<&TemplateVersion> for ExecutionSpec {

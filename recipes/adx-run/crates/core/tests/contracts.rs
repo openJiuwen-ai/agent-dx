@@ -16,6 +16,56 @@ fn template_preserves_shared_http_ws_port() {
 }
 
 #[test]
+fn template_extensions_are_ignored_only_on_read() {
+    let mut wire = template();
+    wire["lifecycle"] = json!({"pause": {}});
+    wire["readiness_probe"] = json!({"tcp_socket":{"port":8080}});
+    wire["healthcheck"] = json!({"http_get":{"port":8080},"failure_threshold":5});
+    let version: TemplateVersion = serde_json::from_value(wire.clone()).unwrap();
+    let draft = TemplateDraft::from(&version);
+    let execution = environment::ExecutionSpec::from(&version);
+    let publish = serde_json::to_value(&draft).unwrap();
+    let create = serde_json::to_value(&execution).unwrap();
+    assert_eq!(
+        serde_json::from_value::<TemplateDraft>(publish.clone()).unwrap(),
+        draft
+    );
+    assert_eq!(
+        serde_json::from_value::<environment::ExecutionSpec>(create.clone()).unwrap(),
+        execution
+    );
+    for pointer in [
+        "/service/0",
+        "/resources",
+        "/lifecycle",
+        "/lifecycle/pause",
+        "/readiness_probe",
+        "/readiness_probe/tcp_socket",
+        "/healthcheck",
+        "/healthcheck/http_get",
+    ] {
+        let extend = |mut value: serde_json::Value| {
+            value.pointer_mut(pointer).unwrap()["future"] = true.into();
+            value
+        };
+        assert_eq!(
+            serde_json::from_value::<TemplateVersion>(extend(wire.clone())).unwrap(),
+            version
+        );
+        let publish = extend(publish.clone());
+        assert!(
+            serde_json::from_value::<TemplateDraft>(publish).is_err(),
+            "{pointer}"
+        );
+        let create = extend(create.clone());
+        assert!(
+            serde_json::from_value::<environment::ExecutionSpec>(create).is_err(),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
 fn keys_include_every_scope_component_without_delimiter_collisions() {
     assert_ne!(encode_key(&["a:b", "c"]), encode_key(&["a", "b:c"]));
     assert_ne!(
@@ -46,7 +96,12 @@ fn binding_identity_round_trips_between_wire_scope_and_target() {
         "service": [{"protocol": "ws", "port": 8080}]
     });
     let resolved: adx_agent_core::activator::Target = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(serde_json::to_value(resolved).unwrap(), wire);
+    assert_eq!(serde_json::to_value(&resolved).unwrap(), wire);
+    let mut extended = wire.clone();
+    extended["binding"]["future"] = true.into();
+    extended["binding"]["current"]["future"] = true.into();
+    let next: activator::Target = serde_json::from_value(extended).unwrap();
+    assert_eq!(next.binding, resolved.binding);
 
     let urn = "urn:adx:template:assistant:1";
     let target: adx_agent_core::target::Target = urn.parse().unwrap();
@@ -117,7 +172,12 @@ fn managed_template_inherits_image_process_without_overrides() {
     ] {
         let mut changed = wire.clone();
         changed[field] = value;
-        assert!(serde_json::from_value::<TemplateVersion>(changed).is_err());
+        // The persisted version is read across upgrades. The publication
+        // request must still reject attempts to override the image process.
+        let restored: TemplateVersion = serde_json::from_value(changed.clone()).unwrap();
+        assert_eq!(restored, template);
+        changed.as_object_mut().unwrap().remove("version");
+        assert!(serde_json::from_value::<TemplateDraft>(changed).is_err());
     }
 }
 
@@ -256,6 +316,11 @@ fn an_activation_that_does_not_wait_keeps_the_wire_form_of_an_older_request() {
     let mut waiting = request;
     waiting.wait_ready = true;
     assert_eq!(serde_json::to_value(&waiting).unwrap()["wait_ready"], true);
-    let decoded: activator::ActivationRequest = serde_json::from_value(wire).unwrap();
+    let decoded: activator::ActivationRequest = serde_json::from_value(wire.clone()).unwrap();
     assert!(!decoded.wait_ready);
+    let mut extended = wire;
+    extended["future"] = true.into();
+    let next: activator::ActivationRequest = serde_json::from_value(extended).unwrap();
+    assert_eq!(next.scope, scope);
+    assert!(!next.wait_ready);
 }

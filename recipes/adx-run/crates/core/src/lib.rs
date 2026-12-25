@@ -16,7 +16,7 @@ pub mod prewarm;
 pub mod probes;
 pub mod service_pool;
 pub mod session;
-pub use adx_core::redis_url;
+pub use adx_core::{redis_url, reject_ignored_fields};
 pub mod target;
 pub mod transport;
 pub mod volumes;
@@ -77,7 +77,6 @@ fn hex_key(bytes: Vec<u8>) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Scope {
     pub tenant: String,
     pub template: String,
@@ -168,14 +167,12 @@ pub enum Protocol {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Service {
     pub protocol: Protocol,
     pub port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Resources {
     pub cpu_millis: u64,
     pub memory_mib: u64,
@@ -229,9 +226,11 @@ pub struct TemplateDraft {
     pub prefer_golden_snapshot_source: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(deserialize_with = "reject_ignored_fields")]
     pub resources: Resources,
     #[serde(
         default,
+        deserialize_with = "reject_ignored_fields",
         skip_serializing_if = "lifecycle::LifecyclePolicy::is_default"
     )]
     pub lifecycle: lifecycle::LifecyclePolicy,
@@ -239,20 +238,27 @@ pub struct TemplateDraft {
     pub mounts: Vec<mounts::Mount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<volumes::VolumeSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "reject_ignored_fields")]
     pub service: Vec<Service>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<network::TemplateNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_timeout_seconds: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::reject_ignored_fields",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub readiness_probe: Option<probes::ReadinessProbe>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::probes::healthcheck_input",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub healthcheck: Option<probes::Healthcheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TemplateVersion {
     pub name: String,
     pub version: String,
@@ -506,7 +512,6 @@ pub enum BindingPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AgentBinding {
     pub scope: Scope,
     pub generation: String,
@@ -525,7 +530,6 @@ pub struct AgentBinding {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreationAttempt {
     pub number: u64,
     pub retry_after_unix_ms: u64,
@@ -533,7 +537,6 @@ pub struct CreationAttempt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EnvironmentRef {
     pub version: String,
     pub environment_id: String,
@@ -563,7 +566,6 @@ pub enum SecondaryIntent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SecondaryEnv {
     pub environment: EnvironmentRef,
     pub intent: SecondaryIntent,

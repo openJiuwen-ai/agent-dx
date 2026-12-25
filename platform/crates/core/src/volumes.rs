@@ -60,7 +60,7 @@ pub enum AccessMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum VolumeSource {
     Directory {
         storage_domain: String,
@@ -190,7 +190,6 @@ impl VolumeSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
     pub tenant_id: String,
     pub id: String,

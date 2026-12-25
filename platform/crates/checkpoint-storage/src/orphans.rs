@@ -5,7 +5,6 @@ use adx_core::Result;
 use object_store::ObjectStoreExt;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(super) struct UploadOwner {
     pub version: u32,
     pub node_id: String,
