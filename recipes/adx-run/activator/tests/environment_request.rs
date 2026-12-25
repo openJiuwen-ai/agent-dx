@@ -1,5 +1,6 @@
 use adx_activator::environment_request::{
-    create_input, operation_id, pause_input, pause_operation_id, pause_timeout_seconds, paused,
+    create_input, operation_id, pause_input, pause_operation_id, pause_timeout_seconds,
+    pause_unique_operation_id, paused, resume_operation_id, resumed,
 };
 use adx_agent_core::environment::{CreateEnvironment, EnvironmentError, EnvironmentPhase};
 use adx_agent_core::network::PlatformEgress;
@@ -353,4 +354,66 @@ fn paused_response_validates_identity_and_state() {
         paused("tenant", "adx-id", &running),
         Err(EnvironmentError::OutcomeUnknown(_))
     ));
+}
+
+#[test]
+fn resume_operation_id_is_prefixed_deterministic_and_distinct_from_pause() {
+    let id = resume_operation_id("tenant", "adx-id").unwrap();
+    assert!(
+        id.starts_with("resume-activator-"),
+        "Platform requires the resume- prefix on x-adx-request-id: {id}"
+    );
+    assert_eq!(id, resume_operation_id("tenant", "adx-id").unwrap());
+    assert_ne!(id, pause_operation_id("tenant", "adx-id").unwrap());
+    for (tenant, id) in [("", "adx-id"), ("tenant", ""), ("tenant", "../bad")] {
+        assert!(matches!(
+            resume_operation_id(tenant, id),
+            Err(EnvironmentError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn explicit_pause_identity_is_new_for_every_request() {
+    let first = pause_unique_operation_id("tenant", "adx-id").unwrap();
+    let second = pause_unique_operation_id("tenant", "adx-id").unwrap();
+    // Repeating the identity of an earlier pause is rejected once the Environment resumed.
+    assert_ne!(first, second);
+    for id in [&first, &second] {
+        let identifier = id.strip_prefix("pause-").expect("platform pause prefix");
+        assert!(identifier.starts_with("activator-"), "{id}");
+        assert!(identifier.len() <= 128, "{id}");
+        assert_ne!(
+            Some(id.as_str()),
+            pause_operation_id("tenant", "adx-id").ok().as_deref()
+        );
+    }
+    for (tenant, id) in [("", "adx-id"), ("tenant", ""), ("tenant", "../bad")] {
+        assert!(matches!(
+            pause_unique_operation_id(tenant, id),
+            Err(EnvironmentError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn resumed_response_requires_the_committed_running_state() {
+    let value = json!({"environmentId":"adx-id","state":"running"});
+    let observed = resumed("tenant", "adx-id", &value).unwrap();
+    assert_eq!(observed.id, "adx-id");
+    assert_eq!(observed.phase, EnvironmentPhase::Running);
+    assert!(observed.ready);
+    assert_eq!(observed.failure, None);
+    // Platform acknowledges resume only after committing Running. Anything else,
+    // including another Environment, is an unknown outcome and never success.
+    for value in [
+        json!({"environmentId":"adx-id","state":"paused"}),
+        json!({"environmentId":"adx-other","state":"running"}),
+        json!({"environmentId":"adx-id"}),
+    ] {
+        assert!(matches!(
+            resumed("tenant", "adx-id", &value),
+            Err(EnvironmentError::OutcomeUnknown(_))
+        ));
+    }
 }

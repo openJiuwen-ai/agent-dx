@@ -308,6 +308,82 @@ impl ManagedService {
             .await
     }
 
+    /// Explicit activation of one Binding with the Platform state of the Environment it
+    /// selected. A missing Binding is created with the raw initialization input; an
+    /// existing Binding is returned unchanged and ignores it. With `wait_ready`, the
+    /// Activator keeps the request open until that Environment is ready.
+    pub async fn activate(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+        parameters: Option<&mounts::Parameters>,
+        wait_ready: bool,
+    ) -> Result<activator::BindingStatus> {
+        scope.validate().map_err(Error::Invalid)?;
+        let parameters = parameters.map(adx_agent_core::parameters::encode);
+        let status = ctx
+            .run(
+                self.control
+                    .activate_binding(ctx, scope, parameters.as_deref(), wait_ready),
+            )
+            .await?;
+        Self::check_status_scope(scope, &status)?;
+        if status.binding.phase != BindingPhase::Active
+            || status.binding.generation.is_empty()
+            || status.binding.current.environment_id.is_empty()
+        {
+            return Err(Error::Unavailable(
+                "Activator target identity mismatch".into(),
+            ));
+        }
+        Ok(status)
+    }
+
+    /// Binding together with the Platform state of its current Environment.
+    pub async fn binding_status(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+    ) -> Result<activator::BindingStatus> {
+        scope.validate().map_err(Error::Invalid)?;
+        let status = ctx.run(self.control.binding_status(ctx, scope)).await?;
+        Self::check_status_scope(scope, &status)?;
+        Ok(status)
+    }
+
+    /// Pause the current Environment; the Binding identity is unchanged.
+    pub async fn pause(
+        &self,
+        ctx: &RequestContext,
+        request: &activator::PauseRequest,
+    ) -> Result<activator::BindingStatus> {
+        request.scope.validate().map_err(Error::Invalid)?;
+        let status = ctx.run(self.control.pause(ctx, request)).await?;
+        Self::check_status_scope(&request.scope, &status)?;
+        Ok(status)
+    }
+
+    /// Resume the current Environment; returns after Platform reports it Running.
+    pub async fn resume(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+    ) -> Result<activator::BindingStatus> {
+        scope.validate().map_err(Error::Invalid)?;
+        let status = ctx.run(self.control.resume(ctx, scope)).await?;
+        Self::check_status_scope(scope, &status)?;
+        Ok(status)
+    }
+
+    fn check_status_scope(scope: &Scope, status: &activator::BindingStatus) -> Result<()> {
+        if status.binding.scope != *scope {
+            return Err(Error::Unavailable(
+                "Activator returned another AgentBinding".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Each request validates the service; the Activator may reuse a cached AgentBinding binding.
     pub async fn resolve(
         &self,
@@ -424,6 +500,7 @@ impl ManagedService {
                 bypass_cache: input.bypass_cache,
                 parameters: input.parameters.map(<[u8]>::to_vec),
                 reuse_subject_binding: input.reuse_subject_binding,
+                wait_ready: false,
             },
             service: activator::ServiceSelector { protocol, port },
         };

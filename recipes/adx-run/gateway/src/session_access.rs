@@ -167,7 +167,9 @@ impl AgentApi {
             request_id,
             owner: owner.into(),
             service: ServiceSelector {
-                protocol: access.protocol,
+                protocol: access.protocol.ok_or_else(|| {
+                    Error::Invalid("template service access requires a protocol".into())
+                })?,
                 port: access.port,
             },
             ttl_seconds: if transient {
