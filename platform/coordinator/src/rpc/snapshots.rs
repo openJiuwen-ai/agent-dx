@@ -480,7 +480,14 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                 };
                 match &principal {
                     Principal::ApiServer => {
-                        tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?
+                        tenant(r.caller.as_ref(), &snapshot.template.tenant_id)?;
+                        // Withdraw the public handle at the delete CAS. Nodes still
+                        // need the descriptor to complete an admitted restore.
+                        if snapshot.state == SnapshotState::Deleting
+                            && snapshot.deferred_reclamation
+                        {
+                            return Err(Status::not_found("snapshot not found"));
+                        }
                     }
                     Principal::Node(id)
                         if ready(&state, id)

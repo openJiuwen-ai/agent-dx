@@ -719,6 +719,38 @@ async fn deletion_observes_the_restore_joining_before_it() {
     assert!(retired.references.contains(&reader));
 }
 
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn deletion_fences_a_restore_waiting_for_the_same_snapshot() {
+    let rig = transport_test_redis::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    session.refresh_inspection_inventory().await.unwrap();
+    let artifact = publish_reader_input(&session, "fs:a6718340-43ac-421e-94a3-1753df70835f").await;
+    let (guard, observed, _) = session.begin_snapshot_delete("input").await.unwrap();
+    let mut acquire = Box::pin(session.acquire_snapshot(
+        "input",
+        "tenant",
+        Reference::Restore {
+            environment_id: "late".into(),
+        },
+    ));
+    assert!(futures_util::poll!(tokio::task::unconstrained(acquire.as_mut())).is_pending());
+    let (snapshot, raw) = observed.unwrap();
+    let retired = session
+        .delete_observed_snapshot(snapshot, &raw)
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(matches!(acquire.await, Err(Error::Conflict)));
+    assert!(retired.collectable());
+    let _deletion = session
+        .claim_maintenance_artifact_deletion(&artifact, Some("input"))
+        .await
+        .unwrap();
+    session.finish_snapshot_deletion(&retired).await.unwrap();
+}
+
 // A restore deletion may already have removed the Environment in Redis. A
 // brief reference-status scan must not fail its owned completion.
 #[cfg(test)]

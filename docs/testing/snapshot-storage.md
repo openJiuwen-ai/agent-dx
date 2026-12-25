@@ -195,7 +195,7 @@ API Server 即使配置 `local_first`，带 `snapshotId` 的创建也直接进�
 避免任意入口节点绕过偏好。SDK 调用保持 `Environment.create(snapshot_id, ...)`。
 
 分布式文件系统上的普通 Snapshot 只有在捕获时验证并记录了延迟回收能力，才支持带活跃引用的逻辑删除。删除请求通过 Redis CAS 关闭新引用，
-已获取恢复引用的执行仍可重试。名称可重新使用，底层 UUID 不重复使用。Coordinator 在
+公开列表不再展示该快照，按 ID 查询返回 HTTP 404。已获取恢复引用的执行仍可重试，节点可继续读取原制品。名称可重新使用，底层 UUID 不重复使用。Coordinator 在
 所有恢复、执行与失联节点的保护引用释放后才能回收。Golden 和模板绑定沿用原有规则。
 
 在双挂载模式下，先初始化同一前缀的 `store-id` 和 `store-scope`，再启动匹配的 sandboxd。
