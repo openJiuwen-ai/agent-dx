@@ -167,6 +167,9 @@ pub struct EnvironmentObservation {
     #[serde(default)]
     pub creation_generation: Option<u64>,
     pub message: Option<String>,
+    /// Platform's terminal observation for the execution, when it recorded one.
+    #[serde(default)]
+    pub failure: Option<adx_core::RuntimeFailure>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
@@ -347,6 +350,37 @@ pub trait Environment: Send + Sync {
 
     /// Replay the same candidate pause operation and arguments while its outcome is unknown.
     async fn pause_candidate(
+        &self,
+        tenant: &str,
+        id: &str,
+        timeout_seconds: u64,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        self.pause(tenant, id, timeout_seconds).await
+    }
+
+    /// Resume a paused Environment. Returns only after the Platform durably publishes
+    /// Running; callers must not treat a transport timeout as success. Idempotent for a
+    /// stable tenant/id: resuming a Running Environment returns its current observation.
+    /// A deployment that cannot resume returns `Unsupported`.
+    async fn resume(
+        &self,
+        _tenant: &str,
+        _id: &str,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        Err(EnvironmentError::Unsupported(
+            "Environment resume unavailable".into(),
+        ))
+    }
+
+    /// Pause with an operation identity that is new for this call.
+    ///
+    /// The platform accepts an operation identity for one state transition. Repeating it
+    /// is safe only while the pause it started is still the current state; after the
+    /// Environment resumed, a pause that repeats an earlier identity is rejected. Each
+    /// pause that follows a resume therefore needs a new identity. A retry of a finished
+    /// pause never reaches the platform, because the caller observes the paused state first.
+    /// Implementations that cannot vary the identity keep the behavior of [`Self::pause`].
+    async fn pause_with_new_identity(
         &self,
         tenant: &str,
         id: &str,

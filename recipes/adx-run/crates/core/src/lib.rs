@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activator;
 pub mod cache;
+pub mod capabilities;
 pub mod environment;
 pub mod error;
 pub mod lifecycle;

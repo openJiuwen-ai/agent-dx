@@ -38,6 +38,7 @@ impl Environment for Platform {
             creation_generation: None,
             runtime_id: None,
             message: None,
+            failure: None,
         };
         self.0.lock().unwrap().insert(r.id.clone(), value.clone());
         Ok(value)
