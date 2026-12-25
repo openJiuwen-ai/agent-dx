@@ -42,6 +42,7 @@ use crate::node::vfs::ownerfs::{
     PeerBatchFile,
 };
 
+pub(crate) mod probe;
 mod write;
 
 const MAX_OWNER_HIXL_SESSIONS: usize = 64;
@@ -72,6 +73,14 @@ pub(crate) trait OwnerWindowSource: Send + Sync {
         peer: &str,
         access: &PresentedRootAccess,
     ) -> afs_error::Result<()>;
+    /// Sources without authoritative holder fencing keep their receipts.
+    fn write_session_lifetime(
+        &self,
+        _peer: &str,
+        _session: &str,
+    ) -> afs_error::Result<Option<std::sync::Weak<()>>> {
+        Ok(None)
+    }
     /// Returns the authorized handle's required memory alignment (1 for buffered I/O).
     fn authorize_write(
         &self,
@@ -175,6 +184,14 @@ impl OwnerWindowSource for OwnerFsPeerExecutor {
         access: &PresentedRootAccess,
     ) -> afs_error::Result<()> {
         OwnerFsPeerExecutor::authorize_transport(self, peer, access)
+    }
+
+    fn write_session_lifetime(
+        &self,
+        peer: &str,
+        session: &str,
+    ) -> afs_error::Result<Option<std::sync::Weak<()>>> {
+        self.track_write_session(peer, session).map(Some)
     }
 
     fn authorize_write(
@@ -297,6 +314,7 @@ pub struct OwnerHixlService {
     lane_count: usize,
     source: Arc<dyn OwnerWindowSource>,
     transfers: Arc<HomeTransfers>,
+    pub(super) receipts: super::write_receipt::WriteReceipts,
     batch_snapshots: Arc<Mutex<VecDeque<BatchDirectorySnapshot>>>,
     metrics: Option<HixlMetrics>,
     owner_metrics: Option<OwnerRpcMetrics>,
@@ -382,6 +400,7 @@ impl OwnerHixlService {
             provider,
             source,
             transfers: Arc::new(HomeTransfers::default()),
+            receipts: Default::default(),
             batch_snapshots: Arc::new(Mutex::new(VecDeque::new())),
             metrics: None,
             owner_metrics: None,
@@ -399,6 +418,16 @@ impl OwnerHixlService {
             .ok()
             .map(|offer| offer.clone())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_sessions_for_test(&self) -> usize {
+        self.lock_registry()
+            .unwrap()
+            .sessions
+            .values()
+            .filter(|session| !session.closed)
+            .count()
     }
 
     #[cfg(test)]
@@ -2321,6 +2350,11 @@ struct ReadRecord {
 
 /// The admitted prepare a read id answers on replay.
 enum Admitted {
+    Probe {
+        request: afs_protocol::node_data::OwnerProbeHixlRequest,
+        reply: OwnerPrepareReadHixlReply,
+        local_address: usize,
+    },
     Window {
         request: OwnerPrepareReadHixlRequest,
         reply: OwnerPrepareReadHixlReply,
@@ -2334,14 +2368,14 @@ enum Admitted {
 impl Admitted {
     fn slots(&self) -> &[OwnerHixlSlot] {
         match self {
-            Self::Window { reply, .. } => &reply.slots,
+            Self::Window { reply, .. } | Self::Probe { reply, .. } => &reply.slots,
             Self::Batch { reply, .. } => &reply.slots,
         }
     }
 
     fn engine_generation(&self) -> u64 {
         match self {
-            Self::Window { reply, .. } => reply.engine_generation,
+            Self::Window { reply, .. } | Self::Probe { reply, .. } => reply.engine_generation,
             Self::Batch { reply, .. } => reply.engine_generation,
         }
     }
@@ -2418,6 +2452,8 @@ impl Tombstones {
     }
 }
 
+#[cfg(test)]
+mod receipt_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

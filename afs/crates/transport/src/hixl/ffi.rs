@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 
-use super::{HIXL_UNSUPPORTED, NativeCallError};
+use super::{HixlError, HixlErrorKind, HixlPhase, NativeCallError, StartupFallback};
 
 const MODULE_NAME: &str = "libafs_hixl.so";
 const ABI_VERSION: u32 = 1;
@@ -61,7 +61,7 @@ pub(super) struct Capabilities {
     hdk: [u8; 128],
     cann_runtime: [u8; 128],
     hixl: [u8; 128],
-    reserved: [u8; 128],
+    pub(super) reserved: [u8; 128],
     soc: [u8; 128],
     auto_connect: u32,
     client_server_comm: u32,
@@ -277,11 +277,10 @@ impl Api {
     }
 
     pub(super) fn async_read(&self) -> Result<&AsyncReadApi, NativeCallError> {
-        self.async_read.as_ref().ok_or_else(|| {
-            load_error(
-                "async READ requires both afs_hixl_submit_read and afs_hixl_poll_read",
-                false,
-            )
+        self.async_read.as_ref().ok_or_else(|| NativeCallError {
+            message: "async READ requires both afs_hixl_submit_read and afs_hixl_poll_read".into(),
+            status: None,
+            accepted: false,
         })
     }
 }
@@ -290,12 +289,12 @@ struct LoadedModule {
     // Never unload: rejected startup or shutdown can retain native runtimes,
     // and CANN may still run C/C++ exit handlers after the Node stops.
     _library: Library,
-    api: Result<Api, NativeCallError>,
+    api: Result<Api, HixlError>,
 }
 
-static MODULE: OnceLock<Result<LoadedModule, NativeCallError>> = OnceLock::new();
+static MODULE: OnceLock<Result<LoadedModule, HixlError>> = OnceLock::new();
 
-pub(super) fn api() -> Result<&'static Api, NativeCallError> {
+pub(super) fn api() -> Result<&'static Api, HixlError> {
     MODULE
         .get_or_init(|| load(module_path()?))
         .as_ref()
@@ -303,34 +302,31 @@ pub(super) fn api() -> Result<&'static Api, NativeCallError> {
         .map_err(Clone::clone)
 }
 
-fn module_path() -> Result<PathBuf, NativeCallError> {
+fn module_path() -> Result<PathBuf, HixlError> {
     if let Some(path) = std::env::var_os("AFS_HIXL_MODULE") {
         let path = PathBuf::from(path);
         if !path.is_absolute() {
-            return Err(load_error(
-                "AFS_HIXL_MODULE must be an absolute path",
-                false,
-            ));
+            return Err(load_error("AFS_HIXL_MODULE must be an absolute path", None));
         }
         return Ok(path);
     }
     std::env::current_exe()
         .map(|path| path.with_file_name(MODULE_NAME))
-        .map_err(|error| load_error(format!("cannot locate HIXL module: {error}"), false))
+        .map_err(|error| load_error(format!("cannot locate HIXL module: {error}"), None))
 }
 
-fn load(path: PathBuf) -> Result<LoadedModule, NativeCallError> {
+fn load(path: PathBuf) -> Result<LoadedModule, HixlError> {
     let label = path.display();
     let metadata = path.metadata().map_err(|error| {
         load_error(
             format!("HIXL module {label}: {error}"),
-            error.kind() == ErrorKind::NotFound,
+            (error.kind() == ErrorKind::NotFound).then_some(StartupFallback::ModuleMissing),
         )
     })?;
     if !metadata.is_file() {
         return Err(load_error(
             format!("HIXL module {label} is not a file"),
-            false,
+            None,
         ));
     }
     // SAFETY: the absolute path selects deployment-provided code. Resolve every
@@ -345,11 +341,11 @@ fn load(path: PathBuf) -> Result<LoadedModule, NativeCallError> {
                 message.ends_with(": cannot open shared object file: No such file or directory");
             load_error(
                 format!("cannot load HIXL module {label}: {message}"),
-                missing,
+                missing.then_some(StartupFallback::DependencyMissing),
             )
         })?;
     let api = resolve(&library)
-        .map_err(|message| load_error(format!("HIXL module {label}: {message}"), false));
+        .map_err(|message| load_error(format!("HIXL module {label}: {message}"), None));
     Ok(LoadedModule {
         _library: library,
         api,
@@ -372,11 +368,15 @@ fn resolve(library: &Library) -> Result<Api, String> {
     Api::resolve(library).map_err(|error| format!("incomplete ABI {ABI_VERSION}: {error}"))
 }
 
-fn load_error(message: impl Into<String>, unavailable: bool) -> NativeCallError {
-    NativeCallError {
-        status: unavailable.then_some(HIXL_UNSUPPORTED),
-        message: message.into(),
-        accepted: false,
+fn load_error(message: impl Into<String>, unavailable: Option<StartupFallback>) -> HixlError {
+    match unavailable {
+        Some(reason) => HixlError::unavailable(HixlPhase::Initialize, reason, message),
+        None => HixlError::new(
+            HixlPhase::Initialize,
+            HixlErrorKind::NativeFailure,
+            None,
+            message,
+        ),
     }
 }
 
@@ -473,7 +473,7 @@ mod tests {
         );
         let loaded = load(module).unwrap_or_else(|error| panic!("{}", error.message));
         let error = loaded.api.err().unwrap();
-        assert_eq!(error.status, None);
+        assert_eq!(error.startup_fallback, None);
         assert!(error.message.contains("missing ABI version probe"));
     }
 
@@ -482,12 +482,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let module = temp.path().join(MODULE_NAME);
         let missing = load(module.clone()).err().unwrap();
-        assert_eq!(missing.status, Some(HIXL_UNSUPPORTED));
+        assert_eq!(
+            missing.startup_fallback,
+            Some(StartupFallback::ModuleMissing)
+        );
         assert!(missing.message.contains(MODULE_NAME));
 
         fs::write(&module, "not a shared library").unwrap();
         let invalid = load(module.clone()).err().unwrap();
-        assert_eq!(invalid.status, None);
+        assert_eq!(invalid.startup_fallback, None);
 
         let wrong_abi = temp.path().join("wrong-abi.so");
         compile(
@@ -497,7 +500,7 @@ mod tests {
         );
         let incompatible = load(wrong_abi).unwrap_or_else(|error| panic!("{}", error.message));
         let error = incompatible.api.err().unwrap();
-        assert_eq!(error.status, None);
+        assert_eq!(error.startup_fallback, None);
         assert!(
             error
                 .message
@@ -516,7 +519,7 @@ mod tests {
         );
         let stale = load(stale).unwrap_or_else(|error| panic!("{}", error.message));
         let error = stale.api.err().unwrap();
-        assert_eq!(error.status, None);
+        assert_eq!(error.startup_fallback, None);
         assert!(error.message.contains("afs_hixl_start_v1"));
 
         let library = temp.path().join("libafs_test_hixl_dependency.so");
@@ -531,7 +534,10 @@ mod tests {
         );
         fs::remove_file(library).unwrap();
         let missing_dependency = load(module).err().unwrap();
-        assert_eq!(missing_dependency.status, Some(HIXL_UNSUPPORTED));
+        assert_eq!(
+            missing_dependency.startup_fallback,
+            Some(StartupFallback::DependencyMissing)
+        );
         assert!(
             missing_dependency
                 .message

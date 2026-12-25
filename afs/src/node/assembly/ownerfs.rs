@@ -116,6 +116,7 @@ impl vfs::ownerfs::RemoteFilesFactory for OwnerFilesFactory {
 
 /// What `assemble` hands to the later stages.
 pub(super) struct OwnerFsAssembly {
+    pub(super) rdma_device: Option<String>,
     pub(super) instance: Option<Arc<vfs::ownerfs::OwnerFs>>,
     /// Present only with `experimental_ownerfs_workspace_bind`; taken by
     /// `start_workspace_bind_root_commands`.
@@ -141,6 +142,13 @@ pub(super) async fn assemble(
     let timeout = startup.timeout;
     let mut workspace_bind_root_control = None;
     let mut outlet_control = None;
+    let hixl_reader = hixl.reader();
+    let (owner_data_mode, rdma_device) = super::hixl::owner_transport(
+        cfg.data_mode,
+        hixl_reader.is_some(),
+        cfg.rdma_device.as_deref(),
+    );
+    let rdma_device = rdma_device.map(str::to_owned);
     let ownerfs_instance = if cfg.ownerfs {
         let endpoint = meta_endpoint.expect("OwnerFs checked meta_endpoint");
         let root_meta = Arc::new(rpc::meta::GrpcRootMeta::new(
@@ -154,8 +162,7 @@ pub(super) async fn assemble(
         let recovery_disk = disk.clone();
         let recovery_node_id = cfg.id.clone();
         let recovery_session_id = session_id.clone();
-        let owner_data_mode = cfg.data_mode;
-        if owner_data_mode == rpc::peer::DataMode::Rdma && cfg.rdma_device.is_none() {
+        if owner_data_mode == rpc::peer::DataMode::Rdma && rdma_device.is_none() {
             return Err(afs_error::Error::coded(
                 afs_error::CONFIG_INVALID,
                 "OwnerFs RDMA requires rdma_device",
@@ -165,7 +172,7 @@ pub(super) async fn assemble(
         #[cfg(feature = "rdma")]
         if (owner_data_mode == rpc::peer::DataMode::Rdma
             || (owner_data_mode == rpc::peer::DataMode::Auto && !cfg.dfs))
-            && let Some(device) = cfg.rdma_device.clone()
+            && let Some(device) = rdma_device.clone()
         {
             crate::node::bridge::spawn_blocking(move || {
                 afs_transport::rdma::RdmaEndpoint::open(&device)
@@ -182,12 +189,12 @@ pub(super) async fn assemble(
             runtime: tokio::runtime::Handle::current(),
             metrics: owner_rpc_metrics.clone(),
             data_mode: owner_data_mode,
-            rdma_device: cfg.rdma_device.clone(),
+            rdma_device: rdma_device.clone(),
             timeout,
             rdma_admission: Arc::new(tokio::sync::Semaphore::new(
                 rpc::peer::OWNER_RDMA_MAX_CLIENT_WINDOWS,
             )),
-            hixl_reader: hixl.reader(),
+            hixl_reader,
             hixl_trusted_peers: cfg.hixl.trusted_peers.iter().cloned().collect(),
         });
         let recovery_root_meta = root_meta.clone();
@@ -300,6 +307,7 @@ pub(super) async fn assemble(
         None
     };
     Ok(OwnerFsAssembly {
+        rdma_device,
         instance: ownerfs_instance,
         workspace_bind_root_control,
         outlet_control,

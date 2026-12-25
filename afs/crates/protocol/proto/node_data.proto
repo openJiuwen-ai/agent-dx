@@ -338,6 +338,7 @@ service OwnerFiles {
   rpc Open(OwnerOpenRequest) returns (OwnerOpenReply);
   rpc Readlink(OwnerReadlinkRequest) returns (OwnerReadlinkReply);
   rpc Read(OwnerReadRequest) returns (OwnerReadReply);
+  rpc QueryWriteResult(OwnerQueryWriteResultRequest) returns (OwnerWriteReply);
   rpc Write(OwnerWriteRequest) returns (OwnerWriteReply);
   rpc CopyFileRange(OwnerCopyFileRangeRequest) returns (OwnerCopyFileRangeReply);
   rpc Flush(OwnerFlushRequest) returns (OwnerFlushReply);
@@ -352,6 +353,7 @@ service OwnerFiles {
   // Optional HIXL read-ahead windows for read-only remote opens.
   rpc NegotiateHixl(OwnerNegotiateHixlRequest) returns (OwnerNegotiateHixlReply);
   rpc ControlHixlLink(OwnerHixlLinkRequest) returns (OwnerHixlLinkReply);
+  rpc ProbeHixl(OwnerProbeHixlRequest) returns (OwnerPrepareReadHixlReply);
   rpc PrepareReadHixl(OwnerPrepareReadHixlRequest) returns (OwnerPrepareReadHixlReply);
   rpc ReleaseHixlRead(OwnerReleaseHixlReadRequest) returns (OwnerReleaseHixlReadReply);
   rpc CloseHixl(OwnerCloseHixlRequest) returns (OwnerCloseHixlReply);
@@ -724,6 +726,20 @@ message OwnerWriteRequest {
   DataPlane plane = 6;
   bool kill_suidgid = 7;
   bytes data_checksum = 8;
+  // Positive decimal sequence scoped to the holder session, shared with HIXL.
+  // Empty only on paths without cross-transport receipt recovery.
+  string write_id = 9;
+}
+
+// Read-only. A missing or pending receipt is not proof of non-execution.
+message OwnerQueryWriteResultRequest {
+  RootAccess access = 1;
+  OwnerHandle handle = 2;
+  uint64 offset = 3;
+  uint32 length = 4;
+  bool kill_suidgid = 5;
+  string write_id = 6;
+  bytes data_checksum = 7; // 32-byte BLAKE3 of the original payload, not a slot checksum.
 }
 
 message OwnerWriteReply {
@@ -828,6 +844,16 @@ message OwnerNegotiateHixlReply {
   // Home can stage direct file I/O with aligned buffers. Absent means false.
   // This does not imply write permission or filesystem support for a given range.
   bool direct_io_supported = 14;
+}
+
+message OwnerProbeHixlRequest {
+  uint64 session_id = 1;
+  string read_id = 2;
+  RootAccess access = 3;
+  uint32 lane_id = 4;
+  bool write = 5;
+  // Absent: prepare. Present: validate and release, returning an empty reply.
+  OwnerReleaseHixlReadRequest finish = 6;
 }
 
 // read_id is reader-generated and stays identical across transport retries of

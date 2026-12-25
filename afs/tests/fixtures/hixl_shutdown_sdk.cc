@@ -44,6 +44,10 @@ aclError aclFinalize() {
 
 aclError aclrtGetLogicDevIdByUserDevId(int32_t, int32_t *) { return ACL_ERROR_FEATURE_UNSUPPORTED; }
 const char *aclrtGetSocName() { return "Ascend910B3"; }
+aclError aclrtGetDeviceCount(uint32_t *count) {
+    *count = 1;
+    return ACL_SUCCESS;
+}
 aclError aclrtSetDevice(int32_t) { return ACL_SUCCESS; }
 aclError aclrtResetDevice(int32_t) { return ACL_SUCCESS; }
 aclError aclrtSetCurrentContext(aclrtContext) { return ACL_SUCCESS; }

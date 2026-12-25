@@ -956,6 +956,7 @@ async fn owner_rdma_write_window(
     .expect("stage Owner RDMA write payload");
     let reply = raw
         .write(OwnerWriteRequest {
+            write_id: String::new(),
             access: Some(access.clone()),
             handle: Some(handle),
             offset,
@@ -1856,6 +1857,7 @@ async fn ownerfiles_rejects_rdma_plane_without_negotiated_owner_session_before_w
 
     let status = raw
         .write(OwnerWriteRequest {
+            write_id: String::new(),
             access: Some(access.clone()),
             handle: Some(handle.clone()),
             offset: 0,

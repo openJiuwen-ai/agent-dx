@@ -174,7 +174,11 @@ dfs_write_buffer_idle_bytes = 134217728
 # capacity_bytes = 268435456
 
 [hixl]
-# Auto skips HIXL when no devices are configured. Explicit hixl mode requires
+# Auto uses only the listed OwnerFs devices. It never discovers or picks a card.
+# An empty list, cleanly unsupported HIXL or a successful ACL query reporting
+# zero visible devices lets auto consider RDMA then gRPC. Query errors are fatal.
+# Other startup errors are fatal. Once ready, OwnerFs prefers HIXL, never RDMA;
+# DFS selects independently. Explicit hixl mode requires
 # at least one device entry. HIXL requires a native HIXL build, encrypted mTLS,
 # cluster_nodes, and an explicit list of peers.
 # trusted_peers = ["node-192-0-2-11"] # Add its IP to cluster_nodes first.
@@ -222,7 +226,8 @@ dfs_write_buffer_idle_bytes = 134217728
 # both nodes. Drain and restart both nodes when switching.
 # transport = "roce" # default; "hccs" requires supported A3s in one super-pod
 # A5 OwnerFs: both nodes must use Ascend950 devices in the same super-pod.
-# transport = "ub-ctp" # requires explicit data_mode = "hixl" and both pools off
+# transport = "ub-ctp" # opt in explicitly with data_mode = "auto" or "hixl";
+# requires buffer_pool = false and fabric_mem = false. Auto never infers UB CTP.
 # link_priority = "PEER2PEER" # optional preference: PEER2PEER or PEER2NET (requires HIXL 9.3.0 with link_priority support)
 # Do not set device_listen_port or fabric_mem_*; use the matching libafs_hixl.so.
 # buffer_pool = false # default; required true for non-Fabric HCCS

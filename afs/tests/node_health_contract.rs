@@ -51,6 +51,8 @@ fn node_with_readiness(config: Config, readiness: Arc<NodeReadiness>) -> Arc<Nod
         #[cfg(feature = "ownerfs")]
         hixl_runtime: None,
         #[cfg(feature = "ownerfs")]
+        hixl_reader: None,
+        #[cfg(feature = "ownerfs")]
         hixl_startup: Default::default(),
         #[cfg(feature = "ownerfs")]
         hixl_metrics: None,
@@ -202,7 +204,8 @@ async fn auto_hixl_without_native_capability_reports_startup_fallback() {
         let error = HixlError {
             phase: HixlPhase::Initialize,
             kind: HixlErrorKind::Unsupported,
-            native_status: Some(42),
+            native_status: None,
+            startup_fallback: Some(afs_transport::hixl::StartupFallback::NoVisibleDevice),
             message: "cannot load /private/lib.so token=secret".into(),
             read_may_be_in_flight: false,
         };
@@ -213,7 +216,10 @@ async fn auto_hixl_without_native_capability_reports_startup_fallback() {
     #[cfg(feature = "ownerfs")]
     assert_eq!(
         body["checks"]["hixl"]["fallback_reason"],
-        serde_json::json!({"phase": "initialize", "native_status": 42, "reason": "unsupported"})
+        serde_json::json!({
+            "phase": "initialize", "native_status": null, "reason": "no_visible_device",
+            "step": "device_count", "cleanup": "complete"
+        })
     );
     #[cfg(not(feature = "ownerfs"))]
     assert_eq!(

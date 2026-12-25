@@ -1,6 +1,7 @@
 //! Home-side HIXL WRITE tickets. File mutation starts only after the authenticated
 //! writer reports terminal native completion and Home validates a private snapshot.
 
+use super::super::write_receipt::{WriteIdentity, sequence, unknown};
 use super::{
     Cell, Instant, OWNER_HIXL_EXPORT_DEADLINE, Operation, OwnerHixlService, PendingExport,
     PresentedRootAccess, Registry, RemoteFile, Response, Session, SlotChecksum, Status,
@@ -12,7 +13,7 @@ use crate::node::vfs::types::WriteOptions;
 use afs_protocol::node_data::{
     OwnerAbortWriteHixlReply, OwnerAbortWriteHixlRequest, OwnerCommitWriteHixlReply,
     OwnerFinishWriteHixlRequest, OwnerPrepareWriteHixlReply, OwnerPrepareWriteHixlRequest,
-    OwnerWriteHixlFailure, owner_abort_write_hixl_reply::Recovery,
+    OwnerQueryWriteResultRequest, OwnerWriteHixlFailure, owner_abort_write_hixl_reply::Recovery,
 };
 use prost::Message;
 use std::sync::{Arc, MutexGuard};
@@ -341,11 +342,13 @@ impl OwnerHixlService {
             }
         };
         // The first commit establishes native completion. Do not hold the registry across file I/O.
-        let mut result = self.write_target(peer, &target);
+        let mut executed = false;
+        let mut result = self.write_target(peer, &request.write_id, &target, &mut executed);
         if let (Some(metrics), Ok(reply)) = (&self.owner_metrics, &result) {
             metrics.record_payload("server", "write", "hixl", u64::from(reply.written));
         }
-        let reusable = request.request_next
+        let reusable = executed
+            && request.request_next
             && result
                 .as_ref()
                 .is_ok_and(|reply| reply.written as usize == target.length);
@@ -453,7 +456,9 @@ impl OwnerHixlService {
     fn write_target(
         &self,
         peer: &str,
+        write_id: &str,
         target: &WriteTarget,
+        executed: &mut bool,
     ) -> Result<OwnerCommitWriteHixlReply, Status> {
         // Build the private, verified snapshot at its final I/O address, so
         // a direct Home descriptor needs no additional full-body copy.
@@ -478,27 +483,64 @@ impl OwnerHixlService {
         }
         let data = &data[start..];
         debug_assert!(data.as_ptr().addr().is_multiple_of(target.window.alignment));
-        if target.checksum.digest(data) != target.digest {
+        let digest = target.checksum.digest(data);
+        if digest != target.digest {
             return Err(coded_status(
                 afs_error::NODE_OWNER_WRITE_NOT_EXECUTED_CHECKSUM,
                 "OwnerFs HIXL write payload checksum mismatch",
             ));
         }
-        let written = self
-            .source
-            .write(
+        let mut write = || {
+            *executed = true;
+            let written = self
+                .source
+                .write(
+                    peer,
+                    &target.access,
+                    &target.file,
+                    target.offset,
+                    data,
+                    target.options,
+                )
+                .map_err(error_to_status)?;
+            u32::try_from(written)
+                .ok()
+                .filter(|written| (*written as usize) <= target.length)
+                .ok_or_else(unknown)
+        };
+        let written = if write_id.bytes().all(|byte| byte.is_ascii_digit()) {
+            self.source
+                .authorize_write(peer, &target.access, &target.file)
+                .map_err(error_to_status)?;
+            let identity = WriteIdentity::new(
                 peer,
                 &target.access,
                 &target.file,
-                target.offset,
-                data,
-                target.options,
-            )
-            .map_err(error_to_status)?;
-        let written = u32::try_from(written)
-            .ok()
-            .filter(|written| (*written as usize) <= target.length)
-            .ok_or_else(|| Status::internal("OwnerFs HIXL write count exceeds request length"))?;
+                &OwnerQueryWriteResultRequest {
+                    write_id: write_id.to_owned(),
+                    offset: target.offset,
+                    length: u32::try_from(data.len())
+                        .map_err(|_| invalid_write("Invalid HIXL write length"))?,
+                    kill_suidgid: target.options.kill_suidgid,
+                    data_checksum: match target.checksum {
+                        SlotChecksum::Blake3 => digest,
+                        SlotChecksum::Crc32c => super::super::checksum_blake3(data),
+                    },
+                    ..Default::default()
+                },
+            )?;
+            self.receipts.run(
+                identity,
+                || {
+                    self.source
+                        .write_session_lifetime(peer, &target.access.session_id)
+                },
+                write,
+            )?
+        } else {
+            // Opaque transport-only IDs retain their original ticket semantics.
+            write()?
+        };
         Ok(OwnerCommitWriteHixlReply {
             written,
             next_window: None,
@@ -836,6 +878,9 @@ fn check_generation(record: &WriteRecord, generation: u64) -> Result<(), Status>
 
 fn validate_operation_id(session_id: u64, write_id: &str) -> Result<(), Status> {
     validate_write_id(session_id, write_id)?;
+    if write_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        sequence(write_id)?;
+    }
     if write_id.starts_with(WINDOW_TOKEN_PREFIX) {
         return Err(invalid_write(
             "OwnerFs HIXL write ID uses a reserved prefix",

@@ -54,6 +54,23 @@ uint32_t afs_hixl_module_abi_version(void);
 /* A successful zero also covers feature IDs unknown to this SDK. Diagnostic only. */
 #define AFS_HIXL_CAP_REPORTED_ZERO 2U
 
+/* ABI 1: reserved[0] identifies the failed startup operation. Zero on success;
+ * unrecognized values are unknown. ACL status bits may overlap HIXL statuses.
+ * NO_VISIBLE_DEVICE is synthetic UNSUPPORTED, not an ACL error. */
+#define AFS_HIXL_STEP_UNKNOWN 0U
+#define AFS_HIXL_STEP_ACL_INIT 1U
+#define AFS_HIXL_STEP_DEVICE_COUNT 2U
+#define AFS_HIXL_STEP_NO_VISIBLE_DEVICE 3U
+#define AFS_HIXL_STEP_SET_DEVICE 4U
+#define AFS_HIXL_STEP_CREATE_CONTEXT 5U
+#define AFS_HIXL_STEP_SET_CONTEXT 6U
+#define AFS_HIXL_STEP_VERSION_UNSUPPORTED 7U
+#define AFS_HIXL_STEP_UNSUPPORTED_SOC 8U
+#define AFS_HIXL_STEP_DOMAIN_LOOKUP 9U
+#define AFS_HIXL_STEP_ENGINE_INITIALIZE 10U
+#define AFS_HIXL_STEP_ALLOCATION_REGISTRATION 11U
+#define AFS_HIXL_STEP_FABRIC_PROVIDER 12U
+
 /* Per-lane startup snapshot. Empty string / 0 means unknown.
  * Allocator: 1 = ADXL, 2 = external ACL VMM, 0 = not a Fabric lane. */
 typedef struct afs_hixl_capability_snapshot {

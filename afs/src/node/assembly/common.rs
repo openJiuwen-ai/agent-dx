@@ -377,12 +377,13 @@ impl LocalEndpoints {
         )
         .then(|| cfg.rdma_device.clone())
         .flatten();
-        let sessions = rpc::control::RdmaSessionRegistry::new(rdma_device.clone());
+        let sessions = rpc::control::RdmaSessionRegistry::new(rdma_device);
         #[cfg(all(feature = "dfs", feature = "rdma"))]
         let sessions =
             sessions.with_dfs_generation_requirement(cfg.dfs_rdma_require_server_generation);
         #[cfg(feature = "ownerfs")]
-        let owner_rdma_sessions = rpc::control::RdmaSessionRegistry::new(rdma_device);
+        let owner_rdma_sessions =
+            rpc::control::RdmaSessionRegistry::new(backends.ownerfs.rdma_device.clone());
         // 本机 SDK 的数据面直接调用已装配的 DFS 后端；未启用 DFS 时保持 None，
         // 让 DfsLocalData 明确返回 UNIMPLEMENTED，而不是退回 diagnostics 目录。
         #[cfg(feature = "dfs")]
@@ -571,6 +572,8 @@ pub(super) fn node_state(
         dfs: backends.dfs.instance.take(),
         #[cfg(feature = "ownerfs")]
         hixl_runtime: hixl.runtime(),
+        #[cfg(feature = "ownerfs")]
+        hixl_reader: hixl.reader().as_ref().map(Arc::downgrade),
         #[cfg(feature = "ownerfs")]
         hixl_startup: hixl.startup.clone(),
         #[cfg(feature = "ownerfs")]

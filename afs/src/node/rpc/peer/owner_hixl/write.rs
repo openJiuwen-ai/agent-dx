@@ -5,7 +5,7 @@ use super::{
     OwnerReadSession, PREPARE_ATTEMPTS, ParkedFlush, SlotChecksum, protocol_error, remaining,
     retries_prepare, write_budget::WriteTicketReservation,
 };
-use crate::config::DataMode;
+use super::{Outcome, routing::transfer_outcome};
 use crate::node::data_plane::hixl::runtime_error;
 use crate::node::rpc::peer::{
     OwnerRuntime, file_handle, owner_dispatched_write_error, root_access,
@@ -43,7 +43,7 @@ impl OwnerReadSession {
         client: &OwnerFilesClient<Channel>,
         grant: &RootGrant,
         flags: i32,
-    ) -> afs_error::Result<()> {
+    ) -> afs_error::Result<bool> {
         let access = root_access(grant);
         let deadline = self.reader.operation_deadline()?;
         let needs_write = flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
@@ -57,21 +57,14 @@ impl OwnerReadSession {
                 .reader
                 .acquire_for(&self.home, client, &access, deadline, purpose)
                 .await?;
-            let Some(lease) = lease else {
-                return Err(if needs_write {
-                    crate::node::rpc::peer::owner_hixl_write_unsupported()
-                } else {
-                    super::unsupported_read()
-                });
+            let Some(mut lease) = lease else {
+                return Ok(false);
             };
-            // A missing capability only rules out direct handles, not this session.
-            if flags & libc::O_DIRECT != 0 && !lease.session.reply.direct_io_supported {
-                return Err(crate::node::rpc::peer::owner_hixl_direct_unsupported());
-            }
             if needs_write && !lease.session.reply.buffered_write_supported {
-                return Err(crate::node::rpc::peer::owner_hixl_write_unsupported());
+                lease.complete_data(Outcome::Unsupported);
+                return Ok(false);
             }
-            Ok(())
+            Ok(flags & libc::O_DIRECT == 0 || lease.session.reply.direct_io_supported)
         })
     }
 
@@ -128,12 +121,15 @@ impl OwnerReadSession {
         offset: u64,
         data: &[u8],
         options: WriteOptions,
+        write_id: &str,
     ) -> afs_error::Result<Option<usize>> {
         if data.is_empty() {
             return Ok(None);
         }
         let reader = self.reader.clone();
         let request = WriteRequest {
+            write_id: write_id.to_owned(),
+            direct: self.is_direct(&file.handle),
             home: self.home.clone(),
             client: client.clone(),
             access: root_access(grant),
@@ -213,6 +209,8 @@ fn write_deadline_expired() -> afs_error::Error {
 }
 
 struct WriteRequest {
+    write_id: String,
+    direct: bool,
     home: String,
     client: OwnerFilesClient<Channel>,
     access: RootAccess,
@@ -252,6 +250,10 @@ impl OwnerHixlReader {
             return Ok(None);
         };
         if !lease.session.reply.buffered_write_supported {
+            lease.complete_data(Outcome::Unsupported);
+            return Ok(None);
+        }
+        if request.direct && !lease.session.reply.direct_io_supported {
             return Ok(None);
         }
         let (lane_id, remote, slot_bytes, slots) = self.read_lane(&lease.session)?;
@@ -260,16 +262,8 @@ impl OwnerHixlReader {
                 .guard
                 .return_write_window(&lease.session, self.timeout)
                 .await?;
-            // Splitting a logical write could interleave appends or turn a
-            // failed write into a partial side effect. Auto may choose gRPC.
-            return if self.policy.mode == DataMode::Auto {
-                Ok(None)
-            } else {
-                Err(afs_error::Error::coded(
-                    afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
-                    "OwnerFs HIXL write exceeds one ticket's lane capacity",
-                ))
-            };
+            // No window consumed: preserve the logical append as a single gRPC Write.
+            return Ok(None);
         }
         let lane = self
             .native
@@ -280,7 +274,7 @@ impl OwnerHixlReader {
         let (algorithm, digest) = body_checksum(&lease.session.reply, &request.bytes)?;
         let prepare = OwnerPrepareWriteHixlRequest {
             session_id: lease.session.reply.session_id,
-            write_id: self.next_read_id()?,
+            write_id: request.write_id,
             access: Some(request.access),
             handle: Some(request.handle),
             offset: request.offset,
@@ -327,10 +321,7 @@ impl OwnerHixlReader {
             // Another slot may have spent the final credit after admission.
             // No Prepare, DMA or Commit has been attempted for this write.
             let Some(current) = lease.session.write_budget.try_reserve() else {
-                return Err(afs_error::Error::coded(
-                    afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
-                    "OwnerFs HIXL control session write ticket budget is full",
-                ));
+                return Ok(None);
             };
             (current, None, None)
         };
@@ -370,6 +361,7 @@ impl OwnerHixlReader {
         .await;
         let (error, unknown) = match transfer {
             Ok(Ok(())) => {
+                ticket.lease.complete_data(Outcome::Success);
                 // Every retry carries the same Commit. Once an attempt is
                 // ambiguous, only Home's receipt or fence resolves the write.
                 // A successor can coexist with the current write's receipt.
@@ -458,6 +450,7 @@ impl OwnerHixlReader {
             }
             Err(error) => (write_worker_error(error), true),
         };
+        ticket.lease.complete_data(transfer_outcome(&error));
         if unknown {
             ticket
                 .lease

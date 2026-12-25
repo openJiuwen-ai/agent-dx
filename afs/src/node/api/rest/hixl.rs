@@ -20,7 +20,7 @@ pub(super) fn health(node: &Node) -> CheckResult {
         let lane_statuses = runtime
             .map(|runtime| runtime.lane_statuses())
             .unwrap_or_default();
-        hixl_check(
+        let mut check = hixl_check(
             &node.config.hixl,
             node.config.data_mode,
             node.config.ownerfs,
@@ -28,7 +28,11 @@ pub(super) fn health(node: &Node) -> CheckResult {
             &node.hixl_startup,
             &infos,
             &lane_statuses,
-        )
+        );
+        if let Some(reader) = node.hixl_reader.as_ref().and_then(std::sync::Weak::upgrade) {
+            check.body["ownerfs_routing"] = reader.route_status();
+        }
+        check
     }
     #[cfg(not(feature = "ownerfs"))]
     hixl_check(
@@ -97,16 +101,24 @@ fn hixl_check(
 ) -> CheckResult {
     use crate::config::DataMode;
     use afs_transport::hixl::RuntimeState;
-    let configured = config.enabled(data_mode, ownerfs);
+    // Explicit HIXL requires a live runtime even if validation failed before
+    // the device list could be assembled. Auto without devices is simply off.
+    let configured = data_mode == DataMode::Hixl || config.enabled(data_mode, ownerfs);
     let running = status.is_some_and(|status| status.state == RuntimeState::Running);
     let startup_fallback = configured && data_mode == DataMode::Auto && status.is_none();
     let ready = !configured || running || startup_fallback;
     let fallback_reason = startup_fallback.then(|| {
-        json!({
+        let mut reason = json!({
             "phase": startup.fallback_phase.map(|phase| phase.to_string()),
             "native_status": startup.native_status,
             "reason": "unsupported",
-        })
+        });
+        if let Some(refusal) = startup.fallback_reason {
+            reason["reason"] = refusal.reason().into();
+            reason["step"] = refusal.step().into();
+            reason["cleanup"] = refusal.cleanup().into();
+        }
+        reason
     });
     let devices = &config.devices;
     let lane_count = lane_statuses.len().max(infos.len());

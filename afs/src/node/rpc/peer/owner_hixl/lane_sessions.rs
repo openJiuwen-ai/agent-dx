@@ -4,6 +4,7 @@ use super::{
     HomeLease, HomePool, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader, ParkedFlush, RootAccess,
     protocol_error, remaining,
 };
+use super::{Outcome, Scope, routing::Establishment};
 use afs_error::Result;
 use afs_protocol::node_data::owner_files_client::OwnerFilesClient;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -16,6 +17,9 @@ use tonic::transport::Channel;
 pub(super) struct LaneSessions {
     next: AtomicUsize,
     wires: Vec<WireSlot>,
+    // A request queued before a failed connect consumes that result instead
+    // of initiating another connection as soon as it acquires the wire lock.
+    failed_at: Vec<std::sync::Mutex<Option<(String, Instant)>>>,
 }
 
 type Wire = Arc<HomeSession>;
@@ -24,6 +28,7 @@ type WireSlot = Mutex<Option<Wire>>;
 enum LaneAdmission {
     Ready(Wire),
     Unsupported,
+    ConnectFailed,
     /// A recoverable rotation is waiting for the old grant's last holder.
     Draining,
 }
@@ -33,6 +38,16 @@ enum LaneAdmission {
 const MAX_PREWARM_LANES: usize = 2;
 
 impl LaneSessions {
+    pub(super) fn has_unresolved_dma(&self) -> bool {
+        self.wires.iter().any(|wire| {
+            wire.try_lock().is_ok_and(|active| {
+                active
+                    .as_ref()
+                    .is_some_and(|session| session.unresolved_io.load(Ordering::Acquire))
+            })
+        })
+    }
+
     pub(super) fn is_idle(&self) -> bool {
         self.wires.iter().all(|wire| {
             wire.try_lock().is_ok_and(|wire| {
@@ -49,6 +64,7 @@ impl LaneSessions {
     pub(super) fn new(count: usize) -> Self {
         Self {
             next: AtomicUsize::new(0),
+            failed_at: (0..count).map(|_| std::sync::Mutex::new(None)).collect(),
             wires: (0..count).map(|_| Mutex::new(None)).collect(),
         }
     }
@@ -116,6 +132,8 @@ impl OwnerHixlReader {
         access: &RootAccess,
         deadline: Instant,
         has_successor: bool,
+        pool: &HomePool,
+        started_at: Option<Instant>,
     ) -> Result<LaneAdmission> {
         if let Some(active) = current.as_ref() {
             let has_leases_or_tickets = Arc::strong_count(active) > 1;
@@ -131,7 +149,11 @@ impl OwnerHixlReader {
             if !must_rotate(active, access, has_successor)
                 && (active.home_idle() < self.policy.session_idle || has_leases_or_tickets)
             {
-                return Ok(LaneAdmission::Ready(active.clone()));
+                return if self.native.lane_running(lane) {
+                    Ok(LaneAdmission::Ready(active.clone()))
+                } else {
+                    Ok(LaneAdmission::ConnectFailed)
+                };
             }
             // Recoverable poison and a change of Home authorization both
             // require draining all slots and in-flight recovery before Close.
@@ -147,12 +169,54 @@ impl OwnerHixlReader {
             }
             *current = None;
         }
-        let Some(session) = self.establish(home, client, access, deadline, lane).await? else {
-            return Ok(LaneAdmission::Unsupported);
+        let generation = &access.home_session_id;
+        if !self.native.lane_running(lane) {
+            return Ok(LaneAdmission::ConnectFailed);
+        }
+        let failed_at = || {
+            pool.lanes.failed_at[lane]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let session = Arc::new(session);
-        *current = Some(session.clone());
-        Ok(LaneAdmission::Ready(session))
+        if let Some(start) = started_at
+            && failed_at()
+                .as_ref()
+                .is_some_and(|(id, at)| id == generation && *at >= start)
+        {
+            return Ok(LaneAdmission::ConnectFailed);
+        }
+        let token = if started_at.is_none() {
+            None
+        } else {
+            let Some(token) = pool.health().admit(generation, Scope::Link) else {
+                return Ok(LaneAdmission::Unsupported);
+            };
+            Some(token)
+        };
+        let (result, outcome) = match self.establish(home, client, access, deadline, lane).await? {
+            Establishment::Ready(session) => {
+                *current = Some(session.clone());
+                (LaneAdmission::Ready(session), Outcome::Success)
+            }
+            Establishment::Unsupported => {
+                self.event("link", "unsupported");
+                (LaneAdmission::Unsupported, Outcome::Unsupported)
+            }
+            Establishment::ConnectFailed => {
+                *failed_at() = Some((generation.clone(), Instant::now()));
+                self.event("link", "connect_failure");
+                (LaneAdmission::ConnectFailed, Outcome::Failure)
+            }
+        };
+        if let Some(token) = token {
+            let mut state = pool.health();
+            let was_open = state.admit(generation, Scope::Link).is_some();
+            state.finish(token, outcome, Instant::now());
+            if was_open && state.admit(generation, Scope::Link).is_none() {
+                self.event("link", "tripped");
+            }
+        }
+        Ok(result)
     }
 
     pub(super) async fn warm_lanes(
@@ -169,16 +233,29 @@ impl OwnerHixlReader {
             )
         })?;
         let lanes = &pool.lanes;
-        if pool.unsupported(&access.home_session_id) {
+        pool.health().activate(&access.home_session_id);
+        if !pool.allow(&access.home_session_id, Scope::Link) {
             return Ok(false);
         }
+        let pool = &*pool;
+        let started = Instant::now();
         let warm_lane = |lane: usize| async move {
             let result = async {
                 let current = tokio::time::timeout(remaining(deadline)?, lanes.wires[lane].lock())
                     .await
                     .map_err(|_| admission_timeout())?;
-                self.lane_session(current, lane, home, client, access, deadline, false)
-                    .await
+                self.lane_session(
+                    current,
+                    lane,
+                    home,
+                    client,
+                    access,
+                    deadline,
+                    false,
+                    pool,
+                    Some(started),
+                )
+                .await
             }
             .await;
             (lane, result)
@@ -194,8 +271,7 @@ impl OwnerHixlReader {
                 Ok(LaneAdmission::Draining) => {
                     first_error.get_or_insert_with(lane_draining);
                 }
-                Ok(LaneAdmission::Unsupported) => {
-                    pool.remember_unsupported(&access.home_session_id);
+                Ok(LaneAdmission::Unsupported | LaneAdmission::ConnectFailed) => {
                     supported = false;
                 }
                 Err(error) => {
@@ -223,6 +299,7 @@ impl OwnerHixlReader {
         deadline: Instant,
         permit: OwnedSemaphorePermit,
         purpose: LeaseUse<'_>,
+        started_at: Option<Instant>,
     ) -> Result<Option<HomeLease>> {
         let lanes = &pool.lanes;
         let mut start = lanes.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
@@ -305,7 +382,17 @@ impl OwnerHixlReader {
                 };
                 let has_successor = guard.write_window.is_some();
                 let session = match self
-                    .lane_session(current, lane, home, client, access, deadline, has_successor)
+                    .lane_session(
+                        current,
+                        lane,
+                        home,
+                        client,
+                        access,
+                        deadline,
+                        has_successor,
+                        &pool,
+                        started_at,
+                    )
                     .await
                 {
                     Ok(LaneAdmission::Ready(session)) => session,
@@ -316,9 +403,10 @@ impl OwnerHixlReader {
                         last_error.get_or_insert_with(lane_draining);
                         continue;
                     }
-                    Ok(LaneAdmission::Unsupported) => {
-                        pool.remember_unsupported(&access.home_session_id);
-                        return Ok(None);
+                    Ok(LaneAdmission::Unsupported) => return Ok(None),
+                    Ok(LaneAdmission::ConnectFailed) => {
+                        failed_wires[lane] = true;
+                        continue;
                     }
                     Err(error) => {
                         failed_wires[lane] = true;
@@ -336,6 +424,18 @@ impl OwnerHixlReader {
                         "cannot move a pending ticket to another session",
                     ));
                 }
+                // Final admission is serialized with trips, after any queued waits.
+                let attempt = if started_at.is_none() {
+                    None
+                } else {
+                    let Some(token) = pool
+                        .health()
+                        .admit(&access.home_session_id, purpose.scope())
+                    else {
+                        return Ok(None);
+                    };
+                    Some(token)
+                };
                 guard.touched = Some(Instant::now());
                 guard.session = Some(session.clone());
                 return Ok(Some(HomeLease {
@@ -347,6 +447,7 @@ impl OwnerHixlReader {
                         timeout: self.timeout,
                         metrics: self.metrics.clone(),
                     },
+                    attempt,
                     _permit: permit,
                 }));
             }

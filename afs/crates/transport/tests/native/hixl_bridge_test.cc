@@ -23,6 +23,8 @@
 #include <thread>
 #include <vector>
 
+static_assert(sizeof(afs_hixl_capabilities_t) == 780 && offsetof(afs_hixl_capabilities_t, reserved) == 512,
+              "ABI 1 retains the capability snapshot size and failure step offset");
 static_assert(sizeof(afs_hixl_batch_window_t) == 3 * sizeof(uint64_t),
               "batch ABI carries only slot, remote address and length");
 
@@ -100,6 +102,13 @@ size_t finalizations = 0;
 size_t feature_probes = 0;
 size_t engine_init_calls = 0;
 size_t acl_init_calls = 0;
+size_t count_calls = 0;
+size_t bind_calls = 0;
+int32_t last_bound = -1;
+uint32_t visible_devices = 1;
+unsigned acl_failure_step = 0;
+constexpr aclError collision = static_cast<aclError>(hixl::UNSUPPORTED);
+constexpr aclError domain_error = 12345;
 size_t acl_finalize_calls = 0;
 size_t device_resets[16] = {};
 bool external_acl_init = false;
@@ -229,6 +238,7 @@ extern "C" aclError aclrtGetLogicDevIdByUserDevId(int32_t user_id, int32_t *logi
 
 extern "C" aclError aclInit(const char *) {
     ++acl_init_calls;
+    if (acl_failure_step == 1) { return collision; }
     return external_acl_init ? ACL_ERROR_REPEAT_INITIALIZE : ACL_SUCCESS;
 }
 extern "C" aclError aclFinalize() {
@@ -236,19 +246,37 @@ extern "C" aclError aclFinalize() {
     if (fail_acl_finalize) { fail_acl_finalize = false; return 1; }
     return ACL_SUCCESS;
 }
-extern "C" aclError aclrtSetDevice(int32_t) { return ACL_SUCCESS; }
+extern "C" aclError aclrtGetDeviceCount(uint32_t *count) {
+    ++count_calls;
+    assert(count_calls == acl_init_calls);
+    if (acl_failure_step == 2) { return collision; }
+    *count = visible_devices;
+    return ACL_SUCCESS;
+}
+extern "C" aclError aclrtSetDevice(int32_t device) {
+    if (acl_failure_step) { assert(count_calls && count_calls == acl_init_calls); }
+    ++bind_calls;
+    last_bound = device;
+    return acl_failure_step == 4 ? collision : ACL_SUCCESS;
+}
 extern "C" aclError aclrtResetDevice(int32_t device_id) {
     assert(device_id >= 0 && device_id < 16);
     ++device_resets[device_id];
     return fail_device_reset ? 1 : ACL_SUCCESS;
 }
-extern "C" aclError aclrtCreateContext(aclrtContext *context, int32_t) { *context = reinterpret_cast<void *>(1); return ACL_SUCCESS; }
-extern "C" aclError aclrtSetCurrentContext(aclrtContext) { return ACL_SUCCESS; }
+extern "C" aclError aclrtCreateContext(aclrtContext *context, int32_t) {
+    if (acl_failure_step == 5) { return collision; }
+    *context = reinterpret_cast<void *>(1);
+    return ACL_SUCCESS;
+}
+extern "C" aclError aclrtSetCurrentContext(aclrtContext) {
+    return acl_failure_step == 6 ? collision : ACL_SUCCESS;
+}
 extern "C" aclError aclrtDestroyContext(aclrtContext) { return ACL_SUCCESS; }
 extern "C" const char *aclrtGetSocName() { return soc_name; }
 extern "C" aclError aclrtGetDeviceInfo(uint32_t, aclrtDevAttr attr, int64_t *value) {
     assert(attr == ACL_DEV_ATTR_SUPER_POD_ID);
-    if (fail_domain) { return 1; }
+    if (fail_domain) { return domain_error; }
     *value = domain_id; return ACL_SUCCESS;
 }
 // Track ordinary pages separately from the fake ACL allocator, including rollback.
@@ -817,6 +845,29 @@ int main(int argc, char **argv) {
     std::strcpy(injected.hixl, "9.2.0");
     injected.auto_connect = AFS_HIXL_CAP_SUPPORTED;
     injected.client_server_comm = AFS_HIXL_CAP_SUPPORTED;
+    if (scenario.rfind("startup-acl-", 0) == 0) {
+        const bool retained = scenario == "startup-acl-zero-cleanup";
+        const unsigned step = retained ? 3 : std::stoul(scenario.substr(std::strlen("startup-acl-")));
+        acl_failure_step = step;
+        if (step == 3) { visible_devices = 0; }
+        fail_acl_finalize = retained;
+        caps.reserved[0] = 255;
+        caps.soc[0] = 'X';
+        const auto status = afs_hixl_start_v1(6, "127.0.0.1:7920", 0, 4, 1, 1, AFS_HIXL_TRANSPORT_ROCE,
+            0, 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
+        // Identical status bits from ACL, synthetic zero visibility and HIXL Initialize
+        // must never be classified by the numeric status alone.
+        assert(status == hixl::UNSUPPORTED && caps.reserved[0] == step && !caps.soc[0]);
+        assert(count_calls == (step > 1 ? 1U : 0U) && bind_calls == (step >= 4 ? 1U : 0U));
+        assert(last_bound == (step >= 4 ? 6 : -1) && device_resets[6] == (step >= 5 ? 1U : 0U));
+        assert(!engine_init_calls && !registrations && !allocations);
+        assert((runtime != nullptr) == retained && acl_finalize_calls == (step > 1 ? 1U : 0U));
+        if (retained) {
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
+            assert(acl_finalize_calls == 1);
+        }
+        return 0;
+    }
     if (scenario == "sdk-missing-init-unsupported" || scenario == "sdk-missing-init-failed" ||
         scenario == "sdk-missing-with-old-runtime") {
         const bool old_runtime = scenario == "sdk-missing-with-old-runtime";
@@ -826,6 +877,7 @@ int main(int argc, char **argv) {
         fail_host_initialize = scenario == "sdk-missing-init-failed";
         const auto result = afs_hixl_start_v1(3, "127.0.0.1:7920", 0, 4, 1, 1, AFS_HIXL_TRANSPORT_ROCE,
             0, 0, nullptr, 0, &caps, &actual_domain, &runtime, error, sizeof(error));
+        assert(caps.reserved[0] == (old_runtime ? 7 : 10));
         assert(result == (fail_host_initialize ? hixl::FAILED : hixl::UNSUPPORTED));
         assert(std::strstr(error, old_runtime ? "CANN Runtime" : "roce:device Initialize failed"));
         assert(engine_init_calls == (old_runtime ? 0U : 1U) && registrations == 0);
@@ -858,6 +910,7 @@ int main(int argc, char **argv) {
         if (scenario == "sdk-floor-cleanup-failure") {
             fail_device_reset = true;
             assert(start(AFS_HIXL_TRANSPORT_ROCE, false, "9.1.0", "9.2.0") == hixl::UNSUPPORTED);
+            assert(caps.reserved[0] == 7);
             assert(runtime != nullptr && engine_init_calls == 0 && registrations == 0);
             // Ordinary RoCE uses FAILED for retained generations, not the
             // FabricMem / UB CTP quarantine sentinel. Never retry the reset.
@@ -1031,7 +1084,9 @@ int main(int argc, char **argv) {
             assert(unsetenv("HCCL_INTRA_ROCE_ENABLE") == 0);
             for (const char *bad : {"", "Ascend910_9391", "Unknown", "Ascend9500", static_cast<const char *>(nullptr)}) {
                 soc_name = bad;
-                assert(start_ub(0, 0, 0) == hixl::UNSUPPORTED);
+                const bool missing = bad == nullptr || *bad == '\0';
+                assert(start_ub(0, 0, 0) == (missing ? hixl::FAILED : hixl::UNSUPPORTED));
+                assert(caps.reserved[0] == (missing ? AFS_HIXL_STEP_UNKNOWN : AFS_HIXL_STEP_UNSUPPORTED_SOC));
                 assert(runtime == nullptr && allocations == 0 && registrations == 0);
             }
             return 0;
@@ -1041,7 +1096,8 @@ int main(int argc, char **argv) {
             if (scenario == "ub-negative-domain") { domain_id = -1; }
             if (scenario == "ub-overflow-domain") { domain_id = int64_t{1} << 32; }
             actual_domain = 42;
-            assert(start_ub(0, 0, 0) == hixl::UNSUPPORTED);
+            assert(start_ub(0, 0, 0) == (fail_domain ? static_cast<uint32_t>(domain_error) : static_cast<uint32_t>(hixl::UNSUPPORTED)));
+            assert(caps.reserved[0] == 9);
             assert(runtime == nullptr && actual_domain == 0 && allocations == 0 && registrations == 0);
             return 0;
         }
@@ -1262,7 +1318,10 @@ int main(int argc, char **argv) {
         if (scenario == "fabric-unsupported-soc" || scenario == "fabric-unknown-domain" ||
             scenario == "fabric-provider-unavailable" || scenario == "fabric-partial-allocate" ||
             scenario == "fabric-partial-register") {
-            assert(status == (scenario == "fabric-partial-allocate" ? hixl::RESOURCE_EXHAUSTED : hixl::UNSUPPORTED));
+            const uint32_t expected = scenario == "fabric-partial-allocate" ? hixl::RESOURCE_EXHAUSTED : hixl::UNSUPPORTED;
+            assert(status == (fail_domain ? static_cast<uint32_t>(domain_error) : expected));
+            assert(caps.reserved[0] == (fail_domain ? 9 : scenario == "fabric-unsupported-soc" ? 8 :
+                                       scenario == "fabric-provider-unavailable" ? 12 : 11));
             assert(runtime == nullptr && actual_domain == 0);
             assert(fabric_allocations.empty() && fabric_registrations.empty());
             assert(acl_finalize_calls == 1);
@@ -1575,7 +1634,9 @@ int main(int argc, char **argv) {
             AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, 0, &caps, &actual_domain, out, error, sizeof(error));
     };
     if (scenario == "hccs-direct" || scenario == "hccs-partial-pool" || scenario == "roce-pool-partial") {
+        caps.reserved[0] = 255;
         assert(start(scenario == "hccs-direct" ? 0 : 4, 0) == hixl::PARAM_INVALID);
+        assert(caps.reserved[0] == 0);
         assert(runtime == nullptr && allocations == 0 && acl_init_calls == 0);
         return 0;
     }
@@ -1589,9 +1650,19 @@ int main(int argc, char **argv) {
         scenario == "hccs-invalid-listen-port") {
         assert(start(64, 8) != 0); assert(runtime == nullptr); assert(allocations == 0); return 0;
     }
-    if (scenario == "hccs-unsupported-soc" || scenario == "hccs-null-soc" || scenario == "hccs-roce-conflict" ||
-        scenario == "hccs-unknown-domain" || scenario == "hccs-negative-domain" || scenario == "hccs-inter-roce-conflict") {
+    if (scenario == "hccs-null-soc") {
+        assert(start() == hixl::FAILED && !runtime && !allocations);
+        assert(caps.reserved[0] != AFS_HIXL_STEP_UNSUPPORTED_SOC);
+        return 0;
+    }
+    if (scenario == "hccs-unsupported-soc" || scenario == "hccs-roce-conflict" ||
+        scenario == "hccs-inter-roce-conflict") {
         assert(start() != 0); assert(runtime == nullptr); assert(allocations == 0); return 0;
+    }
+    if (scenario == "hccs-unknown-domain" || scenario == "hccs-negative-domain") {
+        assert(start() == (fail_domain ? static_cast<uint32_t>(domain_error) : static_cast<uint32_t>(hixl::UNSUPPORTED)));
+        assert(caps.reserved[0] == 9 && !runtime && !allocations && acl_finalize_calls == 1);
+        return 0;
     }
     if (scenario == "hccs-host-slot-pool-limit") {
         auto start_pool = [&](size_t receive, size_t exports) {
@@ -1708,11 +1779,24 @@ int main(int argc, char **argv) {
     retain_failed_start = std::string(argv[1]) == "startup-cleanup-failed";
     if (retain_failed_start) {
         assert(start() == hixl::UNSUPPORTED);
+        assert(caps.reserved[0] == 11);
         // A non-null failure handle signals retained resources, so preferred
         // mode must not mistake this for a safe capability refusal.
         assert(runtime != nullptr); assert(allocations == 1);
         assert(device_resets[0] == 0); assert(acl_finalize_calls == 0);
         assert(afs_hixl_shutdown(runtime, error, sizeof(error)) != 0);
+        return 0;
+    }
+    if (scenario == "shared-acl-second-failed") {
+        assert(start_on(0, "127.0.0.1:7920", 27666, &runtime) == 0);
+        acl_failure_step = 5;
+        void *second = nullptr;
+        assert(start_on(6, "127.0.0.1:7921", 27667, &second) == hixl::UNSUPPORTED);
+        assert(!second && caps.reserved[0] == 5 && count_calls == 1 && last_bound == 6);
+        assert(device_resets[6] == 1 && !device_resets[0] && !acl_finalize_calls);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == 0);
+        afs_hixl_destroy(runtime);
+        assert(device_resets[0] == 1 && acl_finalize_calls == 1 && !allocations);
         return 0;
     }
     if (scenario == "shared-acl-device-leases") {
@@ -1721,6 +1805,7 @@ int main(int argc, char **argv) {
         assert(start_on(0, "127.0.0.1:7920", 27666, &first) == 0);
         assert(start_on(1, "127.0.0.1:7921", 27667, &second) == 0);
         assert(first != nullptr && second != nullptr && first != second);
+        assert(count_calls == 1 && last_bound == 1 && caps.reserved[0] == 0);
         assert(acl_init_calls == 1);
         assert(afs_hixl_shutdown(first, error, sizeof(error)) == 0);
         afs_hixl_destroy(first);
@@ -1750,7 +1835,7 @@ int main(int argc, char **argv) {
     if (scenario == "external-acl-init") {
         external_acl_init = true;
         assert(start_on(0, "127.0.0.1:7920", 27666, &runtime) == 0);
-        assert(acl_init_calls == 1);
+        assert(acl_init_calls == 1 && count_calls == 1);
         assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == 0);
         afs_hixl_destroy(runtime);
         assert(device_resets[0] == 1 && acl_finalize_calls == 0);
