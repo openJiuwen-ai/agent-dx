@@ -71,8 +71,9 @@ def _apiserver_configs(docs):
 
 
 class CoreHelmChartTests(unittest.TestCase):
-    def test_environment_label_export_reaches_coordinator(self):
+    def test_environment_label_export_and_image_affinity_reach_coordinator(self):
         docs = _render_core(extra=[
+            "scheduling.image_affinity=true",
             "coordinator.metrics.export_environment_labels=true",
             "coordinator.metrics.environment_labels_max_bytes=320",
         ])
@@ -80,6 +81,7 @@ class CoreHelmChartTests(unittest.TestCase):
             d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
         )
         service = json.loads(config_map["data"]["deployment.yaml"])["services"][0]
+        self.assertIs(service["config"]["image_affinity"], True)
         self.assertEqual(service["config"]["metrics"], {
             "export_environment_labels": True,
             "environment_labels_max_bytes": 320,
@@ -407,6 +409,7 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(coord_cfg["advertised_address"], "auto")
         self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
         self.assertEqual(coord_cfg["autoscaling_listen"], "127.0.0.1:19092")
+        self.assertNotIn("image_affinity", coord_cfg)
         self.assertNotIn("metrics", coord_cfg)
 
         ingress_deploy = index[("Deployment", "ingress")]

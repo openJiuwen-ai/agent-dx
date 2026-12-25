@@ -16,7 +16,7 @@
 
 Default filters, in order: `node-available → resource-fit → inline-access-fit → runtime-fit → device-fit → node-affinity → placement-groups → environment-affinity → topology-spread`. These hard filters apply to every profile. Default scores: placement-group preference, resource balance, node preference, Environment preference and topology preference, each with weight 1.
 
-`inline-access-fit` accepts an Environment without `access` on any node. An access-managed Environment (an explicit `access` configuration) requires a node advertising the requested class in `ADX_INLINE_ACCESS`. Adxlet lists only available classes reporting `selective_egress_v1` while Relay has a live Egress listener and bindings have been replayed. For example, `v1:runc,runsc` allows either class, while legacy `v1` means runsc alone. Upgrade Coordinator and API Server before adxlet so they understand scoped reports. Node-supplied labels cannot impersonate it because Adxlet replaces the reserved label at registration. Environments with `access` are excluded from aggregation reuse (`Framework::supports_aggregation`) so they are never folded into an existing ordinary Environment.
+`inline-access-fit` accepts an Environment without `access` on any node. An access-managed Environment (an explicit `access` configuration) requires a node advertising the requested class in `ADX_INLINE_ACCESS`. Adxlet lists only available classes reporting `selective_egress_v1` while Relay has a live Egress listener and bindings have been replayed. For example, `v1:runc,runsc` allows either class, while legacy `v1` means runsc alone. Upgrade Coordinator and API Server before adxlet so they understand scoped reports. Node-supplied labels cannot impersonate it because Adxlet replaces the reserved label at registration. Requests with and without `access` share the same candidate ranking. The Shard checks the current runtime capability when choosing from that ranking, including any preferred image peer.
 
 `Coordinator::new(shard_count, placement)` installs that profile. `Framework::new(additional_filters, weighted_scores)` / `Coordinator::with_framework` allow static Rust composition. Only eligible candidates are scored. Scores must be in `0..=MAX_SCORE` (3,000,000). Higher weighted sums win; ties use ascending node ID. Empty scoring configuration uses node ID and therefore disables soft preferences. Invalid names/weights/scores are rejected. Plugins must not mutate reservations or perform blocking network requests. Errors preserve queued work and do not consume capacity.
 
@@ -36,6 +36,40 @@ Required Environment affinity terms are AND: each needs a matching peer in the c
 
 Peer selectors default to the same tenant. An explicit tenant list targets those tenants; request authorization for cross-tenant policy belongs at API admission. Soft node and peer preferences are weighted, normalized scores. Soft anti-affinity awards matching nodes without conflicting peers, with zero reward for missing topology labels. These are scheduling-time rules: label changes do not evict running Environments.
 
+### Custom rootfs image affinity
+
+Set the Coordinator service's `image_affinity` to `true` to opt in. It defaults to
+`false`. For a fresh create, the selected Shard gives a node with a same-tenant
+Environment using the exact same custom image reference a single 300,000 point
+placement-group bonus (10% of the resource score range). The number of matching
+peers does not increase it. Explicit user preferences take precedence and all
+hard filters still apply. Resource imbalance can outweigh the bonus.
+
+The existing Environment label index also stores the effective custom image as
+an internal label. User selectors cannot set or match this label. Each exact
+label groups Environment IDs by node, so a same-node preference can check node
+membership directly. The selected Shard only scores its own nodes. Reservations
+are visible before startup, and normal snapshot placement, retry, release and
+restore update the same index. No registry access or persisted fields are needed.
+It cannot detect cached layers after the last assignment is released or guarantee
+a cache hit for a mutable tag. Local, S3 and deployment-default rootfs sources,
+Snapshot and recovery selection, ordinary Shard rotation and LocalFirst admission
+keep their existing behavior.
+
+With affinity on, the candidate cache shares resource rankings across
+image URLs and tenants while retaining runtime, custom-rootfs and bootstrap
+checks. With affinity off, the image stays in the key. Selection compares
+the highest eligible base score with the best eligible peer plus the fixed bonus.
+For more than 16 peer nodes, a free cache slot can hold a tenant/image-specific
+ranking updated through the existing node mutation journal. A full cache falls
+back to comparing all peers. The threshold changes computation only, with no
+limit on the number of matching nodes. Full evaluation uses the same bonus
+through the existing placement-group score.
+Use `cargo test --locked --release -p adx-coordinator --test benchmark image_affinity_benchmark -- --ignored --nocapture`
+to compare the two settings in one process. Use the same command with
+`hot_image_benchmark` to test steady-state replacement at up to 10,000 nodes
+and 100,000 live reservations.
+
 ## Topology spread
 
 Each spread term defines a topology key, same-tenant Environment selector, positive `max_skew`, positive `min_domains`, and DoNotSchedule or ScheduleAnyway.
@@ -44,7 +78,7 @@ Eligible topology values come from available nodes matching the request's requir
 
 ScheduleAnyway prefers less-populated values but does not reject placement for skew; missing topology labels receive zero score. The default profile combines this preference with other scores, rather than claiming it overrides every other preference.
 
-Coordinator incrementally publishes a coherent snapshot across all embedded Shards. Bounded rounds share its persistent roots; each reservation updates the view before the next request. Peer and spread checks see all recorded assignments. Each Shard makes the final node selection and reservation. The waiting queue is memory-only and is not restored after restart. Coordinator restores persisted assignments and ledger occupancy from Redis before node reconciliation and new admission.
+Coordinator incrementally publishes a coherent snapshot across all embedded Shards. Each round records the initial revision. Each reservation updates the view before the next request. Existing snapshot readers retain their immutable view. Peer and spread checks see all recorded assignments. Each Shard makes the final node selection and reservation. The waiting queue is memory-only and is not restored after restart. Coordinator restores persisted assignments and ledger occupancy from Redis before node reconciliation and new admission.
 
 Snapshot-based creates default to a source-node soft preference for shared storage unless the caller supplies placement rules. Local-only artifacts retain a hard source-node requirement. Before enqueueing a Snapshot create, Global evaluates eligible candidates across Shards using the same filters, scores and held reservations as final selection. If a queued Snapshot no longer fits its Shard, Global transfers it to another eligible Shard, retaining its Environment identity, original queue deadline and rejected-node exclusions. All-full queues sleep until scheduling state changes. Ordinary image creates retain round-robin Shard selection. Source preference is a cache hint; it neither reserves source capacity in advance nor promises cached bytes are still present.
 
@@ -76,7 +110,7 @@ The migrated optimizations are documented with baseline provenance, configuratio
 - `snapshot.rs`: persistent node/Environment maps, tenant/label indexes and reverse anti-affinity membership. Snapshot fields are read-only to callers; `update_node/place/remove` update the indexes together. Holding an old snapshot does not expose later changes.
 - `query.rs`: prepare peer queries once per request, using the narrowest exact-label/tenant index and evaluating remaining selector expressions. Plugins share the prepared view across candidates.
 - `coordinator/src/journal.rs`: bounded node-mutation sequence; caches read only the new suffix, refresh absolute reservation values and rebuild on overflow.
-- `coordinator/src/shard.rs`: semantic computation groups and ranked candidate reuse. After a reservation/release/update, re-evaluate changed nodes and reposition their scores, including Spread. Unknown plugin profiles and non-scalar policies use normal per-request evaluation.
+- `coordinator/src/shard.rs`: semantic computation groups and ranked candidate reuse. After a reservation/release/update, re-evaluate changed nodes and reposition their scores, including Spread. The key includes CPU, memory, disk, device requests, required and preferred node selectors and node placement groups. Environment labels alone do not split rankings. Explicit peer rules, topology spread, reverse hard anti-affinity, the recovery marker and unknown plugin profiles require per-request evaluation.
 - `coordinator/src/queue.rs`: ordered priority/FIFO trees per tenant, round-robin across tenants, retained tickets for deferred requests. No full backlog drain on each assignment.
 
 These changes do not add distributed queues or persistence. The event-loop API is `take_ready_shard` + `schedule_round`; `RoundOutcome.error` can coexist with successful assignments, which the caller must still dispatch. Topology expansion is outside this optimization iteration.

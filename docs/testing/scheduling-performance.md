@@ -2,7 +2,7 @@
 
 本轮以 `feature/distribute_env` 超仓提交 `f3d3d52029be361a895acd775ef939008a37a3dd` 固定的 FunctionSystem 子仓提交 `7cb717dc27778954773c3745ab7fca4c77912377` 为对照，迁移调度热路径优化。Global 只轮转选择 Shard；Shard 与 Coordinator 同进程，负责实际调度；adxlet 保留本机最终准入。
 
-拓扑分布不作为本轮扩展或性能验收目标。现有节点/实例亲和、反亲和、GPU/NPU 整卡规则参与回归，纯标量快路径不会绕过这些规则。
+拓扑分布不作为本轮扩展或性能验收目标。现有节点/实例亲和、反亲和、GPU/NPU 整卡规则参与回归，候选复用保留这些规则。
 
 ## 源码映射
 
@@ -12,15 +12,19 @@
 | 查询上下文复用 | [query.rs](../../platform/crates/scheduling/src/query.rs)：每请求准备一次匹配结果，多个候选和 Filter/Score 共用；按租户/精确标签中最小集合筛选，NotIn/DoesNotExist 等表达式仍按原语义复核 |
 | `schedule_queue_actor.cpp` 的 256 请求 / 10 ms 有界轮次 | [coordinator/lib.rs](../../platform/coordinator/src/lib.rs)：`schedule_round` 在请求之间检查预算；记录轮次开始时的快照版本，轮内每次预留进入后续请求视图。外部读者仍持有不可变快照。到界返回给调用者处理心跳、更新等事件 |
 | `RequestMutationJournal` 与预分配增量对账 | [journal.rs](../../platform/coordinator/src/journal.rs)：按序号直接读取新增区间，合并重复节点；缓存刷新该节点的当前可分配量，避免重复扣减；游标过旧时重建候选 |
-| `SchedulingInputSignature` / `SupportsSemanticAggregation` | [shard.rs](../../platform/coordinator/src/shard.rs)：按 CPU、内存、镜像和 runtime 聚合计算。仅框架内置 profile、默认空策略、零磁盘请求且无既有反向硬反亲和时启用。自定义插件即使用内置同名也不启用 |
+| `SchedulingInputSignature` / `SupportsSemanticAggregation` | [shard.rs](../../platform/coordinator/src/shard.rs)：内置 profile 按 CPU、内存、磁盘、设备需求、runtime、启动配置和节点选择条件区分基础排名。显式实例亲和与反亲和、实例条件组、拓扑分布、已有反向硬反亲和、recovering 标记和自定义插件仍逐请求计算 |
 | `SelectFeasible` 候选复用 | 排序候选集按上述签名复用；资源预留、释放和状态变化后，仅重新评估变化节点并更新排序。Pack/Spread 与未启用复用时逐次结果一致；没有重复使用旧分数 |
 | 发布完成后再唤醒等待调度 | Coordinator 先更新快照及变更序列，再合并唤醒事件。包括只有维护状态变化的上报；停滞队列等待新事件，不自行忙循环 |
 
 资源账本不再在每次分配时完整克隆：Shard 先预留标量，再预留卡，卡预留失败撤回本次标量预留。设备忙闲索引随分配/释放更新，不遍历全部实例重建。adxlet 的最终本机复核不变。
 
+节点选择条件包括必选、偏好和以节点为目标的条件组，保留反亲和、顺序及权重。设备需求按种类、型号、数量区分。节点重新注册、预留和释放沿用变更日志更新排名。实例标签仍写入快照索引，单独设置标签可共享基础排名。
+
+`access` 不参与缓存准入或签名。共享排名保留全部满足其他条件的节点，选取普通候选和同镜像候选时都检查当前节点对目标 runtime 的 Inline Access 支持。只有显式配置 `access` 的请求需要这项能力。
+
 ## 请求顺序与失败契约
 
-聚合的是调度计算。每个请求仍独立排队、独立分配 ID 和 generation、独立占用资源。租户和优先级仅在已通过资格检查的内置纯标量 profile 下不进入计算签名，仍完整保留在请求和队列中。租户间轮转、租户内高优先级优先、同优先级 FIFO 不改变。
+聚合的是调度计算。每个请求仍独立排队、独立分配 ID 和 generation、独立占用资源。租户和优先级不进入共享基础排名的签名，仍完整保留在请求和队列中。租户间轮转、租户内高优先级优先、同优先级 FIFO 不改变。
 
 每轮只取有限数量的请求；暂时无法适配的请求进入本次扫描的 deferred 队列，保留原顺序票据，不反复挡住后面的可执行请求。预算中断后继续未扫描部分，完成扫描后等待资源变化或下一次有效调度机会。
 
@@ -43,17 +47,26 @@
 
 请求数、时间和日志容量须大于零。这些调优项当前只通过 Rust 配置接口设置；Coordinator 服务 JSON 暴露 `scheduler_shards` 与 `placement`，未暴露上述 SchedulerConfig 调优字段。
 
+可选的 `image_affinity` 默认关闭。打开后，自定义镜像的普通创建请求可跨镜像复用资源排名。Shard 在选址时按同租户、同镜像的当前预留加分。匹配节点较多时可在原候选缓存中按租户与镜像隔离增量排名，详见[镜像亲和规则](../../platform/crates/scheduling/README.md#custom-rootfs-image-affinity)。
+
+镜像使用内部标签，用户标签无法写入或匹配它。实例标签索引在每个租户和精确标签值下按节点组织实例 ID。普通同节点单标签匹配和镜像匹配均可直接读取节点集合。复合选择器继续按实例核对全部条件。镜像亲和只影响所选 Shard 的候选，关闭后跳过内部标签写入。
+
 ## 自动验证入口
 
 ```sh
 cargo test --locked -p adx-coordinator -p adx-scheduling -p adx-core -p adx-protocol -p adxlet -j2
 cargo clippy --locked -p adx-coordinator -p adx-scheduling -p adx-core -p adx-protocol -p adxlet --all-targets -j2 -- -D warnings
 make scheduler-bench JOBS=2
+cargo test --locked --release -p adx-coordinator --test benchmark -- --ignored --nocapture --test-threads=1 node_policy_benchmark image_affinity_benchmark hot_image_benchmark
 ```
 
 新增普通测试包括快照隔离和共享、索引与全量扫描一致性、预算中断后的队列进度、缓存淘汰/签名区分、Spread 重评分、状态发布先于唤醒、日志游标溢出、批内反亲和、跨域反向反亲和、插件错误的部分成功及租户顺序。普通 `rust-test` 自动运行它们。性能基准使用 ignored test 显式运行，不给普通 CI 设置容易抖动的耗时断言。
 
 TDD 红灯日志 `/tmp/adx-scheduler-optimization-red.log`：先确认缺少 `SchedulerConfig` 等实现接口。
+
+### 热门镜像测试
+
+`hot_image_benchmark` 使用 1,024、4,096 和 10,000 个节点，预先恢复 4,096、32,768 和 100,000 个活跃实例，初始分布在前半数节点上。单 Shard、Spread，每轮替换 2,048 个实例，预热一轮再测五轮。恢复耗时单列，计时包括释放、提交、调度和预留。对比不同实现时使用相同工具链和负载，先核对各轮节点序列摘要，再比较吞吐、P99、完整候选评估和缓存命中次数。该基准不访问镜像仓。
 
 ## 本地性能证据（ADX 内部对照）
 

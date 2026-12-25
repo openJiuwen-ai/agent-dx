@@ -288,6 +288,16 @@ impl EnvironmentSpec {
         self.execution.rootfs.is_some() || !self.image.is_empty()
     }
 
+    /// Custom image passed to the runtime. Explicit rootfs sources take
+    /// precedence over the legacy top-level image, including Local and S3.
+    pub fn rootfs_image(&self) -> Option<&str> {
+        match self.execution.rootfs.as_ref().map(|root| &root.source) {
+            Some(execution::StorageSource::Image(image)) => Some(image),
+            None if !self.image.is_empty() => Some(&self.image),
+            _ => None,
+        }
+    }
+
     pub fn execd_bind(&self) -> Option<&runtime_profile::Bootstrap> {
         let bootstrap = &self.runtime_profile.as_ref()?.bootstrap;
         (bootstrap.r#type == "bind").then_some(bootstrap)

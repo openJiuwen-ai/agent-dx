@@ -44,7 +44,7 @@ pub struct DeviceAllocation {
     pub kind: DeviceKind,
     pub model: String,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DeviceRequest {
     pub kind: DeviceKind,
     pub model: Option<String>,
@@ -81,7 +81,7 @@ impl Node {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SelectorOp {
     In,
     NotIn,
@@ -90,13 +90,13 @@ pub enum SelectorOp {
     Gt,
     Lt,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LabelRequirement {
     pub key: String,
     pub op: SelectorOp,
     pub values: Vec<String>,
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LabelSelector {
     pub match_labels: BTreeMap<String, String>,
@@ -139,7 +139,7 @@ impl LabelSelector {
         Ok(())
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WeightedSelector {
     pub selector: LabelSelector,
     pub weight: u32,
@@ -193,13 +193,13 @@ pub struct TopologySpread {
 }
 /// A bounded OR group. Environment selectors match one same-tenant peer on the
 /// candidate node; the scheduler includes pending placements in that snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementTarget {
     Node,
     Environment,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementGroup {
     pub target: PlacementTarget,

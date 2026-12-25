@@ -244,7 +244,7 @@ fn high_weights_accumulate_without_wrapping_and_zero_disk_is_supported() {
 }
 
 #[test]
-fn inline_access_requires_a_capable_runtime_and_cannot_reuse_an_ordinary_placement() {
+fn inline_access_shares_rankings_but_requires_a_capable_runtime() {
     use adx_core::scheduling::{NODE_INLINE_ACCESS_LABEL, NODE_INLINE_ACCESS_V1};
 
     let framework = Framework::builtin(Placement::Pack);
@@ -276,7 +276,7 @@ fn inline_access_requires_a_capable_runtime_and_cannot_reuse_an_ordinary_placeme
     assert!(allows(&spec, &node));
     assert!(framework.supports_aggregation(&spec, &snapshot));
     spec.access = Some(Default::default());
-    assert!(!framework.supports_aggregation(&spec, &snapshot));
+    assert!(framework.supports_aggregation(&spec, &snapshot));
     assert!(!allows(&spec, &node));
     node.labels
         .insert(NODE_INLINE_ACCESS_LABEL.into(), "v0".into());

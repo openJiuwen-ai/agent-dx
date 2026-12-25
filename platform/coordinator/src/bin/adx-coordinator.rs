@@ -95,6 +95,8 @@ struct Config {
     namespace: String,
     scheduler_shards: usize,
     placement: String,
+    #[serde(default)]
+    image_affinity: bool,
     rpc_timeout_seconds: u64,
     tls: TlsFiles,
     #[serde(default)]
@@ -463,16 +465,20 @@ async fn run_primary(
         session.bootstrap_credential(&key, &credential).await?;
     }
     let rpc_restore_started = std::time::Instant::now();
-    let rpc = CoordinatorRpc::with_node_recovery_limits(
+    let rpc = Box::pin(CoordinatorRpc::with_scheduler_config(
         session.clone(),
         placement,
+        adx_coordinator::SchedulerConfig {
+            image_affinity: config.image_affinity,
+            ..Default::default()
+        },
         peers.clone(),
         client_tls,
         timeout,
         Duration::from_secs(config.heartbeat_timeout_seconds),
         config.unconfirmed_probe_failures,
         Duration::from_secs(config.unconfirmed_retention_seconds),
-    )
+    ))
     .await?;
     adx_observability::info!(
         rpc_restore_us = rpc_restore_started.elapsed().as_micros() as u64,
@@ -1065,6 +1071,13 @@ mod tests {
         .unwrap();
         assert!(example.get("metrics").is_none());
         let config: super::Config = serde_json::from_value(example.clone()).unwrap();
+        assert!(!config.image_affinity);
+        example["image_affinity"] = true.into();
+        assert!(
+            serde_json::from_value::<super::Config>(example.clone())
+                .unwrap()
+                .image_affinity
+        );
         assert!(!config.metrics.export_environment_labels);
         assert_eq!(config.metrics.environment_labels_max_bytes, 512);
         example["metrics"] = serde_json::json!({"typo": true});

@@ -3,7 +3,10 @@ use crate::{
     queue::{Entry, TenantQueue},
     SchedulerConfig, VolumePlacement,
 };
-use adx_core::scheduling::{select_devices, Device, DeviceLedger, DeviceRequest};
+use adx_core::scheduling::{
+    select_devices, supports_inline_access, Device, DeviceLedger, DeviceRequest, LabelSelector,
+    PlacementGroup, WeightedSelector,
+};
 use adx_core::{Assignment, EnvironmentSpec, Error, ResourceLedger, Resources, Result};
 use adx_scheduling::{query::Prepared, Candidate, Framework, Node, Snapshot};
 use std::{
@@ -185,12 +188,12 @@ enum BootstrapKey {
     PinnedVm(String),
 }
 
-/// IDs, tenant and priority control queue order, not placement in the eligible
-/// builtin scalar profile. They stay on each queued request, not its computation
-/// signature. Execution environment and scalar demand remain distinct.
+/// Only node-local constraints enter the base ranking. Environment labels
+/// are indexed for later peer queries, but do not split equivalent rankings.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Signature {
     image: String,
+    image_tenant: Option<String>,
     runtime: String,
     // Mirror RuntimeFit. Only fresh EROFS VMs share candidates across drives.
     bootstrap: Option<BootstrapKey>,
@@ -198,11 +201,23 @@ struct Signature {
     snapshot: bool,
     cpu: u64,
     memory: u64,
+    disk: u64,
+    devices: Vec<DeviceRequest>,
+    required_node: Vec<LabelSelector>,
+    preferred_node: Vec<WeightedSelector>,
+    groups: Vec<PlacementGroup>,
 }
-impl From<&EnvironmentSpec> for Signature {
-    fn from(r: &EnvironmentSpec) -> Self {
+impl Signature {
+    fn new(r: &EnvironmentSpec, image_affinity: bool) -> Self {
         Self {
-            image: r.image.clone(),
+            // RuntimeFit only distinguishes custom vs default rootfs. With
+            // affinity on, different URLs can share that base computation.
+            image: if image_affinity {
+                String::new()
+            } else {
+                r.image.clone()
+            },
+            image_tenant: None,
             runtime: r.runtime_class.clone(),
             bootstrap: match r.vm_bootstrap() {
                 Some(drive) if r.restoring_runtime() => Some(BootstrapKey::PinnedVm(drive.into())),
@@ -215,6 +230,11 @@ impl From<&EnvironmentSpec> for Signature {
             snapshot: r.snapshot_id.is_some(),
             cpu: r.resources.cpu_millis,
             memory: r.resources.memory_bytes,
+            disk: r.resources.disk_bytes,
+            devices: r.scheduling.devices.clone(),
+            required_node: r.scheduling.required_node.clone(),
+            preferred_node: r.scheduling.preferred_node.clone(),
+            groups: r.scheduling.placement_groups.clone(),
         }
     }
 }
@@ -639,12 +659,16 @@ impl ShardScheduler {
         snapshot: &Snapshot,
         excluded: &BTreeSet<String>,
         placement: Option<&VolumePlacement>,
+        fresh_create: bool,
     ) -> Result<Option<(u64, String)>> {
         if placement.is_some_and(|placement| placement.waiting_for.is_some()) {
             return Ok(None);
         }
         self.stats.query_preparations += 1;
-        let prepared = Prepared::new(request, snapshot);
+        let mut prepared = Prepared::new(request, snapshot);
+        if fresh_create {
+            prepared.preferred_peers = snapshot.image_peers(request).cloned();
+        }
         let mut best: Option<(u64, String)> = None;
         for state in self.nodes.values() {
             if excluded.contains(&state.node.id)
@@ -674,7 +698,7 @@ impl ShardScheduler {
     }
     fn select(
         &mut self,
-        request: &EnvironmentSpec,
+        entry: &Entry,
         snapshot: &Snapshot,
         journal: &MutationJournal,
         config: &SchedulerConfig,
@@ -683,33 +707,60 @@ impl ShardScheduler {
         if placement.is_some_and(|placement| placement.waiting_for.is_some()) {
             return Ok(None);
         }
+        let request = &entry.spec;
         if config.candidate_cache_entries == 0
             || !self.framework.supports_aggregation(request, snapshot)
         {
             return Ok(self
-                .best_candidate(request, snapshot, &self.exclusions(&request.id), placement)?
+                .best_candidate(
+                    request,
+                    snapshot,
+                    &self.exclusions(&request.id),
+                    placement,
+                    !entry.recovery,
+                )?
                 .map(|(_, id)| id));
         }
-        let key = Signature::from(request);
-        let updates = if let Some(cached) = self.cache.get(&key) {
+        let mut peers = (!entry.recovery)
+            .then(|| snapshot.image_peers(request))
+            .flatten();
+        let mut key = Signature::new(request, config.image_affinity);
+        let mut prepared = Prepared::default();
+        // A large peer set is expensive to scan on every request. Let the
+        // existing journal update a tenant/image-specific ranking instead.
+        // At capacity keep using the shared ranking for new groups to avoid
+        // cache churn. Both paths consider ALL peers and give identical scores.
+        const DIRECT_PEER_LOOKUPS: usize = 16;
+        if peers.is_some_and(|group| group.nodes().len() > DIRECT_PEER_LOOKUPS) {
+            if let Some(image) = request.rootfs_image() {
+                key.image_tenant = Some(request.tenant_id.clone());
+                image.clone_into(&mut key.image);
+                if self.cache.len() < config.candidate_cache_entries
+                    || self.cache.contains_key(&key)
+                {
+                    prepared.preferred_peers = peers.take().cloned();
+                } else {
+                    key.image_tenant = None;
+                    key.image.clear();
+                }
+            }
+        }
+        let (cached, updates) = if let Some(cached) = self.cache.get_mut(&key) {
             self.stats.cache_hits += 1;
             let changes = journal.since(cached.cursor);
             if changes.is_none() {
                 self.stats.journal_rebuilds += 1;
             }
-            changes
+            (cached, changes)
         } else {
-            None
-        };
-        if !self.cache.contains_key(&key) {
             while self.cache.len() >= config.candidate_cache_entries {
                 if let Some(old) = self.cache_order.pop_front() {
                     self.cache.remove(&old);
                 }
             }
             self.cache_order.push_back(key.clone());
-        }
-        let cached = self.cache.entry(key).or_default();
+            (self.cache.entry(key).or_default(), None)
+        };
         let ids = if let Some(updates) = updates {
             updates
         } else {
@@ -717,7 +768,13 @@ impl ShardScheduler {
             *cached = Candidates::default();
             self.nodes.keys().cloned().collect()
         };
-        let prepared = Prepared::default(); // capability gate excludes every peer/topology policy
+        // Access is a per-request hard filter, like volume placement below.
+        // An access-managed request must not narrow a shared ranking on build
+        // or refresh. Keep the queued spec intact, including on errors.
+        let mut base = std::borrow::Cow::Borrowed(request);
+        if request.access.is_some() && !ids.is_empty() {
+            base.to_mut().access = None;
+        }
         for id in ids {
             let Some(state) = self.nodes.get(&id) else {
                 continue;
@@ -726,7 +783,7 @@ impl ShardScheduler {
             self.stats.reconciled_nodes += 1;
             let (available, devices) = state.available_resources();
             let score = self.framework.evaluate(
-                request,
+                &base,
                 &Candidate {
                     node: &state.node,
                     available,
@@ -738,20 +795,41 @@ impl ShardScheduler {
             cached.update(&id, score);
         }
         cached.cursor = journal.sequence();
-        // Exclusions are request-local, while ranking only depends on the
-        // eligible scalar signature. Never delete a failed node from the
-        // shared cache: other requests must still be able to select it.
-        Ok(cached
-            .ranked
-            .iter()
-            .find(|(_, id)| {
-                placement.is_none_or(|placement| placement.allows(id))
-                    && !self
-                        .excluded
-                        .get(&request.id)
-                        .is_some_and(|ids| ids.contains(id))
-            })
-            .map(|(_, id)| id.clone()))
+        // Keep the shared scalar ranking tenant-independent. A binary
+        // preference can only move the best eligible peer ahead of the
+        // overall winner. Compare those two using the usual node-ID tie break.
+        let excluded = self.excluded.get(&request.id);
+        let allowed = |id: &String| {
+            placement.is_none_or(|placement| placement.allows(id))
+                && !excluded.is_some_and(|ids| ids.contains(id))
+                && (request.access.is_none()
+                    || self.nodes.get(id).is_some_and(|state| {
+                        supports_inline_access(&state.node.labels, &request.runtime_class)
+                    }))
+        };
+        let Some((base, winner)) = cached.ranked.iter().find(|(_, id)| allowed(id)) else {
+            return Ok(None);
+        };
+        if let Some(peers) = peers {
+            if !peers.contains_node(winner) {
+                let best_peer = peers
+                    .nodes()
+                    .filter_map(|id| {
+                        let (id, score) = cached.scores.get_key_value(id)?;
+                        allowed(id).then_some((
+                            Reverse(*score + u64::from(adx_scheduling::IMAGE_AFFINITY_SCORE)),
+                            id,
+                        ))
+                    })
+                    .min();
+                if let Some((score, id)) = best_peer {
+                    if (score, id) < (*base, winner) {
+                        return Ok(Some(id.clone()));
+                    }
+                }
+            }
+        }
+        Ok(Some(winner.clone()))
     }
     /// One queue item, never a whole-queue drain. Failed fits remain deferred
     /// until the sweep completes; tickets preserve same-priority FIFO on retry.
@@ -775,7 +853,7 @@ impl ShardScheduler {
             return Ok(Attempt::Deferred(entry));
         }
         let best = match self.select(
-            &entry.spec,
+            &entry,
             snapshot,
             journal,
             config,

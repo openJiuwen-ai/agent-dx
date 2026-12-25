@@ -91,6 +91,12 @@ impl Score for Preference {
             };
             sum += score;
         }
+        if q.preferred_peers
+            .as_ref()
+            .is_some_and(|peers| peers.contains_node(&c.node.id))
+        {
+            return Ok(crate::IMAGE_AFFINITY_SCORE);
+        }
         Ok(sum.checked_div(count).unwrap_or(0) as u32)
     }
 }

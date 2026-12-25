@@ -88,3 +88,102 @@ fn indexes_match_full_scan_across_replacement_release_and_negative_selectors() {
     assert_eq!(old.environments().len(), 200);
     assert_eq!(s.environments().len(), 100);
 }
+
+#[test]
+fn rootfs_is_an_internal_label_with_snapshot_and_release_semantics() {
+    let mut s = Snapshot::with_image_affinity(true);
+    let mut first = placed("first", "t", &[]);
+    first.node_id = "a".into();
+    let second = placed("second", "t", &[("adx.io/rootfs-image", "other")]);
+    let mut spoof = placed("spoof", "t", &[("adx.io/rootfs-image", "i")]);
+    spoof.spec.image = "other".into();
+    spoof.node_id = "spoof".into();
+    let nodes = |snapshot: &Snapshot| {
+        snapshot
+            .image_peers(&first.spec)
+            .into_iter()
+            .flat_map(|peers| peers.nodes())
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    s.place(first.clone());
+    s.place(second);
+    s.place(spoof);
+    s.place(placed("another", "tenant2", &[]));
+    let old = s.clone();
+    assert_eq!(nodes(&old), ["a".into(), "n".into()].into());
+    let selector = LabelSelector {
+        match_labels: [("adx.io/rootfs-image".into(), "i".into())].into(),
+        ..Default::default()
+    };
+    assert_eq!(s.matching("t", &selector).next().unwrap().spec.id, "spoof");
+    s.remove("second");
+    assert_eq!(nodes(&s), ["a".into()].into());
+    let mut changed = first.clone();
+    changed.spec.image = "other".into();
+    s.place(changed);
+    assert!(nodes(&s).is_empty());
+    assert_eq!(nodes(&old).len(), 2);
+    let mut disabled = Snapshot::default();
+    disabled.place(first.clone());
+    assert!(nodes(&disabled).is_empty());
+}
+
+#[test]
+fn exact_placement_group_and_rootfs_agree_across_node_moves_and_last_release() {
+    use adx_scheduling::query::Prepared;
+    let mut s = Snapshot::with_image_affinity(true);
+    let mut r = placed("request", "t", &[]).spec;
+    let selector = LabelSelector {
+        match_labels: [("app".into(), "worker".into())].into(),
+        ..Default::default()
+    };
+    r.scheduling.placement_groups.push(PlacementGroup {
+        target: PlacementTarget::Environment,
+        terms: vec![WeightedSelector {
+            selector: selector.clone(),
+            weight: 1,
+        }],
+        required: true,
+        anti: false,
+        ordered: false,
+    });
+    let mut other = placed("other", "t", &[]);
+    other.spec.image = "different".into();
+    s.place(other);
+    for (id, node, expected) in [
+        ("one", Some("b"), vec!["b"]),
+        ("two", Some("b"), vec!["b"]),
+        ("one", Some("a"), vec!["a", "b"]),
+        ("two", None, vec!["a"]),
+        ("one", None, vec![]),
+    ] {
+        if let Some(node) = node {
+            let mut peer = placed(id, "t", &[("app", "worker")]);
+            peer.node_id = node.into();
+            s.place(peer);
+        } else {
+            s.remove(id);
+        }
+        let nodes: Vec<_> = s
+            .image_peers(&r)
+            .into_iter()
+            .flat_map(|p| p.nodes())
+            .collect();
+        assert_eq!(nodes, expected);
+        let query = Prepared::new(&r, &s);
+        assert!(query.groups[0][0].iter().map(String::as_str).eq(nodes));
+        let mut ids = s
+            .matching("t", &selector)
+            .map(|p| p.spec.id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let scan = s
+            .environments()
+            .values()
+            .filter(|p| selector.matches(&p.spec.scheduling.labels))
+            .map(|p| p.spec.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, scan);
+    }
+}

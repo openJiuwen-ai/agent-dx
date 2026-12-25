@@ -929,9 +929,10 @@ impl CoordinatorRpc {
         unconfirmed_probe_failures: u32,
         unconfirmed_retention: Duration,
     ) -> Result<Self> {
-        Box::pin(Self::with_heartbeat_timeout_inner(
+        Box::pin(Self::with_scheduler_config(
             session,
             placement,
+            crate::SchedulerConfig::default(),
             peers,
             node_tls,
             timeout,
@@ -943,9 +944,10 @@ impl CoordinatorRpc {
     }
 
     #[allow(clippy::too_many_arguments)] // Shared constructor receives the same runtime and recovery settings.
-    async fn with_heartbeat_timeout_inner(
+    pub async fn with_scheduler_config(
         session: Session,
         placement: Placement,
+        scheduler_config: crate::SchedulerConfig,
         peers: Peers,
         node_tls: RpcClient,
         timeout: Duration,
@@ -1003,7 +1005,7 @@ impl CoordinatorRpc {
         // stays silent past it becomes unconfirmed, not lost: ownership is
         // retained until it registers, a liveness probe rules it lost, or
         // the retention cap expires (see `expire_nodes`).
-        let mut scheduler = Coordinator::restore(&saved, placement)?;
+        let mut scheduler = Coordinator::restore_with_config(&saved, placement, scheduler_config)?;
         scheduler.use_generation_source(session.clone());
         let specs = saved
             .environments
