@@ -37,6 +37,10 @@ pub struct ServiceSelection {
     parameters: Option<Vec<u8>>,
 }
 impl ServiceSelection {
+    pub(crate) fn environment_id(&self) -> &str {
+        &self.environment_id
+    }
+
     /// 启动模式判定（Activator 回传；M2-4 体验族标签）。
     #[cfg(test)]
     pub(crate) fn template_version(&self) -> &str {

@@ -1361,6 +1361,10 @@ impl Ingress {
         request.headers_mut().remove(TIMEOUT_HEADER);
         request.extensions_mut().insert(processing.clone());
         let request_id = ensure_request_id(&mut request);
+        let resolved_environment = ResolvedEnvironment::default();
+        request
+            .extensions_mut()
+            .insert(resolved_environment.clone());
         let instance_id = self.access_fields(&request).1;
         let route = match self.access_fields(&request).0 {
             "port-forwarding" => "/{environment}/{port}/*",
@@ -1391,7 +1395,8 @@ impl Ingress {
                 .get("tracestate")
                 .and_then(|v| v.to_str().ok()),
             correlation,
-        );
+        )
+        .with_request_correlation_headers(request.headers());
         trace.attribute(adx_observability::semconv::COMPONENT, "ingress".to_owned());
         let trace_id_header = if trace.is_recording() {
             trace.trace_id()
@@ -1446,6 +1451,9 @@ impl Ingress {
                 } else {
                     (handled.await?, false)
                 };
+                if let Some(instance_id) = resolved_environment.get() {
+                    adx_observability::trace::environment_identity(&instance_id);
+                }
                 if response
                     .headers()
                     .get("x-adx-error-code")
@@ -1518,7 +1526,6 @@ impl Ingress {
         let path = request.uri().path().to_owned();
         let (access_kind, instance_id, target_port) = self.access_fields(&request);
         let host_route = self.port_host_route(&request).is_some();
-        adx_observability::trace::attribute("instance.id", instance_id.clone());
         adx_observability::trace::attribute("http.request.method", method.clone());
         let mut response_headers = None;
         let mut agent_forward = false;
@@ -1552,16 +1559,37 @@ impl Ingress {
         } else {
             None
         };
+        let resolved_environment = match request.extensions().get::<ResolvedEnvironment>() {
+            Some(identity) => identity.clone(),
+            None => {
+                let identity = ResolvedEnvironment::default();
+                request.extensions_mut().insert(identity.clone());
+                identity
+            }
+        };
+        if request.method() == http::Method::CONNECT {
+            resolved_environment.set(&instance_id);
+        }
+        let e2b_target = if extension_error.is_none() && !agent_forward {
+            match self.e2b_target(&request) {
+                Ok(target) => target,
+                Err(_) => {
+                    return Ok(plain(StatusCode::BAD_REQUEST, "invalid E2B sandbox target"));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(target) = e2b_target.as_ref() {
+            resolved_environment.set(&target.sandbox_id);
+        }
         let response = if let Some(response) = extension_error {
             response
         } else if agent_forward {
             // The extension has already selected the Environment. Go directly to
             // its data plane without considering another public route selector.
             self.proxy_direct(request, ingress_security).await
-        } else if let Some(target) = match self.e2b_target(&request) {
-            Ok(target) => target,
-            Err(_) => return Ok(plain(StatusCode::BAD_REQUEST, "invalid E2B sandbox target")),
-        } {
+        } else if let Some(target) = e2b_target {
             self.proxy_e2b(request, ingress_security, target).await
         } else if host_route {
             self.proxy_direct(request, ingress_security).await
@@ -2329,6 +2357,12 @@ impl Ingress {
             .unwrap_or_else(|(response, _)| response)
     }
 
+    /// Record the final Environment selected by an extension for the current
+    /// ingress request span, including paths that bypass direct route parsing.
+    pub fn set_request_environment<B>(&self, request: &Request<B>, environment_id: &str) {
+        record_resolved_environment(request, environment_id);
+    }
+
     pub async fn proxy_upgraded_http(
         &self,
         request: Request<Incoming>,
@@ -2352,8 +2386,10 @@ impl Ingress {
         ingress_security: IngressSecurity,
     ) -> Result<Response<ProxyBody>, (Response<ProxyBody>, Request<Incoming>)> {
         let Some(parsed) = self.direct_route(&request) else {
+            clear_resolved_environment(&request);
             return Ok(plain(StatusCode::NOT_FOUND, "route not found"));
         };
+        record_resolved_environment(&request, &parsed.instance_id);
         let native_invoke = parsed.access_kind == AccessKind::Direct
             && request.method() == http::Method::POST
             && parsed.stripped_path == "/invoke";
@@ -2383,6 +2419,7 @@ impl Ingress {
                 return Err((error_response(error), request));
             }
         };
+        record_resolved_environment(&request, &route.target.instance_id);
         route.processing = request.extensions().get::<ProcessingDeadline>().cloned();
         if route.e2b.is_some() && !native_execd_route(&route) {
             let query = request
@@ -2655,6 +2692,7 @@ impl Ingress {
             Ok(route) => route,
             Err(error) => return error_response(error),
         };
+        record_resolved_environment(&request, &route.target.instance_id);
         self.proxy_service_route(request, ingress_security, route)
             .await
     }
@@ -3544,6 +3582,42 @@ struct DirectRouteOverride(ParsedDirectPath);
 
 #[derive(Clone, Copy)]
 struct ManagedDirectRetry;
+
+#[derive(Clone, Default)]
+struct ResolvedEnvironment(Arc<Mutex<Option<String>>>);
+
+impl ResolvedEnvironment {
+    fn set(&self, instance_id: &str) {
+        let instance_id = instance_id.trim();
+        if instance_id.is_empty() {
+            return;
+        }
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(instance_id.to_owned());
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+}
+
+fn record_resolved_environment<B>(request: &Request<B>, instance_id: &str) {
+    if let Some(identity) = request.extensions().get::<ResolvedEnvironment>() {
+        identity.set(instance_id);
+    }
+}
+
+fn clear_resolved_environment<B>(request: &Request<B>) {
+    if let Some(identity) = request.extensions().get::<ResolvedEnvironment>() {
+        identity.clear();
+    }
+}
 
 struct ActiveSession {
     revision: u64,
@@ -4646,6 +4720,9 @@ mod tests {
         assert!(external_access_kind(&request).is_err());
     }
 }
+
+#[cfg(test)]
+mod trace_tests;
 
 #[cfg(test)]
 mod reverse_proxy_tests;

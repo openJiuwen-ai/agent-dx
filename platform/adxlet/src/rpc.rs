@@ -456,68 +456,79 @@ impl pb::node_service_server::NodeService for NodeRpc {
         &self,
         request: Request<pb::EnsureEnvironmentRunningRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
-        if !self
-            .peers
-            .authenticate(&request)?
-            .satisfies(&Principal::Coordinator)
-        {
-            return Err(Status::permission_denied("Coordinator identity required"));
+        let trace =
+            adx_observability::trace::Trace::rpc("node.ensure_environment_running", &request);
+        if let Some(assignment) = request.get_ref().assignment.as_ref() {
+            if !assignment.environment_id.is_empty() {
+                trace.attribute("environment.id", assignment.environment_id.clone());
+            }
         }
-        let r = request.into_inner();
-        if r.node_session_id != self.session_id || self.session_id.is_empty() {
-            return Err(Status::failed_precondition("node process session changed"));
-        }
-        self.fence_coordinator_epoch(r.coordinator_epoch)?;
-        let assignment: adx_core::Assignment = r
-            .assignment
-            .ok_or_else(|| Status::invalid_argument("assignment required"))?
-            .try_into()
-            .map_err(status)?;
-        let controller = self
-            .manager
-            .environments
-            .lock()
-            .map_err(|_| Status::internal("environment registry unavailable"))?
-            .get(&assignment.environment_id)
-            .cloned();
-        let (_, owner, handle) = controller.ok_or_else(|| {
-            // The Coordinator owns existence and assignment. A restarted
-            // adxlet may not have adopted that assignment into its local catalog.
-            self.manager.reconciliation_requested.notify_one();
-            Status::unavailable("environment controller awaiting reconciliation")
-        })?;
-        if owner != assignment {
-            return Err(Status::failed_precondition("assignment changed"));
-        }
-        let gate_started = Instant::now();
-        if self.manager.is_stopping() {
-            return Err(Status::unavailable("node is exiting"));
-        }
-        let gate = self.manager.lifecycle_ready.read().await;
-        let gate_wait_ms = gate_started.elapsed().as_secs_f64() * 1_000.0;
-        if !*gate || self.manager.is_draining() || self.manager.is_stopping() {
-            return Err(Status::unavailable("node is reconciling or draining"));
-        }
-        let controller_started = Instant::now();
-        let result = if let Some(expected_revision) = r.expected_revision {
-            handle
-                .resume(crate::checkpoint::ResumeRequest {
-                    operation_id: r.operation_id,
-                    expected_revision,
-                    run_timeout_seconds: r.run_timeout_seconds,
-                })
-                .await
-        } else {
-            handle
-                .ensure_running_with_timeout(r.operation_id, r.run_timeout_seconds)
-                .await
-        };
-        adx_observability::info!(
-            event = "node_ensure_running_stages", environment_id = %assignment.environment_id,
-            gate_wait_ms, controller_ms = controller_started.elapsed().as_secs_f64() * 1_000.0,
-            success = result.is_ok(), "node ensure running stages completed"
-        );
-        response(result.map_err(status)?).map_err(status)
+        trace
+            .run_result(async {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::Coordinator)
+                {
+                    return Err(Status::permission_denied("Coordinator identity required"));
+                }
+                let r = request.into_inner();
+                if r.node_session_id != self.session_id || self.session_id.is_empty() {
+                    return Err(Status::failed_precondition("node process session changed"));
+                }
+                self.fence_coordinator_epoch(r.coordinator_epoch)?;
+                let assignment: adx_core::Assignment = r
+                    .assignment
+                    .ok_or_else(|| Status::invalid_argument("assignment required"))?
+                    .try_into()
+                    .map_err(status)?;
+                let controller = self
+                    .manager
+                    .environments
+                    .lock()
+                    .map_err(|_| Status::internal("environment registry unavailable"))?
+                    .get(&assignment.environment_id)
+                    .cloned();
+                let (_, owner, handle) = controller.ok_or_else(|| {
+                    // The Coordinator owns existence and assignment. A restarted
+                    // adxlet may not have adopted that assignment into its local catalog.
+                    self.manager.reconciliation_requested.notify_one();
+                    Status::unavailable("environment controller awaiting reconciliation")
+                })?;
+                if owner != assignment {
+                    return Err(Status::failed_precondition("assignment changed"));
+                }
+                let gate_started = Instant::now();
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
+                let gate = self.manager.lifecycle_ready.read().await;
+                let gate_wait_ms = gate_started.elapsed().as_secs_f64() * 1_000.0;
+                if !*gate || self.manager.is_draining() || self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is reconciling or draining"));
+                }
+                let controller_started = Instant::now();
+                let result = if let Some(expected_revision) = r.expected_revision {
+                    handle
+                        .resume(crate::checkpoint::ResumeRequest {
+                            operation_id: r.operation_id,
+                            expected_revision,
+                            run_timeout_seconds: r.run_timeout_seconds,
+                        })
+                        .await
+                } else {
+                    handle
+                        .ensure_running_with_timeout(r.operation_id, r.run_timeout_seconds)
+                        .await
+                };
+                adx_observability::info!(
+                    event = "node_ensure_running_stages", environment_id = %assignment.environment_id,
+                    gate_wait_ms, controller_ms = controller_started.elapsed().as_secs_f64() * 1_000.0,
+                    success = result.is_ok(), "node ensure running stages completed"
+                );
+                response(result.map_err(status)?).map_err(status)
+            })
+            .await
     }
     async fn create_local_environment(
         &self,

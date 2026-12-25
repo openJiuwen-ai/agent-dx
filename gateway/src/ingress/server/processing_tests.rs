@@ -435,6 +435,50 @@ async fn processing_timeout_after_forwarding_is_never_reported_as_resuming() {
 
 #[cfg(feature = "mock-e2e")]
 #[tokio::test]
+async fn processing_timeout_after_forwarding_records_environment_identity() {
+    const ISOLATED: &str = "ADX_INGRESS_TIMEOUT_IDENTITY_CHILD";
+    if crate::test_support::run_isolated_test(
+        "ingress::server::processing_tests::processing_timeout_after_forwarding_records_environment_identity",
+        ISOLATED,
+    ) {
+        return;
+    }
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let (ingress, tasks, count) = running_backend(0).await;
+    let response = request(ingress, "X-ADX-Processing-Timeout-Ms: 120\r\n").await;
+    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+    assert!(
+        response.contains("PROCESSING_DEADLINE_EXCEEDED"),
+        "{response}"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    provider.force_flush().unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    for task in tasks {
+        task.abort();
+    }
+    let span = spans
+        .iter()
+        .find(|span| span.name == "POST /invoke")
+        .expect("forwarded timeout ingress span");
+    for key in ["instance_id", "instance.id", "environment.id"] {
+        assert!(
+            span.attributes
+                .iter()
+                .any(|attribute| attribute.key.as_str() == key
+                    && attribute.value.to_string() == "environment"),
+            "missing {key}=environment on timed-out span: {:?}",
+            span.attributes
+        );
+    }
+}
+
+#[cfg(feature = "mock-e2e")]
+#[tokio::test]
 async fn lost_post_response_after_connect_admission_is_never_replayed() {
     let (ingress, mut tasks, count) = running_backend(DISCONNECT_AFTER_POST).await;
     let response = request(ingress, "").await;
