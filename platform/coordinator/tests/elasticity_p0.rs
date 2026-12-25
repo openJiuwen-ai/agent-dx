@@ -317,6 +317,7 @@ async fn seed_running_env_spec(
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: adx_core::runtime_id(&env_id, generation),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -351,6 +352,7 @@ async fn seed_paused_shared_env_spec(
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: None,
             id: runtime_id.clone(),
             ip: None,
         },
@@ -1846,6 +1848,7 @@ async fn stored_memory_crash_conservation_emergency_headroom_and_scaling_contrac
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: None,
             id: runtime_id.clone(),
             ip: None,
         },
@@ -2548,6 +2551,7 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: None,
             id: filler_rt.clone(),
             ip: None,
         },
@@ -2949,6 +2953,7 @@ async fn memory_pressure_blocked_auto_unblocks_via_commit_environment_deleted() 
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: None,
             id: adx_core::runtime_id("env-del-fast", filler1_assign.generation),
             ip: None,
         },

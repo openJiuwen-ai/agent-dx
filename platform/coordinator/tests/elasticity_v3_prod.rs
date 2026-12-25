@@ -239,6 +239,7 @@ async fn commit_running(session: &Session, spec: EnvironmentSpec, node_id: &str)
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: adx_core::runtime_id(&spec.id, gen),
             ip: Some("10.88.1.10".parse().unwrap()),
         },
@@ -279,6 +280,7 @@ async fn commit_paused_shared(
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: None,
             id: adx_core::runtime_id(&spec.id, gen),
             ip: None,
         },
@@ -2875,6 +2877,7 @@ impl pb::node_service_server::NodeService for LiveAdxletStub {
             restart_attempts: 0,
             restart_pending: false,
             runtime: Runtime {
+                control_token_hash: None,
                 id: rt_id.clone(),
                 ip: None,
             },
@@ -4196,6 +4199,7 @@ async fn astra_gate2_all_6_p0_adversarial_checks() {
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: None,
             id: adx_core::runtime_id("env-uf", uf_assign.generation),
             ip: None,
         },
@@ -5161,6 +5165,7 @@ async fn r2_14_claim_batch_and_publish_initial_enforce_conservation_with_mig_hol
         state: EnvironmentState::Running,
         revision: 1,
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: format!("{}-99999", overflow_spec.id),
             ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 9, 9))),
         },

@@ -225,6 +225,7 @@ async fn seed_running_env(
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: adx_core::runtime_id(env_id, generation),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -260,6 +261,7 @@ async fn seed_paused_shared_env(
         restart_attempts: 0,
         restart_pending: false,
         runtime: Runtime {
+            control_token_hash: None,
             id: runtime_id.clone(),
             ip: None,
         },

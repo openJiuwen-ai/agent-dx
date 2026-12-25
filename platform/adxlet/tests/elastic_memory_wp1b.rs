@@ -73,7 +73,7 @@ struct NoopDriver;
 impl RuntimeDriver for NoopDriver {
     async fn start(
         &self,
-        _spec: &EnvironmentSpec,
+        _launch: adxlet::RuntimeLaunch<'_>,
         _runtime_id: &str,
         _ownership_generation: u64,
         _devices: &[adx_core::scheduling::DeviceAllocation],
@@ -221,7 +221,7 @@ async fn local_resource_ledger_admits_over_48_elastic_swe_sandboxes_and_syncs_dy
     for bad_class in ["supervisor", "conch"] {
         let elastic_jb = make_elastic_spec("env-jb", bad_class, 4 * GIB, 256 * MIB, 128 * MIB);
         let err = router
-            .start(&elastic_jb, "env-jb-1", 1, &[])
+            .start((&elastic_jb).into(), "env-jb-1", 1, &[])
             .await
             .unwrap_err();
         assert!(
@@ -512,7 +512,10 @@ async fn sandboxd_precheck_prestart_readback_node_id_and_restore_peak_drop() {
     .await
     .unwrap();
     let spec = make_elastic_spec("env-el-1", "runsc", 1024 * MIB, 256 * MIB, 128 * MIB);
-    let err = sb_old.start(&spec, "env-el-1-1", 1, &[]).await.unwrap_err();
+    let err = sb_old
+        .start((&spec).into(), "env-el-1-1", 1, &[])
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, Error::Invalid(_)),
         "expected Invalid: {err:?}"
@@ -543,7 +546,10 @@ async fn sandboxd_precheck_prestart_readback_node_id_and_restore_peak_drop() {
     )
     .await
     .unwrap();
-    let ip = sb.start(&spec, "env-el-1-1", 1, &[]).await.unwrap();
+    let ip = sb
+        .start((&spec).into(), "env-el-1-1", 1, &[])
+        .await
+        .unwrap();
     assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(10, 99, 0, 42)));
     let sent = srv.last_start_req.lock().unwrap().clone().unwrap();
     assert_eq!(sent.memory_limit_bytes, Some(256 * MIB));
@@ -566,7 +572,10 @@ async fn sandboxd_precheck_prestart_readback_node_id_and_restore_peak_drop() {
 
     // C) Corrupted StartResponse readback MUST fail and clean up backend immediately!
     srv.corrupt_start_readback.store(true, Ordering::SeqCst);
-    let err_rb = sb.start(&spec, "env-el-1-2", 2, &[]).await.unwrap_err();
+    let err_rb = sb
+        .start((&spec).into(), "env-el-1-2", 2, &[])
+        .await
+        .unwrap_err();
     assert!(
         err_rb.to_string().contains("readback mismatch"),
         "expected readback mismatch error: {err_rb}"
@@ -1248,6 +1257,7 @@ async fn adxlet_c5_restore_shim_wake_and_drop_peak_end_to_end() {
         restart_attempts: 0,
         restart_pending: false,
         runtime: adx_core::Runtime {
+            control_token_hash: None,
             id: target_rt.clone(),
             ip: None,
         },
@@ -1698,6 +1708,7 @@ async fn r2_1_elasticity_restore_registers_environments_enables_second_park_and_
         restart_attempts: 0,
         restart_pending: false,
         runtime: adx_core::Runtime {
+            control_token_hash: None,
             id: target_rt.clone(),
             ip: None,
         },
@@ -1779,6 +1790,7 @@ async fn r2_1_elasticity_restore_registers_environments_enables_second_park_and_
         restart_attempts: 0,
         restart_pending: false,
         runtime: adx_core::Runtime {
+            control_token_hash: running[0].runtime.control_token_hash,
             id: target_rt.clone(),
             ip: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 42))),
         },
@@ -2215,12 +2227,9 @@ async fn r2_6_elasticity_restore_with_real_runtime_control_hub_enables_second_pa
         CheckpointPhase, CheckpointStatus, RuntimeIdentity, RuntimePhase, RuntimeStatus,
     };
     use adx_protocol::runtime as rt_pb;
-    use adx_protocol::runtime_stream::{execution_token, ControlOperation};
+    use adx_protocol::runtime_stream::ControlOperation;
 
-    let secret = vec![0x42u8; 32];
-    let hub =
-        adxlet::control_stream::RuntimeControlHub::new(secret.clone(), Duration::from_secs(3))
-            .unwrap();
+    let hub = adxlet::control_stream::RuntimeControlHub::new(Duration::from_secs(3)).unwrap();
 
     // Serve the REAL `RuntimeControlHub` managed gRPC listener on 127.0.0.1:0!
     let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2239,6 +2248,10 @@ async fn r2_6_elasticity_restore_with_real_runtime_control_hub_enables_second_pa
     let sb = Sandboxd::connect(
         sock_sb,
         SandboxdConfig {
+            env: std::collections::HashMap::from([(
+                "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+                format!("http://{ctrl_addr}"),
+            )]),
             node_id: Some("sim-node-2".into()),
             ..SandboxdConfig::default()
         },
@@ -2322,7 +2335,6 @@ async fn r2_6_elasticity_restore_with_real_runtime_control_hub_enables_second_pa
     let prepare_calls_guest = prepare_calls.clone();
     let srv_guest = srv.clone();
     let id_guest = target_identity.clone();
-    let secret_guest = secret.clone();
     let guest_task = tokio::spawn(async move {
         srv_guest.start_notify.notified().await;
         let endpoint = format!("http://{ctrl_addr}");
@@ -2333,7 +2345,14 @@ async fn r2_6_elasticity_restore_with_real_runtime_control_hub_enables_second_pa
             .unwrap();
         let mut client =
             rt_pb::runtime_control_service_client::RuntimeControlServiceClient::new(channel);
-        let token = execution_token(&secret_guest, &id_guest).unwrap();
+        let token = srv_guest
+            .last_start_req
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .envs["ADX_RUNTIME_CONTROL_TOKEN"]
+            .clone();
         let running_status = RuntimeStatus {
             identity: id_guest.clone(),
             phase: RuntimePhase::Running,
@@ -2407,6 +2426,7 @@ async fn r2_6_elasticity_restore_with_real_runtime_control_hub_enables_second_pa
         restart_attempts: 0,
         restart_pending: false,
         runtime: adx_core::Runtime {
+            control_token_hash: None,
             id: target_rt.clone(),
             ip: None,
         },
@@ -2456,6 +2476,8 @@ async fn r2_6_elasticity_restore_with_real_runtime_control_hub_enables_second_pa
         .expect("R2-6: elasticity_restore with real RuntimeControlHub MUST succeed");
     assert_eq!(r_resp.target_ip, "10.99.0.42");
 
+    let restored: EnvironmentRecord = r_resp.record.unwrap().try_into().unwrap();
+    assert!(restored.runtime.control_token_hash.is_some());
     // 2) Verify Slot exists and reports Running on REAL RuntimeControlHub!
     let observed = hub
         .observed(&target_identity)
@@ -2472,6 +2494,7 @@ async fn r2_6_elasticity_restore_with_real_runtime_control_hub_enables_second_pa
         restart_attempts: 0,
         restart_pending: false,
         runtime: adx_core::Runtime {
+            control_token_hash: restored.runtime.control_token_hash,
             id: target_rt.clone(),
             ip: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 42))),
         },
@@ -2862,6 +2885,7 @@ async fn r2_14_concurrent_elasticity_restore_serializes_per_runtime_id() {
         restart_attempts: 0,
         restart_pending: false,
         runtime: adx_core::Runtime {
+            control_token_hash: None,
             id: target_rt.clone(),
             ip: None,
         },
