@@ -57,16 +57,11 @@
 cargo test --locked -p adx-coordinator -p adx-scheduling -p adx-core -p adx-protocol -p adxlet -j2
 cargo clippy --locked -p adx-coordinator -p adx-scheduling -p adx-core -p adx-protocol -p adxlet --all-targets -j2 -- -D warnings
 make scheduler-bench JOBS=2
-cargo test --locked --release -p adx-coordinator --test benchmark -- --ignored --nocapture --test-threads=1 node_policy_benchmark image_affinity_benchmark hot_image_benchmark
 ```
 
 新增普通测试包括快照隔离和共享、索引与全量扫描一致性、预算中断后的队列进度、缓存淘汰/签名区分、Spread 重评分、状态发布先于唤醒、日志游标溢出、批内反亲和、跨域反向反亲和、插件错误的部分成功及租户顺序。普通 `rust-test` 自动运行它们。性能基准使用 ignored test 显式运行，不给普通 CI 设置容易抖动的耗时断言。
 
 TDD 红灯日志 `/tmp/adx-scheduler-optimization-red.log`：先确认缺少 `SchedulerConfig` 等实现接口。
-
-### 热门镜像测试
-
-`hot_image_benchmark` 使用 1,024、4,096 和 10,000 个节点，预先恢复 4,096、32,768 和 100,000 个活跃实例，初始分布在前半数节点上。单 Shard、Spread，每轮替换 2,048 个实例，预热一轮再测五轮。恢复耗时单列，计时包括释放、提交、调度和预留。对比不同实现时使用相同工具链和负载，先核对各轮节点序列摘要，再比较吞吐、P99、完整候选评估和缓存命中次数。该基准不访问镜像仓。
 
 ## 本地性能证据（ADX 内部对照）
 

@@ -1,5 +1,5 @@
 use adx_coordinator::{Coordinator, Placement, SchedulerConfig};
-use adx_core::{scheduling::*, EnvironmentSpec, Error, Resources, Result};
+use adx_core::{scheduling::*, Assignment, EnvironmentSpec, Error, Resources, Result};
 use adx_scheduling::{Candidate, Framework, Score, WeightedScore};
 use std::{
     sync::{
@@ -60,12 +60,47 @@ fn term() -> PeerTerm {
         tenants: vec![],
     }
 }
+
+fn scheduler(shards: usize, cache: usize, enabled: bool, nodes: &[&str]) -> Coordinator {
+    let config = SchedulerConfig {
+        image_affinity: enabled,
+        candidate_cache_entries: cache,
+        max_duration: Duration::MAX,
+        ..Default::default()
+    };
+    let mut m = Coordinator::with_config(shards, Placement::Spread, config).unwrap();
+    for id in nodes {
+        m.register(node(id)).unwrap();
+    }
+    m
+}
+
+fn place(m: &mut Coordinator, request: EnvironmentSpec, expected: &str) -> Assignment {
+    let shard = m.submit(request).unwrap();
+    let a = m.schedule(shard).unwrap().unwrap();
+    assert_eq!(a.node_id, expected, "{}", a.environment_id);
+    a
+}
+
+fn host(id: &str) -> LabelSelector {
+    LabelSelector {
+        match_labels: [("host".into(), id.into())].into(),
+        ..Default::default()
+    }
+}
+
+fn prefer_b() -> WeightedSelector {
+    WeightedSelector {
+        selector: host("b"),
+        weight: 1,
+    }
+}
+
 #[test]
 fn labels_and_access_share_ranking_but_recheck_runtime_capability() {
     for first_access in [true, false] {
         for cache in [0, 32] {
-            let mut m = image_scheduler(1, cache, true);
-            m.register(node("a")).unwrap();
+            let mut m = scheduler(1, cache, true, &["a"]);
             let mut b = node("b");
             b.labels
                 .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1:runsc".into());
@@ -77,9 +112,7 @@ fn labels_and_access_share_ranking_but_recheck_runtime_capability() {
                 if i != 0 {
                     r.scheduling.labels.insert("job".into(), i.to_string());
                 }
-                m.submit(r).unwrap();
-                let a = m.schedule(0).unwrap().unwrap();
-                assert_eq!(a.node_id, if managed { "b" } else { "a" });
+                let a = place(&mut m, r, if managed { "b" } else { "a" });
                 if i != 2 {
                     m.release(&a).unwrap();
                 }
@@ -107,7 +140,7 @@ fn labels_and_access_share_ranking_but_recheck_runtime_capability() {
 #[test]
 fn node_local_signatures_isolate_constraints_and_refresh_on_registration() {
     for cache in [0, 32] {
-        let mut m = image_scheduler(1, cache, true);
+        let mut m = scheduler(1, cache, true, &[]);
         let mut a = node("a");
         a.capacity.disk_bytes = 10;
         let mut b = node("b");
@@ -117,36 +150,29 @@ fn node_local_signatures_isolate_constraints_and_refresh_on_registration() {
             model: "A".into(),
             healthy: true,
         });
-        m.register(a.clone()).unwrap();
-        m.register(b.clone()).unwrap();
-        let only_b = LabelSelector {
-            match_labels: [("host".into(), "b".into())].into(),
-            ..Default::default()
-        };
-        let prefer_b = WeightedSelector {
-            selector: only_b.clone(),
-            weight: 1,
-        };
+        // Repeat each request after exchanging the two nodes' capabilities.
         for pass in 0..2 {
+            m.register(a.clone()).unwrap();
+            m.register(b.clone()).unwrap();
             for (case, expected) in [
-                ("plain", "a"),
-                ("small", "b"),
-                ("large", "b"),
-                ("required", "b"),
-                ("preferred", "b"),
-                ("group", "b"),
-                ("anti", "a"),
-                ("gpu", "b"),
+                ("plain", ["a", "a"]),
+                ("small", ["b", "a"]),
+                ("large", ["b", "a"]),
+                ("required", ["b", "a"]),
+                ("preferred", ["b", "a"]),
+                ("group", ["b", "a"]),
+                ("anti", ["a", "b"]),
+                ("gpu", ["b", "a"]),
             ] {
                 let mut r = spec(&format!("{case}-{pass}"));
                 match case {
                     "small" => r.resources.disk_bytes = 1,
                     "large" => r.resources.disk_bytes = 20,
-                    "required" => r.scheduling.required_node.push(only_b.clone()),
-                    "preferred" => r.scheduling.preferred_node.push(prefer_b.clone()),
+                    "required" => r.scheduling.required_node.push(host("b")),
+                    "preferred" => r.scheduling.preferred_node.push(prefer_b()),
                     "group" | "anti" => r.scheduling.placement_groups.push(PlacementGroup {
                         target: PlacementTarget::Node,
-                        terms: vec![prefer_b.clone()],
+                        terms: vec![prefer_b()],
                         required: true,
                         anti: case == "anti",
                         ordered: false,
@@ -158,23 +184,10 @@ fn node_local_signatures_isolate_constraints_and_refresh_on_registration() {
                     }),
                     _ => {}
                 }
-                m.submit(r).unwrap();
-                let assignment = m.schedule(0).unwrap().unwrap();
-                let expected = if pass == 1 && case != "plain" {
-                    if expected == "b" {
-                        "a"
-                    } else {
-                        "b"
-                    }
-                } else {
-                    expected
-                };
-                assert_eq!(assignment.node_id, expected, "{case}, pass={pass}");
+                let assignment = place(&mut m, r, expected[pass]);
                 m.release(&assignment).unwrap();
             }
             std::mem::swap(&mut a.id, &mut b.id);
-            m.register(a.clone()).unwrap();
-            m.register(b.clone()).unwrap();
         }
         if cache != 0 {
             let stats = m.stats(0).unwrap();
@@ -454,27 +467,11 @@ fn invalid_limits_are_rejected() {
     }
 }
 
-fn image_scheduler(shards: usize, cache: usize, enabled: bool) -> Coordinator {
-    Coordinator::with_config(
-        shards,
-        Placement::Spread,
-        SchedulerConfig {
-            image_affinity: enabled,
-            candidate_cache_entries: cache,
-            max_duration: Duration::MAX,
-            ..Default::default()
-        },
-    )
-    .unwrap()
-}
-
 #[test]
 fn image_affinity_follows_reservations_in_the_same_round_and_ends_on_release() {
     for cache in [0, 32] {
         for enabled in [false, true] {
-            let mut m = image_scheduler(1, cache, enabled);
-            m.register(node("a")).unwrap();
-            m.register(node("b")).unwrap();
+            let mut m = scheduler(1, cache, enabled, &["a", "b"]);
             for id in ["first", "second"] {
                 m.submit(spec(id)).unwrap();
             }
@@ -485,18 +482,14 @@ fn image_affinity_follows_reservations_in_the_same_round_and_ends_on_release() {
             assert_eq!(m.stats(0).unwrap().cache_hits, u64::from(cache != 0));
             m.release(&batch[0]).unwrap();
             if enabled {
-                m.submit(spec("third")).unwrap();
-                let third = m.schedule(0).unwrap().unwrap();
-                assert_eq!(third.node_id, "a");
+                let third = place(&mut m, spec("third"), "a");
                 m.release(&third).unwrap();
             }
             m.release(&batch[1]).unwrap();
             let mut other = spec("other");
             other.image = "different".into();
-            m.submit(other).unwrap();
-            assert_eq!(m.schedule(0).unwrap().unwrap().node_id, "a");
-            m.submit(spec("after")).unwrap();
-            assert_eq!(m.schedule(0).unwrap().unwrap().node_id, "b");
+            place(&mut m, other, "a");
+            place(&mut m, spec("after"), "b");
         }
     }
 }
@@ -504,20 +497,21 @@ fn image_affinity_follows_reservations_in_the_same_round_and_ends_on_release() {
 #[test]
 fn image_affinity_uses_effective_rootfs_isolated_by_tenant_and_respects_user_policy() {
     use adx_core::execution::{Rootfs, StorageSource};
-    for cache in [0, 32] {
-        let mut m = image_scheduler(1, cache, true);
-        m.register(node("a")).unwrap();
-        m.register(node("b")).unwrap();
-        let mut seed = spec("seed");
-        seed.execution.rootfs = Some(Rootfs {
+    let rootfs = |source| {
+        Some(Rootfs {
             readonly: true,
-            source: StorageSource::Image("i".into()),
-        });
+            source,
+        })
+    };
+    for cache in [0, 32] {
+        let mut m = scheduler(1, cache, true, &["a", "b"]);
+        let mut seed = spec("seed");
+        seed.execution.rootfs = rootfs(StorageSource::Image("i".into()));
         seed.image.clear();
-        m.submit(seed.clone()).unwrap();
-        let first = m.schedule(0).unwrap().unwrap();
-        assert_eq!(first.node_id, "a");
+        place(&mut m, seed.clone(), "a");
         assert_eq!(m.snapshot().environments()["seed"].spec, seed);
+
+        // Only the unmodified request should prefer the more occupied node.
         for (case, expected) in [
             ("same", "a"),
             ("tenant", "b"),
@@ -529,41 +523,21 @@ fn image_affinity_uses_effective_rootfs_isolated_by_tenant_and_respects_user_pol
             ("snapshot", "b"),
         ] {
             let mut r = spec(case);
-            let only_b = LabelSelector {
-                match_labels: [("host".into(), "b".into())].into(),
-                ..Default::default()
-            };
             match case {
+                "same" => {}
                 "tenant" => r.tenant_id = "other".into(),
-                "other" => {
-                    r.execution.rootfs = Some(Rootfs {
-                        readonly: true,
-                        source: StorageSource::Image("other".into()),
-                    })
-                }
-                "local" => {
-                    r.execution.rootfs = Some(Rootfs {
-                        readonly: true,
-                        source: StorageSource::Local("/root.img".into()),
-                    })
-                }
-                "preferred" => r.scheduling.preferred_node.push(WeightedSelector {
-                    selector: only_b,
-                    weight: 1,
-                }),
-                "required" => r.scheduling.required_node.push(only_b),
+                "other" => r.execution.rootfs = rootfs(StorageSource::Image("other".into())),
+                "local" => r.execution.rootfs = rootfs(StorageSource::Local("/root.img".into())),
+                "preferred" => r.scheduling.preferred_node.push(prefer_b()),
+                "required" => r.scheduling.required_node.push(host("b")),
                 "recovery" => r.scheduling.recovering = true,
                 "snapshot" => r.snapshot_id = Some("snap".into()),
-                _ => (),
+                _ => unreachable!(),
             }
-            m.submit(r).unwrap();
-            let result = m.schedule(0).unwrap().unwrap();
-            assert_eq!(result.node_id, expected, "{case}, cache={cache}");
-            m.release(&result).unwrap();
+            let a = place(&mut m, r, expected);
+            m.release(&a).unwrap();
         }
-        m.submit(spec("retry")).unwrap();
-        let rejected = m.schedule(0).unwrap().unwrap();
-        assert_eq!(rejected.node_id, "a");
+        let rejected = place(&mut m, spec("retry"), "a");
         m.retry(&rejected).unwrap();
         assert_eq!(m.schedule(0).unwrap().unwrap().node_id, "b");
     }
@@ -572,10 +546,7 @@ fn image_affinity_uses_effective_rootfs_isolated_by_tenant_and_respects_user_pol
 #[test]
 fn image_affinity_is_shard_local_and_never_changes_recovery_selection() {
     for cache in [0, 32] {
-        let mut m = image_scheduler(2, cache, true);
-        for id in ["a", "b", "c", "d"] {
-            m.register(node(id)).unwrap();
-        }
+        let mut m = scheduler(2, cache, true, &["a", "b", "c", "d"]);
         for (id, expected_shard, expected_node) in
             [("seed", 0, "a"), ("second", 1, "b"), ("third", 0, "a")]
         {
@@ -592,30 +563,25 @@ fn image_affinity_is_shard_local_and_never_changes_recovery_selection() {
 #[test]
 fn image_affinity_is_binary_and_does_not_override_resource_imbalance() {
     for cache in [0, 32] {
-        let mut m = image_scheduler(1, cache, true);
+        let mut m = scheduler(1, cache, true, &[]);
         let mut a = node("a");
         m.register(a.clone()).unwrap();
         for id in ["one", "two"] {
             let mut r = spec(id);
             r.resources.cpu_millis = 20;
-            m.submit(r).unwrap();
-            m.schedule(0).unwrap().unwrap();
+            place(&mut m, r, "a");
         }
         m.register(node("b")).unwrap();
-        m.submit(spec("third")).unwrap();
-        assert_eq!(m.schedule(0).unwrap().unwrap().node_id, "b");
+        place(&mut m, spec("third"), "b");
         a.available = false;
         m.register(a).unwrap();
-        m.submit(spec("fourth")).unwrap();
-        assert_eq!(m.schedule(0).unwrap().unwrap().node_id, "b");
+        place(&mut m, spec("fourth"), "b");
     }
 }
 
 #[test]
 fn image_affinity_reuses_scalar_ranking_across_urls_and_tenants_without_sharing_bonus() {
-    let mut m = image_scheduler(1, 1, true);
-    m.register(node("a")).unwrap();
-    m.register(node("b")).unwrap();
+    let mut m = scheduler(1, 1, true, &["a", "b"]);
     for (id, tenant, url, expected) in [
         ("one", "t", "x", "a"),
         ("two", "t", "y", "b"),
@@ -626,8 +592,7 @@ fn image_affinity_reuses_scalar_ranking_across_urls_and_tenants_without_sharing_
         let mut r = spec(id);
         r.image = url.into();
         r.tenant_id = tenant.into();
-        m.submit(r).unwrap();
-        assert_eq!(m.schedule(0).unwrap().unwrap().node_id, expected);
+        place(&mut m, r, expected);
     }
     assert_eq!(m.stats(0).unwrap().cache_builds, 1);
     assert_eq!(m.stats(0).unwrap().cache_hits, 4);
@@ -636,35 +601,27 @@ fn image_affinity_reuses_scalar_ranking_across_urls_and_tenants_without_sharing_
 #[test]
 fn image_affinity_hot_image_ranking_tracks_last_release_and_tenant_switches() {
     for cache in [0, 1, 32] {
-        let mut m = image_scheduler(1, cache, true);
+        let mut m = scheduler(1, cache, true, &[]);
         let mut seeds = Vec::new();
         for i in 0..32 {
             let id = format!("n{i:02}");
             m.register(node(&id)).unwrap();
             let mut seed = spec(&format!("seed{i}"));
-            seed.scheduling.required_node.push(LabelSelector {
-                match_labels: [("host".into(), id)].into(),
-                ..Default::default()
-            });
-            m.submit(seed).unwrap();
-            seeds.push(m.schedule(0).unwrap().unwrap());
+            seed.scheduling.required_node.push(host(&id));
+            seeds.push(place(&mut m, seed, &id));
         }
         m.register(node("empty")).unwrap();
         // With one slot the shared ranking must remain usable when the
         // larger tenant/image-specific ranking cannot be cached.
         let mut warm = spec("warm");
         warm.image = "unrelated".into();
-        m.submit(warm).unwrap();
-        let warm = m.schedule(0).unwrap().unwrap();
+        let warm = place(&mut m, warm, "empty");
         m.release(&warm).unwrap();
-        m.submit(spec("first")).unwrap();
-        assert_eq!(m.schedule(0).unwrap().unwrap().node_id, "n00");
+        place(&mut m, spec("first"), "n00");
         m.release(&seeds[1]).unwrap();
         let mut other = spec("other");
         other.tenant_id = "second".into();
-        m.submit(other).unwrap();
-        assert_eq!(m.schedule(0).unwrap().unwrap().node_id, "empty");
-        m.submit(spec("again")).unwrap();
-        assert_eq!(m.schedule(0).unwrap().unwrap().node_id, "n02");
+        place(&mut m, other, "empty");
+        place(&mut m, spec("again"), "n02");
     }
 }

@@ -89,6 +89,13 @@ fn indexes_match_full_scan_across_replacement_release_and_negative_selectors() {
     assert_eq!(s.environments().len(), 100);
 }
 
+fn image_nodes<'a>(s: &'a Snapshot, request: &EnvironmentSpec) -> Vec<&'a str> {
+    s.image_peers(request)
+        .into_iter()
+        .flat_map(|peers| peers.nodes())
+        .collect()
+}
+
 #[test]
 fn rootfs_is_an_internal_label_with_snapshot_and_release_semantics() {
     let mut s = Snapshot::with_image_affinity(true);
@@ -98,35 +105,27 @@ fn rootfs_is_an_internal_label_with_snapshot_and_release_semantics() {
     let mut spoof = placed("spoof", "t", &[("adx.io/rootfs-image", "i")]);
     spoof.spec.image = "other".into();
     spoof.node_id = "spoof".into();
-    let nodes = |snapshot: &Snapshot| {
-        snapshot
-            .image_peers(&first.spec)
-            .into_iter()
-            .flat_map(|peers| peers.nodes())
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>()
-    };
     s.place(first.clone());
     s.place(second);
     s.place(spoof);
     s.place(placed("another", "tenant2", &[]));
     let old = s.clone();
-    assert_eq!(nodes(&old), ["a".into(), "n".into()].into());
+    assert_eq!(image_nodes(&old, &first.spec), ["a", "n"]);
     let selector = LabelSelector {
         match_labels: [("adx.io/rootfs-image".into(), "i".into())].into(),
         ..Default::default()
     };
     assert_eq!(s.matching("t", &selector).next().unwrap().spec.id, "spoof");
     s.remove("second");
-    assert_eq!(nodes(&s), ["a".into()].into());
+    assert_eq!(image_nodes(&s, &first.spec), ["a"]);
     let mut changed = first.clone();
     changed.spec.image = "other".into();
     s.place(changed);
-    assert!(nodes(&s).is_empty());
-    assert_eq!(nodes(&old).len(), 2);
+    assert!(image_nodes(&s, &first.spec).is_empty());
+    assert_eq!(image_nodes(&old, &first.spec), ["a", "n"]);
     let mut disabled = Snapshot::default();
     disabled.place(first.clone());
-    assert!(nodes(&disabled).is_empty());
+    assert!(image_nodes(&disabled, &first.spec).is_empty());
 }
 
 #[test]
@@ -165,11 +164,7 @@ fn exact_placement_group_and_rootfs_agree_across_node_moves_and_last_release() {
         } else {
             s.remove(id);
         }
-        let nodes: Vec<_> = s
-            .image_peers(&r)
-            .into_iter()
-            .flat_map(|p| p.nodes())
-            .collect();
+        let nodes = image_nodes(&s, &r);
         assert_eq!(nodes, expected);
         let query = Prepared::new(&r, &s);
         assert!(query.groups[0][0].iter().map(String::as_str).eq(nodes));

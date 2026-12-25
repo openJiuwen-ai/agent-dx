@@ -65,10 +65,6 @@ ranking updated through the existing node mutation journal. A full cache falls
 back to comparing all peers. The threshold changes computation only, with no
 limit on the number of matching nodes. Full evaluation uses the same bonus
 through the existing placement-group score.
-Use `cargo test --locked --release -p adx-coordinator --test benchmark image_affinity_benchmark -- --ignored --nocapture`
-to compare the two settings in one process. Use the same command with
-`hot_image_benchmark` to test steady-state replacement at up to 10,000 nodes
-and 100,000 live reservations.
 
 ## Topology spread
 
