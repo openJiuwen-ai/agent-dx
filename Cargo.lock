@@ -314,6 +314,7 @@ dependencies = [
  "adx-core",
  "adx-discovery",
  "adx-egress",
+ "adx-error",
  "adx-observability",
  "adx-process",
  "adx-protocol",

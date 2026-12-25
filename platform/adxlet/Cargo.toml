@@ -26,6 +26,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 socket2 = "0.6"
 adx-core = { path = "../crates/core" }
 adx-protocol = { path = "../crates/protocol" }
+adx-error = { path = "../../crates/error" }
 adx-process = { path = "../../crates/process" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "sync", "macros", "net", "time", "process", "io-util", "fs"] }

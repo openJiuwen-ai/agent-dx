@@ -3145,6 +3145,15 @@ async fn create_total_span_matches_metric_boundary_for_json_and_sse() {
             .attributes
             .iter()
             .any(|a| a.key.as_str() == "newly_created" && a.value.to_string() == "true"));
+        assert!(create
+            .attributes
+            .iter()
+            .any(|a| a.key.as_str() == "adx.environment_id"
+                && a.value.to_string() == "default-trace-create"));
+        assert!(create
+            .attributes
+            .iter()
+            .any(|a| a.key.as_str() == "adx.rootfs.missing" && a.value.to_string() == "false"));
         let elapsed = create
             .end_time
             .duration_since(create.start_time)
@@ -3275,10 +3284,123 @@ async fn create_total_span_records_errors_for_json_and_sse() {
             .attributes
             .iter()
             .any(|a| a.key.as_str() == "error.message"));
+        let attribute = |key: &str| {
+            create
+                .attributes
+                .iter()
+                .find(|a| a.key.as_str() == key)
+                .map(|a| a.value.to_string())
+        };
+        assert_eq!(attribute("adx.create.stage").as_deref(), Some("unknown"));
+        assert_eq!(
+            attribute("adx.error.code").as_deref(),
+            Some("INVALID_ARGUMENT")
+        );
+        assert_eq!(attribute("adx.error.retry").as_deref(), Some("never"));
+        assert_eq!(
+            attribute("adx.error.outcome").as_deref(),
+            Some("not_started")
+        );
+        assert_eq!(attribute("adx.rootfs.missing").as_deref(), Some("false"));
+        assert_eq!(
+            attribute("adx.environment_id").as_deref(),
+            Some("default-trace-create")
+        );
         assert!(
             create.events.iter().any(|event| event.name == "exception"),
             "{mode}: create total span is missing the exception event"
         );
+    }
+}
+
+#[tokio::test]
+async fn create_total_span_records_confirmed_and_unconfirmed_rootfs_failures() {
+    let _serial = TRACE_TEST_LOCK.lock().await;
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let message = "sandboxd: filesystem preparation: rootfs preparation: failed to create rootfs: failed to stat local rootfs path /var/lib/agentos/local-images/objects/local-missing/rootfs: no such file or directory";
+    let mut terminal = Status::failed_precondition(message);
+    terminal
+        .metadata_mut()
+        .insert("adx-backend-failure", "true".parse().unwrap());
+    terminal =
+        adx_protocol::create_status(terminal, adx_core::observation::CreateStage::RuntimeStart);
+    terminal
+        .metadata_mut()
+        .insert("adx-create-reason", "runtime_error".parse().unwrap());
+    terminal
+        .metadata_mut()
+        .insert("adx-create-terminal", "true".parse().unwrap());
+    let mut unconfirmed = adx_protocol::create_status(
+        adx_protocol::status(adx_core::Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unknown,
+            message: message.into(),
+        }),
+        adx_core::observation::CreateStage::RuntimeStart,
+    );
+    unconfirmed
+        .metadata_mut()
+        .insert("adx-create-reason", "runtime_error".parse().unwrap());
+    for (environment_id, status, code, retry, outcome) in [
+        (
+            "rootfs-terminal",
+            terminal,
+            "UNAVAILABLE",
+            "never",
+            "terminal",
+        ),
+        (
+            "rootfs-unconfirmed",
+            unconfirmed,
+            "OUTCOME_UNKNOWN",
+            "same_operation",
+            "unknown",
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        *fixture.state.response_status.lock().unwrap() = Some(status);
+        let before = exporter.get_finished_spans().unwrap().len();
+        assert!(fixture
+            .create(environment_id, "rootfs-request")
+            .await
+            .is_err());
+        let spans = exporter.get_finished_spans().unwrap();
+        let create = spans[before..]
+            .iter()
+            .find(|span| {
+                span.name == "environment.create"
+                    && span.attributes.iter().any(|a| {
+                        a.key.as_str() == "environment.id" && a.value.to_string() == environment_id
+                    })
+            })
+            .expect("total create span missing");
+        let attribute = |key: &str| {
+            create
+                .attributes
+                .iter()
+                .find(|a| a.key.as_str() == key)
+                .map(|a| a.value.to_string())
+        };
+        assert!(matches!(
+            create.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        assert_eq!(
+            attribute("adx.create.stage").as_deref(),
+            Some("runtime_start")
+        );
+        assert_eq!(attribute("adx.error.code").as_deref(), Some(code));
+        assert_eq!(attribute("adx.error.retry").as_deref(), Some(retry));
+        assert_eq!(attribute("adx.error.outcome").as_deref(), Some(outcome));
+        assert_eq!(attribute("adx.rootfs.missing").as_deref(), Some("true"));
+        assert_eq!(
+            attribute("adx.environment_id").as_deref(),
+            Some(environment_id)
+        );
+        assert!(create.events.iter().any(|event| event.name == "exception"));
     }
 }
 
