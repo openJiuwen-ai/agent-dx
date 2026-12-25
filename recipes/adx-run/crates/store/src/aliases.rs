@@ -4,9 +4,68 @@ use crate::{
     *,
 };
 use adx_agent_core::{
-    alias::AliasConfig, AgentBinding, BindingPhase, EnvironmentRef, Scope, SecondaryEnv,
-    SecondaryIntent, TemplateRef,
+    activator::{AliasSnapshot, AliasUpdate},
+    alias::AliasConfig,
+    service_pool::ServicePoolPolicy,
+    AgentBinding, BindingPhase, EnvironmentRef, Scope, SecondaryEnv, SecondaryIntent, TemplateRef,
 };
+
+/// Durable service alias configuration and its requested warm capacity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolIntent {
+    pub config: AliasConfig,
+    pub alias_revision: String,
+    #[serde(default)]
+    pub scale_revision: String,
+    #[serde(default)]
+    pub control: adx_agent_core::service_pool::ScaleControl,
+    pub policy: ServicePoolPolicy,
+    pub version: String,
+    pub target: u32,
+    #[serde(default)]
+    pub allocated_by_version: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    pub draining_by_version: std::collections::BTreeMap<String, u32>,
+}
+
+impl PoolIntent {
+    pub fn active_members(&self, version: &str) -> u32 {
+        self.allocated_by_version
+            .get(version)
+            .copied()
+            .unwrap_or_default()
+            .saturating_sub(
+                self.draining_by_version
+                    .get(version)
+                    .copied()
+                    .unwrap_or_default(),
+            )
+    }
+
+    pub fn target_for(&self, version: &str) -> u32 {
+        if version == self.version {
+            self.target
+        } else {
+            0
+        }
+    }
+    pub(crate) fn allocated(&self) -> u64 {
+        self.allocated_by_version
+            .values()
+            .copied()
+            .map(u64::from)
+            .sum()
+    }
+    pub fn committed_slots(&self) -> u64 {
+        self.allocated() + self.control.pending_creates.len() as u64
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AliasOperation {
+    digest: String,
+    snapshot: AliasSnapshot,
+}
 
 fn alias_key(tenant: &str, template: &str, alias: &str) -> Result<Key> {
     for value in [tenant, template, alias] {
@@ -49,30 +108,47 @@ impl AgentState {
         Ok(Some((record.revision, record.previous_revision, config)))
     }
 
-    /// None creates an alias; updates require the exact last observed revision.
-    pub async fn put_alias(
-        &self,
-        config: &AliasConfig,
-        expected: Option<&Revision>,
-    ) -> Result<Revision> {
-        self.update_alias(config, expected, false).await
-    }
-
-    /// Omission must not erase rules. The same revision CAS fences the read and write.
-    pub async fn update_alias(
-        &self,
-        config: &AliasConfig,
-        expected: Option<&Revision>,
-        rules_omitted: bool,
-    ) -> Result<Revision> {
+    /// Update an alias and its shared-pool intent in the same revision transaction.
+    /// Ambiguous writes are resolved only through the original operation record.
+    pub async fn update_alias(&self, request: &AliasUpdate) -> Result<AliasSnapshot> {
+        let config = &request.config;
         config.validate().map_err(Error::Invalid)?;
-        let key = alias_key(&config.tenant, &config.template, &config.alias)?;
+        let expected = request
+            .expected_revision
+            .as_deref()
+            .map(Revision::parse)
+            .transpose()?;
+        let scope = [&*config.tenant, &*config.template, &*config.alias];
+        let key = alias_key(scope[0], scope[1], scope[2])?;
+        let pool_key = Key::new("service-pool", &scope)?;
+        let operation_key = request
+            .operation_id
+            .as_deref()
+            .map(|id| {
+                adx_agent_core::identifier(id, "operation_id").map_err(Error::Invalid)?;
+                Key::new(
+                    "service-pool-operation",
+                    &[scope[0], scope[1], scope[2], id],
+                )
+            })
+            .transpose()?;
+        let digest = request.parameters_digest().map_err(Error::Invalid)?;
+        if let Some(result) = self
+            .read_alias_operation(operation_key.as_ref(), &digest)
+            .await?
+        {
+            return Ok(result);
+        }
         if let Some(record) = self.store.get(&key).await? {
             let previous: AliasConfig = record.decode()?;
-            if Some(&record.revision) != expected {
-                return Err(Error::Conflict("alias revision changed".into()));
+            if Some(&record.revision) != expected.as_ref() {
+                // A concurrent replay may have committed since the initial operation lookup.
+                return self
+                    .read_alias_operation(operation_key.as_ref(), &digest)
+                    .await?
+                    .ok_or_else(|| Error::Conflict("alias revision changed".into()));
             }
-            if rules_omitted && !previous.rules.is_empty() {
+            if request.rules_omitted && !previous.rules.is_empty() {
                 return Err(Error::Invalid(
                     "include rules or explicitly clear them with []".into(),
                 ));
@@ -81,34 +157,171 @@ impl AgentState {
                 return Err(Error::Invalid("alias seed is immutable".into()));
             }
         }
-        for entry in &config.versions {
-            if self
-                .template(&config.tenant, &config.template, &entry.version)
-                .await?
-                .is_none()
+        let (previous_revision, saved_pool) = self.load::<PoolIntent>(&pool_key).await?.unzip();
+        let effective = request
+            .service_pool
+            .clone()
+            .or_else(|| saved_pool.as_ref().map(|p| p.policy.clone()));
+        if let Some(policy) = &effective {
+            policy.validate(&config.versions).map_err(Error::Invalid)?;
+            if saved_pool
+                .as_ref()
+                .is_some_and(|pool| pool.committed_slots() > u64::from(policy.max_replicas))
             {
+                return Err(Error::Conflict(
+                    "max_replicas is below committed service capacity".into(),
+                ));
+            }
+            if operation_key.is_none() {
                 return Err(Error::Invalid(
-                    "alias references an unpublished template version".into(),
+                    "operation_id is required for a service alias update".into(),
+                ));
+            }
+        }
+        for entry in &config.versions {
+            let template = self
+                .template(scope[0], scope[1], &entry.version)
+                .await?
+                .ok_or_else(|| {
+                    Error::Invalid("alias references an unpublished template version".into())
+                })?;
+            if effective.is_some() && entry.weight > 0 && !template.shared_service {
+                return Err(Error::Invalid(
+                    "a service alias requires shared_service on its positive versions".into(),
                 ));
             }
         }
         let mut value = put(&key, config)?;
-        value.record.previous_revision = expected.cloned();
-        let revision = value.record.revision.clone();
-        if !self
-            .store
-            .commit(&Transaction::new(
-                vec![Check {
-                    key,
-                    expected: expected.cloned(),
-                }],
-                vec![value],
-            )?)
-            .await?
-        {
-            return Err(Error::Conflict("alias revision changed".into()));
+        value.record.previous_revision = expected.clone();
+        let snapshot = AliasSnapshot {
+            config: config.clone(),
+            revision: value.record.revision.as_str().to_owned(),
+            service_pool: effective.clone(),
+        };
+        let mut checks = vec![Check { key, expected }];
+        let mut writes = vec![value];
+        if let Some(policy) = effective {
+            let version =
+                ServicePoolPolicy::active_version(&config.versions).map_err(Error::Invalid)?;
+            if config.rules.iter().any(|rule| rule.version != version) {
+                return Err(Error::Invalid(
+                    "shared service rule targets an inactive version".into(),
+                ));
+            }
+            let current = saved_pool.as_ref().map_or(0, |p| p.active_members(version));
+            let (draining_by_version, allocated_by_version) = saved_pool
+                .map(|p| (p.draining_by_version, p.allocated_by_version))
+                .unwrap_or_default();
+            let intent = PoolIntent {
+                scale_revision: Revision::new().as_str().into(),
+                version: version.to_owned(),
+                target: policy.reserved_replicas.max(current),
+                control: Default::default(),
+                config: config.clone(),
+                draining_by_version,
+                allocated_by_version,
+                alias_revision: snapshot.revision.clone(),
+                policy,
+            };
+            writes.push(put(&pool_key, &intent)?);
+            checks.push(Check {
+                key: pool_key,
+                expected: previous_revision.map(|record| record.revision),
+            });
         }
-        Ok(revision)
+        if let Some(op) = operation_key.as_ref() {
+            checks.push(Check {
+                key: op.clone(),
+                expected: None,
+            });
+            writes.push(put(
+                op,
+                &AliasOperation {
+                    digest: digest.clone(),
+                    snapshot: snapshot.clone(),
+                },
+            )?);
+        }
+        match self.store.commit(&Transaction::new(checks, writes)?).await {
+            Ok(true) => {
+                if snapshot.service_pool.is_some() {
+                    self.notify_pool(&config.tenant, &config.template, &config.alias)
+                        .await;
+                }
+                Ok(snapshot)
+            }
+            Ok(false) => self
+                .read_alias_operation(operation_key.as_ref(), &digest)
+                .await?
+                .ok_or_else(|| Error::Conflict("alias revision changed".into())),
+            Err(error @ Error::OutcomeUnknown(_)) => {
+                match self
+                    .read_alias_operation(operation_key.as_ref(), &digest)
+                    .await
+                {
+                    Ok(Some(saved)) => Ok(saved),
+                    Err(conflict @ Error::Conflict(_)) => Err(conflict),
+                    _ => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn read_alias_operation(
+        &self,
+        key: Option<&Key>,
+        digest: &str,
+    ) -> Result<Option<AliasSnapshot>> {
+        let Some(key) = key else { return Ok(None) };
+        let Some(record) = self.store.get(key).await? else {
+            return Ok(None);
+        };
+        if record.value.get("input").is_some() {
+            return Err(Error::Conflict(
+                "operation ID was already used for a pool command".into(),
+            ));
+        }
+        let saved: AliasOperation = record.decode()?;
+        if saved.digest != digest {
+            return Err(Error::Conflict(
+                "alias operation_id already used with different parameters".into(),
+            ));
+        }
+        Ok(Some(saved.snapshot))
+    }
+
+    pub async fn service_pool(
+        &self,
+        tenant: &str,
+        template: &str,
+        alias: &str,
+    ) -> Result<Option<PoolIntent>> {
+        alias_key(tenant, template, alias)?;
+        let key = Key::new("service-pool", &[tenant, template, alias])?;
+        self.store
+            .get(&key)
+            .await?
+            .map(|record| record.decode())
+            .transpose()
+    }
+
+    /// None creates an alias; updates require the exact last observed revision.
+    pub async fn put_alias(
+        &self,
+        config: &AliasConfig,
+        expected: Option<&Revision>,
+    ) -> Result<Revision> {
+        let snapshot = self
+            .update_alias(&AliasUpdate {
+                rules_omitted: false,
+                config: config.clone(),
+                expected_revision: expected.map(|value| value.as_str().to_owned()),
+                service_pool: None,
+                operation_id: None,
+            })
+            .await?;
+        Revision::parse(&snapshot.revision)
     }
 
     pub(crate) async fn desired_version(

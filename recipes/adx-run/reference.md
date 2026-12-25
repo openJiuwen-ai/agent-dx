@@ -20,9 +20,62 @@ curl --get 'https://gateway.example/agent/http/chat' \
   --data-urlencode 'target=urn:adx:template:assistant:1'
 ```
 
-模板目标的 HTTP 和 SSE 响应、WebSocket 101 响应，以及选定身份后的失败响应都带 `X-ADX-Binding-Id`。网关覆盖后端的同名响应头，并移除后端的 `X-ADX-Binding-Urn`。这个响应头表示绑定身份已确定，创建结果仍由响应状态表示。每次省略请求头的新请求都会生成新 ID，同一次请求的内部重试复用原 ID 和代次。后续访问使用相同的模板目标，并原样回传响应中的绑定 ID。
+使用 Binding 路径访问模板目标时，HTTP 和 SSE 响应、WebSocket 101 响应，以及选定身份后的失败响应都带 `X-ADX-Binding-Id`。网关覆盖后端的同名响应头，并移除后端的 `X-ADX-Binding-Urn`。这个响应头表示绑定身份已确定，创建结果仍由响应状态表示。每次省略请求头的新请求都会生成新 ID，同一次请求的内部重试复用原 ID 和代次。后续访问使用相同的模板目标，并原样回传响应中的绑定 ID。
 
 HTTP 和 WebSocket 入口与 Agent v2 管理端点共用监听地址和租户鉴权。入口处理 `target`、`port` 及平台请求头，将业务路径、`Authorization` 和其余查询参数原样转发给应用。其余查询参数（包括 `instance` 与 `token`）保留重复键、无等号的键、空值、顺序和原始编码。HTTP 响应体按流转发，WebSocket 升级后双向转发字节。共享数据面管理 Relay 连接和路由。直接按 Environment ID 访问可使用 `/direct` 或 CONNECT 等入口。
+
+### 共享别名的 Session 请求
+
+Run Ingress 直接在共享 Redis 中检查会话归属、请求身份、排队顺序和成员容量，并原子提交绑定与并发名额。请求体保留在收到请求的 Ingress。转发前核对路由、运行代次和收据，长连接续租和结束结算也由该入口提交。共享请求要求显式配置 `session_store`，部署假定 Redis 中的元数据可用且连续。
+
+Activator 负责创建、回收和故障查证。它暂时不可用时，已就绪且路由有效的成员仍可接收共享请求，前提是鉴权、Redis 和数据面可用。新增容量和故障改投需等待控制面恢复，等待期限照常生效。
+
+HTTP、SSE 和 WebSocket 握手通过请求头 `X-ADX-Session` 指定共享池会话，目标须为开启共享池的别名。该头只能出现一次，值为非空的可见 ASCII 字符串，最多 512 字节，不含逗号，按原值使用，不做 URL 解码。入口消费该头及 TTL 头，不转发给 Harness。
+
+URL 查询参数 `sessionId` 由业务使用，保留原始编码、顺序和重复值。它可以与请求头取不同的值。缺少 `X-ADX-Session` 时沿用普通 Binding 路径，即使带有 `sessionId` 也不会触发共享池查询。
+
+同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并将会话置为 `closing`。每次成功准入更新有效 TTL。正数 TTL 从最后一项活动确认结束后开始计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
+
+当 TTL 为 0 的请求成功准入时，系统撤销同一会话的排队请求，关闭期间拒绝后续准入。最后一个在途请求结算时，系统在同一事务中删除会话映射和活跃索引，释放成员的会话名额。原 Binding 留在池中。
+
+正数 TTL 到期后，Run Ingress 在重新准入时或 Activator 在后台清理时执行解绑。两种方式解绑后，查询原会话返回 404。使用相同的 `X-ADX-Session` 和新请求 ID 可立即按当前别名重新调度，可能选中原成员或其他成员。已结算的请求收据独立保留 24 小时，期间重复提交原请求不会再次执行业务请求。
+
+```http
+POST /agent/http/chat?target=urn:adx:template:chat:prod&sessionId=business%2F1&sessionId=extra
+X-ADX-Session: S1
+X-Request-Id: chat-001
+X-ADX-Session-TTL-Seconds: 120
+
+GET /agent/http/events?target=urn:adx:template:chat:prod
+Accept: text/event-stream
+X-ADX-Session: S1
+X-Request-Id: events-001
+
+GET /agent/ws/chat?target=urn:adx:template:chat:prod
+X-ADX-Session: S2
+X-Request-Id: chat-002
+X-ADX-Session-TTL-Seconds: 0
+Upgrade: websocket
+```
+
+WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求或 WebSocket 连接各占一个名额。共享调用不接受启动参数。
+
+| 目标与请求字段 | 调度方式 |
+| --- | --- |
+| 共享别名和 `X-ADX-Session` | 首次按版本选健康成员，绑定有效期间只用原成员。满载在原处等待 |
+| 共享别名、`X-ADX-Session` 和 `X-ADX-Binding-ID` | 返回 400。会话首次准入时由系统分配成员 |
+| 指定内部共享池成员 ID | 拒绝，包含未携带会话的请求 |
+| 无 `X-ADX-Session` 且未指定池成员 | 沿用普通 AgentBinding，业务查询参数 `sessionId` 透传 |
+
+共享成员使用 `pool-<UUID>` 形式的内部 Binding ID。禁止经普通 Binding、实例直达或 SSH 绕过共享池准入。
+
+共享请求准入后，Run Ingress 仅使用本地订阅中与准入记录的 Environment ID、Runtime ID 匹配的运行中路由，并在连接前校验租户。路由尚未到达时，在原请求期限和准入租约预算内等待订阅更新，无需按需查询或唤醒 Environment。仅因路由缺失不会更换会话所属实例。转发前等待超时返回 503、`session_unavailable`、`outcome=not_started`，并结算本次请求的并发额度。
+
+准入等待预算依次使用别名配置、实际模板版本的 `admission_wait_timeout_ms` 或默认 2000 ms，并受总期限约束。已绑定成员暂不可用时，请求进入同一队列，受相同的等待预算和队列上限约束。等待原成员恢复期间保留亲和，不计入新会话扩容需求。成员恢复或旧映射安全解除后，仍沿用首次入队的截止时间和排队顺序。没有就绪成员时，新会话可以排队等待冷启动。默认每个会话最多等待 32 个请求，每池最多 1000 个。队列已满返回 429 和 `admission_queue_full`。容量超时且确认未准入时返回 429、`RESOURCE_EXHAUSTED`、`admission_wait_timeout` 和 `outcome=not_started`。请求总期限或路由查证超时返回 503。关闭中的会话和重复请求 ID 返回 409。已排队请求在截止前重试时，如果原等待记录已被撤销或清理，也返回 409，避免旧请求进入新映射。
+
+网关向 Harness 透传 `X-Request-Id`，未给出时生成 UUID。准入后仅向已绑定的运行代次发送请求。转发结果未知时通过原请求 ID 查询收据并核对业务结果，不自动重放。
+
+客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。有效 TTL 为正且 Session 没有其他在途或排队请求时，开始空闲计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
 ## 模板与绑定管理
 
@@ -30,11 +83,41 @@ Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 
 
 启用固定租户时，所有能访问 Run Ingress 的客户端都可以以该租户身份调用管理端点，包括发布模板、更新 Alias 和删除 Binding。将 Run Ingress 和 Core API Server 的入口与不可信客户端及沙箱网络隔离。
 
-Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, rules?, expected_revision?}`，返回 `{alias:{config,revision}, effective_buckets}`。tenant 由 Gateway 从凭据确定。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
+Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, rules?, expected_revision?, service_pool?, operation_id?}`，返回 `{alias:{config,revision,service_pool?}, effective_buckets}`。Gateway 从调用者凭据解析租户。共享别名更新须携带 `operation_id`，已有别名须携带当前 `expected_revision`。同一操作 ID 可原样重试并回读原修订。省略整个 `service_pool` 时沿用已保存的策略。提交完整策略并省略其中的 `admission_wait_timeout_ms` 时清除别名覆盖。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
+
+共享别名 PUT 示例首次配置版本 7 的 2 个目标位置。
+
+```json
+{
+  "seed": "chat-v1",
+  "versions": [{"version": "7", "weight": 100}],
+  "operation_id": "prod-initial",
+  "service_pool": {
+    "reserved_replicas": 2,
+    "max_replicas": 8,
+    "target_concurrency": 6,
+    "admission_wait_timeout_ms": 15000
+  }
+}
+```
+
+`reserved_replicas` 是全池保底，可为零。共享池必须只有一个正权重版本，规则只能指向该版本。普通别名仍支持多版本。`max_replicas` 限制跨版本可服务实例数。创建中和仍能服务原会话的排空成员预占名额，已隔离且排空、仅待清理的成员不占名额。`target_concurrency` 限制单实例转发并发。准入时预留一个名额，HTTP 流、SSE 或 WebSocket 转发结束后归还。在线调低不会中断存量转发。
+
+### 自动扩缩容及运维配置
+
+同一会话的多个未绑定请求合并为一个需求。排除已绑定等待、取消和过期请求。Activator 按池汇集 100 ms 内的需求，从等待会话数扣除空闲转发名额和在建容量，按单实例并发上限向上取整。创建与排空通过同一个池预算串行提交。启用注册发现后，Activator 按租户、模板和别名复用已有分片分工。成员变化后由新的分片负责人通过周期复查接管。分工用于减少重复工作，写入仍由 Redis 条件事务和平台幂等保证。
+
+每池一个 Redis FIFO 队列。新会话与已绑定会话竞争同一成员时按入队顺序准入。已绑定到其他成员的等待请求不阻塞当前成员。首次绑定后，同会话其余请求保留原排队位置。跨入口通知丢失时定期复查。
+
+会话空闲到期解绑后，成员连续 60 秒无会话、在途转发和待服务需求，且回收后仍满足保底，才进入空闲回收。
+
+Run Ingress 启动时读取 `ADX_RUN_SESSION_QUEUE_LIMIT`（默认 32）和 `ADX_RUN_POOL_QUEUE_LIMIT`（默认 1000）。前者限制每个会话的等待请求数，后者限制每池等待请求总数。两个值均为正的 32 位无符号整数，非法值导致启用共享池的入口启动失败。所有入口副本须保持一致，修改后重启生效。
 
 SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文件入口从 Activator 的只读 Binding/模板联合结果读取实际版本配置与 EnvID，不重新根据 Alias 选择模板，也不因查询元数据创建 Env。业务会话鉴权、下载令牌与文件范围检查仍由 Ingress 负责。
 
 受管接口使用 `/api/agent/v2/templates/{name}/versions/{version}/bindings/{binding_id}`，GET/DELETE 对应查询和删除；AgentBinding 由访问流量触发创建。`POST .../{id}/resolve` 接受 `{protocol, port?, bypasscache?}`；`bypasscache` 为布尔值，默认 false。true 强制当前 Activator 读取 Redis AgentBinding 并查询 Environment，跳过 AgentBinding 成功绑定，不绕过不可变模板缓存、租户/service 校验或 generation 隔离。平台刷新失败、不就绪或请求被取消后，本次绑定不作为成功缓存保留；较早的在途响应不能覆盖更新的刷新结果。启用别名收敛时，各 Activator 订阅 Binding 更新并失效已有缓存；传播是异步的，目标失效仍通过 Gateway 发送前 bypass 重试修正。未启用监听时保留请求触发刷新语义。HTTP/SSH 重试固定原 generation；WS 仅在尚未发送后端握手或业务字节时允许一次删除/换代刷新，复用原始 deadline 和初始化参数。
+
+版本和别名下的 Binding DELETE 均可携带 `?expected_generation=<generation>`。传入该条件时，Activator 在每次标记删除的条件写入前校验 generation。代次已变化时返回 409，保留新的 Binding。空值、重复或其他参数返回 400。省略时按当前绑定执行删除。
 
 例如强制刷新 HTTP 目标：
 
@@ -46,7 +129,50 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 
 `GET /api/agent/v2/templates/{name}/versions/{version}/bindings` 返回 `bindings` 和 `next_page_token`。可传 `page_size`（默认 50，范围 1–100）和 `page_token`；token 绑定认证租户、模板与版本。列表仅返回产品元数据，包含删除中的记录，不查询平台健康状态；并发创建/删除期间不保证分页快照。模板不存在时返回 404。
 
+### 只读目录查询
+
+目录由 Activator 读取现有 Agent 元数据，Console 仅通过 Gateway HTTP API 访问，不直连 Redis。Gateway 与 Activator 必须同时具备目录接口；旧部署的 404 不代表空目录。
+
+| GET 路径（前缀 `/api/agent/v2`） | 筛选条件 | 返回列表字段 |
+| --- | --- | --- |
+| `/templates` | `name`：名称前缀 | `templates` |
+| `/templates/{name}/versions` | `version`：精确数字版本 | `versions` |
+| `/templates/{name}/aliases` | `name`：别名前缀 | `aliases` |
+| `/bindings` | `template`、`ref_kind=versions\|aliases`、`ref`、`binding_id`、`actual_version` | `bindings` |
+
+各接口支持 `page_size`（默认 50，范围 1–100）及 `page_token`，通过 `next_page_token` 获取下一页。游标限定查询范围及筛选，后续页可调整每页条数。空的 `name` 或 `version` 视为未指定该筛选条件。重复或未知参数返回 400。`ref` 需要与 `ref_kind` 配对；`actual_version` 匹配 Binding 当前或 secondary 的实际版本。租户由 `X-ADX-AUTH` 确定，不能用查询参数覆盖。
+
+模板摘要的 `configuration_summary` 提供最新版本的 `cpu_millis`、`memory_mib` 和 `service_count`。目录响应包含 `total`，但指定模板和完整引用的 Binding 索引分页只在首屏已返回全部结果时提供总数。调用方应根据 `next_page_token` 判断是否还有下一页。
+
+同时给出 `template`、`ref_kind` 和 `ref` 时，附带 `binding_id` 可直接读取单条记录，不能同时传入 `page_token`。未指定 ID 和 `actual_version` 时按已有分片索引分页。其余 Binding 查询按最具体的可用前缀枚举记录。跨引用查询完整 `binding_id` 时同时匹配键后缀，同一 ID 可对应多个模板或引用。
+
+范围枚举最多匹配 100,000 个不同键，去重后的键名总长最多 32 MiB。超限返回 400，需缩小查询范围。携带游标翻页时，同一 Activator 可能复用最近 10 秒内同一范围的键名，本页记录仍会重新读取。去掉游标可从首页重新枚举。
+
+目录查询不创建 Environment，不触发激活或恢复。读取失败明确返回错误，不返回部分结果。并发写入期间不承诺跨页快照；运行状态仍通过 Platform 查询。
+
 Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。HTTP CLI 支持方法、Header、文件/stdin 请求体、逐块响应和 stdout AgentBinding 通知；SSH CLI 使用系统 OpenSSH。
+
+### 共享池管理
+
+共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池状态、成员分页和会话查询与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询该租户的池与会话。
+
+| 操作 | 路径和参数 |
+| --- | --- |
+| 查看池状态 | `GET /`，返回 `pool.scale_revision`、目标数量、已占用服务名额 `committed_slots`、可服务实例数 `serving_members`、待清理数 `cleanup_pending`、状态计数、准入压力和 Ready 缺口 |
+| 分页看成员 | `GET /members?page_size=50`，`page_size` 默认 50、范围 1–100；继续使用返回的 `next_page_token` |
+| 查看会话和收据 | `GET /sessions/{sessionId}` 或 `GET /sessions/{sessionId}/requests/{requestId}` |
+
+成员列表的 `page_token` 是不透明游标，绑定认证租户、模板和别名，不能跨池复用。仅 `/members` 接受查询参数；非法 `page_size`、非法或跨作用域 `page_token`，以及其他池管理查询携带查询参数均返回 400。并发成员变化期间不保证分页快照一致。不存在的池、Session 或请求收据返回 404；Session 解绑后查询会话返回 404，已结算的请求收据在保留期内仍可通过收据路径独立查询。
+
+请求收据查询返回当前 `phase`、`forwarding_unix_ms` 和 `updated_unix_ms` 等字段。`forwarding_unix_ms` 是请求首次从 `reserved` 进入 `forwarding` 时的 Store 时间，之后续租和结算均保留该值；没有进入转发的请求可能因无可用路由直接结算，此时 `phase` 为 `completed` 且 `forwarding_unix_ms` 为 `null`。`completed` 仅表示收据已结算，`forwarding_unix_ms` 非空只说明入口曾进入转发阶段，不证明 Harness 已接收或执行业务请求。
+
+切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。权重归零或已移除版本的目标数为零。池满时仍保留新版本的预留目标，旧成员隔离并排空后释放服务名额。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。
+
+Activator 观察到 Environment 已消失、进入失败或删除终态、已记录的分配代次、创建代次或运行 ID 发生变化时，永久隔离原成员。短暂查询错误不会触发替换。转发结清后可解除旧映射，无需等待会话 TTL 到期。Run 按当前目标补建。原成员排空后复用普通 Binding 的幂等 DELETE，确认已删除或明确返回 NotFound 后释放卷、快照关联并清理元数据。未发起创建的成员可直接清理关联。创建结果未知时保留原身份继续查证，查询缺失和传输错误都不能代替 DELETE 确认。Core 自行决定资源回收，服务名额归零不代表物理资源已释放。
+
+入口每 5 秒尝试续租，租期为 15 秒。续租失败时入口取消转发。入口失联后由 Activator 按 Redis 时间结算过期收据，重复扫描或迟到的完成通知不会再次扣减并发。已转发但结果未知的收据保留为 `suspect`，释放转发名额并禁止自动重放。Harness 内部任务可能继续执行。
+
+解绑后查询会话返回 404。使用相同的 `X-ADX-Session` 和新请求 ID 发起请求时，系统按当前别名选择健康成员。排队请求沿用原等待截止时间。新实例没有旧实例的内存上下文，已结算的请求收据仍独立保留 24 小时。
 
 ## SSH 交互终端
 
@@ -95,7 +221,7 @@ AgentBinding 对应一个长期存在的逻辑实例；current 保存当前实�
 
 Gateway 对同一次请求的目标失效重试强制绕过 Activator 的成功激活缓存。HTTP/SSH 固定首次选定的 generation。WS 在发送任何后端握手或业务字节前，若权威元数据确认 Binding 已删除或换代，可在原 deadline 内重新解析同一逻辑 Binding 一次；缺失时使用本次初始化参数创建，已存在时忽略参数。Deleting、鉴权失败、draining 及同 generation 的其他冲突不触发重选。已开始发送后不切换生命周期，不重放业务请求。
 
-用户 Harness 由 Execd 启动，自行定义业务接口。HTTP/WS/SSH 保持透明转发，不限制业务并发。Ingress 的 Inline 管理、exec/files 和旧 JWT/IAM 适配已移除；Environment 生命周期由 API Server 管理。
+用户 Harness 由 Execd 启动，自行定义业务接口。Binding 路径保持 HTTP/WS/SSH 透明转发。共享别名的 Session 路径按池策略限制并发，见 [共享别名的 Session 请求](#共享别名的-session-请求)。Ingress 的 Inline 管理、exec/files 和旧 JWT/IAM 适配已移除；Environment 生命周期由 API Server 管理。
 
 ## 镜像启动与 Environment 配置
 
@@ -145,6 +271,12 @@ prefer_golden_snapshot_source: false
 文件访问与 Execd `/direct` 复用 `data-plane-gateway` 通用 `environment_files` 能力；配置示例见 [Gateway 文档](../../gateway/README.md#common-environment-file-access)。
 
 Agent 模板无需逐镜像注册预装 profile。Environment Running 仍不等于业务端口通过自定义就绪检查。
+
+## 共享服务模板发布字段
+
+模板版本可以声明 `"shared_service": true`，表明 Harness 支持在同一个进程中隔离多个 Session。
+启用时需要声明 HTTP 或 WebSocket 端口、就绪探针，保持 `lifecycle.idle_timeout_seconds` 为 0，
+并确保环境变量、挂载和卷无需依赖请求参数。准入等待预算在共享别名上设置。
 
 ## 自动暂停与按需恢复
 
@@ -288,11 +420,11 @@ Gateway 与 Activator 都缓存不可变模板，按 tenant/name/version 隔离�
 }
 ```
 
-Activator 在相同 Redis namespace 注册实例 ID 和可直达地址。Gateway 启动后立即异步读取成员列表，默认随后约每 5 秒刷新（±20% 抖动），`refresh_seconds` 范围 1–300。请求仅使用本地快照，不同步查 Redis。刷新失败保留上次快照；成功读取空列表则停止选路；首次尚无列表时受管请求返回 Unavailable。Gateway 仅使用 Store 的注册发现客户端，不读取或修改 Template/AgentBinding 元数据。
+Activator 在相同 Redis namespace 注册实例 ID 和可直达地址。Gateway 启动后立即异步读取成员列表，默认随后约每 5 秒刷新（±20% 抖动），`refresh_seconds` 范围 1–300。选择 Activator 地址时只使用本地成员快照。共享 Session 准入另行访问 Redis。刷新失败保留上次快照；成功读取空列表则停止选路；首次尚无列表时受管请求返回 Unavailable。Gateway 仅使用 Store 的注册发现客户端，不读取或修改 Template/AgentBinding 元数据。
 
 完整逻辑 AgentBinding scope（tenant/template/template_ref/binding_id）按固定 SHA-256 Rendezvous Hash 排序实例。所有 Gateway 使用相同成员集合时选择相同实例，成员顺序不影响结果；静态模式用规范化地址作实例 ID。resolve、bypass、单 AgentBinding 查询和删除使用相同选择规则，generation、当前实际版本和 EnvID 不参与选路。成员变更只重新分配受影响的 AgentBinding；短暂列表差异允许重复缓存，身份隔离仍由权威元数据和 generation 保证。只有连接失败且请求未发送时才尝试排名第二的实例，共用原 deadline，最多两个地址；响应超时或结果未知不自动重放。无单个 AgentBinding 的模板管理/列表请求仍轮询实例。
 
-`adx-activator` 的请求亲和使用 Redis 注册发现；配置 `registration` 后自动启动注册续租、变更监听与后台收敛，无需单独配置 `reconciliation`；省略 registration 时只按请求处理。配置组合见 [Activator 收敛配置](activator/README.md#别名收敛配置)。成员分工不构成排他锁，仍由 CAS 与 Platform 幂等保护副作用。注册发现不改变 Platform 的发现机制。普通 HTTP/WS/SSH 的 scope 解析、别名选版及服务协议/端口校验统一由 Activator 完成，Gateway 不读取 Alias 权重或自行选版；数字版本和 Alias 全热 resolve 均为 **1 次 Gateway→Activator、0 次 Agent Redis、0 次 Environment API**；后台成员刷新与实例续租单独计费，不属于单次解析访问。
+`adx-activator` 的请求亲和使用 Redis 注册发现；配置 `registration` 后自动启动注册续租、变更监听与后台收敛，无需单独配置 `reconciliation`；省略 registration 时只按请求处理。配置组合见 [Activator 收敛配置](activator/README.md#别名收敛配置)。成员分工不构成排他锁，仍由 CAS 与 Platform 幂等保护副作用。注册发现不改变 Platform 的发现机制。普通 HTTP/WS/SSH 的 scope 解析、别名选版及服务协议/端口校验统一由 Activator 完成，普通绑定的 Gateway 路径不读取 Alias 权重或自行选版；数字版本和 Alias 全热 resolve 均为 **1 次 Gateway→Activator、0 次 Agent Redis、0 次 Environment API**；后台成员刷新与实例续租单独计费，不属于单次解析访问。
 
 ## 创建重试与删除
 

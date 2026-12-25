@@ -20,7 +20,10 @@ use hyper::{
     body::{Frame, Incoming},
     Request, Response, StatusCode,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -498,17 +501,16 @@ impl Api {
             }
         }
         if method == "GET" && path == "/api/environment/v1/capabilities" {
-            return plain(
-                200,
-                json!({"capabilities": [
-                    "workload-probes-v1",
-                    "tunnel-http-timeout-v1",
-                    "tunnel-concurrency-v1",
-                    "host-path-denylist-v1",
-                    "host-path-lookup-v1",
-                    "workspace-quota-termination-v1",
-                ]}),
-            );
+            let capabilities = vec![
+                "workload-probes-v1",
+                "tunnel-http-timeout-v1",
+                "tunnel-concurrency-v1",
+                "host-path-denylist-v1",
+                "host-path-lookup-v1",
+                "workspace-quota-termination-v1",
+                "inline-access-v1",
+            ];
+            return plain(200, json!({"capabilities": capabilities}));
         }
         if method == "GET" && path == "/api/environment/v1/resources" {
             return match self.clients.nodes().await {
@@ -862,8 +864,12 @@ impl Api {
                 .environment_service
                 .create(spec, input, &request_id, &caller);
             tokio::pin!(create);
+            let cancel_admission = std::env::var_os("ADX_SCALE_POOL").is_some();
             let result = loop {
                 tokio::select! {
+                    // Drop the RPC while queued. Only the Coordinator can decide
+                    // whether assignment already committed.
+                    _ = sender.closed(), if cancel_admission => return,
                     result = &mut create => break result,
                     _ = tokio::time::sleep(Duration::from_secs(10)) => {
                         let heartbeat = Frame::data(Bytes::from_static(b": heartbeat\n\n"));
@@ -1379,6 +1385,67 @@ fn create_error_event(error: &Status, request_id: &str, environment_id: &str) ->
 fn sse(name: &str, data: Value) -> Frame<Bytes> {
     Frame::data(Bytes::from(format!("event: {name}\ndata: {data}\n\n")))
 }
+/// Reject duplicate object keys before converting to `serde_json::Value`,
+/// which would otherwise silently keep only the last duplicate key.
+struct UniqueValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueValueVisitor;
+        impl<'de> Visitor<'de> for UniqueValueVisitor {
+            type Value = UniqueValue;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value without duplicate object keys")
+            }
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Bool(value)))
+            }
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Number(value.into())))
+            }
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Number(value.into())))
+            }
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(value)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))?;
+                Ok(UniqueValue(Value::Number(number)))
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::String(value.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::String(value)))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<UniqueValue>()? {
+                    values.push(value.0);
+                }
+                Ok(UniqueValue(Value::Array(values)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some((key, value)) = map.next_entry::<String, UniqueValue>()? {
+                    if object.contains_key(&key) {
+                        return Err(de::Error::custom("duplicate JSON object key"));
+                    }
+                    object.insert(key, value.0);
+                }
+                Ok(UniqueValue(Value::Object(object)))
+            }
+        }
+        deserializer.deserialize_any(UniqueValueVisitor)
+    }
+}
+
+pub(crate) fn parse_json_body(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    serde_json::from_slice::<UniqueValue>(bytes).map(|value| value.0)
+}
+
 pub(crate) async fn body(body: Incoming, limit: usize) -> Result<Value, Status> {
     let bytes = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1391,7 +1458,7 @@ pub(crate) async fn body(body: Incoming, limit: usize) -> Result<Value, Status> 
     if bytes.is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_slice(&bytes).map_err(|_| Status::invalid_argument("invalid JSON request"))
+    parse_json_body(&bytes).map_err(|_| Status::invalid_argument("invalid JSON request"))
 }
 fn response(
     value: Result<Value, Status>,
@@ -1520,6 +1587,7 @@ fn plain(status: u16, value: Value) -> Response<Body> {
         )
         .expect("static response headers are valid")
 }
+/// Receipts, views and observations advance with the change: never cached.
 fn status_code(error: &Status) -> u16 {
     match error.code() {
         Code::InvalidArgument => 400,
@@ -1826,12 +1894,12 @@ fn scheduling_queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
         .into_iter()
         .filter_map(|pending| {
             let spec = pending.spec?;
-            let resources = spec.resources.unwrap_or_default();
+            let resources = pending.demand.or(spec.resources).unwrap_or_default();
             let mut public_resources = serde_json::Map::from_iter([
                 ("cpu".into(), json!(format!("{}m", resources.cpu_millis))),
                 (
                     "memory".into(),
-                    json!(format!("{}Mi", resources.memory_bytes / 1_048_576)),
+                    json!(format!("{}Mi", resources.memory_bytes.div_ceil(1_048_576))),
                 ),
                 (
                     "Disk".into(),
@@ -1857,7 +1925,7 @@ fn scheduling_queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
             }
             Some(json!({
                 "instanceID": spec.id,
-                "requestID": spec.id,
+                "requestID": spec.id, "kind": if pending.wake {"wake"} else {"normal"},
                 "resources": public_resources,
                 "schedulingRequirements": {"runtimeClass": spec.runtime_class},
                 "enqueueTimeMs": pending.enqueue_time_millis.to_string(),
@@ -1947,6 +2015,24 @@ mod error_contract_tests {
                 .to_bytes(),
         )
         .expect("JSON error body")
+    }
+
+    #[test]
+    fn request_body_rejects_duplicate_object_keys() {
+        assert!(parse_json_body(br#"{"a":1,"a":2}"#).is_err());
+        assert!(parse_json_body(
+            br#"{"access":{"inlinePolicy":{"rules":[{"setRequestHeaders":{"X-API-Key":"one","X-API-Key":"two"}}]}}}"#
+        )
+        .is_err());
+        assert!(parse_json_body(br#"[{"a":1,"a":2}]"#).is_err());
+        let value = parse_json_body(
+            br#"{"access":{"inlinePolicy":{"rules":[{"setRequestHeaders":{"X-API-Key":"one","x-api-key":"two"}}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            value["access"]["inlinePolicy"]["rules"][0]["setRequestHeaders"]["X-API-Key"],
+            json!("one")
+        );
     }
 
     #[test]
@@ -2302,6 +2388,7 @@ mod error_contract_tests {
                         ..Default::default()
                     }),
                     enqueue_time_millis: 1,
+                    ..Default::default()
                 })
                 .collect(),
         });
@@ -2342,6 +2429,7 @@ mod error_contract_tests {
                     ..Default::default()
                 }),
                 enqueue_time_millis: 1,
+                ..Default::default()
             }],
         });
         assert_eq!(value["count"], 1);

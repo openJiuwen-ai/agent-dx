@@ -532,6 +532,9 @@ pub struct ExecutionOptions {
     pub inherit_entrypoint: bool,
     #[serde(default)]
     pub limits: ResourceLimits,
+    /// Per-instance, immutable choice of ledger semantics. Never inferred from a live max.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub demand_admission: bool,
     /// Optional elastic memory birth quota (defaults to ceiling `spec.resources.memory_bytes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub birth_memory_bytes: Option<u64>,

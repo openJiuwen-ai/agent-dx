@@ -19,15 +19,22 @@ use std::sync::Arc;
 
 pub struct AgentExtension {
     api: Option<Arc<AgentApi>>,
+    incarnation: String,
 }
 
 impl AgentExtension {
     pub fn new(api: Arc<AgentApi>) -> Self {
-        Self { api: Some(api) }
+        Self {
+            api: Some(api),
+            incarnation: uuid::Uuid::new_v4().to_string(),
+        }
     }
 
     pub fn instance_only() -> Self {
-        Self { api: None }
+        Self {
+            api: None,
+            incarnation: uuid::Uuid::new_v4().to_string(),
+        }
     }
 
     pub fn api(&self) -> Option<&Arc<AgentApi>> {
@@ -65,10 +72,31 @@ impl AgentExtension {
             H_TARGET_PORT,
             H_ACCESS_KIND,
             "x-adx-binding-urn",
+            "x-adx-admission-id",
+            "x-adx-session-revision",
+            "x-adx-request-id",
         ] {
             request.headers_mut().remove(name);
         }
         if let Target::Instance(id) = &access.target {
+            if request
+                .headers()
+                .contains_key(adx_agent_core::session::SESSION_HEADER)
+            {
+                return Err(response_text(
+                    StatusCode::BAD_REQUEST,
+                    "shared sessions require a service alias target",
+                ));
+            }
+            request
+                .headers_mut()
+                .remove(adx_agent_core::session::SESSION_TTL_HEADER);
+            if adx_agent_store::is_pool_environment(id) {
+                return Err(response_text(
+                    StatusCode::FORBIDDEN,
+                    "shared member requires Session access",
+                ));
+            }
             let port = access.port.ok_or_else(|| {
                 response_text(
                     StatusCode::BAD_REQUEST,
@@ -96,6 +124,20 @@ impl AgentExtension {
                 None,
             ));
         };
+        let prepared_session = api
+            .prepare_session(request, &tenant, &self.incarnation, &access)
+            .await
+            .map_err(agent_response::session_error_response)?;
+        request
+            .headers_mut()
+            .remove(adx_agent_core::session::SESSION_TTL_HEADER);
+        if prepared_session {
+            return Ok(PrepareOutcome::ForwardDirect {
+                direct_override: None,
+                retryable: true,
+                response_headers: ResponseHeaderMutations::default(),
+            });
+        }
         api.prepare_data(request, &tenant, access)
             .await
             .map_err(|error| agent_response::error_response(error, None))?;
@@ -148,6 +190,10 @@ impl IngressExtension for AgentExtension {
             .await
         {
             Ok(identity) => match &self.api {
+                Some(api) if crate::service_admin::matches(request.uri().path()) => {
+                    api.service_pool_management(request, &identity.tenant_id)
+                        .await
+                }
                 Some(api) => api.management(request, &identity.tenant_id).await,
                 None => agent_response::error_response(
                     adx_agent_api::Error::Unavailable("Agent Activator is not configured".into()),
@@ -164,6 +210,14 @@ impl IngressExtension for AgentExtension {
         mut request: Request<Incoming>,
         security: IngressSecurity,
     ) -> Response<ProxyBody> {
+        if let Some(prepared) = request
+            .extensions_mut()
+            .remove::<crate::session_access::PreparedSession>()
+        {
+            if let Some(api) = &self.api {
+                return api.proxy_session(ingress, request, prepared).await;
+            }
+        }
         if request.headers().contains_key(header::UPGRADE) {
             if let Some(api) = &self.api {
                 if let Some((selection, backend_uri)) = api.take_service_selection(&mut request) {

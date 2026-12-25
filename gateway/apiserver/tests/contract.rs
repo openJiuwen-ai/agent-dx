@@ -120,7 +120,7 @@ fn clone_request_does_not_turn_omitted_limits_into_scheduling_requests() {
 fn sandboxd_options_are_typed_and_preserved() {
     let spec = create_spec(json!({
         "image":"registry.example/app:v1",
-        "cpu":500,"cpu_limit":1500,"memory":256,"mem_limit":512,
+        "cpu":1500,"cpu_limit":1500,"memory":512,"mem_limit":512,
         "storageMb":32,"storage_limit_mb":64,
         "failover":true,"inheritEntrypoint":true,
         "ports":["8080"],
@@ -331,6 +331,31 @@ fn create_and_central_queue_timeouts_are_distinct() {
 
     let defaults = adx_apiserver::contract::create_timeouts(&json!({"image": "img"})).unwrap();
     assert_eq!(defaults.schedule_seconds, 30);
+}
+
+#[test]
+fn jiuwenbox_bind_uses_the_direct_execd_entrypoint() {
+    let profile = serde_json::from_value(json!({
+        "rootfs":{"runtime_class":"runsc","type":"local","path":"/opt/root.img"},
+        "bootstrap":{"type":"bind","target":"/__adx","root":format!("/opt/execd/{}", "a".repeat(64)),
+            "entrypoint":["/__adx_init/adx-init"]}
+    })).unwrap();
+    for runtime in ["supervisor", "conch", "runsc"] {
+        let message = adx_apiserver::contract::create_spec_with_environment(
+            json!({"name":"case","image":"app:v1","runtime":runtime}),
+            &caller(),
+            Some(&profile),
+        )
+        .unwrap();
+        let spec: adx_core::EnvironmentSpec = message.try_into().unwrap();
+        let entry = if runtime == "runsc" {
+            "/__adx_init/adx-init"
+        } else {
+            "/__adx/usr/local/bin/adx-execd"
+        };
+        assert_eq!(spec.execd_bind().unwrap().entrypoint, [entry]);
+        spec.validate().unwrap();
+    }
 }
 
 #[test]
@@ -1019,6 +1044,89 @@ fn termination_message_is_a_bounded_public_text() {
 }
 
 #[test]
+fn create_carries_inline_access_configuration_for_administrators() {
+    let spec = create_spec(
+        json!({
+            "image":"image",
+            "access":{"inlinePolicy":{"rules":[{
+                "match":{
+                    "scheme":"http","host":"reports.example.test","port":80,
+                    "method":"POST","pathExact":"/v1/reports"
+                },
+                "setRequestHeaders":{
+                    "X-Report-Source":"build-agent",
+                    "X-API-Key":"token-123"
+                }
+            }]}}
+        }),
+        &admin(),
+    )
+    .unwrap();
+    let access = spec.access.expect("access configuration");
+    let policy = access.inline_policy.expect("inline policy");
+    assert_eq!(policy.rules.len(), 1);
+    let rule = &policy.rules[0];
+    let matched = rule.r#match.as_ref().expect("match");
+    assert_eq!(matched.scheme, "http");
+    assert_eq!(matched.host, "reports.example.test");
+    assert_eq!(matched.port, Some(80));
+    assert_eq!(matched.method.as_deref(), Some("POST"));
+    assert_eq!(matched.path_exact.as_deref(), Some("/v1/reports"));
+    assert_eq!(
+        rule.set_request_headers
+            .get("X-Report-Source")
+            .map(String::as_str),
+        Some("build-agent")
+    );
+    assert_eq!(
+        rule.set_request_headers
+            .get("X-API-Key")
+            .map(String::as_str),
+        Some("token-123")
+    );
+
+    let empty = create_spec(json!({"image":"image","access":{}}), &admin()).unwrap_err();
+    assert_eq!(empty.code(), tonic::Code::InvalidArgument);
+
+    let unmanaged = create_spec(json!({"image":"image"}), &caller()).unwrap();
+    assert!(unmanaged.access.is_none());
+
+    let denied = create_spec(
+        json!({"image":"image","access":{"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]}}}),
+        &caller(),
+    )
+    .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    let denied_empty = create_spec(json!({"image":"image","access":{}}), &caller()).unwrap_err();
+    assert_eq!(denied_empty.code(), tonic::Code::PermissionDenied);
+
+    for access in [
+        json!({"rules":[{"host":"api.example.com","port":80,"method":"GET"}]}),
+        json!({"inlinePolicy":{"rules":[]}}),
+        json!({"inlinePolicy":null}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","port":0}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","method":"get"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","pathExact":"v1/items"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","pathExact":"/v1?q=1"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com","scheme":"https"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"Host":"evil.test"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":""}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"bad\nvalue"}}]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"one","x-api-key":"two"}}]}}),
+        json!({"inlinePolicy":{"rules":[
+            {"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"one"}},
+            {"match":{"host":"api.example.com"},"setRequestHeaders":{"X-API-Key":"two"}}
+        ]}}),
+        json!({"inlinePolicy":{"rules":[{"match":{"host":"api.example.com"}}]},"revision":1}),
+    ] {
+        let error =
+            create_spec(json!({"image":"image","access":access.clone()}), &admin()).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{access}");
+        assert!(!error.message().contains("bad\nvalue"));
+    }
+}
+
+#[test]
 fn termination_evidence_is_retained_verbatim() {
     let body = json!({
         "reason": "WorkspaceQuotaExceeded",
@@ -1031,4 +1139,40 @@ fn termination_evidence_is_retained_verbatim() {
     assert_eq!(quota.quota_bytes, 1_099_511_627_776);
     assert_eq!(quota.usage_bytes, 1_154_483_189_186);
     assert_eq!(quota.sampled_at_unix_millis, 1_767_168_000_000);
+}
+
+#[test]
+fn public_create_rejects_elastic_bounds() {
+    // Omitted fields keep None -> backward-compatible static ceiling behavior.
+    let static_spec = create_spec(
+        json!({"image": "image", "cpu": 250, "memory": 1024}),
+        &caller(),
+    )
+    .unwrap();
+    let static_exec = static_spec.execution.unwrap();
+    assert_eq!(static_exec.birth_memory_bytes, None);
+    assert_eq!(static_exec.floor_memory_bytes, None);
+
+    // Formerly valid small hints and invalid bounds are equally unsupported.
+    for invalid_payload in [
+        json!({"image":"image","memory":512,"birth_memory_bytes":256<<20}),
+        json!({"image":"image","memory":512,"floorMemoryMiB":128}),
+        json!({"image": "image", "memory": 512, "birth_memory_bytes": 0}),
+        json!({"image": "image", "memory": 512, "floor_memory_bytes": -1}),
+        json!({"image": "image", "memory": 512, "birthMemoryMiB": 1024}),
+        json!({"image": "image", "memory": 512, "birthMemoryMiB": 256, "floorMemoryMiB": 300}),
+        json!({
+            "image": "image",
+            "memory": 1024,
+            "birth_memory_bytes": 256 * 1_048_576_i64,
+            "birthMemoryMiB": 300
+        }),
+    ] {
+        let err = create_spec(invalid_payload.clone(), &caller()).unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "expected InvalidArgument for {invalid_payload}"
+        );
+    }
 }

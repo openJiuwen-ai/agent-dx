@@ -1,0 +1,30 @@
+[package]
+name = "adx-egress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ADX node-local egress enforcement module"
+
+[lints]
+workspace = true
+
+[dependencies]
+adx-core = { path = "../../platform/crates/core" }
+adx-observability = { path = "../../crates/observability" }
+adx-protocol = { path = "../../platform/crates/protocol" }
+adx-transport = { path = "../../crates/transport" }
+async-trait = "0.1"
+socket2 = { version = "0.6", features = ["all"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "process"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.12"
+
+[dev-dependencies]
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }

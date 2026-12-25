@@ -63,6 +63,8 @@ struct Create {
     #[serde(rename = "dataPlane")]
     data_plane: Value,
     tunnel: Tunnel,
+    /// Optional HTTP constraints over an existing network policy.
+    access: Option<adx_core::inline_access::EnvironmentAccessConfig>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -796,10 +798,45 @@ pub fn create_spec_with_oversubscription(
     if let Some(e) = runtime_profile {
         e.validate().map_err(|e| invalid(&e.to_string()))?;
     }
+    if body
+        .as_object()
+        .is_some_and(|object| object.get("access").is_some_and(Value::is_null))
+    {
+        return Err(invalid("access must be an object when present"));
+    }
+    if body.as_object().is_some_and(|obj| {
+        obj.keys().any(|name| {
+            let key = name.replace('_', "").to_ascii_lowercase();
+            key.starts_with("birthmemory")
+                || key.starts_with("floormemory")
+                || matches!(
+                    key.as_str(),
+                    "cpurequest"
+                        | "memrequest"
+                        | "memoryrequest"
+                        | "requestcpu"
+                        | "requestmemory"
+                        | "requests"
+                        | "reservation"
+                        | "reservations"
+                        | "cpureservation"
+                        | "memoryreservation"
+                        | "memoryhigh"
+                        | "memoryhighbytes"
+                )
+        })
+    }) {
+        return Err(invalid("only CPU and memory limits are accepted"));
+    }
     let mut r: Create =
         serde_json::from_value(body).map_err(|_| invalid("invalid create request"))?;
     if caller.tenant_id.is_empty() {
         return Err(Status::unauthenticated("verified identity required"));
+    }
+    if r.access.is_some() && !caller.administrator {
+        return Err(Status::permission_denied(
+            "administrator permission required to configure inline access rules",
+        ));
     }
     let rootfs_value = std::mem::take(&mut r.rootfs);
     let mut root = rootfs(rootfs_value, &r.image)?;
@@ -888,8 +925,14 @@ pub fn create_spec_with_oversubscription(
     if r.storage.is_some_and(|v| v <= 0) || r.storage_limit_mb < 0 {
         return Err(invalid("storageMb must be positive"));
     }
+    if (r.cpu_limit != 0 && r.cpu != 0 && r.cpu != r.cpu_limit)
+        || (r.mem_limit != 0 && r.memory != 0 && r.memory != r.mem_limit)
+    {
+        return Err(invalid("conflicting CPU or memory limits"));
+    }
+    let measured = root.runtime == "runsc" && snapshot.is_none();
     let cpu = positive(
-        if oversubscription.is_some() && r.cpu_limit > 0 {
+        if r.cpu_limit > 0 {
             r.cpu_limit
         } else if r.cpu == 0 && snapshot.is_none() {
             1000
@@ -899,7 +942,7 @@ pub fn create_spec_with_oversubscription(
         1,
     )?;
     let memory = positive(
-        if oversubscription.is_some() && r.mem_limit > 0 {
+        if r.mem_limit > 0 {
             r.mem_limit
         } else if r.memory == 0 && snapshot.is_none() {
             2048
@@ -973,8 +1016,8 @@ pub fn create_spec_with_oversubscription(
         if let Some(oversubscription) = oversubscription.filter(|_| snapshot.is_none()) {
             use crate::config::Oversubscription;
             (
-                Oversubscription::request(cpu_limit, oversubscription.cpu),
-                Oversubscription::request(memory_limit, oversubscription.memory),
+                cpu_limit,
+                memory_limit,
                 Oversubscription::request(disk_limit, oversubscription.disk),
             )
         } else {
@@ -1072,6 +1115,7 @@ pub fn create_spec_with_oversubscription(
             memory_bytes: memory_limit,
             disk_bytes: disk_limit,
         },
+        demand_admission: measured,
         birth_memory_bytes: None,
         floor_memory_bytes: None,
         extra_config,
@@ -1196,7 +1240,7 @@ pub fn create_spec_with_oversubscription(
     }
     let runtime_profile = if snapshot.is_none() {
         runtime_profile.cloned().map(|mut value| {
-            value.rootfs.runtime_class.clone_from(&root.runtime);
+            value.select_runtime(&root.runtime);
             if let Some(readonly) = root.readonly {
                 value.rootfs.readonly = readonly;
             }
@@ -1205,6 +1249,18 @@ pub fn create_spec_with_oversubscription(
     } else {
         None
     };
+    let access = r
+        .access
+        .map(|config| -> Result<pb::EnvironmentAccessConfig, Status> {
+            if config.rules().is_empty() {
+                return Err(invalid("access requires 1..=100 HTTP rules"));
+            }
+            config
+                .validate()
+                .map_err(|error| invalid(&error.to_string()))?;
+            Ok(config.into())
+        })
+        .transpose()?;
     Ok(pb::EnvironmentSpec {
         snapshot_oversubscription: oversubscription
             .filter(|_| snapshot.is_some())
@@ -1214,6 +1270,7 @@ pub fn create_spec_with_oversubscription(
         run_policy: None,
         compatibility: None,
         runtime_profile,
+        access,
         id: format!("{}-{}", r.namespace, r.name),
         tenant_id: caller.tenant_id.clone(),
         image: root.imageurl.trim().into(),
@@ -1392,11 +1449,25 @@ pub struct CreateTimeouts {
 }
 
 pub fn create_timeouts(body: &Value) -> Result<CreateTimeouts, Status> {
+    wait_contract(body, std::env::var_os("ADX_SCALE_POOL").is_some())
+}
+fn wait_contract(body: &Value, elastic: bool) -> Result<CreateTimeouts, Status> {
     let r: Create =
         serde_json::from_value(body.clone()).map_err(|_| invalid("invalid create request"))?;
     let create_seconds =
         resolve_create_timeout(r.create_timeout, r.schedule_timeout, r.init_timeout)?;
-    let schedule_seconds = if r.schedule_timeout == 0 {
+    // Only omission can opt in, including across a replay of this create.
+    let implicit = elastic && body.get("scheduleTimeoutSeconds").is_none();
+    let create_seconds = if elastic && r.create_timeout > 0 {
+        r.create_timeout as u64
+    } else if implicit {
+        create_seconds.max(240)
+    } else {
+        create_seconds
+    };
+    let schedule_seconds = if implicit {
+        0
+    } else if r.schedule_timeout == 0 {
         30
     } else {
         u64::try_from(r.schedule_timeout).map_err(|_| invalid("invalid schedule timeout"))?
@@ -1405,4 +1476,20 @@ pub fn create_timeouts(body: &Value) -> Result<CreateTimeouts, Status> {
         create_seconds,
         schedule_seconds,
     })
+}
+
+#[cfg(test)]
+mod scaling_wait_tests {
+    use super::*;
+    #[test]
+    fn explicit_thirty_never_opts_in() {
+        let plain = serde_json::json!({});
+        let explicit = serde_json::json!({"scheduleTimeoutSeconds":30});
+        let total = serde_json::json!({"createTimeoutSeconds":101});
+        assert_eq!(wait_contract(&plain, false).unwrap().schedule_seconds, 30);
+        assert_eq!(wait_contract(&plain, true).unwrap().schedule_seconds, 0);
+        assert_eq!(wait_contract(&plain, true).unwrap().create_seconds, 240);
+        assert_eq!(wait_contract(&explicit, true).unwrap().schedule_seconds, 30);
+        assert_eq!(wait_contract(&total, true).unwrap().create_seconds, 101);
+    }
 }

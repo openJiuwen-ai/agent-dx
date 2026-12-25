@@ -34,13 +34,15 @@ E2B 错误使用原始 JSON `{code, message, error_code?}`，不使用 ADX data 
 3. 使用 fromImage 在本租户登记名称并准备 Golden Snapshot；已有快照可直接按 snapshotId 创建。E2B 配置不保存第二份模板目录，也不依赖 Agent Template、Activator 或 ADX_AGENT_CONFIG。准备流程复用 Coordinator 与现有 worker，需要支持真实 Snapshot 的运行后端。
 4. API Server 与 worker 配置相同可信 RuntimeProfile，worker 标签匹配 requiredNodeLabels。标签不安装 profile；当前每个 worker deployment 只有一个 profile。
 
-API Server `config` 示例使用支持内存 Snapshot 的 Firecracker 后端（替换域名、路径、实际 Relay 来源和工件摘要）：
+runsc 使用 bind 布局时，API Server 和 worker 继续使用 `ADX_ENVD_PATH=/__adx/usr/local/bin/envd`，`ADX_ENVD_SHA256` 取发布包 `runtime/envd/manifest.json` 中的摘要。只有请求 envd 的实例才会只读挂载节点的 `runtime/envd` 目录。Adxlet 仅在启动请求中转换为 `/__envd/envd`，快照保留原配置。恢复节点须使用相同的配置和固定版本 envd，历史 Execd 缓存不包含 envd。
+
+以下 API Server `config` 示例使用支持内存 Snapshot 的 Firecracker 后端。升级到分离布局时，保留原 RootFS 路径，将 API Server 和 worker 的 `bootstrap.root` 同步改为包含 Execd 和 envd 的 `adx-bootstrap.img`。请替换域名、路径、实际 Relay 来源和工件摘要。
 
 ```json
 {
   "runtime_profile": {
     "rootfs": {"runtime_class": "firecracker", "type": "local", "path": "/opt/adx/e2b-v1/runtime/adx-runtime-rootfs.img", "readonly": false},
-    "bootstrap": {"type": "erofs", "root": "/opt/adx/e2b-v1/runtime/adx-runtime-rootfs.img", "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
+    "bootstrap": {"type": "erofs", "root": "/opt/adx/e2b-v1/runtime/adx-bootstrap.img", "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
     "env": {"ADX_ENVD_PATH": "/__adx/usr/local/bin/envd", "ADX_ENVD_SHA256": "REPLACE_WITH_BUILT_ENVD_SHA256", "ADX_ENVD_DEFAULT_USER": "user", "ADX_ENVD_DEFAULT_WORKDIR": "/home/user"}
   },
   "e2b": {
@@ -246,6 +248,8 @@ Harbor 0.25.0 使用锁定的 E2B SDK 2.25.0。将任务依赖预装入 OCI 镜�
 ## 验证入口
 
 在独立测试部署运行，通过 HTTPS 与已安装 SDK 验证业务行为，完成后核查测试实例、backend 和制品释放。基础驱动固定 SDK 2.52.0、envd 0.9.0；Harbor 验收单独锁定 SDK 2.25.0，不能用新版替代。不要开 debug 直连本地 envd；无通配 DNS 时显式配置 sandbox_url。
+
+运行以下验收脚本的模板需提供 `/bin/busybox`（含 httpd）和 `pidof`。runsc 分离布局运行 `checkpoint.py` 时传入 `--runsc-envd-sha256 <发布包中的摘要>`，在暂停前、恢复后及两个克隆中校验只读挂载和实际摘要。默认仍采集 VM 的 clocksource。
 
 最小 SDK 调用（使用部署 CA 的标准 SSL_CERT_FILE 配置）：
 

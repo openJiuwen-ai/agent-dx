@@ -490,6 +490,13 @@ impl Session {
                 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return {0,''} end
                 local family = cjson.decode(ARGV[10])
                 if #family ~= 0 and (redis.call('HGET',KEYS[5],family[1]) or '') ~= family[2] then return {0,''} end
+                local new_node, add_mem = env_put_mem_delta(ARGV[2], ARGV[4])
+                if new_node and add_mem > 0 then
+                    local gross_cap = node_gross_mem_cap(new_node)
+                    if gross_cap > 0 and not node_mem_fits(new_node, add_mem, gross_cap) then
+                        return {-2,''}
+                    end
+                end
                 business_apply(KEYS[3],facts)
                 redis.call('HSET',KEYS[3],facts[1],facts[3])
                 if #family ~= 0 then redis.call('HSET',KEYS[5],family[1],family[3]) end
@@ -577,6 +584,7 @@ impl Session {
                     volumes::retry_catalog(ATTEMPTS - attempts - 1).await;
                 }
                 3 => break,
+                -2 => return Err(Error::NoCapacity),
                 _ => return Err(Error::Conflict),
             }
         }

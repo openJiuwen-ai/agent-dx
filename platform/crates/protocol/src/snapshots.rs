@@ -21,7 +21,8 @@ impl From<pb::SnapshotKind> for SnapshotKind {
 }
 impl TryFrom<Snapshot> for pb::ReusableSnapshot {
     type Error = Error;
-    fn try_from(s: Snapshot) -> Result<Self> {
+    fn try_from(mut s: Snapshot) -> Result<Self> {
+        s.template.access = None;
         s.validate()?;
         Ok(Self {
             id: s.id,
@@ -29,6 +30,7 @@ impl TryFrom<Snapshot> for pb::ReusableSnapshot {
             kind: pb::SnapshotKind::from(s.kind) as i32,
             created_at_unix_ms: s.created_at_unix_ms,
             template: Some(s.template.into()),
+            recovery_profile: s.recovery_profile.into_iter().collect(),
             source_node_id: s.source_node_id,
             source_runtime_id: s.source_runtime_id,
             artifact: Some(pb::CheckpointArtifact {
@@ -118,6 +120,11 @@ impl TryFrom<pb::ReusableSnapshot> for Snapshot {
         }
         let kind = pb::SnapshotKind::try_from(s.kind)
             .map_err(|_| Error::Invalid("invalid snapshot kind".into()))?;
+        let mut template: adx_core::EnvironmentSpec = s
+            .template
+            .ok_or_else(|| Error::Invalid("snapshot template required".into()))?
+            .try_into()?;
+        template.access = None;
         let result = Snapshot {
             id: s.id,
             names: s.names,
@@ -126,10 +133,8 @@ impl TryFrom<pb::ReusableSnapshot> for Snapshot {
             preparation_template_id: None,
             agent_retiring: s.agent_retiring,
             agent_admission_revision: s.agent_admission_revision,
-            template: s
-                .template
-                .ok_or_else(|| Error::Invalid("snapshot template required".into()))?
-                .try_into()?,
+            template,
+            recovery_profile: s.recovery_profile.into_iter().collect(),
             source_node_id: s.source_node_id,
             source_runtime_id: s.source_runtime_id,
             artifact: CheckpointArtifact {
@@ -144,5 +149,48 @@ impl TryFrom<pb::ReusableSnapshot> for Snapshot {
         };
         result.validate()?;
         Ok(result)
+    }
+}
+
+/// A successful DeleteSnapshot response or completed reference cleanup.
+/// After GC the server need not retain an artifact or a full template.
+/// A zero revision acknowledges absence without asserting a capture kind.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SnapshotDeletionAck<'a> {
+    pub id: &'a str,
+    pub tenant_id: &'a str,
+    pub state: SnapshotState,
+    pub revision: Option<u64>,
+    pub kind: Option<SnapshotKind>,
+}
+
+impl<'a> TryFrom<&'a pb::ReusableSnapshot> for SnapshotDeletionAck<'a> {
+    type Error = Error;
+
+    fn try_from(s: &'a pb::ReusableSnapshot) -> Result<Self> {
+        let state = match pb::SnapshotState::try_from(s.state) {
+            Ok(pb::SnapshotState::Deleting) if s.revision != 0 => SnapshotState::Deleting,
+            Ok(pb::SnapshotState::Deleted) => SnapshotState::Deleted,
+            _ => return Err(Error::Invalid("snapshot deletion not confirmed".into())),
+        };
+        let tenant_id = s.template.as_ref().map_or("", |t| t.tenant_id.as_str());
+        if tenant_id.is_empty() || s.id.is_empty() {
+            return Err(Error::Invalid("missing snapshot deletion identity".into()));
+        }
+        let revision = (s.revision != 0).then_some(s.revision);
+        let kind = revision
+            .map(|_| {
+                pb::SnapshotKind::try_from(s.kind)
+                    .map(Into::into)
+                    .map_err(|_| Error::Invalid("invalid snapshot kind".into()))
+            })
+            .transpose()?;
+        Ok(Self {
+            id: &s.id,
+            tenant_id,
+            state,
+            revision,
+            kind,
+        })
     }
 }

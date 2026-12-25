@@ -150,6 +150,22 @@ Adxlet's `env`, with the matching `proxy_socket` at `/opt/adx/run/node/route.soc
 Relay closes data admission during initial startup and resynchronization,
 opening it after the full Adxlet binding sync. See [route publication and local synchronization](../../../docs/testing/route-publication.md).
 
+The Adxlet service configuration may carry an `egress` section, which
+decides whether the node has an Egress data plane. With the embedded Relay
+the section holds the data plane settings themselves (`endpoint`,
+`internal_endpoints`, ...). With `proxy_mode: standalone` it
+holds only the node process's control socket (`control_socket`, omitted to
+default to `egress-control.sock` next to `proxy_socket`); the `relay`
+service takes the data plane settings from its `ADX_EGRESS_*` environment.
+A node without the section cannot start or resume access-managed
+Environments. See
+[Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管).
+
+Nodes advertise Access separately for each runtime with sandboxd selective delivery while the transparent listener is live. Use sandboxd DNS for HTTP destinations. Node peer
+aliases still apply to ACLs only. Do not store secrets in request headers. See
+[Egress data plane hosting](../../../docs/testing/relay-process-modes.md#egress-数据面的托管)
+and the [inline access API](../../../gateway/apiserver/docs/environment-lifecycle-api.md#inline-access).
+
 See [process deployment](../../../docs/testing/process-deployment.md) for foreground supervisor commands, managed Redis AOF configuration and explicit stop cleanup. The deployment example requires environment-provided certificates, sandboxd and a configured resource source; it is not a self-contained E2E environment.
 
 For a co-located Ingress, Environment API can set `loopback_http: true` with a literal
@@ -200,13 +216,17 @@ Configure matching `checkpoint_reclaimers` on Coordinator for every shared stora
 
 Cross-node Resume/Recover and planned migration require capture-time recovery evidence. In the Adxlet service's `config`, explicitly set `checkpoint_runtime_binaries: {runsc: /absolute/path/to/runsc}` to the executable actually configured in sandboxd. An empty map allows local checkpoint use but leaves new captures without a cross-node recovery profile. This opt-in qualifies the deployment default-rootfs runsc profile and digest-pinned OCI rootfs executions using that profile. Each node measures executable bytes and rootfs identity and publishes reserved `ADX_RECOVERY_*` and `ADX_CHECKPOINT_SCOPE` labels. Host kernel release, CPU model and `/proc/cpuinfo` flags are not exact-match placement requirements; runsc validates the checkpoint's required CPU features during restore. Keep the measured inputs immutable throughout the node session. For OCI recovery, the capture must also contain the exact immutable image reference used by the Env, and targets must publish `ADX_RECOVERY_OCI=1`. Tagged OCI executions, other custom rootfs sources and other runtimes do not qualify. The runtime checks the checkpoint during restore.
 
+The [local runsc profile](../../../docs/deployment/runtime-environment.md) mounts init and Execd separately.
+The deployment templates point at the Execd parent directory. During render, `adxctl` uses the release manifest to select the immutable tree.
+Raw process JSON requires the actual digest in place of the 64 zeros.
+
 Prepare the recovery pool before updating Coordinator:
 
 1. Stage compatible adxlet targets with enough reserved capacity outside the old Coordinator's scheduling pool. Keep the old compatible pool available during preparation. In staging, check the registered `ADX_RECOVERY_RUNTIME_runsc`, `ADX_RECOVERY_ROOTFS_SHA256`, `ADX_RECOVERY_ROOTFS_PATH`, and `ADX_CHECKPOINT_SCOPE` against the approved capture profile and storage namespace. The old Coordinator's wire schema discards `recovery_profile`. Its scheduler can send legacy artifacts to an updated target that rejects them.
 2. Inventory every shared checkpoint that must survive an immediate source loss. Use audited records of the original capture to establish its runtime binary, rootfs, and backend namespace. Supply missing fields through Coordinator's `legacy_checkpoint_proofs` list, matching the recorded alias, location, size, runtime class and source runtime ID. If the original capture cannot be verified, resume on the original compatible source and recapture under independently verified conditions while the old pool remains available. Record that capture's evidence separately for the transition proof because the old Coordinator cannot persist its profile. Keep the existing deployment while any checkpoint that requires continuity still lacks reliable evidence. Measurements from newly registered targets only qualify those targets.
 3. Update Coordinator with the verified proofs, then register and admit the measured targets. Verify that newly captured points persist their profile and scope. Exercise recovery with the source unavailable before expanding the rollout. Proofs qualify only ordinary cross-node Resume/Recover. Planned migration still requires evidence in its source restore point. Remove transition proofs as their restore points are replaced or retired. A legacy point without capture evidence or a matching proof still requires its original compatible owner.
 
-`node-jiuwenbox.json` 是 Jiuwenbox／Conch 的 adxlet 配置示例；替换 EROFS SHA256、Conch socket、镜像绑定和证书路径后使用。Linux 前置条件、配置语义及未完成的运行时验收见 [Jiuwenbox P0](../../../docs/testing/jiuwenbox-runtime.md)。
+`node-jiuwenbox.json` 是 Jiuwenbox／Conch 的 adxlet 配置示例；替换 `runtime_profile.bootstrap.root` 末尾的 Execd SHA256、Conch socket、镜像绑定和证书路径后使用。Linux 前置条件、配置语义及未完成的运行时验收见 [Jiuwenbox P0](../../../docs/testing/jiuwenbox-runtime.md)。
 
 API Server examples enable private `metrics_listen` at `127.0.0.1:19093` for creation telemetry. Coordinator/adxlet expose optional per-Environment inventory/resource samples at `/metrics/environments`; use the separate short-retention collector described in [observability capacity](../../../docs/testing/observability-capacity.md).
 

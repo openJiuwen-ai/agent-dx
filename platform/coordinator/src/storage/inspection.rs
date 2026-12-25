@@ -10,6 +10,8 @@ pub(super) struct InspectionCache {
     value: Mutex<Option<InspectionInventory>>,
     // A routing hint only. Normal heartbeats never wait for the inventory.
     hold_nodes: std::sync::RwLock<BTreeSet<String>>,
+    pub(super) maintenance: Mutex<()>,
+    initialized: AtomicBool,
     ready: AtomicBool,
     generation: AtomicU64,
     transport_generation: Arc<AtomicU64>,
@@ -70,7 +72,7 @@ impl InspectionCache {
         self.with_inventory(|inventory| read(inventory)).await
     }
 
-    async fn with_inventory<T>(
+    pub(super) async fn with_inventory<T>(
         &self,
         access: impl FnOnce(&mut InspectionInventory) -> Result<T>,
     ) -> Result<T> {
@@ -128,6 +130,7 @@ impl InspectionCache {
             nodes,
         );
         self.generation.store(generation, Ordering::Release);
+        self.initialized.store(true, Ordering::Release);
         self.ready.store(true, Ordering::Release);
         drop(recovery);
         drop(value);
@@ -169,6 +172,10 @@ impl InspectionCache {
             started: false,
             _object: object,
         }
+    }
+
+    pub(super) fn initialized(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
     }
 
     fn is_ready(&self) -> bool {
@@ -287,6 +294,8 @@ impl Drop for InspectionWrite<'_> {
 
 #[derive(Default)]
 pub(super) struct InspectionInventory {
+    pub(super) deferred: PendingIds<String>,
+    pub(super) historical: Option<u64>,
     pub snapshots: BTreeMap<String, Arc<Snapshot>>,
     gc_snapshots: PendingIds<String>,
     restore_references: PendingIds<(String, adx_core::snapshots::Reference)>,
@@ -322,6 +331,35 @@ impl RestoreChanges {
 }
 
 impl InspectionInventory {
+    fn merge_page(&mut self, snapshots: bool, rows: Vec<(String, String)>) -> Result<()> {
+        for (id, raw) in rows {
+            if snapshots {
+                let snapshot = Session::decode_snapshot(&id, &raw)?;
+                if self.snapshots.get(&id).is_some_and(|old| **old != snapshot) {
+                    return Err(Error::Conflict);
+                }
+                if snapshot.state == adx_core::snapshots::SnapshotState::Deleted {
+                    // No new Deleted rows are created. One bounded background
+                    // pass can drain legacy records after inventory publication.
+                    self.historical = Some(0);
+                } else if !self.snapshots.contains_key(&id) {
+                    self.put_snapshot(snapshot);
+                }
+            } else {
+                let hold: artifacts::ExecutionHold = decode(&raw)?;
+                if id != artifacts::hold_key(&hold.assignment)
+                    || self.holds.get(&id).is_some_and(|old| **old != hold)
+                {
+                    return Err(Error::Conflict);
+                }
+                if !self.holds.contains_key(&id) {
+                    self.put_hold(id, hold);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn node_snapshots(&self, node_id: &str) -> Vec<Arc<Snapshot>> {
         self.by_source
             .get(node_id)
@@ -396,14 +434,12 @@ impl InspectionInventory {
                 .entry(next.source_node_id.clone())
                 .or_default()
                 .insert(next.id.clone());
-        }
-        if next.state != adx_core::snapshots::SnapshotState::Deleted {
             self.snapshot_owners
                 .entry(references::identity(&next.artifact))
                 .or_default()
                 .insert(next.id.clone());
+            self.snapshots.insert(next.id.clone(), Arc::new(next));
         }
-        self.snapshots.insert(next.id.clone(), Arc::new(next));
         old
     }
     pub(super) fn put_hold(
@@ -473,7 +509,23 @@ pub(crate) struct SharedReferences {
     pub(crate) changes: Option<Vec<references::Identity>>,
 }
 
-fn snapshot_page<K: Ord + Clone>(index: &mut PendingIds<K>) -> Vec<K> {
+// Limit work under the publication or inventory lock. Filter and inspect
+// payloads through these shared handles after releasing the lock.
+pub(super) fn object_page<T>(map: &BTreeMap<String, Arc<T>>, after: &str) -> (String, Vec<Arc<T>>) {
+    use std::ops::Bound::{Excluded, Unbounded};
+    let mut last = "";
+    let records = map
+        .range::<str, _>((Excluded(after), Unbounded))
+        .take(128)
+        .map(|(key, value)| {
+            last = key;
+            Arc::clone(value)
+        })
+        .collect();
+    (last.to_owned(), records)
+}
+
+pub(super) fn snapshot_page<K: Ord + Clone>(index: &mut PendingIds<K>) -> Vec<K> {
     index.begin_pass();
     (0..16).map_while(|_| index.visit()).collect()
 }
@@ -491,23 +543,114 @@ impl Session {
         self.inspection.invalidate();
     }
 
+    pub(super) fn holds_key(&self) -> String {
+        format!("{}:input-holds", self.store.key)
+    }
+
+    pub(super) async fn inventory_page(
+        &self,
+        key: &str,
+        cursor: u64,
+        count: usize,
+    ) -> Result<(u64, Vec<(String, String)>)> {
+        let mut cmd = redis::cmd("HSCAN");
+        cmd.arg(key).arg(cursor).arg("COUNT").arg(count);
+        self.store.query(cmd).await
+    }
+
+    pub(super) async fn scan_inventory(
+        &self,
+        mut rebuilt: InspectionInventory,
+        snapshots: bool,
+    ) -> Result<InspectionInventory> {
+        let generation = self.transport_generation();
+        let started = std::time::Instant::now();
+        let key = if snapshots {
+            self.snapshots_key()
+        } else {
+            self.holds_key()
+        };
+        let mut cursor = 0;
+        let mut pages = 0;
+        let mut records = 0;
+        let mut bytes = 0;
+        let mut peak_page = 0;
+        let mut peak_record = 0;
+        let mut count = 256;
+        loop {
+            let (next, rows) = self.inventory_page(&key, cursor, count).await?;
+            if generation != self.transport_generation() {
+                return Err(Error::Unavailable("inventory transport changed".into()));
+            }
+            pages += 1;
+            records += rows.len();
+            let mut size = 0;
+            for (key, raw) in &rows {
+                size += key.len() + raw.len();
+                peak_record = peak_record.max(raw.len());
+            }
+            // COUNT is a hint. Scale it back for a run of large templates
+            // without letting a single outlier throttle the entire rebuild.
+            const TARGET_BYTES: usize = 4 * 1024 * 1024;
+            if size > TARGET_BYTES {
+                count = (count * TARGET_BYTES / size).max(1);
+            } else if size < TARGET_BYTES / 2 {
+                count = (count * 2).min(256);
+            }
+            bytes += size;
+            peak_page = peak_page.max(size);
+            rebuilt = tokio::task::spawn_blocking(move || {
+                rebuilt.merge_page(snapshots, rows)?;
+                Ok::<_, Error>(rebuilt)
+            })
+            .await
+            .map_err(|_| Error::Unavailable("inventory page builder failed".into()))??;
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+        }
+        adx_observability::info!(
+            snapshots,
+            pages,
+            records,
+            bytes,
+            peak_page,
+            peak_record,
+            active_snapshots = rebuilt.snapshots.len(),
+            holds = rebuilt.holds.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "inspection inventory scanned"
+        );
+        Ok(rebuilt)
+    }
+
+    pub(crate) fn inventory_quiescent(&self) -> bool {
+        self.inspection
+            .recovery
+            .lock()
+            .is_ok_and(|guard| guard.pending == 0 && self.inspection.is_ready())
+            && self.store.healthy_transport_generation() == Some(self.transport_generation())
+    }
+
     /// Run at startup or after an ambiguous write, before serving cached catalogs.
     pub async fn refresh_inspection_inventory(&self) -> Result<()> {
+        let _maintenance = self.inspection.maintenance.lock().await;
         let generation = self.transport_generation();
         let revision = self.inspection.invalidate();
         #[cfg(test)]
         self.inspection.pause_recovery(false).await;
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
-        let mut command = redis::cmd("HGETALL");
-        command.arg(self.snapshots_key());
-        let snapshots: BTreeMap<String, String> = self.store.query(command).await?;
-        let mut command = redis::cmd("HGETALL");
-        command.arg(format!("{}:input-holds", self.store.key));
-        let holds: BTreeMap<String, String> = self.store.query(command).await?;
+        let mut rebuilt = InspectionInventory {
+            references: references::References::tracking(self.releases.clone()),
+            ..Default::default()
+        };
+        for snapshots in [true, false] {
+            rebuilt = self.scan_inventory(rebuilt, snapshots).await?;
+        }
         #[cfg(test)]
         self.inspection.pause_recovery(true).await;
-        let releases = self.releases.clone();
         let previous = self.inspection.value.lock().await.as_ref().map(|v| {
             (
                 v.references.view(),
@@ -516,18 +659,6 @@ impl Session {
             )
         });
         let rebuilt = tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut rebuilt = InspectionInventory {
-                references: references::References::tracking(releases),
-                ..Default::default()
-            };
-            for (_, raw) in snapshots {
-                let snapshot: Snapshot = decode(&raw)?;
-                snapshot.validate()?;
-                drop(rebuilt.put_snapshot(snapshot));
-            }
-            for (id, raw) in holds {
-                drop(rebuilt.put_hold(id, decode(&raw)?));
-            }
             if let Some((previous, gc, restores)) = previous {
                 rebuilt.gc_snapshots.resume_pass(&gc);
                 rebuilt.restore_references.resume_pass(&restores);
@@ -537,6 +668,9 @@ impl Session {
         })
         .await
         .map_err(|_| Error::Unavailable("inspection recovery builder failed".into()))??;
+        // A lease can expire while a large scan is in progress, before
+        // another primary has advanced the control epoch.
+        self.verify_snapshot_authority().await?;
         self.inspection.publish(rebuilt, generation, revision).await
     }
 
@@ -586,6 +720,12 @@ impl Session {
 
     pub(crate) async fn inspection_ready(&self) -> bool {
         self.inspection.is_ready()
+    }
+
+    pub(crate) async fn snapshot_handles(&self, after: &str) -> Result<Vec<Arc<Snapshot>>> {
+        self.inspection
+            .read(|v| Ok(object_page(&v.snapshots, after).1))
+            .await
     }
 
     pub(crate) async fn snapshot_gc_page(&self) -> Result<Vec<Arc<Snapshot>>> {

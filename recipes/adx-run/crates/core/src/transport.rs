@@ -68,6 +68,10 @@ impl RequestProgress {
     pub fn start_write(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
+    pub fn confirm_no_write(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
     pub fn may_have_written(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }

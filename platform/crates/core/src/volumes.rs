@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 impl EnvironmentSpec {
     /// Compare with a saved spec after fixing omitted Volume UIDs to its identities.
+    /// Snapshot templates never retain inline access configuration or header values,
+    /// so access is outside the fixed-spec comparison.
     pub fn matches_fixed_spec(&self, fixed: &Self) -> bool {
         let volumes = fixed
             .execution
@@ -19,7 +21,10 @@ impl EnvironmentSpec {
             })
             .collect::<Vec<_>>();
         let mut candidate = self.clone();
-        candidate.fix_volume_references(&volumes).is_ok() && candidate == *fixed
+        let mut fixed = fixed.clone();
+        candidate.access = None;
+        fixed.access = None;
+        candidate.fix_volume_references(&volumes).is_ok() && candidate == fixed
     }
 
     /// Fix every Volume mount to its saved UID. Missing or mismatched identities conflict.

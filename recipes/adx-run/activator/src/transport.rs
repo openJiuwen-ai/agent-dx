@@ -22,8 +22,13 @@ pub struct HttpEnvironment {
     timeout: Duration,
     platform_egress: Option<PlatformEgress>,
 }
+enum Operation {
+    Get,
+    Create(u64),
+    Delete,
+}
+
 impl HttpEnvironment {
-    /// An empty map omits credentials. Configured keys must be scoped to their tenant.
     pub fn new(
         base: &str,
         api_keys: BTreeMap<String, String>,
@@ -100,15 +105,8 @@ impl HttpEnvironment {
             };
             Ok((req, false))
         } else if let Some(service_token) = &self.service_token {
-            let encoded_tenant = adx_core::encode_delegated_tenant_header(tenant)
-                .map_err(|_| EnvironmentError::Invalid("invalid Environment identity".into()))?;
             Ok((
-                request
-                    .header(
-                        "x-adx-agent-authorization",
-                        format!("Bearer {service_token}"),
-                    )
-                    .header("x-adx-tenant", encoded_tenant),
+                self.delegated_request(request, tenant, service_token)?,
                 true,
             ))
         } else if self.api_keys.is_empty() {
@@ -116,6 +114,22 @@ impl HttpEnvironment {
         } else {
             Err(missing())
         }
+    }
+
+    fn delegated_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        tenant: &str,
+        service_token: &str,
+    ) -> Result<reqwest::RequestBuilder, EnvironmentError> {
+        let encoded_tenant = adx_core::encode_delegated_tenant_header(tenant)
+            .map_err(|_| EnvironmentError::Invalid("invalid Environment identity".into()))?;
+        Ok(request
+            .header(
+                "x-adx-agent-authorization",
+                format!("Bearer {service_token}"),
+            )
+            .header("x-adx-tenant", encoded_tenant))
     }
 
     async fn snapshot_metadata(&self, tenant: &str, id: &str) -> Result<Value, EnvironmentError> {
@@ -273,18 +287,22 @@ impl HttpEnvironment {
 
     async fn request(
         &self,
-        method: Method,
+        op: Operation,
         tenant: &str,
         id: &str,
         payload: Option<Value>,
         deadline: Option<u64>,
-        creation_attempt: u64,
     ) -> Result<Option<Value>, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(id)?;
-        let read = method == Method::GET;
-        let create = method == Method::POST;
-        let delete = method == Method::DELETE;
+        let (method, creation_attempt) = match op {
+            Operation::Get => (Method::GET, 0),
+            Operation::Create(attempt) => (Method::POST, attempt),
+            Operation::Delete => (Method::DELETE, 0),
+        };
+        let read = matches!(op, Operation::Get);
+        let create = matches!(op, Operation::Create(_));
+        let delete = matches!(op, Operation::Delete);
         let mut url = self
             .base
             .join(if read {
@@ -315,13 +333,12 @@ impl HttpEnvironment {
         })?;
         let mut request = builder.timeout(remaining);
         if !read {
-            let action = if create { "create" } else { "delete" };
             request = request.header(
                 "x-request-id",
                 if create {
                     environment_request::creation_operation_id(tenant, id, creation_attempt)?
                 } else {
-                    environment_request::operation_id(action, tenant, id)?
+                    environment_request::operation_id("delete", tenant, id)?
                 },
             );
         }
@@ -366,10 +383,10 @@ impl HttpEnvironment {
                 if let Ok(value) = serde_json::from_slice::<Value>(&body) {
                     let request_id =
                         environment_request::creation_operation_id(tenant, id, creation_attempt)?;
-                    if environment_request::terminal_creation(&value, id, &request_id) {
-                        return Err(EnvironmentError::Conflict(
-                            adx_error::CREATE_TERMINAL_MESSAGE.into(),
-                        ));
+                    if let Some(error) =
+                        environment_request::creation_conflict(&value, id, &request_id)
+                    {
+                        return Err(error);
                     }
                 }
             }
@@ -414,7 +431,6 @@ impl HttpEnvironment {
             let encoded = data.as_str().ok_or_else(uncertain)?;
             let decoded = STANDARD.decode(encoded).map_err(|_| uncertain())?;
             let result: Value = serde_json::from_slice(&decoded).map_err(|_| uncertain())?;
-            environment_request::created(tenant, id, &result)?;
             Ok(Some(result))
         } else if data.is_null() {
             // API Server returns success only after deletion confirmation is published.
@@ -702,27 +718,24 @@ impl Environment for HttpEnvironment {
             self.timeout,
             self.platform_egress.as_ref(),
         )?;
-        self.request(
-            Method::POST,
-            &request.tenant,
-            &request.id,
-            Some(payload),
-            request.deadline_unix_ms,
-            request.creation_attempt,
-        )
-        .await?;
-        Ok(observation(
-            &request.tenant,
-            &request.id,
-            EnvironmentPhase::Running,
-        ))
+        let result = self
+            .request(
+                Operation::Create(request.creation_attempt),
+                &request.tenant,
+                &request.id,
+                Some(payload),
+                request.deadline_unix_ms,
+            )
+            .await?
+            .ok_or_else(|| EnvironmentError::OutcomeUnknown("missing create result".into()))?;
+        environment_request::created(&request.tenant, &request.id, &result)
     }
     async fn get(
         &self,
         tenant: &str,
         id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError> {
-        let Some(value) = self.request(Method::GET, tenant, id, None, None, 0).await? else {
+        let Some(value) = self.request(Operation::Get, tenant, id, None, None).await? else {
             return Ok(None);
         };
         let rows = value
@@ -739,12 +752,11 @@ impl Environment for HttpEnvironment {
         id: &str,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
         self.request(
-            Method::DELETE,
+            Operation::Delete,
             tenant,
             id,
             Some(json!({"timeoutSeconds":self.timeout.as_secs().max(1)})),
             None,
-            0,
         )
         .await?;
         Ok(observation(tenant, id, EnvironmentPhase::Deleted))

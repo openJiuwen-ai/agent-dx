@@ -208,6 +208,8 @@ impl Planner {
         pending: &mut Pending,
     ) -> Result<()> {
         match event {
+            // Pool changes are dispatched directly to the capacity planner in receive().
+            MetadataChange::Pool(_) => {}
             MetadataChange::Alias {
                 tenant,
                 template,

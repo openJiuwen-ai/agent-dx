@@ -76,6 +76,10 @@ impl Peers {
             ..Self::default()
         }
     }
+    /// Whether this peer set trusts declared plaintext identities instead of TLS.
+    pub fn is_network(&self) -> bool {
+        self.network
+    }
     #[allow(clippy::result_large_err)]
     fn declared<T>(request: &Request<T>) -> Result<Principal, Status> {
         match request

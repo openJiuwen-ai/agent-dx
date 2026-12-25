@@ -120,6 +120,11 @@ pub struct Config {
     pub private_key: PathBuf,
     #[serde(default)]
     pub server_name: String,
+    /// Optional separate mTLS SNI override for direct APIServer -> adxlet node RPCs
+    /// (e.g., `"auto"` to derive per-node SAN from each node endpoint IP/DNS while
+    /// `server_name` stays `"coordinator"`). Defaults to `server_name` when unset.
+    #[serde(default)]
+    pub node_server_name: Option<String>,
     pub rpc_timeout_seconds: u64,
     pub cache_entries: usize,
     #[serde(default = "unknown_create_retention")]
@@ -140,6 +145,14 @@ pub struct Config {
     pub workspace_affinity: Option<WorkspaceAffinity>,
 }
 impl Config {
+    pub fn effective_node_server_name(&self) -> &str {
+        self.node_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.server_name)
+    }
+
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(oversubscription) = &self.oversubscription {
             oversubscription.validate()?;
@@ -227,8 +240,17 @@ impl Config {
             if affinity.timeout_seconds == 0 {
                 return Err("Workspace affinity requires a positive timeout".into());
             }
+            let mut https = None;
             for endpoint in &affinity.endpoints {
                 let url = url::Url::parse(endpoint)?;
+                let secure = url.scheme() == "https";
+                if affinity.enabled
+                    && https
+                        .replace(secure)
+                        .is_some_and(|previous| previous != secure)
+                {
+                    return Err("Workspace endpoints must use the same scheme".into());
+                }
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host().is_none()
                     || !url.username().is_empty()

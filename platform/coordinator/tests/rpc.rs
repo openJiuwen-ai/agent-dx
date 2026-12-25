@@ -87,6 +87,8 @@ async fn scrape_metrics(address: std::net::SocketAddr) -> String {
 fn spawn_coordinator(config: &std::path::Path, output: &std::path::Path) -> tokio::process::Child {
     let log = std::fs::File::create(output).unwrap();
     tokio::process::Command::new(env!("CARGO_BIN_EXE_adx-coordinator"))
+        .env("RUST_LOG", "info,adx_coordinator=debug")
+        .env("ADX_DATA_PLANE_LOG_STDOUT", "true")
         .arg("--config")
         .arg(config)
         .stdout(log.try_clone().unwrap())
@@ -146,6 +148,7 @@ async fn channel(address: std::net::SocketAddr, name: &str) -> Channel {
 }
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        access: None,
         envd: None,
         run_policy: None,
         compatibility: None,
@@ -2459,11 +2462,13 @@ async fn published_routes_drive_real_gateway_streams_and_reconnect_to_new_coordi
 
 #[tokio::test]
 #[ignore = "requires isolated Redis and generated mTLS certificates"]
-async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
+async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     use adx_core::{
         snapshots::{Reference, Snapshot, SnapshotState},
         CheckpointArtifact,
     };
+    use redis::AsyncCommands;
     let mut redis = common::Redis::new().await;
     let session = redis.store().await.begin(1).await.unwrap();
     let snapshot = Snapshot::new(
@@ -2816,8 +2821,72 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
         session.get_snapshot(&snapshot.id).await.unwrap().state,
         SnapshotState::Ready
     );
+    // Both concurrent deletes succeed. Later retries must leave the TTL unchanged.
+    let id = other_source.id;
+    let delete = || pb::DeleteSnapshotRequest {
+        id: id.clone(),
+        caller: caller(),
+    };
+    let mut retry = client.clone();
+    let (first, second) = tokio::join!(
+        client.delete_snapshot(delete()),
+        retry.delete_snapshot(delete())
+    );
+    for reply in [first, second] {
+        assert_eq!(
+            reply?.into_inner().state,
+            pb::SnapshotState::Deleting as i32
+        );
+    }
+    let retiring = session.get_snapshot(&id).await?;
+    session.finish_snapshot_deletion(&retiring).await?;
+    let mut conn = redis::Client::open(redis.url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let key = format!("adx:{{test}}:control:v1:deleted-snapshot:{id}");
+    assert!(conn.pexpire::<_, bool>(&key, 300_000).await?);
+    let mut foreign = delete();
+    foreign.caller.as_mut().unwrap().tenant_id = "foreign".into();
+    assert_eq!(
+        client.delete_snapshot(foreign).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    let probe = pb::GetSnapshotRequest {
+        id: id.clone(),
+        caller: None,
+        node_session_id: "boot-1".into(),
+    };
+    assert_eq!(
+        node.get_snapshot(probe).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    for protected in [true, false] {
+        if !protected {
+            assert_eq!(conn.del::<_, usize>(&key).await?, 1);
+        }
+        let ack = client.delete_snapshot(delete()).await?.into_inner();
+        assert_eq!(ack.id, id);
+        assert_eq!(ack.state, pb::SnapshotState::Deleted as i32);
+        assert_eq!(ack.template.unwrap().tenant_id, "tenant");
+        use pb::update_snapshot_reference_request::Change;
+        let retire = pb::UpdateSnapshotReferenceRequest {
+            id: id.clone(),
+            caller: caller(),
+            change: Some(Change::RetireAgentRecipe(true)),
+            ..Default::default()
+        };
+        let retired = client.update_snapshot_reference(retire).await?.into_inner();
+        assert_eq!(retired.state, pb::SnapshotState::Deleted as i32);
+        let ttl: i64 = conn.pttl(&key).await?;
+        if protected {
+            assert!((1..=300_000).contains(&ttl));
+        } else {
+            assert_eq!(ttl, -2);
+        }
+    }
     drop(servers);
     redis.crash();
+    Ok(())
 }
 
 #[tokio::test]
@@ -3381,10 +3450,10 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         completed, 1,
         "lost-ack metadata must converge after cursor wrap"
     );
-    assert_eq!(
-        session.get_snapshot(&snapshot.id).await.unwrap().state,
-        SnapshotState::Deleted
-    );
+    assert!(matches!(
+        session.get_snapshot(&snapshot.id).await,
+        Err(adx_core::Error::NotFound)
+    ));
     assert_eq!(coordinator.collect_snapshots().await.unwrap(), 0);
 
     let mut api = pb::coordinator_service_client::CoordinatorServiceClient::new(
@@ -3866,6 +3935,7 @@ impl RuntimeDriver for RecoveryBackend {
     fn recovery_profile(
         &self,
         spec: &EnvironmentSpec,
+        _: Option<&adxlet::execd_history::VerifiedTree>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         Ok(recovery_profile::qualify(&mut spec.clone()))
     }
@@ -4399,6 +4469,8 @@ async fn shared_checkpoint_recovery(
             record: Some(duplicate.try_into().unwrap()),
             node_session_id: "target-boot".into(),
             coordinator_epoch: 0,
+            booked_memory_bytes: None,
+            restore_peak_bytes: None,
         })
         .await
         .unwrap();

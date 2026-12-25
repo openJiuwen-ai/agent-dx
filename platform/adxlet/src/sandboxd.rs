@@ -2,10 +2,11 @@
 //! cannot race its client task. Failed starts are terminal; ambiguous outcomes
 //! retain targeted cleanup retries until their backend can be removed.
 use crate::RuntimeDriver;
+use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
 use adx_core::{EnvironmentSpec, Error, Result, UnsupportedCapability};
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,7 @@ use tonic::{Code, Request};
 use tower::service_fn;
 
 mod overlaybd;
-mod recovery;
+pub(crate) mod recovery;
 mod runsc_mounts;
 use overlaybd::OverlaybdConnector;
 
@@ -25,11 +26,80 @@ pub mod proto {
 }
 use proto::sandbox_service_client::SandboxServiceClient;
 
+/// Default `memory.high` ratio (920‰ = 92%) matching the v3.1 elasticity contract.
+pub const DEFAULT_ELASTIC_HIGH_PER_MILLE: u16 = 920;
+
+/// Compute exact 4 KiB floor-aligned `memory.high` bytes for a 4 KiB-aligned `limit_bytes`.
+pub fn elastic_high_bytes(limit_bytes: u64, high_per_mille: u16) -> u64 {
+    let raw = (u128::from(limit_bytes) * u128::from(high_per_mille) / 1000) as u64;
+    if limit_bytes >= adx_core::MEMORY_PAGE_SIZE_BYTES {
+        adx_core::align_down_page(raw)
+            .max(adx_core::MEMORY_PAGE_SIZE_BYTES)
+            .min(adx_core::align_down_page(limit_bytes))
+    } else {
+        raw.min(limit_bytes)
+    }
+}
+
+/// Deterministic 64-hex SHA-256 payload digest for `UpdateMemoryLimitsRequest`.
+pub fn memory_update_payload_digest(
+    memory_max_bytes: Option<u64>,
+    memory_high_bytes: Option<u64>,
+    freeze: Option<bool>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json::json!({
+        "memory_max_bytes": memory_max_bytes,
+        "memory_high_bytes": memory_high_bytes,
+        "freeze": freeze,
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Node-level elastic memory capabilities reported by `sandboxd.GetCapabilities`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElasticMemoryCapabilities {
+    pub cgroup_v2_enabled: bool,
+    pub prestart_memory_readback: bool,
+    pub update_memory_limits_supported: bool,
+    pub page_size_bytes: u32,
+}
+
+impl ElasticMemoryCapabilities {
+    pub fn supports_elastic_memory(&self) -> bool {
+        self.cgroup_v2_enabled
+            && self.prestart_memory_readback
+            && self.update_memory_limits_supported
+            && self.page_size_bytes == adx_core::MEMORY_PAGE_SIZE_BYTES as u32
+    }
+}
+
+/// Verified cgroup v2 lease metadata returned by `sandboxd.Start` (or recovered via `Stats`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxMemoryLease {
+    pub sandbox_id: String,
+    pub lease_generation: u64,
+    pub cgroup_path: String,
+    pub cgroup_inode: u64,
+    pub effective_memory_max_bytes: u64,
+    pub effective_memory_high_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     /// Exact backend executable paths configured in sandboxd; never inferred from PATH.
     pub checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,
+    /// Per-node history budget for runsc bind. Zero disables archive and restore preparation.
+    pub execd_cache_bytes: u64,
     pub command: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: String,
@@ -40,6 +110,21 @@ pub struct Config {
     pub network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     /// None keeps legacy exceptions; configured CIDRs constrain host-originated control traffic.
     pub platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
+    /// Authoritative node ID injected as `ADX_NODE_ID` so in-container shims bind real NodeID.
+    pub node_id: Option<String>,
+    /// Optional parent cgroup path for multi-node simulation/isolation.
+    pub sandbox_parent_cgroup: Option<PathBuf>,
+}
+
+impl Config {
+    pub(crate) fn add_execd_labels(&self, labels: &mut BTreeMap<String, String>) {
+        if let Some(bootstrap) = self.runtime_profile.as_ref().map(|p| &p.bootstrap) {
+            if let Some(digest) = bootstrap.execd_digest() {
+                labels.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
+                labels.insert(RECOVERY_EXECD_SHA256.into(), digest.into());
+            }
+        }
+    }
 }
 
 impl Default for Config {
@@ -47,6 +132,7 @@ impl Default for Config {
         Self {
             runtime_profile: None,
             checkpoint_runtime_binaries: BTreeMap::new(),
+            execd_cache_bytes: 0,
             command: vec!["/usr/local/bin/adx-execd".into()],
             env: HashMap::from([("EXECD_HTTP_PORT".into(), "50090".into())]),
             cwd: "/".into(),
@@ -55,6 +141,8 @@ impl Default for Config {
             network_baseline: None,
             network_peer_aliases: BTreeMap::new(),
             platform_ingress_sources: None,
+            node_id: None,
+            sandbox_parent_cgroup: None,
         }
     }
 }
@@ -72,12 +160,15 @@ type Cell = Arc<tokio::sync::Mutex<StartState>>;
 
 #[derive(Clone)]
 pub struct Sandboxd {
+    history: Option<Arc<crate::execd_history::History>>,
     client: SandboxServiceClient<Channel>,
     config: Config,
     rootfs_identity: Option<crate::RuntimeRootfsIdentity>,
     recovery_profiles: BTreeMap<String, BTreeMap<String, String>>,
     starts: Arc<Mutex<BTreeMap<String, Cell>>>,
     backend_ids: Arc<Mutex<BTreeMap<String, String>>>,
+    memory_leases: Arc<Mutex<BTreeMap<String, SandboxMemoryLease>>>,
+    elastic_caps: Arc<Mutex<Option<ElasticMemoryCapabilities>>>,
     overlaybd_connector: Option<Arc<OverlaybdConnector>>,
 }
 
@@ -220,9 +311,16 @@ impl Sandboxd {
             .values()
             .flat_map(|profile| profile.clone())
             .collect();
+        if let Some(history) = &self.history {
+            labels.insert(
+                adx_core::checkpoint::RECOVERY_EXECD_HISTORY.into(),
+                history.root.display().to_string(),
+            );
+        }
         if !labels.is_empty() {
             labels.insert(adx_core::checkpoint::RECOVERY_OCI_NODE.into(), "1".into());
         }
+        self.config.add_execd_labels(&mut labels);
         labels
     }
 
@@ -262,26 +360,29 @@ impl Sandboxd {
         }
         if let Some(e) = &config.runtime_profile {
             e.validate()?;
-            let paths = if e.rootfs.r#type == "local" {
-                vec![&e.rootfs.path, &e.bootstrap.root]
-            } else {
-                vec![]
-            };
-            for path in paths {
-                let metadata = std::fs::metadata(path)
-                    .map_err(|error| Error::Invalid(format!("runtime artifact {path}: {error}")))?;
-                if !metadata.is_file() {
-                    return Err(Error::Invalid(
-                        "runtime artifact must be a regular EROFS file".into(),
-                    ));
-                }
-                use std::io::{Read, Seek, SeekFrom};
-                let mut f = std::fs::File::open(path).map_err(unavailable)?;
-                let mut magic = [0; 4];
-                f.seek(SeekFrom::Start(1024)).map_err(unavailable)?;
-                f.read_exact(&mut magic).map_err(unavailable)?;
-                if magic != [0xe2, 0xe1, 0xf5, 0xe0] {
-                    return Err(Error::Invalid("runtime artifact is not EROFS".into()));
+            if e.rootfs.r#type == "local" {
+                let bootstrap = &e.bootstrap;
+                let separate = (bootstrap.r#type == "erofs" && bootstrap.root != e.rootfs.path)
+                    .then_some(&bootstrap.root);
+                for path in std::iter::once(&e.rootfs.path).chain(separate) {
+                    let metadata = std::fs::metadata(path).map_err(|error| {
+                        Error::Invalid(format!("runtime artifact {path}: {error}"))
+                    })?;
+                    if !metadata.is_file() {
+                        return Err(Error::Invalid(
+                            "runtime artifact must be a regular EROFS file".into(),
+                        ));
+                    }
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut f = std::fs::File::open(path).map_err(unavailable)?;
+                    let mut magic = [0; 4];
+                    f.seek(SeekFrom::Start(1024)).map_err(unavailable)?;
+                    f.read_exact(&mut magic).map_err(unavailable)?;
+                    if magic != [0xe2, 0xe1, 0xf5, 0xe0] {
+                        return Err(Error::Invalid(format!(
+                            "runtime artifact {path} is not EROFS"
+                        )));
+                    }
                 }
             }
         }
@@ -293,19 +394,22 @@ impl Sandboxd {
         }
         // Deployment rootfs files must remain immutable for the process lifetime.
         // Hash bytes once off the async executor; a changed image requires a new session.
-        let profile = config.runtime_profile.clone();
-        let binaries = config.checkpoint_runtime_binaries.clone();
-        let (rootfs_identity, recovery_profiles) = tokio::task::spawn_blocking(move || {
-            let identity = rootfs_identity(profile.as_ref())?;
-            let default_root = profile.as_ref().is_some_and(|profile| {
-                profile.bootstrap.r#type == "erofs" && profile.bootstrap.root == profile.rootfs.path
-            });
-            let profiles =
-                recovery::profiles(identity.as_ref().filter(|_| default_root), &binaries)?;
-            Ok::<_, Error>((identity, profiles))
-        })
-        .await
-        .map_err(unavailable)??;
+        let (config, rootfs_identity, recovery_profiles, history) =
+            tokio::task::spawn_blocking(move || {
+                let profile = config.runtime_profile.as_ref();
+                let identity = rootfs_identity(profile)?;
+                let history = if let Some(p) = profile.filter(|p| p.bootstrap.r#type == "bind") {
+                    recovery::verify_execd(&p.bootstrap)?;
+                    recovery::bind_digest(&p.bootstrap, "init", "adx-init")?;
+                    crate::execd_history::History::open(&p.bootstrap, config.execd_cache_bytes)?
+                } else {
+                    None
+                };
+                let profiles = recovery::profiles(identity.as_ref(), &config)?;
+                Ok::<_, Error>((config, identity, profiles, history))
+            })
+            .await
+            .map_err(unavailable)??;
         let channel = Endpoint::from_static("http://localhost")
             .connect_timeout(config.rpc_timeout)
             .connect_with_connector(service_fn(move |_| {
@@ -319,13 +423,252 @@ impl Sandboxd {
         }
         Ok(Self {
             client: SandboxServiceClient::new(channel),
+            history,
             config,
             rootfs_identity,
             recovery_profiles,
             starts: Arc::default(),
             backend_ids: Arc::default(),
+            memory_leases: Arc::default(),
+            elastic_caps: Arc::default(),
             overlaybd_connector,
         })
+    }
+
+    /// Negotiate cgroup v2 & elastic memory capabilities with `sandboxd.GetCapabilities`.
+    /// Older `sandboxd` builds returning `Unimplemented` produce all-false capabilities
+    /// so static sandboxes keep working while elastic sandboxes are rejected before `Start`.
+    pub async fn get_capabilities(&self) -> Result<ElasticMemoryCapabilities> {
+        let caps = match self
+            .client
+            .clone()
+            .get_capabilities(self.request(proto::GetCapabilitiesRequest {}))
+            .await
+        {
+            Ok(resp) => {
+                let inner = resp.into_inner();
+                ElasticMemoryCapabilities {
+                    cgroup_v2_enabled: inner.cgroup_v2_enabled,
+                    prestart_memory_readback: inner.prestart_memory_readback,
+                    update_memory_limits_supported: inner.update_memory_limits_supported,
+                    page_size_bytes: inner.page_size_bytes,
+                }
+            }
+            Err(e) if e.code() == Code::Unimplemented => ElasticMemoryCapabilities::default(),
+            Err(e) => return Err(unavailable(e)),
+        };
+        *self
+            .elastic_caps
+            .lock()
+            .expect("shared state lock poisoned") = Some(caps);
+        Ok(caps)
+    }
+
+    /// Pre-start capability gate: reject elastic memory tasks before calling `Start`
+    /// when `sandboxd` lacks cgroup v2, prestart readback, or `UpdateMemoryLimits`.
+    pub async fn ensure_elastic_memory_supported(&self) -> Result<ElasticMemoryCapabilities> {
+        let cached = *self
+            .elastic_caps
+            .lock()
+            .expect("shared state lock poisoned");
+        let caps = match cached {
+            Some(c) if c.supports_elastic_memory() => c,
+            _ => self.get_capabilities().await?,
+        };
+        if !caps.supports_elastic_memory() {
+            return Err(Error::Invalid(format!(
+                "sandboxd does not support elastic memory controls \
+                 (cgroup_v2={}, prestart_readback={}, update_rpc={}, page_size={})",
+                caps.cgroup_v2_enabled,
+                caps.prestart_memory_readback,
+                caps.update_memory_limits_supported,
+                caps.page_size_bytes,
+            )));
+        }
+        Ok(caps)
+    }
+
+    /// Cached verified memory lease captured from `StartResponse` (or `Stats` requery).
+    pub fn memory_lease(&self, runtime_id: &str) -> Option<SandboxMemoryLease> {
+        self.memory_leases
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(runtime_id)
+            .cloned()
+    }
+
+    /// Read real physical memory usage (`memory.current`) of the node's sandbox parent cgroup
+    /// slice (Bug R2-5). Prefers configured `sandbox_parent_cgroup`, falling back to the parent
+    /// directory of a tracked sandbox's kernel `cgroup_path` if present.
+    pub fn parent_memory_current_bytes(&self) -> Option<u64> {
+        fn read_mem_current(dir: &Path) -> Option<u64> {
+            let text = std::fs::read_to_string(dir.join("memory.current")).ok()?;
+            text.trim().parse::<u64>().ok()
+        }
+        if let Some(parent) = self.config.sandbox_parent_cgroup.as_deref() {
+            if let Some(bytes) = read_mem_current(parent) {
+                return Some(bytes);
+            }
+        }
+        let parent_from_lease = {
+            let leases = self
+                .memory_leases
+                .lock()
+                .expect("shared state lock poisoned");
+            leases.values().find_map(|lease| {
+                let p = Path::new(&lease.cgroup_path);
+                if p.is_absolute() {
+                    p.parent().map(Path::to_path_buf)
+                } else {
+                    None
+                }
+            })
+        };
+        parent_from_lease.as_deref().and_then(read_mem_current)
+    }
+
+    /// Re-query a sandbox's active lease generation and effective memory limits via `Stats(id)`
+    /// (for recovery after a lost `Start` response or controller restart).
+    pub async fn requery_memory_lease_via_stats(
+        &self,
+        runtime_id: &str,
+    ) -> Result<SandboxMemoryLease> {
+        let physical = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        let stats = self
+            .client
+            .clone()
+            .stats(self.request(proto::StatsRequest {
+                id: physical.clone(),
+            }))
+            .await
+            .map_err(unavailable)?
+            .into_inner();
+        if stats.lease_generation == 0 {
+            return Err(unavailable(
+                "sandboxd Stats returned lease_generation=0 for elastic sandbox",
+            ));
+        }
+        let existing_path = self
+            .memory_leases
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(runtime_id)
+            .map(|l| (l.cgroup_path.clone(), l.cgroup_inode))
+            .unwrap_or_default();
+        let lease = SandboxMemoryLease {
+            sandbox_id: physical,
+            lease_generation: stats.lease_generation,
+            cgroup_path: existing_path.0,
+            cgroup_inode: existing_path.1,
+            effective_memory_max_bytes: stats.memory_limit_bytes,
+            effective_memory_high_bytes: stats.memory_high_bytes,
+        };
+        self.memory_leases
+            .lock()
+            .expect("shared state lock poisoned")
+            .insert(runtime_id.to_owned(), lease.clone());
+        Ok(lease)
+    }
+
+    /// Invoke `sandboxd.UpdateMemoryLimits` under strong lease + writer_epoch + expected_seq fencing.
+    pub async fn update_memory_limits(
+        &self,
+        runtime_id: &str,
+        mut req: proto::UpdateMemoryLimitsRequest,
+    ) -> Result<proto::UpdateMemoryLimitsResponse> {
+        if req.id.is_empty() {
+            req.id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        }
+        if req.lease_generation == 0 {
+            if let Some(lease) = self.memory_lease(runtime_id) {
+                req.lease_generation = lease.lease_generation;
+            }
+        }
+        let resp = self
+            .client
+            .clone()
+            .update_memory_limits(self.request(req))
+            .await
+            .map_err(unavailable)?
+            .into_inner();
+        if resp.applied {
+            if let Some(lease) = self
+                .memory_leases
+                .lock()
+                .expect("shared state lock poisoned")
+                .get_mut(runtime_id)
+            {
+                if resp.effective_memory_max_bytes > 0 {
+                    lease.effective_memory_max_bytes = resp.effective_memory_max_bytes;
+                }
+                lease.effective_memory_high_bytes = resp.effective_memory_high_bytes;
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Drop restore transient peak (`exec + peak -> exec`) ONLY after `rebind` and `shim`
+    /// generation cutover acknowledgement (`shim_ack_generation >= target_generation`),
+    /// verifying kernel readback before returning success so Coordinator `Settled` is safe.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drop_restore_peak_after_shim_ack(
+        &self,
+        runtime_id: &str,
+        writer_epoch: u64,
+        expected_seq: u64,
+        op_id: &str,
+        exec_memory_bytes: u64,
+        shim_ack_generation: u64,
+        target_generation: u64,
+    ) -> Result<proto::UpdateMemoryLimitsResponse> {
+        if target_generation == 0 || shim_ack_generation < target_generation {
+            return Err(Error::Conflict);
+        }
+        if exec_memory_bytes == 0 || exec_memory_bytes % adx_core::MEMORY_PAGE_SIZE_BYTES != 0 {
+            return Err(Error::Invalid(
+                "exec_memory_bytes must be positive and 4 KiB page-aligned".into(),
+            ));
+        }
+        let lease = match self.memory_lease(runtime_id) {
+            Some(lease) if lease.lease_generation > 0 => lease,
+            _ => self.requery_memory_lease_via_stats(runtime_id).await?,
+        };
+        let high_bytes = elastic_high_bytes(exec_memory_bytes, DEFAULT_ELASTIC_HIGH_PER_MILLE);
+        let resp = self
+            .update_memory_limits(
+                runtime_id,
+                proto::UpdateMemoryLimitsRequest {
+                    id: lease.sandbox_id,
+                    lease_generation: lease.lease_generation,
+                    writer_epoch,
+                    expected_seq,
+                    op_id: op_id.to_owned(),
+                    payload_digest: memory_update_payload_digest(
+                        Some(exec_memory_bytes),
+                        Some(high_bytes),
+                        None,
+                    ),
+                    memory_max_bytes: Some(exec_memory_bytes),
+                    memory_high_bytes: Some(high_bytes),
+                    freeze: None,
+                },
+            )
+            .await?;
+        if !resp.applied
+            || resp.effective_memory_max_bytes != exec_memory_bytes
+            || resp.effective_memory_high_bytes != high_bytes
+        {
+            return Err(unavailable(format!(
+                "restore peak drop readback mismatch (applied={}, code={}, max={} vs {}, high={} vs {})",
+                resp.applied,
+                resp.code,
+                resp.effective_memory_max_bytes,
+                exec_memory_bytes,
+                resp.effective_memory_high_bytes,
+                high_bytes
+            )));
+        }
+        Ok(resp)
     }
 
     /// Do not publish node admission before sandboxd's own housekeeping and
@@ -355,6 +698,21 @@ impl Sandboxd {
         .await
         .map_err(|_| unavailable("backend readiness timed out"))?
     }
+    pub(crate) async fn selective_egress_classes(&self) -> Result<Vec<String>> {
+        let response = self
+            .client
+            .clone()
+            .list_available_runtimes(self.request(proto::ListAvailableRuntimesRequest {}))
+            .await
+            .map_err(unavailable)?
+            .into_inner();
+        Ok(response
+            .runtimes
+            .into_iter()
+            .filter(|info| info.selective_egress_v1)
+            .map(|info| info.runtime_class)
+            .collect())
+    }
     async fn capabilities(&self, runtime: &str) -> Result<Option<proto::RuntimeInfo>> {
         match self
             .client
@@ -362,14 +720,56 @@ impl Sandboxd {
             .list_available_runtimes(self.request(proto::ListAvailableRuntimesRequest {}))
             .await
         {
-            Ok(r) => Ok(r
-                .into_inner()
-                .runtimes
-                .into_iter()
-                .find(|r| r.runtime_class == runtime)),
-            Err(e) if e.code() == Code::Unimplemented => Ok(None),
+            Ok(r) => {
+                let snapshot = r.into_inner();
+                // Older servers can list classes without capability records.
+                // A missing class is different from an advertised legacy runtime.
+                Ok(snapshot
+                    .runtimes
+                    .into_iter()
+                    .find(|r| r.runtime_class == runtime)
+                    .or_else(|| {
+                        snapshot
+                            .runtime_classes
+                            .iter()
+                            .any(|name| name == runtime)
+                            .then(proto::RuntimeInfo::default)
+                    }))
+            }
+            Err(e) if e.code() == Code::Unimplemented => Ok(Some(proto::RuntimeInfo::default())),
             Err(e) => Err(unavailable(e)),
         }
+    }
+    // This adjustment is private to replay and measurement. Ordinary Start
+    // continues to require the complete deployment bootstrap, including B.
+    fn recovery_config(&self, spec: &EnvironmentSpec) -> Result<Config> {
+        let mut config = self.config.clone();
+        if let (Some(history), Some(bind), Some(deployed)) = (
+            &self.history,
+            spec.execd_bind(),
+            &mut config.runtime_profile,
+        ) {
+            history.validate(bind)?;
+            deployed.bootstrap.root.clone_from(&bind.root);
+        }
+        Ok(config)
+    }
+
+    async fn replace_network(
+        &self,
+        runtime_id: &str,
+        network_policy: Option<proto::NetworkPolicy>,
+    ) -> Result<()> {
+        let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        self.client
+            .clone()
+            .set_network_policy(self.request(proto::SetNetworkPolicyRequest {
+                sandbox_id: id,
+                network_policy,
+            }))
+            .await
+            .map_err(unavailable)?;
+        Ok(())
     }
     async fn execution_request(
         &self,
@@ -377,15 +777,39 @@ impl Sandboxd {
         runtime_id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
+        reuse_binding: bool,
     ) -> Result<Request<proto::StartRequest>> {
-        let mut config = self.config.clone();
+        let mut config = if reuse_binding {
+            self.recovery_config(spec)?
+        } else {
+            self.config.clone()
+        };
         // Runtime capability metadata owns the guest paths. Never inherit caller
         // values that could redirect the privileged checkpoint handoff.
         config
             .env
             .insert("ADX_CHECKPOINT_HANDOFF_FILE".into(), String::new());
         config.env.insert("ADX_ENV_FILE".into(), String::new());
-        if let Some(info) = self.capabilities(&spec.runtime_class).await? {
+        let capabilities = self.capabilities(&spec.runtime_class).await?;
+        if spec.access.is_some()
+            && !capabilities
+                .as_ref()
+                .is_some_and(|info| info.selective_egress_v1)
+        {
+            return Err(Error::Unavailable(
+                "sandboxd selective egress is unavailable".into(),
+            ));
+        }
+        if capabilities.is_none() && spec.execution.mounts.iter().any(|m| m.create_if_missing) {
+            return Err(Error::Unavailable(format!(
+                "sandboxd runtime {} is unavailable for HostPath creation",
+                spec.runtime_class
+            )));
+        }
+        let delegate_creation = capabilities
+            .as_ref()
+            .is_some_and(|info| info.supports_host_path_creation);
+        if let Some(info) = capabilities {
             if info.supports_checkpoint_restore {
                 config.env.insert(
                     "ADX_CHECKPOINT_HANDOFF_FILE".into(),
@@ -397,8 +821,19 @@ impl Sandboxd {
             }
         }
         let mut request = start_request(spec, runtime_id, generation, devices, &config)?;
-        crate::managed_mounts::prepare(spec).await?;
-        runsc_mounts::normalize(&mut request).await?;
+        let delegated = if delegate_creation {
+            align_delegated_host_paths(&mut request.mounts)
+        } else {
+            // Legacy sandboxd only accepts prepared sources. Never retry a failed
+            // delegated operation locally: the worker may have rejected its backing mount.
+            crate::managed_mounts::prepare(spec).await?;
+            for mount in &mut request.mounts {
+                mount.create_if_missing = false;
+                mount.create_options = None;
+            }
+            HashSet::new()
+        };
+        runsc_mounts::normalize(&mut request, delegated).await?;
         Ok(self.request(request))
     }
 
@@ -410,6 +845,19 @@ impl Sandboxd {
         devices: &[adx_core::scheduling::DeviceAllocation],
         source: crate::RestoreSource<'_>,
     ) -> Result<Request<proto::StartRequest>> {
+        self.restore_request_with_memory(spec, runtime_id, generation, devices, source, None)
+            .await
+    }
+
+    async fn restore_request_with_memory(
+        &self,
+        spec: &EnvironmentSpec,
+        runtime_id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        source: crate::RestoreSource<'_>,
+        memory: Option<crate::RestoreMemoryEnvelope>,
+    ) -> Result<Request<proto::StartRequest>> {
         let path = source.path;
         let origin = source.origin;
         self.checkpoint_supported(&spec.runtime_class).await?;
@@ -417,8 +865,31 @@ impl Sandboxd {
             return Err(Error::Invalid("absolute checkpoint path required".into()));
         }
         let mut request = self
-            .execution_request(spec, runtime_id, generation, devices)
+            .execution_request(spec, runtime_id, generation, devices, true)
             .await?;
+        if let Some(envelope) = memory.filter(|_| !spec.metered()) {
+            if spec.is_elastic_memory()
+                || envelope.restore_peak_bytes > 0
+                || envelope.booked_memory_bytes.is_some()
+            {
+                let target = envelope.effective_restore_limit_bytes(spec);
+                let (restore_limit, restore_high) = if spec.execution.demand_admission {
+                    let ceiling = spec.ceiling_memory_bytes();
+                    (ceiling, target.min(ceiling))
+                } else {
+                    (
+                        target,
+                        elastic_high_bytes(target, DEFAULT_ELASTIC_HIGH_PER_MILLE),
+                    )
+                };
+                let inner = request.get_mut();
+                inner.memory_limit_bytes = Some(restore_limit);
+                inner.memory_high_bytes = Some(restore_high);
+                inner
+                    .resources
+                    .insert("Memory".into(), restore_limit as f64 / 1_048_576.0);
+            }
+        }
         if let Some(origin) = origin {
             let context = adx_core::runtime::RuntimeRestore {
                 target: adx_core::runtime::RuntimeIdentity {
@@ -448,6 +919,13 @@ impl Sandboxd {
         request: Request<proto::StartRequest>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<IpAddr> {
+        let expected_memory = request
+            .get_ref()
+            .memory_limit_bytes
+            .map(|max_b| (max_b, request.get_ref().memory_high_bytes.unwrap_or(0)));
+        if expected_memory.is_some() {
+            self.ensure_elastic_memory_supported().await?;
+        }
         let mut state = self.cell(runtime_id).lock_owned().await;
         if let StartState::Started(ip) = *state {
             return Ok(ip);
@@ -461,8 +939,10 @@ impl Sandboxd {
         *state = StartState::Failed;
         let mut client = self.client.clone();
         let backend_ids = self.backend_ids.clone();
+        let memory_leases = self.memory_leases.clone();
         let logical_id = runtime_id.to_string();
         let overlaybd_connector = self.overlaybd_connector.clone();
+        let rpc_timeout = self.config.rpc_timeout;
         // The spawned task starts with an empty task-local context; keep the
         // sandbox.create trace on the identity-mapping log emitted below.
         tokio::spawn(adx_observability::trace::with_current_context(async move {
@@ -537,13 +1017,55 @@ impl Sandboxd {
                 backend_ids
                     .lock()
                     .expect("shared state lock poisoned")
-                    .insert(logical_id, response.id.clone());
+                    .insert(logical_id.clone(), response.id.clone());
             }
             if response.code != 0 {
                 return Err(unavailable(response.message));
             }
             if response.id.is_empty() {
                 return Err(unavailable("Start returned no backend identity"));
+            }
+            if let Some((expected_max, expected_high)) = expected_memory {
+                if response.lease_generation == 0
+                    || response.effective_memory_max_bytes != expected_max
+                    || response.effective_memory_high_bytes != expected_high
+                {
+                    let mut del_req = Request::new(proto::DeleteRequest {
+                        id: response.id.clone(),
+                        timeout: 0,
+                    });
+                    del_req.set_timeout(rpc_timeout);
+                    let _ = client.delete(del_req).await;
+                    backend_ids
+                        .lock()
+                        .expect("shared state lock poisoned")
+                        .remove(&logical_id);
+                    return Err(unavailable(format!(
+                        "sandboxd Start prestart memory readback mismatch \
+                         (lease_gen={}, max={} vs {}, high={} vs {})",
+                        response.lease_generation,
+                        response.effective_memory_max_bytes,
+                        expected_max,
+                        response.effective_memory_high_bytes,
+                        expected_high
+                    )));
+                }
+            }
+            if response.lease_generation > 0 {
+                memory_leases
+                    .lock()
+                    .expect("shared state lock poisoned")
+                    .insert(
+                        logical_id.clone(),
+                        SandboxMemoryLease {
+                            sandbox_id: response.id.clone(),
+                            lease_generation: response.lease_generation,
+                            cgroup_path: response.cgroup_path.clone(),
+                            cgroup_inode: response.cgroup_inode,
+                            effective_memory_max_bytes: response.effective_memory_max_bytes,
+                            effective_memory_high_bytes: response.effective_memory_high_bytes,
+                        },
+                    );
             }
             let ip: IpAddr = response
                 .sandbox_ip
@@ -788,18 +1310,26 @@ pub(crate) fn build_start_request(
             "resource value exceeds sandboxd numeric precision".into(),
         ));
     }
-    if !deployment_environment_accepts(
-        spec.runtime_profile.as_ref(),
-        config.runtime_profile.as_ref(),
-    ) {
+    if !deployment_environment_accepts(spec, config.runtime_profile.as_ref()) {
         return Err(Error::Invalid(
             "environment runtime environment differs from this node deployment".into(),
+        ));
+    }
+    if spec.execd_bind().is_some()
+        && !spec.execution.extra_config.is_empty()
+        && serde_json::from_str::<serde_json::Value>(&spec.execution.extra_config)
+            .map_err(|_| Error::Invalid("invalid sandboxd extra_config".into()))?
+            .get("managedRuntimeProfile")
+            .is_some()
+    {
+        return Err(Error::Invalid(
+            "managedRuntimeProfile requires the configured EROFS bootstrap".into(),
         ));
     }
     validate_protected_ingress(spec)?;
     let environment = spec.runtime_profile.as_ref();
     let options = &spec.execution;
-    let custom_rootfs = options.rootfs.is_some() || !spec.image.is_empty();
+    let custom_rootfs = spec.custom_rootfs();
     let mut envs: HashMap<String, String> = spec.env.clone().into_iter().collect();
     if let Some(e) = environment {
         for (key, value) in &e.env {
@@ -833,7 +1363,6 @@ pub(crate) fn build_start_request(
         envs.remove(key);
     }
     if let Some(service) = &spec.envd {
-        service.validate()?;
         let profile = config.runtime_profile.as_ref().ok_or_else(|| {
             Error::Invalid("envd service requires a trusted runtime profile".into())
         })?;
@@ -870,6 +1399,21 @@ pub(crate) fn build_start_request(
         );
     }
     envs.remove("ADX_RESTORE_ORIGIN");
+    envs.remove("ADX_NODE_ID");
+    if let Some(node_id) = config
+        .node_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            config
+                .env
+                .get("ADX_NODE_ID")
+                .map(String::as_str)
+                .filter(|id| !id.trim().is_empty())
+        })
+    {
+        envs.insert("ADX_NODE_ID".into(), node_id.to_owned());
+    }
     envs.insert("ADX_ENVIRONMENT_ID".into(), spec.id.clone());
     envs.insert("ADX_RUNTIME_ID".into(), runtime_id.into());
     envs.insert(
@@ -907,7 +1451,7 @@ pub(crate) fn build_start_request(
         .iter()
         .map(environment_mount)
         .collect::<Result<Vec<_>>>()?;
-    if custom_rootfs {
+    if custom_rootfs || environment.is_some_and(|p| p.bootstrap.r#type != "image") {
         mounts.extend(environment.map_or_else(Vec::new, |e| {
             vec![proto::Mount {
                 r#type: if e.bootstrap.r#type == "image" {
@@ -916,18 +1460,40 @@ pub(crate) fn build_start_request(
                     e.bootstrap.r#type.clone()
                 },
                 target: e.bootstrap.target.clone(),
-                options: if e.bootstrap.r#type == "image" {
-                    vec!["ro".into(), "rbind".into()]
-                } else {
-                    vec!["ro".into()]
+                options: match e.bootstrap.r#type.as_str() {
+                    "image" => vec!["ro".into(), "rbind".into()],
+                    "bind" => vec!["ro".into(), "bind".into()],
+                    _ => vec!["ro".into()],
                 },
                 source: Some(if e.bootstrap.r#type == "image" {
                     proto::mount::Source::ImageUrl(e.bootstrap.image.clone())
                 } else {
                     proto::mount::Source::HostPath(e.bootstrap.root.clone())
                 }),
+                ..Default::default()
             }]
         }));
+    }
+    if let Some(bind) = spec.execd_bind().filter(|_| spec.runtime_class == "runsc") {
+        let runtime = bind
+            .runtime_dir()
+            .ok_or_else(|| Error::Invalid("missing init root".into()))?;
+        let mut mount = |name: &str, target: &str| {
+            mounts.push(proto::Mount {
+                r#type: "bind".into(),
+                target: target.into(),
+                source: Some(proto::mount::Source::HostPath(
+                    runtime.join(name).display().to_string(),
+                )),
+                options: vec!["ro".into(), "bind".into()],
+                ..Default::default()
+            });
+        };
+        mount("init", "/__adx_init");
+        if spec.envd_bind().is_some() {
+            mount("envd", "/__envd");
+            envs.insert("ADX_ENVD_PATH".into(), "/__envd/envd".into());
+        }
     }
     // Kata's default OCI spec mounts /dev as tmpfs but omits devpts. Execd
     // allocates terminals inside the guest, without CAP_SYS_ADMIN to mount it.
@@ -948,6 +1514,7 @@ pub(crate) fn build_start_request(
             .map(str::to_owned)
             .collect(),
             source: Some(proto::mount::Source::HostPath("devpts".into())),
+            ..Default::default()
         });
     }
     let image_process_config = environment.map_or(
@@ -977,7 +1544,36 @@ pub(crate) fn build_start_request(
         );
     }
     let cpu_limit = options.limits.cpu_millis.max(spec.resources.cpu_millis);
-    let memory_limit = options.limits.memory_bytes.max(spec.resources.memory_bytes);
+    let (memory_limit, elastic_memory_limit_bytes, elastic_memory_high_bytes) =
+        if spec.is_elastic_memory() {
+            let ceiling = spec.ceiling_memory_bytes();
+            let raw_birth = spec.birth_memory_bytes();
+            let birth = if ceiling >= adx_core::MEMORY_PAGE_SIZE_BYTES {
+                adx_core::align_up_page(raw_birth).min(adx_core::align_down_page(ceiling))
+            } else {
+                raw_birth.min(ceiling)
+            };
+            if birth == 0
+                || (ceiling >= adx_core::MEMORY_PAGE_SIZE_BYTES
+                    && birth % adx_core::MEMORY_PAGE_SIZE_BYTES != 0)
+            {
+                return Err(Error::Invalid(
+                    "elastic birth memory limit must be 4 KiB page-aligned".into(),
+                ));
+            }
+            if options.demand_admission {
+                (ceiling, Some(ceiling), Some(birth))
+            } else {
+                let high = elastic_high_bytes(birth, DEFAULT_ELASTIC_HIGH_PER_MILLE);
+                (birth, Some(birth), Some(high))
+            }
+        } else {
+            (
+                options.limits.memory_bytes.max(spec.resources.memory_bytes),
+                None,
+                None,
+            )
+        };
     let disk_limit = options.limits.disk_bytes.max(spec.resources.disk_bytes);
     let (stdout, stderr) = config
         .runtime_logs
@@ -1056,17 +1652,14 @@ pub(crate) fn build_start_request(
         ]),
         writable_layer_limit_bytes: disk_limit,
         extra_config: options.extra_config.clone(),
-        network_policy: optional_network_policy(
-            options.network.as_ref(),
-            &options.ports,
-            options.tunnel_http_port,
-            config,
-        )?,
+        network_policy: effective_network(spec, config)?,
         inject_entrypoint: if options.inherit_entrypoint {
             image_process_config.into()
         } else {
             String::new()
         },
+        memory_limit_bytes: elastic_memory_limit_bytes,
+        memory_high_bytes: elastic_memory_high_bytes,
         ..Default::default()
     })
 }
@@ -1089,21 +1682,31 @@ pub(crate) fn validate_protected_ingress(spec: &EnvironmentSpec) -> Result<()> {
 }
 
 fn deployment_environment_accepts(
-    requested: Option<&adx_core::runtime_profile::RuntimeProfile>,
+    spec: &EnvironmentSpec,
     configured: Option<&adx_core::runtime_profile::RuntimeProfile>,
 ) -> bool {
-    match (requested, configured) {
+    match (spec.runtime_profile.as_ref(), configured) {
         (None, None) => true,
         (Some(requested), Some(configured)) => {
             // Environment rootfs settings are an overlay on the trusted node
             // deployment. The caller may select the runtime and read-only
             // behavior, but cannot redirect the deployment-owned source,
             // bootstrap executable, or environment.
-            requested.bootstrap == configured.bootstrap
-                && requested.env == configured.env
-                && requested.rootfs.r#type == configured.rootfs.r#type
+            let same_root = requested.rootfs.r#type == configured.rootfs.r#type
                 && requested.rootfs.path == configured.rootfs.path
-                && requested.rootfs.image == configured.rootfs.image
+                && requested.rootfs.image == configured.rootfs.image;
+            let same_bootstrap = if configured.bootstrap.r#type == "bind"
+                && configured.rootfs.runtime_class != spec.runtime_class
+            {
+                let mut selected = configured.clone();
+                selected.select_runtime(&spec.runtime_class);
+                requested.bootstrap == selected.bootstrap
+            } else {
+                requested.bootstrap == configured.bootstrap
+            };
+            requested.env == configured.env
+                && same_bootstrap
+                && (same_root || (spec.custom_rootfs() && spec.execd_bind().is_some()))
         }
         _ => false,
     }
@@ -1143,6 +1746,35 @@ fn environment_rootfs(value: &adx_core::execution::Rootfs) -> Result<proto::Root
     })
 }
 
+// A creator names a validated directory. Only for that directory may a
+// consumer drop trailing slashes. Keep file binds and interior components
+// untouched, and use the same spelling for runsc inspection and the RPC.
+fn align_delegated_host_paths(mounts: &mut [proto::Mount]) -> HashSet<String> {
+    let delegated: HashSet<_> = mounts
+        .iter()
+        .filter(|mount| mount.create_if_missing && mount.r#type == "bind")
+        .filter_map(|mount| match &mount.source {
+            Some(proto::mount::Source::HostPath(path)) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    if delegated.is_empty() {
+        return delegated;
+    }
+    for mount in mounts
+        .iter_mut()
+        .filter(|m| !m.create_if_missing && m.r#type == "bind")
+    {
+        if let Some(proto::mount::Source::HostPath(path)) = &mut mount.source {
+            let directory = path.trim_end_matches('/');
+            if directory.len() != path.len() && delegated.contains(directory) {
+                path.truncate(directory.len());
+            }
+        }
+    }
+    delegated
+}
+
 fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount> {
     use adx_core::execution::StorageSource;
     let inline = value.source.inline()?;
@@ -1165,7 +1797,159 @@ fn environment_mount(value: &adx_core::execution::Mount) -> Result<proto::Mount>
         target: value.target.clone(),
         options,
         source: Some(source),
+        create_if_missing: value.create_if_missing,
+        create_options: match &value.create_options {
+            Some(options) => Some(proto::HostPathCreateOptions {
+                uid: options.uid,
+                gid: options.gid,
+                mode: options.mode_bits()?,
+            }),
+            None => None,
+        },
     })
+}
+
+/// Translate the ACL first, including any node-local aliases. Access names
+/// remain domains: sandboxd learns their addresses from the sandbox's DNS.
+fn effective_network(
+    spec: &EnvironmentSpec,
+    config: &Config,
+) -> Result<Option<proto::NetworkPolicy>> {
+    use adx_core::execution::{NetworkAction, TrafficMode, TrafficPolicy};
+    use proto::{NetworkDirection, NetworkPolicyAction, NetworkProtocol, TrafficDelivery};
+    let options = &spec.execution;
+    let Some(access) = &spec.access else {
+        return optional_network_policy(
+            options.network.as_ref(),
+            &options.ports,
+            options.tunnel_http_port,
+            config,
+        );
+    };
+    if access.rules().is_empty() {
+        return Err(Error::Invalid(
+            "selective egress requires nonempty access rules".into(),
+        ));
+    }
+    access.validate()?;
+    let mut value = options.network.clone().unwrap_or_default();
+    if config.network_baseline.is_none() {
+        value.traffic.get_or_insert_with(|| TrafficPolicy {
+            ingress_default_action: NetworkAction::Allow,
+            egress_default_action: NetworkAction::Allow,
+            mode: TrafficMode::Stateful,
+            rules: vec![],
+        });
+    }
+    let mut policy =
+        environment_network_policy(&value, &options.ports, options.tunnel_http_port, config)?;
+    let traffic = policy
+        .traffic
+        .as_mut()
+        .filter(|t| t.mode == proto::TrafficPolicyMode::Stateful as i32)
+        .ok_or_else(|| {
+            Error::Invalid("selective egress requires stateful traffic policy".into())
+        })?;
+    let proxy = Some(TrafficDelivery::Proxy as i32);
+    let control = runtime_control_peer(config)?;
+    if let Some(peer) = &control {
+        // Keep Execd's platform-owned control stream DIRECT. Stateful
+        // tracking covers replies; only application targets use PROXY.
+        if let Some(rule) = traffic
+            .rules
+            .iter_mut()
+            .find(|r| r.priority == u32::MAX && r.peer.as_ref() == Some(peer))
+        {
+            rule.direction = NetworkDirection::Egress as i32;
+        }
+    }
+    let open = traffic.egress_default_action == NetworkPolicyAction::Allow as i32;
+    for rule in access.rules() {
+        let target = &rule.r#match;
+        let port = u32::from(target.port);
+        if port == 53 {
+            return Err(Error::Invalid("access conflicts with managed DNS".into()));
+        }
+        let mut marked = false;
+        let mut overlaps = false;
+        for existing in &mut traffic.rules {
+            if existing.priority == u32::MAX
+                || existing.direction == NetworkDirection::Ingress as i32
+                || existing.action != NetworkPolicyAction::Allow as i32
+                || !matches!(
+                    existing.protocol(),
+                    NetworkProtocol::Tcp | NetworkProtocol::Any
+                )
+            {
+                continue;
+            }
+            let Some(peer) = existing.peer.as_ref() else {
+                continue;
+            };
+            if peer
+                .port_range
+                .as_ref()
+                .is_some_and(|range| port < range.first || port > range.last)
+                || (!peer.domain.is_empty()
+                    && !crate::network_baseline::domain_subset(&target.host, &peer.domain))
+            {
+                continue;
+            }
+            if peer
+                .domain
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&target.host)
+                && peer
+                    .port_range
+                    .as_ref()
+                    .is_some_and(|range| range.first == port && range.last == port)
+                && existing.direction == NetworkDirection::Egress as i32
+                && existing.protocol == NetworkProtocol::Tcp as i32
+                && existing.sandbox_port_range.is_none()
+            {
+                existing.delivery = proxy;
+                marked = true;
+            } else {
+                overlaps = true;
+            }
+        }
+        if marked {
+            continue;
+        }
+        // With default DENY we can only decorate an existing exact permit.
+        // Never proxy a whole subnet or wildcard, or invent a new allowance.
+        if !open {
+            if overlaps {
+                return Err(Error::Invalid(
+                    "default DENY requires an exact egress TCP domain permit for the access endpoint".into(),
+                ));
+            }
+            continue;
+        }
+        // A priority-1 selector cannot override a DENY (ties deny).
+        traffic.rules.push(proto::TrafficRule {
+            action: NetworkPolicyAction::Allow as i32,
+            direction: NetworkDirection::Egress as i32,
+            protocol: NetworkProtocol::Tcp as i32,
+            peer: Some(proto::NetworkEndpoint {
+                domain: target.host.to_ascii_lowercase(),
+                port_range: Some(proto::PortRange {
+                    first: port,
+                    last: port,
+                }),
+                ..Default::default()
+            }),
+            priority: 1,
+            delivery: proxy,
+            ..Default::default()
+        });
+    }
+    if traffic.rules.len() > 256 {
+        return Err(Error::Invalid(
+            "selective egress exceeds the sandboxd traffic rule limit".into(),
+        ));
+    }
+    Ok(Some(policy))
 }
 
 fn optional_network_policy(
@@ -1297,6 +2081,7 @@ pub(crate) fn environment_network_policy(
                     }
                 }),
                 priority: rule.priority,
+                delivery: None,
             })
             .collect();
         // Control traffic and declared public ports remain reachable under a
@@ -1435,28 +2220,73 @@ fn runtime_control_peer(config: &Config) -> Result<Option<proto::NetworkEndpoint
 
 #[async_trait]
 impl RuntimeDriver for Sandboxd {
-    fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        self.history.as_ref()
+    }
+    fn recovery_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        tree: Option<&crate::execd_history::VerifiedTree>,
+    ) -> Result<BTreeMap<String, String>> {
         let image = adx_core::checkpoint::immutable_oci_rootfs(spec);
-        if ((!spec.image.is_empty() || spec.execution.rootfs.is_some()) && image.is_none())
-            || spec
-                .runtime_profile
-                .as_ref()
-                .is_some_and(|profile| Some(profile) != self.config.runtime_profile.as_ref())
-        {
-            return Ok(BTreeMap::new());
-        }
-        let Some(published) = self.recovery_profiles.get(&spec.runtime_class) else {
-            return Ok(BTreeMap::new());
-        };
-        let rootfs = rootfs_identity(self.config.runtime_profile.as_ref())?;
-        let observed =
-            recovery::profiles(rootfs.as_ref(), &self.config.checkpoint_runtime_binaries)?;
-        if observed.get(&spec.runtime_class) != Some(published) {
-            return Err(Error::Unavailable(
-                "recovery backend or rootfs changed; a new node session is required".into(),
+        if !deployment_environment_accepts(
+            spec,
+            self.recovery_config(spec)?.runtime_profile.as_ref(),
+        ) {
+            return Err(Error::Invalid(
+                "checkpoint runtime deployment differs from this node".into(),
             ));
         }
-        let mut profile = published.clone();
+        if let Some(profile) = spec.envd_bind() {
+            recovery::verify_envd(profile)?;
+        }
+        let bind = spec.execd_bind();
+        let published = self.recovery_profiles.get(&spec.runtime_class);
+        if bind.is_none() && (published.is_none() || (spec.custom_rootfs() && image.is_none())) {
+            return Ok(BTreeMap::new());
+        }
+
+        // A custom bind uses the execution image instead of the node's default EROFS.
+        let mut profile = BTreeMap::new();
+        if bind.is_none() || !spec.custom_rootfs() {
+            // Local-only bind profiles use the immutable session root. Portable
+            // recovery remeasures the image against the published fingerprint.
+            if published.is_some()
+                && rootfs_identity(self.config.runtime_profile.as_ref())? != self.rootfs_identity
+            {
+                return Err(Error::Unavailable(
+                    "rootfs changed during node session".into(),
+                ));
+            }
+            let root = self
+                .rootfs_identity
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("missing default root".into()))?;
+            profile.insert("ADX_RECOVERY_ROOTFS_PATH".into(), root.path.clone());
+            profile.insert("ADX_RECOVERY_ROOTFS_SHA256".into(), root.sha256.clone());
+        }
+        if let Some(path) = self
+            .config
+            .checkpoint_runtime_binaries
+            .get(&spec.runtime_class)
+        {
+            let key = format!("ADX_RECOVERY_RUNTIME_{}", spec.runtime_class);
+            let digest = recovery::binary_digest(path, std::env::consts::ARCH)?;
+            if published.and_then(|p| p.get(&key)) != Some(&digest) {
+                return Err(Error::Unavailable(
+                    "recovery backend changed during node session".into(),
+                ));
+            }
+            profile.insert(key, digest);
+        }
+        if let Some(bootstrap) = bind {
+            let digest = match tree {
+                Some(proof) => proof.recheck(bootstrap)?,
+                None => recovery::verify_execd(bootstrap)?,
+            };
+            profile.insert(RECOVERY_EXECD_BIND.into(), bootstrap.root.clone());
+            profile.insert(RECOVERY_EXECD_SHA256.into(), digest);
+        }
         if let Some(image) = image {
             profile.insert(
                 adx_core::checkpoint::RECOVERY_OCI_ROOTFS.into(),
@@ -1556,6 +2386,53 @@ impl RuntimeDriver for Sandboxd {
         );
         result
     }
+    async fn restore_from_with_memory(
+        &self,
+        spec: &EnvironmentSpec,
+        runtime_id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        path: &Path,
+        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        memory: crate::RestoreMemoryEnvelope,
+    ) -> Result<IpAddr> {
+        let request = self
+            .restore_request_with_memory(
+                spec,
+                runtime_id,
+                generation,
+                devices,
+                crate::RestoreSource { path, origin },
+                Some(memory),
+            )
+            .await?;
+        self.execute_start(runtime_id, request, None).await
+    }
+    fn memory_lease(&self, runtime_id: &str) -> Option<SandboxMemoryLease> {
+        Sandboxd::memory_lease(self, runtime_id)
+    }
+    async fn drop_restore_peak_after_shim_ack(
+        &self,
+        runtime_id: &str,
+        writer_epoch: u64,
+        expected_seq: u64,
+        op_id: &str,
+        exec_memory_bytes: u64,
+        shim_ack_generation: u64,
+        target_generation: u64,
+    ) -> Result<proto::UpdateMemoryLimitsResponse> {
+        Sandboxd::drop_restore_peak_after_shim_ack(
+            self,
+            runtime_id,
+            writer_epoch,
+            expected_seq,
+            op_id,
+            exec_memory_bytes,
+            shim_ack_generation,
+            target_generation,
+        )
+        .await
+    }
     async fn restore_from_with_deadline(
         &self,
         spec: &EnvironmentSpec,
@@ -1616,6 +2493,20 @@ impl RuntimeDriver for Sandboxd {
     async fn observe(&self, runtime_id: &str) -> Result<crate::RuntimeStatus> {
         Sandboxd::observe(self, runtime_id).await
     }
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        if spec.access.is_some()
+            && !self
+                .capabilities(&spec.runtime_class)
+                .await?
+                .is_some_and(|info| info.selective_egress_v1)
+        {
+            return Err(Error::Unavailable(
+                "sandboxd selective egress is unavailable".into(),
+            ));
+        }
+        self.replace_network(id, effective_network(spec, &self.config)?)
+            .await
+    }
     async fn set_network_policy(
         &self,
         runtime_id: &str,
@@ -1623,21 +2514,11 @@ impl RuntimeDriver for Sandboxd {
         ports: &[u16],
         tunnel_http_port: Option<u16>,
     ) -> Result<()> {
-        let id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
-        self.client
-            .clone()
-            .set_network_policy(self.request(proto::SetNetworkPolicyRequest {
-                sandbox_id: id,
-                network_policy: optional_network_policy(
-                    policy,
-                    ports,
-                    tunnel_http_port,
-                    &self.config,
-                )?,
-            }))
-            .await
-            .map_err(unavailable)?;
-        Ok(())
+        self.replace_network(
+            runtime_id,
+            optional_network_policy(policy, ports, tunnel_http_port, &self.config)?,
+        )
+        .await
     }
     async fn start(
         &self,
@@ -1647,9 +2528,26 @@ impl RuntimeDriver for Sandboxd {
         devices: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<IpAddr> {
         let request = self
-            .execution_request(spec, runtime_id, ownership_generation, devices)
+            .execution_request(spec, runtime_id, ownership_generation, devices, false)
             .await?;
         self.execute_start(runtime_id, request, None).await
+    }
+
+    async fn restart_with_execd(
+        &self,
+        spec: &EnvironmentSpec,
+        record: &adx_core::EnvironmentRecord,
+        tree: &crate::execd_history::VerifiedTree,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        tree.recheck_restart(spec.execd_bind().ok_or(Error::Conflict)?)
+            .await?;
+        let id = &record.runtime.id;
+        let owner = &record.assignment;
+        let request = self
+            .execution_request(spec, id, owner.generation, &owner.devices, true)
+            .await?;
+        self.execute_start(id, request, Some(deadline)).await
     }
 
     async fn start_with_deadline(
@@ -1661,7 +2559,7 @@ impl RuntimeDriver for Sandboxd {
         deadline: tokio::time::Instant,
     ) -> Result<IpAddr> {
         let request = self
-            .execution_request(spec, runtime_id, generation, devices)
+            .execution_request(spec, runtime_id, generation, devices, false)
             .await?;
         self.execute_start(runtime_id, request, Some(deadline))
             .await
@@ -1712,6 +2610,10 @@ impl RuntimeDriver for Sandboxd {
             return Err(unavailable("runtime remains after Delete"));
         }
         self.backend_ids
+            .lock()
+            .expect("shared state lock poisoned")
+            .remove(runtime_id);
+        self.memory_leases
             .lock()
             .expect("shared state lock poisoned")
             .remove(runtime_id);
@@ -1826,6 +2728,187 @@ mod tests {
     use prost::Message;
 
     #[test]
+    fn only_consumers_of_the_delegated_directory_drop_trailing_slashes() {
+        let bind = |path: &str| proto::Mount {
+            r#type: "bind".into(),
+            source: Some(proto::mount::Source::HostPath(path.into())),
+            ..Default::default()
+        };
+        let mut mounts = [
+            bind("/data/leaf/"),
+            bind("/data/leaf"),
+            bind("/data//leaf/"),
+            bind("/data/other/../leaf/"),
+            bind("/data/leaf/child/"),
+            bind("/data/file/"),
+            bind("/data/leaf/"),
+        ];
+        mounts[1].create_if_missing = true;
+        mounts[6].r#type = "tmpfs".into();
+        let mut expected = mounts.clone();
+        expected[0] = bind("/data/leaf");
+        align_delegated_host_paths(&mut mounts);
+        assert_eq!(mounts, expected);
+    }
+
+    fn selective_spec() -> EnvironmentSpec {
+        let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"selective", "tenant_id":"tenant", "runtime_class":"runsc",
+            "image":"image", "priority":0,
+            "resources":{"cpu_millis":1000,"memory_bytes":1024,"disk_bytes":0},
+        }))
+        .unwrap();
+        spec.access = Some(
+            serde_json::from_value(serde_json::json!({"inlinePolicy":{"rules":[
+                {"match":{"host":"model.test","method":"GET"}},
+                {"match":{"host":"MODEL.test","method":"POST"}}
+            ]}}))
+            .unwrap(),
+        );
+        spec
+    }
+
+    #[test]
+    fn selective_delivery_reuses_only_exact_domain_permissions() {
+        use adx_core::execution::*;
+        let mut spec = selective_spec();
+        let config = Config::default();
+        let permit = NetworkRule {
+            action: NetworkAction::Allow,
+            direction: NetworkDirection::Egress,
+            protocol: NetworkProtocol::Tcp,
+            peer: NetworkPeer {
+                domain: "Model.Test.".into(),
+                port_range: Some(PortRange {
+                    first: 80,
+                    last: 80,
+                }),
+                ..Default::default()
+            },
+            environment_port: 0,
+            environment_port_range: None,
+            priority: 42,
+        };
+        let mut other = permit.clone();
+        other.peer.domain = "docs.test".into();
+        let mut deny = permit.clone();
+        deny.action = NetworkAction::Deny;
+        deny.priority = 43;
+        let mut policy = NetworkPolicy {
+            traffic: Some(TrafficPolicy {
+                ingress_default_action: NetworkAction::Deny,
+                egress_default_action: NetworkAction::Deny,
+                mode: TrafficMode::Stateful,
+                rules: vec![permit, other, deny],
+            }),
+            dns: Some(DnsPolicy {
+                default_action: NetworkAction::Deny,
+                rules: vec![],
+            }),
+        };
+        spec.execution.network = Some(policy.clone());
+        let mut expected = environment_network_policy(&policy, &[], None, &config).unwrap();
+        expected.traffic.as_mut().unwrap().rules[0].delivery =
+            Some(proto::TrafficDelivery::Proxy as i32);
+        assert_eq!(effective_network(&spec, &config).unwrap(), Some(expected));
+        assert_eq!(spec.execution.network.as_ref(), Some(&policy));
+
+        // Only an unrelated host is allowed: Access must not add a permit.
+        policy.traffic.as_mut().unwrap().rules.remove(0);
+        spec.execution.network = Some(policy.clone());
+        assert_eq!(
+            effective_network(&spec, &config).unwrap(),
+            Some(environment_network_policy(&policy, &[], None, &config).unwrap())
+        );
+        policy.traffic.as_mut().unwrap().rules[0].peer.domain = "*.test".into();
+        spec.execution.network = Some(policy);
+        assert!(effective_network(&spec, &config).is_err());
+    }
+
+    #[test]
+    fn selective_delivery_preserves_network_defaults_and_control_direction() {
+        use adx_core::execution::{NetworkAction, NetworkPolicy, TrafficMode, TrafficPolicy};
+        let mut spec = selective_spec();
+        let mut config = Config::default();
+        let mut ordinary = spec.clone();
+        ordinary.access = None;
+        assert!(effective_network(&ordinary, &config).unwrap().is_none());
+        config.env.insert(
+            "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+            "http://10.88.0.1:19003".into(),
+        );
+        config
+            .env
+            .insert("ADX_RUNTIME_CONTROL_SECRET".into(), "test".into());
+        let original = effective_network(&spec, &config).unwrap().unwrap();
+        let traffic = original.traffic.as_ref().unwrap();
+        assert_eq!(
+            traffic.egress_default_action,
+            proto::NetworkPolicyAction::Allow as i32
+        );
+        let selected: Vec<_> = traffic
+            .rules
+            .iter()
+            .filter(|r| r.delivery == Some(proto::TrafficDelivery::Proxy as i32))
+            .collect();
+        assert_eq!(selected.len(), 1, "only the distinct HTTP endpoint");
+        assert!(selected
+            .iter()
+            .all(|r| r.direction == proto::NetworkDirection::Egress as i32));
+        assert!(selected
+            .iter()
+            .any(|r| r.priority == 1 && r.peer.as_ref().unwrap().domain == "model.test"));
+        // Node-local ACL aliases are not a source of Access destinations.
+        config
+            .network_peer_aliases
+            .insert("model.test".into(), "192.0.2.9/32".parse().unwrap());
+        assert_eq!(
+            effective_network(&spec, &config).unwrap().unwrap(),
+            original
+        );
+        let control = traffic
+            .rules
+            .iter()
+            .find(|r| r.priority == u32::MAX && r.peer.as_ref().unwrap().cidr == "10.88.0.1/32")
+            .unwrap();
+        assert_eq!(control.direction, proto::NetworkDirection::Egress as i32);
+        assert_eq!(control.delivery, None);
+        assert!(spec.execution.network.is_none());
+        config.network_baseline = Some(crate::network_baseline::NetworkBaseline {
+            policy: NetworkPolicy {
+                traffic: Some(TrafficPolicy {
+                    ingress_default_action: NetworkAction::Deny,
+                    egress_default_action: NetworkAction::Deny,
+                    rules: vec![],
+                    mode: TrafficMode::Stateful,
+                }),
+                dns: None,
+            },
+            peer_aliases: Default::default(),
+        });
+        let restricted = effective_network(&spec, &config)
+            .unwrap()
+            .unwrap()
+            .traffic
+            .unwrap();
+        assert_eq!(
+            restricted.egress_default_action,
+            proto::NetworkPolicyAction::Deny as i32
+        );
+        assert!(restricted.rules.iter().all(|r| r.priority == u32::MAX));
+        assert!(restricted.rules.iter().all(|r| r.delivery.is_none()));
+        spec.runtime_class = "runc".into();
+        assert_eq!(
+            effective_network(&spec, &config)
+                .unwrap()
+                .unwrap()
+                .traffic
+                .unwrap(),
+            restricted
+        );
+    }
+
+    #[test]
     fn field_four_is_the_environment_ip() {
         let decoded = proto::StartResponse::decode(&b"\x22\x0810.0.0.2"[..]).unwrap();
         assert_eq!(decoded.sandbox_ip, "10.0.0.2");
@@ -1859,6 +2942,7 @@ mod tests {
             image: String::new(),
             runtime_class: "runsc".into(),
             runtime_profile: Some(profile.clone()),
+            access: None,
             run_policy: None,
             envd: None,
             compatibility: None,
@@ -1918,6 +3002,7 @@ mod tests {
             envd: None,
             compatibility: None,
             runtime_profile: Some(profile.clone()),
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: [
@@ -2033,6 +3118,7 @@ mod tests {
             envd: None,
             compatibility: None,
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: [
@@ -2276,6 +3362,7 @@ mod tests {
                 disk_bytes: 1024,
             },
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),
@@ -2356,6 +3443,7 @@ mod tests {
                 disk_bytes: 1024,
             },
             runtime_profile: None,
+            access: None,
             snapshot_id: None,
             lifecycle: Default::default(),
             env: Default::default(),

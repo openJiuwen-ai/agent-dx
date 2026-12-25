@@ -51,12 +51,12 @@ impl PeerChannels {
     }
 
     #[cfg(feature = "ownerfs")]
-    pub(super) fn client(&self, index: usize) -> OwnerFilesClient<Channel> {
+    pub(super) fn unary_client(&self, index: usize) -> owner_unary::Client {
         let channel = match index {
             0 => &self.primary,
             n => &self.additional[n - 1],
         };
-        OwnerFilesClient::new(channel.clone())
+        OwnerFilesClient::new(owner_unary::unary(channel.clone()))
     }
 
     #[cfg(feature = "ownerfs")]

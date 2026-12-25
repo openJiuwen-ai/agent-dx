@@ -70,12 +70,11 @@ impl Inner {
             let _admission = admission;
             let mut completion = maintenance::RetirementPublication::new(owner.session.clone());
             let snapshot_id = accepted.spec.snapshot_id.as_ref().ok_or(Error::Conflict)?;
-            Box::pin(owner.session.release_snapshot(
-                snapshot_id,
-                adx_core::snapshots::Reference::Restore {
-                    environment_id: accepted.spec.id.clone(),
-                },
-            ))
+            Box::pin(
+                owner
+                    .session
+                    .release_retired_restore(snapshot_id, &accepted.spec.id, None),
+            )
             .await?;
             // Only ready results enter the general queue. Admission and the
             // publication guard remain owned through local application even if
@@ -243,7 +242,7 @@ async fn apply(
             }
             if accepted.state != EnvironmentState::Paused {
                 if let Some(recovery) = &mut stored.recovery {
-                    recovery.pending = false;
+                    recovery.finish(&accepted);
                 }
             }
         });
@@ -252,6 +251,9 @@ async fn apply(
         .environments
         .get(&accepted.spec.id)
         .is_some_and(|s| s.resources_held());
+    if held || accepted.state != EnvironmentState::Paused {
+        state.scheduler.finish_local_resume(&accepted.spec.id);
+    }
     if !state.needs_recovery {
         let allocated = state
             .scheduler

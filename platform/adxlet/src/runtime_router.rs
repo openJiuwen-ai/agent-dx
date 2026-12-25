@@ -8,7 +8,7 @@ use adx_core::{
     Error, Result,
 };
 use async_trait::async_trait;
-use std::{net::IpAddr, path::Path, time::Duration};
+use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub struct RuntimeRouter {
@@ -17,10 +17,14 @@ pub struct RuntimeRouter {
 }
 impl RuntimeRouter {
     pub fn recovery_labels(&self) -> std::collections::BTreeMap<String, String> {
-        self.sandboxd
-            .as_ref()
-            .map(Sandboxd::recovery_labels)
-            .unwrap_or_default()
+        if let Some(runtime) = &self.sandboxd {
+            return runtime.recovery_labels();
+        }
+        let mut labels = std::collections::BTreeMap::new();
+        if let Some(runtime) = &self.jiuwenbox {
+            runtime.add_execd_labels(&mut labels);
+        }
+        labels
     }
 
     pub fn new(sandboxd: Option<Sandboxd>, jiuwenbox: Option<Jiuwenbox>) -> Result<Self> {
@@ -55,8 +59,19 @@ impl RuntimeRouter {
         classes.dedup();
         Ok(classes)
     }
+    pub async fn selective_egress_classes(&self) -> Vec<String> {
+        let Some(runtime) = &self.sandboxd else {
+            return vec![];
+        };
+        let mut classes = runtime.selective_egress_classes().await.unwrap_or_default();
+        classes.retain(|class| !Self::uses_jiuwenbox(class));
+        classes
+    }
+    fn uses_jiuwenbox(class: &str) -> bool {
+        matches!(class, "supervisor" | "conch")
+    }
     fn class(&self, class: &str) -> Result<&dyn RuntimeDriver> {
-        if matches!(class, "supervisor" | "conch") {
+        if Self::uses_jiuwenbox(class) {
             Ok(self
                 .jiuwenbox
                 .as_ref()
@@ -67,6 +82,15 @@ impl RuntimeRouter {
                 .as_ref()
                 .ok_or_else(|| Error::Invalid("sandboxd backend is not configured".into()))?)
         }
+    }
+    fn class_for_spec(&self, spec: &EnvironmentSpec) -> Result<&dyn RuntimeDriver> {
+        if spec.is_elastic_memory() && matches!(spec.runtime_class.as_str(), "supervisor" | "conch")
+        {
+            return Err(Error::Invalid(
+                "elastic memory is unsupported on unverified backend jiuwenbox".into(),
+            ));
+        }
+        self.class(&spec.runtime_class)
     }
     async fn owner(&self, id: &str) -> Result<&dyn RuntimeDriver> {
         if let Some(runtime) = &self.jiuwenbox {
@@ -83,11 +107,16 @@ impl RuntimeRouter {
 
 #[async_trait]
 impl RuntimeDriver for RuntimeRouter {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        self.sandboxd.as_ref()?.execd_history()
+    }
     fn recovery_profile(
         &self,
         spec: &EnvironmentSpec,
+        verified: Option<&crate::execd_history::VerifiedTree>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
-        self.class(&spec.runtime_class)?.recovery_profile(spec)
+        self.class(&spec.runtime_class)?
+            .recovery_profile(spec, verified)
     }
 
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
@@ -111,10 +140,22 @@ impl RuntimeDriver for RuntimeRouter {
         generation: u64,
         devices: &[DeviceAllocation],
     ) -> Result<IpAddr> {
-        self.class(&spec.runtime_class)?
+        self.class_for_spec(spec)?
             .start(spec, id, generation, devices)
             .await
     }
+    async fn restart_with_execd(
+        &self,
+        spec: &EnvironmentSpec,
+        record: &adx_core::EnvironmentRecord,
+        tree: &crate::execd_history::VerifiedTree,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        self.class(&spec.runtime_class)?
+            .restart_with_execd(spec, record, tree, deadline)
+            .await
+    }
+
     async fn start_with_deadline(
         &self,
         spec: &EnvironmentSpec,
@@ -129,7 +170,7 @@ impl RuntimeDriver for RuntimeRouter {
         trace.attribute("sandbox.backend", spec.runtime_class.clone());
         trace
             .run(async {
-                let driver = self.class(&spec.runtime_class)?;
+                let driver = self.class_for_spec(spec)?;
                 let result = driver
                     .start_with_deadline(spec, id, generation, devices, deadline)
                     .await;
@@ -230,6 +271,9 @@ impl RuntimeDriver for RuntimeRouter {
         }
         Ok(inventory)
     }
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        self.owner(id).await?.apply_network(id, spec).await
+    }
     async fn set_network_policy(
         &self,
         id: &str,
@@ -265,7 +309,7 @@ impl RuntimeDriver for RuntimeRouter {
         devices: &[DeviceAllocation],
         path: &Path,
     ) -> Result<IpAddr> {
-        self.class(&spec.runtime_class)?
+        self.class_for_spec(spec)?
             .restore(spec, id, generation, devices, path)
             .await
     }
@@ -278,8 +322,22 @@ impl RuntimeDriver for RuntimeRouter {
         path: &Path,
         origin: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<IpAddr> {
-        self.class(&spec.runtime_class)?
+        self.class_for_spec(spec)?
             .restore_from(spec, id, generation, devices, path, origin)
+            .await
+    }
+    async fn restore_from_with_memory(
+        &self,
+        spec: &EnvironmentSpec,
+        id: &str,
+        generation: u64,
+        devices: &[DeviceAllocation],
+        path: &Path,
+        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        memory: crate::RestoreMemoryEnvelope,
+    ) -> Result<IpAddr> {
+        self.class_for_spec(spec)?
+            .restore_from_with_memory(spec, id, generation, devices, path, origin, memory)
             .await
     }
     async fn restore_from_with_deadline(
@@ -291,8 +349,37 @@ impl RuntimeDriver for RuntimeRouter {
         source: RestoreSource<'_>,
         deadline: Instant,
     ) -> Result<IpAddr> {
-        self.class(&spec.runtime_class)?
+        self.class_for_spec(spec)?
             .restore_from_with_deadline(spec, id, generation, devices, source, deadline)
+            .await
+    }
+    fn memory_lease(&self, runtime_id: &str) -> Option<crate::sandboxd::SandboxMemoryLease> {
+        self.sandboxd
+            .as_ref()
+            .and_then(|sb| sb.memory_lease(runtime_id))
+    }
+    async fn drop_restore_peak_after_shim_ack(
+        &self,
+        runtime_id: &str,
+        writer_epoch: u64,
+        expected_seq: u64,
+        op_id: &str,
+        exec_memory_bytes: u64,
+        shim_ack_generation: u64,
+        target_generation: u64,
+    ) -> Result<crate::sandboxd::proto::UpdateMemoryLimitsResponse> {
+        self.sandboxd
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("sandboxd backend is not configured".into()))?
+            .drop_restore_peak_after_shim_ack(
+                runtime_id,
+                writer_epoch,
+                expected_seq,
+                op_id,
+                exec_memory_bytes,
+                shim_ack_generation,
+                target_generation,
+            )
             .await
     }
 }

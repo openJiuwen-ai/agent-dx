@@ -141,6 +141,17 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(api["replicas"], 2)
         self.assertEqual(api["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"], "50m")
 
+    def test_execd_directory_matches_control_and_node(self):
+        profiles = [json.loads(doc["data"]["deployment.yaml"])["runtime_profile"] for doc in _render_core()
+                    if doc["kind"] == "ConfigMap" and "deployment.yaml" in doc["data"]]
+        self.assertGreaterEqual(len(profiles), 3)
+        for profile in profiles:
+            self.assertEqual(profile["rootfs"]["path"], PAYLOAD_PATH)
+            self.assertEqual(profile["bootstrap"], {
+                "type": "bind", "root": "/opt/adx/runtime/execd", "target": "/__adx",
+                "entrypoint": ["/__adx_init/adx-init"],
+            })
+
     def test_node_only_renders_static_config_without_an_init_image(self):
         image = "example.invalid/adx-node@sha256:" + "3" * 64
         artifacts = {
@@ -176,6 +187,7 @@ class CoreHelmChartTests(unittest.TestCase):
                           [service["role"] for service in deployment["services"]]),
                          ("${POD_NAME}", "standalone", ["adxlet", "relay"]))
         self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
+        self.assertNotIn("execd_cache_bytes", deployment["services"][0]["config"])
         self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
         self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
         namespace = {"__name__": "node_start"}
@@ -215,6 +227,7 @@ class CoreHelmChartTests(unittest.TestCase):
         core = _by_kind_name(_render_core(extra=[
             f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
             "node.max_concurrent_checkpoints=4",
+            "node.execd_cache_bytes=536870912",
         ]))
         pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
         bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
@@ -223,12 +236,15 @@ class CoreHelmChartTests(unittest.TestCase):
         node_config = deployment["services"][0]["config"]
         self.assertEqual(node_config["checkpoint_runtime_binaries"], {"runsc": runsc_path})
         self.assertEqual(node_config["max_concurrent_checkpoints"], 4)
+        self.assertEqual(node_config["execd_cache_bytes"], 536870912)
         sandboxd = tomllib.loads(files["config.toml"])
         self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], runsc_path)
 
     def test_node_rejects_ambiguous_checkpoint_runtime_binary_paths(self):
         for path in ("usr/bin/runsc", "/usr//bin/runsc", "/usr/bin/./runsc", "/usr/bin/../runsc", "/usr/bin/runsc/"):
-            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
+            with self.subTest(path=path), self.assertRaisesRegex(
+                AssertionError, r"checkpoint_runtime_binaries[./]runsc"
+            ):
                 _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
 
     def test_node_workload_is_independent_of_control_image_updates(self):
@@ -620,3 +636,63 @@ class CoreHelmChartTests(unittest.TestCase):
                 f"auth.unauthenticated_tenant={bad}",
             ])
             self.assertNotEqual(res.returncode, 0, bad)
+
+    def _node_deployment(self, docs):
+        core = _by_kind_name(docs)
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(
+            volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+        )
+        deployment = json.loads(core[("ConfigMap", bootstrap)]["data"]["deployment.yaml"])
+        return core, pod, deployment
+
+    def _sandboxd_network(self, core):
+        config = next(d["data"]["config.toml"] for d in core.values() if "config.toml" in d.get("data", {}))
+        return tomllib.loads(config)["plugin"]["network"]
+
+    def test_node_egress_matches_sandboxd_delivery_port(self):
+        core, _, deployment = self._node_deployment(_render_core(extra=["node.egress.endpoint=0.0.0.0:23333"]))
+        network = self._sandboxd_network(core)
+        self.assertTrue(network["enable_network_acl"])
+        self.assertEqual(network["nat_backend"], "bpfnat")
+        self.assertEqual(network["selective_egress_port"], 23333)
+        self.assertEqual(deployment["services"][0]["config"]["egress"]["endpoint"], "0.0.0.0:23333")
+        for endpoint in ("127.0.0.1:19004", "0.0.0.0:0", "0.0.0.0:65536"):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(AssertionError, "node.egress.endpoint"):
+                _render_core(extra=[f"node.egress.endpoint={endpoint}"])
+
+    def test_node_egress_reaches_adxlet_with_defaults(self):
+        core, pod, deployment = self._node_deployment(
+            _render_core(extra_json=['node.egress={"internal_endpoints":["10.0.0.5:9000"]}'])
+        )
+        self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))
+        self.assertEqual(self._sandboxd_network(core)["selective_egress_port"], 19004)
+        egress_config = deployment["services"][0]["config"]["egress"]
+        self.assertEqual(egress_config["endpoint"], "0.0.0.0:19004")
+        self.assertNotIn("sandbox_cidr", egress_config)
+        self.assertEqual(egress_config["internal_endpoints"], ["10.0.0.5:9000"])
+        self.assertEqual(self._sandboxd_network(core)["trusted_local_endpoints"], ["${ADX_NODE_HOST}:17002"])
+        files = next(d["data"] for d in core.values() if "config.toml" in d.get("data", {}))
+        namespace = {"__name__": "node_start"}
+        source = (CORE_CHART / "files/node/start.py").read_text()
+        with patch.object(Path, "read_text", return_value='{"node":{"dns_address":"10.0.0.53"}}'):
+            exec(compile(source, "node-start.py", "exec"), namespace)
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", POD_IP="10.1.2.3"):
+            root = Path(directory)
+            namespace.update(BOOTSTRAP=root, W=root, R=root / "sandboxd")
+            for name in ("config.toml", "registry.json", "oss.json", "oss_auths.json", "resolv.conf"):
+                (root / name).write_text(files.get(name, ""))
+            prepare_config = namespace.get("prepare_sandboxd_config")
+            self.assertTrue(callable(prepare_config), "node/start.py must define prepare_sandboxd_config")
+            prepare_config()
+            network = tomllib.loads((root / "sandboxd/config.toml").read_text())["plugin"]["network"]
+            self.assertEqual(network["trusted_local_endpoints"], ["10.1.2.3:17002"])
+
+    def test_default_render_has_no_egress_and_no_ca_secret(self):
+        core, pod, deployment = self._node_deployment(_render_core())
+        network = self._sandboxd_network(core)
+        self.assertEqual(network["nat_backend"], "iptables")
+        self.assertNotIn("selective_egress_port", network)
+        self.assertNotIn("trusted_local_endpoints", network)
+        self.assertNotIn("egress", deployment["services"][0]["config"])
+        self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))

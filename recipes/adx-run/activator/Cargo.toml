@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 adx-error = { path = "../../../crates/error" }
+adx-observability = { path = "../../../crates/observability" }
 adx-core = { path = "../../../platform/crates/core" }
 base64 = "0.22"
 sha2 = "0.10"

@@ -451,6 +451,30 @@ mod tests {
         ) -> std::result::Result<Response<pb::CollectCheckpointCleanupResponse>, Status> {
             Err(Status::unimplemented("fixture"))
         }
+        async fn elasticity_pause_checkpoint(
+            &self,
+            _: Request<pb::ElasticityPauseCheckpointRequest>,
+        ) -> std::result::Result<Response<pb::ElasticityPauseCheckpointResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
+        async fn elasticity_restore(
+            &self,
+            _: Request<pb::ElasticityRestoreRequest>,
+        ) -> std::result::Result<Response<pb::ElasticityRestoreResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
+        async fn elasticity_shim_wake(
+            &self,
+            _: Request<pb::ElasticityShimWakeRequest>,
+        ) -> std::result::Result<Response<pb::ElasticityShimWakeResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
+        async fn elasticity_drop_peak(
+            &self,
+            _: Request<pb::ElasticityDropPeakRequest>,
+        ) -> std::result::Result<Response<pb::ElasticityDropPeakResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
     }
 
     fn node_request<T>(node_id: &str, message: T) -> Request<T> {
@@ -481,13 +505,12 @@ mod tests {
         .await
         .unwrap();
         let session = store.begin(1).await.unwrap();
-        let rpc = CoordinatorRpc::with_heartbeat_timeout(
+        let rpc = CoordinatorRpc::new(
             session.clone(),
             Placement::Pack,
             Peers::network(),
             RpcClient::network(Principal::Coordinator),
             Duration::from_secs(3),
-            Duration::from_millis(150),
         )
         .await
         .unwrap();
@@ -646,8 +669,12 @@ mod tests {
         assert_eq!(active["state"], "active");
         assert_eq!(active["accepting_allocations"], false);
 
-        // Wait past heartbeat_timeout and run real expiration sweep: env-live must survive.
-        tokio::time::sleep(Duration::from_millis(220)).await;
+        // Age only the old heartbeat so Redis latency during release cannot also
+        // exhaust a shortened timeout for the replacement session.
+        {
+            let mut state = rpc.0.state.lock().await;
+            state.live.get_mut("node").unwrap().last_seen -= rpc.0.heartbeat_timeout;
+        }
         rpc.expire_nodes().await.unwrap();
         let snap_after_expire = session.snapshot().await.unwrap();
         let env_after_expire = &snap_after_expire.environments["env-live"];
@@ -744,11 +771,14 @@ mod tests {
         assert_eq!(released["released_session_id"], "new");
         assert_eq!(released["accepting_allocations"], true);
 
-        // Drain all RoutePublisher frames emitted during the entire takeover and assert env-live was NEVER deleted.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        while let Ok(Some(Ok(frame))) =
-            tokio::time::timeout(Duration::from_millis(30), route_stream.next()).await
-        {
+        let target_revision = session.revision().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, route_stream.next())
+                .await
+                .expect("timed out waiting for the maintenance release revision")
+                .expect("route stream closed before the maintenance release revision")
+                .expect("route stream failed during maintenance takeover");
             assert!(
                 !frame.deleted.iter().any(|id| id == "env-live"),
                 "RoutePublisher must never withdraw env-live during maintenance takeover: {frame:?}"
@@ -761,6 +791,9 @@ mod tests {
                         .any(|route| route.environment_id == "env-live"),
                     "reset frame must retain env-live"
                 );
+            }
+            if frame.revision >= target_revision {
+                break;
             }
         }
         publisher.close_subscriptions();

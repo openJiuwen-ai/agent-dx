@@ -8,7 +8,7 @@
 | --- | --- |
 | `adx-apiserver` | 提供公开的 `/api/environment/v1/environments` 接口，负责注入 `RuntimeProfile`、准备快照与卷以及鉴权。Activator 直接访问该接口。Core 继续使用其部署配置指定的入口模式。 |
 | `adx-activator` | 独立运行，通过 `adx-agent-store` 把模板和绑定保存到 Redis，并调用 Environment HTTP 接口。 |
-| `adx-run-ingress` | 在共享数据面中装配 `AgentExtension`，处理 `/api/agent/v2/*`、`/agent/*` 和可选的 SSH 终端连接，并将业务流量转发至工作节点。设置 `ADX_SSH_CONFIG` 后启用 SSH。 |
+| `adx-run-ingress` | 在共享数据面中装配 `AgentExtension`，处理 `/api/agent/v2/*`、`/agent/*` 和可选的 SSH 终端连接，并将业务流量转发至工作节点。共享请求由该进程直接读写 Redis 完成准入、排队和结算。设置 `ADX_SSH_CONFIG` 后启用 SSH。 |
 
 ## 业务网关接入
 
@@ -33,6 +33,11 @@
 ```json
 {
   "timeout_seconds": 120,
+  "session_store": {
+    "redis_url": "redis://redis:6379/",
+    "redis_password_env": "ADX_RUN_SESSION_REDIS_PASSWORD",
+    "namespace": "agent"
+  },
   "activator": {
     "urls": ["http://activator-1:18091"],
     "token_env": "ADX_ACTIVATOR_SERVICE_TOKEN",
@@ -40,6 +45,12 @@
   }
 }
 ```
+
+共享池客户端和上游代理需在 HTTP、SSE 请求与 WebSocket 握手中传递 `X-ADX-Session`。只传 URL 查询参数 `sessionId` 会进入普通 Binding 路径。多副本 Activator 应启用注册发现，静态未注册模式由各副本独立对账。
+
+共享池入口必须连接到与 Activator 相同的 Redis 数据库和 namespace。静态地址和动态发现部署均须显式配置 `session_store`，密码通过 Secret 注入。普通访问可以省略该项，`activator.discovery` 只用于服务发现。Helm 仅在指定 `run.shared_pool` 时生成 Session 存储配置。启用 Redis 键空间通知 `K$g` 并允许入口订阅 `service-member` 的变更，可在其他副本释放名额时立即唤醒本地队首。订阅失效期间由 150 ms 周期检查兜底。仅有注册目录读取权限的账号无法执行准入事务，需允许产品 schema 检查、模板和池状态读取，以及会话、收据、队列、成员计数和关联索引的原子读写。上线前验证该身份的权限。
+
+共享池单活动版本的目标和创建预留使用新的 Redis 记录格式。请为新环境提供独立的 Redis namespace，并在全部 Run Ingress 和 Activator 使用同一版本。已有共享池记录未提供格式迁移，升级前必须排空旧池。
 
 `adx-activator` 在私有网络上监听 HTTP（`0.0.0.0:18091`）。如果入口和 Activator 之间需要 TLS，可在 Activator 前配置 TLS 反向代理，并设置 `ca_path` 和 `allow_plaintext: false`。
 
@@ -159,10 +170,30 @@ curl_args=(--cacert out/helm-quickstart/ca.pem)
 
 ## 构建与打包
 
-`adx-run` 有独立的 Cargo 工作区、Makefile、打包脚本和端到端测试，可单独构建和验证。以下命令从仓库根目录执行。
+`adx-run` 有独立的 Cargo 工作区、Makefile、打包脚本和端到端测试，可单独构建和验证。构建机需要 Rust 工具链、GNU Make 4.2.1+、Node.js 22 和 npm。从仓库根目录执行以下命令。
 
 ```bash
 make -C recipes/adx-run check JOBS=4
-# 在独立输出目录打包发布产物
-CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
+make -C recipes/adx-run release JOBS=4
+(cd recipes/adx-run/out/release && sha256sum -c SHA256SUMS)
 ```
+
+`release` 调用 `recipes/adx-run/build/release.sh`，也可以直接执行该脚本。每次发布都会按锁文件安装前端依赖并用 Vite 重新打包，Rust 编译时将静态资源嵌入 Console。运行时无需 Node.js。
+
+默认发布目录为 `recipes/adx-run/out/release/`，包含 `SHA256SUMS` 和 `bin/` 下的 `adx-activator`、`adx-run-ingress`、`adx`、`adx-agent-console`。用 `CARGO_TARGET_DIR` 指定编译缓存目录，用 `ADX_RUN_RELEASE_OUTPUT` 指定发布目录。发布目录允许上述发布文件以及构建中断留下的 `.stage.XXXXXXXX` 暂存目录。脚本跳过仅含合法发布文件的暂存目录，发现无关文件或符号链接会终止。脚本只替换四个二进制和校验文件。执行 `bash recipes/adx-run/build/ci/verify-release.sh` 核对四条校验记录和文件内容。镜像封装和[部署 Console](../console/CLUSTER-DEPLOYMENT.md)是后续独立步骤。
+
+## 共享别名部署
+
+启动配置见 [共享别名成员就绪](../activator/README.md#共享别名成员就绪)。
+
+- 每个 Run Ingress 通过 Coordinator 的路由订阅独立获取转发目标。成员就绪后若本地仍缺少匹配路由，该副本在原请求期限内等待更新。升级时从 Activator 和 Helm 覆盖值中移除旧的路由探测配置。
+- 共享池查询与模板、别名管理共用 Run Ingress 和租户鉴权。通过可信网关的路由规则限制管理端点的访问，并用网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
+- 最终用户的 Session 访问授权由受信业务入口处理，Harness 按会话隔离请求上下文、工作区与业务凭据。转发可以携带 Harness 所需的业务 Authorization。
+- 并发扩容和空闲缩容使用共享 Redis 中的会话、等待、转发和创建记录。无需额外部署资源采集服务。
+- 所有 Run Ingress 配置相同的 `ADX_RUN_SESSION_QUEUE_LIMIT` 和 `ADX_RUN_POOL_QUEUE_LIMIT`。省略时分别为 32 和 1000。使用新存储命名空间部署，避免不同协议版本共写。详见[自动扩缩容及运维配置](../reference.md#自动扩缩容及运维配置)。
+
+### 组件重启与恢复
+
+本功能假设 Redis 可用且元数据连续。Run 组件重启后从 Redis 读取池、成员、会话、队列和收据。入口失联后，Activator 按 Redis 时间结算过期的转发租约。结果未知的收据保留为 `suspect`，按原请求 ID 查询和核对业务结果，禁止自动重放。
+
+使用 `cleanup_pending` 和 Core 中的 Environment 状态核查资源清理进度。服务名额归零不能证明底层资源已释放。详见[共享池管理](../reference.md#共享池管理)。

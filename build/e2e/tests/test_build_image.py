@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -161,6 +162,16 @@ class BuildImageContractTests(unittest.TestCase):
         self.assertIn('libsqlite3-dev', self.dockerfile)
         self.assertIn('libffi-dev', self.dockerfile)
 
+    def test_build_image_pins_node_for_both_architectures(self):
+        self.assertIn("ARG NODE_VERSION=22.", self.dockerfile)
+        for target, arch in (("amd64", "x64"), ("arm64", "arm64")):
+            self.assertIn(f"{target}) node_arch={arch}", self.dockerfile)
+            self.assertRegex(self.dockerfile, rf"node_arch={arch}; node_sha256=[a-f0-9]{{64}}")
+        self.assertIn("node-v${NODE_VERSION}-linux-${node_arch}.tar.xz", self.dockerfile)
+        self.assertIn('${node_sha256}  /tmp/node.tar.xz" | sha256sum --check', self.dockerfile)
+        self.assertIn("node --version", self.verify)
+        self.assertIn("npm --version", self.verify)
+
     def test_sync_rechecks_the_pushed_digest(self):
         self.assertIn("dockerd --host=", self.sync)
         self.assertIn("trap cleanup EXIT", self.sync)
@@ -276,6 +287,7 @@ class BuildImageContractTests(unittest.TestCase):
             commands = root / "commands"
             commands.mkdir()
             published = "registry.example/adx-build@sha256:" + "b" * 64
+            recipe_hash = hashlib.sha256((root / "build/images/Dockerfile.ci").read_bytes()).hexdigest()
             docker = commands / "docker"
             docker.write_text(f"""#!/bin/bash
 set -euo pipefail
@@ -292,6 +304,14 @@ case "$1" in
   info|version|pull|build|push|tag|run) exit 0 ;;
   buildx) exit 0 ;;
   image)
+    if [[ "$2" == inspect && "$*" == *dockerfile-sha256* ]]; then
+      if [[ "$3" == *"@sha256:"* && -n "${{WRONG_DIGEST:-}}" ]]; then
+        echo stale
+      else
+        echo '{recipe_hash}'
+      fi
+      exit 0
+    fi
     if [[ "$2" == inspect ]]; then
       printf '%s\\n' '{published}'
       exit 0
@@ -321,6 +341,17 @@ exit 17
             result_json = json.loads((root / "out/buildkite/build-image/result.json").read_text())
             self.assertEqual(result_json["platform"], "linux/arm64")
             self.assertEqual(result_json["reference"], published)
+            self.assertEqual(result_json["dockerfile_sha256"], recipe_hash)
+            self.assertIn(
+                f"--label org.openjiuwen.adx.dockerfile-sha256={recipe_hash}", (root / "docker.log").read_text()
+            )
+            mismatch = subprocess.run(
+                [str(bash), ".buildkite/sync-build-image.sh"], cwd=root, env=dict(environment, WRONG_DIGEST="1"),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("Dockerfile digest mismatch", mismatch.stderr)
+            self.assertFalse((root / "out/buildkite/build-image/result.json").exists())
             preflight = json.loads((root / "out/buildkite/build-image/preflight.json").read_text())
             self.assertIn("buildx_inspect", preflight)
             self.assertIn("docker_probe", preflight)

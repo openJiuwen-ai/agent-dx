@@ -37,15 +37,6 @@ use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Bootstrap {
-    pub image: PathBuf,
-    pub sha256: String,
-    pub target: String,
-    pub command: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Process {
     pub args: Vec<String>,
     #[serde(default)]
@@ -84,7 +75,6 @@ fn empty_object() -> Value {
 pub struct Config {
     pub socket: PathBuf,
     pub state_dir: PathBuf,
-    pub bootstrap: Bootstrap,
     pub classes: BTreeMap<String, Class>,
     #[serde(default)]
     pub conch_socket: Option<PathBuf>,
@@ -106,7 +96,6 @@ pub struct Jiuwenbox {
     orphan_cursor: Arc<Mutex<Option<String>>>,
     host: Arc<dyn HostOperations>,
     gates: ExecutionGates,
-    bootstrap_root: Arc<tokio::sync::OnceCell<PathBuf>>,
     _lease: Arc<std::fs::File>,
 }
 
@@ -131,30 +120,8 @@ fn conch_reserved_target(path: &Path) -> bool {
 
 impl Config {
     pub fn validate(&self) -> Result<()> {
-        if !absolute(&self.socket)
-            || !absolute(&self.state_dir)
-            || !absolute(&self.bootstrap.image)
-            || self.bootstrap.sha256.len() != 64
-            || !self
-                .bootstrap
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || !absolute(Path::new(&self.bootstrap.target))
-            || self.bootstrap.command.is_empty()
-            || !Path::new(&self.bootstrap.command[0]).starts_with(&self.bootstrap.target)
-            || self.bootstrap.command.iter().any(|v| v.contains('\0'))
-            || self.classes.is_empty()
-        {
-            return Err(Error::Invalid(
-                "Jiuwenbox requires absolute paths, pinned EROFS SHA256 and bootstrap command"
-                    .into(),
-            ));
-        }
-        if self.classes.contains_key("conch")
-            && conch_reserved_target(Path::new(&self.bootstrap.target))
-        {
-            return Err(Error::Invalid("Conch bootstrap target is reserved".into()));
+        if !absolute(&self.socket) || !absolute(&self.state_dir) || self.classes.is_empty() {
+            return Err(Error::Invalid("invalid Jiuwenbox paths or classes".into()));
         }
         for (name, class) in &self.classes {
             if !matches!(name.as_str(), "supervisor" | "conch")
@@ -226,13 +193,11 @@ impl Jiuwenbox {
             let mode = class.policy["cgroup"]["backend"].as_str().unwrap_or("auto");
             cgroups::SupervisorCgroups::new("/sys/fs/cgroup").validate_mode(mode)?;
         }
-        let driver = Self::with_host(config, launch, Arc::new(LinuxHost)).await?;
-        driver.prepare_bootstrap().await?;
-        Ok(driver)
+        Self::with_host(config, launch, Arc::new(LinuxHost)).await
     }
     pub async fn with_host(
         config: Config,
-        mut launch: LaunchConfig,
+        launch: LaunchConfig,
         host: Arc<dyn HostOperations>,
     ) -> Result<Self> {
         config.validate()?;
@@ -242,20 +207,19 @@ impl Jiuwenbox {
         if let Some(policy) = &launch.runtime_logs {
             crate::runtime_logs::RuntimeLogs::new(policy.clone()).map_err(unavailable)?;
         }
-        if launch.command.is_empty() {
-            launch.command = config.bootstrap.command.clone();
-        }
-        if let Some(profile) = &launch.runtime_profile {
-            if profile.bootstrap.r#type != "erofs"
-                || Path::new(&profile.bootstrap.root) != config.bootstrap.image
-                || profile.bootstrap.target != config.bootstrap.target
-                || profile.bootstrap.entrypoint != config.bootstrap.command
-            {
-                return Err(Error::Invalid(
-                    "Jiuwenbox bootstrap must match the deployment RuntimeProfile EROFS".into(),
-                ));
-            }
-        }
+        let profile = launch
+            .runtime_profile
+            .as_ref()
+            .filter(|p| p.bootstrap.r#type == "bind")
+            .ok_or_else(|| {
+                Error::Invalid("Jiuwenbox requires the deployed Execd directory".into())
+            })?;
+        profile.validate()?;
+        let bind = profile.bootstrap.clone();
+        let verifier = host.clone();
+        tokio::task::spawn_blocking(move || verifier.verify_execd(&bind))
+            .await
+            .map_err(unavailable)??;
         let token = config
             .token_file
             .as_ref()
@@ -304,7 +268,6 @@ impl Jiuwenbox {
             orphan_cursor: Arc::default(),
             host,
             gates: Arc::default(),
-            bootstrap_root: Arc::default(),
             _lease: Arc::new(lease),
         })
     }
@@ -356,18 +319,8 @@ impl Jiuwenbox {
             .cloned()
             .ok_or_else(|| unavailable("invalid Jiuwenbox inventory"))
     }
-    fn root(&self) -> PathBuf {
-        self.config.state_dir.join("bootstrap").join("current")
-    }
-    async fn prepare_bootstrap(&self) -> Result<PathBuf> {
-        self.bootstrap_root
-            .get_or_try_init(|| async {
-                self.host
-                    .prepare(&self.config.bootstrap, &self.root())
-                    .await
-            })
-            .await
-            .cloned()
+    pub(crate) fn add_execd_labels(&self, labels: &mut BTreeMap<String, String>) {
+        self.launch.add_execd_labels(labels);
     }
 
     /// All ADX-prefixed resources on this node-exclusive backend belong to ADX.
@@ -490,7 +443,6 @@ impl Jiuwenbox {
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
-        root: &Path,
     ) -> Result<(Value, Value)> {
         if spec.execution.prefer_image_path == Some(true) || spec.execution.process_user.is_some() {
             return Err(Error::Invalid(
@@ -544,6 +496,10 @@ impl Jiuwenbox {
             ));
         }
         let mut common = self.launch.clone();
+        let bind = spec
+            .execd_bind()
+            .ok_or_else(|| Error::Invalid("missing Execd bind".into()))?;
+        let target = &bind.target;
         if spec.runtime_class == "conch" {
             common.runtime_logs = None;
         }
@@ -553,8 +509,7 @@ impl Jiuwenbox {
         request.envs.remove("ADX_CHECKPOINT_HANDOFF_FILE");
         request.envs.remove("ADX_ENV_FILE");
         request.envs.remove("ADX_EXECD_CONTROL_SOCKET_PATH");
-        let mut mounts =
-            vec![json!({"host_path":root,"sandbox_path":self.config.bootstrap.target,"mode":"ro"})];
+        let mut mounts = vec![json!({"host_path":bind.root,"sandbox_path":target,"mode":"ro"})];
         if spec.execution.inherit_entrypoint {
             if image.process.is_none() {
                 return Err(Error::Invalid(
@@ -583,8 +538,8 @@ impl Jiuwenbox {
                     .options
                     .iter()
                     .any(|s| !matches!(s.as_str(), "ro" | "rw" | "rbind"))
-                || Path::new(&mount.target).starts_with(&self.config.bootstrap.target)
-                || Path::new(&self.config.bootstrap.target).starts_with(&mount.target)
+                || Path::new(&mount.target).starts_with(target)
+                || Path::new(target).starts_with(&mount.target)
                 || Path::new(&mount.target).starts_with("/__adx_launch")
                 || Path::new("/__adx_launch").starts_with(&mount.target)
             {
@@ -699,7 +654,7 @@ impl Jiuwenbox {
             body["stdout"] = json!(request.stdout);
             body["stderr"] = json!(request.stderr);
         }
-        let exec = json!({"job_id":"adx-execd","command":self.config.bootstrap.command,"workdir":request.cwd,"env":request.envs});
+        let exec = json!({"job_id":"adx-execd","command":request.command,"workdir":request.cwd,"env":request.envs});
         Ok((body, exec))
     }
 
@@ -772,10 +727,9 @@ impl Jiuwenbox {
         deadline: Instant,
     ) -> Result<IpAddr> {
         self.still_starting(id, deadline).await?;
-        let root = self.prepare_bootstrap().await?;
         crate::managed_mounts::prepare(spec).await?;
         self.write_process(spec, id).await?;
-        let (body, exec) = self.plan(spec, id, generation, devices, &root)?;
+        let (body, exec) = self.plan(spec, id, generation, devices)?;
         self.still_starting(id, deadline).await?;
         let response = self
             .client
@@ -1035,10 +989,10 @@ fn managed_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 fn fingerprint(spec: &EnvironmentSpec) -> Result<String> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(spec).map_err(unavailable)?)
-    ))
+    let raw = serde_json::to_string(spec).map_err(unavailable)?;
+    let redacted =
+        adx_core::secret_storage::redact_access_headers_json(&raw).map_err(unavailable)?;
+    Ok(format!("{:x}", Sha256::digest(redacted.as_bytes())))
 }
 
 fn sandbox_id(id: &str) -> String {
@@ -1077,6 +1031,11 @@ impl RuntimeDriver for Jiuwenbox {
         devices: &[DeviceAllocation],
         deadline: Instant,
     ) -> Result<IpAddr> {
+        if spec.is_elastic_memory() {
+            return Err(Error::Invalid(
+                "elastic memory is unsupported on unverified backend jiuwenbox".into(),
+            ));
+        }
         if Instant::now() >= deadline {
             return Err(Error::DeadlineExceeded(
                 "Jiuwenbox create expired before admission".into(),
@@ -1088,7 +1047,7 @@ impl RuntimeDriver for Jiuwenbox {
             ));
         }
         // Validate every parameter before reserving an ID or touching the host.
-        self.plan(spec, id, generation, devices, &self.root())?;
+        self.plan(spec, id, generation, devices)?;
         let gate = self.gate(id);
         let lock = tokio::time::timeout_at(deadline, gate.lock_owned())
             .await

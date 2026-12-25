@@ -62,7 +62,7 @@ case "$component" in
     cargo build --locked --release --target "$musl_target" -j "$jobs" \
       -p adx-execd --bin adx-execd
     cp "$CARGO_TARGET_DIR/$musl_target/release/adx-execd" "$output/adx-execd"
-    rootfs_args=(--binary "$output/adx-execd" --target "$ADX_RELEASE_TARGET" --output "$output/adx-runtime-rootfs.img")
+    rootfs_args=(--binary "$output/adx-execd" --target "$ADX_RELEASE_TARGET")
     if [[ -n "${ADX_RUNTIME_ROOTFS_ARCHIVE:-}" ]]; then
       rootfs_args+=(--base-archive "$ADX_RUNTIME_ROOTFS_ARCHIVE")
     fi
@@ -95,10 +95,12 @@ case "$component" in
     envd_args=(--output "$output/envd-build" --jobs "$jobs")
     if [[ -n "${ADX_ENVD_SOURCE:-}" ]]; then envd_args+=(--source "$ADX_ENVD_SOURCE"); else envd_args+=(--obs-source); fi
     python3 build/e2b/build_envd.py "${envd_args[@]}"
+    cp "$output/envd-build/envd" "$output/adx-envd"
     cp "$output/envd-build/manifest.json" "$output/envd-manifest.json"
     cp "$output/envd-build/LICENSE" "$output/envd-LICENSE"
     rootfs_args+=(--envd-binary "$output/envd-build/envd")
-    python3 build/runtime/rootfs.py "${rootfs_args[@]}"
+    python3 build/runtime/rootfs.py "${rootfs_args[@]}" --output "$output/adx-runtime-rootfs.img"
+    bash build/runtime/build-bootstrap.sh "$output" "$output/envd-build/envd"
     rootfs_metadata=$(mktemp "${TMPDIR:-/tmp}/adx-rootfs-metadata.XXXXXX")
     mv "$output/adx-runtime-rootfs.json" "$rootfs_metadata"
     component_args+=(--rootfs-metadata "$rootfs_metadata")

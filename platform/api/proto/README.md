@@ -19,6 +19,8 @@ Public HTTP contracts are separate from these internal gRPC protocols:
 | `routes.proto` | Versioned Environment directory and committed route publication | EnvironmentDirectoryService and RouteService |
 | `node.proto` / `adx.node.v1` | Versioned Relay bindings and activity | Node-local UDS services |
 | `runtime_control.proto` / `adx.runtime.v1` | Execd-initiated Ready/state events and node checkpoint commands | Opt-in [bidirectional control stream](runtime-control.md) |
+| `access_control.proto` / `adx.control.v1` | Credential bindings, policies, access grants, resolved configurations and applied revisions | `AccessControlService` contract for publication, grants, watches and reports. The inline HTTP path does not invoke this service. |
+| `egress_control.proto` / `adx.egress.control.v1` | Install and remove inline HTTP rules and report listener readiness | Node-local Unix-domain socket hosted by Relay. adxlet sends the inline configuration from `environment_types.proto`, not a resolved access-policy frame. |
 | EXECD HTTP | Commands, files, health and tunnels; control when no stream is configured | See [HTTP runtime contract](../http/runtime-control.md) |
 | Management errors | Stable HTTP/gRPC/SDK code, retry and outcome semantics | See [error contract](../http/error-contract.md) |
 
@@ -58,6 +60,15 @@ and runtime state machine. The removed POSIX and signal services are not used.
 The external sandboxd protocol is pinned upstream source under
 `third_party/sandboxd`; it is an execution-backend dependency, not an internal
 legacy interface owned by ADX.
+
+## Snapshot deletion acknowledgements
+
+Use `adx_protocol::SnapshotDeletionAck::try_from(&reply)` for `DeleteSnapshot`.
+`Deleting` confirms that the catalog has closed admission. When cleanup completes,
+`DeleteSnapshot` and reference cleanup retries can return a compact `Deleted`
+reply with the ID and tenant but no artifact. The ten-minute receipt preserves
+the revision and kind. After expiry both decode as `None`. Check the returned ID
+and tenant against the request. Use `Snapshot::try_from` for complete captures.
 
 ## Node-local gRPC
 

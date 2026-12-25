@@ -17,6 +17,7 @@ use tonic::{Request, Response, Status};
 
 #[derive(Clone)]
 struct Server {
+    runtime_snapshot: Option<Result<ListAvailableRuntimesResponse, Status>>,
     requests: Arc<Mutex<Vec<String>>>,
     starts: Arc<Mutex<Vec<StartRequest>>>,
     network_updates: Arc<Mutex<Vec<SetNetworkPolicyRequest>>>,
@@ -24,6 +25,8 @@ struct Server {
     running: Arc<Mutex<bool>>,
     pending: Arc<Mutex<bool>>,
     advertise_pending: bool,
+    selective_class: Option<String>,
+    host_path_creation: bool,
     xpu: Arc<Mutex<Vec<XpuAllocation>>>,
     entered: Arc<Semaphore>,
     release: Arc<Semaphore>,
@@ -32,7 +35,7 @@ struct Server {
     transport_error: bool,
     transport_error_after_start: bool,
     invalid_argument: bool,
-    unsettled_error: Option<tonic::Code>,
+    unsettled_error: Arc<Mutex<Option<tonic::Code>>>,
     settled_error: Option<tonic::Code>,
     settled_error_after_start: bool,
     retain_after_delete: bool,
@@ -45,6 +48,7 @@ struct Server {
 impl Default for Server {
     fn default() -> Self {
         Self {
+            runtime_snapshot: None,
             requests: Arc::default(),
             starts: Arc::default(),
             network_updates: Arc::default(),
@@ -52,6 +56,8 @@ impl Default for Server {
             running: Arc::default(),
             pending: Arc::default(),
             advertise_pending: false,
+            selective_class: None,
+            host_path_creation: false,
             xpu: Arc::default(),
             entered: Arc::new(Semaphore::new(0)),
             release: Arc::new(Semaphore::new(1)),
@@ -60,7 +66,7 @@ impl Default for Server {
             transport_error: false,
             transport_error_after_start: false,
             invalid_argument: false,
-            unsettled_error: None,
+            unsettled_error: Arc::default(),
             settled_error: None,
             settled_error_after_start: false,
             retain_after_delete: false,
@@ -102,7 +108,7 @@ impl sandbox_service_server::SandboxService for Server {
         if self.invalid_argument {
             return Err(Status::invalid_argument("invalid start request"));
         }
-        if let Some(code) = self.unsettled_error {
+        if let Some(code) = *self.unsettled_error.lock().unwrap() {
             return Err(Status::new(
                 code,
                 "runtime start failed without settlement proof",
@@ -233,6 +239,7 @@ impl sandbox_service_server::SandboxService for Server {
             status: 0,
             exit_code: 137,
             message: self.exit_message.clone().unwrap_or_default(),
+            ..Default::default()
         });
         if let Some(reason) = self.exit_reason {
             response
@@ -253,14 +260,27 @@ impl sandbox_service_server::SandboxService for Server {
         {
             return Err(Status::unavailable("environment service not ready"));
         }
+        if let Some(response) = &self.runtime_snapshot {
+            return response.clone().map(Response::new);
+        }
+        let mut runtimes = vec![RuntimeInfo {
+            runtime_class: "runsc".into(),
+            supports_checkpoint_restore: true,
+            selective_egress_v1: false,
+            supports_host_path_creation: self.host_path_creation,
+            checkpoint_handoff_path: "/run/backend/checkpoint".into(),
+            restore_env_path: "/run/backend/environment".into(),
+        }];
+        if let Some(class) = &self.selective_class {
+            runtimes.push(RuntimeInfo {
+                runtime_class: class.clone(),
+                selective_egress_v1: true,
+                ..Default::default()
+            });
+        }
         Ok(Response::new(ListAvailableRuntimesResponse {
-            runtime_classes: vec!["runsc".into()],
-            runtimes: vec![RuntimeInfo {
-                runtime_class: "runsc".into(),
-                supports_checkpoint_restore: true,
-                checkpoint_handoff_path: "/run/backend/checkpoint".into(),
-                restore_env_path: "/run/backend/environment".into(),
-            }],
+            runtime_classes: runtimes.iter().map(|r| r.runtime_class.clone()).collect(),
+            runtimes,
         }))
     }
     async fn set_network_policy(
@@ -272,6 +292,32 @@ impl sandbox_service_server::SandboxService for Server {
             .unwrap()
             .push(request.into_inner());
         Ok(Response::new(SetNetworkPolicyResponse {}))
+    }
+    async fn get_capabilities(
+        &self,
+        _: Request<GetCapabilitiesRequest>,
+    ) -> Result<Response<GetCapabilitiesResponse>, Status> {
+        Ok(Response::new(GetCapabilitiesResponse {
+            cgroup_v2_enabled: true,
+            prestart_memory_readback: true,
+            update_memory_limits_supported: true,
+            page_size_bytes: 4096,
+        }))
+    }
+    async fn update_memory_limits(
+        &self,
+        request: Request<UpdateMemoryLimitsRequest>,
+    ) -> Result<Response<UpdateMemoryLimitsResponse>, Status> {
+        let req = request.into_inner();
+        Ok(Response::new(UpdateMemoryLimitsResponse {
+            applied: true,
+            code: "applied".into(),
+            applied_seq: req.expected_seq,
+            effective_memory_max_bytes: req.memory_max_bytes.unwrap_or(0),
+            effective_memory_high_bytes: req.memory_high_bytes.unwrap_or(0),
+            frozen: req.freeze.unwrap_or(false),
+            ..Default::default()
+        }))
     }
 }
 struct Harness {
@@ -287,6 +333,16 @@ async fn connect(server: Server) -> (Sandboxd, Harness) {
     connect_with_env(server, HashMap::new()).await
 }
 async fn connect_with_env(server: Server, env: HashMap<String, String>) -> (Sandboxd, Harness) {
+    connect_config(
+        server,
+        Config {
+            env,
+            ..Default::default()
+        },
+    )
+    .await
+}
+async fn connect_config(server: Server, config: Config) -> (Sandboxd, Harness) {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("rpc.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -300,13 +356,12 @@ async fn connect_with_env(server: Server, env: HashMap<String, String>) -> (Sand
     let adapter = Sandboxd::connect(
         socket,
         Config {
-            env,
             rpc_timeout: Duration::from_secs(2),
             runtime_logs: Some(adxlet::runtime_logs::RuntimeLogPolicy {
                 directory: directory.path().join("runtime-logs"),
                 ..Default::default()
             }),
-            ..Default::default()
+            ..config
         },
     )
     .await
@@ -326,6 +381,42 @@ async fn discovers_runtime_classes_from_sandboxd_uds() {
         adapter.available_runtime_classes().await.unwrap(),
         ["runsc"]
     );
+}
+
+#[tokio::test]
+async fn selective_delivery_rechecks_the_requested_class_before_each_rpc() {
+    let server = Server {
+        selective_class: Some("runc".into()),
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let mut source = spec();
+    source.access = Some(
+        serde_json::from_value(serde_json::json!({
+            "inlinePolicy":{"rules":[{"match":{"host":"reports.example.test"}}]}
+        }))
+        .unwrap(),
+    );
+    let checkpoint = tempfile::tempdir().unwrap();
+    for outcome in [
+        adapter.start(&source, "start", 1, &[]).await.map(|_| ()),
+        adapter
+            .restore(&source, "restore", 1, &[], checkpoint.path())
+            .await
+            .map(|_| ()),
+        adapter.apply_network("update", &source).await,
+    ] {
+        assert!(
+            matches!(outcome, Err(adx_core::Error::Unavailable(message)) if message.contains("selective egress"))
+        );
+    }
+    assert!(server.starts.lock().unwrap().is_empty());
+    assert!(server.network_updates.lock().unwrap().is_empty());
+    source.runtime_class = "runc".into();
+    adapter.start(&source, "allowed", 1, &[]).await.unwrap();
+    assert_eq!(server.starts.lock().unwrap()[0].runtime, "runc");
+    adapter.apply_network("allowed", &source).await.unwrap();
+    assert_eq!(server.network_updates.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -350,6 +441,7 @@ fn spec() -> EnvironmentSpec {
         run_policy: None,
         compatibility: None,
         runtime_profile: None,
+        access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),
@@ -452,6 +544,412 @@ async fn sandboxd_start_options_cross_rpc_with_root_presence_intact() {
         assert_eq!(starts[0].prefer_image_path, prefer.unwrap_or(false));
         assert_eq!(starts[0].process_user, user);
         assert_eq!(starts[0].envs["PATH"], "/caller/bin");
+    }
+}
+
+fn local_directory(path: &std::path::Path) -> adx_core::execution::Mount {
+    adx_core::execution::Mount {
+        kind: "bind".into(),
+        target: "/workspace".into(),
+        options: vec!["ro".into()],
+        source: adx_core::execution::StorageSource::Local(path.display().to_string()).into(),
+        create_if_missing: true,
+        create_options: Some(adx_core::execution::CreateOptions {
+            uid: 10001,
+            gid: 10002,
+            mode: "0750".into(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_delegates_start_and_restore_without_touching_the_source() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("absent/leaf");
+    let mut environment = spec();
+    let mut mount = local_directory(&path);
+    mount.options.push("disable_file_handle_sharing".into());
+    environment.execution.mounts.push(mount);
+    adapter.start(&environment, "create", 1, &[]).await.unwrap();
+    adapter.remove("create").await.unwrap();
+    server.release.add_permits(1);
+    adapter
+        .restore(&environment, "restore", 2, &[], root.path())
+        .await
+        .unwrap();
+    adapter.remove("restore").await.unwrap();
+    assert!(!root.path().join("absent").exists());
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1].checkpoint_info.is_some());
+    for request in starts.iter() {
+        let mount = &request.mounts[0];
+        assert_eq!(
+            mount.source,
+            Some(mount::Source::HostPath(path.display().to_string()))
+        );
+        assert!(mount.create_if_missing);
+        assert_eq!(
+            mount.create_options,
+            Some(HostPathCreateOptions {
+                uid: 10001,
+                gid: 10002,
+                mode: 0o750
+            })
+        );
+        assert_eq!(
+            mount.options,
+            ["ro", "disable_file_handle_sharing", "rbind"]
+        );
+        assert!(request.mounts[1..]
+            .iter()
+            .all(|m| !m.create_if_missing && m.create_options.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_missing_runtime_cannot_trigger_local_fallback() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("leaf");
+    let mut environment = spec();
+    environment.runtime_class = "runc".into();
+    let mut mount = local_directory(&path);
+    mount.create_options = None;
+    environment.execution.mounts.push(mount);
+    let result = adapter.start(&environment, "missing", 1, &[]).await;
+    assert!(!path.exists());
+    assert!(matches!(result, Err(adx_core::Error::Unavailable(_))));
+    assert!(server.starts.lock().unwrap().is_empty());
+}
+
+async fn check_shared_host_path(delegate: bool, suffix: &str) {
+    for consumer_first in [false, true] {
+        let server = Server {
+            host_path_creation: delegate,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("leaf");
+        let mut environment = spec();
+        let mut creator = local_directory(&path);
+        creator.create_options = None;
+        let mut consumer = creator.clone();
+        let other = format!("{}{suffix}", path.display());
+        consumer.source = adx_core::execution::StorageSource::Local(other.clone()).into();
+        consumer.create_if_missing = false;
+        consumer.target = "/other".into();
+        consumer.options.push("disable_file_handle_sharing".into());
+        environment.execution.mounts = vec![creator, consumer];
+        if consumer_first {
+            environment.execution.mounts.reverse();
+        }
+        for (index, id) in ["create", "restore"].into_iter().enumerate() {
+            if index == 0 {
+                adapter.start(&environment, id, 1, &[]).await.unwrap();
+            } else {
+                server.release.add_permits(1);
+                adapter
+                    .restore(&environment, id, 2, &[], root.path())
+                    .await
+                    .unwrap();
+            }
+            adapter.remove(id).await.unwrap();
+            assert_eq!(path.exists(), !delegate);
+            if !delegate {
+                std::fs::remove_dir(&path).unwrap();
+            }
+            let starts = server.starts.lock().unwrap();
+            assert_eq!(starts.len(), index + 1);
+            let request = &starts[index];
+            assert_eq!(request.checkpoint_info.is_some(), index == 1);
+            for (sent, requested) in request.mounts[..2]
+                .iter()
+                .zip(&environment.execution.mounts)
+            {
+                assert_eq!(sent.target, requested.target);
+                let expected = if !delegate && !requested.create_if_missing {
+                    other.clone()
+                } else {
+                    path.display().to_string()
+                };
+                assert_eq!(sent.source, Some(mount::Source::HostPath(expected)));
+                assert_eq!(
+                    sent.create_if_missing,
+                    delegate && requested.create_if_missing
+                );
+                assert!(sent.create_options.is_none());
+                assert_eq!(
+                    sent.options
+                        .iter()
+                        .any(|o| o == "disable_file_handle_sharing"),
+                    sent.target == "/other"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_delegates_shared_source_in_either_order() {
+    for suffix in ["", "/", "//"] {
+        check_shared_host_path(true, suffix).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn host_path_creation_legacy_shared_source_in_either_order() {
+    for suffix in ["", "/", "//"] {
+        check_shared_host_path(false, suffix).await;
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_preserves_parent_before_child_on_start_and_restore() {
+    for reader_first in [false, true] {
+        let server = Server {
+            host_path_creation: true,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut parent = local_directory(&root.path().join("p"));
+        parent.target = "/parent".into();
+        parent.create_options.as_mut().unwrap().mode = "0700".into();
+        let mut child = local_directory(&root.path().join("p/c"));
+        child.target = "/writer".into();
+        child.create_options = None;
+        let mut reader = child.clone();
+        reader.target = "/reader".into();
+        reader.create_if_missing = false;
+        let mut environment = spec();
+        environment.execution.mounts = vec![parent, child, reader];
+        if reader_first {
+            environment.execution.mounts.rotate_right(1);
+        }
+
+        adapter.start(&environment, "create", 1, &[]).await.unwrap();
+        adapter.remove("create").await.unwrap();
+        server.release.add_permits(1);
+        adapter
+            .restore(&environment, "restore", 2, &[], root.path())
+            .await
+            .unwrap();
+        adapter.remove("restore").await.unwrap();
+        assert!(!root.path().join("p").exists());
+        let starts = server.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        for request in starts.iter() {
+            for (sent, requested) in request.mounts[..3]
+                .iter()
+                .zip(&environment.execution.mounts)
+            {
+                assert_eq!(sent.target, requested.target);
+                assert_eq!(sent.create_if_missing, requested.create_if_missing);
+                let source = if sent.target == "/parent" { "p" } else { "p/c" };
+                assert_eq!(
+                    sent.source,
+                    Some(mount::Source::HostPath(
+                        root.path().join(source).display().to_string()
+                    ))
+                );
+                assert_eq!(
+                    sent.create_options,
+                    (sent.target == "/parent").then_some(HostPathCreateOptions {
+                        uid: 10001,
+                        gid: 10002,
+                        mode: 0o700,
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_requires_an_exact_source_match() {
+    let server = Server {
+        host_path_creation: true,
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut consumer = local_directory(&root.path().join("leaf-other"));
+    consumer.create_if_missing = false;
+    consumer.create_options = None;
+    consumer.options.push("disable_file_handle_sharing".into());
+    let mut environment = spec();
+    environment.execution.mounts.push(consumer);
+    let mut unrelated = local_directory(&root.path().join("leaf"));
+    unrelated.target = "/other".into();
+    for id in ["missing", "unrelated"] {
+        if id == "unrelated" {
+            environment.execution.mounts.push(unrelated.clone());
+        }
+        assert!(matches!(
+            adapter.start(&environment, id, 1, &[]).await,
+            Err(adx_core::Error::Unavailable(_))
+        ));
+        assert!(server.starts.lock().unwrap().is_empty());
+        assert!(!root.path().join("leaf-other").exists());
+        assert!(!root.path().join("leaf").exists());
+    }
+}
+
+#[tokio::test]
+async fn host_path_creation_rejection_never_falls_back_or_retries() {
+    let server = Server {
+        host_path_creation: true,
+        settled_error: Some(tonic::Code::FailedPrecondition),
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("leaf");
+    let mut environment = spec();
+    let mut creator = local_directory(&path);
+    creator.create_options = None;
+    environment.execution.mounts.push(creator);
+    server.release.add_permits(1);
+    let result = adapter.start(&environment, "rejected", 1, &[]).await;
+    assert!(matches!(
+        result,
+        Err(adx_core::Error::BackendFailure {
+            code: adx_core::BackendFailureCode::FailedPrecondition,
+            ..
+        })
+    ));
+    assert!(!path.exists());
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].mounts[0].create_if_missing);
+}
+
+#[tokio::test]
+async fn host_path_creation_restore_without_settlement_reconciles_before_a_new_execution() {
+    let server = Server {
+        host_path_creation: true,
+        unsettled_error: Arc::new(Mutex::new(Some(tonic::Code::FailedPrecondition))),
+        ..Default::default()
+    };
+    let (adapter, _harness) = connect(server.clone()).await;
+    let root = tempfile::tempdir().unwrap();
+    let leaf = root.path().join("leaf");
+    let mut environment = spec();
+    environment.execution.mounts.push(local_directory(&leaf));
+    let restore = |id, generation| adapter.restore(&environment, id, generation, &[], root.path());
+
+    server.release.add_permits(2);
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::BackendFailure {
+            code: adx_core::BackendFailureCode::FailedPrecondition,
+            ..
+        })
+    ));
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::Unavailable(message)) if message.contains("requires reconciliation")
+    ));
+    assert_eq!(server.starts.lock().unwrap().len(), 1);
+    assert!(!leaf.exists());
+
+    adapter.remove("rejected").await.unwrap();
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.starts_with("list:")));
+    *server.unsettled_error.lock().unwrap() = None;
+    assert!(matches!(
+        restore("rejected", 1).await,
+        Err(adx_core::Error::Conflict)
+    ));
+    assert_eq!(server.starts.lock().unwrap().len(), 1);
+    restore("recovered", 2).await.unwrap();
+    adapter.remove("recovered").await.unwrap();
+    assert!(!leaf.exists());
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert!(starts
+        .iter()
+        .all(|s| s.checkpoint_info.is_some() && s.mounts[0].create_if_missing));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn host_path_creation_legacy_worker_keeps_leaf_only_and_sends_no_intent() {
+    use std::os::unix::fs::MetadataExt;
+
+    for runtime_snapshot in [
+        None,
+        Some(Ok(ListAvailableRuntimesResponse {
+            runtime_classes: vec!["runsc".into()],
+            ..Default::default()
+        })),
+        Some(Err(Status::unimplemented("legacy runtime discovery"))),
+    ] {
+        let server = Server {
+            runtime_snapshot,
+            ..Default::default()
+        };
+        let (adapter, _harness) = connect(server.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let owner = root.path().metadata().unwrap();
+        let mut environment = spec();
+        environment
+            .execution
+            .mounts
+            .push(local_directory(&root.path().join("absent/leaf")));
+        assert!(adapter.start(&environment, "nested", 1, &[]).await.is_err());
+        assert!(!root.path().join("absent").exists());
+        assert!(server.starts.lock().unwrap().is_empty());
+
+        let leaf = root.path().join("leaf");
+        let mut mount = local_directory(&leaf);
+        let options = mount.create_options.as_mut().unwrap();
+        options.uid = owner.uid();
+        options.gid = owner.gid();
+        environment.execution.mounts[0] = mount;
+        adapter.start(&environment, "leaf", 1, &[]).await.unwrap();
+        adapter.remove("leaf").await.unwrap();
+        let before = leaf.metadata().unwrap();
+        assert!(before.is_dir());
+        assert_eq!(
+            (before.uid(), before.gid(), before.mode() & 0o777),
+            (owner.uid(), owner.gid(), 0o750)
+        );
+
+        environment.execution.mounts[0]
+            .create_options
+            .as_mut()
+            .unwrap()
+            .mode = "0700".into();
+        server.release.add_permits(1);
+        adapter.start(&environment, "retry", 2, &[]).await.unwrap();
+        let after = leaf.metadata().unwrap();
+        assert_eq!(
+            (after.ino(), after.uid(), after.gid(), after.mode()),
+            (before.ino(), before.uid(), before.gid(), before.mode())
+        );
+        let starts = server.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        for request in starts.iter() {
+            assert!(!request.mounts[0].create_if_missing);
+            assert!(request.mounts[0].create_options.is_none());
+        }
     }
 }
 
@@ -1181,7 +1679,7 @@ async fn every_start_error_is_failed_and_absence_allows_cleanup() {
         // Every failed create is terminal for this execution identity.
         // A definite rejection needs no late-result cleanup retry.
         let (adapter, _server) = connect(Server {
-            unsettled_error: Some(code),
+            unsettled_error: Arc::new(Mutex::new(Some(code))),
             ..Default::default()
         })
         .await;
@@ -1273,6 +1771,12 @@ async fn daemon_reconnect_adopts_preserved_runtime_without_second_start() {
     assert_eq!(observed[0].runtime_id, "i-1");
     assert_eq!(observed[0].generation, 1);
     assert!(reconnected.is_running("i-1").await.unwrap());
+    assert_eq!(
+        adxlet::dynamic_memory::MemoryBackend::sandbox_id(&reconnected, "i-1")
+            .await
+            .as_deref(),
+        Some("generated-backend-id")
+    );
     assert_eq!(
         server
             .requests
@@ -1954,7 +2458,7 @@ async fn backend_start_errors_preserve_non_timeout_status_and_message() {
         tonic::Code::DeadlineExceeded,
     ] {
         let (adapter, _server) = connect(Server {
-            unsettled_error: Some(code),
+            unsettled_error: Arc::new(Mutex::new(Some(code))),
             ..Default::default()
         })
         .await;
@@ -1997,37 +2501,6 @@ async fn backend_transport_failure_remains_unavailable() {
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert!(status.message().contains("sandboxd transport"));
     assert!(adx_protocol::deadline_failure(&status).is_none());
-}
-
-#[tokio::test]
-async fn mixed_router_delete_before_start_fences_jiuwenbox_too() {
-    let (sandboxd, _harness) = connect(Server::default()).await;
-    let directory = tempfile::tempdir().unwrap();
-    let config = serde_json::from_value(serde_json::json!({
-        "socket": directory.path().join("unused.sock"),
-        "state_dir": directory.path().join("journal"),
-        "bootstrap": {"image":directory.path().join("unused.erofs"),"sha256":"a".repeat(64),"target":"/__adx","command":["/__adx/usr/local/bin/adx-execd"]},
-        "classes": {"supervisor":{"images":{"execd:test":{}}}}
-    })).unwrap();
-    let jiuwenbox = adxlet::jiuwenbox::Jiuwenbox::with_host(
-        config,
-        Config::default(),
-        Arc::new(adxlet::jiuwenbox::host::LinuxHost),
-    )
-    .await
-    .unwrap();
-    let router =
-        adxlet::runtime_router::RuntimeRouter::new(Some(sandboxd), Some(jiuwenbox.clone()))
-            .unwrap();
-    router.remove("i-1").await.unwrap();
-    assert!(jiuwenbox.owns("i-1").await.unwrap());
-    let mut wanted = spec();
-    wanted.runtime_class = "supervisor".into();
-    wanted.resources.disk_bytes = 0;
-    assert!(matches!(
-        router.start(&wanted, "i-1", 1, &[]).await,
-        Err(adx_core::Error::Conflict)
-    ));
 }
 
 #[tokio::test]
@@ -2473,4 +2946,248 @@ fn source_bounded_execd_replies_survive_policy_replacement() {
         }
     }
     assert_eq!(traffic.rules.len(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root-owned Linux bind tree"]
+async fn execd_bind_create_restore_and_session_measurements() {
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let rootfs = tmp.path().join("root.img");
+    let mut image = vec![0; 1024];
+    image.extend([0xe2, 0xe1, 0xf5, 0xe0]);
+    fs::write(&rootfs, &image).unwrap();
+    let elf = fs::read("/bin/sh").unwrap();
+    let digest = format!("{:x}", Sha256::digest(&elf));
+    let init = tmp.path().join("init/adx-init");
+    fs::create_dir(init.parent().unwrap()).unwrap();
+    fs::write(&init, &elf).unwrap();
+    for path in init.ancestors().take(2) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let tree = tmp.path().join("execd").join(&digest);
+    let binary = tree.join("usr/local/bin/adx-execd");
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::write(&binary, &elf).unwrap();
+    for path in binary.ancestors().take(5) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let config = Config {
+        runtime_profile: Some(serde_json::from_value(serde_json::json!({
+            "rootfs":{"runtime_class":"runsc","type":"local","path":rootfs},
+            "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
+        })).unwrap()),
+        checkpoint_runtime_binaries: [("runsc".into(),"/bin/sh".into())].into(),
+        ..Default::default()
+    };
+    let mut environment = spec();
+    environment.runtime_profile = config.runtime_profile.clone();
+    environment.image = format!("app@sha256:{}", "d".repeat(64));
+    let server = Server::default();
+    let backend = serde_json::from_value(serde_json::json!({
+        "socket":tmp.path().join("j.sock"),"state_dir":tmp.path().join("jiu"),
+        "classes":{"supervisor":{"images":{"execd:test":{}}}}
+    }))
+    .unwrap();
+    let jiuwenbox = adxlet::jiuwenbox::Jiuwenbox::with_host(
+        backend,
+        config.clone(),
+        Arc::new(adxlet::jiuwenbox::host::LinuxHost),
+    )
+    .await
+    .unwrap();
+    let (adapter, _harness) = connect_config(server.clone(), config).await;
+    let labels = adapter.recovery_labels();
+    let mixed =
+        adxlet::runtime_router::RuntimeRouter::new(Some(adapter.clone()), Some(jiuwenbox)).unwrap();
+    assert_eq!(mixed.recovery_labels(), labels);
+    assert!(mixed.checkpoint_supported("supervisor").await.is_err());
+    // Delete-before-start must fence both backends on a mixed node.
+    mixed.remove("i-1").await.unwrap();
+    let mut wanted = spec();
+    wanted.runtime_class = "supervisor".into();
+    wanted.resources.disk_bytes = 0;
+    wanted.runtime_profile = environment.runtime_profile.clone();
+    wanted
+        .runtime_profile
+        .as_mut()
+        .unwrap()
+        .select_runtime("supervisor");
+    assert!(matches!(
+        mixed.start(&wanted, "i-1", 1, &[]).await,
+        Err(adx_core::Error::Conflict)
+    ));
+
+    assert!(!labels.contains_key("ADX_RECOVERY_EXECD_HISTORY"));
+    assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
+    assert!(labels.contains_key("ADX_RECOVERY_ROOTFS_SHA256"));
+    let profile = adapter.recovery_profile(&environment, None).unwrap();
+    assert_eq!(profile["ADX_RECOVERY_OCI_ROOTFS"], environment.image);
+    assert!(!profile.contains_key("ADX_RECOVERY_ROOTFS_PATH"));
+    adapter
+        .start(&environment, "bind-create", 1, &[])
+        .await
+        .unwrap();
+    adapter.remove("bind-create").await.unwrap();
+    server.release.add_permits(1);
+    adapter
+        .restore(&environment, "bind-restore", 2, &[], tmp.path())
+        .await
+        .unwrap();
+    adapter.remove("bind-restore").await.unwrap();
+    {
+        let starts = server.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[1].checkpoint_info.is_some());
+        for request in starts.iter() {
+            assert_eq!(request.mounts.len(), 2);
+            assert_eq!(request.mounts[1].target, "/__adx_init");
+            let mount = &request.mounts[0];
+            assert_eq!(mount.r#type, "bind");
+            assert_eq!(mount.target, "/__adx");
+            assert_eq!(mount.options, ["ro", "bind"]);
+            assert_eq!(
+                mount.source,
+                Some(mount::Source::HostPath(tree.to_str().unwrap().into()))
+            );
+        }
+    }
+    let mut default = environment.clone();
+    default.image.clear();
+    let root = adapter.recovery_profile(&default, None).unwrap();
+    assert_eq!(root["ADX_RECOVERY_EXECD_SHA256"], digest);
+    fs::write(&rootfs, b"different root").unwrap();
+    assert_eq!(
+        adapter.recovery_profile(&environment, None).unwrap(),
+        profile
+    );
+    assert!(adapter.recovery_profile(&default, None).is_err());
+    fs::write(&rootfs, image).unwrap();
+    fs::write(tree.join("extra"), b"").unwrap();
+    assert!(adapter.recovery_profile(&environment, None).is_err());
+    fs::remove_file(tree.join("extra")).unwrap();
+    fs::write(&binary, [&elf[..], b"drift"].concat()).unwrap();
+    assert!(adapter.recovery_profile(&environment, None).is_err());
+    fs::remove_file(&binary).unwrap();
+    assert!(adapter.recovery_profile(&environment, None).is_err());
+    assert!(adapter.recovery_profile(&default, None).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root and ADX_EXECD_FIXTURE"]
+async fn historical_execd_survives_restore_recapture_and_restart() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    let fixture = PathBuf::from(std::env::var("ADX_EXECD_FIXTURE").unwrap());
+    let root = fixture.join("B");
+    let a = fs::read_to_string(fixture.join("A/digest")).unwrap();
+    let b = fs::read_to_string(root.join("digest")).unwrap();
+    assert_ne!(a, b);
+    let tree = root.join("execd").join(&b);
+    let history = root.join("execd").join(&a);
+    let rootfs = root.join("root.img");
+    let mut image = vec![0; 1024];
+    image.extend([0xe2, 0xe1, 0xf5, 0xe0]);
+    fs::write(&rootfs, image).unwrap();
+    let init = root.join("init/adx-init");
+    fs::create_dir_all(init.parent().unwrap()).unwrap();
+    fs::copy("/bin/true", &init).unwrap();
+    for path in init.ancestors().take(2) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let config = Config {
+        execd_cache_bytes: 512 * 1024 * 1024,
+        runtime_profile: Some(serde_json::from_value(serde_json::json!({
+            "rootfs":{"runtime_class":"runsc","type":"local","path":rootfs},
+            "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
+        })).unwrap()),
+        checkpoint_runtime_binaries: [("runsc".into(),"/bin/sh".into())].into(),
+        ..Default::default()
+    };
+    let mut current = spec();
+    current.image.clear();
+    current.runtime_profile = config.runtime_profile.clone();
+    let server = Server::default();
+    let (adapter, _harness) = connect_config(server.clone(), config).await;
+    assert_eq!(
+        adapter.recovery_labels()["ADX_RECOVERY_EXECD_HISTORY"],
+        root.to_str().unwrap()
+    );
+    let mut old = current.clone();
+    old.runtime_profile.as_mut().unwrap().bootstrap.root = history.display().to_string();
+    assert_eq!(adapter.recovery_labels()["ADX_RECOVERY_EXECD_SHA256"], b);
+    assert!(adapter.start(&old, "reject", 1, &[]).await.is_err());
+    adapter.start(&current, "new", 1, &[]).await.unwrap();
+    adapter.remove("new").await.unwrap();
+    server.release.add_permits(1);
+    old.lifecycle.restart = Some(adx_core::lifecycle::RestartPolicy {
+        max_attempts: 1,
+        initial_backoff_seconds: 1,
+        max_backoff_seconds: 1,
+    });
+    let ip = adapter.restore(&old, "i-2", 2, &[], &root).await.unwrap();
+    let measured = adapter.recovery_profile(&old, None).unwrap();
+    assert_eq!(measured["ADX_RECOVERY_EXECD_SHA256"], a);
+    assert_eq!(
+        measured["ADX_RECOVERY_ROOTFS_PATH"],
+        rootfs.to_str().unwrap()
+    );
+    assert_eq!(
+        adapter.recovery_profile(&current, None).unwrap()["ADX_RECOVERY_EXECD_SHA256"],
+        b
+    );
+    // Lose the restored execution before reconciliation. The policy must
+    // start a fresh runtime with A, without replaying the checkpoint.
+    *server.running.lock().unwrap() = false;
+    let node = lifecycle_node(adapter, &Arc::new(LifecycleHooks::default()));
+    let assignment = Assignment {
+        generation: 2,
+        ..lifecycle_assignment()
+    };
+    node.reconcile(vec![EnvironmentRecord {
+        spec: old.clone(),
+        assignment: assignment.clone(),
+        runtime: adx_core::Runtime {
+            id: "i-2".into(),
+            ip: Some(ip),
+        },
+        state: EnvironmentState::Running,
+        revision: 2,
+        resources_held: true,
+        restart_attempts: 0,
+        restart_pending: false,
+        observation: None,
+        execution_artifacts: vec![],
+        checkpoint: None,
+        snapshot_source: None,
+        failure: None,
+        last_operation: None,
+    }])
+    .await
+    .unwrap();
+    let handle = node.environment(old, assignment).unwrap();
+    assert!(handle.sync().await.unwrap().record.restart_pending);
+    server.release.add_permits(1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    handle.tick().await.unwrap();
+    let restarted = handle.sync().await.unwrap().record;
+    assert_eq!(restarted.state, EnvironmentState::Running);
+    assert_eq!(restarted.restart_attempts, 1);
+    assert_ne!(restarted.runtime.id, "i-2");
+    let starts = server.starts.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert!(starts[1].checkpoint_info.is_some());
+    assert!(starts[2].checkpoint_info.is_none());
+    for (request, path) in starts.iter().zip([&tree, &history, &history]) {
+        assert_eq!(request.mounts.len(), 2);
+        assert_eq!(
+            request.mounts[0].source,
+            Some(mount::Source::HostPath(path.display().to_string()))
+        );
+        assert_eq!(request.mounts[1].target, "/__adx_init");
+    }
 }

@@ -50,13 +50,15 @@ Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate f
 
 API Server embeds Ingress by default, and adxlet embeds Relay by default. Both pairs keep the same contracts when configured as separate processes.
 
+[Demand admission for runsc](gateway/apiserver/docs/environment-lifecycle-api.md#runsc-demand-admission) lets callers specify only CPU and memory limits in a configured pool. Coordinator and adxlet both check recent pool measurements. The optional policy uses the existing memory control loop and sandboxd. An [optional return forecast](gateway/apiserver/docs/environment-lifecycle-api.md#optional-llm-return-forecasts) from llm-transducer helps choose among feasible nodes. Progressive [start pacing](gateway/apiserver/docs/environment-lifecycle-api.md#start-pacing) uses CPU pressure or measured spare CPU when PSI is unavailable. Under overload, [bounded short job turns](gateway/apiserver/docs/environment-lifecycle-api.md#queue-order-under-overload) use recent placement duration within a tenant and priority. Both the batch and fallback drivers park a single-shard demand-only queue when no start budget remains. Predictive pacing supports [tool-specific CPU and memory estimates](gateway/apiserver/docs/environment-lifecycle-api.md#tool-specific-return-demand).
+
 An opt-in experimental [E2B compatibility profile](docs/deployment/e2b-compatibility.md) adds E2B management adapters, a pinned guest envd service, token-aware routing and durable runtime deadlines. It also adapts tenant-bound API key management and IPv4/CIDR egress policies to native ADX services. The guide collects deployment instructions, supported scope, validation entrypoints and capability limits.
 
 ## 📦 Installation
 
 ADX core release packages (`ADX_WITH_AGENT=0`, the default) target Linux and contain `adx-coordinator`, `adxlet` (embedded Relay by default), `adx-apiserver` (embedded Ingress by default), the optional standalone `adx-ingress` and `adx-relay` binaries, `adxctl`, the read-only [`adx-inspect`](docs/deployment/adx-inspect.md), Execd, the Python Environment SDK, and managed Redis with `redis-cli`. Setting `ADX_WITH_AGENT=1` additionally ships `adx-activator` and `adx-run-ingress` from [`recipes/adx-run/`](recipes/adx-run/README.md). The debug forwarder is a source-build tool. sandboxd remains independently managed and is pinned by [`third_party/sandboxd/source.json`](third_party/sandboxd/source.json).
 
-The opt-in [Jiuwenbox adapter](docs/testing/jiuwenbox-runtime.md) supports the `supervisor` and `conch` classes using independently managed Jiuwenbox/Conch services. Execd uses a separately mounted EROFS artifact. See the [runtime acceptance tools](build/e2e/jiuwenbox/README.md) for deployment prerequisites and reproducible checks.
+The opt-in [Jiuwenbox adapter](docs/testing/jiuwenbox-runtime.md) supports the `supervisor` and `conch` classes using independently managed Jiuwenbox/Conch services. Both classes mount the deployed Execd directory read-only and start the binary directly. See the [runtime acceptance tools](build/e2e/jiuwenbox/README.md) for deployment prerequisites and reproducible checks.
 
 ```sh
 mkdir adx-release
@@ -126,7 +128,9 @@ finally:
     environment.kill()
 ```
 
-The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
+The packaged Linux rootfs contains no Execd. For local roots, `adxctl` derives the Execd directory from `package_dir` unless you specify `runtime_profile.bootstrap`. On upgrade, `adxctl` recognizes the [old shared RootFS bootstrap](docs/deployment/runtime-environment.md) and selects the packaged bind mounts in memory. Ordinary runsc nodes mount Execd and a separate namespace init read-only for both default and custom roots. The image must be supported by the configured sandboxd and [ADX Runtime Environment](docs/deployment/runtime-environment.md). See the [Environment SDK guide](platform/sdk/environment/python/README.md) for pause/resume, reusable snapshots, placement, mounts, network configuration, data-plane security, and retry semantics.
+
+For runsc bind mounts, shared checkpoint storage (distributed filesystems or S3 with a fixed endpoint) enables Execd history by default. Set `execd_cache_bytes: 0` on adxlet to disable it.
 
 ## 🏗️ Deployment options
 

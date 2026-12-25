@@ -109,8 +109,7 @@ services:
       loopback_http: true
       workspace_affinity:
         root: /home/agentos/users
-        endpoints:
-          - http://127.0.0.1:18889
+        # Default: local port 18889 using the API server internal security mode.
         timeout_seconds: 3
         on_error: fail_open
   - id: ingress
@@ -154,11 +153,11 @@ runtime_profile:
     path: /opt/adx/current/runtime/adx-runtime-rootfs.img
     readonly: false
   bootstrap:
-    type: erofs
-    root: /opt/adx/current/runtime/adx-runtime-rootfs.img
+    type: bind
+    root: /opt/adx/runtime/execd
     target: /__adx
     entrypoint:
-      - /__adx/usr/local/bin/adx-execd
+      - /__adx_init/adx-init
     image_process_config: /etc/adx-image-process.json
   env:
     PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

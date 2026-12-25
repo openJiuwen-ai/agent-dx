@@ -84,7 +84,7 @@ Base path: `/api/environment/v1/environments` on `ADX_SERVER_ADDRESS`.
 `cpu_limit`, `mem_limit`, `storage_limit_mb`, `env`, `mounts`, `extra_config`,
 `tunnel`, and the
 optional per-environment `dataPlane` security policy. Python exposes the latter as
-`DataPlaneSecurityPolicy`; the client model accepts `tls` and `tls-token`, but per-environment policy is rejected by the new control backend. Direct remains TLS with authentication. Mounts, extra_config, public ports and independent limits in the retained schema are also not supported by this server.
+`DataPlaneSecurityPolicy`; the client model accepts `tls` and `tls-token`, but per-environment policy is rejected by the new control backend. Direct remains TLS with authentication. For a fresh runsc environment in a [demand admission pool](../../../gateway/apiserver/docs/environment-lifecycle-api.md#runsc-demand-admission), specify `cpu_limit` (millicores) and `mem_limit` (MiB). These positive limits take precedence over older SDK defaults in `cpu` and `memory`. They are ceilings and do not guarantee capacity at every instant.
 Frontend owns internal EXECD port environment injection (`EXECD_HTTP_PORT`,
 `EXECD_TUNNEL_WS_PORT`, `EXECD_TUNNEL_HTTP_PORT`); SDK callers should request
 features declaratively instead of setting those ports.

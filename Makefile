@@ -26,7 +26,8 @@ E2E_PROFILE ?= standalone
 E2E_CGROUPNS ?= private
 K8S_E2E_PROFILE ?= k8s-basic
 RUST_POLICY_PACKAGES := -p adx-apiserver -p adx-deployment -p adx-coordinator \
-	-p adxlet -p adx-core -p adx-discovery -p adx-observability \
+	-p adx-egress \
+	-p adxlet -p adx-core -p adx-credential-provider -p adx-discovery -p adx-observability \
 	-p adx-protocol -p adx-scheduling
 ifneq ($(origin ADX_WITH_DFS),undefined)
 $(error ADX_WITH_DFS was replaced by ADX_WITH_AFS; update the caller)

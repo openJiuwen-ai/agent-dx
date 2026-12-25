@@ -5,6 +5,7 @@ use crate::{storage::StoredSnapshot, VolumePlacement};
 use tokio::sync::MutexGuard;
 
 struct Inputs {
+    scheduler_only: bool,
     specs: BTreeMap<String, EnvironmentSpec>,
     nodes: BTreeMap<String, StoredNode>,
     live: BTreeMap<String, LiveNode>,
@@ -16,6 +17,7 @@ struct Inputs {
 impl Inputs {
     fn take(state: &mut State) -> Self {
         Self {
+            scheduler_only: state.scheduler_only,
             specs: std::mem::take(&mut state.specs),
             nodes: std::mem::take(&mut state.nodes),
             live: std::mem::take(&mut state.live),
@@ -47,6 +49,7 @@ struct Prepared {
 }
 
 impl Prepared {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         mut saved: StoredSnapshot,
         inputs: &Inputs,
@@ -55,6 +58,7 @@ impl Prepared {
         placement: Placement,
         heartbeat_timeout: Duration,
         owners: BTreeMap<String, Option<adx_core::volumes::Occupancy>>,
+        active_migrations: Vec<crate::elasticity::MigrationRecord>,
     ) -> Result<Self> {
         let current = lifecycle.environments.snapshot();
         // Preserve dispatched, not-yet-published assignments only when both
@@ -91,6 +95,13 @@ impl Prepared {
             }
         }
         let mut scheduler = Coordinator::restore(&saved, placement)?;
+        let initial_headroom_bps = session.emergency_headroom_bps();
+        if initial_headroom_bps > 0 {
+            scheduler.set_default_emergency_headroom_bps(initial_headroom_bps);
+        }
+        for mig in &active_migrations {
+            scheduler.sync_migration_hold(mig);
+        }
         scheduler.use_generation_source(session.clone());
         for (id, node) in &mut saved.nodes {
             // A maintenance receipt can predate a heartbeat that closed admission.
@@ -173,7 +184,11 @@ impl Inner {
             if !state.needs_recovery && state.session.inspection_ready().await {
                 return Ok(state);
             }
-            state.set_recovery(true);
+            if state.scheduler_only {
+                state.recover_scheduler();
+            } else {
+                state.set_recovery(true);
+            }
             if state.recovery_generation_exhausted {
                 return Err(Error::Unavailable(
                     "Coordinator recovery generation exhausted".into(),
@@ -209,8 +224,17 @@ impl Inner {
     ) -> Result<()> {
         let loaded = async {
             session.claim_barrier().await?;
-            session.refresh_inspection_inventory().await?;
+            let reuse = inputs.scheduler_only && session.inventory_quiescent();
+            adx_observability::info!(
+                scheduler_only = inputs.scheduler_only,
+                reuse,
+                "Coordinator recovery scope"
+            );
+            if !reuse {
+                session.refresh_inspection_inventory().await?;
+            }
             let (saved, transport) = session.coordinator_recovery_snapshot().await?;
+            let active_migrations = session.active_migrations().await?;
             let revision = saved.revision;
             let owners = if inputs.waiters.is_empty() {
                 BTreeMap::new()
@@ -232,6 +256,7 @@ impl Inner {
                     placement,
                     heartbeat_timeout,
                     owners,
+                    active_migrations,
                 );
                 #[cfg(test)]
                 if let Some(pause) = pause {
@@ -251,7 +276,10 @@ impl Inner {
         let valid = state.session.epoch() == session.epoch()
             && state.recovery_generation == generation
             && Arc::ptr_eq(&state.lifecycle, &lifecycle)
-            && state.needs_recovery;
+            && state.needs_recovery
+            && (loaded.is_err()
+                || session.inspection_ready().await
+                    && (!inputs.scheduler_only || session.inventory_quiescent()));
         if !valid {
             inputs.restore(&mut state);
             state.recovery_backoff.defer();

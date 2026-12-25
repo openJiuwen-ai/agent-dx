@@ -158,33 +158,46 @@ fn read_namespace_scope(root: &Path) -> Result<String> {
     Ok(format!("fs:{id}"))
 }
 
+// Publish complete bytes without overwriting a concurrent writer. Only the
+// archive caller can verify a winner after an ambiguous AFS EBUSY response.
+pub(super) fn publish_new(
+    path: &Path,
+    temp: &Path,
+    data: &[u8],
+    verify_winner: bool,
+) -> std::io::Result<bool> {
+    use std::fs;
+    use std::io::{ErrorKind, Write};
+    let mut file = fs::File::create_new(temp)?;
+    let result = (|| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        let created = match fs::hard_link(temp, path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+            Err(e) if verify_winner && e.kind() == ErrorKind::ResourceBusy => false,
+            Err(e) => return Err(e),
+        };
+        if created || verify_winner {
+            fs::File::open(path.parent().ok_or(ErrorKind::InvalidInput)?)?.sync_all()?;
+        }
+        Ok(created)
+    })();
+    drop(file);
+    let cleanup = fs::remove_file(temp);
+    let created = result?;
+    if !verify_winner {
+        cleanup?;
+    }
+    Ok(created)
+}
+
 fn namespace_scope(root: &Path) -> Result<String> {
     let identity = root.join("store-scope");
     if !identity.try_exists().map_err(io_error)? {
-        use std::io::Write;
         let id = uuid::Uuid::new_v4().to_string();
         let staged = root.join(format!(".store-scope-{id}"));
-        let result = (|| {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged)
-                .map_err(io_error)?;
-            file.write_all(id.as_bytes()).map_err(io_error)?;
-            file.sync_all().map_err(io_error)?;
-            // Publish complete bytes without replacing a concurrent opener's identity.
-            match std::fs::hard_link(&staged, &identity) {
-                Ok(()) => std::fs::File::open(root)
-                    .map_err(io_error)?
-                    .sync_all()
-                    .map_err(io_error),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                Err(error) => Err(io_error(error)),
-            }
-        })();
-        let cleanup = std::fs::remove_file(staged).map_err(io_error);
-        result?;
-        cleanup?;
+        publish_new(&identity, &staged, id.as_bytes(), false).map_err(io_error)?;
     }
     read_namespace_scope(root)
 }
@@ -215,6 +228,11 @@ pub(crate) fn sync_inventory(
 }
 #[async_trait]
 impl CheckpointAccess for FilesystemCheckpointStore {
+    fn execd_store(&self) -> Result<super::execd::Store> {
+        self.ready()?;
+        Ok(super::execd::Store::Filesystem(self.root.clone()))
+    }
+
     fn storage_alias(&self) -> &str {
         &self.alias
     }

@@ -92,6 +92,7 @@ dependencies = [
  "opentelemetry_sdk 0.31.0",
  "prost 0.13.5",
  "redis",
+ "reqwest 0.13.5",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -117,6 +118,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "adx-credential-provider"
+version = "0.1.0"
+dependencies = [
+ "adx-core",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -156,6 +167,26 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "adx-egress"
+version = "0.1.0"
+dependencies = [
+ "adx-core",
+ "adx-observability",
+ "adx-protocol",
+ "adx-transport",
+ "async-trait",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "socket2 0.6.5",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tower 0.5.3",
 ]
 
 [[package]]
@@ -283,6 +314,7 @@ dependencies = [
  "adx-checkpoint-storage",
  "adx-core",
  "adx-discovery",
+ "adx-egress",
  "adx-observability",
  "adx-process",
  "adx-protocol",
@@ -317,6 +349,7 @@ dependencies = [
  "tonic 0.12.3",
  "tonic-build 0.12.3",
  "tower 0.5.3",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -336,10 +369,12 @@ dependencies = [
  "bao-tree",
  "blake3",
  "clap",
+ "crc-fast",
  "crc32c",
  "etcd-client 0.21.1",
  "fuser",
  "futures-util",
+ "http-body",
  "hyper-util",
  "im",
  "io-uring",
@@ -360,6 +395,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "toml",
  "tonic 0.14.6",
@@ -1358,6 +1394,7 @@ version = "0.1.0"
 dependencies = [
  "adx-core",
  "adx-discovery",
+ "adx-egress",
  "adx-observability",
  "adx-process",
  "adx-protocol",
@@ -1394,6 +1431,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2",
+ "socket2 0.6.5",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

@@ -71,7 +71,7 @@ impl Catalog {
                 );
             }
             if r.resources_held {
-                scalar.restore(&r.runtime.id, r.spec.resources)?;
+                scalar.restore(&r.runtime.id, crate::initial_booked_resources(&r.spec))?;
                 cards.restore(&r.runtime.id, &r.assignment.devices)?;
             }
             catalog.insert(r.spec.id.clone(), r);

@@ -18,7 +18,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let driver = Jiuwenbox::connect(
         config,
         LaunchConfig {
-            command: vec![],
+            runtime_profile: Some(serde_json::from_str(
+                &std::env::args().nth(2).ok_or("runtime profile required")?,
+            )?),
             rpc_timeout: Duration::from_secs(90),
             ..Default::default()
         },

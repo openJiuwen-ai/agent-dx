@@ -1,6 +1,9 @@
 //! Atomic ownership transfer after the source execution has been invalidated.
 use super::*;
-use adx_core::checkpoint::{immutable_oci_rootfs, RECOVERY_OCI_NODE, RECOVERY_OCI_ROOTFS};
+use adx_core::checkpoint::{
+    immutable_oci_rootfs, RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256, RECOVERY_OCI_NODE,
+    RECOVERY_OCI_ROOTFS,
+};
 use std::borrow::Cow;
 
 /// Operator-audited capture facts for one immutable shared artifact.
@@ -56,35 +59,35 @@ pub(crate) fn recovery_profile_requirements(
     runtime_class: &str,
     profile: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
-    let keys = [
-        format!("ADX_RECOVERY_RUNTIME_{runtime_class}"),
-        "ADX_RECOVERY_ROOTFS_SHA256".to_string(),
-        "ADX_RECOVERY_ROOTFS_PATH".to_string(),
-    ];
-    let mut required = BTreeMap::new();
-    for key in keys {
-        let value = profile
-            .get(&key)
-            .filter(|value| !value.is_empty())
+    measured_requirements(runtime_class, profile, true)
+}
+
+fn measured_requirements(
+    runtime_class: &str,
+    profile: &BTreeMap<String, String>,
+    include_root: bool,
+) -> Result<BTreeMap<String, String>> {
+    let fingerprint = |key: &str| {
+        profile
+            .get(key)
+            .filter(|v| adx_core::checkpoint::is_sha256(v))
+            .cloned()
             .ok_or_else(|| {
-                Error::Invalid("checkpoint recovery compatibility evidence is missing".into())
-            })?;
-        if key != "ADX_RECOVERY_ROOTFS_PATH"
-            && (value.len() != 64
-                || !value
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        {
-            return Err(Error::Invalid(
-                "invalid checkpoint recovery fingerprint".into(),
-            ));
-        }
-        required.insert(key, value.clone());
-    }
-    if !std::path::Path::new(&required["ADX_RECOVERY_ROOTFS_PATH"]).is_absolute() {
-        return Err(Error::Invalid(
-            "invalid checkpoint recovery rootfs path".into(),
-        ));
+                Error::Invalid(format!("missing or invalid checkpoint fingerprint: {key}"))
+            })
+    };
+    let runtime = format!("ADX_RECOVERY_RUNTIME_{runtime_class}");
+    let mut required = BTreeMap::from([(runtime.clone(), fingerprint(&runtime)?)]);
+    if include_root {
+        let path = profile
+            .get("ADX_RECOVERY_ROOTFS_PATH")
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .ok_or_else(|| Error::Invalid("invalid checkpoint recovery rootfs path".into()))?;
+        required.insert("ADX_RECOVERY_ROOTFS_PATH".into(), path.clone());
+        required.insert(
+            "ADX_RECOVERY_ROOTFS_SHA256".into(),
+            fingerprint("ADX_RECOVERY_ROOTFS_SHA256")?,
+        );
     }
     Ok(required)
 }
@@ -92,24 +95,41 @@ pub(crate) fn recovery_profile_requirements(
 pub(crate) fn checkpoint_requirements(
     spec: &EnvironmentSpec,
     profile: &BTreeMap<String, String>,
+    before_pause: bool,
 ) -> Result<BTreeMap<String, String>> {
-    let mut required = recovery_profile_requirements(&spec.runtime_class, profile)?;
-    let path = &required["ADX_RECOVERY_ROOTFS_PATH"];
-    if spec.runtime_profile.as_ref().is_some_and(|runtime| {
-        runtime.rootfs.runtime_class != spec.runtime_class
-            || runtime.rootfs.r#type != "local"
-            || runtime.rootfs.path != *path
-            || runtime.bootstrap.r#type != "erofs"
-            || runtime.bootstrap.root != *path
-    }) {
-        return Err(Error::Invalid(
-            "checkpoint recovery requires a verified execution rootfs".into(),
-        ));
+    let invalid =
+        || Error::Invalid("checkpoint recovery requires a verified execution rootfs".into());
+    if let Some(runtime) = &spec.runtime_profile {
+        runtime.validate()?;
+        if runtime.rootfs.runtime_class != spec.runtime_class || runtime.rootfs.r#type != "local" {
+            return Err(invalid());
+        }
     }
-    if !spec.image.is_empty() || spec.execution.rootfs.is_some() {
-        let image = immutable_oci_rootfs(spec).ok_or_else(|| {
-            Error::Invalid("checkpoint recovery requires a verified execution rootfs".into())
-        })?;
+    let bind = spec.execd_bind();
+    let include_root = bind.is_none() || !spec.custom_rootfs();
+    let mut required = measured_requirements(&spec.runtime_class, profile, include_root)?;
+    if include_root
+        && spec
+            .runtime_profile
+            .as_ref()
+            .is_some_and(|p| p.rootfs.path != required["ADX_RECOVERY_ROOTFS_PATH"])
+    {
+        return Err(invalid());
+    }
+    if let Some(bind) = bind {
+        // A restored instance can run A on a B node. Before Pause only,
+        // use the actual binding if this source can archive it.
+        if !(bind.matches_execd(profile) || before_pause && bind.history_compatible(profile)) {
+            return Err(invalid());
+        }
+        required.insert(RECOVERY_EXECD_BIND.into(), bind.root.clone());
+        required.insert(
+            RECOVERY_EXECD_SHA256.into(),
+            bind.execd_digest().ok_or_else(invalid)?.into(),
+        );
+    }
+    if spec.custom_rootfs() {
+        let image = immutable_oci_rootfs(spec).ok_or_else(invalid)?;
         if profile.get(RECOVERY_OCI_ROOTFS).map(String::as_str) != Some(image) {
             return Err(Error::Invalid(
                 "checkpoint OCI rootfs evidence does not match the execution image".into(),
@@ -125,8 +145,18 @@ pub(crate) fn validate_checkpoint_target(
     checkpoint: &adx_core::RestorePoint,
     target: &StoredNode,
 ) -> Result<()> {
-    let required = checkpoint_requirements(spec, &checkpoint.recovery_profile)?;
-    if checkpoint.artifact.storage == "local"
+    let mut required = checkpoint_requirements(spec, &checkpoint.recovery_profile, false)?;
+    if spec.execd_bind().is_some_and(|bind| {
+        bind.history_compatible(&checkpoint.recovery_profile)
+            && bind.history_compatible(&target.node.labels)
+    }) {
+        required.remove(RECOVERY_EXECD_BIND);
+        required.remove(RECOVERY_EXECD_SHA256);
+    }
+    if (spec.runtime_class == "runsc"
+        && spec.execd_bind().is_none()
+        && target.node.labels.contains_key(RECOVERY_EXECD_BIND))
+        || checkpoint.artifact.storage == "local"
         || checkpoint.artifact.scope.is_empty()
         || target.checkpoint_gc_fenced
         || !target
@@ -168,6 +198,9 @@ impl StoredEnvironment {
         if record.state != EnvironmentState::Paused
             || record.resources_held
             || self.resume.is_none()
+            // A generic recovery cannot publish a completed delivery proof.
+            // Retry locally rather than silently losing the sealed lineage.
+            || self.resume.as_ref()?.operation_id.starts_with("wake-pause-llm-")
             || (!self.invalidated && !self.resume.as_ref()?.local_rejected)
         {
             return None;
@@ -215,7 +248,9 @@ impl Session {
         point: &'a adx_core::RestorePoint,
     ) -> Cow<'a, adx_core::RestorePoint> {
         let artifact = &point.artifact;
-        if !artifact.scope.is_empty() && !point.recovery_profile.is_empty() {
+        if spec.execd_bind().is_some()
+            || (!artifact.scope.is_empty() && !point.recovery_profile.is_empty())
+        {
             return Cow::Borrowed(point);
         }
         let Some(proof) = self
@@ -248,7 +283,7 @@ impl Session {
         replacement: Assignment,
         now: u64,
     ) -> Result<StoredEnvironment> {
-        Box::pin(self.transfer_checkpoint(previous, replacement, now, None, None)).await
+        Box::pin(self.transfer_checkpoint(previous, replacement, now, None, None, None)).await
     }
 
     /// Planned transfer requires a published, stopped source; it never simulates node failure.
@@ -267,6 +302,29 @@ impl Session {
             now,
             Some(resume),
             Some((expected_source_session, expected_target_session)),
+            None,
+        ))
+        .await
+    }
+
+    /// Transfer exactly one stopped model wait. The caller has verified the
+    /// source runtime inventory and both node sessions. Revalidate its entire
+    /// observed record, both sessions and upgrade fences in the ownership CAS.
+    pub(crate) async fn reserve_model_handoff(
+        &self,
+        source: &StoredEnvironment,
+        replacement: Assignment,
+        now: u64,
+        source_session: &str,
+        target_session: &str,
+    ) -> Result<StoredEnvironment> {
+        Box::pin(self.transfer_checkpoint(
+            &source.assignment,
+            replacement,
+            now,
+            Some(false),
+            Some((source_session, target_session)),
+            Some(source),
         ))
         .await
     }
@@ -278,6 +336,7 @@ impl Session {
         now: u64,
         planned_resume: Option<bool>,
         expected_sessions: Option<(&str, &str)>,
+        model_source: Option<&StoredEnvironment>,
     ) -> Result<StoredEnvironment> {
         let (planned, resume) = (planned_resume.is_some(), planned_resume.unwrap_or(true));
         if previous.environment_id != replacement.environment_id
@@ -310,7 +369,26 @@ impl Session {
             let mut stored_environment: StoredEnvironment =
                 decode(environment_value.as_deref().ok_or(Error::NotFound)?)?;
             stored_environment.validate()?;
-            let stopped_revision = if planned {
+            let stopped_revision = if let Some(expected) = model_source {
+                if planned_resume != Some(false)
+                    || expected_sessions.is_none()
+                    || expected != &stored_environment
+                    || expected.resume.is_some()
+                    || expected.model_pause_id().is_none()
+                    || upgrade.as_ref().is_some_and(|u| u.active())
+                {
+                    return Err(Error::Conflict);
+                }
+                let record = expected.result.as_ref().ok_or(Error::Conflict)?;
+                if record.last_operation.is_none()
+                    || record.restart_pending
+                    || record.checkpoint.as_ref().map(|cp| cp.id.as_str())
+                        != expected.model_pause_id()
+                {
+                    return Err(Error::Conflict);
+                }
+                Some(record.revision)
+            } else if planned {
                 let task = upgrade.as_ref().ok_or(Error::Conflict)?;
                 task.require_protocol()?;
                 let operation = task
@@ -348,6 +426,17 @@ impl Session {
                 let source: StoredNode =
                     decode(source_node_value.as_deref().ok_or(Error::NotFound)?)?;
                 let target: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
+                if model_source.is_some()
+                    && [&source, &target].iter().any(|n| {
+                        n.scheduling_paused
+                            || n.retirement.is_some()
+                            || n.process_maintenance.is_some()
+                            || !n.node.available
+                            || n.session.as_ref().is_none_or(|s| !s.routable)
+                    })
+                {
+                    return Err(Error::Conflict);
+                }
                 if source_session.is_empty()
                     || target_session.is_empty()
                     || source
@@ -465,6 +554,23 @@ impl Session {
                 .as_ref()
                 .ok_or(Error::Conflict)?
                 .clone();
+            // Bind proof to a paused-to-paused, source-stopped transfer only.
+            // Do not carry it across a running migration or a recovery retry.
+            let model_pause_id = if planned_resume == Some(false) && stopped_revision.is_some() {
+                stored_environment.model_pause_id().map(str::to_owned)
+            } else {
+                None
+            };
+            if model_source.is_some() {
+                let pause = model_pause_id.as_deref().ok_or(Error::Conflict)?;
+                stored_environment.resume = Some(ResumeIntent {
+                    operation_id: format!("wake-{pause}"),
+                    local_rejected: false,
+                    rejected_nodes: Default::default(),
+                    run_timeout_seconds: None,
+                    retry_after_unix_seconds: 0,
+                });
+            }
             let (checkpoint, snapshot_source) = if source.checkpoint.is_some() {
                 (Some(checkpoint), source.snapshot_source)
             } else {
@@ -501,6 +607,7 @@ impl Session {
                 source: previous.clone(),
                 pending: resume,
                 stopped_source: stopped_revision.is_some(),
+                model_pause_id,
             });
             if let Some(last) = stored_environment
                 .last_interruption
@@ -523,20 +630,28 @@ impl Session {
                 None
             };
 
+            let mut fences = vec![
+                (UPGRADE.into(), upgrade_value.clone()),
+                (
+                    format!("node:{}", previous.node_id),
+                    source_node_value.clone(),
+                ),
+                (format!("node:{}", replacement.node_id), node_value.clone()),
+            ];
+            if model_source.is_some() {
+                let key = membership::env_active_mig_field(&previous.environment_id);
+                if self.store.fields([key.clone()]).await?[0].is_some() {
+                    return Err(Error::Conflict);
+                }
+                fences.push((key, None));
+            }
             if Box::pin(self.assignment_cas_checked(
                 &header,
                 environment_value.as_deref(),
                 &stored_environment,
                 catalog.as_ref(),
                 None,
-                &[
-                    (UPGRADE.into(), upgrade_value.clone()),
-                    (
-                        format!("node:{}", previous.node_id),
-                        source_node_value.clone(),
-                    ),
-                    (format!("node:{}", replacement.node_id), node_value.clone()),
-                ],
+                &fences,
             ))
             .await?
             {

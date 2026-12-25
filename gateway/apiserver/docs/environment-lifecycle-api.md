@@ -92,8 +92,8 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1"]}` (authenticated; no envelope) |
-| Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId` and `failover` | `{"environmentId":"default-name","environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1","host-path-denylist-v1","host-path-lookup-v1","workspace-quota-termination-v1","inline-access-v1"]}` (authenticated; no envelope); node readiness is checked separately |
+| Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId`, `failover` and `access` | `{"environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested; access-managed Environments include `access` with the applied state |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
 | List reusable snapshots | `GET /api/environment/v1/snapshots?name=&environmentId=&pageToken=&pageSize=` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService; a non-empty `environmentId` keeps only snapshots captured from that source Environment |
@@ -258,6 +258,120 @@ separate EXECD HTTP data path.
 For snapshot creation, the enabled oversubscription policy derives each new request from an explicit limit, an explicit request used as the limit, or the saved effective limit, in that order. Without the policy, omitted/zero requests and limits inherit independently and explicit values may change. Limits must cover requests, and runtime restore compatibility is checked separately. Existing Environments and resumes retain their recorded resources.
 
 Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
+
+## Inline access
+
+On runtimes advertising selective delivery, `access` adds HTTP constraints to selected destinations without
+changing the underlying ACL. Omit it to preserve the original network path.
+An empty object is invalid. Provide 1 through 100 rules:
+
+```json
+{
+  "name": "build-agent",
+  "runtime": "runsc",
+  "image": "example/builder:latest",
+  "access": {
+    "inlinePolicy": {
+      "rules": [
+        {
+          "match": {
+            "scheme": "http",
+            "host": "reports.example.test",
+            "port": 80,
+            "method": "POST",
+            "pathExact": "/v1/reports"
+          },
+          "setRequestHeaders": {
+            "X-Report-Source": "build-agent"
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+Each rule requires an exact domain `host`; `scheme` is fixed to `http` and
+defaults to it, `port` defaults to 80, and `method` and `pathExact` are optional.
+`pathExact` starts with `/`, contains no query string and is matched against the
+request path after the query is split off. Rules with the same match criteria
+may not set different headers. `setRequestHeaders` is a case-insensitively
+unique map of header names to non-empty, non-whitespace printable ASCII values
+of at most 8192 bytes without newlines. Control headers such as `Host`,
+`Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade` are rejected.
+Unknown fields inside `access`, `inlinePolicy`, `match` and rules are rejected;
+`access: null` is invalid, and duplicate JSON object keys are rejected.
+
+Configuring `access` requires an administrator API key. Callers without that
+permission receive `PERMISSION_DENIED`. The Coordinator must support `inline-access-v1` and the
+node must advertise the requested runtime in `ADX_INLINE_ACCESS` (for example `v1:runc,runsc`). Legacy `v1` covers runsc only. Use a stateful network policy.
+Access selects a domain and TCP port, not a node alias. The sandbox must resolve
+the name through sandboxd. New connections follow the IPv4 answers learned for
+that sandbox until replaced or expired. Without a live match the original ACL
+applies; default ALLOW can deliver directly. Under default DENY, only an exact
+outbound TCP domain and port permit can be marked for proxying. Access never
+creates a permit under default DENY. DNS expiry or address rotation does not
+reroute an established selective TCP flow or interrupt its in-flight response.
+Explicit ACL changes can still stop the flow. A subsequent HTTP request, even
+on a reused connection, must pass the current Host and destination checks.
+Header values are ordinary configuration,
+not a secret store. The field is never silently dropped. The same `access` value is
+serialized on ordinary creates and snapshot creates; clients must pass it
+explicitly when they want it.
+
+On success the decoded create result reports only the applied state, never header
+values:
+
+```json
+{
+  "environmentId": "build-agent",
+  "status": "running",
+  "requestId": "...",
+  "access": {"revision": 1, "appliedRevision": 1, "state": "applied"}
+}
+```
+
+SSE `final` events use the same response shape. While the tenant and
+`X-Request-Id` association is retained, a valid replay resolves the original
+Environment even if the submitted rules differ. It does not change the rules or
+create another revision. Unmanaged Environments omit `access`. Requesting
+`access` for an existing unmanaged Environment fails with `FAILED_PRECONDITION`.
+Instance and lifecycle views omit rules and header values.
+
+At request time the Egress data plane enforces the rules independently of the
+network ACL, which still applies first. Each HTTP/1.1 request on a managed
+client connection is parsed, re-checked against the current source mapping and
+rules, and forwarded only when its Host, port and resolved destination agree
+with the actual destination endpoint. Other HTTP Hosts on the same endpoint
+receive no injected headers. A method/path miss on a selected Host is denied.
+Same-name headers are replaced case-insensitively. No
+authorization or header value carries over to the next request on a reused
+connection. Policy, destination verification and header replacement failures
+return `403 egress denied` before connecting upstream. An unmapped source
+receives `451`. Invalid Host or Content-Length returns `400`, a first-packet
+timeout returns `408`, other unsupported request syntax or protocols return
+`501`, and TLS or an unreachable upstream returns `502`. These failures close
+the connection. Responses are forwarded with their framing (`Content-Length`,
+`chunked`, or no body for HEAD/204/304) and hop-by-hop headers removed; the
+client connection remains reusable unless the client sent `Connection: close`
+or the response is close-delimited. Requests may use either Content-Length
+or one `Transfer-Encoding: chunked` header. Uploads stream to the upstream;
+ambiguous lengths, request chunk extensions and trailers are unsupported.
+Malformed body framing closes the exchange; an upstream may already have
+received a partial body. HTTPS, CONNECT and protocol upgrades
+are rejected fail-closed, as are unsupported or
+malformed upstream response framings (see
+[Egress data plane hosting](../../../docs/testing/relay-process-modes.md#内联访问规则与请求头)).
+Audit records carry `environment_id`, `policy_revision` (`1`), `rule_index`
+(zero-based in submission order) and header names only; header values never
+appear in logs, errors, audit records or read responses.
+
+The platform stores rules and header values as plain configuration in the
+Environment record. Use only non-secret request headers. There is no
+field-level encryption or credential lifecycle for these values. Pause
+withdraws the runtime binding and retains the configuration. Resume reinstalls
+it before readiness. Delete stops injection. Snapshot creation and Fork do
+not transfer rules to a new Environment. Supply `access` explicitly on create.
 
 ## Idle pause and auto resume
 
@@ -564,49 +678,266 @@ multiple sandboxes accessing the same directory.
 
 
 For runsc host/Volume bind mounts, callers may explicitly request
-`options: ["rw", "disable_file_handle_sharing"]`. ADXlet temporarily normalizes
-only this requested option in the node-to-sandboxd request: one copy for local
-sources, no input copy for NFS/FUSE where the pinned runsc automatically adds it.
-The persisted spec is unchanged. This workaround is removable once runsc's
-automatic append is idempotent; it is not enabled for unmarked mounts or other
-runtimes. Failure to observe a prepared source, including unresolved autofs,
-fails creation/restore rather than guessing its filesystem type.
+`options: ["rw", "disable_file_handle_sharing"]`. The component preparing the source normalizes
+this option once for runsc. Adxlet handles existing and legacy mounts.
+For delegated creation sandboxd observes the opened directory, keeping one
+copy locally and letting runsc supply its automatic copy on NFS/FUSE. An
+unresolved autofs source fails the operation. The persisted spec is unchanged.
 
-`create_if_missing` is an optional boolean on each mount (default `false`). It is
-accepted only for Local bind sources; other sources/types return InvalidArgument.
-Activator forwards it with the rendered path. Environment storage and RPC retain
-it, and adxlet applies it before both sandbox start and restore; sandboxd receives
-the resulting ordinary Local mount. No node directory policy is required.
+`create_if_missing` is an optional boolean for Local directory binds. False
+or omitted grants no creation permission. Invalid types or source combinations
+return InvalidArgument. The API Server checks path syntax, the denylist and
+`allowed_host_paths` before scheduling. The Environment spec retains the flag.
+Adxlet checks the selected runtime on each start and restore. With
+`supports_host_path_creation` it forwards the intent and creation options to
+sandboxd without touching the source. A failed preparation fails the operation.
+A legacy backend keeps Adxlet's leaf-only initialization.
 
-When enabled, only the final source directory is created (mode 0755 subject to the
-node umask, owned by the node process). Its parents must already exist. All source
-components are opened without following symlinks. Existing directories and their
-ownership are preserved; existing regular files are rejected. I/O failures prevent
-runtime creation. This flag is permission to recreate a missing directory on a
-later request; it is not a data-loss detector or an exclusive-access lock. Deployment
-must provision the shared parent, verify SFS before admission, and restrict Local
-mount APIs to trusted callers. No data is deleted when the sandbox is deleted.
+For a delegated directory bind, a non-creating target may use the same source
+with trailing slashes. Adxlet sends the creator's spelling for both targets.
+It does not resolve symlinks, rewrite interior components or grant creation to
+the other target. A missing source with no creator still fails.
 
+sandboxd prepares each shared directory once, in the order of the first
+creation request for each source. To set attributes on a new parent, request
+the parent before its child. A non-creating target for the child may appear
+anywhere. Targets keep their order and independent runsc options. Existing
+directories retain their attributes on retries and restore.
+
+On an [enabled worker](../../../docs/deployment/standalone.md#hostpath),
+sandboxd verifies the exact backing mount and rejects symlinks, nested mounts
+and non-directory components even when creation is disabled. With the flag
+enabled it creates missing directories below that root, never the root itself. Outside
+configured roots the parent must already exist. New parents and default leaves
+use 0755 subject to the creating process's umask and filesystem inheritance.
+Existing directories retain their data, ownership and permissions. Deletion
+leaves the data in place. Creation can recreate a missing directory on restore
+but cannot recover lost data or coordinate application writers.
 
 Local mounts with `create_if_missing: true` may also specify
 `"create_options":{"uid":10001,"gid":10001,"mode":"0700"}`. All three fields
-are required: uid/gid are integers from 0 through 4294967294, and mode is a
-four-digit octal string from `0000` through `0777`. Invalid attributes or
-`create_options` without `create_if_missing: true` return InvalidArgument (HTTP 400).
-The options pass through Environment storage and RPC to adxlet. Only newly created
-directories receive these attributes; existing data, ownership and permissions
-remain unchanged. Without these options, the default creation behavior above
-is preserved. The node creates the final directory directly and sets ownership
-and permissions through its descriptor only when this call created it. Concurrent
-mkdir calls that find an existing directory reuse it without changing attributes.
-Creation and attribute initialization are not atomic: concurrent first use or a
-process interruption can observe incomplete attributes. Permission or filesystem
-errors fail this start/restore attempt and leave the directory for operator repair;
-existing directories are never automatically repaired, removed or renamed. No
-fallback to more permissive access is applied. The shared filesystem must permit
-ownership and permission changes, with no renameat2 requirement. A node release
-supporting these options is required before templates use them; this behavior has local component coverage, not a runsc/SFS end-to-end claim.
+are required. UID and GID range from 0 through 4294967294. Mode is a four-digit
+octal string from `0000` through `0777`. Invalid attributes or options without
+creation return InvalidArgument (HTTP 400). These attributes apply exclusively
+to a newly created leaf. Under a verified root sandboxd publishes the
+initialized directory with `renameat2(RENAME_NOREPLACE)`, preserving a concurrent
+winner. The filesystem must support that operation and ownership changes.
+Legacy and unconfigured leaf-only paths initialize in place, so an interrupted
+initialization there may require operator repair.
 
 Instance summaries include runtime_id, sandbox_ip, node_id, generation and node_ip from the current assignment and runtime. These fields describe observed placement; they do not include execution environment variables or credentials.
 
 Administrator queries by ID include selected configuration fields; list responses and ordinary tenant queries omit them.
+
+## Runsc demand admission
+
+Create a sandbox with `{"runtime":"runsc","image":"busybox","cpu":1000,"memory":1024}`.
+CPU is a limit in millicores and memory is a limit in MiB. A positive
+`cpu_limit` or `mem_limit` is a compatibility alias. Conflicting values and
+explicit birth, floor or request hints fail validation. Fresh HTTP creates
+default to 1000 millicores and 2048 MiB. The Python SDK sends its own
+defaults. Existing sandboxes retain saved settings. New snapshot clones
+inherit their source's hard limits unless new limits are supplied.
+
+Use a dedicated runsc pool with a common build of adx-coordinator, adxlet
+and adx-apiserver. The R5 profile uses central creation and Spread. Require
+an absolute `sandbox_parent_cgroup`, cgroup v2 accounting, a persistent
+`dynamic_memory.state_file` and sampling every 100 ms. Old startup amounts
+have no effect. Keep the independent storage and device policies. Do not
+mix R3 workers with this control plane. Drain the test pool before rollback.
+
+New runsc leases have no CPU or memory charge and no per-sandbox soft
+memory limit. The scheduler uses the pool's CPU counters and memory.current
+including file cache. Incomplete or stale sampling stops admission. Legacy
+elastic records retain their original accounting. Each new sandbox must
+fit on the physical node and receives its own hard limit. Concurrent bursts
+can exceed pool capacity. There is no guarantee that all sandboxes can reach
+their individual limits at the same time.
+
+The worker pauses admission at 80 percent of the sandbox pool limit and
+first attempts scoped reclaim for a dedicated pool with swap disabled.
+After 200 ms of sustained pressure at or above 85 percent, the pressure
+controller can request a checkpoint of a verified model waiter. Once usage
+drops below 75 percent it reopens the pool subject to CPU pacing. Never
+issue a host-wide cache drop. A failed reclaim must not be counted as freed
+memory. Always sample again before allowing another start.
+
+The isolated experiment owns a broker for in-flight calls and a list of
+private files that can be evicted on kernels lacking memory.reclaim. The
+existing node service has no authoritative waiter handoff. It can gate
+admission and request scoped kernel reclaim. It deliberately does not pause
+an arbitrary idle guest. A durable, generation-checked reply handoff and
+recovery tests are required before using automatic checkpoints there.
+
+### Optional LLM return forecasts
+
+Use one trusted llm-transducer `adx-response-proxy` as the source for a
+demand pool. Keep clocks synchronized. The trusted gateway must strip
+caller-supplied identity headers and inject the authenticated tenant,
+environment (lineage), generation, node and current node session.
+No caller resource requests or additional scheduler process are needed.
+
+Choose one source on the primary Coordinator.
+
+* For separate processes, set `ADX_RETURN_TOKEN_FILE` in both processes
+  to a private file containing a dedicated random read-only key (32–512
+  printable ASCII bytes without whitespace, for example 32 random bytes
+  encoded as hex). Never reuse the proxy control credential. Set
+  `ADX_RETURN_URL=https://proxy.example/v1/return-forecast` on the
+  Coordinator. Use a trusted TLS terminator in front of the proxy and
+  protect its private listener. The client allows plain HTTP only on
+  127.0.0.1 or [::1], ignores environment proxies, rejects redirects
+  and has a 200 ms deadline and a 2 MiB response limit. Only one proxy
+  is supported. Do not load-balance the URL across independent histories.
+* For a colocated file exchange, set `ADX_RETURN_FILE=/run/adx-hints/returns.json`
+  in both processes. Mount a private directory outside the proxy WAL with
+  the same UID, one writer and a read-only mount on the Coordinator.
+  Leave the URL and reader key unset on the Coordinator.
+
+Set `ADX_RETURN_FOOTPRINT=350:288` on the Coordinator as a calibration
+example. This means 350 milli-CPU of additional work and 288 MiB of
+total expected resident memory per returning sandbox. Derive these values
+from your pool. Invalid consumption settings leave admission on measured
+load. Remove source settings and restart both processes to disable this
+feature. Restart both processes after rotating a reader key.
+
+The proxy estimates the probability of completion in the next 750 ms
+using successful calls that lasted longer than the current elapsed time.
+It keeps up to 64 samples over 15 minutes per tenant, model, endpoint,
+stream mode and phase. After a stream's first payload, the elapsed time
+refers to the post-first-payload phase. Completion refers to the upstream
+handler. Callers that start work before completion need separate validation.
+
+The primary polls every 100 ms outside the scheduler lock. Each hint needs
+at least eight eligible samples, a matching live session and generation,
+and a fresh observation of the assigned sandbox. By default, only hints with
+probability at least 50% and a median within the 750 ms horizon affect ranking.
+Existing static runsc environments require the same verified reports as
+adoption. Hints expire 350 ms after publication even if the producer fails.
+
+The scheduler first checks real resource pressure, startup holds, hard
+filters and current limits. When ranking eligible nodes, it estimates
+the probability-weighted CPU increment and memory increase above the
+greater of measured and booked bytes, capped by the sandbox limits and
+counted once per environment. It prefers candidates where the start
+still fits after this increase, preserving the configured ranking within
+each group. An ordinary shard probes alternatives only on a predicted
+conflict. Unless predictive pacing is enabled, when no spare fits the
+forecast the measured fit remains valid.
+The owner rechecks resources before assignment. Missing or stale load and
+real pressure still block admission. Forecasts never change cgroups,
+ledger balances, recovery guarantees or checkpoint policy.
+
+### Queue order under overload
+
+The experimental demand scheduler retains tenant rotation and priority.
+It estimates occupancy from assignment until release or detachment, including
+time spent waiting for model answers. The estimate controls ordering only.
+It never changes the public limits, pressure gates, timeout or cancellation
+semantics. No resource request or duration hint is needed from the caller.
+
+Each shard fingerprints tenant, image, explicit process commands and limits
+with an in-memory random seed for fresh metered runsc launches. It stores up
+to 2,048 template estimates. It drops assignment retries and durations below
+100 ms or at least 15 minutes, and uses an exponentially weighted average
+with one quarter weight on each new duration. A profile needs three samples
+and expires after 15 minutes without a new sample. Estimates can include
+failures and model latency. They do not measure CPU consumption directly.
+
+When the current tenant has at least 32 pending entries in the active sweep,
+a known head may lend a turn to a job with estimated duration no more than
+half its own. Inspect up to 192 entries, stop at priority, recovery and
+non-metered boundaries, and use oldest first on equal cost. The next two
+selections for that tenant in the same queue use FIFO. A selection can
+still fail placement. This policy does not guarantee heavy-job throughput.
+An unknown head follows FIFO. The Coordinator debug event
+`overload_short_turn` records estimates in milliseconds and queue depth.
+
+### Start pacing
+
+This profile uses progressive CPU admission. If CPU PSI cannot be read,
+the worker uses CPU throttling counters and local memory events. The
+forecast extensions below are experimental and are disabled in this test.
+
+* `progressive` caps the sampling interval at 100 ms. With valid CPU and
+  memory PSI, each node earns one
+  start per second per three cores at idle, bounded to 1–10 starts/s. Divide
+  that rate by `1 + (CPU PSI some avg10 / 10%)²`, with a floor of 0.25/s.
+  Only a successful new demand reservation consumes a credit. At most one
+  start can use a sample. CPU PSI at 30% stops starts until it falls below
+  20%. Memory PSI full at 1% still stops starts until below 0.2%. OOM,
+  unavailable or stale load and the existing fallback pressure checks still
+  protect the node. The worker sends the original pressure flag and a separate
+  optional CPU signal only when the hard checks have passed.
+* When PSI is unsupported the worker uses one second of cgroup CPU usage.
+  Progressive admission earns one credit per unused CPU core per second,
+  bounded to 0.25–6 starts/s. Keep the independent 10% CPU margin. Across
+  a one-second observation window, at least 80% throttled periods stop new
+  starts. A quota-counter reset, a local memory high/max event, or an OOM
+  kill also blocks starts. Failed cgroup reads cannot refresh the load.
+  With a single central shard, the batch and fallback drivers both wait
+  for available start budget when all pending requests use demand
+  admission. This includes the deferred portion of a fair sweep. A
+  stalled scan does not wake the backlog. Deadlines, cancellations and
+  mixed queues remain active. The Coordinator debug event
+  `environment_schedule_queue` reports total attempts, generic driver
+  iterations, batch fallbacks, scheduling rounds and assignment retries.
+  One attempt is a scheduler observation and can occur before assignment.
+  Count worker lifecycle events to measure actual sandbox launches.
+  When a concurrent scheduling round selects an outstanding ticket,
+  the batch actor checks ownership of the remaining queue before handing
+  work to the fallback driver. The `central_batch_ownership` debug event
+  reports expected and actual queue sizes and the result of this check.
+* `predictive` adds the expected demand from the forecast source above to
+  the progressive policy. Include every valid positive probability for the
+  next 750 ms, even when the median is later. After accounting for measured
+  use, uncovered startup and growth costs, and headroom, subtract expected
+  additional CPU and only the memory increment above measured or booked
+  usage. A candidate that no longer fits must wait or use another node.
+  The owner rechecks this budget before reserving. A new snapshot replaces
+  the old one. A failed read clears the predictive adjustment and expired
+  entries contribute nothing. Progressive pacing continues on measured load.
+
+To compare progressive pacing alone with predictive pacing, leave the
+return source unset in the progressive pool. When configured, the source
+still provides the usual ranking hints in `progressive` and `off` modes.
+Pacing affects new demand starts only. It does not resize running sandboxes.
+
+### Tool-specific return demand
+
+In a predictive pool the Coordinator can use separate CPU and memory
+estimates for each tool. Configure a fallback and optionally override
+classes with measured values. The following is an example for a dedicated
+pool. Calibrate each class on representative work before enabling it.
+
+```bash
+export ADX_ADMISSION_PACING=predictive
+export ADX_RETURN_FOOTPRINT=350:384
+export ADX_RETURN_TOOL_FOOTPRINTS='data=810:376,risk=60:48,drift=1000:96,eval=1000:72'
+```
+
+Configure the return source and startup profile as above. Restart the
+Coordinator to load changes. The map uses comma-separated
+`class=additional_milliCPU:total_MiB` pairs. Both values are positive.
+Use at most 64 unique classes and 8192 bytes. Class names match
+`[a-z][a-z0-9_-]{0,47}` exactly. An invalid map is discarded as a unit
+with a warning. Missing, unknown and unconfigured classes use the common
+footprint. Without a valid common footprint the forecast reader stays off.
+Ranking-only modes retain the common estimate.
+
+Use a trusted gateway that removes any client-supplied
+`X-AKernel-Tool-Class` along with the existing identity headers. The
+gateway can inject one verified class on a model call when it knows
+which tool follows the response. Omit it when the tool is unknown.
+A supporting llm-transducer exports the optional `tool_class` with the
+selected flight, without changing the elapsed-time probability estimator.
+Use class identifiers only. Keep prompts, arguments and private data out
+of this field. Older producers continue to use the common footprint.
+
+Measure additional CPU over the first 750 ms after reply handoff, including
+zero work after exit. Measure total resident memory over that same interval.
+Keep startup and input preparation outside the CPU estimate. The Coordinator
+caps each estimate by the sandbox limits and weights it by the probability
+of return. It subtracts the memory already covered by usage or a booking
+before weighting. Each eligible environment contributes at most once.
+The estimates do not grant CPU or memory and never change a hard limit.

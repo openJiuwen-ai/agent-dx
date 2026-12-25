@@ -1,5 +1,6 @@
-use super::{Durability, OperationResult, Services};
+use super::{execd_history::History, Durability, OperationResult, Services};
 use adx_core::{
+    checkpoint::RECOVERY_EXECD_HISTORY, lifecycle::CheckpointStorage, runtime_profile::Bootstrap,
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Event, LifecycleKind,
     Result,
 };
@@ -29,6 +30,17 @@ pub(super) enum AuthorityComparison {
     Unstarted,
     StaleCatalog,
     RetiredByAuthority,
+}
+
+/// What a cleanup does with the environment's egress entry: terminal
+/// teardowns delete it (the next start-class directive re-creates it from
+/// the configuration it carries), while a cleanup that a local restart
+/// follows clears only the runtime binding and keeps the truth, so the
+/// restart re-installs without a Coordinator directive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EgressTeardown {
+    Terminal,
+    RestartPending,
 }
 
 // A live claim can precede its create RPC. Startup recovery deliberately does
@@ -86,7 +98,7 @@ enum Command {
         operation_id: String,
         expected_revision: u64,
     },
-    Recover(ResumeRequest),
+    Recover(ResumeRequest, Option<crate::RestoreMemoryEnvelope>),
     Create(Option<tokio::time::Instant>),
     Clone(
         Box<adx_core::snapshots::Snapshot>,
@@ -297,12 +309,16 @@ impl EnvironmentHandle {
         })
         .await
     }
-    pub(crate) async fn recover(&self, request: ResumeRequest) -> Result<OperationResult> {
+    pub(crate) async fn recover_with_memory(
+        &self,
+        request: ResumeRequest,
+        memory: Option<crate::RestoreMemoryEnvelope>,
+    ) -> Result<OperationResult> {
         self.submissions
             .restore(
                 &self.tx,
                 RestoreKey::Recover(request.operation_id.clone()),
-                Command::Recover(request),
+                Command::Recover(request, memory),
             )
             .await
     }
@@ -481,6 +497,18 @@ pub(crate) fn spawn_restored(
     spawn_controller(record, services, None, false, None)
 }
 
+/// Register an already-running sandbox restored via C5 `elasticity_restore` as a full
+/// published controller in `Adxlet::environments` (R2-1): holds local admission capacity,
+/// matches Coordinator's `RunningBound` record at `revision = 1`, and is immediately eligible
+/// for authoritative reconciliation, `dynamic_memory`, subsequent `elasticity_pause_checkpoint`,
+/// and `DELETE`.
+pub(crate) fn spawn_elastic_restored(
+    record: EnvironmentRecord,
+    services: Arc<Services>,
+) -> EnvironmentHandle {
+    spawn_controller(record, services, Some(Durability::Published), false, None)
+}
+
 pub(crate) fn spawn_journaled(
     result: crate::journal::JournaledResult,
     services: Arc<Services>,
@@ -529,6 +557,11 @@ fn spawn_controller(
     let cleanup_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let metrics_registration = services.metrics.register(&record.spec.id);
     let mut controller = Controller {
+        execd_pin: services
+            .runtime
+            .execd_history()
+            .zip(record.spec.execd_bind())
+            .and_then(|(history, bind)| history.pin(bind)),
         submissions: submissions.clone(),
         run_timer: None,
         timer_sequence: 0,
@@ -1025,7 +1058,7 @@ impl Controller {
                 &command,
                 Command::Resume(_)
                     | Command::EnsureRunning(..)
-                    | Command::Recover(_)
+                    | Command::Recover(_, _)
                     | Command::Create(_)
                     | Command::Clone(_, _)
             )
@@ -1039,7 +1072,7 @@ impl Controller {
             Command::EnsureRunning(..) => "ensure_running",
             Command::Network { .. } => "network",
             Command::Reload { .. } => "reload",
-            Command::Recover(_) => "recover",
+            Command::Recover(_, _) => "recover",
             Command::Create(_) | Command::Clone(_, _) => "create",
             Command::Delete | Command::Terminate(_) => "delete",
             Command::DeleteAt(_) => "delete_expired",
@@ -1101,7 +1134,7 @@ impl Controller {
                 operation_id,
                 expected_revision,
             } => self.reload(operation_id, expected_revision).await,
-            Command::Recover(request) => self.recover(request).await,
+            Command::Recover(request, memory) => self.recover(request, memory).await,
             Command::Create(deadline) => {
                 self.create_deadline = deadline;
                 let result = self.create().await;
@@ -1190,6 +1223,7 @@ struct ExecutionReference {
 }
 
 struct Controller {
+    execd_pin: Option<crate::execd_history::Pin>,
     submissions: Arc<Submissions>,
     run_timer: Option<run_timer::RunTimer>,
     timer_sequence: u64,
@@ -1227,11 +1261,101 @@ struct Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
+        // A controller can disappear before a fenced execution is known to
+        // have stopped. Keep that tree out of this session's eviction set.
+        if self.held && self.execd_pin.is_some() {
+            if let Some((history, bind)) = self.execd_history() {
+                let _ = history.retain_uncertain(bind);
+            }
+        }
         self.services.metrics.unregister(&self.metrics_registration);
     }
 }
 
 impl Controller {
+    fn execd_history(&self) -> Option<(&Arc<History>, &Bootstrap)> {
+        self.services
+            .runtime
+            .execd_history()
+            .zip(self.record.spec.execd_bind())
+    }
+
+    async fn recovery_profile(
+        &self,
+        tree: Option<crate::execd_history::VerifiedTree>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let runtime = self.services.runtime.clone();
+        let spec = self.record.spec.clone();
+        tokio::task::spawn_blocking(move || runtime.recovery_profile(&spec, tree.as_ref()))
+            .await
+            .map_err(|e| Error::Unavailable(format!("measure checkpoint dependencies: {e}")))?
+    }
+
+    async fn capture_profile(
+        &self,
+        policy: CheckpointStorage,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let checkpoint = self.services.checkpoint.as_ref().ok_or(Error::Conflict)?;
+        let store = &checkpoint.store;
+        store.validate_policy(policy)?;
+        let Some((history, bind)) = self
+            .execd_history()
+            .filter(|_| policy != CheckpointStorage::Local && store.storage_alias() != "local")
+        else {
+            return self.recovery_profile(None).await;
+        };
+        let tree = history.prepare(store, bind, false).await?;
+        let mut profile = self.recovery_profile(tree).await?;
+        profile.insert(
+            RECOVERY_EXECD_HISTORY.into(),
+            history.root.display().to_string(),
+        );
+        Ok(profile)
+    }
+
+    async fn verify_restore(&self, cp: &adx_core::RestorePoint) -> Result<()> {
+        let bind = self.record.spec.execd_bind();
+        let incompatible =
+            || Error::Invalid("checkpoint recovery profile is unavailable or incompatible".into());
+        if cp.recovery_profile.is_empty() {
+            let transferred = cp.origin.as_ref().is_some_and(|origin| {
+                origin.environment_id == self.record.spec.id
+                    && origin.ownership_generation != self.record.assignment.generation
+            });
+            return if !transferred && bind.is_none() {
+                Ok(())
+            } else {
+                Err(incompatible())
+            };
+        }
+        let expected = &cp.recovery_profile;
+        // Check identity before fetching a shared archive. All other restores
+        // use the driver's normal measurement and retry semantics.
+        let archived = bind.filter(|b| b.history_compatible(expected));
+        let mut tree = None;
+        if let (Some(history), Some(bind)) = (self.services.runtime.execd_history(), archived) {
+            if !bind.matches_execd(expected) {
+                return Err(Error::Invalid("Execd capture identity mismatch".into()));
+            }
+            tree = Some(
+                history
+                    .prepare_restore(&self.services, bind, &cp.artifact)
+                    .await?,
+            );
+        }
+        let mut measured = self.recovery_profile(tree).await?;
+        if archived.is_some() {
+            measured.insert(
+                RECOVERY_EXECD_HISTORY.into(),
+                expected[RECOVERY_EXECD_HISTORY].clone(),
+            );
+        }
+        if &measured != expected {
+            return Err(incompatible());
+        }
+        Ok(())
+    }
+
     fn publish_view(&self) {
         let eligible = self.record.state == EnvironmentState::Running
             && !self.retired
@@ -1381,7 +1505,7 @@ impl Controller {
     }
     async fn discard_execution(&mut self, references: Option<&CheckpointReferences>) -> Result<()> {
         if !self.retired {
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             // Stop accepting serial operations before deleting retired artifacts.
             // A failed object deletion is retried without republishing old state.
             self.retired = true;
@@ -1433,7 +1557,7 @@ impl Controller {
             {
                 return Err(Error::Conflict);
             }
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             // Cleanup retires the uncommitted execution at its local revision.
             // A live Relay retains that version across full catalog replacement;
             // publishing the older paused revision would prevent reconciliation
@@ -1470,7 +1594,7 @@ impl Controller {
             .any(|a| a.size_bytes == 0)
         {
             // Capture RPC outcome was not durably sealed. Stop the writer before dropping its reservation.
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             self.record.runtime.ip = None;
             if self.record.state == EnvironmentState::Failed {
                 // Coordinator may already have invalidated this execution. Its
@@ -1495,6 +1619,9 @@ impl Controller {
             None
         };
         if observation.as_ref().is_some_and(|status| status.running) {
+            // A failed install leaves only this controller fenced. Its next
+            // authority check retries recovery before reopening the route.
+            self.services.ensure_egress_ready(&self.record).await?;
             self.services.readiness.expect_runtime(&self.record)?;
             if let Some(control) = &self.services.runtime_control {
                 control.expect_runtime(&self.record)?;
@@ -1543,7 +1670,7 @@ impl Controller {
                     // indefinitely (2026-11-10 test cluster). Record why, so
                     // the failure distinguishes a missing artifact from a
                     // node missing its checkpoint backend.
-                    self.cleanup().await?;
+                    self.cleanup(EgressTeardown::Terminal).await?;
                     self.record.failure = Some(adx_core::RuntimeFailure {
                         probe_failure: None,
                         reason: adx_core::RuntimeFailureReason::Missing,
@@ -1562,7 +1689,7 @@ impl Controller {
                 }
             };
             let had_inputs = !self.record.execution_artifacts.is_empty();
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             if had_inputs {
                 self.record.revision =
                     self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
@@ -1581,7 +1708,7 @@ impl Controller {
             if lost_running && !self.intended_execution_absence() {
                 self.mark_interruption(adx_core::observation::EvidenceSource::Reconcile)?;
             }
-            self.cleanup().await?;
+            self.cleanup(EgressTeardown::Terminal).await?;
             if !matches!(
                 self.record.state,
                 EnvironmentState::Deleted | EnvironmentState::Failed
@@ -1848,13 +1975,16 @@ impl Controller {
                                 .as_ref()
                                 .ok_or(Error::Conflict)?
                                 .store;
+                            let verify_started = Instant::now();
+                            self.verify_restore(&cp).await?;
+                            let verify_restore_ms = verify_started.elapsed().as_secs_f64() * 1_000.0;
                             let artifact_started = Instant::now();
                             let path = store.prepare_restore(&cp.artifact).await?;
                             adx_observability::info!(
                                 event = "environment_restore_artifact",
                                 environment_id = %self.record.spec.id, runtime_id = %self.record.runtime.id,
                                 snapshot_id = %cp.id, storage = %cp.artifact.storage,
-                                artifact_ms = artifact_started.elapsed().as_secs_f64() * 1_000.0,
+                                verify_restore_ms, artifact_ms = artifact_started.elapsed().as_secs_f64() * 1_000.0,
                                 "checkpoint artifact ready for restore"
                             );
                             // Retain through the RPC, including ambiguous failure.
@@ -1888,6 +2018,13 @@ impl Controller {
                                 self.recovery_files = None;
                             }
                             result
+                        } else if restart && self.execd_pin.is_some() {
+                            let (history, bind) = self.execd_history().ok_or(Error::Conflict)?;
+                            let tree = history.prepare_restart(&self.services, bind).await?;
+                            self.services.runtime.restart_with_execd(
+                                &execution, &self.record, &tree,
+                                tokio::time::Instant::now() + initialization_timeout,
+                            ).await
                         } else {
                             self.services
                                 .runtime
@@ -1906,6 +2043,10 @@ impl Controller {
                     .await?,
             );
             let runtime_start_ms = runtime_start_started.elapsed().as_secs_f64() * 1_000.0;
+            // Fence, configure and open egress access before readiness is
+            // observable: an access-managed runtime never reports Ready
+            // while unfenced. Unmanaged environments are untouched.
+            self.services.ensure_egress_ready(&self.record).await?;
             awaiting_readiness = true;
             self.create_stage(adx_core::observation::CreateStage::Readiness);
             stage = "Execd readiness";
@@ -2036,7 +2177,13 @@ impl Controller {
                     return Err(start_error);
                 }
                 let mut commit = self.sync().await;
-                let cleanup = self.cleanup().await;
+                let cleanup = self
+                    .cleanup(if self.record.restart_pending {
+                        EgressTeardown::RestartPending
+                    } else {
+                        EgressTeardown::Terminal
+                    })
+                    .await;
                 if cleanup.is_ok() && (restore_cancelled || !self.stopped_runtime_ids.is_empty()) {
                     // Failure publication precedes physical cleanup. Publish the
                     // completed cleanup separately before opening Volume admission.
@@ -2100,12 +2247,28 @@ impl Controller {
         Ok(())
     }
 
-    async fn cleanup(&mut self) -> Result<()> {
+    async fn cleanup(&mut self, egress: EgressTeardown) -> Result<()> {
         self.services.metrics.remove(&self.metrics_registration);
         self.cleanup_pending
             .store(true, std::sync::atomic::Ordering::Release);
         timeout(self.services.operation_timeout, async {
             self.services.routes.retire(&self.record).await?;
+            // Fence release runs between route retirement and runtime
+            // removal. A crash-pending restart keeps the entry's truth for
+            // the local restart; every other teardown deletes the entry
+            // and the next start-class directive re-creates it.
+            if self.record.spec.access.is_some() {
+                match egress {
+                    EgressTeardown::RestartPending => {
+                        self.services
+                            .drop_egress_binding(&self.record.spec.id)
+                            .await;
+                    }
+                    EgressTeardown::Terminal => {
+                        self.services.drop_egress(&self.record.spec.id).await;
+                    }
+                }
+            }
             if let Some(control) = &self.services.runtime_control {
                 control.retire(&self.record);
             }
@@ -2188,7 +2351,7 @@ impl Controller {
         if self.record.state != EnvironmentState::Deleting {
             self.transition(Event::Delete)?;
         }
-        if let Err(error) = self.cleanup().await {
+        if let Err(error) = self.cleanup(EgressTeardown::Terminal).await {
             if let Some(failure) = termination {
                 self.record.failure = Some(failure);
             }

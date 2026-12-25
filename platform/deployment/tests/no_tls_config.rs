@@ -2,10 +2,13 @@ use adx_deployment::config::{Deployment, Role};
 use serde_json::{json, Value};
 
 fn profile() -> Value {
-    serde_saphyr::from_str(include_str!(
+    let mut config: Value = serde_saphyr::from_str(include_str!(
         "../../../build/config/examples/deployment-no-tls.yaml"
     ))
-    .unwrap()
+    .unwrap();
+    config["runtime_profile"]["bootstrap"]["root"] =
+        json!(format!("/opt/adx/runtime/execd/{}", "b".repeat(64)));
+    config
 }
 
 #[test]

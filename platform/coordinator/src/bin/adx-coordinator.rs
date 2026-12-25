@@ -91,7 +91,13 @@ struct Config {
     /// and releases the lease. Deployment grace periods must cover it.
     #[serde(default = "default_shutdown_timeout_seconds")]
     shutdown_timeout_seconds: u64,
-    /// Node-level emergency memory headroom in basis points (default 1500 = 15%).
+    /// Authoritative cluster identifier enforced on `/v2/elasticity/*` requests.
+    #[serde(default)]
+    cluster_id: Option<String>,
+    /// Optional causal audit run_id for R11 19-field event stream.
+    #[serde(default)]
+    causal_run_id: Option<String>,
+    /// Node-level emergency memory headroom in basis points (default 1500 = 15%, max 5000).
     #[serde(default = "default_emergency_headroom_bps")]
     emergency_headroom_bps: u32,
     /// Dynamic working-set memory control thresholds and low-usage shrink window.
@@ -504,14 +510,36 @@ async fn run_primary(
         reclaimers.insert(reclaimer.clone().build()?)?;
     }
     let mut memory_policy = config.memory_control_policy;
-    memory_policy.emergency_headroom_bps = config.emergency_headroom_bps.min(10_000);
-    let rpc = rpc
+    memory_policy.emergency_headroom_bps = config
+        .emergency_headroom_bps
+        .min(adx_core::MAX_EMERGENCY_HEADROOM_BPS);
+    let mut rpc = rpc
         .with_volume_domains(config.storage_domains.clone())?
         .with_reclaimers(reclaimers)
         .with_local_resume_retry_backoff_seconds(config.local_resume_retry_backoff_seconds)
         .with_memory_control_policy(memory_policy)
         .with_emergency_headroom_bps(config.emergency_headroom_bps)
         .await;
+    if let Some(cluster_id) = config.cluster_id.clone() {
+        rpc = rpc.with_cluster_id(cluster_id);
+    }
+    let effective_run_id = config
+        .causal_run_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("ADX_RUN_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("RUN_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(run_id) = effective_run_id {
+        rpc = rpc.with_run_id(run_id);
+    }
     let metrics_listener = match config.metrics_listen {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
@@ -577,20 +605,9 @@ async fn run_primary(
     // the token sender stops them too, so no writer can outlive this
     // function's scope.
     let (stop_tx, stop_rx) = watch::channel(false);
-    let maintenance_tick = Duration::from_secs(
-        (config
-            .heartbeat_timeout_seconds
-            .min(config.discovery_ttl_seconds)
-            / 3)
-        .max(1),
-    );
-    let discovery_ttl = Duration::from_secs(config.discovery_ttl_seconds);
-    let discovery_tick = Duration::from_secs((config.discovery_ttl_seconds / 3).max(1));
+    let maintenance_tick = Duration::from_secs((config.heartbeat_timeout_seconds / 3).max(1));
     let maintenance_retention = Duration::from_secs(config.node_retention_seconds);
-    let discovery_advertised = config.advertised_address.clone();
-    let discovery_namespace = config.namespace.clone();
     let maintenance_rpc = rpc.clone();
-    let discovery_session = session.clone();
     let mut maintenance_stop = stop_rx.clone();
     let mut maintenance = tokio::spawn(async move {
         let mut tick = tokio::time::interval(maintenance_tick);
@@ -605,41 +622,18 @@ async fn run_primary(
                 }
                 _ = tick.tick() => {}
             }
-            if let Err(error) = maintenance_rpc.expire_nodes().await {
+            let expiry = maintenance_rpc.expire_nodes().await;
+            if let Err(error) = &expiry {
                 adx_observability::warn!("node health publication unavailable: {error}");
             }
-            if let Err(error) = maintenance_rpc
+            let retirement = maintenance_rpc
                 .collect_retired_nodes(maintenance_retention)
-                .await
-            {
+                .await;
+            if let Err(error) = &retirement {
                 adx_observability::warn!(%error, "offline node retirement deferred");
             }
-        }
-    });
-    // Discovery TTL renewal runs independently of node expiry probes and
-    // retirement scans so offline workers can never starve Coordinator discovery (#635).
-    // `Session::advertise` checks epoch and primary lease atomically in Redis Lua.
-    let mut discovery_stop = stop_rx.clone();
-    let mut discovery_renewal = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(discovery_tick);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                changed = discovery_stop.changed() => {
-                    if changed.is_err() || *discovery_stop.borrow() {
-                        return;
-                    }
-                }
-                _ = tick.tick() => {}
-            }
-            if let Some(address) = &discovery_advertised {
-                if let Err(error) = discovery_session
-                    .advertise(&discovery_namespace, address, discovery_ttl)
-                    .await
-                {
-                    adx_observability::warn!("Coordinator discovery renewal unavailable: {error}");
-                }
+            if let (Ok(expired), Ok(retired)) = (expiry, retirement) {
+                adx_observability::debug!(expired, retired, "node maintenance pass completed");
             }
         }
     });
@@ -696,6 +690,7 @@ async fn run_primary(
                     if changed.is_err() || *resume_stop.borrow() { return; }
                 }
                 _ = tick.tick() => {}
+                _ = resume_rpc.model_ready() => {}
             }
             if let Err(error) = resume_rpc.resume_pending().await {
                 adx_observability::warn!(%error, task = "resume", "maintenance deferred");
@@ -889,7 +884,32 @@ async fn run_primary(
                 },
             ),
     );
+    // Poll discovery for exactly the serving lifetime. A stalled node probe
+    // or retirement must not consume the TTL. Leaving select (including on
+    // drain) drops the future, so no detached publisher can outlive the role.
+    let discovery = async {
+        let Some(address) = &config.advertised_address else {
+            return std::future::pending().await;
+        };
+        let mut tick = tokio::time::interval(ttl / 3);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await; // Already published before readiness.
+        loop {
+            tick.tick().await;
+            match session.advertise(&config.namespace, address, ttl).await {
+                Ok(()) => {}
+                Err(Error::Conflict) => return Error::Conflict,
+                Err(error) => {
+                    adx_observability::warn!("Coordinator discovery renewal unavailable: {error}");
+                }
+            }
+        }
+    };
     let outcome: Option<Box<dyn std::error::Error>> = tokio::select! {
+        error = discovery => Some(error.into()),
+        _ = rpc.track_return_forecasts() => {
+            return Err("forecast task terminated".into());
+        }
         _ = shutdown() => {
             drain_primary(
                 &rpc,
@@ -898,7 +918,6 @@ async fn run_primary(
                 &stop_tx,
                 [
                     ("maintenance", &mut maintenance),
-                    ("discovery_renewal", &mut discovery_renewal),
                     ("recovery", &mut recovery),
                     ("preparation", &mut preparation),
                     ("collection", &mut collection),
@@ -925,10 +944,6 @@ async fn run_primary(
         }),
         result = &mut maintenance => Some(match result {
             Ok(()) => std::io::Error::other("maintenance task ended").into(),
-            Err(error) => error.into(),
-        }),
-        result = &mut discovery_renewal => Some(match result {
-            Ok(()) => std::io::Error::other("discovery renewal task ended").into(),
             Err(error) => error.into(),
         }),
         _result = &mut route_task => Some(std::io::Error::other("route task ended").into()),
@@ -980,7 +995,6 @@ async fn run_primary(
     // other exit they must not keep writing after the primary role ends.
     renewer.abort();
     maintenance.abort();
-    discovery_renewal.abort();
     recovery.abort();
     preparation.abort();
     resume.abort();
@@ -1130,7 +1144,7 @@ mod tests {
         assert_eq!(default_cfg.memory_control_policy.grow_per_mille, 650);
         assert_eq!(default_cfg.memory_control_policy.shrink_per_mille, 300);
         assert_eq!(default_cfg.memory_control_policy.target_per_mille, 500);
-        assert_eq!(default_cfg.memory_control_policy.high_per_mille, 850);
+        assert_eq!(default_cfg.memory_control_policy.high_per_mille, 920);
 
         // Partial override in coordinator.json applies custom thresholds and defaults omitted fields.
         let mut custom_val = example.clone();

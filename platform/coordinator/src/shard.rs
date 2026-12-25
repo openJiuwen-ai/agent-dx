@@ -1,6 +1,6 @@
 use crate::{
     journal::MutationJournal,
-    queue::{Entry, TenantQueue},
+    queue::{Entry, ServiceTimes, TenantQueue},
     SchedulerConfig, VolumePlacement,
 };
 use adx_core::scheduling::{select_devices, Device, DeviceLedger, DeviceRequest};
@@ -43,6 +43,13 @@ fn update_max(max: &mut Resources, value: Resources) {
     max.cpu_millis = max.cpu_millis.max(value.cpu_millis);
     max.memory_bytes = max.memory_bytes.max(value.memory_bytes);
     max.disk_bytes = max.disk_bytes.max(value.disk_bytes);
+}
+
+/// Prefer a fit after predicted returns, then retain the configured policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct PlacementScore {
+    pub(crate) preferred: bool,
+    policy: u64,
 }
 
 struct NodeState {
@@ -185,6 +192,11 @@ impl WorkerRelease {
 struct Signature {
     image: String,
     runtime: String,
+    // RuntimeFit distinguishes the full bind prefix + digest, custom roots
+    // and snapshots that may use archived Execd instead of an exact match.
+    execd_root: Option<String>,
+    custom_rootfs: bool,
+    snapshot: bool,
     cpu: u64,
     memory: u64,
 }
@@ -194,6 +206,9 @@ impl From<&EnvironmentSpec> for Signature {
         Self {
             image: r.image.clone(),
             runtime: r.runtime_class.clone(),
+            execd_root: r.execd_bind().map(|bind| bind.root.clone()),
+            custom_rootfs: r.custom_rootfs(),
+            snapshot: r.snapshot_id.is_some(),
             cpu: admission.cpu_millis,
             memory: admission.memory_bytes,
         }
@@ -236,12 +251,15 @@ pub(crate) struct SelectionScope<'a> {
     pub admissible: Option<&'a dyn Fn(&str) -> bool>,
 }
 pub(crate) struct ShardScheduler {
+    forecast_until: Option<std::time::Instant>,
     nodes: BTreeMap<String, NodeState>,
     queue: TenantQueue,
+    service_times: ServiceTimes,
     deferred: TenantQueue,
     deferred_arrivals: bool,
     sequence: u64,
     assigned: BTreeMap<String, Assignment>,
+    migration_holds: BTreeMap<String, (String, Resources)>,
     framework: Arc<Framework>,
     cache: BTreeMap<Signature, Candidates>,
     cache_order: VecDeque<Signature>,
@@ -339,12 +357,15 @@ impl ShardMetrics {
 impl ShardScheduler {
     pub fn new(framework: Arc<Framework>) -> Self {
         Self {
+            forecast_until: None,
             nodes: BTreeMap::new(),
             queue: TenantQueue::default(),
+            service_times: ServiceTimes::default(),
             deferred: TenantQueue::default(),
             deferred_arrivals: false,
             sequence: 0,
             assigned: BTreeMap::new(),
+            migration_holds: BTreeMap::new(),
             framework,
             cache: BTreeMap::new(),
             cache_order: VecDeque::new(),
@@ -355,10 +376,10 @@ impl ShardScheduler {
         }
     }
     pub(crate) fn set_default_emergency_headroom_bps(&mut self, bps: u32) {
-        self.default_emergency_headroom_bps = bps.min(10_000);
+        self.default_emergency_headroom_bps = bps.min(adx_core::MAX_EMERGENCY_HEADROOM_BPS);
         for state in self.nodes.values_mut() {
-            let effective = node_label_headroom_bps(&state.node)
-                .unwrap_or(self.default_emergency_headroom_bps);
+            let effective =
+                node_label_headroom_bps(&state.node).unwrap_or(self.default_emergency_headroom_bps);
             state
                 .resources()
                 .scalar
@@ -372,9 +393,66 @@ impl ShardScheduler {
             state
                 .resources()
                 .scalar
-                .set_emergency_headroom_bps(bps.min(10_000));
+                .set_emergency_headroom_bps(bps.min(adx_core::MAX_EMERGENCY_HEADROOM_BPS));
             self.cache.clear();
             self.cache_order.clear();
+        }
+    }
+    pub(crate) fn has_forecast(&self) -> bool {
+        self.forecast_until
+            .is_some_and(|end| end > std::time::Instant::now())
+    }
+    pub(crate) fn guard_return(
+        &mut self,
+        node: &str,
+        id: &str,
+        generation: u64,
+        peak: adx_core::admission::Startup,
+        bps: u64,
+        until: std::time::Instant,
+    ) -> bool {
+        let Some(state) = self.nodes.get(node) else {
+            return false;
+        };
+        let mut ledger = state.resources();
+        if ledger.generations.get(id) != Some(&generation)
+            || !ledger.scalar.guard_return(id, peak, bps, until)
+        {
+            return false;
+        }
+        self.forecast_until = self.forecast_until.max(Some(until));
+        true
+    }
+    pub(crate) fn observe_load(
+        &mut self,
+        node_id: &str,
+        sample: adx_core::admission::Load,
+        observed: &[(String, u64, u64)],
+        pacing: adx_core::admission::Pacing,
+    ) -> Result<()> {
+        let mut ledger = self.nodes.get(node_id).ok_or(Error::NotFound)?.resources();
+        let NodeResources {
+            scalar,
+            generations,
+            ..
+        } = &mut *ledger;
+        scalar.set_pacing(pacing);
+        scalar.observe_load(
+            sample,
+            observed.iter().filter_map(|(id, generation, used)| {
+                (generations.get(id) == Some(generation)).then_some((id.as_str(), *used))
+            }),
+        );
+        Ok(())
+    }
+    pub(crate) fn start_budget(&self, id: &str) -> Option<adx_core::admission::StartBudget> {
+        Some(self.nodes.get(id)?.resources().scalar.demand_budget())
+    }
+    pub(crate) fn clear_predictions(&mut self) {
+        if self.forecast_until.take().is_some() {
+            for state in self.nodes.values() {
+                state.resources().scalar.clear_return_forecasts();
+            }
         }
     }
     pub(crate) fn replace_resources(
@@ -394,8 +472,73 @@ impl ShardScheduler {
         )?;
         Ok(())
     }
+    pub(crate) fn begin_local_resume(
+        &mut self,
+        key: &str,
+        spec: &EnvironmentSpec,
+        node: &str,
+    ) -> Result<bool> {
+        if let Some((owner, _)) = self.migration_holds.get(key) {
+            return if owner == node {
+                Ok(true)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        let state = self.nodes.get(node).ok_or(Error::NotFound)?;
+        let mut ledger = state.resources();
+        if !ledger.scalar.load_ready() || !ledger.scalar.fits_start(spec, ledger.scalar.available())
+        {
+            return Ok(false);
+        }
+        let cost = spec.scheduling_demand(ledger.scalar.startup());
+        ledger.scalar.reserve(&format!("__mig_hold:{key}"), cost)?;
+        drop(ledger);
+        self.migration_holds
+            .insert(key.to_owned(), (node.to_owned(), cost));
+        Ok(true)
+    }
+
+    pub(crate) fn resume_in_flight(&self, key: &str) -> bool {
+        self.migration_holds.contains_key(key)
+    }
+
+    pub(crate) fn sync_migration_hold(
+        &mut self,
+        op_id: &str,
+        node_id: &str,
+        resources: Resources,
+    ) -> Option<String> {
+        let key = format!("__mig_hold:{op_id}");
+        if let Some((old_node, old_res)) = self.migration_holds.get(op_id) {
+            if old_node == node_id && *old_res == resources {
+                return None;
+            }
+        }
+        let prev_node = self.release_migration_hold(op_id);
+        if resources != Resources::default() {
+            if let Some(state) = self.nodes.get(node_id) {
+                let mut guard = state.resources();
+                let _ = guard.scalar.restore(&key, resources);
+                drop(guard);
+                self.migration_holds
+                    .insert(op_id.to_owned(), (node_id.to_owned(), resources));
+            }
+        }
+        prev_node
+    }
+    pub(crate) fn release_migration_hold(&mut self, op_id: &str) -> Option<String> {
+        let (old_node, _) = self.migration_holds.remove(op_id)?;
+        let key = format!("__mig_hold:{op_id}");
+        if let Some(state) = self.nodes.get(&old_node) {
+            let _ = state.resources().scalar.release(&key);
+        }
+        Some(old_node)
+    }
     pub(crate) fn forget_node(&mut self, id: &str) -> Result<()> {
-        if self.assigned.values().any(|a| a.node_id == id) {
+        if self.assigned.values().any(|a| a.node_id == id)
+            || self.migration_holds.values().any(|(n, _)| n == id)
+        {
             return Err(Error::Conflict);
         }
         self.nodes.remove(id);
@@ -441,6 +584,20 @@ impl ShardScheduler {
         })
     }
 
+    pub(crate) fn runsc_startups(
+        &self,
+    ) -> impl Iterator<Item = (bool, adx_core::admission::Startup)> + '_ {
+        self.nodes
+            .values()
+            .filter(|s| s.node.runtime_classes.iter().any(|r| r == "runsc"))
+            .map(|s| {
+                let resources = s.resources();
+                (
+                    resources.scalar.has_resident_sample(),
+                    resources.scalar.startup(),
+                )
+            })
+    }
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
@@ -484,6 +641,7 @@ impl ShardScheduler {
             scalar, devices, ..
         } = &mut *resources;
         scalar.restore_with_devices(devices, &spec.id, booked_resources, &assignment.devices)?;
+        scalar.track_start(&spec.id, spec);
         if !assignment.devices.is_empty() {
             resources.free_devices = resources.devices.available().into();
         }
@@ -521,6 +679,14 @@ impl ShardScheduler {
         };
         let (available, free_devices, existing) = {
             let resources = state.resources();
+            if spec.execution.demand_admission
+                && (!resources.scalar.load_ready()
+                    || !resources
+                        .scalar
+                        .fits_start(spec, resources.scalar.available()))
+            {
+                return Ok(false);
+            }
             (
                 resources.scalar.available(),
                 Arc::clone(&resources.free_devices),
@@ -560,6 +726,17 @@ impl ShardScheduler {
     }
     pub fn remaining_sweep(&self) -> bool {
         !self.queue.is_empty()
+    }
+    /// Demand starts require positive CPU and memory. Inspect both halves
+    /// of the sweep, preserving the cursor until capacity changes. Static
+    /// work in either half must still be able to run.
+    pub(crate) fn demand_blocked(&self) -> bool {
+        (self.deferred.is_empty() || self.deferred.all_demand())
+            && self.queue.all_demand()
+            && !self.nodes.values().any(|node| {
+                let budget = node.resources().scalar.demand_budget().admitted;
+                budget.cpu_millis != 0 && budget.memory_bytes != 0
+            })
     }
     pub fn has_deferred_arrivals(&self) -> bool {
         self.deferred_arrivals
@@ -621,6 +798,7 @@ impl ShardScheduler {
         self.published.queued.mark_recovery(id);
     }
     pub fn enqueue_entry(&mut self, mut entry: Entry) {
+        self.service_times.classify(&mut entry);
         self.published.queued.insert_kind(
             entry.spec.id.clone(),
             entry.enqueue_time_millis,
@@ -676,21 +854,37 @@ impl ShardScheduler {
         snapshot: &Snapshot,
         excluded: &BTreeSet<String>,
         placement: Option<&VolumePlacement>,
-    ) -> Result<Option<(u64, String)>> {
+    ) -> Result<Option<(PlacementScore, String)>> {
         if placement.is_some_and(|placement| placement.waiting_for.is_some()) {
             return Ok(None);
         }
         self.stats.query_preparations += 1;
         let prepared = Prepared::new(request, snapshot);
-        let mut best: Option<(u64, String)> = None;
+        let mut best: Option<(PlacementScore, String)> = None;
         for state in self.nodes.values() {
             if excluded.contains(&state.node.id)
                 || placement.is_some_and(|placement| !placement.allows(&state.node.id))
             {
                 continue;
             }
+            let (available, devices, preferred) = {
+                let ledger = state.resources();
+                if request.execution.demand_admission
+                    && (!ledger.scalar.load_ready()
+                        || !ledger
+                            .scalar
+                            .fits_start(request, ledger.scalar.demand_budget().admitted))
+                {
+                    continue;
+                }
+                let available = ledger.scalar.available();
+                let preferred = !request.execution.demand_admission
+                    || request
+                        .scheduling_demand(ledger.scalar.startup())
+                        .fits(&available.saturating_sub(ledger.scalar.return_pressure()));
+                (available, Arc::clone(&ledger.free_devices), preferred)
+            };
             self.stats.candidate_evaluations += 1;
-            let (available, devices) = state.available_resources();
             let candidate = Candidate {
                 node: &state.node,
                 available,
@@ -698,7 +892,8 @@ impl ShardScheduler {
                 snapshot,
                 prepared: Some(&prepared),
             };
-            if let Some(score) = self.framework.evaluate(request, &candidate)? {
+            if let Some(policy) = self.framework.evaluate(request, &candidate)? {
+                let score = PlacementScore { preferred, policy };
                 if best
                     .as_ref()
                     .is_none_or(|(old, id)| score > *old || (score == *old && state.node.id < *id))
@@ -721,6 +916,7 @@ impl ShardScheduler {
             return Ok(None);
         }
         if config.candidate_cache_entries == 0
+            || request.execution.demand_admission
             || !self.framework.supports_aggregation(request, snapshot)
         {
             return Ok(self
@@ -801,7 +997,8 @@ impl ShardScheduler {
         config: &SchedulerConfig,
         selection: &SelectionScope<'_>,
     ) -> Result<Attempt> {
-        let Some(entry) = self.queue.pop_entry() else {
+        let now = std::time::Instant::now();
+        let Some(entry) = self.queue.pop_by_cost(|e| self.service_times.cost(e, now)) else {
             return Ok(Attempt::Empty);
         };
         self.stats.attempts += 1;
@@ -844,6 +1041,11 @@ impl ShardScheduler {
             let NodeResources {
                 scalar, devices, ..
             } = &mut *resources;
+            if r.execution.demand_admission
+                && (!scalar.load_ready() || !scalar.fits_start(r, scalar.demand_budget().admitted))
+            {
+                return Err(Error::NoCapacity);
+            }
             scalar.reserve_with_devices(
                 devices,
                 &r.id,
@@ -851,6 +1053,10 @@ impl ShardScheduler {
                 &r.scheduling.devices,
                 &allocations,
             )?;
+            if r.execution.demand_admission {
+                scalar.track_start(&r.id, r);
+                scalar.started_demand();
+            }
             if !allocations.is_empty() {
                 resources.free_devices = resources.devices.available().into();
             }
@@ -859,6 +1065,9 @@ impl ShardScheduler {
         })();
         let devices = match reserved {
             Ok(d) => d,
+            Err(Error::NoCapacity) if entry.spec.execution.demand_admission => {
+                return Ok(Attempt::Deferred(entry))
+            }
             Err(e) => {
                 self.queue.restore(entry);
                 return Err(e);
@@ -872,6 +1081,7 @@ impl ShardScheduler {
             devices,
         };
         self.published.queued.remove(&r.id);
+        self.service_times.start(&entry, now);
         self.assigned.insert(r.id.clone(), assignment.clone());
         Ok(Attempt::Assigned(assignment, entry.spec))
     }
@@ -887,6 +1097,7 @@ impl ShardScheduler {
             .cloned()
             .unwrap_or_default();
         excluded.insert(assignment.node_id.clone());
+        self.service_times.abandon(&assignment.environment_id);
         self.release(assignment)?;
         self.excluded
             .insert(assignment.environment_id.clone(), excluded);
@@ -899,6 +1110,8 @@ impl ShardScheduler {
         }
         let state = self.nodes.get(&assignment.node_id).ok_or(Error::NotFound)?;
         state.resources().release(assignment)?;
+        self.service_times
+            .finish(&assignment.environment_id, std::time::Instant::now());
         self.assigned.remove(&assignment.environment_id);
         self.excluded.remove(&assignment.environment_id);
         Ok(())
@@ -920,6 +1133,8 @@ impl ShardScheduler {
             .ok_or(Error::NotFound)?;
         self.assigned.remove(&assignment.environment_id);
         self.excluded.remove(&assignment.environment_id);
+        self.service_times
+            .finish(&assignment.environment_id, std::time::Instant::now());
         Ok(WorkerRelease {
             resources,
             assignment: assignment.clone(),

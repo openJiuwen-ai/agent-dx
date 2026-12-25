@@ -10,6 +10,21 @@ mod transport;
 pub use claims::{ClaimOutcome, LocalClaim};
 mod artifacts;
 
+#[cfg(test)]
+pub(crate) use catalog::RecoveryPause as SnapshotReadPause;
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SNAPSHOT_READ_PAUSE: std::cell::Cell<Option<Arc<SnapshotReadPause>>>;
+}
+
+#[cfg(test)]
+pub(crate) async fn pause_snapshot_read() {
+    if let Ok(Some(pause)) = SNAPSHOT_READ_PAUSE.try_with(std::cell::Cell::take) {
+        pause.read.notify_one();
+        pause.resume.notified().await;
+    }
+}
+
 pub(crate) use artifacts::artifact_key;
 pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
 mod business_summary;
@@ -17,13 +32,15 @@ mod collection;
 mod create_receipts;
 mod credentials;
 pub(crate) mod elasticity;
+pub(crate) mod elasticity_v3;
 pub use elasticity::{
     DetachOutcome, ElasticityControlState, ParkUnboundOutcome, SelectAndGrantOutcome,
+    TransitionOutcome,
 };
 pub mod memory;
 pub use memory::{
-    MemoryConfirmOutcome, MemoryControlPolicy, MemoryReportOutcome, MemoryWindow,
-    PendingMemoryTarget, StoredMemory,
+    MemoryBatchOutcome, MemoryConfirmOutcome, MemoryControlPolicy, MemoryReportOutcome,
+    MemoryWindow, PendingMemoryTarget, StoredMemory,
 };
 mod failure;
 pub use failure::NodeFailure;
@@ -48,11 +65,12 @@ pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
 mod checkpoint_contention_tests;
 mod resume;
-pub use resume::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS;
 pub(crate) use resume::ResumeAdmission;
+pub use resume::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS;
 mod process_maintenance;
 mod snapshot_preparation;
 mod snapshots;
+pub(crate) use snapshots::SnapshotTombstone;
 mod upgrade;
 pub(crate) use process_maintenance::{MaintenanceAbortReason, MaintenanceEnd};
 pub use process_maintenance::{ProcessMaintenance, ProcessMaintenanceReceipt};
@@ -89,16 +107,20 @@ const UPGRADE_VERSION: &str = "node-upgrade-version";
 // Both epoch changes and discovery writes must check Redis TIME and the
 // holder in the write itself. A delayed command can outlive any earlier renew.
 // Standalone storage users without election use the empty holder.
-const CHECK_LEASE: &str = r#"
-if ARGV[4] ~= '' then
-  local record = redis.call('GET', KEYS[3])
-  if not record then return 2 end
+const LEASE_LUA: &str = r#"
+local function valid_lease(key, holder, epoch)
+  if holder == '' then return true end
+  local record = redis.call('GET', key)
+  if not record then return false end
   local lease = cjson.decode(record)
   local t = redis.call('TIME')
   local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-  if lease.holder ~= ARGV[4] or tonumber(lease.epoch) ~= tonumber(ARGV[5])
-      or tonumber(lease.renewed_at) + tonumber(lease.lease_ms) <= now then return 2 end
+  return lease.holder == holder and tonumber(lease.epoch) == tonumber(epoch)
+      and tonumber(lease.renewed_at) + tonumber(lease.lease_ms) > now
 end
+"#;
+const CHECK_LEASE: &str = r#"
+if not valid_lease(KEYS[3], ARGV[4], ARGV[5]) then return 2 end
 "#;
 const BEGIN_EPOCH: &str = r#"
 local old = redis.call('HGET', KEYS[1], 'header')
@@ -126,6 +148,7 @@ if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
 if (redis.call('HGET',KEYS[3],facts[4]) or '') ~= facts[5] then return 0 end
 local cleanup_cursor=12 + 2 * tonumber(ARGV[11])
 if ARGV[cleanup_cursor] ~= '' and redis.call('HEXISTS',KEYS[6],ARGV[cleanup_cursor]) ~= 0 then return 2 end
+if string.sub(ARGV[3], 1, 12) == 'environment:' and redis.call('HEXISTS', KEYS[1], 'elasticity-env-mig:' .. string.sub(ARGV[3], 13)) == 1 then return 2 end
 business_apply(KEYS[3],facts)
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
 redis.call('HSET',KEYS[3],facts[4],facts[6])
@@ -320,6 +343,35 @@ pub struct Recovery {
     pub pending: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped_source: bool,
+    /// A transfer starts the new execution at revision one. Keep only the
+    /// identity of the fenced model pause, not its old node's lifecycle receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_pause_id: Option<String>,
+}
+
+impl Recovery {
+    /// The wake sink acknowledges durable demand before the gateway can
+    /// deliver. Retain only the matching resume proof through Running, even
+    /// when the same result is re-published after coordinator failover.
+    pub(crate) fn finish(&mut self, record: &EnvironmentRecord) {
+        self.pending = false;
+        let delivered_owner = self.stopped_source
+            && record.state == EnvironmentState::Running
+            && record.resources_held
+            && !record.restart_pending
+            && record.assignment.environment_id == self.source.environment_id
+            && record.assignment.node_id != self.source.node_id
+            && record.assignment.generation > self.source.generation
+            && self.model_pause_id.as_ref().is_some_and(|id| {
+                record.last_operation.as_ref().is_some_and(|op| {
+                    op.kind == adx_core::LifecycleKind::Resume
+                        && op.id.strip_prefix("wake-") == Some(id.as_str())
+                })
+            });
+        if !delivered_owner {
+            self.model_pause_id = None;
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeIntent {
@@ -389,10 +441,14 @@ impl DeletedReceipt {
         result: &EnvironmentRecord,
         cleanup: &[adx_core::CheckpointArtifact],
     ) -> Result<Self> {
+        let raw = serde_json::to_string(result)
+            .map_err(|_| Error::Invalid("control record serialization failed".into()))?;
+        let redacted = adx_core::secret_storage::redact_access_headers_json(&raw)
+            .map_err(|_| Error::Invalid("control record serialization failed".into()))?;
         Ok(Self {
             environment_id: result.spec.id.clone(),
             generation: result.assignment.generation,
-            result_digest: format!("{:x}", Sha256::digest(encode(result)?.as_bytes())),
+            result_digest: format!("{:x}", Sha256::digest(redacted.as_bytes())),
             cleanup_digest: Some(format!(
                 "{:x}",
                 Sha256::digest(
@@ -681,7 +737,7 @@ fn encode<T: Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v)
         .map_err(|_| Error::Invalid("control record serialization failed".into()))
 }
-fn decode<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T> {
+pub(crate) fn decode<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T> {
     serde_json::from_str(v).map_err(|_| Error::Unavailable("corrupt control record".into()))
 }
 fn validate_result(r: &EnvironmentRecord) -> Result<()> {
@@ -1067,17 +1123,19 @@ impl RedisStore {
     ) -> Result<bool> {
         let (lease_key, holder) = lease.unwrap_or((&self.key, ""));
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(membership::script(&format!("{CHECK_LEASE}{BEGIN_EPOCH}")))
-            .arg(3)
-            .arg(&self.key)
-            .arg(format!("{}:business", self.key))
-            .arg(lease_key)
-            .arg(expected)
-            .arg(encode(header)?)
-            .arg(header.epoch.to_string())
-            .arg(holder)
-            .arg(0)
-            .arg(retired);
+        cmd.arg(membership::script(&format!(
+            "{LEASE_LUA}{CHECK_LEASE}{BEGIN_EPOCH}"
+        )))
+        .arg(3)
+        .arg(&self.key)
+        .arg(format!("{}:business", self.key))
+        .arg(lease_key)
+        .arg(expected)
+        .arg(encode(header)?)
+        .arg(header.epoch.to_string())
+        .arg(holder)
+        .arg(0)
+        .arg(retired);
         let write = self.publication_write(header.epoch, Vec::new()).await;
         let applied: u8 = self.query(cmd).await?;
         write.finish(applied == 1, Vec::new());
@@ -1211,6 +1269,13 @@ impl RedisStore {
             for field,value in pairs(checks) do
                 if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end
             end
+            local new_node, add_mem = env_put_mem_delta(ARGV[2], ARGV[4])
+            if new_node and add_mem > 0 then
+                local gross_cap = node_gross_mem_cap(new_node)
+                if gross_cap > 0 and not node_mem_fits(new_node, add_mem, gross_cap) then
+                    return 2
+                end
+            end
             business_apply(KEYS[3],facts)
             environment_put(ARGV[2],ARGV[4])
             if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[9]) end
@@ -1246,8 +1311,12 @@ impl RedisStore {
         } else {
             write.begin_object_write();
         }
-        let applied = self.query::<u8>(cmd).await? == 1;
+        let res_code = self.query::<u8>(cmd).await?;
+        let applied = res_code == 1;
         write.finish_with_facts(applied, values, vec![], facts);
+        if res_code == 2 {
+            return Err(Error::NoCapacity);
+        }
         Ok(applied)
     }
     fn deleted_receipt_key(&self, id: &str) -> String {
@@ -1440,7 +1509,7 @@ impl RedisStore {
                     .clear();
                 let session = Session {
                     store: self.clone(),
-                    lease_holder: lease.map(|(_, holder)| Arc::from(holder)),
+                    lease: lease.map(|(key, holder)| Arc::new((key.to_owned(), holder.to_owned()))),
                     epoch: h.epoch,
                     create_receipts: Arc::new(create_receipts::ReceiptHints::new(
                         self.connection.transport_generation.load(Ordering::Acquire),
@@ -1471,6 +1540,7 @@ impl RedisStore {
                 let indexes_started = std::time::Instant::now();
                 session.header(&active.get(HEADER).cloned())?;
                 session.rebuild_node_members(&active).await?;
+                session.seed_causal_epoch_tail(&active).await?;
                 let saved = snapshot(&active)?;
                 session.rebuild_maintenance_owners(&saved.nodes).await?;
                 session.rebuild_maintenance_indexes().await?;
@@ -1612,8 +1682,29 @@ fn snapshot_until(
             out.generation = out.generation.max(mig.grant.target_generation);
         } else if key.starts_with(elasticity::GAP_HINT_PREFIX) {
             decode::<crate::elasticity::GapHint>(value)?.validate()?;
+        } else if key.starts_with(elasticity::PARK_RESERVATION_PREFIX) {
+            decode::<crate::elasticity::ParkReservationRecord>(value)?.validate()?;
+        } else if key.starts_with(elasticity::RETIRE_OUTCOME_PREFIX) {
+            decode::<crate::elasticity::RetireOrCancelOutcome>(value)?.validate()?;
+        } else if key.starts_with(elasticity::PRESSURE_ALERT_PREFIX) {
+            decode::<crate::elasticity::NodePressureAlert>(value)?.validate()?;
+        } else if key.starts_with(elasticity::EXECUTION_PREFIX) {
+            decode::<crate::elasticity::MigrationExecutionRecord>(value)?.validate()?;
+        } else if key == elasticity::ORCH_LEASE_FIELD {
+            decode::<crate::elasticity::OrchestratorLeaseRecord>(value)?.validate()?;
+        } else if key.starts_with(elasticity::CAUSAL_EVENT_PREFIX) {
+            decode::<crate::elasticity::CausalAuditEvent>(value)?;
         } else if key.starts_with(elasticity::OCCUPANCY_SEQ_PREFIX)
+            || key.starts_with(elasticity::MEMORY_SEQ_PREFIX)
+            || key.starts_with(elasticity::NODE_FENCE_PREFIX)
+            || key.starts_with(elasticity::DEBT_SEQ_PREFIX)
+            || key.starts_with(elasticity::POOL_QUEUE_SEQ_PREFIX)
+            || key.starts_with(elasticity::PRESSURE_SEQ_PREFIX)
+            || key.starts_with(membership::NODE_MEM_PREFIX)
             || key == elasticity::PERMIT_COUNTER_FIELD
+            || key == elasticity::CAUSAL_SEQ_FIELD
+            || key == elasticity::CAUSAL_PREV_EPOCH_TAIL_FIELD
+            || key == membership::META_SCHEMA_VERSION_FIELD
         {
             value
                 .parse::<u64>()
@@ -1626,6 +1717,7 @@ fn snapshot_until(
             && !key.starts_with("node-ownership:")
             && !key.starts_with("retired-node:")
             && !key.starts_with("node-departed:")
+            && !key.starts_with(membership::ENV_ACTIVE_MIG_PREFIX)
         {
             return Err(Error::Unavailable("unknown control metadata field".into()));
         }
@@ -1643,7 +1735,7 @@ fn snapshot_until(
 #[derive(Clone)]
 pub struct Session {
     store: RedisStore,
-    lease_holder: Option<Arc<str>>,
+    lease: Option<Arc<(String, String)>>,
     epoch: u64,
     create_receipts: Arc<create_receipts::ReceiptHints>,
     inspection: Arc<inspection::InspectionCache>,
@@ -1655,6 +1747,12 @@ pub struct Session {
     emergency_headroom_bps: Arc<AtomicU32>,
 }
 impl Session {
+    fn lease_args(&self) -> (&str, &str) {
+        self.lease
+            .as_deref()
+            .map_or((&self.store.key, ""), |(key, holder)| (key, holder))
+    }
+
     pub fn with_local_resume_retry_backoff_seconds(self, seconds: u64) -> Self {
         self.local_resume_retry_backoff_seconds
             .store(seconds, Ordering::Release);
@@ -1672,14 +1770,18 @@ impl Session {
     }
 
     pub fn with_emergency_headroom_bps(self, bps: u32) -> Self {
-        self.emergency_headroom_bps
-            .store(bps.min(10_000), Ordering::Release);
+        self.emergency_headroom_bps.store(
+            bps.min(adx_core::MAX_EMERGENCY_HEADROOM_BPS),
+            Ordering::Release,
+        );
         self
     }
 
     pub fn set_emergency_headroom_bps(&self, bps: u32) {
-        self.emergency_headroom_bps
-            .store(bps.min(10_000), Ordering::Release);
+        self.emergency_headroom_bps.store(
+            bps.min(adx_core::MAX_EMERGENCY_HEADROOM_BPS),
+            Ordering::Release,
+        );
     }
 
     pub fn emergency_headroom_bps(&self) -> u32 {
@@ -1717,7 +1819,7 @@ impl Session {
             self.header(&header_value)?;
             let expected_header = header_value.as_deref().ok_or(Error::Conflict)?;
             let mut cmd = redis::cmd("EVAL");
-            cmd.arg(format!("{CHECK_LEASE}{ADVERTISE}"))
+            cmd.arg(format!("{LEASE_LUA}{CHECK_LEASE}{ADVERTISE}"))
                 .arg(3)
                 .arg(&self.store.key)
                 .arg(&key)
@@ -1725,7 +1827,7 @@ impl Session {
                 .arg(expected_header)
                 .arg(encode(&record)?)
                 .arg(ttl.as_millis() as u64)
-                .arg(self.lease_holder.as_deref().unwrap_or_default())
+                .arg(self.lease_args().1)
                 .arg(self.epoch);
             let accepted: u64 = self.store.query(cmd).await?;
             if accepted == 2 {
@@ -2829,23 +2931,6 @@ impl Session {
             }
             .validate()?;
         }
-        if let Some(checkpoint) = &result.checkpoint {
-            if let Some(origin) = checkpoint
-                .origin
-                .as_ref()
-                .filter(|origin| origin.environment_id != result.spec.id)
-            {
-                let snapshot = self
-                    .get_snapshot(result.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?)
-                    .await?;
-                if snapshot.template.tenant_id != result.spec.tenant_id
-                    || snapshot.origin()? != *origin
-                    || checkpoint.artifact == snapshot.artifact
-                {
-                    return Err(Error::Conflict);
-                }
-            }
-        }
         if !stopped.is_empty()
             && (session.is_empty()
                 || stopped.len() > 1024
@@ -2866,6 +2951,7 @@ impl Session {
                 .get_snapshot(result.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?)
                 .await?;
             if snapshot.template.tenant_id != result.spec.tenant_id
+                || snapshot.recovery_profile != source.recovery_profile
                 || snapshot.artifact != source.artifact
                 || source.origin.as_ref() != Some(&snapshot.origin()?)
                 || !snapshot
@@ -2943,6 +3029,37 @@ impl Session {
                     false,
                 ));
             }
+            // next_result fenced the tenant, snapshot ID and assignment. Only the
+            // exact copy in the compared Environment can outlive its source.
+            let previous = stored_environment
+                .result
+                .as_ref()
+                .and_then(|r| r.checkpoint.as_ref());
+            if let Some(cp) = result
+                .checkpoint
+                .as_ref()
+                .filter(|cp| Some(*cp) != previous)
+            {
+                if let Some(origin) = cp
+                    .origin
+                    .as_ref()
+                    .filter(|o| o.environment_id != result.spec.id)
+                {
+                    let id = result.spec.snapshot_id.as_deref().ok_or(Error::Conflict)?;
+                    let source = self.get_snapshot(id).await?;
+                    // A historical Deleted row is already physically gone, even
+                    // before background conversion to a tombstone.
+                    if source.state == adx_core::snapshots::SnapshotState::Deleted {
+                        return Err(Error::NotFound);
+                    }
+                    if source.template.tenant_id != result.spec.tenant_id
+                        || source.origin()? != *origin
+                        || cp.artifact == source.artifact
+                    {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
             let catalog = if volumes::has_volumes(&result.spec) {
                 let mut catalog = self
                     .volume_slice([&result.spec], [result.assignment.node_id.as_str()])
@@ -2988,8 +3105,9 @@ impl Session {
             }
             if result.state != EnvironmentState::Paused {
                 stored_environment.resume = None;
+                stored_environment.detached_storage = None;
                 if let Some(recovery) = &mut stored_environment.recovery {
-                    recovery.pending = false;
+                    recovery.finish(&result);
                 }
             }
             // Runtime network policy is the only mutable part of an Environment
@@ -3017,19 +3135,18 @@ impl Session {
                 } else {
                     counters.prepare_retirement(&self.store).await?;
                 }
-                self.store
-                    .retire_environment_with_cleanup(
-                        (
-                            header_value.as_deref().ok_or(Error::Conflict)?,
-                            environment_value,
-                        ),
-                        &header,
-                        &DeletedReceipt::from_result(&result, cleanup_artifacts)?,
-                        &counters,
-                        catalog.as_ref(),
-                        cleanup,
-                    )
-                    .await
+                Box::pin(self.store.retire_environment_with_cleanup(
+                    (
+                        header_value.as_deref().ok_or(Error::Conflict)?,
+                        environment_value,
+                    ),
+                    &header,
+                    &DeletedReceipt::from_result(&result, cleanup_artifacts)?,
+                    &counters,
+                    catalog.as_ref(),
+                    cleanup,
+                ))
+                .await
             } else {
                 self.assignment_cas_checked_with_cleanup(
                     &header,

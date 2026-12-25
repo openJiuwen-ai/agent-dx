@@ -8,7 +8,13 @@ pub mod admin;
 pub mod checkpoint;
 pub mod control_stream;
 mod controller;
+pub mod dynamic_memory;
+pub mod egress_config;
+pub mod egress_control;
+mod elasticity_exec;
+pub mod execd_history;
 mod local;
+mod model_gate;
 pub use local::LocalReservation;
 pub mod jiuwenbox;
 pub mod journal;
@@ -150,6 +156,10 @@ pub struct RuntimeRootfsIdentity {
 
 #[async_trait]
 pub trait RuntimeDriver: Send + Sync {
+    fn execd_history(&self) -> Option<&Arc<crate::execd_history::History>> {
+        None
+    }
+
     /// Unknown or non-local defaults cannot establish cross-node rootfs compatibility.
     fn runtime_rootfs_identity(&self) -> Option<RuntimeRootfsIdentity> {
         None
@@ -170,6 +180,40 @@ pub trait RuntimeDriver: Send + Sync {
     /// Backend sandbox identifier for the runtime, when the backend exposes one.
     async fn sandbox_id(&self, _runtime_id: &str) -> Option<String> {
         None
+    }
+
+    /// Cold restart of an existing execution bound to a verified historical tree.
+    async fn restart_with_execd(
+        &self,
+        _spec: &EnvironmentSpec,
+        _record: &adx_core::EnvironmentRecord,
+        _tree: &crate::execd_history::VerifiedTree,
+        _deadline: tokio::time::Instant,
+    ) -> Result<std::net::IpAddr> {
+        Err(Error::Conflict)
+    }
+
+    /// Cached verified cgroup v2 memory lease captured from `sandboxd.Start`.
+    fn memory_lease(&self, _runtime_id: &str) -> Option<sandboxd::SandboxMemoryLease> {
+        None
+    }
+
+    /// Drop restore peak (`exec + peak -> exec`) via `sandboxd.UpdateMemoryLimits`
+    /// ONLY after verified `shim_ack_generation >= target_generation`.
+    #[allow(clippy::too_many_arguments)]
+    async fn drop_restore_peak_after_shim_ack(
+        &self,
+        _runtime_id: &str,
+        _writer_epoch: u64,
+        _expected_seq: u64,
+        _op_id: &str,
+        _exec_memory_bytes: u64,
+        _shim_ack_generation: u64,
+        _target_generation: u64,
+    ) -> Result<sandboxd::proto::UpdateMemoryLimitsResponse> {
+        Err(Error::Invalid(
+            "runtime does not support elastic memory peak drop".into(),
+        ))
     }
 
     /// Prepare and start within the create deadline rather than the node RPC cap.
@@ -224,6 +268,7 @@ pub trait RuntimeDriver: Send + Sync {
     fn recovery_profile(
         &self,
         _spec: &EnvironmentSpec,
+        _verified: Option<&execd_history::VerifiedTree>,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         Ok(Default::default())
     }
@@ -273,6 +318,20 @@ pub trait RuntimeDriver: Send + Sync {
         self.restore(spec, runtime_id, generation, devices, path)
             .await
     }
+    /// Restore with an explicit elastic memory envelope (`booked_memory_bytes` + `restore_peak_bytes`).
+    async fn restore_from_with_memory(
+        &self,
+        spec: &EnvironmentSpec,
+        runtime_id: &str,
+        generation: u64,
+        devices: &[DeviceAllocation],
+        path: &std::path::Path,
+        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        _memory: RestoreMemoryEnvelope,
+    ) -> Result<std::net::IpAddr> {
+        self.restore_from(spec, runtime_id, generation, devices, path, origin)
+            .await
+    }
     /// Read-only inventory of managed runtimes. Failure is never an empty list.
     async fn inventory(&self) -> Result<Vec<RuntimeObservation>> {
         Err(Error::Unavailable(
@@ -317,6 +376,22 @@ pub trait RuntimeDriver: Send + Sync {
             failure: None,
         })
     }
+    /// Use the same effective network as create/restore when replacing an ACL.
+    async fn apply_network(&self, id: &str, spec: &EnvironmentSpec) -> Result<()> {
+        if spec.access.is_some() {
+            return Err(Error::Invalid(
+                "runtime does not support selective egress".into(),
+            ));
+        }
+        let options = &spec.execution;
+        self.set_network_policy(
+            id,
+            options.network.as_ref(),
+            &options.ports,
+            options.tunnel_http_port,
+        )
+        .await
+    }
     /// Atomically replace the complete runtime network policy. `None` clears it.
     async fn set_network_policy(
         &self,
@@ -338,6 +413,41 @@ pub trait RuntimeDriver: Send + Sync {
 pub struct RestoreSource<'a> {
     pub path: &'a std::path::Path,
     pub origin: Option<&'a adx_core::runtime::RuntimeIdentity>,
+}
+
+/// Optional elastic memory envelope for checkpoint restore (`exec + peak`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoreMemoryEnvelope {
+    pub booked_memory_bytes: Option<u64>,
+    pub restore_peak_bytes: u64,
+}
+
+impl RestoreMemoryEnvelope {
+    pub fn effective_exec_bytes(&self, spec: &EnvironmentSpec) -> u64 {
+        let floor = spec.floor_memory_bytes();
+        let ceiling = spec.ceiling_memory_bytes();
+        self.booked_memory_bytes
+            .filter(|v| *v > 0)
+            .unwrap_or_else(|| spec.birth_memory_bytes())
+            .clamp(floor, ceiling)
+    }
+
+    pub fn effective_restore_limit_bytes(&self, spec: &EnvironmentSpec) -> u64 {
+        let exec = self.effective_exec_bytes(spec);
+        let raw = exec.saturating_add(self.restore_peak_bytes);
+        if raw >= adx_core::MEMORY_PAGE_SIZE_BYTES {
+            adx_core::align_up_page(raw)
+        } else {
+            raw
+        }
+    }
+}
+
+/// Initial scalar resources reserved in the node-local `ResourceLedger` for an environment.
+/// For elastic specs, this uses `birth_memory_bytes()` rather than `ceiling` so high-density
+/// nodes can admit more sandboxes than static ceiling capacity.
+pub fn initial_booked_resources(spec: &EnvironmentSpec) -> Resources {
+    spec.admission_resources()
 }
 
 #[async_trait]
@@ -513,6 +623,9 @@ pub(crate) struct Admission {
     valid_until: Option<Instant>,
     maintenance: bool,
     pressure_blockers: [Option<NodeAdmissionBlocker>; 2],
+    // Broker backpressure is for new work. A local resume still needs
+    // current unblocked load, runtime health, capacity and device checks.
+    hold_new_starts: bool,
     sandboxd_healthy: bool,
     runtime_classes: Option<std::collections::BTreeSet<String>>,
 }
@@ -521,7 +634,7 @@ impl Admission {
     fn allocation_blockers(&self) -> impl Iterator<Item = NodeAdmissionBlocker> {
         use NodeAdmissionBlocker as Blocker;
 
-        let used = self.ledger.used();
+        let used = self.ledger.charged();
         let capacity = self.ledger.capacity();
         [
             self.maintenance.then_some(Blocker::Maintenance),
@@ -563,33 +676,105 @@ impl Admission {
 
     fn reserve(&mut self, id: &str, spec: &EnvironmentSpec, assignment: &Assignment) -> Result<()> {
         self.check_runtime(&spec.runtime_class)?;
+        if spec.execution.demand_admission
+            && (self.hold_new_starts
+                || !self.ledger.load_ready()
+                || !self.ledger.fits_start(spec, self.ledger.available()))
+        {
+            return Err(Error::NoCapacity);
+        }
         if !spec.scheduling.devices.is_empty() && self.devices_valid_until.is_none() {
             return Err(Error::NoCapacity);
         }
         self.ledger.reserve_with_devices(
             &mut self.devices,
             id,
-            spec.resources,
+            initial_booked_resources(spec),
             &spec.scheduling.devices,
             &assignment.devices,
-        )
+        )?;
+        self.ledger.track_start(id, spec);
+        Ok(())
+    }
+    fn reserve_restore(
+        &mut self,
+        id: &str,
+        spec: &EnvironmentSpec,
+        assignment: &Assignment,
+        envelope: Option<RestoreMemoryEnvelope>,
+    ) -> Result<()> {
+        self.check_runtime(&spec.runtime_class)?;
+        if spec.execution.demand_admission
+            && (!self.ledger.load_ready() || !self.ledger.fits_start(spec, self.ledger.available()))
+        {
+            return Err(Error::NoCapacity);
+        }
+        if !spec.scheduling.devices.is_empty() && self.devices_valid_until.is_none() {
+            return Err(Error::NoCapacity);
+        }
+        let mut resources = initial_booked_resources(spec);
+        if let Some(env) = envelope.filter(|_| !spec.metered()) {
+            resources.memory_bytes = env.effective_restore_limit_bytes(spec);
+        }
+        self.ledger.reserve_with_devices(
+            &mut self.devices,
+            id,
+            resources,
+            &spec.scheduling.devices,
+            &assignment.devices,
+        )?;
+        self.ledger.track_start(id, spec);
+        Ok(())
+    }
+    fn replace_booked_memory(
+        &mut self,
+        id: &str,
+        new_memory_bytes: u64,
+        allow_headroom: bool,
+    ) -> Result<()> {
+        let Some(mut current) = self.ledger.reservation(id) else {
+            return Err(Error::NotFound);
+        };
+        current.memory_bytes = new_memory_bytes;
+        self.ledger.replace(id, current, allow_headroom)
     }
     fn release(&mut self, id: &str) -> Result<()> {
         self.ledger.release_with_devices(&mut self.devices, id)
     }
 
     fn restore(&mut self, id: &str, record: &EnvironmentRecord) -> Result<()> {
+        let initial = initial_booked_resources(&record.spec);
+        // R2-1: For elastic-memory sandboxes, live booked memory in the local ledger
+        // legitimately diverges from birth (e.g., transient `exec + peak` during restore
+        // or dynamic grow/shrink via `DynamicMemoryController`). Preserve the live memory
+        // booking during periodic reconciliation instead of failing with `Error::Conflict`.
+        let target = if record.spec.is_elastic_memory() {
+            match self.ledger.reservation(id) {
+                Some(existing)
+                    if existing.cpu_millis == initial.cpu_millis
+                        && existing.disk_bytes == initial.disk_bytes
+                        && existing.memory_bytes > 0 =>
+                {
+                    existing
+                }
+                _ => initial,
+            }
+        } else {
+            initial
+        };
         self.ledger.restore_with_devices(
             &mut self.devices,
             id,
-            record.spec.resources,
+            target,
             &record.assignment.devices,
-        )
+        )?;
+        self.ledger.track_start(id, &record.spec);
+        Ok(())
     }
 }
 
-/// Default per-adxlet limit for concurrent lifecycle checkpoints.
-pub const DEFAULT_MAX_CONCURRENT_CHECKPOINTS: usize = 100;
+/// Default per-adxlet limit for concurrent lifecycle checkpoints (tightened from 100 to 4).
+pub const DEFAULT_MAX_CONCURRENT_CHECKPOINTS: usize = 4;
 
 #[derive(Clone, Default)]
 struct DiskGauge {
@@ -625,6 +810,23 @@ pub(crate) struct Services {
     metrics: metrics::Metrics,
     health_failure_threshold: Option<u32>,
     upgrade: Arc<upgrade::UpgradeGate>,
+    /// The node's handle on its Egress data plane once the node
+    /// configuration carries an `egress` section; access-managed
+    /// environments cannot start or resume without it.
+    egress: Option<Arc<egress_control::EgressControl>>,
+    /// Only map lookup holds the node lock. Each controller serializes its
+    /// own installs and releases with Relay replay through a separate slot.
+    egress_bindings: Mutex<BTreeMap<String, EgressSlot>>,
+}
+
+// A queued replay can outlive removal from the map. Clearing the slot
+// before teardown prevents that replay from reviving an old execution.
+type EgressSlot = Arc<tokio::sync::Mutex<Option<EgressBinding>>>;
+
+struct EgressBinding {
+    identity: adx_core::runtime::RuntimeIdentity,
+    sandbox_ip: Option<std::net::IpAddr>,
+    config: adx_core::inline_access::EnvironmentAccessConfig,
 }
 
 impl Services {
@@ -638,7 +840,7 @@ impl Services {
             .await
     }
 
-    async fn activate_route(&self, record: &EnvironmentRecord) -> Result<()> {
+    pub(crate) async fn activate_route(&self, record: &EnvironmentRecord) -> Result<()> {
         let _execution = self.execution(record, "route").await?;
         self.routes.activate(record).await
     }
@@ -646,6 +848,99 @@ impl Services {
     async fn reopen_route(&self, record: &EnvironmentRecord) -> Result<()> {
         let _execution = self.execution(record, "route").await?;
         self.routes.reopen(record).await
+    }
+
+    /// Ordinary sandboxes stay DIRECT. Keep the desired binding on a
+    /// transient failure so both Relay replay and controller recovery can
+    /// retry it. Failed starts withdraw it through normal cleanup.
+    async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<()> {
+        let Some(config) = &record.spec.access else {
+            return Ok(());
+        };
+        let control = self.egress.as_ref().ok_or_else(|| {
+            Error::Invalid(
+                "access-managed environment requires the egress data plane; configure egress"
+                    .into(),
+            )
+        })?;
+        let slot = self
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .entry(record.spec.id.clone())
+            .or_default()
+            .clone();
+        let mut current = slot.lock().await;
+        let binding = current.insert(EgressBinding {
+            identity: execution_identity(record),
+            sandbox_ip: record.runtime.ip,
+            config: config.clone(),
+        });
+        Box::pin(binding.install(control)).await
+    }
+
+    async fn forget_egress(&self, environment_id: &str, runtime_id: Option<&str>) {
+        let slot = self
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(environment_id)
+            .cloned();
+        if let Some(slot) = slot {
+            let mut current = slot.lock().await;
+            if runtime_id.is_some_and(|id| {
+                current
+                    .as_ref()
+                    .is_none_or(|binding| binding.identity.runtime_id != id)
+            }) {
+                return;
+            }
+            *current = None;
+            self.egress_bindings
+                .lock()
+                .expect("shared state lock poisoned")
+                .remove(environment_id);
+        }
+    }
+
+    async fn drop_egress(&self, environment_id: &str) {
+        if let Some(control) = &self.egress {
+            self.forget_egress(environment_id, None).await;
+            control.drop_environment(environment_id).await;
+        }
+    }
+
+    async fn drop_egress_binding(&self, environment_id: &str) {
+        if let Some(control) = &self.egress {
+            self.forget_egress(environment_id, None).await;
+            control.drop_binding_for_restart(environment_id).await;
+        }
+    }
+
+    async fn drop_egress_runtime(&self, runtime: &RuntimeObservation) {
+        if let Some(control) = &self.egress {
+            self.forget_egress(&runtime.environment_id, Some(&runtime.runtime_id))
+                .await;
+            control.drop_runtime(&runtime.runtime_id).await;
+        }
+    }
+}
+
+impl EgressBinding {
+    async fn install(&self, control: &egress_control::EgressControl) -> Result<()> {
+        control
+            .install(&self.identity, self.sandbox_ip, self.config.clone())
+            .await
+    }
+}
+
+/// The execution identity of a node record: what the data plane binds an
+/// access configuration to.
+fn execution_identity(record: &EnvironmentRecord) -> adx_core::runtime::RuntimeIdentity {
+    adx_core::runtime::RuntimeIdentity {
+        environment_id: record.spec.id.clone(),
+        runtime_id: record.runtime.id.clone(),
+        ownership_generation: record.assignment.generation,
     }
 }
 
@@ -682,6 +977,15 @@ pub struct Adxlet {
     authority_tasks: Arc<Mutex<AuthorityTasks>>,
     authority_progress: Arc<tokio::sync::Notify>,
     reconciliation_requested: Arc<tokio::sync::Notify>,
+    elasticity_restored: Arc<Mutex<BTreeMap<String, elasticity_exec::ElasticityRestoredState>>>,
+    /// Per-`runtime_id` async serializer preventing overlapping restore retries and timeout
+    /// cleanups from racing on `RuntimeControlHub` / `sandboxd` / `Admission` (Bug R2-14).
+    elasticity_restore_locks: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    elasticity_drop_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Monotonic single-writer orchestrator lease fence `(orch_lease_epoch, owner)` (P0-2).
+    orch_lease_fence: Arc<Mutex<(u64, String)>>,
+    /// Unresolved local ResourceLedger sync discrepancies recorded for reconciliation (P0-5).
+    ledger_drift_pending: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl Adxlet {
@@ -703,6 +1007,44 @@ impl Adxlet {
     /// Highest Coordinator primary epoch this node has observed (diagnostics, tests).
     pub fn observed_coordinator_epoch(&self) -> u64 {
         self.coordinator_epoch.observed()
+    }
+    /// Strictly fence elasticity RPCs against monotonic `(orch_lease_epoch, orch_lease_owner)`
+    /// so in-flight RPCs from a deposed orchestrator primary cannot execute on `adxlet` (P0-2).
+    pub fn fence_orch_lease(&self, epoch: u64, owner: &str) -> Result<()> {
+        let mut guard = self
+            .orch_lease_fence
+            .lock()
+            .expect("orch_lease_fence lock poisoned");
+        let (cur_epoch, ref cur_owner) = *guard;
+        if cur_epoch > 0 {
+            if epoch == 0 || epoch < cur_epoch {
+                return Err(Error::Conflict);
+            }
+            if epoch == cur_epoch
+                && !cur_owner.is_empty()
+                && !owner.trim().is_empty()
+                && owner != cur_owner
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if epoch > cur_epoch {
+            *guard = (epoch, owner.trim().to_owned());
+        } else if epoch > 0
+            && epoch == cur_epoch
+            && cur_owner.is_empty()
+            && !owner.trim().is_empty()
+        {
+            guard.1 = owner.trim().to_owned();
+        }
+        Ok(())
+    }
+    /// Snapshot of unresolved local ResourceLedger sync drifts pending reconciliation (P0-5).
+    pub fn ledger_drift_pending(&self) -> BTreeMap<String, String> {
+        self.ledger_drift_pending
+            .lock()
+            .expect("ledger_drift_pending lock poisoned")
+            .clone()
     }
     pub fn new(
         node_id: String,
@@ -747,6 +1089,7 @@ impl Adxlet {
                     valid_until: None,
                     maintenance: false,
                     pressure_blockers: [None; 2],
+                    hold_new_starts: false,
                     sandboxd_healthy: true,
                     runtime_classes: None,
                 })),
@@ -765,6 +1108,8 @@ impl Adxlet {
                 metrics: metrics::Metrics::default(),
                 health_failure_threshold: None,
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
+                egress: None,
+                egress_bindings: Mutex::new(BTreeMap::new()),
             }),
             environments: Arc::default(),
             reconciliation_overflow: Arc::default(),
@@ -774,6 +1119,11 @@ impl Adxlet {
             authority_tasks: Arc::default(),
             authority_progress: Arc::default(),
             reconciliation_requested: local_change_requested,
+            elasticity_restored: Arc::default(),
+            elasticity_restore_locks: Arc::default(),
+            elasticity_drop_seq: Arc::default(),
+            orch_lease_fence: Arc::default(),
+            ledger_drift_pending: Arc::default(),
         }
     }
 
@@ -818,6 +1168,48 @@ impl Adxlet {
             .ok_or(Error::Conflict)?
             .pressure_pause_options = options;
         Ok(self)
+    }
+
+    /// Attach the node's handle on its Egress data plane. Configure before
+    /// obtaining any Environment handles; access-managed environments
+    /// cannot start or resume without it once attached here.
+    pub fn with_egress(mut self, control: Arc<egress_control::EgressControl>) -> Result<Self> {
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .egress = Some(control);
+        Ok(self)
+    }
+
+    /// Replay every live binding after Relay restarts. Bound concurrent
+    /// connections and finish other environments even if one is refused.
+    pub async fn replay_egress_adoption(&self) -> Result<()> {
+        use futures_util::{stream, StreamExt};
+
+        let Some(control) = &self.services.egress else {
+            return Ok(());
+        };
+        let slots: Vec<_> = self
+            .services
+            .egress_bindings
+            .lock()
+            .expect("shared state lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let mut installs = stream::iter(slots)
+            .map(|slot| async move {
+                let current = slot.lock().await;
+                match current.as_ref() {
+                    Some(binding) => binding.install(control).await,
+                    None => Ok(()),
+                }
+            })
+            .buffer_unordered(8);
+        let mut result = Ok(());
+        while let Some(outcome) = installs.next().await {
+            result = result.and(outcome);
+        }
+        result
     }
 
     pub fn with_runtime_control(
@@ -893,6 +1285,31 @@ impl Adxlet {
 
     pub async fn pause_lifecycle(&self) {
         *self.lifecycle_ready.write().await = false;
+    }
+
+    fn observe_admission(
+        &self,
+        pacing: adx_core::admission::Pacing,
+        load: adx_core::admission::Load,
+        reports: &[adx_protocol::control::MemoryReportItem],
+        hold_new_starts: bool,
+    ) -> Result<()> {
+        let mut admission = self
+            .services
+            .admission
+            .lock()
+            .map_err(|_| Error::Unavailable("node admission state unavailable".into()))?;
+        // Use the same startup coverage rule as Coordinator. Only Coordinator
+        // spends start credits. The worker still enforces local capacity.
+        admission.hold_new_starts = hold_new_starts;
+        admission.ledger.set_pacing(pacing);
+        admission.ledger.observe_load(
+            load,
+            reports
+                .iter()
+                .map(|r| (r.runtime_id.as_str(), r.usage_bytes)),
+        );
+        Ok(())
     }
 
     pub fn update_capacity(&self, resources: Resources, valid_for: Duration) -> Result<()> {
@@ -1142,6 +1559,78 @@ impl Adxlet {
             .expect("shared state lock poisoned")
             .ledger
             .used()
+    }
+
+    /// Physical node capacity currently observed in the local Admission ledger.
+    pub fn capacity(&self) -> Resources {
+        self.services
+            .admission
+            .lock()
+            .expect("shared state lock poisoned")
+            .ledger
+            .capacity()
+    }
+
+    /// Net schedulable capacity after subtracting `emergency_headroom_bps`.
+    pub fn schedulable_capacity(&self) -> Resources {
+        self.services
+            .admission
+            .lock()
+            .expect("shared state lock poisoned")
+            .ledger
+            .schedulable_capacity()
+    }
+
+    /// Configure the local Admission ledger's emergency memory headroom (0..=5000 bps).
+    pub fn set_emergency_headroom_bps(&self, bps: u32) -> Result<()> {
+        if bps > adx_core::MAX_EMERGENCY_HEADROOM_BPS {
+            return Err(Error::Invalid(format!(
+                "emergency_headroom_bps {bps} exceeds max {}",
+                adx_core::MAX_EMERGENCY_HEADROOM_BPS
+            )));
+        }
+        self.services
+            .admission
+            .lock()
+            .expect("shared state lock poisoned")
+            .ledger
+            .set_emergency_headroom_bps(bps);
+        Ok(())
+    }
+
+    /// Dynamically synchronize an environment's booked memory in the local `ResourceLedger`.
+    /// Grow calls debit before raising cgroup limits (may use `emergency_headroom`);
+    /// shrink and restore-peak drops credit only after kernel readback confirmation.
+    pub fn sync_booked_memory(
+        &self,
+        runtime_id: &str,
+        new_memory_bytes: u64,
+        allow_headroom: bool,
+    ) -> Result<()> {
+        self.services
+            .admission
+            .lock()
+            .expect("shared state lock poisoned")
+            .replace_booked_memory(runtime_id, new_memory_bytes, allow_headroom)
+    }
+
+    /// Snapshot all currently Running environments owned by this node for dynamic memory control.
+    pub fn running_environments(&self) -> Vec<EnvironmentRecord> {
+        let handles: Vec<_> = self
+            .environments
+            .lock()
+            .expect("shared state lock poisoned")
+            .values()
+            .map(|(_, _, handle)| handle.clone())
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| {
+                let (record, _) = handle.view();
+                (record.state == EnvironmentState::Running && record.resources_held)
+                    .then_some(record)
+            })
+            .collect()
     }
 
     fn retired_environment(&self, id: &str) -> Option<RetiredEnvironment> {
@@ -1476,6 +1965,81 @@ impl Adxlet {
         }
         error.map_or(Ok(()), Err)
     }
+}
+
+#[test]
+fn a_broker_hold_blocks_creates_but_only_measured_pressure_blocks_local_restore() {
+    use adx_core::admission::{Load, Pacing};
+    let hooks = Arc::new(admin::tests::Hooks::default());
+    let worker = admin::tests::manager(hooks.clone(), hooks);
+    let mut record = admin::tests::record();
+    record.spec.execution.demand_admission = true;
+    let spec = &record.spec;
+    let assignment = &record.assignment;
+    for (stamp, pressure, hold, create_ok, resume_ok) in [
+        (100, false, true, false, true),
+        (200, true, true, false, false),
+        (300, true, false, false, false),
+        (400, false, false, true, true),
+    ] {
+        worker
+            .observe_admission(
+                Pacing::Progressive,
+                Load::new(stamp, 0, 0, pressure),
+                &[],
+                hold,
+            )
+            .unwrap();
+        let mut state = worker.services.admission.lock().unwrap();
+        let created = state.reserve("new", spec, assignment);
+        assert_eq!(created.is_ok(), create_ok);
+        if create_ok {
+            state.release("new").unwrap();
+        }
+        let restored = state.reserve_restore("old", spec, assignment, None);
+        assert_eq!(restored.is_ok(), resume_ok);
+        if resume_ok {
+            state.release("old").unwrap();
+        }
+    }
+}
+
+#[test]
+fn paced_worker_does_not_recharge_an_observed_start() {
+    use adx_core::admission::{Load, Pacing};
+    use adx_protocol::control::MemoryReportItem;
+
+    let hooks = Arc::new(admin::tests::Hooks::default());
+    let worker = admin::tests::manager(hooks.clone(), hooks);
+    let start = Resources {
+        cpu_millis: 20,
+        memory_bytes: 30,
+        disk_bytes: 0,
+    };
+    worker
+        .observe_admission(Pacing::Progressive, Load::new(1, 0, 0, false), &[], false)
+        .unwrap();
+    worker
+        .services
+        .admission
+        .lock()
+        .unwrap()
+        .ledger
+        .reserve("r", start)
+        .unwrap();
+    let mut sample = Load::new(101, 20, 30, true);
+    sample.soft_cpu_psi_bps = Some(1200);
+    let report = MemoryReportItem {
+        runtime_id: "r".into(),
+        usage_bytes: 30,
+        ..Default::default()
+    };
+    worker
+        .observe_admission(Pacing::Progressive, sample, &[report], false)
+        .unwrap();
+    let state = worker.services.admission.lock().unwrap();
+    assert!(state.ledger.load_ready());
+    assert_eq!(state.ledger.charged(), start);
 }
 
 #[cfg(test)]

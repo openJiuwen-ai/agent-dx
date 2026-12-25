@@ -29,6 +29,8 @@ mod meta;
 pub(crate) use meta::MetaStoreTarget;
 mod outlet;
 mod ownerfs;
+#[cfg(feature = "ownerfs")]
+pub(crate) use ownerfs::WorkspaceDefaults;
 mod tls;
 
 pub use outlet::{DEFAULT_MOUNT_OPTIONS, OutletConfig};

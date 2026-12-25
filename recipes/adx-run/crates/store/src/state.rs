@@ -12,6 +12,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 const TEMPLATE_CACHE_ENTRIES: usize = 1024;
 const EXECUTION_IMAGE_FIELD: &str = "execution_image";
+type CandidateCursors = BoundedCache<(Index, String), Option<String>>;
 type TemplateCell = Arc<OnceCell<PublishedTemplate>>;
 
 /// A validated template draft ready for version allocation.
@@ -39,6 +40,19 @@ pub struct PublishedTemplate {
     execution_image: Option<String>,
 }
 impl PublishedTemplate {
+    pub(crate) fn decode(record: Record) -> Result<Self> {
+        let mut value = record.value;
+        let image = value
+            .as_object_mut()
+            .and_then(|fields| fields.remove(EXECUTION_IMAGE_FIELD))
+            .unwrap_or(Value::Null);
+        let corrupt = |e: serde_json::Error| Error::Corrupt(e.to_string());
+        Ok(Self {
+            template: serde_json::from_value(value).map_err(corrupt)?,
+            execution_image: serde_json::from_value(image).map_err(corrupt)?,
+        })
+    }
+
     pub fn effective_image(&self) -> &str {
         self.execution_image
             .as_deref()
@@ -61,13 +75,29 @@ struct PageCursor {
 
 #[derive(Clone)]
 pub struct AgentState {
+    pub(crate) pool_wake: tokio::sync::broadcast::Sender<[String; 3]>,
+    pub(crate) queue_limits: crate::waiting::QueueLimits,
+    pub(crate) waiters: Arc<Mutex<crate::waiting::LocalWaiters>>,
     pub(crate) store: Arc<dyn Repository>,
     templates: Arc<Mutex<BoundedCache<Key, TemplateCell>>>,
+    pub(crate) catalog_window: Arc<Mutex<Option<crate::catalog::CatalogWindow>>>,
+    pub(crate) candidate_cursors: Arc<Mutex<CandidateCursors>>,
 }
 pub(crate) fn binding_key(scope: &Scope) -> Result<Key> {
     scope.validate().map_err(Error::Invalid)?;
+    binding_record_key(
+        if crate::is_pool_binding(&scope.binding_id) {
+            "service-binding"
+        } else {
+            "binding"
+        },
+        scope,
+    )
+}
+
+pub(crate) fn binding_record_key(kind: &str, scope: &Scope) -> Result<Key> {
     Key::new(
-        "binding",
+        kind,
         &[
             &scope.tenant,
             &scope.template,
@@ -100,9 +130,51 @@ impl AgentState {
     pub fn new(store: Arc<dyn Repository>) -> Self {
         Self {
             store,
+            pool_wake: tokio::sync::broadcast::channel(1024).0,
+            queue_limits: Default::default(),
+            waiters: Default::default(),
+            catalog_window: Default::default(),
+            candidate_cursors: Arc::new(Mutex::new(BoundedCache::new(1024))),
             templates: Arc::new(Mutex::new(BoundedCache::new(TEMPLATE_CACHE_ENTRIES))),
         }
     }
+    pub(crate) async fn load<T: DeserializeOwned>(&self, key: &Key) -> Result<Option<(Record, T)>> {
+        self.store
+            .get(key)
+            .await?
+            .map(|row| {
+                let value = row.decode()?;
+                Ok((row, value))
+            })
+            .transpose()
+    }
+
+    pub(crate) async fn snapshot<T: DeserializeOwned + Default>(
+        &self,
+        key: Key,
+    ) -> Result<(Check, T)> {
+        Ok(match self.load(&key).await? {
+            Some((row, value)) => (check(&key, &row), value),
+            None => (
+                Check {
+                    key,
+                    expected: None,
+                },
+                T::default(),
+            ),
+        })
+    }
+
+    pub(crate) fn scan(&self, index: Index) -> IndexScan<'_> {
+        IndexScan {
+            store: self.store.as_ref(),
+            index,
+            cursor: None,
+            rows: Default::default(),
+            done: false,
+        }
+    }
+
     /// Atomically publish a snapshot and advance its tenant/template sequence.
     /// An ambiguous commit is returned without replay; existing storage requires an
     /// explicitly initialized sequence, never an automatic legacy-data migration.
@@ -283,17 +355,8 @@ impl AgentState {
         // empty, so a later publication or recovered repository can be observed immediately.
         match cell
             .get_or_try_init(|| async {
-                let mut record = self.store.get(&key).await.map_err(Some)?.ok_or(None)?;
-                let image = record
-                    .value
-                    .as_object_mut()
-                    .and_then(|fields| fields.remove(EXECUTION_IMAGE_FIELD))
-                    .unwrap_or(Value::Null);
-                Ok(PublishedTemplate {
-                    template: record.decode().map_err(Some)?,
-                    execution_image: serde_json::from_value(image)
-                        .map_err(|error| Some(Error::Corrupt(error.to_string())))?,
-                })
+                let record = self.store.get(&key).await.map_err(Some)?.ok_or(None)?;
+                PublishedTemplate::decode(record).map_err(Some)
             })
             .await
         {
@@ -444,6 +507,9 @@ impl AgentState {
         selected_version: Option<&str>,
         checked_snapshot: Option<&str>,
     ) -> Result<(AgentBinding, bool)> {
+        if crate::is_pool_binding(&scope.binding_id) {
+            return Err(Error::Invalid("reserved shared member ID".into()));
+        }
         for _ in 0..limits::CAS_ATTEMPTS {
             match self
                 .create_binding_with_decision(
@@ -566,12 +632,20 @@ impl AgentState {
         }
     }
     pub async fn begin_delete(&self, scope: &Scope) -> Result<AgentBinding> {
-        let key = binding_key(scope)?;
         let generation = self
             .binding(scope)
             .await?
             .ok_or_else(|| Error::Conflict("binding missing".into()))?
             .generation;
+        self.begin_delete_generation(scope, &generation).await
+    }
+    /// Check the caller's generation on every CAS attempt, including deletion retries.
+    pub async fn begin_delete_generation(
+        &self,
+        scope: &Scope,
+        generation: &str,
+    ) -> Result<AgentBinding> {
+        let key = binding_key(scope)?;
         for _ in 0..limits::CAS_ATTEMPTS {
             let record = self
                 .store
@@ -649,5 +723,31 @@ impl AgentState {
         } else {
             Err(Error::Conflict("binding changed during deletion".into()))
         }
+    }
+}
+
+pub(crate) struct IndexScan<'a> {
+    store: &'a dyn Repository,
+    index: Index,
+    cursor: Option<String>,
+    rows: std::vec::IntoIter<(String, Record)>,
+    done: bool,
+}
+
+impl IndexScan<'_> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Record>> {
+        const PAGE: usize = 32;
+        if self.rows.len() == 0 && !self.done {
+            let rows = self
+                .store
+                .page(&self.index, self.cursor.as_deref(), PAGE)
+                .await?;
+            self.done = rows.len() < PAGE;
+            self.rows = rows.into_iter();
+        }
+        Ok(self.rows.next().map(|(position, row)| {
+            self.cursor = Some(position);
+            row
+        }))
     }
 }

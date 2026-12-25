@@ -7,6 +7,8 @@ pub enum Error {
     Unsupported(String),
     NotFound,
     NotReady(String),
+    AdmissionWaitTimeout,
+    AdmissionQueueFull,
     Conflict(String),
     Unavailable(String),
     OutcomeUnknown(String),
@@ -28,6 +30,7 @@ impl From<crate::environment::EnvironmentError> for Error {
             E::Invalid(s) => Self::Invalid(s),
             E::Unsupported(s) => Self::Unsupported(s),
             E::Conflict(s) => Self::Conflict(s),
+            E::CreationFailed => Self::Conflict("Environment creation failed".into()),
             E::Unavailable(s) => Self::Unavailable(s),
             E::OutcomeUnknown(s) => Self::OutcomeUnknown(s),
             E::SnapshotAdmissionStale => {

@@ -4402,8 +4402,15 @@ async fn dfs_replica_sender_retries_receiver_backpressure_within_its_deadline() 
         chain_tail: vec![],
         repair_claim: None,
     };
-    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let permits = Arc::new(tokio::sync::Semaphore::new(0));
     let registry = afs_metrics::Registry::new();
+    let metrics = DfsPayloadMetrics::register(&registry).unwrap();
+    let rejected = metrics
+        .admissions
+        .with_label_values(&["replica", "rejected"]);
+    let immediate = metrics
+        .admissions
+        .with_label_values(&["replica", "immediate"]);
     let service = DfsChunksService {
         local_chunks: Some(store.clone()),
         authenticator: Arc::new(FixtureReplicaPeer("writer".into())),
@@ -4414,15 +4421,25 @@ async fn dfs_replica_sender_retries_receiver_backpressure_within_its_deadline() 
         replica_forward_permits: Arc::new(tokio::sync::Semaphore::new(7)),
         replica_authorization_permits: Arc::new(tokio::sync::Semaphore::new(8)),
         read_permits: Arc::new(tokio::sync::Semaphore::new(8)),
-        replica_timeout: std::time::Duration::from_millis(200),
+        // As in the admission test, this also covers the body and durable commit.
+        replica_timeout: std::time::Duration::from_millis(1500),
         rdma_sessions: crate::node::rpc::control::RdmaSessionRegistry::new(None),
-        payload_metrics: Some(DfsPayloadMetrics::register(&registry).unwrap()),
+        payload_metrics: Some(metrics),
         suspect_reviews: Default::default(),
         holders: None,
     };
+    // Let the first RPC exhaust admission. Open the slot on the retry, before
+    // its receiver deadline starts, so queueing cannot consume its I/O budget.
+    let rejections = rejected.clone();
+    let service = DfsChunksServer::with_interceptor(service, move |request| {
+        if rejections.get() == 1 {
+            permits.add_permits(1);
+        }
+        Ok(request)
+    });
     let server = tokio::spawn(async move {
         Server::builder()
-            .add_service(DfsChunksServer::new(service))
+            .add_service(service)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();
@@ -4441,29 +4458,13 @@ async fn dfs_replica_sender_retries_receiver_backpressure_within_its_deadline() 
         )
         .unwrap(),
     );
-    let held = permits.clone().acquire_owned().await.unwrap();
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-        drop(held);
-    });
     let acks = tokio::task::spawn_blocking(move || plane.put_peer_replica(&op, &staged))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(acks.len(), 1);
-    release.await.unwrap();
-    let text = afs_metrics::encode_text(&registry).unwrap();
-    let rejected = text
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix(
-                "afs_dfs_peer_admissions_total{operation=\"replica\",outcome=\"rejected\"} ",
-            )
-        })
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
-    assert!(rejected >= 1, "the receiver never pushed back:\n{text}");
+    assert_eq!(rejected.get(), 1);
+    assert_eq!(immediate.get(), 1);
     server.abort();
 }
 

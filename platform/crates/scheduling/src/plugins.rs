@@ -17,7 +17,8 @@ impl Filter for ResourceFit {
         "resource-fit"
     }
     fn filter(&self, request: &EnvironmentSpec, candidate: &Candidate<'_>) -> Result<bool> {
-        Ok(request.admission_resources().fits(&candidate.available))
+        Ok(request.admits(candidate.available)
+            && (!request.metered() || request.resources.fits(&candidate.node.capacity)))
     }
 }
 pub struct ResourceBalance(pub Placement);

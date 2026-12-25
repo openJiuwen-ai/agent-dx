@@ -387,6 +387,7 @@ macro_rules! coordinator_stub {
 }
 
 coordinator_stub![
+    get_capabilities(GetCapabilitiesRequest) -> GetCapabilitiesResponse,
     get_environment_control(GetEnvironmentControlRequest) -> EnvironmentControlRecord,
     batch_get_environment_control(BatchGetEnvironmentControlRequest) -> BatchGetEnvironmentControlResponse,
     update_environment_control(UpdateEnvironmentControlRequest) -> EnvironmentControlRecord,
@@ -403,6 +404,7 @@ coordinator_stub![
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
     retire_dormant(RetireDormantRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    report_memory_batch(MemoryBatchRequest) -> MemoryBatchResponse,
 ];
 
 #[tonic::async_trait]
@@ -619,7 +621,7 @@ async fn the_administrator_api_rejects_tenants_bad_paths_and_unknown_fields() {
 }
 
 #[tokio::test]
-async fn capabilities_advertise_the_denylist_contract() {
+async fn capabilities_advertise_the_denylist_and_inline_access_contracts() {
     let fixture = AdminFixture::new().await;
     let (status, body) = fixture
         .call("GET", "/api/environment/v1/capabilities", TENANT_KEY, "")
@@ -629,4 +631,8 @@ async fn capabilities_advertise_the_denylist_contract() {
         .as_array()
         .unwrap()
         .contains(&json!("host-path-denylist-v1")));
+    assert!(body["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("inline-access-v1")));
 }

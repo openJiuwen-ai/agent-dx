@@ -3,7 +3,10 @@
 mod authority;
 use adx_core::{Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error};
 use adxlet::{
-    jiuwenbox::{host::HostOperations, Bootstrap, Config, Jiuwenbox},
+    jiuwenbox::{
+        host::{HostOperations, LinuxHost},
+        Config, Jiuwenbox,
+    },
     sandboxd::Config as LaunchConfig,
     RuntimeDriver,
 };
@@ -18,7 +21,7 @@ use std::{
     convert::Infallible,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -34,18 +37,16 @@ const CREATE_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Host {
-    prepares: AtomicUsize,
-    releases: AtomicUsize,
     supervisors: Mutex<Vec<String>>,
     process_alive: AtomicBool,
-    mounted: AtomicBool,
 }
 #[async_trait]
 impl HostOperations for Host {
-    async fn prepare(&self, _: &Bootstrap, root: &Path) -> adx_core::Result<PathBuf> {
-        self.prepares.fetch_add(1, Ordering::SeqCst);
-        self.mounted.store(true, Ordering::SeqCst);
-        Ok(root.into())
+    fn verify_execd(&self, bind: &adx_core::runtime_profile::Bootstrap) -> adx_core::Result<()> {
+        if bind.root == profile("supervisor").bootstrap.root {
+            return Ok(());
+        }
+        LinuxHost.verify_execd(bind)
     }
     async fn supervisor_inventory(&self) -> adx_core::Result<Vec<String>> {
         Ok(self.supervisors.lock().unwrap().clone())
@@ -292,7 +293,7 @@ impl Fixture {
             server(&socket, backend.clone()),
             server(&conch_socket, native.clone()),
         ];
-        let config=serde_json::from_value(json!({"socket":socket,"conch_socket":conch_socket,"state_dir":dir.path().join("state"),"bootstrap":{"image":dir.path().join("execd.erofs"),"sha256":"a".repeat(64),"target":"/__adx","command":["/__adx/usr/local/bin/adx-execd"]},"classes":{"supervisor":{"images":{"agent:v1":{"process":{"args":["agent-server","--port","18092"],"cwd":"/work","user":"1000"}}}},"conch":{"images":{"agent:v1":{"template_name":"agent-v1","process":{"args":["agent-server"],"cwd":"/work","user":"1000"}}}}}})).unwrap();
+        let config=serde_json::from_value(json!({"socket":socket,"conch_socket":conch_socket,"state_dir":dir.path().join("state"),"classes":{"supervisor":{"images":{"agent:v1":{"process":{"args":["agent-server","--port","18092"],"cwd":"/work","user":"1000"}}}},"conch":{"images":{"agent:v1":{"template_name":"agent-v1","process":{"args":["agent-server"],"cwd":"/work","user":"1000"}}}}}})).unwrap();
         Self {
             _dir: dir,
             config,
@@ -307,6 +308,7 @@ impl Fixture {
     }
     async fn driver_with_timeout(&self, timeout: Duration) -> Jiuwenbox {
         let mut launch = LaunchConfig {
+            runtime_profile: Some(profile("supervisor")),
             rpc_timeout: timeout,
             ..Default::default()
         };
@@ -342,8 +344,17 @@ impl Drop for Fixture {
         }
     }
 }
+fn profile(class: &str) -> adx_core::runtime_profile::RuntimeProfile {
+    serde_json::from_value(json!({
+        "rootfs":{"runtime_class":class,"type":"local","path":"/root.img"},
+        "bootstrap":{"type":"bind","root":format!("/opt/adx/runtime/execd/{}", "a".repeat(64)),
+                     "target":"/__adx","entrypoint":["/__adx/usr/local/bin/adx-execd"]}
+    }))
+    .unwrap()
+}
+
 fn spec(class: &str) -> EnvironmentSpec {
-    serde_json::from_value(json!({"id":"tenant-agent","tenant_id":"t","image":"agent:v1","runtime_class":class,"resources":{"cpu_millis":1000,"memory_bytes":134217728,"disk_bytes":0},"priority":0,"execution":{"failover":false,"inherit_entrypoint":true,"rootfs":{"readonly":false,"source":{"Image":"agent:v1"}}}})).unwrap()
+    serde_json::from_value(json!({"runtime_profile":profile(class),"id":"tenant-agent","tenant_id":"t","image":"agent:v1","runtime_class":class,"resources":{"cpu_millis":1000,"memory_bytes":134217728,"disk_bytes":0},"priority":0,"execution":{"failover":false,"inherit_entrypoint":true,"rootfs":{"readonly":false,"source":{"Image":"agent:v1"}}}})).unwrap()
 }
 
 #[tokio::test]
@@ -394,6 +405,7 @@ async fn supervisor_runtime_logs_use_creation_stdio_paths() {
         let fixture = Fixture::new();
         let log_directory = fixture._dir.path().join("runtime-logs");
         let launch = LaunchConfig {
+            runtime_profile: Some(profile("supervisor")),
             runtime_logs: Some(adxlet::runtime_logs::RuntimeLogPolicy {
                 directory: log_directory.clone(),
                 ..Default::default()
@@ -457,6 +469,7 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
         let launch = LaunchConfig {
+            runtime_profile: Some(profile("supervisor")),
             env: [
                 (
                     "ADX_RUNTIME_CONTROL_ADDRESS".into(),
@@ -522,14 +535,8 @@ async fn control_credentials_stay_out_of_the_persisted_policy() {
 async fn inherited_workload_overrides_reach_execd_for_both_jiuwenbox_runtimes() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
-        let bootstrap = &fixture.config.bootstrap;
-        let profile = serde_json::from_value(json!({
-            "rootfs":{"runtime_class":class,"type":"local","path":bootstrap.image},
-            "bootstrap":{"type":"erofs","root":bootstrap.image,"target":bootstrap.target,
-                "entrypoint":bootstrap.command},
-            "env":{"PATH":"/profile/bin"}
-        }))
-        .unwrap();
+        let mut profile = profile(class);
+        profile.env.insert("PATH".into(), "/profile/bin".into());
         let launch = LaunchConfig {
             runtime_profile: Some(profile),
             rpc_timeout: Duration::from_millis(150),
@@ -1030,7 +1037,77 @@ async fn backend_epoch_change_is_cleaned_during_session_recovery() {
 }
 
 #[tokio::test]
-async fn creates_conch_with_erofs_volume_and_fenced_execd_identity() {
+#[ignore = "requires root and ADX_EXECD_FIXTURE"]
+async fn jiuwenbox_bind_mounts_the_deployed_tree_without_erofs_or_init() {
+    let root = PathBuf::from(std::env::var("ADX_EXECD_FIXTURE").unwrap()).join("A");
+    let digest = std::fs::read_to_string(root.join("digest")).unwrap();
+    let tree = root.join("execd").join(&digest);
+    let fixture = Fixture::new();
+    let launch = LaunchConfig {
+        runtime_profile: Some(serde_json::from_value(json!({
+            "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
+            "bootstrap":{"type":"bind","root":tree,"target":"/__adx","entrypoint":["/__adx_init/adx-init"]}
+        })).unwrap()),
+        ..Default::default()
+    };
+    let driver = Jiuwenbox::with_host(fixture.config.clone(), launch.clone(), fixture.host.clone())
+        .await
+        .unwrap();
+    let router = adxlet::runtime_router::RuntimeRouter::new(None, Some(driver)).unwrap();
+    let labels = router.recovery_labels();
+    assert_eq!(labels["ADX_RECOVERY_EXECD_SHA256"], digest);
+    assert!(!labels.contains_key("ADX_RECOVERY_EXECD_HISTORY"));
+    fixture.backend.release.add_permits(1);
+    for (class, id, generation) in [
+        ("supervisor", "tenant-agent-1", 1),
+        ("conch", "tenant-agent-2", 2),
+    ] {
+        let mut wanted = spec(class);
+        let mut profile = launch.runtime_profile.clone().unwrap();
+        profile.rootfs.runtime_class = class.into();
+        profile.bootstrap.entrypoint = vec!["/__adx/usr/local/bin/adx-execd".into()];
+        wanted.runtime_profile = Some(profile);
+        let mut wrong = wanted.clone();
+        wrong.runtime_profile.as_mut().unwrap().bootstrap.root = format!("/else/execd/{digest}");
+        assert!(router.start(&wrong, id, generation, &[]).await.is_err());
+        router.start(&wanted, id, generation, &[]).await.unwrap();
+        {
+            let calls = fixture.backend.calls.lock().unwrap();
+            let body = &calls
+                .iter()
+                .rev()
+                .find(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes")
+                .unwrap()
+                .2;
+            let policy = if class == "conch" {
+                &body["policy"]["conch"]
+            } else {
+                &body["policy"]
+            };
+            let mounts = policy["filesystem_policy"]["bind_mounts"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                mounts[0],
+                json!({"host_path":tree,"sandbox_path":"/__adx","mode":"ro"})
+            );
+            assert_eq!(mounts.len(), 2);
+            assert_eq!(mounts[1]["sandbox_path"], "/__adx_launch");
+            let exec = &calls
+                .iter()
+                .rev()
+                .find(|(_, p, _)| p.ends_with("/exec_background"))
+                .unwrap()
+                .2;
+            assert_eq!(exec["command"], json!(["/__adx/usr/local/bin/adx-execd"]));
+        }
+        assert!(router.checkpoint_supported(class).await.is_err());
+        router.remove(id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn creates_conch_with_execd_volume_and_fenced_execd_identity() {
     let fixture = Fixture::new();
     let driver = fixture.driver().await;
     driver
@@ -1074,10 +1151,8 @@ async fn creates_conch_with_erofs_volume_and_fenced_execd_identity() {
             exec["env"]["ADX_IMAGE_PROCESS_CONFIG"],
             "/__adx_launch/process.json"
         );
-        assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
     }
     driver.remove("tenant-agent-1").await.unwrap();
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1141,7 +1216,6 @@ async fn deadline_keeps_late_create_owned_and_delete_waits_for_completion() {
         create.await.unwrap(),
         Err(Error::DeadlineExceeded(_))
     ));
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
     let worker = driver.clone();
     let delete = tokio::spawn(async move { worker.remove("tenant-agent-1").await });
     assert!(!delete.is_finished());
@@ -1163,7 +1237,6 @@ async fn deadline_keeps_late_create_owned_and_delete_waits_for_completion() {
             .count(),
         0
     );
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
     assert!(driver
         .start_with_deadline(
             &spec("conch"),
@@ -1177,7 +1250,7 @@ async fn deadline_keeps_late_create_owned_and_delete_waits_for_completion() {
 }
 
 #[tokio::test]
-async fn jiuwenbox_restart_cleans_conch_via_native_api_and_keeps_mount() {
+async fn jiuwenbox_restart_cleans_conch_via_native_api() {
     let mut fixture = Fixture::new();
     let driver = fixture.driver().await;
     driver
@@ -1203,11 +1276,10 @@ async fn jiuwenbox_restart_cleans_conch_via_native_api_and_keeps_mount() {
         .unwrap()
         .iter()
         .any(|(m, _, _)| m == "DELETE"));
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn delete_failure_retains_mount_and_remains_retryable() {
+async fn delete_failure_remains_retryable() {
     let fixture = Fixture::new();
     let driver = fixture.driver().await;
     driver
@@ -1222,10 +1294,8 @@ async fn delete_failure_retains_mount_and_remains_retryable() {
         .unwrap();
     fixture.backend.reject_delete.store(true, Ordering::SeqCst);
     assert!(driver.remove("tenant-agent-1").await.is_err());
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
     fixture.backend.reject_delete.store(false, Ordering::SeqCst);
     driver.remove("tenant-agent-1").await.unwrap();
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1270,7 +1340,6 @@ async fn unsupported_limits_fail_before_mount_or_create() {
         driver.start(&wanted, "tenant-agent-1", 1, &[]).await,
         Err(Error::Invalid(_))
     ));
-    assert_eq!(fixture.host.prepares.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);
 }
 
@@ -1300,12 +1369,10 @@ async fn rejected_create_can_be_cleaned_without_restarting_backend() {
         .await
         .is_err());
     driver.remove("tenant-agent-1").await.unwrap();
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
     drop(driver);
     fixture.restart();
     let recovered = fixture.driver().await;
     assert!(recovered.reconcile_inventory(&[]).await.unwrap().is_empty());
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1357,7 +1424,7 @@ async fn inventory_only_reports_unknown_executions_after_authority_is_loaded() {
 }
 
 #[tokio::test]
-async fn erofs_is_mounted_once_and_retained_after_all_generations_are_deleted() {
+async fn generations_share_the_deployed_execd_directory() {
     let fixture = Fixture::new();
     let driver = fixture.driver().await;
     fixture.backend.release.add_permits(1);
@@ -1374,10 +1441,14 @@ async fn erofs_is_mounted_once_and_retained_after_all_generations_are_deleted() 
             .unwrap();
     }
     driver.remove("tenant-agent-1").await.unwrap();
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
     driver.remove("tenant-agent-2").await.unwrap();
-    assert_eq!(fixture.host.prepares.load(Ordering::SeqCst), 1);
-    assert!(fixture.host.mounted.load(Ordering::SeqCst));
+    let calls = fixture.backend.calls.lock().unwrap();
+    let roots: Vec<_> = calls
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes")
+        .map(|(_, _, b)| &b["policy"]["conch"]["filesystem_policy"]["bind_mounts"][0]["host_path"])
+        .collect();
+    assert_eq!(roots, [&json!(profile("conch").bootstrap.root); 2]);
 }
 
 #[tokio::test]
@@ -1419,7 +1490,10 @@ async fn only_one_driver_can_own_a_state_directory() {
     let _driver = fixture.driver().await;
     let second = Jiuwenbox::with_host(
         fixture.config.clone(),
-        LaunchConfig::default(),
+        LaunchConfig {
+            runtime_profile: Some(profile("supervisor")),
+            ..Default::default()
+        },
         fixture.host.clone(),
     )
     .await;
@@ -1462,7 +1536,7 @@ async fn reconciliation_deletes_unknown_and_later_arriving_managed_vms() {
 }
 
 #[tokio::test]
-async fn driver_has_no_ownership_database_and_retains_shared_mount_after_delete() {
+async fn driver_has_no_ownership_database_after_delete() {
     let fixture = Fixture::new();
     let driver = fixture.driver().await;
     assert!(!fixture.config.state_dir.join("ownership.sqlite").exists());
@@ -1477,8 +1551,6 @@ async fn driver_has_no_ownership_database_and_retains_shared_mount_after_delete(
         .await
         .unwrap();
     driver.remove("tenant-agent-1").await.unwrap();
-    assert!(fixture.host.mounted.load(Ordering::SeqCst));
-    assert_eq!(fixture.host.releases.load(Ordering::SeqCst), 0);
 }
 
 fn running_record(class: &str) -> EnvironmentRecord {
@@ -1708,7 +1780,6 @@ async fn conch_reserved_mount_targets_are_rejected_before_side_effects() {
             Err(Error::Invalid(_))
         ));
     }
-    assert_eq!(fixture.host.prepares.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.backend.count("POST", "/api/v1/sandboxes"), 0);
 }
 
@@ -1994,6 +2065,7 @@ async fn check_creation_uses_policy_environment(class: &str) {
         fixture.config.classes.get_mut(class).unwrap().policy = json!({"environment":policy_env});
     }
     let launch = LaunchConfig {
+        runtime_profile: Some(profile("supervisor")),
         env: [
             ("EXECD_HTTP_PORT".into(), "1".into()),
             ("SHARED".into(), "launch-default".into()),

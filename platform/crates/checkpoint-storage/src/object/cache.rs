@@ -1,5 +1,6 @@
 //! Local cache accounting. Execution leases are never subject to cache quotas.
 use super::{invalid, CacheValidation, Manifest, ObjectCheckpointStore};
+use crate::cache::{Budget, Resident};
 use crate::{io_error, CheckpointAccess, RestoreAccess};
 use adx_core::{CheckpointArtifact, Result};
 use futures_util::StreamExt;
@@ -25,10 +26,11 @@ pub(super) struct CacheRecord {
     pub(super) used: u64,
 }
 pub(crate) struct CacheEntry {
-    pub(crate) path: PathBuf,
-    pub(crate) pin: Arc<()>,
+    // Each materialization gets a fresh allocation, even at the same pathname.
+    // Unlike execution pins, this identity survives a failed eviction unchanged.
+    pub(crate) path: Arc<Path>,
+    resident: Resident,
     pub(super) record: CacheRecord,
-    disk_bytes: u64,
     index: PathBuf,
 }
 #[derive(Default)]
@@ -40,6 +42,8 @@ pub(crate) struct Cache {
     recovering: bool,
     maintenance: Arc<Mutex<()>>,
     verification: Arc<Mutex<()>>,
+    #[cfg(test)]
+    invalidating: Arc<tokio::sync::Notify>,
     garbage: BTreeSet<String>,
     cleanup: BTreeSet<PathBuf>,
     unverified: BTreeSet<String>,
@@ -79,10 +83,9 @@ impl Cache {
             cache.entries.insert(
                 id.to_owned(),
                 CacheEntry {
-                    path: directory,
-                    pin: Arc::new(()),
+                    path: directory.into(),
+                    resident: Resident::new(disk_bytes),
                     record,
-                    disk_bytes,
                     index: path,
                 },
             );
@@ -103,13 +106,19 @@ impl Cache {
         self.clock = self.clock.saturating_add(1);
         self.clock
     }
-    pub(super) fn pin(&mut self, id: &str) -> Arc<()> {
-        let pin = self
-            .entries
+    fn existing_pin(&self, id: &str) -> Option<Arc<()>> {
+        self.entries
             .get(id)
-            .map(|entry| entry.pin.clone())
+            .map(|entry| entry.resident.pin())
             .or_else(|| self.references.get(id).and_then(Weak::upgrade))
-            .unwrap_or_default();
+    }
+
+    pub(super) fn pin(&mut self, id: &str) -> Arc<()> {
+        if let Some(pin) = self.existing_pin(id) {
+            return pin;
+        }
+        // Only references acquired while the entry is absent need a weak entry.
+        let pin = Arc::new(());
         self.references.retain(|_, pin| pin.strong_count() > 0);
         self.references.insert(id.to_owned(), Arc::downgrade(&pin));
         pin
@@ -136,7 +145,7 @@ impl Cache {
         let entry = {
             let mut cache = cache.lock().await;
             let pinned = match cache.entries.get(id) {
-                Some(entry) => Arc::strong_count(&entry.pin) != 1,
+                Some(entry) => !entry.resident.idle(),
                 None => cache
                     .references
                     .get(id)
@@ -147,26 +156,34 @@ impl Cache {
             }
             cache.entries.remove(id)
         };
-        let Some(entry) = entry else { return Ok(true) };
-        if let Err(error) = async {
-            remove_directory(&entry.path).await?;
-            remove_file(&entry.index).await
+        let Some(mut entry) = entry else {
+            return Ok(true);
+        };
+        if let Err(error) = remove_directory(&entry.path).await {
+            // Rejoin any execution protected while the entry was out for deletion.
+            let mut cache = cache.lock().await;
+            if let Some(pin) = cache.references.remove(id).and_then(|pin| pin.upgrade()) {
+                entry.resident.pin = pin;
+            }
+            cache.entries.insert(id.to_owned(), entry);
+            return Err(error);
         }
-        .await
-        {
-            cache.lock().await.entries.insert(id.to_owned(), entry);
+        // The copy is gone. Keep any concurrent pin for its replacement and
+        // retry only the index unlink, never resurrect the removed entry.
+        if let Err(error) = remove_file(&entry.index).await {
+            cache.lock().await.cleanup.insert(entry.index);
             return Err(error);
         }
         Ok(true)
     }
-    async fn invalidate(cache: &Arc<Mutex<Self>>, id: &str, checked: &Weak<()>) -> Result<()> {
+    async fn invalidate(cache: &Arc<Mutex<Self>>, id: &str, checked: &Arc<Path>) -> Result<()> {
         let _operation = Self::operation(cache, id).await;
         let marked = {
             let mut cache = cache.lock().await;
             cache
                 .entries
                 .get_mut(id)
-                .filter(|entry| Weak::ptr_eq(checked, &Arc::downgrade(&entry.pin)))
+                .filter(|entry| Arc::ptr_eq(checked, &entry.path))
                 .map(|entry| {
                     entry.record.invalid = true;
                     (entry.index.clone(), entry.record.clone())
@@ -192,21 +209,15 @@ impl Cache {
                 if cache.recovering {
                     return Ok(());
                 }
-                let reusable: Vec<_> = cache
-                    .entries
-                    .iter()
-                    .filter(|(_, e)| e.record.committed && Arc::strong_count(&e.pin) == 1)
-                    .collect();
-                let size = reusable
-                    .iter()
-                    .fold(0u64, |sum, (_, e)| sum.saturating_add(e.disk_bytes));
-                if reusable.len() <= entries && size <= bytes {
-                    return Ok(());
-                }
-                reusable
-                    .into_iter()
-                    .min_by_key(|(_, e)| e.record.used)
-                    .map(|(id, entry)| (id.clone(), entry.record.used))
+                Budget::Reusable { bytes, entries }
+                    .victim(cache.entries.iter().map(|(id, e)| {
+                        (
+                            id.as_str(),
+                            &e.resident,
+                            e.record.committed.then_some(e.record.used),
+                        )
+                    }))?
+                    .map(|(id, used)| (id.to_owned(), used))
             };
             let Some((id, used)) = candidate else {
                 return Ok(());
@@ -335,7 +346,7 @@ impl ObjectCheckpointStore {
         }
     }
     fn files(&self, entry: &CacheEntry) -> RestoreAccess {
-        RestoreAccess::pinned(entry.path.clone(), self.lease(entry.pin.clone()))
+        RestoreAccess::pinned(entry.path.to_path_buf(), self.lease(entry.resident.pin()))
     }
     pub(super) async fn insert(
         &self,
@@ -351,19 +362,19 @@ impl ObjectCheckpointStore {
         }
         let index = self.index_root.join(format!("{}.json", artifact.location));
         let disk_bytes = disk_bytes.saturating_add(allocated(&index).unwrap_or(0));
+        let mut cache = self.cache.lock().await;
         let entry = CacheEntry {
-            path,
+            path: path.into(),
             record,
-            disk_bytes,
             index,
-            pin: self.cache.lock().await.pin(&artifact.location),
+            resident: Resident {
+                bytes: disk_bytes,
+                pin: cache.existing_pin(&artifact.location).unwrap_or_default(),
+            },
         };
+        cache.references.remove(&artifact.location);
         let files = self.files(&entry);
-        self.cache
-            .lock()
-            .await
-            .entries
-            .insert(artifact.location.clone(), entry);
+        cache.entries.insert(artifact.location.clone(), entry);
         Ok(files)
     }
     pub(super) async fn cached(
@@ -395,17 +406,22 @@ impl ObjectCheckpointStore {
         if let Ok(record) =
             read_record(&self.index_root.join(format!("{}.json", artifact.location)))
         {
-            if record.invalid {
-                self.discard_cached(&artifact.location).await?;
-                return Ok(None);
-            }
             let path = if record.staged {
                 &self.staging.root
             } else {
                 &self.cache_root
             }
             .join(&artifact.location);
-            if path.exists() && Self::validate_manifest(&record.manifest, artifact).is_ok() {
+            if record.invalid {
+                // An interrupted eviction may have left only the stale index.
+                if path.try_exists().map_err(io_error)? {
+                    self.discard_cached(&artifact.location).await?;
+                    return Ok(None);
+                }
+                // A crash between download and index publication must not
+                // attach this rejection to a new copy at the same path.
+                self.remove_index(&artifact.location).await?;
+            } else if path.exists() && Self::validate_manifest(&record.manifest, artifact).is_ok() {
                 let files = self.insert(artifact, path, record.clone()).await?;
                 return Ok(Some((files, record)));
             }
@@ -556,23 +572,23 @@ impl ObjectCheckpointStore {
             }
         }
         for path in cleanup {
-            let result = if path.parent() == Some(self.index_root.as_path()) {
-                let id = path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("");
-                let _operation = self.operation(id).await;
+            let index = path.parent() == Some(self.index_root.as_path());
+            let id = if index {
+                path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
+            } else {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| invalid("invalid cache cleanup path"))?
+            };
+            // Finish dequeuing before another eviction can queue the same path.
+            let _operation = self.operation(id).await;
+            let result = if index {
                 if self.cache.lock().await.entries.contains_key(id) {
                     Ok(())
                 } else {
                     remove_file(&path).await
                 }
             } else {
-                let id = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| invalid("invalid cache cleanup path"))?;
-                let _operation = self.operation(id).await;
                 match Cache::remove(&self.cache, id).await {
                     Ok(true) => remove_directory(&path).await,
                     Ok(false) => continue,
@@ -624,8 +640,8 @@ impl ObjectCheckpointStore {
                     let candidate = if let Some(cache) = cache.upgrade() {
                         let mut cache = cache.lock().await;
                         match cache.entries.get(&id) {
-                            Some(entry) if Arc::strong_count(&entry.pin) == 1 =>
-                                Some((entry.path.clone(), entry.record.manifest.clone(), Arc::downgrade(&entry.pin))),
+                            Some(entry) if entry.resident.idle() =>
+                                Some((entry.path.clone(), entry.record.manifest.clone(), Arc::downgrade(&entry.resident.pin))),
                             Some(_) => None,
                             None => { cache.unverified.remove(&id); None },
                         }
@@ -635,7 +651,9 @@ impl ObjectCheckpointStore {
                         Ok(Some(false)) => {
                             adx_observability::warn!(checkpoint_id=%id, "idle checkpoint cache failed validation");
                             if let Some(cache) = cache.upgrade() {
-                                if let Err(error) = Cache::invalidate(&cache, &id, &pin).await {
+                                #[cfg(test)]
+                                cache.lock().await.invalidating.notify_one();
+                                if let Err(error) = Cache::invalidate(&cache, &id, &path).await {
                                     adx_observability::warn!(checkpoint_id=%id, %error, "checkpoint cache invalidation unavailable");
                                     return;
                                 }

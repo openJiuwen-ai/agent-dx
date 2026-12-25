@@ -349,6 +349,8 @@ API Frontend 对应 `role: "apiserver"` 和 `adx-apiserver`。示例将 API 监�
 
 配置和证书在组件启动时读取。`adxctl` 当前没有 `restart` 或热重载子命令。仅重启 adxlet、后端执行仍存活且保持节点 ID、RPC/Relay 地址时，需要保留 Environment 的维护可在部署文件中配置 `shutdown_mode: preserve`，或单次执行 `stop --mode preserve`，再由部署环境在心跳期限内启动新进程，经 Coordinator 的 GetSession 身份校验接续会话，完成 adxlet 对账和路由同步。超时、身份复核失败或后端执行已停止时不能接续；preserve 不延长心跳期限。需要清理本机 Environment 时显式使用 `stop --mode drain`；只停止某个组件仍由部署环境管理。
 
+本地 RootFS 允许在完整 YAML 或 profile 中省略 `runtime_profile.bootstrap`。显式配置优先，否则 `adxctl` 从 `package_dir` 推导 Execd 目录，渲染时从发布清单选择版本。
+
 完整的单机依赖、证书和 SDK 业务就绪步骤见[单机进程部署](standalone.md)，运行环境见[本地 EROFS 与 OCI](runtime-environment.md)。
 
 ### 内部通信使用 network 模式

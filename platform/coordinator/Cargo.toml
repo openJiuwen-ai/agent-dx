@@ -15,6 +15,7 @@ default = []
 coordinator-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys"]
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 im = { version = "15.1", default-features = false }
 adx-checkpoint-storage = { path = "../crates/checkpoint-storage" }
 adx-observability = { path = "../../crates/observability" }

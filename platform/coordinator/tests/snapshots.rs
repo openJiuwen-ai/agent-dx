@@ -1,12 +1,15 @@
 mod common;
 use adx_coordinator::snapshots::{Reference, Snapshot, SnapshotState};
 use adx_core::{CheckpointArtifact, EnvironmentSpec, Error, Resources};
+use redis::{aio::MultiplexedConnection, AsyncCommands};
+use std::time::Duration;
 
 fn snapshot() -> Snapshot {
     Snapshot::new(
         "snapshot-1".into(),
         vec!["base".into()],
         EnvironmentSpec {
+            access: None,
             envd: None,
             run_policy: None,
             compatibility: None,
@@ -170,14 +173,11 @@ async fn snapshot_busy_delete_is_rejected_and_survives_coordinator_restart() {
         .delete_snapshot(&snapshot.id, "tenant")
         .await
         .unwrap();
-    second
-        .finish_snapshot_deletion(&snapshot.id, deleting.revision)
-        .await
-        .unwrap();
-    assert_eq!(
-        second.get_snapshot(&snapshot.id).await.unwrap().state,
-        SnapshotState::Deleted
-    );
+    second.finish_snapshot_deletion(&deleting).await.unwrap();
+    assert!(matches!(
+        second.get_snapshot(&snapshot.id).await,
+        Err(Error::NotFound)
+    ));
     assert!(second
         .acquire_snapshot(
             &snapshot.id,
@@ -260,10 +260,7 @@ async fn node_snapshot_catalog_retains_deleting_until_physical_deletion() {
         session.node_snapshots("node1").await.unwrap(),
         vec![deleting.clone()]
     );
-    session
-        .finish_snapshot_deletion(&first.id, deleting.revision)
-        .await
-        .unwrap();
+    session.finish_snapshot_deletion(&deleting).await.unwrap();
     assert!(session.node_snapshots("node1").await.unwrap().is_empty());
 }
 
@@ -401,7 +398,7 @@ async fn agent_owners_survive_restart_and_race_retirement() {
     assert!(deleted.collectable());
     assert_eq!(
         current
-            .finish_snapshot_deletion(id, deleted.revision)
+            .finish_snapshot_deletion(&deleted)
             .await
             .unwrap()
             .state,
@@ -465,4 +462,306 @@ async fn unrelated_catalog_owners_can_share_an_observed_revision() {
         .acquire_agent_binding(&saved.id, "tenant", owner("left"), before_release)
         .await
         .is_err());
+}
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const SNAPSHOTS: &str = "adx:{test}:control:v1:snapshots";
+
+async fn connection(rig: &common::Redis) -> redis::RedisResult<MultiplexedConnection> {
+    redis::Client::open(rig.url.as_str())?
+        .get_multiplexed_async_connection()
+        .await
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn snapshot_retirement_tombstone_expiry_and_late_ack() -> TestResult {
+    check_tombstone_expiry(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated Redis and ten minutes of wall time"]
+async fn natural_expiry_allows_republication_after_ten_minutes() -> TestResult {
+    check_tombstone_expiry(true).await
+}
+
+async fn check_tombstone_expiry(natural: bool) -> TestResult {
+    let rig = common::Redis::new().await;
+    let db = rig.store().await;
+    let session = db.begin(1).await?;
+    session.refresh_inspection_inventory().await?;
+    let mut s = session.publish_snapshot(snapshot()).await?;
+    let deleting = session.delete_snapshot(&s.id, "tenant").await?;
+    session.finish_snapshot_deletion(&deleting).await?;
+    assert!(session.inspection_inventory().await?.0.is_empty());
+
+    let mut conn = connection(&rig).await?;
+    let key = format!("adx:{{test}}:control:v1:deleted-snapshot:{}", s.id);
+    let raw: String = conn.get(&key).await?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw)?,
+        serde_json::json!({
+            "tenant_id": "tenant", "source_node_id": s.source_node_id,
+            "revision": deleting.revision + 1, "kind": s.kind
+        })
+    );
+    let ttl: i64 = conn.pttl(&key).await?;
+    assert!((1..=600_000).contains(&ttl));
+    let primary = db.begin(1).await?;
+    primary.refresh_inspection_inventory().await?;
+    assert_eq!(
+        primary.get_snapshot(&s.id).await.unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(
+        primary.publish_snapshot(s.clone()).await.unwrap_err(),
+        Error::Conflict
+    );
+    if natural {
+        assert!(ttl > 590_000);
+        tokio::time::sleep(Duration::from_secs(601)).await;
+    } else {
+        assert!(conn.pexpire::<_, bool>(&key, 0).await?);
+    }
+    assert!(!conn.exists::<_, bool>(&key).await?);
+    primary.finish_snapshot_deletion(&deleting).await?;
+    assert!(
+        !conn.exists::<_, bool>(&key).await?,
+        "late ACK recreated the tombstone"
+    );
+
+    // The same revision can recur after expiry. A stale ACK must leave the successor intact.
+    s.artifact.location = "new-artifact".into();
+    primary.publish_snapshot(s.clone()).await?;
+    let next = primary.delete_snapshot(&s.id, "tenant").await?;
+    assert_eq!(next.revision, deleting.revision);
+    assert_eq!(
+        primary
+            .finish_snapshot_deletion(&deleting)
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(primary.get_snapshot(&s.id).await?, next);
+    Ok(())
+}
+
+// The active prefix alternates Deleting and Ready. All later rows model pre-upgrade Deleted records.
+async fn seed_inventory(
+    conn: &mut MultiplexedConnection,
+    rows: std::ops::Range<usize>,
+    active: usize,
+) -> TestResult {
+    let base = snapshot();
+    for first in rows.clone().step_by(250) {
+        let end = rows.end.min(first + 250);
+        let mut seed = redis::cmd("HSET");
+        seed.arg(SNAPSHOTS);
+        for n in first..end {
+            let mut record = base.clone();
+            record.id = format!("capture-{n}");
+            record.artifact.location = format!("object-{n}");
+            if n >= active || n % 2 == 0 {
+                record.delete("tenant")?;
+            }
+            if n >= active {
+                record.deleted(record.revision)?;
+            }
+            seed.arg(&record.id).arg(serde_json::to_string(&record)?);
+        }
+        assert_eq!(seed.query_async::<usize>(conn).await?, end - first);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn snapshot_retirement_drains_mixed_history_across_handover_without_full_reads() -> TestResult
+{
+    use adx_coordinator::{rpc::CoordinatorRpc, Placement};
+    use adx_protocol::auth::{Peers, Principal};
+    use adx_transport::rpc::RpcClient;
+    let coordinator = |session| {
+        CoordinatorRpc::new(
+            session,
+            Placement::Pack,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(5),
+        )
+    };
+    let rig = common::Redis::new().await;
+    let db = rig.store().await;
+    let session = db.begin(1).await?;
+    let active = session.publish_snapshot(snapshot()).await?;
+    let mut pending = active.clone();
+    pending.id = "pending".into();
+    pending.artifact.storage = "local".into();
+    pending.artifact.location = "pending-bytes".into();
+    session.publish_snapshot(pending).await?;
+    let pending = session.delete_snapshot("pending", "tenant").await?;
+    let mut conn = connection(&rig).await?;
+    seed_inventory(&mut conn, 0..600, 0).await?;
+    let first = coordinator(session.clone()).await?;
+    assert_eq!(session.inspection_inventory().await?.0.len(), 2);
+    first.collect_snapshots().await?;
+    assert!((3..602).contains(&conn.hlen::<_, usize>(SNAPSHOTS).await?));
+
+    let new = db.begin(1).await?;
+    let second = coordinator(new.clone()).await?;
+    assert!(first.collect_snapshots().await.is_err());
+    redis::cmd("CONFIG")
+        .arg("SET")
+        .arg(("slowlog-max-len", 16000, "slowlog-log-slower-than", 0))
+        .exec_async(&mut conn)
+        .await?;
+    redis::cmd("SLOWLOG")
+        .arg("RESET")
+        .exec_async(&mut conn)
+        .await?;
+    new.refresh_inspection_inventory().await?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while conn.hlen::<_, usize>(SNAPSHOTS).await? > 2 {
+            assert_eq!(second.collect_snapshots().await?, 0);
+        }
+        let [snapshots, holds] = inventory_scans(&mut conn).await?;
+        // One inventory rebuild and one historical cleanup pass.
+        assert_eq!(
+            snapshots.iter().filter(|&&c| c == 0).count(),
+            2,
+            "snapshot scan starts"
+        );
+        assert_eq!(holds, [0], "input-holds scan");
+
+        // HLEN reaches two when the last Deleted row is removed. Redis may
+        // still have a nonzero cursor. Only allow that pass to finish, one
+        // page per tick, and require a subsequent tick with no inventory scan.
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            redis::cmd("SLOWLOG")
+                .arg("RESET")
+                .exec_async(&mut conn)
+                .await?;
+            // Exercise the independent business:pending scan in this window.
+            new.compact_pending_retirement(0).await?;
+            assert_eq!(second.collect_snapshots().await?, 0);
+            let [snapshots, holds] = inventory_scans(&mut conn).await?;
+            assert!(holds.is_empty(), "rescanned input-holds");
+            if snapshots.is_empty() {
+                break;
+            }
+            assert_eq!(snapshots.len(), 1, "multiple snapshot pages in one tick");
+            let cursor = snapshots[0];
+            assert_ne!(cursor, 0, "restarted snapshot scan");
+            assert!(seen.insert(cursor), "repeated snapshot cursor {cursor}");
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    assert_eq!(new.get_snapshot(&active.id).await?, active);
+    assert_eq!(new.get_snapshot(&pending.id).await?, pending);
+    assert_eq!(new.inspection_inventory().await?.0.len(), 2);
+    let ttl: i64 = conn
+        .pttl("adx:{test}:control:v1:deleted-snapshot:capture-0")
+        .await?;
+    assert!((1..=600_000).contains(&ttl));
+    Ok(())
+}
+
+// SLOWLOG includes background work from both Coordinators. Only the inventory
+// hashes belong to this contract. Return the input cursors for each table.
+async fn inventory_scans(conn: &mut MultiplexedConnection) -> TestResult<[Vec<u64>; 2]> {
+    type Entry = (i64, i64, i64, Vec<Vec<u8>>, String, String);
+    let commands: Vec<Entry> = redis::cmd("SLOWLOG")
+        .arg("GET")
+        .arg(-1)
+        .query_async(conn)
+        .await?;
+    assert!(commands.len() < 16000, "trace truncated");
+    let mut scans = [Vec::new(), Vec::new()];
+    for (table, cursors) in [SNAPSHOTS, "adx:{test}:control:v1:input-holds"]
+        .into_iter()
+        .zip(&mut scans)
+    {
+        for (_, _, _, args, _, _) in &commands {
+            if args.get(1).is_some_and(|key| key == table.as_bytes()) {
+                assert!(
+                    !args[0].eq_ignore_ascii_case(b"HGETALL")
+                        && !args[0].eq_ignore_ascii_case(b"HVALS"),
+                    "full read of {table}"
+                );
+                if args[0].eq_ignore_ascii_case(b"HSCAN") {
+                    cursors.push(std::str::from_utf8(&args[2])?.parse()?);
+                }
+            }
+        }
+    }
+    Ok(scans)
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated Redis"]
+async fn snapshot_retirement_requires_a_live_lease_even_before_the_next_epoch() -> TestResult {
+    use adx_coordinator::lease::CoordinatorLease;
+    let rig = common::Redis::new().await;
+    let db = rig.store().await;
+    let ttl = Duration::from_secs(30);
+    let lease = CoordinatorLease::new(&rig.url, "test", Duration::from_secs(2))?;
+    assert!(lease.acquire("first", ttl).await?);
+    let session = db.begin_leased(1, "test", "first").await?;
+    assert!(lease.renew("first", session.epoch(), ttl).await?);
+    session.refresh_inspection_inventory().await?;
+    let saved = session.publish_snapshot(snapshot()).await?;
+    let deleting = session.delete_snapshot(&saved.id, "tenant").await?;
+    assert!(lease.release("first").await?);
+    assert_eq!(
+        session
+            .finish_snapshot_deletion(&deleting)
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        session.refresh_inspection_inventory().await.unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(session.get_snapshot(&saved.id).await?, deleting);
+    db.begin(1)
+        .await?
+        .finish_snapshot_deletion(&deleting)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "dedicated Redis scale test with 100k snapshot records"]
+async fn historical_inventory_recovers_only_active_snapshots_at_scale() -> TestResult {
+    const ACTIVE: usize = 5_000;
+    let rig = common::Redis::new().await;
+    let db = rig.store().await;
+    let mut conn = connection(&rig).await?;
+    let mut seeded = 0;
+    for history in [0, 10_000, 95_000] {
+        let total = ACTIVE + history;
+        seed_inventory(&mut conn, seeded..total, ACTIVE).await?;
+        seeded = total;
+        let session = db.begin(1).await?;
+        let start = std::time::Instant::now();
+        session.refresh_inspection_inventory().await?;
+        let elapsed = start.elapsed();
+        let (active, _) = session.inspection_inventory().await?;
+        assert_eq!(active.len(), ACTIVE);
+        for state in [SnapshotState::Ready, SnapshotState::Deleting] {
+            assert_eq!(
+                active.iter().filter(|s| s.state == state).count(),
+                ACTIVE / 2
+            );
+        }
+        assert_eq!(conn.hlen::<_, usize>(SNAPSHOTS).await?, total);
+        println!(
+            "snapshot rebuild active={ACTIVE} historical={history} elapsed_ms={}",
+            elapsed.as_millis()
+        );
+    }
+    Ok(())
 }

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Business flows use only the installed public SDK, never source imports."""
 
+# Scenario progress and machine-readable results are consumed on stdout by run.py.
+# ruff: noqa: T201
 import json
 import os
 import subprocess
@@ -97,6 +99,12 @@ elif sys.argv[1] == 'placement':
     placement_result = E / 'placement-result.json'
     run(connection, image, placement_result)
     print(json.dumps(json.loads(placement_result.read_text())), flush=True)
+elif sys.argv[1] == 'execd-bind':
+    from runtime_profile import run_bind
+
+    result = E / 'execd-bind-result.json'
+    run_bind(connection, image, result)
+    print(json.dumps(json.loads(result.read_text())), flush=True)
 elif sys.argv[1] == 'runtime-affinity':
     from runtime_affinity import run
 

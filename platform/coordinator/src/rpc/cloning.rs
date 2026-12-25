@@ -65,47 +65,44 @@ fn resolve_resources(
         return Ok(());
     }
     let saved = &template.execution.limits;
-    for (requested, limit, saved_request, saved_limit, ratio) in [
+    for (value, bound, inherited) in [
         (
             &mut resources.cpu_millis,
             &mut limits.cpu_millis,
-            template.resources.cpu_millis,
-            saved.cpu_millis,
-            policy.map(|p| p.cpu),
+            saved.cpu_millis.max(template.resources.cpu_millis),
         ),
         (
             &mut resources.memory_bytes,
             &mut limits.memory_bytes,
-            template.resources.memory_bytes,
-            saved.memory_bytes,
-            policy.map(|p| p.memory),
-        ),
-        (
-            &mut resources.disk_bytes,
-            &mut limits.disk_bytes,
-            template.resources.disk_bytes,
-            saved.disk_bytes,
-            policy.map(|p| p.disk),
+            saved.memory_bytes.max(template.resources.memory_bytes),
         ),
     ] {
-        if let Some(ratio) = ratio {
-            // Same priority as fresh creates: explicit limit, explicit request,
-            // then the source's effective runtime limit. Never scale twice.
-            if *limit == 0 {
-                *limit = if *requested != 0 {
-                    *requested
-                } else {
-                    saved_limit.max(saved_request)
-                };
-            }
-            *requested = Oversubscription::request(*limit, ratio);
-        } else {
-            if *requested == 0 {
-                *requested = saved_request;
-            }
-            if *limit == 0 {
-                *limit = saved_limit;
-            }
+        if *value > 0 && *bound > 0 && *value != *bound {
+            return Err(Error::Invalid(
+                "conflicting snapshot resource limits".into(),
+            ));
+        }
+        *bound = match (*bound).max(*value) {
+            0 => inherited,
+            supplied => supplied,
+        };
+        *value = *bound;
+    }
+    if let Some(policy) = policy {
+        if limits.disk_bytes == 0 {
+            limits.disk_bytes = if resources.disk_bytes == 0 {
+                saved.disk_bytes.max(template.resources.disk_bytes)
+            } else {
+                resources.disk_bytes
+            };
+        }
+        resources.disk_bytes = Oversubscription::request(limits.disk_bytes, policy.disk);
+    } else {
+        if resources.disk_bytes == 0 {
+            resources.disk_bytes = template.resources.disk_bytes;
+        }
+        if limits.disk_bytes == 0 {
+            limits.disk_bytes = saved.disk_bytes;
         }
     }
     Ok(())
@@ -125,6 +122,15 @@ fn inherit_template(
     // its geometry when restoring; Execd resumes its saved process rather than
     // starting the entrypoint again.
     let execution = request.execution.get_or_insert_with(Default::default);
+    if let Some(saved) = existing {
+        execution.demand_admission = saved.execution.demand_admission;
+        execution.birth_memory_bytes = saved.execution.birth_memory_bytes;
+        execution.floor_memory_bytes = saved.execution.floor_memory_bytes;
+    } else {
+        execution.demand_admission = template.runtime_class == "runsc";
+        execution.birth_memory_bytes = None;
+        execution.floor_memory_bytes = None;
+    }
     // A normalized retry may carry true, but it cannot enable metadata absent
     // from the source. Protobuf false has no presence bit and means inherit.
     if execution.inherit_entrypoint && !template.execution.inherit_entrypoint {
@@ -212,22 +218,26 @@ fn inherit_template(
             .map(Into::into)
             .collect();
     }
-    if snapshot.artifact.storage == "local" {
-        if policy.required_node.is_empty() {
-            policy.required_node.push(Default::default());
-        }
-        for alternative in &mut policy.required_node {
-            let required = pb::LabelRequirement {
-                key: "NODE_ID".into(),
-                op: pb::SelectorOp::In as i32,
-                values: vec![snapshot.source_node_id.clone()],
-            };
-            if !alternative.expressions.contains(&required) {
-                alternative.expressions.push(required);
-            }
-        }
+    let bind = template.execd_bind();
+    let evidence = &snapshot.recovery_profile;
+    if bind.is_some_and(|b| !b.matches_execd(evidence)) {
+        return Err(Error::Invalid(
+            "snapshot Execd bind evidence is missing or mismatched".into(),
+        ));
     }
-    if snapshot.artifact.storage != "local" {
+    // A shared store alone does not make a mutable root or an unmeasured
+    // backend portable. A local clone still rechecks its captured tree.
+    let local_only = bind.is_some()
+        && ((template.custom_rootfs()
+            && adx_core::checkpoint::immutable_oci_rootfs(template).is_none())
+            || !evidence.contains_key("ADX_RECOVERY_RUNTIME_runsc")
+            || snapshot.artifact.scope.is_empty());
+    let local = snapshot.artifact.storage == "local";
+    if local || local_only {
+        require_label(policy, "NODE_ID", &snapshot.source_node_id);
+    }
+    let scoped = !snapshot.artifact.scope.is_empty() && !evidence.is_empty();
+    if !local {
         let shared_pause = request
             .lifecycle
             .as_ref()
@@ -247,8 +257,37 @@ fn inherit_template(
             });
         }
         require_shared_storage(policy, &snapshot.artifact.storage);
+        if scoped {
+            require_label(policy, "ADX_CHECKPOINT_SCOPE", &snapshot.artifact.scope);
+        }
     }
-    request.try_into()
+    // Pinning the source node does not pin its deployed Execd across upgrades.
+    let required = if local || local_only {
+        bind.map(|_| {
+            use adx_core::checkpoint::{RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256};
+            [RECOVERY_EXECD_BIND, RECOVERY_EXECD_SHA256]
+                .into_iter()
+                .map(|key| (key.to_string(), evidence[key].clone()))
+                .collect()
+        })
+    } else if scoped {
+        Some(crate::storage::checkpoint_requirements(
+            template, evidence, false,
+        )?)
+    } else {
+        None
+    };
+    let mut spec: EnvironmentSpec = request.try_into()?;
+    if let Some(required) = required {
+        super::recovery::require_checkpoint(
+            &mut spec.scheduling,
+            required,
+            bind.filter(|b| local || (scoped && b.history_compatible(evidence)))
+                .and_then(|b| b.runtime_dir()),
+        );
+        spec.scheduling.validate()?;
+    }
+    Ok(spec)
 }
 
 fn inherit_service_protection(
@@ -323,13 +362,17 @@ fn has_placement(policy: &pb::SchedulingPolicy, shared_pause: bool) -> bool {
 }
 
 fn require_shared_storage(policy: &mut pb::SchedulingPolicy, storage: &str) {
+    require_label(policy, "ADX_CHECKPOINT_STORAGE", storage);
+}
+
+fn require_label(policy: &mut pb::SchedulingPolicy, key: &str, value: &str) {
     if policy.required_node.is_empty() {
         policy.required_node.push(Default::default());
     }
     let required = pb::LabelRequirement {
-        key: "ADX_CHECKPOINT_STORAGE".into(),
+        key: key.into(),
         op: pb::SelectorOp::In as i32,
-        values: vec![storage.into()],
+        values: vec![value.into()],
     };
     for alternative in &mut policy.required_node {
         if !alternative.expressions.contains(&required) {
@@ -346,7 +389,7 @@ mod tests {
         let template = serde_json::from_value(serde_json::json!({
             "id": "source", "tenant_id": "tenant", "image": "image",
             "runtime_class": "runsc", "priority": 0,
-            "resources": {"cpu_millis": 100, "memory_bytes": 128, "disk_bytes": 0}
+            "resources": {"cpu_millis": 100, "memory_bytes": 4096, "disk_bytes": 0}
         }))
         .unwrap();
         Snapshot::new(
@@ -365,6 +408,15 @@ mod tests {
         .unwrap()
     }
 
+    fn envd_service() -> adx_core::envd::EnvdServiceConfig {
+        adx_core::envd::EnvdServiceConfig {
+            version: "0.9.0".into(),
+            gateway_auth: false,
+            access_token: Some("a".repeat(32)),
+            ingress_sources: Vec::new(),
+        }
+    }
+
     fn clone_request(snapshot: &Snapshot) -> pb::EnvironmentSpec {
         pb::EnvironmentSpec {
             id: "clone".into(),
@@ -375,7 +427,167 @@ mod tests {
     }
 
     #[test]
-    fn clone_accepts_new_scheduling_requests_without_changing_saved_limits() {
+    fn bind_clone_keeps_capture_evidence_across_rpc_and_pins_unqualified_sources() {
+        let mut snapshot = source("shared");
+        snapshot.artifact.scope = "backend".into();
+        let path = format!("/runtime/execd/{}", "a".repeat(64));
+        let image = format!("app@sha256:{}", "b".repeat(64));
+        snapshot.template.image.clone_from(&image);
+        snapshot.template.runtime_profile = Some(
+            serde_json::from_value(serde_json::json!({
+                "rootfs":{"runtime_class":"runsc","type":"local","path":"/root.img"},
+                "bootstrap":{"type":"bind","root":path,"target":"/__adx",
+                    "entrypoint":["/__adx_init/adx-init"]},
+                "env":{"ADX_ENVD_PATH":"/__adx/usr/local/bin/envd","ADX_ENVD_SHA256":"a".repeat(64)}
+            }))
+            .unwrap(),
+        );
+        let clone = |s: &Snapshot| inherit_template(clone_request(s), s, None);
+        assert!(clone(&snapshot).is_err());
+        snapshot.recovery_profile = [
+            ("ADX_RECOVERY_EXECD_BIND".into(), path),
+            ("ADX_RECOVERY_EXECD_SHA256".into(), "a".repeat(64)),
+            ("ADX_RECOVERY_OCI_ROOTFS".into(), image),
+        ]
+        .into();
+        let mut labels = BTreeMap::from([
+            ("ADX_CHECKPOINT_STORAGE".into(), "shared".into()),
+            ("ADX_CHECKPOINT_SCOPE".into(), "backend".into()),
+            ("NODE_ID".into(), "other".into()),
+            ("ADX_RECOVERY_OCI".into(), "1".into()),
+        ]);
+        assert!(!clone(&snapshot).unwrap().scheduling.matches_node(&labels));
+        // Same node ID after upgrade, but no runtime measurement or archive at capture.
+        let mut upgraded = labels.clone();
+        upgraded.insert("NODE_ID".into(), snapshot.source_node_id.clone());
+        upgraded.insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        upgraded.insert(
+            "ADX_RECOVERY_EXECD_BIND".into(),
+            format!("/runtime/execd/{}", "f".repeat(64)),
+        );
+        upgraded.insert("ADX_RECOVERY_EXECD_SHA256".into(), "f".repeat(64));
+        let unmeasured = clone(&snapshot).unwrap();
+        assert!(!unmeasured.scheduling.matches_node(&upgraded));
+        upgraded.extend(snapshot.recovery_profile.clone());
+        assert!(unmeasured.scheduling.matches_node(&upgraded));
+        snapshot
+            .recovery_profile
+            .insert("ADX_RECOVERY_RUNTIME_runsc".into(), "d".repeat(64));
+        snapshot.template.envd = Some(envd_service());
+        let wire = pb::ReusableSnapshot::try_from(snapshot.clone()).unwrap();
+        let saved = Snapshot::try_from(wire).unwrap();
+        assert_eq!(saved, snapshot);
+        // A caller's current deployment must not replace the captured envd pin.
+        let mut request = clone_request(&saved);
+        let mut current = saved.template.runtime_profile.clone().unwrap();
+        current.env.insert("ADX_ENVD_SHA256".into(), "b".repeat(64));
+        request.runtime_profile = Some(current.into());
+        let restored = inherit_template(request, &saved, None).unwrap();
+        assert_eq!(restored.runtime_profile, snapshot.template.runtime_profile);
+        assert!(restored.envd_bind().is_some());
+        labels.extend(snapshot.recovery_profile.clone());
+        assert!(restored.scheduling.matches_node(&labels));
+        for key in [
+            "ADX_CHECKPOINT_SCOPE",
+            "ADX_RECOVERY_EXECD_BIND",
+            "ADX_RECOVERY_RUNTIME_runsc",
+        ] {
+            let mut bad = labels.clone();
+            bad.remove(key);
+            assert!(!restored.scheduling.matches_node(&bad));
+        }
+        // A default root requires the captured EROFS instead of an OCI image.
+        snapshot.template.image.clear();
+        snapshot.recovery_profile.remove("ADX_RECOVERY_OCI_ROOTFS");
+        for (key, value) in [
+            ("ADX_RECOVERY_ROOTFS_SHA256", "e".repeat(64)),
+            ("ADX_RECOVERY_ROOTFS_PATH", "/root.img".into()),
+        ] {
+            labels.insert(key.into(), value.clone());
+            snapshot.recovery_profile.insert(key.into(), value);
+        }
+        let restored = clone(&snapshot).unwrap();
+        labels.insert("ADX_RECOVERY_EXECD_SHA256".into(), "f".repeat(64));
+        labels.insert(
+            "ADX_RECOVERY_EXECD_BIND".into(),
+            format!("/runtime/execd/{}", "f".repeat(64)),
+        );
+        assert!(!restored.scheduling.matches_node(&labels));
+        labels.insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        assert!(!restored.scheduling.matches_node(&labels));
+        snapshot
+            .recovery_profile
+            .insert("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into());
+        let restored = clone(&snapshot).unwrap();
+        assert!(restored.scheduling.matches_node(&labels));
+        assert_eq!(
+            inherit_template(restored.clone().into(), &snapshot, Some(&restored)).unwrap(),
+            restored
+        );
+        for key in ["ADX_RECOVERY_ROOTFS_SHA256", "ADX_CHECKPOINT_SCOPE"] {
+            let mut bad = labels.clone();
+            bad.remove(key);
+            assert!(!restored.scheduling.matches_node(&bad));
+        }
+        snapshot.artifact.storage = "local".into();
+        snapshot.artifact.scope.clear();
+        let local = clone(&snapshot).unwrap();
+        assert!(!local.scheduling.matches_node(&labels));
+        labels.insert("NODE_ID".into(), snapshot.source_node_id.clone());
+        let node = crate::Node {
+            id: snapshot.source_node_id.clone(),
+            labels,
+            capacity: local.resources,
+            runtime_classes: vec!["runsc".into()],
+            devices: vec![],
+            available: true,
+        };
+        let mut scheduler = crate::Coordinator::new(1, crate::Placement::Pack).unwrap();
+        scheduler.register(node).unwrap();
+        assert_eq!(scheduler.recovery_candidate(&local).unwrap(), None);
+        scheduler
+            .observe_node_load(
+                &snapshot.source_node_id,
+                adx_core::admission::Load::new(1, 0, 0, false),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            scheduler.recovery_candidate(&local).unwrap(),
+            Some(snapshot.source_node_id)
+        );
+    }
+
+    #[test]
+    fn clone_never_inherits_inline_access_but_keeps_explicit_request_access() {
+        let snapshot = source("s3");
+        let inherited = inherit_template(clone_request(&snapshot), &snapshot, None).unwrap();
+        assert!(inherited.access.is_none());
+
+        let mut request = clone_request(&snapshot);
+        request.access = Some(pb::EnvironmentAccessConfig {
+            inline_policy: Some(pb::InlinePolicy {
+                rules: vec![pb::EgressRule {
+                    r#match: Some(pb::EgressMatch {
+                        scheme: "http".into(),
+                        host: "reports.example.test".into(),
+                        port: Some(80),
+                        method: Some("POST".into()),
+                        path_exact: Some("/v1/reports".into()),
+                    }),
+                    set_request_headers: [("X-API-Key".to_string(), "new-secret".to_string())]
+                        .into_iter()
+                        .collect(),
+                }],
+            }),
+        });
+        let explicit = inherit_template(request, &snapshot, None).unwrap();
+        assert!(explicit.access.is_some());
+        assert_eq!(explicit.access.unwrap().rules().len(), 1);
+    }
+
+    #[test]
+    fn clone_uses_new_hard_limits_without_changing_saved_limits() {
         let mut snapshot = source("s3");
         snapshot.template.execution.limits = adx_core::execution::ResourceLimits {
             cpu_millis: 4000,
@@ -385,17 +597,16 @@ mod tests {
         let mut request = clone_request(&snapshot);
         request.resources = Some(pb::Resources {
             cpu_millis: 2000,
-            memory_bytes: 1024,
+            memory_bytes: 4096,
             disk_bytes: 2048,
         });
         let restored = inherit_template(request, &snapshot, None).unwrap();
         assert_eq!(restored.resources.cpu_millis, 2000);
-        assert_eq!(restored.resources.memory_bytes, 1024);
+        assert_eq!(restored.resources.memory_bytes, 4096);
         assert_eq!(restored.resources.disk_bytes, 2048);
-        assert_eq!(
-            restored.execution.limits,
-            snapshot.template.execution.limits
-        );
+        assert_eq!(restored.execution.limits.cpu_millis, 2000);
+        assert_eq!(restored.execution.limits.memory_bytes, 4096);
+        assert_eq!(snapshot.template.execution.limits.cpu_millis, 4000);
         assert_eq!(snapshot.template.resources.cpu_millis, 100);
         let replay = inherit_template(restored.clone().into(), &snapshot, Some(&restored)).unwrap();
         assert_eq!(replay, restored);
@@ -407,10 +618,10 @@ mod tests {
         snapshot.template.resources.cpu_millis = 4000;
         snapshot.template.execution.limits.cpu_millis = 8000;
         for (explicit_request, explicit_limit, ratio, expected_request, expected_limit) in [
-            (0, 0, 4.0, 2000, 8000),
-            (99999, 16000, 4.0, 4000, 16000),
-            (12000, 0, 4.0, 3000, 12000),
-            (0, 1260, 1.4, 900, 1260),
+            (0, 0, 4.0, 8000, 8000),
+            (16000, 16000, 4.0, 16000, 16000),
+            (12000, 0, 4.0, 12000, 12000),
+            (0, 1260, 1.4, 1260, 1260),
         ] {
             let mut request = clone_request(&snapshot);
             request.snapshot_oversubscription = Some(pb::ResourceOversubscription {
@@ -432,8 +643,8 @@ mod tests {
             let resolved = inherit_template(request.clone(), &snapshot, None).unwrap();
             assert_eq!(resolved.resources.cpu_millis, expected_request);
             assert_eq!(resolved.execution.limits.cpu_millis, expected_limit);
-            assert_eq!(resolved.resources.memory_bytes, 64);
-            assert_eq!(resolved.execution.limits.memory_bytes, 128);
+            assert_eq!(resolved.resources.memory_bytes, 4096);
+            assert_eq!(resolved.execution.limits.memory_bytes, 4096);
             let normalized = pb::EnvironmentSpec::from(resolved.clone());
             assert!(normalized.snapshot_oversubscription.is_none());
             assert_eq!(
@@ -457,6 +668,13 @@ mod tests {
         let mut request = clone_request(&snapshot);
         request.resources = Some(pb::Resources {
             cpu_millis: 3000,
+            ..Default::default()
+        });
+        request.execution = Some(pb::ExecutionOptions {
+            limits: Some(pb::ResourceLimits {
+                cpu_millis: 2000,
+                ..Default::default()
+            }),
             ..Default::default()
         });
         assert!(inherit_template(request, &snapshot, None).is_err());
@@ -705,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn clone_inherits_execution_limits_separately_from_scheduling_requests() {
+    fn clone_discards_legacy_requests_and_inherits_limits() {
         let mut snapshot = source("local");
         snapshot.template.resources.cpu_millis = 10;
         snapshot.template.resources.memory_bytes = 64 * 1024 * 1024;
@@ -723,7 +941,12 @@ mod tests {
             ..Default::default()
         });
         let restored = inherit_template(request, &snapshot, None).unwrap();
-        assert_eq!(restored.resources, snapshot.template.resources);
+        assert_eq!(restored.resources.cpu_millis, 2000);
+        assert_eq!(restored.resources.memory_bytes, 8192 << 20);
+        assert_eq!(
+            restored.resources.disk_bytes,
+            snapshot.template.resources.disk_bytes
+        );
         assert_eq!(
             restored.execution.limits,
             snapshot.template.execution.limits
@@ -766,12 +989,7 @@ mod tests {
             NetworkRule, TrafficMode, TrafficPolicy,
         };
         let mut snapshot = source("s3");
-        snapshot.template.envd = Some(adx_core::envd::EnvdServiceConfig {
-            version: "0.9.0".into(),
-            gateway_auth: false,
-            access_token: Some("a".repeat(32)),
-            ingress_sources: Vec::new(),
-        });
+        snapshot.template.envd = Some(envd_service());
         let rules = vec![NetworkRule {
             action: NetworkAction::Deny,
             direction: NetworkDirection::Ingress,
@@ -1089,6 +1307,14 @@ mod tests {
             let mut state = rpc.0.state.lock().await;
             for node in &nodes {
                 state.scheduler.register(node.clone()).unwrap();
+                state
+                    .scheduler
+                    .observe_node_load(
+                        &node.id,
+                        adx_core::admission::Load::new(1, 0, 0, false),
+                        &[],
+                    )
+                    .unwrap();
             }
             assert_eq!(state.scheduler.submit(spec.clone()).unwrap(), 0);
             state.specs.insert(spec.id.clone(), spec.clone());

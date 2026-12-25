@@ -34,6 +34,8 @@ mod outlet;
 #[cfg(feature = "ownerfs")]
 mod ownerfs;
 mod shutdown;
+#[cfg(feature = "ownerfs")]
+mod workspace;
 
 use super::{Node, NodeReadiness, background, readiness, registration};
 use crate::{
@@ -84,7 +86,10 @@ async fn assemble_and_serve(
     #[cfg(feature = "ownerfs")] hixl: &mut hixl::Hixl,
 ) -> Result<(), BoxError> {
     // Validate credentials before binding any listener.
-    afs_transport::grpc::SecurityManager::new_for_node(cfg.tls_config(), cfg.local_node_ip())?;
+    let security =
+        afs_transport::grpc::SecurityManager::new_for_node(cfg.tls_config(), cfg.local_node_ip())?;
+    #[cfg(not(feature = "ownerfs"))]
+    drop(security);
     // 1–2. Bind all TCP ingress before spawning services. A failed bind
     // cannot leave a half-ready Node. Storage opens before registration.
     let management_labels = cfg.management.registration_labels()?;
@@ -220,13 +225,12 @@ async fn assemble_and_serve(
             control.meta.clone(),
             backends.peer_connections.clone(),
         )?;
-        let stop = services.stop.subscribe();
-        services.spawn(async move {
-            axum::serve(listener, api.router())
-                .with_graceful_shutdown(crate::runtime::cancelled(stop))
-                .await
-                .map_err(Into::into)
-        });
+        services.spawn(workspace::serve(
+            listener,
+            api.router(),
+            security,
+            services.stop.subscribe(),
+        ));
     }
     endpoints.into_sweeper().start(&mut services);
     // Multi-workspace bind mount is handled by MountManager via mkdir triggers.

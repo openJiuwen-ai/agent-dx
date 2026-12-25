@@ -137,7 +137,7 @@ impl Controller {
         });
         self.operation_intent(adx_core::observation::OperationIntent::User);
         self.publish_operation_intent().await?;
-        self.cleanup().await?;
+        self.cleanup(EgressTeardown::RestartPending).await?;
         self.transition(Event::Fail)?;
         self.start_attempt(
             true,
@@ -171,12 +171,7 @@ impl Controller {
         crate::sandboxd::validate_protected_ingress(&proposed)?;
         self.services
             .runtime
-            .set_network_policy(
-                &self.record.runtime.id,
-                policy.as_ref(),
-                &self.record.spec.execution.ports,
-                self.record.spec.execution.tunnel_http_port,
-            )
+            .apply_network(&self.record.runtime.id, &proposed)
             .await?;
         self.record.spec.execution.network = policy;
         self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
@@ -373,15 +368,35 @@ impl Controller {
         let execution = self.services.execution(&self.record, "pause").await?;
         request.retention.validate()?;
         let (deadline, permit) = match admission {
-            Some((deadline, permit)) => (deadline, Some(permit)),
-            None => (
-                Self::checkpoint_deadline(
+            Some(admission) => admission,
+            None => {
+                let deadline = Self::checkpoint_deadline(
                     request.timeout_seconds,
                     request.disconnect_streams_after_seconds.unwrap_or(0),
-                )?,
-                None,
-            ),
+                )?;
+                (deadline, self.checkpoint_admission(deadline).await?)
+            }
         };
+        // A failed archive must not quiesce admission or disconnect existing streams.
+        let storage = request.resolve_storage(
+            self.record
+                .spec
+                .lifecycle
+                .pause
+                .clone()
+                .unwrap_or_default()
+                .storage,
+        )?;
+        self.services
+            .runtime
+            .checkpoint_supported(&self.record.spec.runtime_class)
+            .await?;
+        let profile = tokio::time::timeout_at(deadline, self.capture_profile(storage))
+            .await
+            .map_err(|_| Error::Unavailable("pause timed out preparing Execd".into()))??;
+        // Release the slot during the passive upgrade grace period. Ordinary
+        // pauses keep their original admission through capture.
+        let permit = (!planned).then_some(permit);
         let mut suspended = false;
         let idle_revision = if planned {
             let idle = async {
@@ -447,7 +462,6 @@ impl Controller {
             None
         };
         let result = async {
-            // Passive grace waits must not occupy another Environment's capture slot.
             let _permit = match permit {
                 Some(permit) => permit,
                 None => self.checkpoint_admission(deadline).await?,
@@ -460,7 +474,15 @@ impl Controller {
                     &request.operation_id,
                 )?;
             }
-            Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await
+            Box::pin(self.pause_checkpoint(
+                request,
+                &execution,
+                deadline,
+                idle_revision,
+                storage,
+                profile,
+            ))
+            .await
         }
         .await;
         let result = match result {
@@ -552,33 +574,20 @@ impl Controller {
         execution: &ExecutionLease,
         deadline: tokio::time::Instant,
         idle_revision: Option<u64>,
+        storage: adx_core::lifecycle::CheckpointStorage,
+        recovery_profile: std::collections::BTreeMap<String, String>,
     ) -> Result<Option<OperationResult>> {
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Unavailable(
                 "pause deadline exceeded before capture".into(),
             ));
         }
-        let recovery_profile = self.services.runtime.recovery_profile(&self.record.spec)?;
         let expires_at = request.retention.expires_at(now()?)?;
         let services = self
             .services
             .checkpoint
             .clone()
             .ok_or_else(|| Error::Invalid("checkpoint storage is not configured".into()))?;
-        let spec_storage = self
-            .record
-            .spec
-            .lifecycle
-            .pause
-            .clone()
-            .unwrap_or_default()
-            .storage;
-        let storage = request.resolve_storage(spec_storage)?;
-        services.store.validate_policy(storage)?;
-        self.services
-            .runtime
-            .checkpoint_supported(&self.record.spec.runtime_class)
-            .await?;
         let staged = self
             .capture_directory(
                 services.store.as_ref(),
@@ -741,7 +750,7 @@ impl Controller {
         {
             // The backend may have started checkpointing. Never tell EXECD to cancel an
             // "unstarted" checkpoint here, and never advertise the execution as ready.
-            let cleanup = self.cleanup().await;
+            let cleanup = self.cleanup(EgressTeardown::Terminal).await;
             self.transition(Event::Fail)?;
             self.sync().await?;
             cleanup?;
@@ -751,6 +760,11 @@ impl Controller {
         }
         // Checkpoint success confirms the artifact, not completion of the backend's
         // asynchronous exit notification. Idempotent remove is the stop barrier.
+        // Withdraw the old IP before sandboxd can reuse it. Resume installs
+        // the policy from the retained spec for its new execution.
+        if self.record.spec.access.is_some() {
+            self.services.drop_egress(&self.record.spec.id).await;
+        }
         // Source deletion must be confirmed before releasing local resources.
         if let Err(error) = self.services.runtime.remove(&self.record.runtime.id).await {
             self.transition(Event::Fail)?;
@@ -803,7 +817,7 @@ impl Controller {
                     .clone();
                 let path = services.store.prepare_restore(&artifact).await?;
                 let rollback = self
-                    .restore_execution(&path, execution)
+                    .restore_execution(&path, execution, None)
                     .await
                     .map_err(|failure| failure.error);
                 if self.held
@@ -870,6 +884,7 @@ impl Controller {
         &mut self,
         path: &Path,
         _accepted: &ExecutionLease,
+        memory: Option<crate::RestoreMemoryEnvelope>,
     ) -> std::result::Result<(), ResumeFailure> {
         // An admitted pause/resume settles under its original lease, including
         // rollback after new execution grants have been revoked.
@@ -884,7 +899,12 @@ impl Controller {
             .admission
             .lock()
             .expect("shared state lock poisoned")
-            .reserve(&runtime_id, &self.record.spec, &self.record.assignment)
+            .reserve_restore(
+                &runtime_id,
+                &self.record.spec,
+                &self.record.assignment,
+                memory,
+            )
             .map_err(ResumeFailure::admission)?;
         self.record.runtime.id = runtime_id;
         self.held = true;
@@ -909,7 +929,24 @@ impl Controller {
                 .map_err(ResumeFailure::admission)?;
             execution_admitted = true;
             let runtime_started = Instant::now();
-            self.record.runtime.ip = Some(
+            self.record.runtime.ip = Some(if let Some(envelope) = memory {
+                self.services
+                    .runtime
+                    .restore_from_with_memory(
+                        &execution,
+                        &self.record.runtime.id,
+                        self.record.assignment.generation,
+                        &self.record.assignment.devices,
+                        path,
+                        self.record
+                            .checkpoint
+                            .as_ref()
+                            .or(self.record.snapshot_source.as_ref())
+                            .and_then(|cp| cp.origin.as_ref()),
+                        envelope,
+                    )
+                    .await?
+            } else {
                 self.services
                     .runtime
                     .restore_from(
@@ -924,9 +961,15 @@ impl Controller {
                             .or(self.record.snapshot_source.as_ref())
                             .and_then(|cp| cp.origin.as_ref()),
                     )
-                    .await?,
-            );
+                    .await?
+            });
             let runtime_ms = runtime_started.elapsed().as_secs_f64() * 1_000.0;
+            // The resumed runtime is fenced before readiness is observable,
+            // mirroring the create path: the start-class directive (resume
+            // or transferred recovery) carried the configuration and staged
+            // it as the entry's truth before dispatch; the prior install
+            // was released with the paused runtime.
+            self.services.ensure_egress_ready(&self.record).await?;
             let ready_started = Instant::now();
             self.services.readiness.wait_ready(&self.record).await?;
             let readiness_ms = ready_started.elapsed().as_secs_f64() * 1_000.0;
@@ -961,7 +1004,7 @@ impl Controller {
             if let Error::ProbeFailed(failure) = error {
                 self.record.failure = Some(failure.clone().into());
             }
-            match self.cleanup().await {
+            match self.cleanup(EgressTeardown::Terminal).await {
                 Ok(()) => {
                     self.record.runtime.ip = None;
                     if !execution_admitted
@@ -986,7 +1029,11 @@ impl Controller {
         self.transition(Event::Ready)?;
         Ok(())
     }
-    pub(super) async fn recover(&mut self, mut request: ResumeRequest) -> Result<OperationResult> {
+    pub(super) async fn recover(
+        &mut self,
+        mut request: ResumeRequest,
+        memory: Option<crate::RestoreMemoryEnvelope>,
+    ) -> Result<OperationResult> {
         self.services.upgrade.check(
             &self.record.spec.id,
             self.record.assignment.generation,
@@ -1028,7 +1075,7 @@ impl Controller {
             }
             request.expected_revision = operation.expected_revision;
         }
-        let attempt = self.resume_attempt(request).await;
+        let attempt = self.resume_attempt(request, memory).await;
         let retry_admission = attempt
             .as_ref()
             .is_err_and(|failure| failure.retry_admission);
@@ -1062,7 +1109,7 @@ impl Controller {
         result
     }
     pub(super) async fn resume(&mut self, request: ResumeRequest) -> Result<OperationResult> {
-        self.resume_attempt(request)
+        self.resume_attempt(request, None)
             .await
             .map_err(|failure| failure.error)
     }
@@ -1070,6 +1117,7 @@ impl Controller {
     async fn resume_attempt(
         &mut self,
         mut request: ResumeRequest,
+        memory: Option<crate::RestoreMemoryEnvelope>,
     ) -> std::result::Result<OperationResult, ResumeFailure> {
         // Pinning a restore input advances the record before publication. A
         // retry may confirm that revision while the same resume is still pending.
@@ -1119,35 +1167,39 @@ impl Controller {
         if cp.expired(now()?) {
             return Err(Error::Invalid("checkpoint expired".into()).into());
         }
-        let transferred = cp.origin.as_ref().is_some_and(|origin| {
-            origin.environment_id == self.record.spec.id
-                && origin.ownership_generation != self.record.assignment.generation
-        });
-        if (transferred || !cp.recovery_profile.is_empty())
-            && (cp.recovery_profile.is_empty()
-                || self.services.runtime.recovery_profile(&self.record.spec)?
-                    != cp.recovery_profile)
-        {
-            return Err(Error::Invalid(
-                "checkpoint recovery profile is unavailable or incompatible".into(),
-            )
-            .into());
-        }
-        let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
         let resume_started = Instant::now();
-        let prepare_started = Instant::now();
         let submissions = self.submissions.clone();
-        let path = tokio::select! {
+        let prepare = async {
+            self.verify_restore(&cp).await.map_err(|error| {
+                // Only bind deployments can need a transient Execd fetch. Keep
+                // existing checkpoint and runtime failures on their original path.
+                if self.record.spec.execd_bind().is_some() {
+                    ResumeFailure::admission(error)
+                } else {
+                    error.into()
+                }
+            })?;
+            let verify_restore_ms = resume_started.elapsed().as_secs_f64() * 1_000.0;
+            let services = self.services.checkpoint.clone().ok_or(Error::Conflict)?;
+            let prepare_started = Instant::now();
+            let path = services
+                .store
+                .prepare_restore(&cp.artifact)
+                .await
+                .map_err(|error| ResumeFailure {
+                    retry_admission: error == Error::NotFound,
+                    error,
+                })?;
+            Ok::<_, ResumeFailure>((path, verify_restore_ms, prepare_started))
+        };
+        let (path, verify_restore_ms, prepare_started) = tokio::select! {
             biased;
             _ = submissions.cancelled() => {
                 return Err(Error::Unavailable(
                     "restore interrupted by accepted deletion".into(),
                 ).into());
             }
-            path = services.store.prepare_restore(&cp.artifact) => path.map_err(|error| ResumeFailure {
-                retry_admission: error == Error::NotFound,
-                error,
-            })?,
+            result = prepare => result?,
         };
         let prepare_restore_ms = prepare_started.elapsed().as_secs_f64() * 1_000.0;
         let input_started = Instant::now();
@@ -1172,7 +1224,7 @@ impl Controller {
         self.capture_preparation = None;
         let input_commit_ms = input_started.elapsed().as_secs_f64() * 1_000.0;
         let execution_started = Instant::now();
-        let restored = self.restore_execution(&path, &execution).await;
+        let restored = self.restore_execution(&path, &execution, memory).await;
         let restore_execution_ms = execution_started.elapsed().as_secs_f64() * 1_000.0;
         if matches!(&restored, Err(failure) if failure.error == Error::NoCapacity) && !already_held
         {
@@ -1226,7 +1278,7 @@ impl Controller {
         adx_observability::info!(
             event = "environment_resume_stages",
             environment_id = %self.record.spec.id, runtime_id = %self.record.runtime.id,
-            prepare_restore_ms, input_commit_ms, restore_execution_ms,
+            verify_restore_ms, prepare_restore_ms, input_commit_ms, restore_execution_ms,
             result_commit_ms = commit_started.elapsed().as_secs_f64() * 1_000.0,
             total_ms = resume_started.elapsed().as_secs_f64() * 1_000.0,
             published = result.as_ref().is_ok_and(|result| result.durability == Durability::Published),

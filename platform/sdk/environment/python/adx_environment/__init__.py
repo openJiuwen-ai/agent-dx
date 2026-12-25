@@ -16,6 +16,8 @@ from .types import (
     ProcessUser,
     NetworkPolicy,
     NetworkRule,
+    Access,
+    Rule,
     NodeInfo,
     PauseResult,
     PortForwarding,
@@ -43,6 +45,7 @@ SDK_CAPABILITIES = frozenset(
         "recoverable-commands",
         "multiplexed-command-watch",
         "attach-paused-environment",
+        "inline-access-v1",
     }
 )
 
@@ -93,6 +96,8 @@ __all__ = [
     "ProcessUser",
     "NetworkPolicy",
     "NetworkRule",
+    "Access",
+    "Rule",
     "PortRange",
     "TrafficPolicy",
     "DNSPolicy",
@@ -132,6 +137,8 @@ _lazy_imports = {
     "DataPlaneSecurityPolicy": ".types",
     "NetworkPolicy": ".types",
     "NetworkRule": ".types",
+    "Access": ".types",
+    "Rule": ".types",
     "PortRange": ".types",
     "TrafficPolicy": ".types",
     "DNSPolicy": ".types",

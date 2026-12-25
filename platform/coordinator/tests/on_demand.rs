@@ -46,6 +46,7 @@ use tonic::transport::{Channel, Server};
 
 fn spec() -> EnvironmentSpec {
     let mut spec = EnvironmentSpec {
+        access: None,
         envd: None,
         id: "sleep".into(),
         tenant_id: "tenant".into(),
@@ -110,11 +111,26 @@ impl RuntimeDriver for Backend {
             sha256: "c".repeat(64),
         })
     }
-    fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+    fn recovery_profile(
+        &self,
+        spec: &EnvironmentSpec,
+        _: Option<&adxlet::execd_history::VerifiedTree>,
+    ) -> Result<BTreeMap<String, String>> {
         if self.missing_recovery_profile.load(Ordering::SeqCst) {
             return Ok(BTreeMap::new());
         }
-        Ok(recovery_profile::qualify(&mut spec.clone()))
+        let mut profile = recovery_profile::qualify(&mut spec.clone());
+        if let Some(bind) = spec.execd_bind() {
+            profile.extend([
+                ("ADX_RECOVERY_EXECD_BIND".into(), bind.root.clone()),
+                (
+                    "ADX_RECOVERY_EXECD_SHA256".into(),
+                    bind.execd_digest().unwrap().into(),
+                ),
+                ("ADX_RECOVERY_EXECD_HISTORY".into(), "/runtime".into()),
+            ]);
+        }
+        Ok(profile)
     }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {
         if self.fail_inventory.load(Ordering::SeqCst) {
@@ -603,6 +619,18 @@ impl Rig {
         let remote = Arc::new(object_store::memory::InMemory::new());
         let mut source = worker("a", &address, remote.clone(), None).await;
         let mut target = worker("b", &address, remote.clone(), None).await;
+        if specification.execd_bind().is_some() {
+            for (worker, version) in [(&mut source, "a"), (&mut target, "b")] {
+                let mut node = specification.clone();
+                node.runtime_profile.as_mut().unwrap().bootstrap.root =
+                    format!("/runtime/execd/{}", version.repeat(64));
+                worker.report.runtime_classes = vec![node.runtime_class.clone()];
+                worker
+                    .report
+                    .labels
+                    .extend(worker.backend.recovery_profile(&node, None).unwrap());
+            }
+        }
         register(&address, &mut source).await;
         let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
             channel(&address, Principal::ApiServer).await,
@@ -949,9 +977,27 @@ async fn report(
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn planned_migration_wakes_both_nodes_before_the_next_periodic_reconciliation() {
+    run_planned_migration(spec()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn planned_migration_running_bind_to_new_version() {
+    let mut request = spec();
+    request.runtime_class = "runsc".into();
+    let runtime = request.runtime_profile.as_mut().unwrap();
+    runtime.rootfs.runtime_class = "runsc".into();
+    runtime.bootstrap.r#type = "bind".into();
+    runtime.bootstrap.root = format!("/runtime/execd/{}", "a".repeat(64));
+    runtime.bootstrap.entrypoint = vec![adx_core::runtime_profile::INIT_ENTRY.into()];
+    runtime.bootstrap.target = "/__adx".into();
+    run_planned_migration(request).await;
+}
+
+async fn run_planned_migration(request: EnvironmentSpec) {
     use tokio::time::{interval_at, timeout, Instant};
 
-    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let mut rig = Rig::with_spec(Duration::from_secs(4), 3600, request).await;
     let running = rig.resume(false).await.unwrap().record.unwrap();
     let (address, server, migrate) = prepare_migration(&rig, running).await;
     let operation = migrate.clone();

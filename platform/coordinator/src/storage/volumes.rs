@@ -165,6 +165,10 @@ impl Catalog {
         Ok(())
     }
 
+    pub(super) fn protects_snapshot(&self, id: &str) -> bool {
+        self.volumes.values().any(|v| v.snapshot_ids.contains(id))
+    }
+
     pub(super) fn release_snapshot(
         &mut self,
         snapshot: &adx_core::snapshots::Snapshot,
@@ -455,7 +459,9 @@ fn validate_owner(owner: &str, allow_empty: bool) -> Result<()> {
 }
 
 fn request_digest(spec: &EnvironmentSpec) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(encode(spec)?.as_bytes())))
+    let raw = serde_json::to_string(spec)
+        .map_err(|_| Error::Invalid("control record serialization failed".into()))?;
+    Ok(format!("{:x}", Sha256::digest(raw.as_bytes())))
 }
 
 impl Session {
@@ -940,6 +946,17 @@ impl Session {
             for field,value in pairs(expected) do if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end end
             local facts=cjson.decode(ARGV[4])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[4],facts[1]) or '') ~= facts[2] then return 0 end
+            local add_by_node = {}
+            local check_cursor = 6
+            for _=1,tonumber(ARGV[5]) do
+                local n, d = env_put_mem_delta(ARGV[check_cursor], ARGV[check_cursor+1])
+                if n and d > 0 then add_by_node[n] = (add_by_node[n] or 0) + d end
+                check_cursor = check_cursor + 2
+            end
+            for n, add_m in pairs(add_by_node) do
+                local gross_cap = node_gross_mem_cap(n)
+                if gross_cap > 0 and not node_mem_fits(n, add_m, gross_cap) then return 2 end
+            end
             business_apply(KEYS[4],facts)
                 local cursor=6
             for _=1,tonumber(ARGV[5]) do environment_put(ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
@@ -989,8 +1006,12 @@ impl Session {
             .store
             .publication_write(self.epoch, fields.iter().map(|(f, _)| f.clone()).collect())
             .await;
-        let applied = self.store.query::<u8>(command).await? == 1;
+        let res_code = self.store.query::<u8>(command).await?;
+        let applied = res_code == 1;
         write.finish_with_fields(applied, values, catalog.change_fields().collect());
+        if res_code == 2 {
+            return Err(Error::NoCapacity);
+        }
         Ok(applied)
     }
 
@@ -1685,4 +1706,46 @@ async fn maintenance_volume_publication_only_queues_overlapping_volumes() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adx_core::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
+
+    fn spec(secret: &str) -> EnvironmentSpec {
+        let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id": "env",
+            "tenant_id": "tenant",
+            "image": "image",
+            "runtime_class": "runc",
+            "priority": 0,
+            "resources": {"cpu_millis": 1, "memory_bytes": 1, "disk_bytes": 0}
+        }))
+        .unwrap();
+        spec.access = Some(EnvironmentAccessConfig {
+            inline_policy: Some(InlinePolicy {
+                rules: vec![EgressRule {
+                    r#match: EgressMatch {
+                        scheme: "http".into(),
+                        host: "api.example.test".into(),
+                        port: 80,
+                        method: None,
+                        path_exact: None,
+                    },
+                    set_request_headers: [("X-API-Key".into(), secret.into())]
+                        .into_iter()
+                        .collect(),
+                }],
+            }),
+        });
+        spec
+    }
+
+    #[test]
+    fn request_digest_is_stable_and_detects_changed_access_headers() {
+        let first = request_digest(&spec("secret-value")).unwrap();
+        assert_eq!(first, request_digest(&spec("secret-value")).unwrap());
+        assert_ne!(first, request_digest(&spec("other-secret")).unwrap());
+    }
 }

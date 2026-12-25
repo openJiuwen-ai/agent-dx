@@ -1,4 +1,4 @@
-use adx_core::scheduling::NODE_HOST_UUID_LABEL;
+use adx_core::scheduling::{NODE_HOST_UUID_LABEL, NODE_INLINE_ACCESS_LABEL};
 use adx_process::{read_config, shutdown};
 use adx_protocol::control as pb;
 use adx_transport::rpc::{RpcChannel, RpcClient};
@@ -95,6 +95,8 @@ struct Config {
     #[serde(default)]
     checkpoint_runtime_binaries: BTreeMap<String, PathBuf>,
     #[serde(default)]
+    execd_cache_bytes: Option<u64>,
+    #[serde(default)]
     execd_command: Vec<String>,
     #[serde(default)]
     execd_env: HashMap<String, String>,
@@ -104,12 +106,51 @@ struct Config {
     network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     #[serde(default)]
     platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
+    /// Egress data plane of this node; absent on nodes without one.
+    #[serde(default)]
+    egress: Option<adxlet::egress_config::EgressSection>,
+    /// Optional host UUID file path (defaults to `/sys/class/dmi/id/product_uuid`), enabling
+    /// multi-node Stage 2 simulation on a single host without mutating DMI.
+    #[serde(default)]
+    host_uuid_path: Option<PathBuf>,
+    /// Optional parent cgroup path for multi-node sandbox isolation on a single host.
+    #[serde(default)]
+    sandbox_parent_cgroup: Option<PathBuf>,
+    /// Optional emergency memory headroom in basis points (0..=5000).
+    #[serde(default)]
+    emergency_headroom_bps: Option<u32>,
+    /// Optional native WP-1B dynamic memory controller configuration.
+    #[serde(default)]
+    dynamic_memory: Option<adxlet::dynamic_memory::DynamicMemoryConfig>,
 }
 fn reconciliation_full_interval() -> u64 {
     60
 }
 fn reconciliation_batch_size() -> usize {
     128
+}
+
+impl Config {
+    fn execd_cache_bytes(&self) -> u64 {
+        if let Some(bytes) = self.execd_cache_bytes {
+            return bytes;
+        }
+        let runsc_bind = self.runtime_profile.as_ref().is_some_and(|profile| {
+            profile.rootfs.runtime_class == "runsc" && profile.bootstrap.r#type == "bind"
+        });
+        // Filesystem stores derive their scope from the mount when opened.
+        let shared = self.checkpoint_storage.as_ref().is_some_and(|storage| {
+            matches!(
+                storage,
+                adxlet::checkpoint::StorageConfig::DistributedFs { .. }
+            ) || storage.shared_scope().is_some()
+        });
+        if runsc_bind && shared {
+            512 * 1024 * 1024
+        } else {
+            0
+        }
+    }
 }
 
 fn default_max_concurrent_checkpoints() -> usize {
@@ -297,6 +338,8 @@ fn coordinator_channel(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config: Config = read_config()?;
+    let execd_cache_bytes = config.execd_cache_bytes();
+    adx_core::checkpoint::validate_execd_cache_bytes(execd_cache_bytes)?;
     let mut preserve =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
     if let Some(baseline) = &config.network_baseline {
@@ -309,6 +352,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .is_some_and(|sources| sources.is_empty())
     {
         return Err("platform_ingress_sources must not be empty".into());
+    }
+    if let Some(parent_cgroup) = &config.sandbox_parent_cgroup {
+        if !parent_cgroup.is_absolute()
+            || parent_cgroup
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err("sandbox_parent_cgroup must be an absolute path without '..'".into());
+        }
+    }
+    if let Some(bps) = config.emergency_headroom_bps {
+        if bps > adx_core::MAX_EMERGENCY_HEADROOM_BPS {
+            return Err("emergency_headroom_bps must be <= 5000".into());
+        }
+    }
+    if config.sandbox_parent_cgroup.is_none()
+        || !config
+            .dynamic_memory
+            .as_ref()
+            .is_some_and(|d| d.enabled && d.sample_interval_ms <= 1000)
+    {
+        return Err("measured admission requires sandbox_parent_cgroup and dynamic_memory enabled at <= 1000 ms".into());
+    }
+    if let Some(dm) = &config.dynamic_memory {
+        dm.validate()?;
+        if !dm.state_file.as_deref().is_some_and(|path| {
+            path.is_absolute()
+                && path.file_name().is_some()
+                && !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        }) {
+            return Err("measured admission requires an absolute dynamic_memory.state_file on persistent node storage".into());
+        }
     }
     if config.sandboxd_socket.is_none() && config.jiuwenbox.is_none() {
         return Err("configure sandboxd_socket and/or jiuwenbox".into());
@@ -375,6 +452,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(_) => {
                 tokio::select! {
                     _ = tokio::time::sleep(period) => {}
+                    _ = preserve.recv() => return Ok(()),
                     _ = shutdown() => return Ok(()),
                 }
             }
@@ -399,8 +477,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(journal) => journal.clone(),
         None => sink.clone(),
     };
-    let mut coordinator = pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
+    let mut coordinator =
+        pb::coordinator_service_client::CoordinatorServiceClient::new(channel.clone());
+    let memory_batch_client = Arc::new(adxlet::dynamic_memory::GrpcMemoryCoordinatorClient::new(
+        channel,
+        report_timeout,
+    )?);
     let mut env = config.execd_env;
+    env.insert("ADX_NODE_ID".into(), config.node_id.clone());
     if config.checkpoint_dir.is_some() || config.checkpoint_storage.is_some() {
         env.entry("ADX_EXECD_CONTROL_SOCKET_PATH".into())
             .or_insert_with(|| "/tmp/adx".into());
@@ -434,9 +518,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
         })
         .transpose()?;
+    // The Egress data plane is hosted by Relay: in the embedded form this
+    // process starts it next to the relay service, in the standalone form
+    // the `adx-relay` process hosts it. Either way the node process drives
+    // it through the control socket of the `egress_control` contract, never
+    // by an in-process call.
+    let node_egress = match config.egress.as_ref() {
+        Some(section) => Some(match config.proxy_mode {
+            adxlet::proxy::ProxyMode::Embedded => {
+                section.embedded(&config.proxy_socket, Vec::new())?
+            }
+            adxlet::proxy::ProxyMode::Standalone => section.standalone(&config.proxy_socket)?,
+        }),
+        None => None,
+    };
+    let egress_control = match &node_egress {
+        Some(egress) => Some(Arc::new(adxlet::egress_control::EgressControl::new(
+            egress.control_socket().to_path_buf(),
+            timeout,
+        )?)),
+        None => None,
+    };
     let runtime_config = RuntimeConfig {
         runtime_profile: config.runtime_profile,
         checkpoint_runtime_binaries: config.checkpoint_runtime_binaries,
+        execd_cache_bytes,
         command: config.execd_command,
         env,
         cwd: "/".into(),
@@ -445,6 +551,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         network_baseline: config.network_baseline,
         network_peer_aliases: config.network_peer_aliases,
         platform_ingress_sources: config.platform_ingress_sources,
+        node_id: Some(config.node_id.clone()),
+        sandbox_parent_cgroup: config.sandbox_parent_cgroup.clone(),
     };
     let jiuwenbox = match config.jiuwenbox {
         Some(backend) => Some(Jiuwenbox::connect(backend, runtime_config.clone()).await?),
@@ -456,10 +564,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             result = connect_when_ready(socket, runtime_config,
                 Duration::from_secs(config.runtime_ready_timeout_seconds),
                 period) => result?,
+            // The supervisor can request a preserving stop before sandboxd
+            // becomes ready. No local executions have been admitted yet.
+            _ = preserve.recv() => return Ok(()),
             _ = shutdown() => return Ok(()),
         }),
         None => None,
     };
+    let sandboxd_for_memory = sandboxd.clone();
     let runtime = Arc::new(RuntimeRouter::new(sandboxd, jiuwenbox)?);
     // The sandboxd network plugin may create the configured bridge during
     // initialization. Bind only after backend readiness, before admitting work.
@@ -507,6 +619,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_max_concurrent_checkpoints(config.max_concurrent_checkpoints)?
     .with_health_check(config.execd_health_failure_threshold)?;
+    if let Some(control) = &egress_control {
+        manager = manager.with_egress(control.clone())?;
+    }
     let checkpoint_storage = match (config.checkpoint_dir, config.checkpoint_storage) {
         (Some(root), None) => Some(adxlet::checkpoint::StorageConfig::Local { root }),
         (None, storage) => storage,
@@ -527,6 +642,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         manager.configure_pressure(pressure.resources(), pressure.paths().unwrap_or_default());
     }
     let manager = Arc::new(manager);
+    if let Some(bps) = config.emergency_headroom_bps {
+        manager.set_emergency_headroom_bps(bps)?;
+    }
+    let dynamic_memory_controller = match (&config.dynamic_memory, sandboxd_for_memory) {
+        (Some(dm_cfg), Some(sb)) if dm_cfg.enabled => Some(Arc::new(
+            adxlet::dynamic_memory::DynamicMemoryController::open(
+                manager.clone(),
+                Arc::new(sb),
+                memory_batch_client.clone(),
+                dm_cfg.clone(),
+                config.node_id.clone(),
+                session_id.clone(),
+                1,
+            )?
+            .with_parent_cgroup_path(config.sandbox_parent_cgroup.clone()),
+        )),
+        _ => None,
+    };
     if std::env::var("ADX_NODE_UPGRADE_ISOLATED").as_deref() == Ok("true") {
         manager.isolate_upgrade_bootstrap()?;
     }
@@ -538,6 +671,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 adx_observability::warn!("waiting for first valid capacity observation: {error}");
                 tokio::select! {
                     _ = tokio::time::sleep(period) => {}
+                    _ = preserve.recv() => return Ok(()),
                     _ = shutdown() => return Ok(()),
                 }
             }
@@ -547,16 +681,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.update_devices(o.devices.clone(), valid)?;
     let embedded = if config.proxy_mode == adxlet::proxy::ProxyMode::Embedded {
         adx_process::resource::raise_nofile_soft_limit_from_env()?;
+        // The embedded Relay hosts the Egress data plane of this node: it
+        // is bound before Relay serves and shares Relay's lifetime.
+        let egress = match &node_egress {
+            Some(egress) => Some(
+                egress
+                    .data_plane()
+                    .cloned()
+                    .ok_or("the embedded Egress data plane was not assembled")?,
+            ),
+            None => None,
+        };
         Some(
             adxlet::proxy::EmbeddedProxy::start(
                 data_plane_gateway::config::RelayConfig::from_env()?,
                 &config.proxy_socket,
+                egress,
             )
             .await?,
         )
     } else {
         None
     };
+    // Do not gate ordinary node admission on an optional Egress listener.
     let mut labels = config.labels;
     labels.retain(|key, _| !key.starts_with("ADX_RECOVERY_") && key != "ADX_CHECKPOINT_SCOPE");
     labels.extend(runtime.recovery_labels());
@@ -564,13 +711,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         labels.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
     }
     labels.remove(NODE_HOST_UUID_LABEL);
-    match read_host_uuid(Path::new(DMI_HOST_UUID_PATH)) {
+    labels.remove(NODE_INLINE_ACCESS_LABEL);
+    let host_uuid_file = config
+        .host_uuid_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DMI_HOST_UUID_PATH));
+    match read_host_uuid(host_uuid_file) {
         Ok(host_uuid) => {
             labels.insert(NODE_HOST_UUID_LABEL.into(), host_uuid.to_string());
         }
         Err(error) => adx_observability::warn!(
             node_id = %config.node_id,
-            path = DMI_HOST_UUID_PATH,
+            path = %host_uuid_file.display(),
             %error,
             "worker host UUID unavailable; registration will preserve any existing scheduling pause"
         ),
@@ -674,6 +826,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::future::pending::<adx_core::Result<()>>().await
         }
     };
+    let egress_replay = async {
+        let Some(control) = &egress_control else {
+            return std::future::pending::<adx_core::Result<()>>().await;
+        };
+        let mut previous = None;
+        loop {
+            // sandboxd periodically probes Relay, so readiness may arrive after
+            // the first node report. Only advertise Access after both agree.
+            let classes = runtime.selective_egress_classes().await;
+            let ready = match control.listener().await {
+                Ok(state) if !classes.is_empty() => {
+                    if previous == Some(state.instance) {
+                        true
+                    } else if let Err(error) = manager.replay_egress_adoption().await {
+                        adx_observability::warn!(%error, "egress binding replay failed");
+                        false
+                    } else {
+                        previous = Some(state.instance);
+                        true
+                    }
+                }
+                _ => false,
+            };
+            observed.send_modify(|snapshot| {
+                snapshot.selective_egress = if ready { classes } else { vec![] }
+            });
+            tokio::time::sleep(period).await;
+        }
+    };
     let pressure_samples = async {
         if let (Some(config), Some(gate)) = (&config.pressure, &mut pressure_gate) {
             if let Some(paths) = config.paths() {
@@ -724,6 +905,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capacity_samples,
             capability_samples,
             sandboxd_health_samples,
+            egress_replay,
             pressure_samples
         )?;
         Ok::<(), Box<dyn std::error::Error>>(())
@@ -749,6 +931,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let channel =
                             coordinator_channel(&client_tls, &found.address, report_timeout)?;
                         sink.reconnect(channel.clone())?;
+                        memory_batch_client.reconnect(channel.clone())?;
                         coordinator =
                             pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
                         reporting.reconnect(coordinator.clone()).await?;
@@ -828,6 +1011,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok::<(), tonic::transport::Error>(())
     };
+    let dynamic_memory_loop = async {
+        if let Some(controller) = &dynamic_memory_controller {
+            // Before catalog adoption an empty local inventory says nothing about
+            // live runtimes. Do not prune persisted bindings or acknowledge takeover.
+            while manager.retained_runtime_ids().is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            controller.clone().run().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     let services = async {
         tokio::select! {
             result = control_server => result?,
@@ -839,6 +1034,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             result = metrics => result?,
             _ = claim_retries => {}
             _ = monitoring => {}
+            _ = dynamic_memory_loop => {}
             _ = log_gc => {}
             result = admin => result.map_err(|error| -> Box<dyn std::error::Error> { error })?,
         }
@@ -1053,6 +1249,46 @@ mod tests {
     }
 
     #[test]
+    fn execd_history_defaults_to_shared_runsc_storage() {
+        let mut node: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node.json"
+        )))
+        .unwrap();
+        let budget = |value| {
+            serde_json::from_value::<Config>(value)
+                .unwrap()
+                .execd_cache_bytes()
+        };
+        assert_eq!(budget(node.clone()), 0);
+        node["checkpoint_dir"] = serde_json::Value::Null;
+        assert_eq!(budget(node.clone()), 0);
+        node["checkpoint_storage"] = serde_json::json!({"kind":"local","root":"/tmp/local"});
+        assert_eq!(budget(node.clone()), 0);
+        node["checkpoint_storage"] = serde_json::json!({
+            "kind":"distributed_fs", "alias":"shared", "mount_root":"/mnt", "prefix":"snapshots"
+        });
+        assert_eq!(budget(node.clone()), 512 * 1024 * 1024);
+        node["checkpoint_storage"] = serde_json::json!({
+            "kind":"s3", "alias":"shared", "bucket":"test", "region":"us-east-1",
+            "root":"/tmp/cache", "prefix":"snapshots"
+        });
+        assert_eq!(budget(node.clone()), 0);
+        node["checkpoint_storage"]["endpoint"] = "https://storage.example".into();
+        assert_eq!(budget(node.clone()), 512 * 1024 * 1024);
+        let mut other = node.clone();
+        other["runtime_profile"]["rootfs"]["runtime_class"] = "runc".into();
+        assert_eq!(budget(other), 0);
+        let mut erofs = node.clone();
+        erofs["runtime_profile"]["bootstrap"]["type"] = "erofs".into();
+        assert_eq!(budget(erofs), 0);
+        node["execd_cache_bytes"] = 0.into();
+        assert_eq!(budget(node.clone()), 0);
+        node["execd_cache_bytes"] = 134_217_728.into();
+        assert_eq!(budget(node), 134_217_728);
+    }
+
+    #[test]
     fn jiuwenbox_example_configures_a_node_without_sandboxd() {
         let config: Config = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1060,7 +1296,11 @@ mod tests {
         )))
         .unwrap();
         assert!(config.sandboxd_socket.is_none());
-        config.jiuwenbox.as_ref().unwrap().validate().unwrap();
+        let backend = config.jiuwenbox.as_ref().unwrap();
+        backend.validate().unwrap();
+        let profile = config.runtime_profile.unwrap();
+        profile.validate().unwrap();
+        assert_eq!(profile.bootstrap.r#type, "bind");
         assert!(matches!(
             config.resource_source,
             Some(ResourceSource::Auto { .. })
@@ -1069,7 +1309,84 @@ mod tests {
     }
 
     #[test]
+    fn egress_example_names_the_control_contract_of_a_standalone_relay() {
+        let config: Config = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node.json"
+        )))
+        .unwrap();
+        assert!(config.proxy_mode == adxlet::proxy::ProxyMode::Standalone);
+        let section = config
+            .egress
+            .expect("node.json documents the egress section");
+        let egress = section.standalone(&config.proxy_socket).unwrap();
+        // The default control socket sits next to the relay route socket.
+        assert_eq!(
+            egress.control_socket(),
+            Path::new("/opt/adx/run/egress-control.sock")
+        );
+        assert!(egress.data_plane().is_none());
+    }
+
+    #[test]
+    fn a_node_without_an_egress_section_assembles_no_data_plane() {
+        let config: Config = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node-jiuwenbox.json"
+        )))
+        .unwrap();
+        assert!(config.egress.is_none());
+    }
+
+    #[test]
     fn execd_readiness_poll_keeps_startup_jitter_below_twenty_milliseconds() {
         assert!(execd_ready_poll_interval() <= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn optional_stage2_multinode_and_dynamic_memory_config_fields_are_backward_compatible() {
+        let mut base: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node-jiuwenbox.json"
+        )))
+        .unwrap();
+        let obj = base.as_object_mut().unwrap();
+        obj.insert(
+            "host_uuid_path".into(),
+            serde_json::json!("/tmp/node1-uuid"),
+        );
+        obj.insert(
+            "sandbox_parent_cgroup".into(),
+            serde_json::json!("/sys/fs/cgroup/adx-node1.slice"),
+        );
+        obj.insert("emergency_headroom_bps".into(), serde_json::json!(1500));
+        obj.insert(
+            "dynamic_memory".into(),
+            serde_json::json!({
+                "enabled": true,
+                "sample_interval_ms": 250,
+                "shrink_per_mille": 600,
+                "target_per_mille": 780,
+                "grow_per_mille": 860,
+                "high_per_mille": 920
+            }),
+        );
+        let parsed: Config = serde_json::from_value(base).unwrap();
+        assert_eq!(
+            parsed.host_uuid_path.as_deref(),
+            Some(Path::new("/tmp/node1-uuid"))
+        );
+        assert_eq!(
+            parsed.sandbox_parent_cgroup.as_deref(),
+            Some(Path::new("/sys/fs/cgroup/adx-node1.slice"))
+        );
+        assert_eq!(parsed.emergency_headroom_bps, Some(1500));
+        assert!(parsed.dynamic_memory.as_ref().unwrap().enabled);
+        parsed.dynamic_memory.as_ref().unwrap().validate().unwrap();
+        assert_eq!(
+            parsed.max_concurrent_checkpoints,
+            adxlet::DEFAULT_MAX_CONCURRENT_CHECKPOINTS
+        );
+        assert_eq!(adxlet::DEFAULT_MAX_CONCURRENT_CHECKPOINTS, 4);
     }
 }

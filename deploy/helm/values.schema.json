@@ -197,9 +197,16 @@
           },
           "additionalProperties": false
         },
+        "execd_cache_bytes": {
+          "type": "integer",
+          "anyOf": [{"const": 0}, {"minimum": 134217728}]
+        },
         "max_concurrent_checkpoints": {
           "type": "integer",
           "minimum": 1
+        },
+        "egress": {
+          "type": "object"
         }
       }
     },

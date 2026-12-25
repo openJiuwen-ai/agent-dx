@@ -43,24 +43,22 @@ The prepared artifact root must contain:
 - `tools/bin/virtiofsd`: version 1.13.3; `tools/bin/mkfs.erofs`: version 1.9+.
 - `artifacts/vmlinux`: a guest kernel with EROFS, overlayfs, virtiofs/FUSE,
   virtio-pmem, networking, and virtio-vsock built in; x86 kernels also need PVH.
-- `artifacts/execd.erofs`: the static Execd plus BusyBox artifact built with
-  `build/runtime/rootfs.py`, and its source binary at
-  `target/x86_64-unknown-linux-musl/release/adx-execd`.
+- `package-sdk/` contains the Linux release, its manifest and the Execd binary.
 - `target/debug/examples/jiuwenbox_acceptance`: built with
   `cargo build --locked -p adxlet --example jiuwenbox_acceptance`.
 
-Install bubblewrap, cgroup v2, loop/EROFS support, iproute2, iptables,
+Install bubblewrap, cgroup v2, iproute2, iptables,
 bridge netfilter, and bridge/host-local CNI plugins. Existing host routes must
 not overlap the fixture's `10.83.0.0/24`. Template creation pulls Ubuntu 24.04;
 the resulting immutable template ID is retained in `artifacts/template-ready-<kernel-digest-prefix>`.
-Execd is supplied only by the separate EROFS mount.
+The fixture installs Execd from the package and mounts the digest directory read-only.
 
 ```sh
 sudo /absolute/artifact-root/venv/bin/python -u build/e2e/jiuwenbox/accept.py \
   --root /absolute/artifact-root --run run001
 ```
 
-Each backend covers create/readiness, independent EROFS host mount, guest binary
+Each backend covers create/readiness, read-only Execd bind, guest binary
 checksum and read-only access, delete, driver process SIGKILL/reopen, Jiuwenbox
 SIGKILL/restart, and a real create whose successful HTTP response is delayed
 beyond the caller deadline. The latter verifies that delete waits for the
@@ -69,7 +67,7 @@ conchd SIGKILL/restart. Fault injection is in a test UDS proxy, with external
 backend source unchanged.
 
 Per-case `audit.json` checks native absence, backend processes, Execd identity,
-supervisor cgroups/netns/veth, and the retained read-only Execd EROFS mount.
+supervisor cgroups/netns/veth, and the deployed Execd tree.
 The fixture also rejects leftover ADX host-filter chains from older runs. After stopping services, `host-audit.json` additionally
 checks Conch's pooled namespaces and bridge ports. Logs, failed attempts,
 configuration, and `results.json` remain under `runs/<run>/`. Later attempts
@@ -86,7 +84,7 @@ multiple nodes, or checkpoint/restore. See the
 Coordinator, adxlet with embedded Relay, API Server, and standalone Ingress
 through `adxctl validate`, `render`, and `run`. Supply a coherent `package-sdk/`
 assembled and verified by `build/release/package.py`,
-including the pinned Redis 7.2.5 binaries, SDK wheel and independent Execd EROFS.
+including the pinned Redis 7.2.5 binaries, SDK wheel and standalone Execd.
 Install that wheel in `sdk-venv/` before running the fixture.
 
 ```sh
@@ -156,7 +154,7 @@ Linux VM with working nested KVM, hosting the actual Conch guest VM inside it.
 The check phase requires a changed kernel boot ID, original Environment IDs and
 assignment, new runtime IDs with one additional cold restart attempt, installed
 SDK `Environment.from_id()` command/file access, preserved workspace hashes,
-EROFS checks and physical deletion. On failure it retains service state and
+Execd bind checks and physical deletion. On failure it retains service state and
 `host-result.json` for diagnosis. The cleanup phase deletes test Environments
 through public SDK calls, stops/disables/removes the recorded units, and audits
 resources. No checkpoint/restore is used; this is not power-loss or disk-loss
@@ -165,11 +163,7 @@ acceptance.
 The acceptance bridge now accepts an explicit `reconcile` action with a complete
 `catalog` array. The fixture supplies this test-owned authority for driver recovery;
 the production ADXlet obtains it from the Coordinator. Resource audits query native
-inventory and expected test identities, not a local ownership database. Shared Execd
-EROFS mounts and their loop devices remain installed after environment deletion and
-are reported separately from orphan resources. Kernel/VM/public SDK acceptance must
-be rerun for these semantics; earlier reports describe the previous implementation.
-
+inventory and expected test identities, not a local ownership database. The Execd directory belongs to the node and survives environment deletion.
 
 ## Supervisor SDK smoke
 
@@ -179,8 +173,8 @@ wheel by SHA256 and size. `smoke.py` verifies the ADX package, creates a private
 fixture, installs its public SDK wheel and runs eight supervisor cases.
 
 Use a dedicated privileged Linux x86_64 host or container with bubblewrap,
-iproute2, iptables, busybox, util-linux, OpenSSL, cgroup v1/v2 and loop/EROFS
-support. A container must expose the cgroup hierarchy and loop devices.
+iproute2, iptables, busybox, util-linux, OpenSSL, cgroup v1/v2 support.
+A container must expose the cgroup hierarchy.
 Prepare `/etc/pki`, which the pinned default policy references, before running.
 The fixture checks existing host state before creating its ownership marker.
 
@@ -203,9 +197,9 @@ local testing of an uncommitted package; the result records that dirty identity.
 The SDK runs in Python isolated mode and its files are checked against the wheel.
 
 The eight required cases cover supervisor creation, exec, binary/UTF-8 files,
-independent read-only EROFS, five process recovery scenarios, public deletion and
+read-only Execd directory, five process recovery scenarios, public deletion and
 native audit. A pass requires unchanged Jiuwenbox files and successful fixture
-teardown. EROFS remains mounted after Environment deletion until that teardown.
+teardown.
 JUnit, summary and sanitized logs are written to `--output`; credentials,
 rendered configs and venvs remain in the adjacent private directory on failure.
 

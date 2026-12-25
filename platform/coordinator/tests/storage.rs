@@ -9,6 +9,8 @@ mod claims;
 mod common;
 #[path = "storage/counter_compaction.rs"]
 mod counter_compaction;
+#[path = "storage/discovery.rs"]
+mod discovery;
 #[path = "storage/dormancy.rs"]
 mod dormancy;
 #[path = "storage/lease.rs"]
@@ -47,6 +49,7 @@ use std::time::Duration;
 
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        access: None,
         envd: None,
         run_policy: None,
         compatibility: None,

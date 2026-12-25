@@ -1,9 +1,11 @@
 #[cfg(feature = "hixl")]
+mod async_reads;
+#[cfg(feature = "hixl")]
 use super::{Command, HixlRuntime};
 use super::{
     HIXL_UNSUPPORTED, HixlErrorKind, HixlPhase, NativeBackend, NativeCallError,
-    NativeTransferWindow, RuntimeCore, RuntimeOptions, RuntimeState, map_native_error,
-    validate_options,
+    NativeTransferWindow, RuntimeCore, RuntimeOptions, RuntimeState, WINDOW_BYTES,
+    map_native_error, validate_options,
 };
 #[cfg(feature = "hixl")]
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -14,6 +16,8 @@ static RECEIVED: [u8; 4] = *b"read";
 
 #[derive(Default)]
 struct FakeBackend {
+    #[cfg(feature = "hixl")]
+    async_control: Option<async_reads::Control>,
     missing_domain: bool,
     connect_delay: Option<Duration>,
     connect_error: Option<NativeCallError>,
@@ -23,6 +27,8 @@ struct FakeBackend {
     sync_sdk_transfer: Option<Duration>,
     zero_receive_address: bool,
     released_receives: usize,
+    #[cfg(feature = "hixl")]
+    release_log: Option<mpsc::Sender<Vec<u64>>>,
     release_receive_error: Option<NativeCallError>,
     release_export_error: Option<NativeCallError>,
     sync_batches: Vec<Vec<NativeTransferWindow>>,
@@ -85,6 +91,10 @@ impl NativeBackend for FakeBackend {
             return Err(error);
         }
         assert!(slot_ids.len() <= super::MAX_BATCH_WINDOWS);
+        #[cfg(feature = "hixl")]
+        if let Some(log) = &self.release_log {
+            log.send(slot_ids.to_vec()).unwrap();
+        }
         self.released_receives += slot_ids.len();
         Ok(())
     }
@@ -105,6 +115,40 @@ impl NativeBackend for FakeBackend {
         Ok(super::NativeReadTiming {
             sdk_transfer: self.sync_sdk_transfer,
         })
+    }
+
+    #[cfg(feature = "hixl")]
+    fn submit_read(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        _: &str,
+        _: u32,
+    ) -> Result<u64, NativeCallError> {
+        Ok(self
+            .async_control
+            .as_mut()
+            .expect("unexpected async submit")
+            .submit(windows))
+    }
+
+    #[cfg(feature = "hixl")]
+    fn poll_read(
+        &mut self,
+        id: u64,
+        addresses: &mut [u64],
+    ) -> Result<Option<super::NativeReadTiming>, NativeCallError> {
+        if !self
+            .async_control
+            .as_ref()
+            .expect("unexpected async poll")
+            .ready(id)?
+        {
+            return Ok(None);
+        }
+        self.fill_addresses(addresses);
+        Ok(Some(super::NativeReadTiming {
+            sdk_transfer: Some(Duration::from_micros(42)),
+        }))
     }
 
     fn write_batch(
@@ -131,7 +175,6 @@ fn options() -> RuntimeOptions {
     RuntimeOptions {
         device_id: 0,
         engine_id: "127.0.0.1:7920".into(),
-        window_bytes: 4,
         receive_slots: 1,
         export_slots: 1,
         ..RuntimeOptions::default()
@@ -251,6 +294,7 @@ fn runtime_with_fake_backend(backend: FakeBackend, options: RuntimeOptions) -> H
         super::owner_loop(core, receiver, owner_status);
     });
     HixlRuntime {
+        capabilities: Default::default(),
         info,
         sender,
         status,
@@ -405,7 +449,7 @@ fn runtime_options_reserve_two_gib_of_host_slots() {
     let reserved = RuntimeOptions::default();
     assert!(validate_options(&reserved).is_ok());
     assert_eq!(
-        reserved.window_bytes * (reserved.receive_slots + reserved.export_slots),
+        WINDOW_BYTES * (reserved.receive_slots + reserved.export_slots),
         2 * 1024 * 1024 * 1024
     );
 }
@@ -415,7 +459,6 @@ fn runtime_accepts_host_pools_larger_than_one_gib_and_128_slots_per_side() {
     let core = RuntimeCore::new(
         FakeBackend::default(),
         RuntimeOptions {
-            window_bytes: 4 * MIB,
             receive_slots: 129,
             export_slots: 130,
             ..RuntimeOptions::default()
@@ -485,7 +528,7 @@ fn pooled_links_budget_both_device_pools_and_publish_canonical_identity() {
         )
         .unwrap();
         assert_eq!(core.status().relay_hbm_budget_bytes, 64 * MIB);
-        assert_eq!(core.status().allocated_bytes, 8);
+        assert_eq!(core.status().allocated_bytes, 2 * WINDOW_BYTES);
         assert_eq!(core.info().transport, transport);
         assert_eq!(core.info().buffer_pool_count, 4);
         assert_eq!(core.info().buffer_pool_size_mib, 8);
@@ -599,6 +642,7 @@ fn bounded_owner_queue_refuses_pressure_without_native_dispatch() {
     let core = RuntimeCore::new(FakeBackend::default(), options()).unwrap();
     let (sender, _receiver) = mpsc::sync_channel(1);
     let runtime = HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -625,7 +669,7 @@ fn completed_read_release_survives_full_owner_queue() {
         .read_batch(
             "peer",
             &[(0xfeed, 4)],
-            Vec::with_capacity(4),
+            super::ReadTarget::Copy(Vec::with_capacity(4)),
             deadline,
             Duration::ZERO,
         )
@@ -633,6 +677,7 @@ fn completed_read_release_survives_full_owner_queue() {
     assert_eq!(core.status().receive_slots_in_use, 1);
     let (sender, receiver) = mpsc::sync_channel(1);
     let runtime = HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -692,7 +737,7 @@ fn completed_read_release_marks_disconnected_owner_quarantined() {
         .read_batch(
             "peer",
             &[(0xfeed, 4)],
-            Vec::with_capacity(4),
+            super::ReadTarget::Copy(Vec::with_capacity(4)),
             deadline,
             Duration::ZERO,
         )
@@ -700,6 +745,7 @@ fn completed_read_release_marks_disconnected_owner_quarantined() {
     let (sender, receiver) = mpsc::sync_channel(1);
     drop(receiver);
     let runtime = HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -734,6 +780,7 @@ fn completed_export_release_survives_full_owner_queue() {
     let first = core.reserve_export_slot(4, deadline).unwrap();
     let (sender, receiver) = mpsc::sync_channel(1);
     let runtime = Arc::new(HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -816,6 +863,7 @@ fn completed_export_release_marks_disconnected_owner_quarantined() {
     let (sender, receiver) = mpsc::sync_channel(1);
     drop(receiver);
     let runtime = HixlRuntime {
+        capabilities: Default::default(),
         info: core.info(),
         sender,
         status: Arc::new(RwLock::new(core.status())),
@@ -852,7 +900,7 @@ fn native_export_release_failure_quarantines_slot() {
     let status = core.status();
     assert_eq!(status.state, RuntimeState::Quarantined);
     assert_eq!(status.export_slots_in_use, 1);
-    assert_eq!(status.quarantined_bytes, 4);
+    assert_eq!(status.quarantined_bytes, WINDOW_BYTES);
     assert!(core.reserve_export_slot(4, deadline).is_err());
 }
 
@@ -888,7 +936,8 @@ fn export_reservation_pins_the_slot_and_rejects_stale_release_after_reuse() {
 
     core.release_export(first.slot_id, first.generation)
         .unwrap();
-    let second = core.reserve_export_slot(4, deadline).unwrap();
+    let second = core.reserve_export_slot(WINDOW_BYTES, deadline).unwrap();
+    assert_eq!(second.length, WINDOW_BYTES);
     assert_ne!(first.generation, second.generation);
     assert_eq!(
         core.release_export(first.slot_id, first.generation)
@@ -902,7 +951,7 @@ fn export_reservation_pins_the_slot_and_rejects_stale_release_after_reuse() {
 fn reserving_an_export_rejects_lengths_outside_the_slot() {
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut core = RuntimeCore::new(FakeBackend::default(), options()).unwrap();
-    for length in [0, 5] {
+    for length in [0, WINDOW_BYTES + 1] {
         assert_eq!(
             core.reserve_export_slot(length, deadline).unwrap_err().kind,
             HixlErrorKind::InvalidArgument
@@ -928,13 +977,23 @@ fn a_rejected_reservation_frees_its_slot() {
     assert_eq!(core.status().state, RuntimeState::Running);
 }
 
+// options() reserves one receive and one export slot, in separate pools.
+fn single_slot_pool_bytes(transport: super::ReadTransport) -> usize {
+    if transport.is_fabric_mem() {
+        2 * 1024 * MIB
+    } else {
+        2 * WINDOW_BYTES
+    }
+}
+
 #[test]
 fn runtime_status_matches_host_admission_after_shutdown() {
-    for (transport, host_bytes) in [
-        (super::ReadTransport::Roce, 8),
-        (super::ReadTransport::UbCtp, 8),
-        (super::ReadTransport::HccsFabric, 4 * MIB),
+    for transport in [
+        super::ReadTransport::Roce,
+        super::ReadTransport::UbCtp,
+        super::ReadTransport::HccsFabric,
     ] {
+        let host_bytes = single_slot_pool_bytes(transport);
         let opts = RuntimeOptions {
             transport,
             ..options()
@@ -948,6 +1007,7 @@ fn runtime_status_matches_host_admission_after_shutdown() {
         assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
 
         let mut core = RuntimeCore::new(FakeBackend::default(), opts).unwrap();
+        assert_eq!(core.info().window_bytes, WINDOW_BYTES);
         assert_eq!(core.status().allocated_bytes, host_bytes);
         assert_eq!(core.status().quarantined_bytes, 0);
         core.shutdown().unwrap();
@@ -957,12 +1017,13 @@ fn runtime_status_matches_host_admission_after_shutdown() {
 }
 
 #[test]
-fn single_slot_quarantine_does_not_bill_generation_padding() {
-    for (transport, host_bytes) in [
-        (super::ReadTransport::Roce, 8),
-        (super::ReadTransport::UbCtp, 8),
-        (super::ReadTransport::HccsFabric, 4 * MIB),
+fn single_slot_quarantine_charges_only_one_window_until_generation_quarantine() {
+    for transport in [
+        super::ReadTransport::Roce,
+        super::ReadTransport::UbCtp,
+        super::ReadTransport::HccsFabric,
     ] {
+        let host_bytes = single_slot_pool_bytes(transport);
         let opts = RuntimeOptions {
             transport,
             ..options()
@@ -978,13 +1039,13 @@ fn single_slot_quarantine_does_not_bill_generation_padding() {
             HixlErrorKind::EnginePoisoned
         );
         assert_eq!(core.status().allocated_bytes, host_bytes);
-        assert_eq!(core.status().quarantined_bytes, 4);
+        assert_eq!(core.status().quarantined_bytes, WINDOW_BYTES);
         assert_eq!(
             core.shutdown().unwrap_err().kind,
             HixlErrorKind::ShutdownIncomplete
         );
         assert_eq!(core.status().allocated_bytes, host_bytes);
-        assert_eq!(core.status().quarantined_bytes, 4);
+        assert_eq!(core.status().quarantined_bytes, WINDOW_BYTES);
 
         core.quarantine().unwrap();
         core.quarantine().unwrap();
@@ -1006,7 +1067,7 @@ fn a_reservation_without_an_address_quarantines_the_generation() {
         core.reserve_export_slot(1, deadline).unwrap_err().kind,
         HixlErrorKind::EnginePoisoned
     );
-    assert_eq!(core.status().quarantined_bytes, 4);
+    assert_eq!(core.status().quarantined_bytes, WINDOW_BYTES);
 }
 
 #[test]
@@ -1038,15 +1099,15 @@ fn explicit_quarantine_retains_unresolved_export_generation() {
             std::time::Instant::now() + std::time::Duration::from_secs(1),
         )
         .unwrap();
-    assert_eq!(core.status().allocated_bytes, 8);
+    assert_eq!(core.status().allocated_bytes, 2 * WINDOW_BYTES);
     assert_eq!(core.status().quarantined_bytes, 0);
 
     core.quarantine().unwrap();
 
     let status = core.status();
     assert_eq!(status.state, RuntimeState::Quarantined);
-    assert_eq!(status.allocated_bytes, 8);
-    assert_eq!(status.quarantined_bytes, 8);
+    assert_eq!(status.allocated_bytes, 2 * WINDOW_BYTES);
+    assert_eq!(status.quarantined_bytes, 2 * WINDOW_BYTES);
     assert_eq!(status.export_slots_in_use, 1);
     assert_eq!(status.receive_slots_in_use, 0);
     let release = core
@@ -1077,7 +1138,6 @@ const MIB: usize = 1024 * 1024;
 
 fn batch_options(receive_slots: usize) -> RuntimeOptions {
     RuntimeOptions {
-        window_bytes: 4 * MIB,
         receive_slots,
         export_slots: 1,
         ..options()
@@ -1101,8 +1161,8 @@ fn read_two_slots(
 ) -> Result<super::PinnedRead, super::HixlError> {
     core.read_batch(
         "peer",
-        &batch_windows(2, 4 * MIB),
-        Vec::with_capacity(8 * MIB),
+        &batch_windows(2, WINDOW_BYTES),
+        super::ReadTarget::Copy(Vec::with_capacity(2 * WINDOW_BYTES)),
         Instant::now() + Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -1114,13 +1174,13 @@ fn batch_read_transfers_100_and_128_mib_in_one_sync_call_each() {
         let mut core = connected_batch_core(
             RuntimeCore::new(FakeBackend::default(), batch_options(count)).unwrap(),
         );
-        let windows = batch_windows(count, 4 * MIB);
-        let length = count * 4 * MIB;
+        let windows = batch_windows(count, WINDOW_BYTES);
+        let length = count * WINDOW_BYTES;
         let outcome = core
             .read_batch(
                 "peer",
                 &windows,
-                Vec::with_capacity(length),
+                super::ReadTarget::Copy(Vec::with_capacity(length)),
                 Instant::now() + Duration::from_secs(1),
                 Duration::ZERO,
             )
@@ -1134,7 +1194,7 @@ fn batch_read_transfers_100_and_128_mib_in_one_sync_call_each() {
         for (index, window) in submitted.iter().enumerate() {
             assert_eq!(window.slot_id, index as u64);
             assert_eq!(window.remote_addr, windows[index].0);
-            assert_eq!(window.len, 4 * MIB);
+            assert_eq!(window.len, WINDOW_BYTES);
         }
         assert_eq!(core.status().receive_slots_in_use, count);
         core.release_receives(&outcome.slot_ids()).unwrap();
@@ -1152,8 +1212,8 @@ fn batch_read_rejects_invalid_window_sets_before_native_entry() {
     let cases: Vec<(Vec<(u64, usize)>, usize)> = vec![
         (Vec::new(), 0),
         (vec![(u64::MAX, 4)], 4),
-        (vec![(0x1000, 4 * MIB); 5], 20 * MIB),
-        (vec![(0x1000, 4 * MIB + 1)], 4 * MIB + 1),
+        (vec![(0x1000, 4); 5], 20),
+        (vec![(0x1000, WINDOW_BYTES + 1)], WINDOW_BYTES + 1),
         (vec![(0x1000, 4)], 3),
         (vec![(0, 4)], 4),
         (vec![(0x1000, 0)], 0),
@@ -1163,7 +1223,7 @@ fn batch_read_rejects_invalid_window_sets_before_native_entry() {
             .read_batch(
                 "peer",
                 &windows,
-                Vec::with_capacity(output_len),
+                super::ReadTarget::Copy(Vec::with_capacity(output_len)),
                 deadline,
                 Duration::ZERO,
             )
@@ -1193,13 +1253,15 @@ fn both_planes_use_one_sync_read_call_and_report_timing() {
         let outcome = core
             .read_batch(
                 "peer",
-                &batch_windows(2, 4 * MIB),
-                Vec::with_capacity(8 * MIB),
+                &batch_windows(2, WINDOW_BYTES),
+                super::ReadTarget::Copy(Vec::with_capacity(2 * WINDOW_BYTES)),
                 Instant::now() + Duration::from_secs(1),
                 Duration::from_millis(3),
             )
             .unwrap();
 
+        assert!(outcome.output.is_empty());
+        assert!(outcome.output.capacity() >= 2 * WINDOW_BYTES);
         assert_eq!(core.backend.sync_batches.len(), 1, "{transport:?}");
         assert_eq!(core.backend.sync_batches[0].len(), 2);
         assert!((1..=1000).contains(&core.backend.sync_timeout_ms));
@@ -1231,8 +1293,8 @@ fn expired_read_deadline_leaves_slots_available_without_native_dispatch() {
         let error = core
             .read_batch(
                 "peer",
-                &batch_windows(2, 4 * MIB),
-                Vec::with_capacity(8 * MIB),
+                &batch_windows(2, WINDOW_BYTES),
+                super::ReadTarget::Copy(Vec::with_capacity(2 * WINDOW_BYTES)),
                 deadline,
                 Duration::ZERO,
             )
@@ -1276,7 +1338,7 @@ fn uncertain_sync_read_quarantines_every_slot_on_both_planes() {
             assert!(error.read_may_be_in_flight);
             assert_eq!(core.status().state, RuntimeState::Quarantined);
             assert_eq!(core.status().receive_slots_in_use, 2);
-            assert_eq!(core.status().quarantined_bytes, 8 * MIB);
+            assert_eq!(core.status().quarantined_bytes, 2 * WINDOW_BYTES);
             let reuse = read_two_slots(&mut core).unwrap_err();
             assert_eq!(reuse.kind, HixlErrorKind::EnginePoisoned);
             assert!(!reuse.read_may_be_in_flight);
@@ -1337,7 +1399,7 @@ fn failed_native_cleanup_stays_retryable_until_shutdown_succeeds() {
     let error = runtime.shutdown().unwrap_err();
     assert_eq!(error.kind, HixlErrorKind::ShutdownIncomplete);
     assert_eq!(runtime.status().state, RuntimeState::ShutdownFailed);
-    assert_eq!(runtime.status().allocated_bytes, 8);
+    assert_eq!(runtime.status().allocated_bytes, 2 * WINDOW_BYTES);
     assert_eq!(runtime.status().quarantined_bytes, 0);
 
     // Cleanup stays retryable, but no data-plane operation may re-enter.
@@ -1353,14 +1415,15 @@ fn failed_native_cleanup_stays_retryable_until_shutdown_succeeds() {
 
 #[test]
 fn retained_native_generation_never_reenters_cleanup() {
-    for (transport, during_connect, host_bytes) in [
-        (super::ReadTransport::Roce, true, 8),
-        (super::ReadTransport::Roce, false, 8),
-        (super::ReadTransport::UbCtp, true, 8),
-        (super::ReadTransport::UbCtp, false, 8),
-        (super::ReadTransport::HccsFabric, true, 4 * MIB),
-        (super::ReadTransport::HccsFabric, false, 4 * MIB),
+    for (transport, during_connect) in [
+        (super::ReadTransport::Roce, true),
+        (super::ReadTransport::Roce, false),
+        (super::ReadTransport::UbCtp, true),
+        (super::ReadTransport::UbCtp, false),
+        (super::ReadTransport::HccsFabric, true),
+        (super::ReadTransport::HccsFabric, false),
     ] {
+        let host_bytes = single_slot_pool_bytes(transport);
         let retained = NativeCallError::new(Some(super::HIXL_QUARANTINED), "ownership unknown");
         let backend = FakeBackend {
             connect_error: during_connect.then(|| retained.clone()),
@@ -1455,6 +1518,339 @@ fn sync_batch_publishes_only_the_filled_buffer() {
 }
 
 #[test]
+fn pinned_slot_is_a_shareable_byte_owner() {
+    fn check<T: Send + Sync + AsRef<[u8]> + 'static>() {}
+    check::<super::HixlPinnedSlot>();
+}
+
+#[test]
+fn pinned_reads_require_sharing_and_a_bounded_batch() {
+    for (relay, count) in [(false, 0), (false, super::MAX_BATCH_WINDOWS + 1), (true, 1)] {
+        let mut opts = options();
+        opts.receive_slots = super::MAX_BATCH_WINDOWS + 1;
+        opts.buffer_pool = relay;
+        opts.reader_shared_slots = !relay;
+        let mut core =
+            connected_batch_core(RuntimeCore::new(FakeBackend::default(), opts).unwrap());
+        let result = core.read_batch(
+            "peer",
+            &batch_windows(count, 4),
+            super::ReadTarget::Pinned,
+            Instant::now() + Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        assert!(result.is_err());
+        assert!(core.backend.sync_batches.is_empty());
+        assert_eq!(core.status().receive_slots_in_use, 0);
+    }
+}
+
+#[test]
+fn buffer_pool_shared_receives_stay_reserved_until_released() {
+    for transport in [super::ReadTransport::Roce, super::ReadTransport::Hccs] {
+        let opts = RuntimeOptions {
+            transport,
+            reader_shared_slots: true,
+            buffer_pool: true,
+            ..batch_options(2)
+        };
+        let mut core =
+            connected_batch_core(RuntimeCore::new(FakeBackend::default(), opts).unwrap());
+        let pinned = core
+            .read_batch(
+                "peer",
+                &batch_windows(2, 4),
+                super::ReadTarget::Pinned,
+                Instant::now() + Duration::from_secs(1),
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert_eq!(core.backend.sync_batches.len(), 1);
+        assert_eq!(pinned.timing.output_copy, None);
+        assert_eq!(core.status().receive_slots_in_use, 2);
+        assert_eq!(core.status().relay_hbm_budget_bytes, 64 * 1024 * 1024);
+        core.release_receives(&pinned.slot_ids()).unwrap();
+        assert_eq!(core.status().receive_slots_in_use, 0);
+        core.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn incomplete_or_invalid_completions_never_publish_a_slice() {
+    for addresses in [&[][..], &[0][..], &[u64::MAX][..], &[1, 2][..]] {
+        let mut core =
+            connected_batch_core(RuntimeCore::new(FakeBackend::default(), options()).unwrap());
+        let (slots, windows) = core
+            .reserve_transfer_slots(&[(0xfeed, 4)], HixlPhase::SubmitRead)
+            .unwrap();
+        let error = core
+            .pin_completed(
+                &slots,
+                &windows,
+                addresses,
+                Vec::new(),
+                Duration::ZERO,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::EnginePoisoned);
+        assert_eq!(core.status().quarantined_bytes, WINDOW_BYTES);
+        assert_eq!(core.backend.released_receives, 0);
+    }
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn shared_drops_merge_across_native_batches_but_not_shutdown() {
+    let (log, releases) = mpsc::channel();
+    let backend = FakeBackend {
+        release_log: Some(log),
+        ..FakeBackend::default()
+    };
+    let opts = RuntimeOptions {
+        reader_shared_slots: true,
+        receive_slots: super::MAX_BATCH_WINDOWS + 3,
+        ..options()
+    };
+    let mut core = connected_batch_core(RuntimeCore::new(backend, opts).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (sender, receiver) = mpsc::sync_channel(5);
+    let (reply, response) = mpsc::sync_channel(1);
+    for (index, count) in [1, super::MAX_BATCH_WINDOWS, 1, 1].into_iter().enumerate() {
+        let pinned = core
+            .read_batch(
+                "peer",
+                &batch_windows(count, 4),
+                super::ReadTarget::Pinned,
+                deadline,
+                Duration::ZERO,
+            )
+            .unwrap();
+        sender
+            .send(Command::RecycleReceives {
+                slots: pinned.slot_ids(),
+            })
+            .unwrap();
+        if index == 2 {
+            sender
+                .send(Command::Shutdown {
+                    reply: reply.clone(),
+                })
+                .unwrap();
+        }
+    }
+    drop(sender);
+    let status = Arc::new(RwLock::new(core.status()));
+    super::owner_loop(core, receiver, status.clone());
+    assert_eq!(
+        response.try_recv().unwrap().unwrap_err().kind,
+        HixlErrorKind::ShutdownIncomplete
+    );
+    let limit = super::MAX_BATCH_WINDOWS as u64;
+    assert_eq!(
+        releases.into_iter().collect::<Vec<_>>(),
+        vec![
+            (0..limit).collect::<Vec<_>>(),
+            vec![limit],
+            vec![limit + 1],
+            vec![limit + 2]
+        ]
+    );
+    assert_eq!(status.read().unwrap().state, RuntimeState::Shutdown);
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn shared_drop_waits_for_fifo_space_not_ack_and_fences_a_closed_owner() {
+    let core = RuntimeCore::new(FakeBackend::default(), options()).unwrap();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let runtime = Arc::new(HixlRuntime {
+        capabilities: Default::default(),
+        info: core.info(),
+        sender,
+        status: Arc::new(RwLock::new(core.status())),
+        owner: Mutex::new(None),
+    });
+    let (reply, _response) = mpsc::sync_channel(1);
+    runtime.sender.send(Command::Shutdown { reply }).unwrap();
+    let batch = super::ReceiveBatch {
+        runtime: runtime.clone(),
+        slots: vec![0],
+    };
+    let (done, queued) = mpsc::channel();
+    let producer = std::thread::spawn(move || {
+        drop(batch);
+        done.send(()).unwrap();
+    });
+    assert!(matches!(receiver.recv(), Ok(Command::Shutdown { .. })));
+    queued.recv_timeout(Duration::from_secs(2)).unwrap();
+    producer.join().unwrap();
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Command::RecycleReceives { slots }) if slots == [0]
+    ));
+    drop(receiver);
+    drop(super::ReceiveBatch {
+        runtime: runtime.clone(),
+        slots: vec![0],
+    });
+    let status = runtime.status();
+    assert_eq!(status.state, RuntimeState::Quarantined);
+    assert_eq!(status.quarantined_bytes, status.allocated_bytes);
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn last_reference_returns_the_entire_batch_even_after_disconnect() {
+    let mut opts = options();
+    opts.reader_shared_slots = true;
+    opts.transport = super::ReadTransport::UbCtp;
+    opts.receive_slots = 2;
+    let (sender, log) = mpsc::channel();
+    let backend = FakeBackend {
+        sync_sdk_transfer: Some(Duration::from_millis(1)),
+        release_log: Some(sender),
+        ..FakeBackend::default()
+    };
+    let runtime = Arc::new(runtime_with_fake_backend(backend, opts));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (mut slots, timing) = runtime
+        .read_pinned_batch("peer", &[(0xfeed, 4), (0xbeef, 3)], deadline)
+        .unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].as_ref().as_ptr(), RECEIVED.as_ptr());
+    assert_eq!(slots[0].as_ref(), b"read");
+    let slot = slots.pop().unwrap();
+    drop(slots);
+    assert_eq!(timing.output_copy, None);
+    assert_eq!(timing.sdk_transfer, Some(Duration::from_millis(1)));
+    let last = slot.clone();
+    drop(slot);
+    assert!(log.try_recv().is_err());
+    assert_eq!(runtime.status().receive_slots_in_use, 2);
+    assert_eq!(
+        read_one_slot(&runtime).unwrap_err().kind,
+        HixlErrorKind::ResourceExhausted
+    );
+    assert_eq!(
+        runtime.shutdown().unwrap_err().kind,
+        HixlErrorKind::ShutdownIncomplete
+    );
+    runtime.disconnect("peer", deadline).unwrap();
+    std::thread::spawn(move || assert_eq!(last.as_ref(), b"rea"))
+        .join()
+        .unwrap();
+    runtime.connect("peer", deadline).unwrap();
+    assert_eq!(log.try_recv().unwrap(), vec![0, 1]);
+    assert!(log.try_recv().is_err());
+    assert_eq!(runtime.status().receive_slots_in_use, 0);
+    assert_eq!(read_one_slot(&runtime).unwrap().bytes, RECEIVED);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+#[cfg(not(feature = "hixl"))]
+fn pinned_read_without_hixl_is_unsupported() {
+    let core = RuntimeCore::new(FakeBackend::default(), options()).unwrap();
+    let runtime = std::sync::Arc::new(super::HixlRuntime {
+        capabilities: Default::default(),
+        info: core.info(),
+        status: std::sync::Arc::new(std::sync::RwLock::new(core.status())),
+    });
+    let error = runtime
+        .read_pinned_batch("peer", &[(0xfeed, 4)], Instant::now())
+        .unwrap_err();
+    assert_eq!(error.kind, HixlErrorKind::Unsupported);
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn failed_disconnect_retains_borrowed_data_and_never_recycles_the_batch() {
+    let mut opts = options();
+    opts.reader_shared_slots = true;
+    opts.transport = super::ReadTransport::UbCtp;
+    let (sender, log) = mpsc::channel();
+    let backend = FakeBackend {
+        disconnect_error: Some(NativeCallError::new(None, "uncertain")),
+        release_log: Some(sender),
+        ..FakeBackend::default()
+    };
+    let runtime = Arc::new(runtime_with_fake_backend(backend, opts));
+    let weak = Arc::downgrade(&runtime);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (slots, _) = runtime
+        .read_pinned_batch("peer", &[(0xfeed, 4)], deadline)
+        .unwrap();
+    assert!(runtime.disconnect("peer", deadline).is_err());
+    assert_eq!(runtime.status().state, RuntimeState::Quarantined);
+    drop(runtime);
+    assert!(weak.upgrade().is_some());
+    assert_eq!(slots[0].as_ref(), b"read");
+    drop(slots);
+    assert!(weak.upgrade().is_none());
+    assert!(log.try_recv().is_err());
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn pinned_failures_reclaim_only_known_idle_slots() {
+    let backend = FakeBackend {
+        sync_batch_error: Some(NativeCallError::new(None, "not submitted")),
+        release_receive_error: Some(NativeCallError::new(None, "not released")),
+        ..FakeBackend::default()
+    };
+    let runtime = Arc::new(runtime_with_fake_backend(
+        backend,
+        RuntimeOptions {
+            reader_shared_slots: true,
+            ..options()
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let windows = [(0xfeed, 4)];
+    for until in [Instant::now(), deadline] {
+        assert!(runtime.read_pinned_batch("peer", &windows, until).is_err());
+        assert_eq!(runtime.status().receive_slots_in_use, 0);
+    }
+    let (slot, _) = runtime
+        .read_pinned_batch("peer", &windows, deadline)
+        .unwrap();
+    drop(slot);
+    assert!(runtime.shutdown().is_err());
+    assert_eq!(runtime.status().state, RuntimeState::Quarantined);
+    assert_eq!(runtime.status().quarantined_bytes, WINDOW_BYTES);
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn abandoned_completion_is_released_on_the_owner() {
+    let runtime = runtime_with_fake_backend(
+        FakeBackend::default(),
+        RuntimeOptions {
+            reader_shared_slots: true,
+            ..options()
+        },
+    );
+    let (reply, receiver) = mpsc::sync_channel(1);
+    drop(receiver);
+    let queued_at = Instant::now();
+    runtime
+        .send(
+            Command::ReadBatch {
+                peer: "peer".into(),
+                windows: vec![(0xfeed, 4)],
+                target: super::ReadTarget::Pinned,
+                queued_at,
+                deadline: queued_at + Duration::from_secs(2),
+                reply,
+            },
+            HixlPhase::SubmitRead,
+        )
+        .unwrap();
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn a_batch_rejects_initialized_or_insufficient_output_before_native_entry() {
     let mut core =
         connected_batch_core(RuntimeCore::new(FakeBackend::default(), batch_options(2)).unwrap());
@@ -1464,7 +1860,7 @@ fn a_batch_rejects_initialized_or_insufficient_output_before_native_entry() {
             .read_batch(
                 "peer",
                 &batch_windows(2, 4),
-                output,
+                super::ReadTarget::Copy(output),
                 deadline,
                 Duration::ZERO,
             )
@@ -1482,7 +1878,7 @@ fn a_completed_read_keeps_its_slots_pinned_until_they_are_released() {
     let pinned = read_two_slots(&mut core).unwrap();
     assert_eq!(pinned.slots.len(), 2);
     assert!(pinned.slots.iter().all(|slot| slot.address != 0));
-    assert_eq!(pinned.slots[1].length, 4 * MIB);
+    assert_eq!(pinned.slots[1].length, WINDOW_BYTES);
     assert_eq!(core.status().receive_slots_in_use, 2);
 
     assert_eq!(
@@ -1513,7 +1909,7 @@ fn release_combined_read_batches_without_quarantining_the_lane() {
             .read_batch(
                 "peer",
                 &batch_windows(size, 4),
-                Vec::with_capacity(size * 4),
+                super::ReadTarget::Copy(Vec::with_capacity(size * 4)),
                 Instant::now() + Duration::from_secs(1),
                 Duration::ZERO,
             )
@@ -1557,7 +1953,7 @@ fn a_read_completed_without_an_address_quarantines_its_slots() {
     let mut core = connected_batch_core(RuntimeCore::new(backend, batch_options(2)).unwrap());
     let error = read_two_slots(&mut core).unwrap_err();
     assert_eq!(error.kind, HixlErrorKind::EnginePoisoned);
-    assert_eq!(core.status().quarantined_bytes, 8 * MIB);
+    assert_eq!(core.status().quarantined_bytes, 2 * WINDOW_BYTES);
 }
 
 #[test]
@@ -1576,7 +1972,53 @@ fn a_failed_receive_release_quarantines_the_slots() {
         core.release_receives(&pinned.slot_ids()).unwrap_err().kind,
         HixlErrorKind::EnginePoisoned
     );
-    assert_eq!(core.status().quarantined_bytes, 8 * MIB);
+    assert_eq!(core.status().quarantined_bytes, 2 * WINDOW_BYTES);
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn pinned_copy_splits_only_large_single_slots() {
+    use super::pinned_copy_chunk;
+
+    assert_eq!(pinned_copy_chunk(1, 2 * MIB - 1), None);
+    assert_eq!(pinned_copy_chunk(1, 2 * MIB), Some(512 * 1024));
+    assert_eq!(pinned_copy_chunk(1, WINDOW_BYTES), Some(512 * 1024));
+    assert_eq!(pinned_copy_chunk(2, WINDOW_BYTES), None);
+}
+
+#[test]
+#[cfg(feature = "hixl")]
+fn copying_pinned_single_and_multiple_slots_matches_with_short_tails() {
+    let bytes = (0..WINDOW_BYTES)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    for length in [
+        2 * MIB - 1,
+        2 * MIB,
+        2 * MIB + 1,
+        WINDOW_BYTES - 17,
+        WINDOW_BYTES,
+    ] {
+        let source = &bytes[..length];
+        let mut output = Vec::with_capacity(length);
+        let reserved = output.as_ptr();
+        for width in [length, MIB] {
+            let slots = source
+                .chunks(width)
+                .enumerate()
+                .map(|(slot_id, part)| super::PinnedSlot {
+                    slot_id,
+                    address: part.as_ptr().expose_provenance(),
+                    length: part.len(),
+                })
+                .collect::<Vec<_>>();
+            output.fill(255);
+            output.clear();
+            super::copy_pinned(&slots, &mut output, length).unwrap();
+            assert_eq!(output.as_ptr(), reserved);
+            assert_eq!(output.as_slice(), source);
+        }
+    }
 }
 
 #[test]
@@ -1685,7 +2127,7 @@ fn write_batch_quarantines_only_when_native_outcome_is_uncertain() {
         assert_eq!(error.read_may_be_in_flight, accepted);
         if accepted {
             assert_eq!(core.status().state, RuntimeState::Quarantined);
-            assert_eq!(core.status().quarantined_bytes, 8);
+            assert_eq!(core.status().quarantined_bytes, 2 * WINDOW_BYTES);
             assert!(core.shutdown().is_err());
             assert_eq!(core.backend.shutdown_calls, 0);
         } else {

@@ -22,6 +22,12 @@ resetting TCP and truncating terminal frames through Relay. A peer that does not
 reply is disconnected after a five-second close-handshake deadline. Client-initiated
 Close is acknowledged before the connection ends.
 
+For persistent shells, `shell.poll` stays nonblocking. If the shell exits before
+writing its command marker, polls return `running` until the PTY reader finishes
+or one second elapses from the first observed exit. This bounds the wait for
+descendants holding the PTY open. The terminal result includes the shell exit
+code and output collected by that poll. Later bytes are discarded.
+
 The public Ingress → Relay → EXECD operations are defined in the
 [`data-plane.yaml`](../../api/openapi/data-plane.yaml) OpenAPI contract. Generic
 port forwarding and reverse tunnels carry application-defined protocols and do

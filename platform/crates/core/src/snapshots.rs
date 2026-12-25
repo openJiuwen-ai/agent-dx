@@ -105,6 +105,9 @@ pub struct Snapshot {
     pub agent_admission_revision: u64,
     pub source_node_id: String,
     pub source_runtime_id: String,
+    /// Actual capture dependencies. Older snapshots predate this evidence.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recovery_profile: std::collections::BTreeMap<String, String>,
     pub artifact: CheckpointArtifact,
     pub revision: u64,
     pub state: SnapshotState,
@@ -137,11 +140,14 @@ impl Snapshot {
         kind: SnapshotKind,
         id: String,
         names: Vec<String>,
-        template: EnvironmentSpec,
+        mut template: EnvironmentSpec,
         source_node_id: String,
         source_runtime_id: String,
         artifact: CheckpointArtifact,
     ) -> Result<Self> {
+        // Inline access configuration belongs to one environment's lifetime and
+        // is never copied into reusable snapshot metadata.
+        template.access = None;
         let created_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -159,6 +165,7 @@ impl Snapshot {
             source_node_id,
             source_runtime_id,
             artifact,
+            recovery_profile: Default::default(),
             revision: 1,
             state: SnapshotState::Ready,
             references: BTreeSet::new(),
@@ -380,11 +387,71 @@ impl Snapshot {
             && self.matches_template(&other.template)
             && self.source_node_id == other.source_node_id
             && self.source_runtime_id == other.source_runtime_id
+            && self.recovery_profile == other.recovery_profile
             && self.artifact == other.artifact
     }
 
     /// Match the source spec after normalizing omitted UIDs to this snapshot's fixed identities.
     pub fn matches_template(&self, spec: &EnvironmentSpec) -> bool {
         spec.matches_fixed_spec(&self.template)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inline_access::{EgressMatch, EgressRule, EnvironmentAccessConfig, InlinePolicy};
+
+    fn spec(with_access: bool) -> EnvironmentSpec {
+        let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"source","tenant_id":"tenant","image":"image","runtime_class":"runsc",
+            "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+        }))
+        .unwrap();
+        if with_access {
+            spec.access = Some(EnvironmentAccessConfig {
+                inline_policy: Some(InlinePolicy {
+                    rules: vec![EgressRule {
+                        r#match: EgressMatch {
+                            scheme: "http".into(),
+                            host: "reports.example.test".into(),
+                            port: 80,
+                            method: None,
+                            path_exact: None,
+                        },
+                        set_request_headers: [(
+                            "X-API-Key".to_string(),
+                            "secret-value".to_string(),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    }],
+                }),
+            });
+        }
+        spec
+    }
+
+    #[test]
+    fn snapshot_template_drops_inline_access_and_still_matches_its_source() {
+        let source = spec(true);
+        let snapshot = Snapshot::new(
+            "snapshot".into(),
+            vec![],
+            source.clone(),
+            "node".into(),
+            "source-1".into(),
+            CheckpointArtifact {
+                storage: "s3".into(),
+                scope: String::new(),
+                location: "artifact".into(),
+                size_bytes: 1,
+            },
+        )
+        .unwrap();
+        assert!(snapshot.template.access.is_none());
+        assert!(snapshot.matches_template(&source));
+        let without_access = spec(false);
+        assert!(snapshot.matches_template(&without_access));
     }
 }

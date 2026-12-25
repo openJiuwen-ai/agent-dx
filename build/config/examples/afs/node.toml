@@ -80,8 +80,8 @@ trace_sample_ratio = 0.01
 trace_endpoint = "http://127.0.0.1:4317"
 
 # Optional Workspace HTTP API: requires ownerfs_mount and the complete outlet
-# configuration; independent of the per-workspace bind below. Plain HTTP with
-# no authentication: restrict network access. Uses the existing OwnerFs data root.
+# configuration. auth_mode="mtls" requires client certificates on all routes,
+# including /healthz. auth_mode="plain" serves unauthenticated HTTP.
 # outlet_public_root = "/opt/adx/workspaces" # pre-mounted independent tmpfs
 # outlet_import_root = "/opt/adx/imports"
 # outlet_users_root = "/opt/adx/data/afs/node-a/ownerfs" # actual data path; same on every Node
@@ -180,33 +180,44 @@ dfs_write_buffer_idle_bytes = 134217728
 # trusted_peers = ["node-192-0-2-11"] # Add its IP to cluster_nodes first.
 # Enable only when opened data is immutable and read authorization stays valid.
 # ownerfs_snapshot_reads = false
-# Buffered HIXL writes require opt-in on both sides.
-# ownerfs_buffered_writes = false
-# Shared defaults for all HIXL modes: 2 GiB of window memory per lane,
-# calculated as window_bytes * (receive_slots + export_slots_per_session *
-# ownerfs_sessions_per_home). Budget all configured lanes before enabling HIXL.
+# In explicit HIXL or when Auto selects HIXL, read-only snapshots of at
+# most 4096 bytes can reuse inline OPEN data. A miss uses single-file HIXL.
+# This excludes non-snapshot, writable, truncating, O_DIRECT and O_PATH opens.
+# Directory batches require read-only snapshots larger than 4 KiB that fit
+# one negotiated slot (local cap: 4 MiB). Ordinary gRPC prefetch is unchanged.
+# Optional per-lane SDK READ depth (0 = sync, 1..4 = direct async).
+# reader_async_depth = 0
+# Snapshots automatically share receive slots when capacity fits at least two
+# full read groups. Direct RoCE/UB CTP and synchronous RoCE/HCCS Buffer
+# Pool support sharing; FabricMem does not. Direct RoCE/UB CTP register
+# ordinary shared receive pages and ACL Host slots otherwise. Buffer Pool
+# uses unregistered ordinary pages for all receive and export slots, even
+# without sharing. 2 MiB virtual alignment requires no huge pages.
+# Both peers offer buffered writes by default; negotiation and authorization
+# are still required. Never replay a failed write over another transport.
+# Fixed 4 MiB slots per lane: receive_slots for receives and
+# export_slots_per_session * ownerfs_sessions_per_home for exports.
+# Only A3 FabricMem rounds each pool up separately to a multiple of 1 GiB
+# for allocation, registration and Host budgeting, without adding slots.
+# Defaults: 1 GiB per pool, 2 GiB per lane in all modes.
 # Total Host window memory per Node across all lanes; checked before allocation.
 # node_host_pool_budget_bytes = 17179869184 # 16 GiB
-# window_bytes = 4194304
 # receive_slots = 256
 # export_slots_per_session = 32
 # ownerfs_sessions_per_home = 8
-# Each device reuses one read control session per Home. The budget above caps
+# Each device reuses one read/write control session per Home. The budget above caps
 # the total in-flight read and buffered write windows per Home across all lanes
 # (1..=128, at least the local device count when HIXL is enabled).
 # A full 32 MiB read group takes one window permit and uses eight 4 MiB slots
-# in each participating pool.
-# For A3 multi-device FabricMem remote reads, see node-a3-fabricmem-read.toml.
+# in each participating pool. Set the group size in multiples of 4 MiB.
 # ownerfs_read_group_bytes = 33554432 # default; up to 128 MiB and 64 descriptors per transfer
 # Separate process-wide read budget, default 1 GiB. Size for the in-flight groups.
 # ownerfs_read_group_host_budget_bytes = 1073741824
-# ownerfs_min_file_bytes = 1048576 # Auto read-window threshold: file size at Open.
-# Auto write threshold: payload bytes in each request, checked before Prepare
-# or write slot reuse. Smaller writes use the existing RDMA/gRPC policy.
-# Valid range: 0..=1048576; 0 tries HIXL for every non-empty buffered write.
-# Explicit data_mode = "hixl" ignores this write threshold.
-# ownerfs_min_write_bytes = 524288 # default (512 KiB)
-# session_idle_ms = 20000 # reader session reuse limit, 1..=20000
+# Each open can have two groups in flight if the budget fits both, else one.
+# Reader sessions can be reused for up to 20 seconds of idle time.
+# Supported remote buffered reads and writes have no size threshold.
+# Only Auto may fall back to RDMA or gRPC when unsupported and safe to retry.
+# Explicit HIXL is strict.
 # Match transport, memory mode, pool enablement, and enabled pool sizing on
 # both nodes. Drain and restart both nodes when switching.
 # transport = "roce" # default; "hccs" requires supported A3s in one super-pod
@@ -216,8 +227,12 @@ dfs_write_buffer_idle_bytes = 134217728
 # Do not set device_listen_port or fabric_mem_*; use the matching libafs_hixl.so.
 # buffer_pool = false # default; required true for non-Fabric HCCS
 # fabric_mem = false # true requires HCCS and buffer_pool = false
-# For Fabric, place libafs_hixl_fabric.so beside libafs_hixl.so. Minimum software baseline:
-# CANN 9.0.0 and HDK 25.5; verify capabilities with the paired runtime.
+# A3 dual-device FabricMem: set fs = "ownerfs" and data_mode = "hixl" at the top.
+# Use transport = "hccs", buffer_pool = false and fabric_mem = true on both nodes.
+# Enable both device entries below with local IDs; omit device_listen_port.
+# For Fabric, place libafs_hixl_fabric.so beside libafs_hixl.so.
+# All HIXL modes require CANN Runtime >= 9.2.0 and HIXL >= 9.2.0. Build with matching SDK headers.
+# Check Linux, HDK and LingQu requirements: docs/deployment/afs.md#hixl-版本与配套要求
 # Optional Fabric SDK overrides (omit to use the installed SDK defaults):
 # fabric_mem_unfold = "host" # host or aicpu
 # fabric_mem_task_streams = 1 # 1..8; above 1 requires host

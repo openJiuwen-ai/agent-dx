@@ -100,14 +100,42 @@ RUN --mount=type=bind,source=build/images/source-cache,target=/tmp/adx-source-ca
     && echo "${REDIS_SHA256}  /tmp/redis.tar.gz" | sha256sum --check \
     && mkdir /tmp/redis \
     && tar -xzf /tmp/redis.tar.gz -C /tmp/redis --strip-components=1 \
-    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes REDIS_CFLAGS= REDIS_LDFLAGS= redis-server redis-cli \
-    && install -m 0755 /tmp/redis/src/redis-server /tmp/redis/src/redis-cli /usr/local/bin/ \
+    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes OPTIMIZATION=-O2 \
+       CFLAGS="-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-all -ftrapv -frecord-gcc-switches" \
+       LDFLAGS="-ftrapv" \
+       LIBSSL_LIBS=-l:libssl.a LIBCRYPTO_LIBS="-l:libcrypto.a -ldl -pthread" redis-server \
+    && install -s -m 0755 /tmp/redis/src/redis-server /usr/local/bin/ \
+    && make -C /tmp/redis distclean \
+    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes OPTIMIZATION=-O2 \
+       CFLAGS="-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fstack-protector-all -ftrapv -frecord-gcc-switches" \
+       LDFLAGS="-ftrapv" \
+       LIBSSL_LIBS=-l:libssl.a LIBCRYPTO_LIBS="-l:libcrypto.a -ldl -pthread" redis-cli \
+    && install -s -m 0755 /tmp/redis/src/redis-cli /usr/local/bin/ \
     && rm -rf /tmp/redis /tmp/redis.tar.gz
 
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
 RUN python3 -m venv /opt/adx-build-tools/python \
     && /opt/adx-build-tools/python/bin/pip install --no-cache-dir --index-url "$PIP_INDEX_URL" \
        'PyYAML==6.0.2' 'build==1.2.2.post1' 'esdk-obs-python==3.25.8'
+
+# The official Linux archives include npm. Keep the compiler ABI on Ubuntu 20.04.
+ARG NODE_VERSION=22.24.0
+RUN --mount=type=bind,source=build/images/source-cache,target=/tmp/adx-source-cache \
+    case "$TARGETARCH" in \
+      amd64) node_arch=x64; node_sha256=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2 ;; \
+      arm64) node_arch=arm64; node_sha256=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152 ;; \
+      *) exit 2 ;; \
+    esac \
+    && archive="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
+    && if [[ -f /tmp/adx-source-cache/$archive ]]; then \
+         cp "/tmp/adx-source-cache/$archive" /tmp/node.tar.xz; \
+       else \
+         curl --fail --location --retry 3 --connect-timeout 20 --max-time 600 \
+           "https://nodejs.org/dist/v${NODE_VERSION}/$archive" -o /tmp/node.tar.xz; \
+       fi \
+    && echo "${node_sha256}  /tmp/node.tar.xz" | sha256sum --check \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
+    && rm /tmp/node.tar.xz
 
 COPY .buildkite/verify-build-image.sh /usr/local/bin/adx-verify-build-image
 RUN chmod 0755 /usr/local/bin/adx-verify-build-image \

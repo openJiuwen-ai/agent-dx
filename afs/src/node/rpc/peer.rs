@@ -22,6 +22,8 @@ mod hixl;
 pub mod owner_hixl;
 #[cfg(feature = "ownerfs")]
 mod owner_hixl_adapter;
+#[cfg(feature = "ownerfs")]
+mod owner_unary;
 #[cfg(feature = "dfs")]
 mod read_admission;
 
@@ -508,7 +510,7 @@ impl OwnerPeerClient {
     }
 
     fn cloned_client(&self) -> PeerResult<OwnerFilesClient<Channel>> {
-        Ok(self.channels.client(0))
+        Ok(OwnerFilesClient::new(self.channels.primary.clone()))
     }
 
     /// Background submission acknowledges the job, not the Home close.
@@ -649,7 +651,7 @@ impl OwnerPeerClient {
             session_id,
             mut close,
         } = window;
-        let mut client = self.cloned_client()?;
+        let mut client = self.channels.unary_client(0);
         let mut request = request_with_current_context(OwnerReadRequest {
             access: Some(root_access(grant)),
             handle: Some(file_handle(file)),
@@ -858,7 +860,7 @@ fn owner_dispatched_write_error(error: afs_error::Error) -> afs_error::Error {
 #[cfg(feature = "ownerfs")]
 macro_rules! owner_rpc {
     ($owner:expr, $method:ident, $request:expr) => {{
-        let mut client = $owner.cloned_client().map_err(|error| error.0)?;
+        let mut client = $owner.channels.unary_client(0);
         let started = Instant::now();
         let result = $owner
             .runtime
@@ -959,7 +961,7 @@ impl OwnerPeerClient {
     ) -> PeerResult<prost::bytes::Bytes> {
         let read = |index| async move {
             self.channels
-                .client(index)
+                .unary_client(index)
                 .read(request_with_current_context(OwnerReadRequest {
                     access: Some(root_access(grant)),
                     handle: Some(file_handle(file)),
@@ -1221,7 +1223,10 @@ impl RemoteFiles for OwnerPeerClient {
         owner: crate::node::vfs::types::FileLockOwner,
         kind: crate::node::vfs::types::ReleaseKind,
     ) -> afs_error::Result<()> {
-        let mut client = self.lock_control.clone();
+        // FUSE flush also releases POSIX locks on a read-only close.
+        let channel = owner_unary::unary(self.channels.primary.clone());
+        let mut client =
+            afs_protocol::node_control::owner_control_client::OwnerControlClient::new(channel);
         let body = afs_protocol::node_control::OwnerReleaseLocksRequest {
             handle: Some(owner_lock_wire_handle(grant, file)),
             ingress_session_id: owner.ingress_session_id,
@@ -1661,20 +1666,36 @@ impl RemoteFiles for OwnerPeerClient {
                 .attr
                 .ok_or_else(|| protocol_error("OwnerOpenReply missing attr"))?,
         )?;
-        if let (Some(generation), Some(bytes)) = (prefetch_generation, reply.prefetched_data) {
+        if flags & libc::O_TRUNC != 0 {
+            self.invalidate_owner_body(&identity.opaque);
+        }
+        let register = |snapshot| {
+            self.body_opened(
+                grant,
+                path,
+                &handle.opaque,
+                &identity.opaque,
+                flags,
+                snapshot,
+            );
+        };
+        if let Some(generation) = prefetch_generation
+            && (reply.prefetched_data.is_some() || self.hixl_read_session().is_some())
+        {
             let mut reads = self
                 .prefetched_reads
                 .lock()
                 .map_err(|_| protocol_error("OwnerFiles prefetch cache lock poisoned"))?;
-            // A completed mutation may have invalidated the file while OPEN
-            // was in flight. The identity is only known after the reply.
-            if reads.generation == generation
+            // Publish the handle under the generation lock. A mutation either
+            // invalidated OPEN already or will find the newly registered handle.
+            let current = reads.generation == generation
                 && !self.uncertain.contains(
                     &grant.home_node_id,
                     &grant.home_session_id,
                     &identity.opaque,
-                )
-            {
+                );
+            register(current.then_some(&attributes));
+            if current && let Some(bytes) = reply.prefetched_data {
                 reads.entries.insert(
                     handle.opaque.clone(),
                     PrefetchedOwnerRead {
@@ -1683,18 +1704,9 @@ impl RemoteFiles for OwnerPeerClient {
                     },
                 );
             }
+        } else {
+            register(None);
         }
-        if flags & libc::O_TRUNC != 0 {
-            self.invalidate_owner_body(&identity.opaque);
-        }
-        self.body_opened(
-            grant,
-            path,
-            &handle.opaque,
-            &identity.opaque,
-            flags,
-            &attributes,
-        );
         Ok((
             remote_file(
                 grant,
@@ -1801,8 +1813,8 @@ impl RemoteFiles for OwnerPeerClient {
         size: usize,
     ) -> afs_error::Result<prost::bytes::Bytes> {
         validate_length(size).map_err(|error| error.0)?;
-        if let Some(bytes) = self.try_hixl_reply(grant, file, offset, size) {
-            return Ok(bytes);
+        if let Some(reply) = self.try_hixl_reply(grant, file, offset, size) {
+            return reply;
         }
         if self.data_mode == DataMode::Grpc {
             if size != 0
@@ -2102,7 +2114,7 @@ impl OwnerRelease {
         }
     }
 
-    async fn send(&self, client: &mut OwnerFilesClient<Channel>) -> Result<(), tonic::Status> {
+    async fn send(&self, client: &mut owner_unary::Client) -> Result<(), tonic::Status> {
         match self {
             Self::File(request) => client
                 .release(request_with_current_context(request.clone()))
@@ -2152,7 +2164,7 @@ async fn release_with_retry(
         loop {
             attempts += 1;
             let started = Instant::now();
-            let result = request.send(&mut channels.client(index)).await;
+            let result = request.send(&mut channels.unary_client(index)).await;
             if let Some(metrics) = &metrics {
                 metrics.observe("client", request.method(), started.elapsed());
             }

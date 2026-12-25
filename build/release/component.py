@@ -41,11 +41,11 @@ COMPONENTS = BASE_COMPONENTS + OPTIONAL_COMPONENTS
 REQUIRED_FILES = {
     "platform": {"adxctl", "adx-inspect", "adx-coordinator", "adxlet"},
     "gateway": {"adx-apiserver", "adx-ingress", "adx-relay"},
-    "execd": {"adx-execd", "adx-runtime-rootfs.img"},
+    "execd": {"adx-execd", "adx-init", "adx-bootstrap.img", "adx-runtime-rootfs.img"},
     "afs": {"afs-meta", "afs-node"},
 }
 OPTIONAL_FILE_SETS = {
-    "execd": {"envd-LICENSE", "envd-manifest.json"},
+    "execd": {"adx-envd", "envd-LICENSE", "envd-manifest.json"},
 }
 
 
@@ -85,11 +85,11 @@ def _regular_files(directory):
 
 
 def verify_rootfs_metadata(metadata, files, target):
-    if not isinstance(metadata, dict):
+    if not isinstance(metadata, dict) or "execd_sha256" in metadata:
         raise ValueError("component rootfs provenance mismatch")
     if (
         metadata.get("target") != target
-        or metadata.get("execd_sha256") != files.get("adx-execd")
+        or metadata.get("layout") != "split-v1"
         or metadata.get("rootfs_sha256") != files.get("adx-runtime-rootfs.img")
     ):
         raise ValueError("component rootfs provenance mismatch")

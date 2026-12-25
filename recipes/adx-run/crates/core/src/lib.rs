@@ -13,6 +13,8 @@ pub mod network;
 pub mod parameters;
 pub mod prewarm;
 pub mod probes;
+pub mod service_pool;
+pub mod session;
 pub use adx_core::redis_url;
 pub mod target;
 pub mod transport;
@@ -54,6 +56,14 @@ pub fn encode_key_prefix(parts: &[&str]) -> String {
     bytes.pop();
     bytes.push(b',');
     hex_key(bytes)
+}
+
+/// Match the last component of a JSON tuple, including the closing bracket.
+/// Returns an error if the component cannot be serialized.
+pub fn encode_key_suffix(value: &str) -> serde_json::Result<String> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b']');
+    Ok(hex_key(bytes))
 }
 
 fn hex_key(bytes: Vec<u8>) -> String {
@@ -205,6 +215,12 @@ pub struct TemplateDraft {
     pub name: String,
     pub image: String,
     pub isolation_runtime: String,
+    /// Opt in to serving isolated Sessions from a shared Harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_service: bool,
+    /// Default admission wait for this published version, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_wait_timeout_ms: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_prepare_snapshot: bool,
     /// Whether a new Environment restored from Golden prefers the snapshot's source node.
@@ -241,6 +257,12 @@ pub struct TemplateVersion {
     pub version: String,
     pub image: String,
     pub isolation_runtime: String,
+    /// Opt in to serving isolated Sessions from a shared Harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_service: bool,
+    /// Default admission wait for this published version, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_wait_timeout_ms: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_prepare_snapshot: bool,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
@@ -296,6 +318,8 @@ impl TemplateDraft {
             name: self.name.clone(),
             image: self.image.clone(),
             isolation_runtime: self.isolation_runtime.clone(),
+            shared_service: self.shared_service,
+            admission_wait_timeout_ms: self.admission_wait_timeout_ms,
             auto_prepare_snapshot: self.auto_prepare_snapshot,
             prefer_golden_snapshot_source: self.prefer_golden_snapshot_source,
             snapshot_preparation: self
@@ -321,6 +345,8 @@ impl From<&TemplateVersion> for TemplateDraft {
             name: template.name.clone(),
             image: template.image.clone(),
             isolation_runtime: template.isolation_runtime.clone(),
+            shared_service: template.shared_service,
+            admission_wait_timeout_ms: template.admission_wait_timeout_ms,
             auto_prepare_snapshot: template.auto_prepare_snapshot,
             prefer_golden_snapshot_source: template.prefer_golden_snapshot_source,
             env: template.env.clone(),
@@ -447,6 +473,25 @@ impl TemplateVersion {
         }
         if let Some(probe) = &self.healthcheck {
             probe.validate()?;
+        }
+        if self.shared_service {
+            if !self
+                .service
+                .iter()
+                .any(|service| matches!(service.protocol, Protocol::Http | Protocol::Ws))
+                || self.readiness_probe.is_none()
+            {
+                return Err(
+                    "shared_service requires an HTTP or WS service and a readiness probe".into(),
+                );
+            }
+            if self.lifecycle.idle_timeout_seconds != 0 {
+                return Err("shared_service requires idle_timeout_seconds = 0".into());
+            }
+            let empty = mounts::Parameters::new();
+            self.render_env(&empty)?;
+            self.render_mounts(&empty)?;
+            self.render_volumes(&empty)?;
         }
         self.resources.validate()
     }

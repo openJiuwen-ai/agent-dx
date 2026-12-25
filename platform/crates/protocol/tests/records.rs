@@ -148,6 +148,7 @@ fn environment_options_roundtrip_preserves_backend_contract() {
             memory_bytes: 2 << 30,
             disk_bytes: 4 << 30,
         },
+        demand_admission: false,
         birth_memory_bytes: Some(512 << 20),
         floor_memory_bytes: Some(256 << 20),
         extra_config: r#"{"networkStack":"netstack"}"#.into(),
@@ -183,6 +184,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
             "bootstrap": {"type": "erofs", "root": "/opt/adx/runtime/rootfs.img", "target": "/__adx", "entrypoint": ["/__adx/usr/local/bin/adx-execd"]},
             "env": {"PATH": "/bin:/usr/bin"}
         })).unwrap()),
+        access: None,
         snapshot_id: None,
         lifecycle: Default::default(),
         env: Default::default(),
@@ -346,6 +348,7 @@ fn workspace_quota_failure_roundtrips_with_its_evidence() {
         priority: 0,
         scheduling: Default::default(),
         execution: Default::default(),
+        access: None,
     };
     let record = EnvironmentRecord {
         observation: None,

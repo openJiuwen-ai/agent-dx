@@ -51,6 +51,8 @@ fn node_with_readiness(config: Config, readiness: Arc<NodeReadiness>) -> Arc<Nod
         #[cfg(feature = "ownerfs")]
         hixl_runtime: None,
         #[cfg(feature = "ownerfs")]
+        hixl_startup: Default::default(),
+        #[cfg(feature = "ownerfs")]
         hixl_metrics: None,
     })
 }
@@ -166,6 +168,7 @@ async fn auto_hixl_with_no_devices_reports_off_and_no_runtime_lanes() {
     assert_eq!(hixl["ready"], true);
     assert_eq!(hixl["state"], "off");
     assert_eq!(hixl["startup_fallback"], false);
+    assert_eq!(hixl.get("fallback_reason"), Some(&Value::Null));
     assert_eq!(hixl["lane_count"], 0);
     assert_eq!(hixl["lanes"], serde_json::json!([]));
 }
@@ -191,7 +194,34 @@ async fn auto_hixl_without_native_capability_reports_startup_fallback() {
         None,
     ));
     mark_resources_ready(&readiness);
-    let (status, body) = get_health(node_with_readiness(config, readiness)).await;
+    let node = node_with_readiness(config, readiness);
+    #[cfg(feature = "ownerfs")]
+    let node = {
+        use afs_transport::hixl::{HixlError, HixlErrorKind, HixlPhase};
+        let mut node = node;
+        let error = HixlError {
+            phase: HixlPhase::Initialize,
+            kind: HixlErrorKind::Unsupported,
+            native_status: Some(42),
+            message: "cannot load /private/lib.so token=secret".into(),
+            read_may_be_in_flight: false,
+        };
+        Arc::get_mut(&mut node).unwrap().hixl_startup = afs::node::HixlStartup::fallback(&error);
+        node
+    };
+    let (status, body) = get_health(node).await;
+    #[cfg(feature = "ownerfs")]
+    assert_eq!(
+        body["checks"]["hixl"]["fallback_reason"],
+        serde_json::json!({"phase": "initialize", "native_status": 42, "reason": "unsupported"})
+    );
+    #[cfg(not(feature = "ownerfs"))]
+    assert_eq!(
+        body["checks"]["hixl"]["fallback_reason"],
+        serde_json::json!({"phase": null, "native_status": null, "reason": "unsupported"})
+    );
+    assert!(!body.to_string().contains("/private/"));
+    assert!(!body.to_string().contains("secret"));
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["checks"]["hixl"]["state"], "unsupported");
     assert_eq!(body["checks"]["hixl"]["startup_fallback"], true);

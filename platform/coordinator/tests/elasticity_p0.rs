@@ -15,11 +15,13 @@ mod recovery_profile;
 use adx_coordinator::{
     autoscaling,
     elasticity::{
-        is_sha256_hex, normalize_sha256_hex, ElasticityResources, LogicalOwner, MigrationStage,
-        MigrationTransitionRequest, ParkReason, ParkUnboundRequest, PutGapHintRequest,
-        RetireNodeRequest, DEFAULT_EMERGENCY_HEADROOM_BPS,
+        is_sha256_hex, normalize_sha256_hex, DrainMode, DropPeakRequest, ElasticityResources,
+        LogicalOwner, MigrationRecord, MigrationStage, MigrationTransitionRequest,
+        NodePressureAlert, ParkReason, ParkUnboundRequest, PauseCheckpointRequest,
+        PrepareParkRequest, PutDrainRequest, PutGapHintRequest, RestoreEnvironmentApiRequest,
+        RetireNodeRequest, ShimWakeRequest, DEFAULT_EMERGENCY_HEADROOM_BPS,
     },
-    rpc::CoordinatorRpc,
+    rpc::{CoordinatorRpc, ElasticityTestExecutor},
     storage::{MemoryControlPolicy, NodeSession, Session},
     Node, Placement,
 };
@@ -40,19 +42,180 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
 
 const MIB: u64 = 1_048_576;
 static NEXT_GEN: AtomicUsize = AtomicUsize::new(100);
+static NEXT_PARK_OP: AtomicUsize = AtomicUsize::new(1);
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn next_op_id() -> String {
+    let n = NEXT_PARK_OP.fetch_add(1, Ordering::Relaxed);
+    format!("{n:032x}")
+}
+
+struct TestC5Executor;
+
+#[tonic::async_trait]
+impl ElasticityTestExecutor for TestC5Executor {
+    async fn pause_checkpoint(
+        &self,
+        _env_id: &str,
+        _req: &PauseCheckpointRequest,
+    ) -> adx_core::Result<Option<(String, String, String, String, String, u64)>> {
+        Ok(None)
+    }
+
+    async fn restore(
+        &self,
+        _env_id: &str,
+        req: &mut RestoreEnvironmentApiRequest,
+        mig: &MigrationRecord,
+    ) -> adx_core::Result<(u64, String)> {
+        let total = mig.grant.exec_reservation.memory_bytes
+            + mig.grant.restore_peak_reservation.memory_bytes;
+        req.target_node_id
+            .get_or_insert_with(|| mig.grant.target_identity.node_id.clone());
+        req.target_node_session
+            .get_or_insert_with(|| mig.grant.target_identity.node_session.clone());
+        req.target_ip.get_or_insert_with(|| "10.20.0.5".into());
+        req.readback_max_bytes.get_or_insert(total);
+        req.readback_high_bytes
+            .get_or_insert(MemoryControlPolicy::default().high_bytes(total));
+        Ok((
+            mig.grant.target_generation.max(1),
+            mig.grant.target_identity.runtime_id.clone(),
+        ))
+    }
+
+    async fn shim_wake(
+        &self,
+        _env_id: &str,
+        req: &ShimWakeRequest,
+        _mig: &MigrationRecord,
+    ) -> adx_core::Result<(u64, u64)> {
+        Ok((req.target_generation, now_unix_ms()))
+    }
+
+    async fn drop_peak(
+        &self,
+        _env_id: &str,
+        _req: &DropPeakRequest,
+        _mig: &MigrationRecord,
+        shim_ack_generation: u64,
+        exec_memory_bytes: u64,
+    ) -> adx_core::Result<(u64, u64, u64, u64)> {
+        Ok((
+            exec_memory_bytes,
+            MemoryControlPolicy::default().high_bytes(exec_memory_bytes),
+            shim_ack_generation,
+            1,
+        ))
+    }
+}
+
+async fn prepare_boot_gap_reservation(
+    rpc: &CoordinatorRpc,
+    pool_id: &str,
+    env_id: &str,
+    source_node_id: &str,
+    source_node_session: &str,
+    epoch: u64,
+) -> (String, String) {
+    let op_id = next_op_id();
+    let prop_id = format!("prop-test-{op_id}");
+    let hint = rpc
+        .put_gap_hint(PutGapHintRequest {
+            schema_version: 3,
+            cluster_id: "c1".into(),
+            pool_id: pool_id.into(),
+            runtime: "runsc".into(),
+            epoch,
+            pool_epoch: 1,
+            expected_revision: None,
+            proposal_id: prop_id,
+            ttl_seconds: 120,
+            estimated_boot_remaining_seconds: Some(60),
+            raw_future_free: Some(ElasticityResources::from_exact(16_000, 16 * 1024 * MIB, 0)),
+            gross_future_free: Some(ElasticityResources::from_exact(16_000, 16 * 1024 * MIB, 0)),
+            future_free: ElasticityResources::from_exact(16_000, 16 * 1024 * MIB, 0),
+            max_borrow_ratio_bps: 10_000,
+            newly_ready_nodes: vec![],
+            multi_type: false,
+        })
+        .await
+        .unwrap();
+    let res = rpc
+        .prepare_park(
+            env_id,
+            PrepareParkRequest {
+                op_id: op_id.clone(),
+                pool_id: pool_id.into(),
+                source_node_id: source_node_id.into(),
+                source_node_session: source_node_session.into(),
+                park_reason: ParkReason::BootGap,
+                expected_hint_version: Some(hint.hint_version),
+                drain_op_id: None,
+                pressure_id: None,
+                epoch,
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    (res.reservation_id, op_id)
+}
+
+async fn seed_pressure_alert(
+    redis_url: &str,
+    node_id: &str,
+    node_session: &str,
+    _epoch: u64,
+) -> String {
+    let pressure_id = format!("press-{node_id}-{}", next_op_id());
+    let now = now_unix_ms();
+    let alert = NodePressureAlert {
+        pressure_id: pressure_id.clone(),
+        node_id: node_id.into(),
+        node_session: node_session.into(),
+        pressure_seq: 1,
+        deficit_bytes: 128 * MIB,
+        urgency: "high".into(),
+        as_of_ms: now,
+        expires_at_unix_ms: now + 60_000,
+        clear_when_schedulable_free_bytes_ge: 128 * MIB,
+    };
+    let client = redis::Client::open(redis_url).unwrap();
+    let mut con = client.get_multiplexed_async_connection().await.unwrap();
+    let _: () = redis::cmd("HSET")
+        .arg("adx:{test}:control:v1")
+        .arg(format!("elasticity-pressure:{node_id}"))
+        .arg(serde_json::to_string(&alert).unwrap())
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    pressure_id
 }
 
 fn shared_labels(pool: &str, host_uuid: &str) -> BTreeMap<String, String> {
@@ -321,11 +484,23 @@ async fn park_unbound_tombstoned_source_select_and_grant_and_bridge_debt_b1_cons
         Duration::from_secs(2),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_test_elasticity_executor(Arc::new(TestC5Executor));
     let addr = spawn_http(rpc.clone()).await;
 
-    // 1) POST /v2/elasticity/environments/env-boot-gap/park-unbound on normal READY node-src
+    // 1) prepare-park + POST /v2/elasticity/environments/env-boot-gap/park-unbound on normal READY node-src
+    let (res_id, park_op_id) = prepare_boot_gap_reservation(
+        &rpc,
+        "pool-1",
+        "env-boot-gap",
+        "node-src",
+        "sess-src",
+        session.epoch(),
+    )
+    .await;
     let park_req = json!({
+        "op_id": park_op_id,
+        "reservation_id": res_id,
         "pool_id": "pool-1",
         "source_node_id": "node-src",
         "source_node_session": "sess-src",
@@ -370,9 +545,33 @@ async fn park_unbound_tombstoned_source_select_and_grant_and_bridge_debt_b1_cons
     assert_eq!(pool.bridge_debt.memory_bytes, 60 * MIB);
     assert_eq!(pool.logical_active.total.cpu_milli, 500);
 
-    // 2) Pause and TOMBSTONE the historical source node `node-src` completely!
+    // 2) Pause, establish DrainLease, and TOMBSTONE the historical source node `node-src` completely!
     session
         .set_node_scheduling("node-src", true, false)
+        .await
+        .unwrap();
+    let drain_src = rpc
+        .put_drain_lease(
+            "drain-src-1",
+            PutDrainRequest {
+                cluster_id: "c1".into(),
+                pool_id: "pool-1".into(),
+                node_id: "node-src".into(),
+                node_uid: "uid-src".into(),
+                host_uuid: Some("10101010-1111-1111-1111-111111111111".into()),
+                instance_id: Some("ecs-src".into()),
+                node_session: "sess-src".into(),
+                epoch: session.epoch(),
+                expected_revision: None,
+                fence: 1,
+                mode: DrainMode::Consolidate,
+                target_set: vec!["node-big".into(), "node-tight".into()],
+                deadline_unix_seconds: now_unix_secs() + 300,
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
+            },
+        )
         .await
         .unwrap();
     let occ_for_retire = session.node_occupancy_seq("node-src").await.unwrap();
@@ -383,19 +582,28 @@ async fn park_unbound_tombstoned_source_select_and_grant_and_bridge_debt_b1_cons
             cluster_id: "c1".into(),
             pool_id: "pool-1".into(),
             node_uid: "uid-src".into(),
+            host_uuid: Some("10101010-1111-1111-1111-111111111111".into()),
             instance_id: Some("ecs-src".into()),
             node_session: "sess-src".into(),
             incarnation: "inc-src-1".into(),
             epoch: session.epoch(),
             expected_revision: None,
             expected_occupancy_seq: occ_for_retire,
-            fence: 1,
+            fence: drain_src.node_fence,
+            drain_op_id: Some("drain-src-1".into()),
+            drain_lease_id: None,
+            expected_node_fence: Some(drain_src.node_fence),
+            node_fence: None,
+            payload_digest: None,
+            orch_lease_epoch: None,
+            orch_lease_owner: None,
+            causal_prev: vec![],
         },
     )
     .await
     .unwrap();
 
-    // 3) POST /v2/elasticity/migrations/op-early-1/select-and-grant AFTER source Tombstone!
+    // 3) POST /v2/elasticity/migrations/11111111111111111111111111111111/select-and-grant AFTER source Tombstone!
     // Must pick `node-tight` (Best-Fit: 128MiB - 76MiB = 52MiB < 512MiB - 76MiB = 436MiB)!
     let select_req = json!({
         "environment_id": "env-boot-gap",
@@ -411,15 +619,22 @@ async fn park_unbound_tombstoned_source_select_and_grant_and_bridge_debt_b1_cons
     let (s_sel, b_sel) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-early-1/select-and-grant",
+        "/v2/elasticity/migrations/11111111111111111111111111111111/select-and-grant",
         Some(select_req),
     )
     .await;
-    assert_eq!(s_sel, 200, "select-and-grant after tombstone failed: {b_sel}");
+    assert_eq!(
+        s_sel, 200,
+        "select-and-grant after tombstone failed: {b_sel}"
+    );
     assert_eq!(b_sel["grant"]["source_identity"]["node_id"], "node-src");
     assert_eq!(b_sel["grant"]["target_identity"]["node_id"], "node-tight");
-    assert!(b_sel["grant"]["target_generation"].as_u64().unwrap() > assign.generation);
-    assert_eq!(b_sel["migration"]["op_id"], "op-early-1");
+    let target_gen = b_sel["grant"]["target_generation"].as_u64().unwrap();
+    assert!(target_gen > assign.generation);
+    assert_eq!(
+        b_sel["migration"]["op_id"],
+        "11111111111111111111111111111111"
+    );
     assert_eq!(b_sel["grant"]["source_revoked"], true);
     // Strict W2 adx-response-proxy migration_v2.go contract: both checkpoint_digest and
     // source_retired_proof MUST be 64-character lowercase hex SHA-256!
@@ -446,7 +661,10 @@ async fn park_unbound_tombstoned_source_select_and_grant_and_bridge_debt_b1_cons
         .iter()
         .find(|p| p.pool_id == "pool-1")
         .unwrap();
-    assert!(!pool.ambiguous, "detached select-and-grant must not be ambiguous");
+    assert!(
+        !pool.ambiguous,
+        "detached select-and-grant must not be ambiguous"
+    );
     assert_b1_conservation(pool);
     assert_eq!(
         pool.environment_owners.get("env-boot-gap"),
@@ -461,8 +679,70 @@ async fn park_unbound_tombstoned_source_select_and_grant_and_bridge_debt_b1_cons
         MigrationStage::RunningBound,
         MigrationStage::Settled,
     ] {
+        if stage == MigrationStage::RunningBound {
+            rpc.restore_environment_api(
+                "env-boot-gap",
+                RestoreEnvironmentApiRequest {
+                    op_id: "11111111111111111111111111111111".into(),
+                    attempt: 1,
+                    epoch: session.epoch(),
+                    idempotency_key: "idem-p0-t1-rest".into(),
+                    target_node_id: Some("node-tight".into()),
+                    target_node_session: Some("sess-tight".into()),
+                    target_ip: Some("10.20.0.5".into()),
+                    readback_max_bytes: None,
+                    readback_high_bytes: None,
+                    shim_ack_file: None,
+                    generation_file: None,
+                    orch_lease_epoch: None,
+                    orch_lease_owner: None,
+                    causal_prev: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        }
+        if stage == MigrationStage::Settled {
+            rpc.shim_wake_api(
+                "env-boot-gap",
+                ShimWakeRequest {
+                    op_id: "11111111111111111111111111111111".into(),
+                    attempt: 1,
+                    epoch: session.epoch(),
+                    idempotency_key: "idem-p0-t1-wake".into(),
+                    target_generation: target_gen,
+                    shim_ack_generation: None,
+                    generation_file: None,
+                    shim_ack_file: None,
+                    shim_status_port: None,
+                    timeout_ms: None,
+                    orch_lease_epoch: None,
+                    orch_lease_owner: None,
+                    causal_prev: vec![],
+                },
+            )
+            .await
+            .unwrap();
+            rpc.drop_peak_api(
+                "env-boot-gap",
+                DropPeakRequest {
+                    op_id: "11111111111111111111111111111111".into(),
+                    attempt: 1,
+                    epoch: session.epoch(),
+                    idempotency_key: "idem-p0-t1-drop".into(),
+                    target_generation: Some(target_gen),
+                    shim_ack_generation: Some(target_gen),
+                    exec_memory_bytes: Some(60 * MIB),
+                    orch_lease_epoch: None,
+                    orch_lease_owner: None,
+                    causal_prev: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        }
         rpc.transition_migration(
-            "op-early-1",
+            "11111111111111111111111111111111",
             MigrationTransitionRequest {
                 attempt: 1,
                 next_stage: stage,
@@ -471,10 +751,21 @@ async fn park_unbound_tombstoned_source_select_and_grant_and_bridge_debt_b1_cons
                 checkpoint_digest: None,
                 source_retired_proof: None,
                 evidence: None,
-                release_peak: matches!(
-                    stage,
-                    MigrationStage::RunningBound | MigrationStage::Settled
-                ),
+                release_peak: matches!(stage, MigrationStage::Settled),
+                target_node_session: matches!(stage, MigrationStage::RunningBound)
+                    .then(|| "sess-tight".into()),
+                target_runtime_id: matches!(stage, MigrationStage::RunningBound)
+                    .then(|| adx_core::runtime_id("env-boot-gap", target_gen)),
+                target_ip: matches!(stage, MigrationStage::RunningBound)
+                    .then(|| "10.20.0.5".into()),
+                shim_ack_generation: matches!(stage, MigrationStage::Settled).then_some(target_gen),
+                readback_memory_max_bytes: matches!(stage, MigrationStage::Settled)
+                    .then_some(60 * MIB),
+                readback_memory_high_bytes: None,
+                target_destroyed_proof: None,
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
             },
         )
         .await
@@ -533,10 +824,18 @@ async fn concurrent_select_and_grant_single_slot_only_one_wins_and_loser_queues_
     )
     .await;
 
-    seed_paused_shared_env_spec(&session, make_spec("env-r1", "tenant-a", 500, 64), "node-src")
-        .await;
-    seed_paused_shared_env_spec(&session, make_spec("env-r2", "tenant-a", 500, 64), "node-src")
-        .await;
+    seed_paused_shared_env_spec(
+        &session,
+        make_spec("env-r1", "tenant-a", 500, 64),
+        "node-src",
+    )
+    .await;
+    seed_paused_shared_env_spec(
+        &session,
+        make_spec("env-r2", "tenant-a", 500, 64),
+        "node-src",
+    )
+    .await;
 
     let rpc = CoordinatorRpc::new(
         session.clone(),
@@ -551,9 +850,19 @@ async fn concurrent_select_and_grant_single_slot_only_one_wins_and_loser_queues_
 
     // Park both unbound and pause node-src so only node-one-slot is READY
     for env_id in ["env-r1", "env-r2"] {
+        let (res_id, park_op_id) = prepare_boot_gap_reservation(
+            &rpc,
+            "pool-race",
+            env_id,
+            "node-src",
+            "sess-src",
+            session.epoch(),
+        )
+        .await;
         rpc.park_environment_unbound(
             env_id,
             ParkUnboundRequest {
+                op_id: Some(park_op_id),
                 pool_id: "pool-race".into(),
                 source_node_id: "node-src".into(),
                 source_node_session: "sess-src".into(),
@@ -563,6 +872,12 @@ async fn concurrent_select_and_grant_single_slot_only_one_wins_and_loser_queues_
                 park_reason: ParkReason::BootGap,
                 active_obligation: true,
                 epoch: session.epoch(),
+                reservation_id: Some(res_id),
+                drain_op_id: None,
+                pressure_id: None,
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
             },
         )
         .await
@@ -601,13 +916,13 @@ async fn concurrent_select_and_grant_single_slot_only_one_wins_and_loser_queues_
         http_call(
             addr,
             Method::POST,
-            "/v2/elasticity/migrations/op-race-1/select-and-grant",
+            "/v2/elasticity/migrations/22222222222222222222222222222221/select-and-grant",
             Some(req1),
         ),
         http_call(
             addr,
             Method::POST,
-            "/v2/elasticity/migrations/op-race-2/select-and-grant",
+            "/v2/elasticity/migrations/22222222222222222222222222222222/select-and-grant",
             Some(req2),
         ),
     );
@@ -711,9 +1026,19 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
     .unwrap();
     let addr = spawn_http(rpc.clone()).await;
 
+    let (res_id, park_op_id) = prepare_boot_gap_reservation(
+        &rpc,
+        "pool-rebind",
+        "env-rebind",
+        "node-src",
+        "sess-src",
+        session.epoch(),
+    )
+    .await;
     rpc.park_environment_unbound(
         "env-rebind",
         ParkUnboundRequest {
+            op_id: Some(park_op_id),
             pool_id: "pool-rebind".into(),
             source_node_id: "node-src".into(),
             source_node_session: "sess-src".into(),
@@ -723,6 +1048,12 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
             park_reason: ParkReason::BootGap,
             active_obligation: true,
             epoch: session.epoch(),
+            reservation_id: Some(res_id),
+            drain_op_id: None,
+            pressure_id: None,
+            orch_lease_epoch: None,
+            orch_lease_owner: None,
+            causal_prev: vec![],
         },
     )
     .await
@@ -732,7 +1063,7 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
     let (s_init, b_init) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-rebind-1/select-and-grant",
+        "/v2/elasticity/migrations/33333333333333333333333333333331/select-and-grant",
         Some(json!({
             "environment_id": "env-rebind",
             "pool_id": "pool-rebind",
@@ -754,7 +1085,7 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
     let (s_early, _) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-rebind-1/rebind-target",
+        "/v2/elasticity/migrations/33333333333333333333333333333331/rebind-target",
         Some(json!({
             "expected_attempt": 1,
             "epoch": session.epoch(),
@@ -764,11 +1095,14 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
         })),
     )
     .await;
-    assert_eq!(s_early, 409, "rebind on non-Parked/non-revoked must return 409");
+    assert_eq!(
+        s_early, 409,
+        "rebind on non-Parked/non-revoked must return 409"
+    );
 
     // Move to Restoring -> Parked (with evidence -> sets target_revoked = true)
     rpc.transition_migration(
-        "op-rebind-1",
+        "33333333333333333333333333333331",
         MigrationTransitionRequest {
             attempt: 1,
             next_stage: MigrationStage::Restoring,
@@ -778,13 +1112,23 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
             source_retired_proof: None,
             evidence: None,
             release_peak: false,
+            target_node_session: None,
+            target_runtime_id: None,
+            target_ip: None,
+            shim_ack_generation: None,
+            readback_memory_max_bytes: None,
+            readback_memory_high_bytes: None,
+            target_destroyed_proof: None,
+            orch_lease_epoch: None,
+            orch_lease_owner: None,
+            causal_prev: vec![],
         },
     )
     .await
     .unwrap();
     let parked = rpc
         .transition_migration(
-            "op-rebind-1",
+            "33333333333333333333333333333331",
             MigrationTransitionRequest {
                 attempt: 1,
                 next_stage: MigrationStage::Parked,
@@ -794,6 +1138,16 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
                 source_retired_proof: None,
                 evidence: Some("target_node_crash".into()),
                 release_peak: true,
+                target_node_session: None,
+                target_runtime_id: None,
+                target_ip: None,
+                shim_ack_generation: None,
+                readback_memory_max_bytes: None,
+                readback_memory_high_bytes: None,
+                target_destroyed_proof: None,
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
             },
         )
         .await
@@ -805,7 +1159,7 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
     let (s_epoch, _) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-rebind-1/rebind-target",
+        "/v2/elasticity/migrations/33333333333333333333333333333331/rebind-target",
         Some(json!({
             "expected_attempt": 1,
             "epoch": session.epoch() + 99,
@@ -821,7 +1175,7 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
     let (s_att, _) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-rebind-1/rebind-target",
+        "/v2/elasticity/migrations/33333333333333333333333333333331/rebind-target",
         Some(json!({
             "expected_attempt": 2,
             "epoch": session.epoch(),
@@ -837,7 +1191,7 @@ async fn rebind_target_rejects_invalid_states_and_rebinds_revoked_target() {
     let (s_ok, b_ok) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-rebind-1/rebind-target",
+        "/v2/elasticity/migrations/33333333333333333333333333333331/rebind-target",
         Some(json!({
             "expected_attempt": 1,
             "epoch": session.epoch(),
@@ -895,15 +1249,48 @@ async fn park_unbound_vs_ensure_running_concurrent_cas_race_zero_corruption() {
     )
     .await;
 
+    let pressure_id =
+        seed_pressure_alert(&redis.url, "node-ready", "sess-ready", session.epoch()).await;
+
     for i in 0..8 {
         let env_id = format!("env-cas-{i}");
-        seed_paused_shared_env_spec(&session, make_spec(&env_id, "tenant-a", 500, 64), "node-ready")
-            .await;
+        seed_paused_shared_env_spec(
+            &session,
+            make_spec(&env_id, "tenant-a", 500, 64),
+            "node-ready",
+        )
+        .await;
+
+        let prep_op = next_op_id();
+        let prep = session
+            .prepare_park(
+                &env_id,
+                &PrepareParkRequest {
+                    op_id: prep_op.clone(),
+                    pool_id: "pool-1".into(),
+                    source_node_id: "node-ready".into(),
+                    source_node_session: "sess-ready".into(),
+                    park_reason: ParkReason::Pressure,
+                    expected_hint_version: None,
+                    drain_op_id: None,
+                    pressure_id: Some(pressure_id.clone()),
+                    epoch: session.epoch(),
+                    orch_lease_epoch: None,
+                    orch_lease_owner: None,
+                    causal_prev: vec![],
+                },
+                now_unix_ms(),
+                "test-run",
+                "coord-1",
+            )
+            .await
+            .unwrap();
 
         let s1 = session.clone();
         let s2 = session.clone();
         let now = now_unix_secs();
         let req = ParkUnboundRequest {
+            op_id: Some(prep_op),
             pool_id: "pool-1".into(),
             source_node_id: "node-ready".into(),
             source_node_session: "sess-ready".into(),
@@ -913,6 +1300,12 @@ async fn park_unbound_vs_ensure_running_concurrent_cas_race_zero_corruption() {
             park_reason: ParkReason::Pressure,
             active_obligation: true,
             epoch: session.epoch(),
+            reservation_id: Some(prep.reservation_id),
+            drain_op_id: None,
+            pressure_id: Some(pressure_id.clone()),
+            orch_lease_epoch: None,
+            orch_lease_owner: None,
+            causal_prev: vec![],
         };
 
         let (r_park, r_resume) = tokio::join!(
@@ -1030,16 +1423,24 @@ async fn sse_elasticity_events_push_and_backpressure_never_blocks_state() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(
-        std::str::from_utf8(first.data_ref().unwrap())
-            .unwrap()
-            .contains(": connected")
-    );
+    assert!(std::str::from_utf8(first.data_ref().unwrap())
+        .unwrap()
+        .contains(": connected"));
 
     // Trigger park-unbound -> SSE must emit `capacity_freed` event promptly!
+    let (res_id, park_op_id) = prepare_boot_gap_reservation(
+        &rpc,
+        "pool-sse",
+        "env-sse",
+        "node-sse",
+        "sess-sse",
+        session.epoch(),
+    )
+    .await;
     rpc.park_environment_unbound(
         "env-sse",
         ParkUnboundRequest {
+            op_id: Some(park_op_id),
             pool_id: "pool-sse".into(),
             source_node_id: "node-sse".into(),
             source_node_session: "sess-sse".into(),
@@ -1049,6 +1450,12 @@ async fn sse_elasticity_events_push_and_backpressure_never_blocks_state() {
             park_reason: ParkReason::BootGap,
             active_obligation: true,
             epoch: session.epoch(),
+            reservation_id: Some(res_id),
+            drain_op_id: None,
+            pressure_id: None,
+            orch_lease_epoch: None,
+            orch_lease_owner: None,
+            causal_prev: vec![],
         },
     )
     .await
@@ -1076,24 +1483,30 @@ async fn sse_elasticity_events_push_and_backpressure_never_blocks_state() {
     // Stress 120 rapid gap-hint updates while stalled client never drains -> snapshot & State must stay fast!
     for i in 0..120u64 {
         rpc.put_gap_hint(PutGapHintRequest {
+            schema_version: 2,
             cluster_id: "c1".into(),
             pool_id: "pool-sse".into(),
+            runtime: String::new(),
             epoch: session.epoch(),
+            pool_epoch: 0,
+            expected_revision: None,
+            proposal_id: format!("prop-sse-{i}"),
             ttl_seconds: 60,
+            estimated_boot_remaining_seconds: None,
+            raw_future_free: None,
+            gross_future_free: None,
             future_free: ElasticityResources::from_exact(1000, (128 + i) * MIB, 0),
             max_borrow_ratio_bps: 2500,
             newly_ready_nodes: vec![],
+            multi_type: false,
         })
         .await
         .unwrap();
     }
-    let snap = tokio::time::timeout(
-        Duration::from_secs(2),
-        rpc.elasticity_snapshot(Some("c1")),
-    )
-    .await
-    .expect("stalled SSE client must never block State lock")
-    .unwrap();
+    let snap = tokio::time::timeout(Duration::from_secs(2), rpc.elasticity_snapshot(Some("c1")))
+        .await
+        .expect("stalled SSE client must never block State lock")
+        .unwrap();
     assert!(snap.complete);
 }
 
@@ -1289,8 +1702,15 @@ async fn stored_memory_crash_conservation_emergency_headroom_and_scaling_contrac
         .unwrap();
     assert_b1_conservation(pool_crash);
     // 786 MiB static + 128 MiB pessimistic booked = 914 MiB held (into headroom)!
-    assert_eq!(pool_crash.logical_active.total.memory_bytes, (786 + 128) * MIB);
-    let node_crash = pool_crash.nodes.iter().find(|n| n.id == "node-mem").unwrap();
+    assert_eq!(
+        pool_crash.logical_active.total.memory_bytes,
+        (786 + 128) * MIB
+    );
+    let node_crash = pool_crash
+        .nodes
+        .iter()
+        .find(|n| n.id == "node-mem")
+        .unwrap();
     assert_eq!(node_crash.physical_held.memory_bytes, (786 + 128) * MIB);
     // Clamped >= 0 and Capacity.Fits(Free + TransientPeakHeld)!
     assert_eq!(node_crash.physical_free.memory_bytes, 0);
@@ -1450,10 +1870,20 @@ async fn stored_memory_crash_conservation_emergency_headroom_and_scaling_contrac
         last_operation: None,
     };
     restarted_session.commit(paused_rec).await.unwrap();
+    let (res_id, park_op_id) = prepare_boot_gap_reservation(
+        &restarted_rpc,
+        "pool-mem",
+        "env-elastic",
+        "node-mem",
+        "sess-mem",
+        restarted_session.epoch(),
+    )
+    .await;
     let park_elastic = restarted_rpc
         .park_environment_unbound(
             "env-elastic",
             ParkUnboundRequest {
+                op_id: Some(park_op_id),
                 pool_id: "pool-mem".into(),
                 source_node_id: "node-mem".into(),
                 source_node_session: "sess-mem".into(),
@@ -1463,6 +1893,12 @@ async fn stored_memory_crash_conservation_emergency_headroom_and_scaling_contrac
                 park_reason: ParkReason::BootGap,
                 active_obligation: true,
                 epoch: restarted_session.epoch(),
+                reservation_id: Some(res_id),
+                drain_op_id: None,
+                pressure_id: None,
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
             },
         )
         .await
@@ -1507,7 +1943,10 @@ async fn reject_local_resume_configurable_backoff_and_detached_active_obligation
     )
     .await;
     let now = now_unix_secs();
-    let demanded = session.request_resume("env-res-backoff", now).await.unwrap();
+    let demanded = session
+        .request_resume("env-res-backoff", now)
+        .await
+        .unwrap();
     let op_id = demanded.resume.as_ref().unwrap().operation_id.clone();
 
     // Default backoff is 2s (NOT hardcoded 30s!)
@@ -1558,9 +1997,19 @@ async fn reject_local_resume_configurable_backoff_and_detached_active_obligation
     )
     .await
     .unwrap();
+    let (res_id, park_op_id) = prepare_boot_gap_reservation(
+        &rpc,
+        "pool-res",
+        "env-orch-owned",
+        "node-res",
+        "sess-res",
+        session.epoch(),
+    )
+    .await;
     rpc.park_environment_unbound(
         "env-orch-owned",
         ParkUnboundRequest {
+            op_id: Some(park_op_id),
             pool_id: "pool-res".into(),
             source_node_id: "node-res".into(),
             source_node_session: "sess-res".into(),
@@ -1570,6 +2019,12 @@ async fn reject_local_resume_configurable_backoff_and_detached_active_obligation
             park_reason: ParkReason::BootGap,
             active_obligation: true,
             epoch: session.epoch(),
+            reservation_id: Some(res_id),
+            drain_op_id: None,
+            pressure_id: None,
+            orch_lease_epoch: None,
+            orch_lease_owner: None,
+            causal_prev: vec![],
         },
     )
     .await
@@ -1617,9 +2072,12 @@ async fn snapshot_pool_environments_and_exact_64hex_digest_contract() {
     .await;
 
     // Seed one live running env (migratable candidate) and one paused shared env (for park-unbound).
-    let run_assign =
-        seed_running_env_spec(&session, make_spec("env-live", "tenant-w2", 500, 64), "node-1")
-            .await;
+    let run_assign = seed_running_env_spec(
+        &session,
+        make_spec("env-live", "tenant-w2", 500, 64),
+        "node-1",
+    )
+    .await;
     seed_paused_shared_env_spec(
         &session,
         make_spec("env-park", "tenant-w2", 500, 64),
@@ -1674,12 +2132,23 @@ async fn snapshot_pool_environments_and_exact_64hex_digest_contract() {
     println!("SAMPLE_POOL_ENVIRONMENT={live_env}");
 
     // 2) Exact 64-hex checkpoint_digest passed to park-unbound is preserved verbatim in select-and-grant
+    let (res_id, park_op_id) = prepare_boot_gap_reservation(
+        &rpc,
+        "pool-w2",
+        "env-park",
+        "node-1",
+        "sess-1",
+        session.epoch(),
+    )
+    .await;
     let exact_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let (s_park, _) = http_call(
         addr,
         Method::POST,
         "/v2/elasticity/environments/env-park/park-unbound",
         Some(json!({
+            "op_id": park_op_id,
+            "reservation_id": res_id,
             "pool_id": "pool-w2",
             "source_node_id": "node-1",
             "source_node_session": "sess-1",
@@ -1697,7 +2166,7 @@ async fn snapshot_pool_environments_and_exact_64hex_digest_contract() {
     let (s_sel, b_sel) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-w2-hex/select-and-grant",
+        "/v2/elasticity/migrations/44444444444444444444444444444441/select-and-grant",
         Some(json!({
             "environment_id": "env-park",
             "pool_id": "pool-w2",
@@ -1751,7 +2220,7 @@ async fn snapshot_pool_environments_and_exact_64hex_digest_contract() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|m| m["op_id"] == "op-w2-hex"));
+        .any(|m| m["op_id"] == "44444444444444444444444444444441"));
 }
 
 fn node_grpc_request<T>(node_id: &str, payload: T) -> tonic::Request<T> {
@@ -1768,10 +2237,7 @@ fn node_grpc_request<T>(node_id: &str, payload: T) -> tonic::Request<T> {
 async fn open_sse_stream(
     addr: SocketAddr,
     cluster: &str,
-) -> (
-    hyper::body::Incoming,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (hyper::body::Incoming, tokio::task::JoinHandle<()>) {
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (mut sender, conn) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
@@ -1795,7 +2261,10 @@ async fn open_sse_stream(
         .unwrap()
         .unwrap();
     let first_text = std::str::from_utf8(first.data_ref().unwrap()).unwrap();
-    assert!(first_text.contains(": connected"), "unexpected prelude: {first_text}");
+    assert!(
+        first_text.contains(": connected"),
+        "unexpected prelude: {first_text}"
+    );
     (body, conn_task)
 }
 
@@ -1877,9 +2346,19 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
     .await;
 
     // Park env-waiter unbound so it wants early resume on node-park-unblock.
+    let (res_w, op_w) = prepare_boot_gap_reservation(
+        &rpc,
+        "pool-unblock",
+        "env-waiter",
+        "node-donor",
+        "sess-donor",
+        session.epoch(),
+    )
+    .await;
     rpc.park_environment_unbound(
         "env-waiter",
         ParkUnboundRequest {
+            op_id: Some(op_w),
             pool_id: "pool-unblock".into(),
             source_node_id: "node-donor".into(),
             source_node_session: "sess-donor".into(),
@@ -1889,6 +2368,12 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
             park_reason: ParkReason::BootGap,
             active_obligation: true,
             epoch: session.epoch(),
+            reservation_id: Some(res_w),
+            drain_op_id: None,
+            pressure_id: None,
+            orch_lease_epoch: None,
+            orch_lease_owner: None,
+            causal_prev: vec![],
         },
     )
     .await
@@ -2007,7 +2492,7 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
     let (s_409, b_409) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-waiter-blocked/select-and-grant",
+        "/v2/elasticity/migrations/55555555555555555555555555555551/select-and-grant",
         Some(json!({
             "environment_id": "env-waiter",
             "pool_id": "pool-unblock",
@@ -2021,11 +2506,36 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
         })),
     )
     .await;
-    assert_eq!(s_409, 409, "must block select-and-grant while pressure-blocked: {b_409}");
+    assert_eq!(
+        s_409, 409,
+        "must block select-and-grant while pressure-blocked: {b_409}"
+    );
     assert_eq!(b_409["code"], "no_capacity");
 
-    // 3) Open SSE stream, then pause env-filler and call `park-unbound` (NO /memory/confirm!).
+    // 3) Open SSE stream, call `prepare-park(Pressure)` while pressure alert is active,
+    //    then pause env-filler and call `park-unbound` (NO /memory/confirm!).
     let (mut sse_body, _conn) = open_sse_stream(addr, "c1").await;
+    let filler_prep_op = next_op_id();
+    let filler_prep = rpc
+        .prepare_park(
+            "env-filler",
+            PrepareParkRequest {
+                op_id: filler_prep_op.clone(),
+                pool_id: "pool-unblock".into(),
+                source_node_id: "node-park-unblock".into(),
+                source_node_session: "sess-park-unblock".into(),
+                park_reason: ParkReason::Pressure,
+                expected_hint_version: None,
+                drain_op_id: None,
+                pressure_id: None,
+                epoch: session.epoch(),
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
+            },
+        )
+        .await
+        .unwrap();
     let stored_filler = session.get("env-filler").await.unwrap();
     let filler_rt = adx_core::runtime_id("env-filler", filler_assign.generation);
     let mut pause_spec = stored_filler.spec;
@@ -2081,6 +2591,8 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
         Method::POST,
         "/v2/elasticity/environments/env-filler/park-unbound",
         Some(json!({
+            "op_id": filler_prep_op,
+            "reservation_id": filler_prep.reservation_id,
             "pool_id": "pool-unblock",
             "source_node_id": "node-park-unblock",
             "source_node_session": "sess-park-unblock",
@@ -2118,7 +2630,7 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
     let (s_ok, b_ok) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-waiter-unblocked/select-and-grant",
+        "/v2/elasticity/migrations/55555555555555555555555555555552/select-and-grant",
         Some(json!({
             "environment_id": "env-waiter",
             "pool_id": "pool-unblock",
@@ -2132,8 +2644,14 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
         })),
     )
     .await;
-    assert_eq!(s_ok, 200, "select-and-grant must immediately succeed after unblock: {b_ok}");
-    assert_eq!(b_ok["grant"]["target_identity"]["node_id"], "node-park-unblock");
+    assert_eq!(
+        s_ok, 200,
+        "select-and-grant must immediately succeed after unblock: {b_ok}"
+    );
+    assert_eq!(
+        b_ok["grant"]["target_identity"]["node_id"],
+        "node-park-unblock"
+    );
 
     // 5) Isolated park-unbound verification: trigger pressure block on `node-donor` where `env-donor-paused`
     //    is already PAUSED (resources_held=false) and after `env-donor-big` is freed, if `memory_pressure_blocked`
@@ -2162,20 +2680,54 @@ async fn memory_pressure_blocked_auto_unblocks_via_park_unbound_and_restores_adm
         .await
         .unwrap();
 
+    let donor_pid =
+        seed_pressure_alert(&redis.url, "node-donor", "sess-donor", session.epoch()).await;
+    let donor_op = next_op_id();
+    let donor_prep = session
+        .prepare_park(
+            "env-donor-paused",
+            &PrepareParkRequest {
+                op_id: donor_op.clone(),
+                pool_id: "pool-unblock".into(),
+                source_node_id: "node-donor".into(),
+                source_node_session: "sess-donor".into(),
+                park_reason: ParkReason::Pressure,
+                expected_hint_version: None,
+                drain_op_id: None,
+                pressure_id: Some(donor_pid.clone()),
+                epoch: session.epoch(),
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
+            },
+            now_unix_ms(),
+            "test-run",
+            "coord-1",
+        )
+        .await
+        .unwrap();
+
     let outcome = session
         .park_environment_unbound(
             "env-donor-paused",
             &ParkUnboundRequest {
+                op_id: Some(donor_op),
                 pool_id: "pool-unblock".into(),
                 source_node_id: "node-donor".into(),
                 source_node_session: "sess-donor".into(),
                 storage_alias: "shared-jfs".into(),
-                checkpoint_digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-                    .into(),
+                checkpoint_digest:
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
                 manifest: "/shared/env-donor-paused/manifest.json".into(),
                 park_reason: ParkReason::Pressure,
                 active_obligation: true,
                 epoch: session.epoch(),
+                reservation_id: Some(donor_prep.reservation_id),
+                drain_op_id: None,
+                pressure_id: Some(donor_pid),
+                orch_lease_epoch: None,
+                orch_lease_owner: None,
+                causal_prev: vec![],
             },
             now_unix_secs(),
         )
@@ -2245,9 +2797,19 @@ async fn memory_pressure_blocked_auto_unblocks_via_commit_environment_deleted() 
     .with_emergency_headroom_bps(DEFAULT_EMERGENCY_HEADROOM_BPS)
     .await;
 
+    let (del_res, del_op) = prepare_boot_gap_reservation(
+        &rpc,
+        "pool-del",
+        "env-del-waiter",
+        "node-del-donor",
+        "sess-del-donor",
+        session.epoch(),
+    )
+    .await;
     rpc.park_environment_unbound(
         "env-del-waiter",
         ParkUnboundRequest {
+            op_id: Some(del_op),
             pool_id: "pool-del".into(),
             source_node_id: "node-del-donor".into(),
             source_node_session: "sess-del-donor".into(),
@@ -2258,6 +2820,12 @@ async fn memory_pressure_blocked_auto_unblocks_via_commit_environment_deleted() 
             park_reason: ParkReason::BootGap,
             active_obligation: true,
             epoch: session.epoch(),
+            reservation_id: Some(del_res),
+            drain_op_id: None,
+            pressure_id: None,
+            orch_lease_epoch: None,
+            orch_lease_owner: None,
+            causal_prev: vec![],
         },
     )
     .await
@@ -2353,7 +2921,7 @@ async fn memory_pressure_blocked_auto_unblocks_via_commit_environment_deleted() 
     let (s_409, _) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-del-blocked/select-and-grant",
+        "/v2/elasticity/migrations/66666666666666666666666666666661/select-and-grant",
         Some(json!({
             "environment_id": "env-del-waiter",
             "pool_id": "pool-del",
@@ -2430,7 +2998,7 @@ async fn memory_pressure_blocked_auto_unblocks_via_commit_environment_deleted() 
     let (s_ok, b_ok) = http_call(
         addr,
         Method::POST,
-        "/v2/elasticity/migrations/op-del-unblocked/select-and-grant",
+        "/v2/elasticity/migrations/66666666666666666666666666666662/select-and-grant",
         Some(json!({
             "environment_id": "env-del-waiter",
             "pool_id": "pool-del",
@@ -2444,8 +3012,14 @@ async fn memory_pressure_blocked_auto_unblocks_via_commit_environment_deleted() 
         })),
     )
     .await;
-    assert_eq!(s_ok, 200, "select-and-grant must immediately succeed: {b_ok}");
-    assert_eq!(b_ok["grant"]["target_identity"]["node_id"], "node-del-unblock");
+    assert_eq!(
+        s_ok, 200,
+        "select-and-grant must immediately succeed: {b_ok}"
+    );
+    assert_eq!(
+        b_ok["grant"]["target_identity"]["node_id"],
+        "node-del-unblock"
+    );
 }
 
 /// Test 12 (Deadlock Fix c + Custom Policy): `report_environment_memory` auto-clears
@@ -2473,8 +3047,8 @@ async fn report_memory_auto_unblocks_and_custom_policy_window_takes_effect() {
     )
     .await;
 
-    let elastic_spec =
-        make_spec("env-rep-elastic", "tenant-a", 1000, 256).with_elastic_memory(128 * MIB, 32 * MIB);
+    let elastic_spec = make_spec("env-rep-elastic", "tenant-a", 1000, 256)
+        .with_elastic_memory(128 * MIB, 32 * MIB);
     seed_running_env_spec(&session, elastic_spec, "node-rep-unblock").await;
 
     // Simulate node stuck in `memory_pressure_blocked = true` while actual held memory is 128 MiB < 850 MiB.
@@ -2577,7 +3151,14 @@ async fn report_memory_auto_unblocks_and_custom_policy_window_takes_effect() {
     )
     .await;
     assert_eq!(s2, 200, "second report failed: {b2}");
-    assert_eq!(b2["action"], "shrink", "custom 3s/2-sample policy must shrink: {b2}");
+    assert_eq!(
+        b2["action"], "shrink",
+        "custom 3s/2-sample policy must shrink: {b2}"
+    );
     assert_eq!(b2["target_limit_bytes"], 40 * MIB);
-    assert_eq!(b2["booked_bytes"], 128 * MIB, "pessimistic conservation until confirm");
+    assert_eq!(
+        b2["booked_bytes"],
+        128 * MIB,
+        "pessimistic conservation until confirm"
+    );
 }

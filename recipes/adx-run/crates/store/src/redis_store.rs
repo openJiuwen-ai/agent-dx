@@ -73,6 +73,16 @@ fn redis_client(url: &str) -> redis::RedisResult<redis::Client> {
 // only the revision string is decoded, so application u64 fields never pass through Lua numbers.
 const CAS: &str = r#"
 local count = tonumber(ARGV[1])
+-- Each record and index uses two arguments, followed by the time bounds and TTLs.
+local tail = 2 * #KEYS
+local after = tonumber(ARGV[tail+2])
+local before = tonumber(ARGV[tail+3])
+local expirations = cjson.decode(ARGV[tail+4])
+if after or before then
+  local time = redis.call('TIME')
+  local now = tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
+  if (after and now < after) or (before and now >= before) then return 0 end
+end
 for i = count + 1, #KEYS do
   local kind = redis.call('TYPE', KEYS[i]).ok
   local op = ARGV[2*count + 2*(i-count)]
@@ -97,7 +107,12 @@ for i = 1, count do
   if replacement == '#delete' then
     redis.call('DEL', key)
   elseif replacement ~= '' then
-    redis.call('SET', key, replacement)
+    local expiration = expirations[tostring(i)]
+    if expiration then
+      redis.call('SET', key, replacement, 'PX', expiration)
+    else
+      redis.call('SET', key, replacement)
+    end
   end
 end
 for i = count + 1, #KEYS do
@@ -107,6 +122,16 @@ for i = count + 1, #KEYS do
   else redis.call(op, KEYS[i], member) end
 end
 return 1
+"#;
+
+// A nil MGET entry is either missing or the wrong type. Check only
+// ambiguous entries, in one bounded round trip, preserving WRONGTYPE.
+const CHECK_MISSING: &str = r#"
+local result = {}
+for i, key in ipairs(KEYS) do
+  result[i] = redis.call('GET', key) or false
+end
+return result
 "#;
 
 const PAGE: &str = r#"
@@ -244,7 +269,11 @@ impl RedisRepository {
             if state.connection.is_none() {
                 let connection = self
                     .client
-                    .get_multiplexed_async_connection()
+                    .get_multiplexed_async_connection_with_config(
+                        &redis::AsyncConnectionConfig::new()
+                            .set_connection_timeout(Some(self.timeout))
+                            .set_response_timeout(Some(self.timeout)),
+                    )
                     .await
                     .map_err(|_| Error::Unavailable("Redis reconnect failed".into()))?;
                 state.generation = state.generation.wrapping_add(1);
@@ -303,6 +332,106 @@ impl RedisRepository {
 
 #[async_trait]
 impl Repository for RedisRepository {
+    async fn time_ms(&self) -> Result<u64> {
+        let (seconds, micros): (u64, u64) = self.execute(redis::cmd("TIME"), false).await?;
+        seconds
+            .checked_mul(1_000)
+            .and_then(|value| value.checked_add(micros / 1_000))
+            .ok_or_else(|| Error::Corrupt("Redis clock outside the supported range".into()))
+    }
+    async fn catalog_keys(
+        &self,
+        kind: &str,
+        parts: &[&str],
+        last: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let prefix = format!("{}{}", self.prefix, Key::prefix(kind, parts)?);
+        let suffix = Key::suffix(last)?;
+        let pattern = format!("{prefix}*{suffix}");
+        let reader = self.background();
+        let enumeration = async {
+            let mut cursor = 0u64;
+            let mut unique = std::collections::BTreeSet::new();
+            let mut key_bytes = 0usize;
+            loop {
+                let mut command = redis::cmd("SCAN");
+                command
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&pattern)
+                    .arg("COUNT")
+                    .arg(256);
+                let (next, keys): (u64, Vec<String>) = reader.execute(command, false).await?;
+                for key in keys {
+                    if !key.starts_with(&prefix) || !key.ends_with(&suffix) {
+                        return Err(Error::Corrupt("catalog key mismatch".into()));
+                    }
+                    let key = &key[self.prefix.len()..];
+                    if unique.insert(key.to_owned()) {
+                        key_bytes = key_bytes.saturating_add(key.len());
+                    }
+                    if unique.len() > 100_000 || key_bytes > 32 * 1024 * 1024 {
+                        return Err(Error::Invalid("catalog too large, narrow the query".into()));
+                    }
+                }
+                cursor = next;
+                if cursor == 0 {
+                    break;
+                }
+            }
+            Ok(unique.into_iter().collect())
+        };
+        // Each command still uses the configured connection timeout.
+        tokio::time::timeout(self.timeout.max(Duration::from_secs(10)), enumeration)
+            .await
+            .map_err(|_| Error::Unavailable("catalog enumeration timed out".into()))?
+    }
+    async fn catalog_records(&self, keys: &[String]) -> Result<Vec<(String, Record)>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if keys.len() > adx_agent_core::limits::BINDING_PAGE_SIZE {
+            return Err(Error::Invalid("catalog batch too large".into()));
+        }
+        let reader = self.background();
+        let batch: Vec<_> = keys
+            .iter()
+            .map(|key| format!("{}{key}", self.prefix))
+            .collect();
+        let mut records = Vec::with_capacity(batch.len());
+        let mut command = redis::cmd("MGET");
+        command.arg(&batch);
+        let mut values: Vec<Option<Vec<u8>>> = reader.execute(command, false).await?;
+        if values.len() != batch.len() {
+            return Err(Error::Corrupt("invalid catalog read length".into()));
+        }
+        let missing: Vec<_> = values
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.is_none().then_some(i))
+            .collect();
+        if !missing.is_empty() {
+            let mut check = redis::cmd("EVAL");
+            check.arg(CHECK_MISSING).arg(missing.len());
+            for &i in &missing {
+                check.arg(&batch[i]);
+            }
+            let replacements: Vec<Option<Vec<u8>>> = reader.execute(check, false).await?;
+            if replacements.len() != missing.len() {
+                return Err(Error::Corrupt("invalid catalog recheck length".into()));
+            }
+            for (i, value) in missing.into_iter().zip(replacements) {
+                values[i] = value;
+            }
+        }
+        for (key, raw) in batch.iter().zip(values) {
+            let Some(raw) = raw else { continue };
+            let value = serde_json::from_slice(&raw).map_err(|e| Error::Corrupt(e.to_string()))?;
+            records.push((key[self.prefix.len()..].to_owned(), value));
+        }
+
+        Ok(records)
+    }
     async fn get(&self, key: &Key) -> Result<Option<Record>> {
         let mut command = redis::cmd("GET");
         command.arg(self.key(key));
@@ -349,6 +478,30 @@ impl Repository for RedisRepository {
                 command.arg(&edit.member);
             }
         }
+        command
+            .arg(
+                tx.not_before_unix_ms
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            )
+            .arg(
+                tx.before_unix_ms
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            );
+        let expirations: std::collections::BTreeMap<_, _> = tx
+            .checks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, check)| {
+                let ttl = tx.expirations.get(&check.key)?;
+                Some(((index + 1).to_string(), ttl.to_string()))
+            })
+            .collect();
+        command.arg(
+            serde_json::to_string(&expirations)
+                .map_err(|error| Error::Invalid(error.to_string()))?,
+        );
         let result: i64 = self.execute(command, true).await?;
         match result {
             0 => Ok(false),

@@ -57,6 +57,25 @@ pub struct ObjectCheckpointStore {
 pub(super) fn invalid(message: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("checkpoint object: {message}"))
 }
+pub(super) async fn read_limited(
+    object: object_store::GetResult,
+    limit: usize,
+    too_large: impl Fn() -> Error,
+) -> Result<Vec<u8>> {
+    if object.meta.size > limit as u64 {
+        return Err(too_large());
+    }
+    let mut stream = object.into_stream();
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.try_next().await.map_err(io_error)? {
+        if data.len().saturating_add(chunk.len()) > limit {
+            return Err(too_large());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
 fn relative(path: &str) -> Result<()> {
     if path.is_empty()
         || path.contains('\\')
@@ -141,17 +160,7 @@ impl ObjectCheckpointStore {
             .get(&self.key(&a.location, "manifest.json"))
             .await
             .map_err(io_error)?;
-        if result.meta.size > MANIFEST_LIMIT as u64 {
-            return Err(invalid("manifest too large"));
-        }
-        let mut stream = result.into_stream();
-        let mut data = Vec::new();
-        while let Some(chunk) = stream.try_next().await.map_err(io_error)? {
-            if data.len().saturating_add(chunk.len()) > MANIFEST_LIMIT {
-                return Err(invalid("manifest too large"));
-            }
-            data.extend_from_slice(&chunk);
-        }
+        let data = read_limited(result, MANIFEST_LIMIT, || invalid("manifest too large")).await?;
         let m: Manifest = serde_json::from_slice(&data).map_err(invalid)?;
         Self::validate_manifest(&m, a)?;
         Ok(m)
@@ -381,6 +390,16 @@ fn inventory(root: &Path) -> Result<FileInventory> {
 }
 #[async_trait]
 impl CheckpointAccess for ObjectCheckpointStore {
+    fn execd_store(&self) -> Result<super::execd::Store> {
+        if self.shared_scope().is_none() {
+            return Err(invalid("Execd archive needs a pinned S3 endpoint"));
+        }
+        Ok(super::execd::Store::Object(
+            self.remote.clone(),
+            self.prefix.clone(),
+        ))
+    }
+
     fn storage_alias(&self) -> &str {
         &self.alias
     }

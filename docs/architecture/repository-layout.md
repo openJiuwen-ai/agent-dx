@@ -19,7 +19,7 @@ API Server 仍保留原有九条 `/api/agent` 兼容转发路由，由 `agent_ad
 
 平台内部以 **Environment + Runtime** 建模。Environment 是跨节点、暂停恢复和故障接管期间保持不变的逻辑身份，持有期望规格、生命周期、归属和 checkpoint 引用；Runtime 是运行时后端在某个节点创建的一次物理执行，具有独立 `runtime_id`，重启、恢复或接管时可以替换。二者通过 `RuntimeIdentity { environment_id, runtime_id, ownership_generation }` 绑定，adxlet 只允许当前 generation 的 Runtime 对外提供服务。
 
-Coordinator 在启动或权威写入恢复时从 Redis 载入记录。进程内权威恢复串行执行，失败后退避重试。单个挂卷 Environment 的分配和生命周期提交点查涉及的控制记录、引用和卷，占用校验与状态仍通过同一 Redis CAS 提交。正常节点对账使用提交后同步更新的缓存，只比较归属、版本及制品引用。Autoscaling 归属查询使用提交目录快照，在权威恢复期间返回不可用。节点启动／会话恢复执行完整运行时对账；进程 crash 或 preserve 重启后，旧会话未过期且未退役、相同节点 ID 与 RPC/Relay 地址经身份校验通过时，才可接管现存 Runtime。adxctl 默认 preserve 向 adxlet 发送 SIGUSR1，关闭准入并保留节点会话，Relay 排水期间继续心跳；显式 drain 清理成功后发送 SIGTERM，执行 planned unregister 并使旧 owner 会话失效；直接向 adxlet 发送 SIGTERM/SIGINT 同样表示 planned departure；节点或后端计划升级先 Pause 并确认持久化恢复点，或迁移／删除实例完成排空，再退出升级和恢复。正常生命周期由 Execd 主动控制流、Relay 活动增量、后端退出通知及 owner 内存中的每实例单调时钟推进；独立资源采样默认每 15 秒采集 CPU、内存，不推进生命周期。异常断流先等待重连，再按需确认后端状态；创建结果不明确时保留带退避的定向清理重试。部署要求配置 `runtime_control`，并同步更新 rootfs 中的 Execd。
+Coordinator 在启动或权威写入恢复时从 Redis 载入记录。进程内权威恢复串行执行，失败后退避重试。单个挂卷 Environment 的分配和生命周期提交点查涉及的控制记录、引用和卷，占用校验与状态仍通过同一 Redis CAS 提交。正常节点对账使用提交后同步更新的缓存，只比较归属、版本及制品引用。Autoscaling 归属查询使用提交目录快照，在权威恢复期间返回不可用。节点启动／会话恢复执行完整运行时对账；进程 crash 或 preserve 重启后，旧会话未过期且未退役、相同节点 ID 与 RPC/Relay 地址经身份校验通过时，才可接管现存 Runtime。adxctl 默认 preserve 向 adxlet 发送 SIGUSR1，关闭准入并保留节点会话，Relay 排水期间继续心跳；显式 drain 清理成功后发送 SIGTERM，执行 planned unregister 并使旧 owner 会话失效；直接向 adxlet 发送 SIGTERM/SIGINT 同样表示 planned departure；节点或后端计划升级先 Pause 并确认持久化恢复点，或迁移／删除实例完成排空，再退出升级和恢复。正常生命周期由 Execd 主动控制流、Relay 活动增量、后端退出通知及 owner 内存中的每实例单调时钟推进；独立资源采样默认每 15 秒采集 CPU、内存，不推进生命周期。异常断流先等待重连，再按需确认后端状态；创建结果不明确时保留带退避的定向清理重试。部署要求配置 `runtime_control`，并随节点部署配套的 Execd。
 
 adxlet 接管先完成权威目录、资源计账和 Relay 路由目录同步，再由各 Environment 控制器恢复运行及开放路由。单个环境恢复失败由后续周期定向重试，不重复整节点启动对账。计时器交接快照在第一阶段完成后消费一次；尚未消费便再次 Preserve 退出时保留原快照和计时起点，避免覆盖动态超时。
 
@@ -71,6 +71,7 @@ agent-dx/
 │   ├── adxlet/                   # Rust 本机生命周期和后端/存储适配
 │   ├── crates/
 │   │   ├── core/                  # Environment、资源、恢复点、调度纯类型
+│   │   ├── credential-provider/   # 访问控制凭据提供方（mock）与租约缓存
 │   │   ├── protocol/              # gRPC 生成、转换与组件身份
 │   │   ├── discovery/             # Redis 服务地址发现
 │   │   └── scheduling/            # Filter / Score、快照与查询索引
@@ -95,6 +96,7 @@ agent-dx/
 │   │   ├── src/                   # contract、http、clients、operations
 │   │   ├── tests/                 # HTTP 契约与校验
 │   │   └── docs/                  # Environment HTTP 支持范围
+│   ├── egress/                    # 节点本地 Egress 数据面 adx-egress：选择性引流接入、静态规则裁决、HTTP 转发与控制契约服务端
 │   └── src/
 │       ├── common/                # Gateway 内部监听、路由与数据面协议
 │       ├── ingress/               # 环境路由订阅、认证、连接池、IngressExtension、反向代理与文件接入
@@ -179,7 +181,11 @@ Proxy 首次启动关闭 Environment 准入，adxlet 完成权威对账与全量
 
 ## 构建、部署和验收
 
-Rust 共用根 Cargo workspace，Python 工具独立打包；外部 sandboxd 按其锁定版本构建。`adxctl` 是平台运维 CLI，支持 validate/render/run/start/status/stop；`adxadmin` 是只访问公开 HTTPS API 的平台无关 Python 管理 CLI。统一平台包带控制面、Gateway、`adxctl`、静态 Execd、Environment SDK、EROFS 运行环境和锁定 Redis；`adxadmin` 以独立 wheel 发布。平台可选择外部 Redis，sandboxd 始终由部署环境托管。运行环境也可使用不可变 OCI image；自定义用户镜像从同一环境只读挂载 `/__adx`。
+Rust 共用根 Cargo workspace，Python 工具独立打包；外部 sandboxd 按其锁定版本构建。`adxctl` 是平台运维 CLI，支持 validate/render/run/start/status/stop；`adxadmin` 是只访问公开 HTTPS API 的平台无关 Python 管理 CLI。统一平台包带控制面、Gateway、`adxctl`、静态 Execd、Environment SDK、EROFS 运行环境和锁定 Redis；`adxadmin` 以独立 wheel 发布。平台可选择外部 Redis，sandboxd 始终由部署环境托管。运行环境也可使用不可变 OCI image；本地 runsc 部署对默认根和自定义用户镜像都只读挂载独立的 `/__adx` 和 `/__adx_init`。
+
+Linux 包只构建一份不含 Execd 的根文件系统。普通 runsc 节点对默认根和自定义根均[独立挂载](../deployment/runtime-environment.md)只读 init 和按 SHA-256 安装的 Execd。只有 PID 1 进入 sealed memfd。
+
+本地 runsc bind 部署使用分布式文件系统或固定 endpoint 的 S3 快照后端时默认启用历史归档。节点在共享 checkpoint 时将实例实际挂载的 Execd 按 ELF 的 SHA-256 归档到同一存储范围。归档先于运行时 Prepare，升级迁移时还先于停止接收新连接。Coordinator 在 Pause 前依据源节点归档能力和实例所用版本预选目标，在提交归属时复核实际恢复点。只有确认归档的共享恢复点才允许选用提供历史下载能力的其他版本节点。目标 Adxlet 在实际恢复时按需下载原始 ELF，并与快照记录的 SHA-256 核对。恢复和再次拍快照都沿用原版本。
 
 普通进程与 Pod 内都使用相同组件和 supervisor。Buildkite 先构建，再发布不可变镜像，最后独立执行 K8s 八组用例及清理。[Buildkite #30](../testing/2026-09-18-runtime-environment-k8s.md) 已验证 Rust API Server、本地优先创建及 OCI default/runtime-only/custom 三种环境路径；两个 Pod 同宿主。本地 FC 与基础 K8s 分开统计，实际未完成项和后置项见 [路线图](../testing/control-plane-roadmap.md)。
 
@@ -187,7 +193,7 @@ Rust 共用根 Cargo workspace，Python 工具独立打包；外部 sandboxd 按
 
 Coordinator/adxlet 的 Environment 数、资源预留与使用量，Ingress/Relay 的连接、流量与请求指标由各自 `/metrics` 导出。Trace 由组件 OpenTelemetry SDK 经 OTLP/HTTP 发往外部 Collector；结构化 stdout 由 supervisor 滚动压缩，Collector filelog 采集。Pod 可部署 Collector sidecar，进程环境独立托管。统一实时 Trace 队列丢弃指标已后置，不能与已有导出失败计数混同。
 
-Jiuwenbox 接入路径和验收边界见 [Jiuwenbox P0](../testing/jiuwenbox-runtime.md)。正常创建经 Jiuwenbox，Conch 原生 UDS 仅用于失联后的发现和清理。此驱动不提供 checkpoint；EROFS 先挂载到宿主，再通过 bind／virtiofs 暴露给沙箱。
+Jiuwenbox 接入路径和验收边界见 [Jiuwenbox P0](../testing/jiuwenbox-runtime.md)。正常创建经 Jiuwenbox，Conch 原生 UDS 仅用于失联后的发现和清理。此驱动不提供 checkpoint。Supervisor 和 Conch 通过 bind 或 virtiofs 只读挂载节点的 Execd 目录并直接启动。
 
 ## Checkpoint 存储边界
 

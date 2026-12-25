@@ -47,7 +47,7 @@ def _render_core(mode="standalone"):
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
 
-def _render_run(extra=None):
+def _render_run(extra=None, *, shared=False):
     args = [
         "template",
         "adx-run",
@@ -55,6 +55,8 @@ def _render_run(extra=None):
         "--set",
         "images.run=example.invalid/adx-run:v1",
     ]
+    if shared:
+        args.extend(["--set-json", "run.shared_pool={}"])
     for item in extra or []:
         args.extend(["--set", item])
     result = _helm(args)
@@ -67,7 +69,60 @@ def _by_kind_name(docs):
     return {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
 
 
+class ConsoleChartTests(unittest.TestCase):
+    def render(self, release, *values):
+        return _helm([
+            "template", release, str(ROOT / "recipes/adx-run/console/deploy"),
+            "--set", "image.repository=example.invalid/console,image.tag=v1", *values,
+        ])
+
+    def test_isolated_secrets_and_probes(self):
+        for release in ("first", "second"):
+            result = self.render(release)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deployment = next(d for d in yaml.safe_load_all(result.stdout) if d["kind"] == "Deployment")
+            spec = deployment["spec"]["template"]["spec"]
+            secrets = [v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v]
+            self.assertEqual(secrets, [f"{release}-{part}" for part in ("config", "credentials", "tls")])
+            for container in spec["containers"]:
+                for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
+                    self.assertIn(probe, container)
+            proxy = next(d for d in yaml.safe_load_all(result.stdout) if d["kind"] == "ConfigMap")
+            self.assertIn("$binary_remote_addr", proxy["data"]["nginx.conf"])
+            self.assertIn("limit_req_status 429", proxy["data"]["nginx.conf"])
+            self.assertRegex(spec["containers"][1]["image"], r"@sha256:[a-f0-9]{64}$")
+
+    def test_console_pod_security_options(self):
+        for profile in ({"type": "RuntimeDefault"}, {"type": "Localhost", "localhostProfile": "profiles/app.json"}):
+            options = {"supplementalGroups": [1001, 1002], "seccompProfile": profile}
+            result = self.render("first", "--set-json", "securityContext=" + json.dumps(options))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deployment = next(d for d in yaml.safe_load_all(result.stdout) if d["kind"] == "Deployment")
+            context = deployment["spec"]["template"]["spec"]["securityContext"]
+            for key, value in options.items():
+                self.assertEqual(context[key], value)
+            self.assertTrue(context["runAsNonRoot"])
+
+    def test_schema_rejects_invalid_inputs(self):
+        for value in ("image.tag=bad tag", "securityContext.runAsUser=0", "proxyImage=bad image",
+                      "legacyImage=v1", "image.legacyTag=v1", "securityContext.extra=true",
+                      "securityContext.supplementalGroups[0]=-1", "securityContext.seccompProfile.type=invalid",
+                      "securityContext.seccompProfile.type=Localhost"):
+            self.assertNotEqual(self.render("first", "--set", value).returncode, 0)
+
+
 class AdxRunHelmChartTests(unittest.TestCase):
+    def test_session_store_requires_explicit_pool_configuration(self):
+        for shared in (False, True):
+            docs = _render_run(shared=shared)
+            config = next(json.loads(doc["data"]["agent.json"]) for doc in docs
+                          if doc["kind"] == "ConfigMap" and "agent.json" in doc["data"])
+            self.assertEqual("session_store" in config, shared)
+            if shared:
+                discovery = config["activator"]["discovery"]
+                self.assertEqual(config["session_store"],
+                                 {k: v for k, v in discovery.items() if k != "refresh_seconds"})
+
     def test_run_ingress_mounts_configured_certificate_keys(self):
         objects = _render_run(extra=[
             "secrets.ingress_cert_key=run-ingress.pem",

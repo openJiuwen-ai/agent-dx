@@ -87,6 +87,18 @@ impl sandbox_service_server::SandboxService for Proxy {
     ) -> Result<Response<SetNetworkPolicyResponse>, Status> {
         self.client.clone().set_network_policy(request).await
     }
+    async fn get_capabilities(
+        &self,
+        request: Request<GetCapabilitiesRequest>,
+    ) -> Result<Response<GetCapabilitiesResponse>, Status> {
+        self.client.clone().get_capabilities(request).await
+    }
+    async fn update_memory_limits(
+        &self,
+        request: Request<UpdateMemoryLimitsRequest>,
+    ) -> Result<Response<UpdateMemoryLimitsResponse>, Status> {
+        self.client.clone().update_memory_limits(request).await
+    }
 }
 
 async fn cycle(authority: &mut authority::Fixture, node: &adxlet::Adxlet) -> Result<(), Status> {

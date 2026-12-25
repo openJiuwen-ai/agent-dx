@@ -18,6 +18,7 @@ case "${1:-rust}" in
   *) echo 'unknown image kind' >&2; exit 2 ;;
 esac
 mkdir -p "$output"
+rm -f "$output/result.json"
 daemon_pid=''
 cleanup() {
   if [[ -n "$daemon_pid" ]]; then
@@ -63,8 +64,23 @@ suffix=""
 [[ $arch == amd64 ]] || suffix="-$arch"
 tag="$repository:${BUILDKITE_COMMIT:0:12}$suffix"
 cache_tag="$repository:buildcache$suffix"
+recipe_sha256=$(python3 - "$recipe_file" <<'PY'
+import hashlib, sys
+digest = hashlib.sha256()
+with open(sys.argv[1], 'rb') as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+        digest.update(chunk)
+print(digest.hexdigest())
+PY
+)
 verify_image() {
   docker run --rm --platform "$platform" "$1" "$verifier"
+  local actual
+  actual=$(docker image inspect "$1" --format '{{ index .Config.Labels "org.openjiuwen.adx.dockerfile-sha256" }}')
+  if [[ $actual != "$recipe_sha256" ]]; then
+    echo "Dockerfile digest mismatch for $1" >&2
+    return 1
+  fi
 }
 
 normalize_platform() {
@@ -140,6 +156,7 @@ if [[ ${1:-rust} == rust && -n ${ADX_REDIS_SOURCE_ARCHIVE:-} ]]; then
   cp "$ADX_REDIS_SOURCE_ARCHIVE" build/images/source-cache/redis-7.2.5.tar.gz
 fi
 docker build --progress=plain --provenance=false --platform "$platform" \
+  --label "org.openjiuwen.adx.dockerfile-sha256=$recipe_sha256" \
   --build-arg BUILDKIT_INLINE_CACHE=1 --cache-from "$cache_tag" \
   --build-arg "BASE=$source_image" --build-arg "TARGETARCH=$arch" "${build_args[@]}" -f "$recipe_file" -t "$tag" .
 verify_image "$tag"
@@ -153,15 +170,6 @@ docker image rm "$tag" >/dev/null
 docker pull "$published"
 verify_image "$published"
 
-recipe_sha256=$(python3 - "$recipe_file" <<'PY'
-import hashlib, sys
-digest = hashlib.sha256()
-with open(sys.argv[1], 'rb') as handle:
-    for chunk in iter(lambda: handle.read(1024 * 1024), b''):
-        digest.update(chunk)
-print(digest.hexdigest())
-PY
-)
 python3 - "$output/result.json" "$source_image" "$published" "$platform" "$recipe_sha256" <<'PY'
 import json, os, sys
 path, source, published, platform, recipe = sys.argv[1:]

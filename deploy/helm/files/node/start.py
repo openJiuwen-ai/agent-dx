@@ -73,7 +73,14 @@ def checkpoint_environment(directory):
 
 def prepare_sandboxd_config():
     R.mkdir(exist_ok=True)
-    for filename in ('config.toml', 'registry.json', 'oss.json', 'oss_auths.json'):
+    config = (BOOTSTRAP / 'config.toml').read_text()
+    if '${ADX_NODE_HOST}' in config:
+        address = ip_address(os.environ['POD_IP'])
+        if address.version != 4:
+            raise RuntimeError('selective egress requires an IPv4 Pod address')
+        config = config.replace('${ADX_NODE_HOST}', str(address))
+    (R / 'config.toml').write_text(config)
+    for filename in ('registry.json', 'oss.json', 'oss_auths.json'):
         shutil.copyfile(BOOTSTRAP / filename, R / filename)
     resolver = (BOOTSTRAP / 'resolv.conf').read_text()
     if not N.get('dns_address'):

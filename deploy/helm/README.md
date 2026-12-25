@@ -21,6 +21,20 @@ helm lint --strict deploy/helm -f deploy/helm/examples/minimal/values.yaml
 helm template agent-dx deploy/helm -f deploy/helm/examples/minimal/values.yaml
 ```
 
+Build the node image with `python3 /package/lib/package_manifest.py --host-architecture --install-prefix /opt/adx /package` as root.
+Keep the installed `/opt/adx/runtime/init`, `/opt/adx/runtime/execd/<sha256>` and RootFS.
+Both the control and node images need the release manifest at `/opt/adx/manifest.json`.
+Set `runtime_payload_path` to the installed `/opt/adx/runtime/<rootfs-sha256>.erofs`.
+The chart selects bind mounts by default. `adxctl` reads the Execd digest from the manifest.
+For runsc bind mounts, adxlet defaults to a 512 MiB history cache per node
+with `distributed_fs` or `s3` checkpoint storage with an explicit endpoint.
+Other configurations default to disabled. Set `node.execd_cache_bytes` to
+at least 134217728 bytes (128 MiB) or to `0` to disable archiving and downloading.
+When enabled, both daemons must see the node-private Execd directory at the
+same path and adxlet must be able to write there. An archive failure blocks
+the shared checkpoint.
+See [recovery and rollback](../../docs/deployment/runtime-environment.md).
+
 Start with the [minimal values](examples/minimal/values.yaml) and replace the image and EROFS placeholders before installation. This example uses local sandbox storage. For SFS, set `node.sfs.enabled: true` and provide `sfs.server` and `sfs.export_path` for your environment. Coordinator's default `sfs` domain assigns tenant storage under `<release-namespace>/workspaces`. In API Key mode, use the bootstrap admin credential (`admin-key`) through the API Server management Service to create tenant keys with [adxadmin](../../docs/deployment/adxadmin.md).
 
 The Node runtime uses `images.node` or its `images.adx-node` override. Helm renders its deployment config, sandboxd config, and sandbox resolver options into the Node ConfigMap. At Pod startup, Node reads its identity and IP from the Downward API, reads credentials from mounted Secrets, and uses the Pod DNS when `node.dns_address` is unset. Node uses a single runtime image and can be installed independently of the control-plane images.
@@ -119,6 +133,15 @@ time-based eviction. Disk pressure can still evict unreferenced entries.
 ## Node checkpoint recovery
 
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.
+
+## Egress access control
+
+The opt-in `node.egress` section configures Relay's Linux TPROXY listener
+(default `0.0.0.0:19004`). The chart selects bpfnat, enables the sandboxd ACL
+even when `sandbox_network.enabled` is false and sets `selective_egress_port`
+to the listener port. Node startup binds sandboxd `trusted_local_endpoints` to the Pod IPv4 and runtime control port. Execd connects directly, not through Relay. Drain and upgrade sandboxd to a build supporting this setting before updating ADX. Pod NetworkPolicy settings are unchanged. The chart configures runsc. Use a sandboxd build advertising selective delivery for that runtime and use its DNS proxy for sandbox lookups. The default pinned backend lacks this capability. See
+[the deployment requirements](../../docs/testing/relay-process-modes.md#egress-数据面的托管).
+Headers are plain configuration. Do not put secrets in these rules.
 
 ## Sandbox ACL and Node Pod egress
 

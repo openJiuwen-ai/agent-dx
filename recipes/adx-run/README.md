@@ -29,10 +29,13 @@
 2. `adx-activator` 解析实际模板版本和服务端口，为该身份创建或复用绑定，并通过 Environment API 申请运行环境。
 3. 环境就绪后，入口把请求转发给镜像中的业务服务。再次访问时沿用同一模板目标和绑定 ID。
 
+共享服务模板可通过别名启用实例池。Run Ingress 在显式配置的 Session 存储中为 HTTP、SSE 和 WebSocket 转发预留并结算名额。Activator 从 Redis 恢复池状态，按池汇集新会话需求，隔离失效成员并补足可服务容量。Environment 生命周期由 Core 管理。共享会话由 `X-ADX-Session` 请求头指定。仅带业务查询参数 `sessionId` 的请求沿用普通 AgentBinding 路径。[共享别名的 Session 请求](reference.md#共享别名的-session-请求)
+
 ## 接入与部署资料
 
 | 要了解的内容 | 文档 |
 | --- | --- |
+| 管理台登录、模板与别名配置、Binding 和环境状态查询 | [Agent 管理台](console/README.md) |
 | 认证、模板和绑定管理、HTTP、WebSocket 与 SSH 接入 | [接口与配置参考](reference.md) |
 | 镜像入口、Golden Snapshot、挂载、受管卷和自动暂停 | [模板与运行环境配置](reference.md#镜像启动与-environment-配置) |
 | Helm 安装、多租户与 TLS | [部署说明](deploy/README.md#helm-部署)、[多租户部署](deploy/README.md#多租户部署)、[TLS 部署](deploy/README.md#tls-部署) |

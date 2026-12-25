@@ -46,6 +46,12 @@ pub struct Authority {
 }
 #[async_trait]
 impl pb::coordinator_service_server::CoordinatorService for Authority {
+    async fn get_capabilities(
+        &self,
+        _: Request<pb::GetCapabilitiesRequest>,
+    ) -> Result<Response<pb::GetCapabilitiesResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     async fn unregister_node(
         &self,
         request: Request<pb::UnregisterNodeRequest>,
@@ -294,6 +300,12 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         &self,
         _: Request<pb::CommitEnvironmentRequest>,
     ) -> Result<Response<pb::CommitEnvironmentResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    async fn report_memory_batch(
+        &self,
+        _: Request<pb::MemoryBatchRequest>,
+    ) -> Result<Response<pb::MemoryBatchResponse>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
 }

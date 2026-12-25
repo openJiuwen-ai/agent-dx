@@ -10,6 +10,7 @@ pub mod autoscaling;
 #[cfg(test)]
 mod central_round_tests;
 pub mod elasticity;
+pub mod forecast;
 mod host_path_policy;
 mod journal;
 pub mod lease;
@@ -96,6 +97,7 @@ impl SchedulingFailureView {
 }
 
 pub struct Coordinator {
+    pacing: adx_core::admission::Pacing,
     shards: Vec<ShardScheduler>,
     node_shards: BTreeMap<String, usize>,
     requests: BTreeMap<String, (usize, EnvironmentSpec)>,
@@ -128,6 +130,8 @@ impl VolumePlacement {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingRequest {
+    pub demand: adx_core::Resources,
+    pub recovery: bool,
     pub spec: EnvironmentSpec,
     pub enqueue_time_millis: u64,
 }
@@ -304,6 +308,7 @@ impl Coordinator {
         }
         let framework = Arc::new(framework);
         Ok(Self {
+            pacing: adx_core::admission::Pacing::configured()?,
             shards: (0..shard_count)
                 .map(|_| ShardScheduler::new(framework.clone()))
                 .collect(),
@@ -403,6 +408,7 @@ impl Coordinator {
             return Err(Error::Conflict);
         }
         let mut canonical = queued.clone();
+        canonical.scheduling.recovering = false;
         canonical.scheduling.required_node = spec.scheduling.required_node.clone();
         if !canonical
             .scheduling
@@ -448,16 +454,48 @@ impl Coordinator {
         } else {
             None
         };
-        let shard = preferred.unwrap_or_else(|| {
-            // Affinity-selected requests do not advance ordinary shard rotation.
-            let shard = self.next_shard;
-            self.next_shard = (shard + 1) % self.shards.len();
+        let shard = if let Some(shard) = preferred {
             shard
-        });
+        } else {
+            let ordinary = self.next_shard;
+            let shard = if !recovery
+                && spec.execution.demand_admission
+                && self.shards.len() > 1
+                && self.shards[ordinary].has_forecast()
+            {
+                self.return_aware_shard(&spec, ordinary)?
+            } else {
+                ordinary
+            };
+            self.next_shard = (ordinary + 1) % self.shards.len();
+            shard
+        };
         self.requests.insert(spec.id.clone(), (shard, spec.clone()));
         self.shards[shard].enqueue(spec, recovery);
         self.wake(shard);
         Ok(shard)
+    }
+
+    // Preserve rotation when the original shard still fits, or every
+    // feasible shard is expecting returns. Only probe others on a conflict.
+    fn return_aware_shard(&mut self, spec: &EnvironmentSpec, ordinary: usize) -> Result<usize> {
+        let excluded = BTreeSet::new();
+        let mut fallback = None;
+        for offset in 0..self.shards.len() {
+            let id = (ordinary + offset) % self.shards.len();
+            if let Some((score, _)) = self.shards[id].best_candidate(
+                spec,
+                &self.snapshot,
+                &excluded,
+                self.volume_placement.get(&spec.id),
+            )? {
+                if score.preferred {
+                    return Ok(id);
+                }
+                fallback.get_or_insert(id);
+            }
+        }
+        Ok(fallback.unwrap_or(ordinary))
     }
 
     /// Use the same hard filters and score for Snapshot affinity and queued
@@ -488,7 +526,7 @@ impl Coordinator {
         excluded: &BTreeSet<String>,
         skip: Option<usize>,
     ) -> Result<Option<(String, usize)>> {
-        let mut best: Option<(u64, String, usize)> = None;
+        let mut best: Option<(shard::PlacementScore, String, usize)> = None;
         for (id, shard) in self.shards.iter_mut().enumerate() {
             if skip == Some(id) {
                 continue;
@@ -511,6 +549,7 @@ impl Coordinator {
 
     fn defer_or_transfer(&mut self, shard: usize, entry: queue::Entry) -> Result<()> {
         if entry.spec.snapshot_id.is_none()
+            && !entry.spec.execution.demand_admission
             && !self.volume_placement.contains_key(&entry.spec.id)
             && !self.recovery_requests.contains(&entry.spec.id)
         {
@@ -705,12 +744,29 @@ impl Coordinator {
             .map(ShardScheduler::pending)
             .ok_or(Error::NotFound)
     }
+    // Compute once per queue snapshot. Prefer a measured runsc node to an idle
+    // one. With no inventory, request one discovery probe at wire precision.
+    fn runsc_startup(&self) -> adx_core::admission::Startup {
+        self.shards
+            .iter()
+            .flat_map(ShardScheduler::runsc_startups)
+            .max_by_key(|(sampled, cost)| (*sampled, cost.memory_bytes, cost.cpu_millis))
+            .map(|(_, cost)| cost)
+            .unwrap_or(adx_core::admission::Startup {
+                cpu_millis: 1,
+                memory_bytes: 1 << 20,
+            })
+    }
+
     pub fn pending_requests(&self) -> Vec<PendingRequest> {
+        let estimate = self.runsc_startup();
         let mut requests = self
             .shards
             .iter()
             .flat_map(ShardScheduler::pending_requests)
             .map(|entry| PendingRequest {
+                demand: entry.spec.scheduling_demand(estimate),
+                recovery: entry.recovery,
                 spec: entry.spec.clone(),
                 enqueue_time_millis: entry.enqueue_time_millis,
             })
@@ -789,7 +845,16 @@ impl Coordinator {
         } else {
             (self.config.max_attempts, self.config.max_duration)
         };
+        let mut parked = false;
         while self.shards[shard].remaining_sweep() {
+            // The generic RPC driver can take over a central queue. It must
+            // park on the same exhausted budget as the batch actor. Otherwise
+            // every scan limit looks like progress to all fallback waiters.
+            // Multiple shards still have to consider transfers.
+            if self.shards.len() == 1 && self.shards[shard].demand_blocked() {
+                parked = true;
+                break;
+            }
             if outcome.attempted >= max_attempts
                 || outcome.assignments.len() >= max_assignments
                 || started.elapsed() >= max_duration
@@ -850,7 +915,8 @@ impl Coordinator {
                 }
             }
         }
-        if outcome.error.is_none()
+        if !parked
+            && outcome.error.is_none()
             && (outcome.yielded
                 || self.shards[shard].has_deferred_arrivals()
                 || (!outcome.assignments.is_empty() && self.shards[shard].pending() > 0))
@@ -900,6 +966,49 @@ impl Coordinator {
         self.wake_pending(None);
     }
 
+    /// Publish one session-fenced parent sample. Only matching assignment generations
+    /// replace startup holds. Do not mutate ownership or durable reservations.
+    pub fn observe_node_load(
+        &mut self,
+        node_id: &str,
+        load: adx_core::admission::Load,
+        observed: &[(String, u64, u64)],
+    ) -> Result<()> {
+        self.publish_node_load(node_id, load, observed).map(|_| ())
+    }
+    /// Compare both ordinary capacity and admission credit while the scheduling
+    /// lock is held. An unchanged sample must not fan out to all RPC waiters.
+    fn publish_node_load(
+        &mut self,
+        node_id: &str,
+        load: adx_core::admission::Load,
+        observed: &[(String, u64, u64)],
+    ) -> Result<bool> {
+        let shard = *self.node_shards.get(node_id).ok_or(Error::NotFound)?;
+        let previous = self
+            .shards
+            .iter()
+            .any(|s| s.pending() > 0)
+            .then(|| self.node_start_budget(node_id))
+            .flatten();
+        self.shards[shard].observe_load(node_id, load, observed, self.pacing)?;
+        self.journal.record(node_id);
+        let wake = previous.is_some_and(|old| {
+            self.node_start_budget(node_id).is_some_and(|new| {
+                !new.admitted.fits(&old.admitted) || !new.measured.fits(&old.measured)
+            })
+        });
+        if wake {
+            self.wake_pending(None);
+        }
+        Ok(wake)
+    }
+    /// Ephemeral views only. This call never reserves resources or consumes a start.
+    pub fn node_start_budget(&self, id: &str) -> Option<adx_core::admission::StartBudget> {
+        self.shards
+            .get(*self.node_shards.get(id)?)?
+            .start_budget(id)
+    }
     pub fn update_environment_memory(
         &mut self,
         assignment: &Assignment,
@@ -913,6 +1022,76 @@ impl Coordinator {
         self.journal.record(&assignment.node_id);
         self.wake_pending(None);
         Ok(())
+    }
+
+    // Local restore bypasses the central create queue. Account between the
+    // dispatch and authoritative commit, including retries of the same RPC.
+    fn start_local_resume(&mut self, spec: &EnvironmentSpec, node: &str) -> Result<bool> {
+        let shard = *self.node_shards.get(node).ok_or(Error::NotFound)?;
+        let key = format!("resume:{}", spec.id);
+        let admitted = self.shards[shard].begin_local_resume(&key, spec, node)?;
+        if admitted {
+            self.journal.record(node);
+        }
+        Ok(admitted)
+    }
+    fn resume_in_flight(&self, id: &str) -> bool {
+        let key = format!("resume:{id}");
+        self.shards.iter().any(|s| s.resume_in_flight(&key))
+    }
+    fn finish_local_resume(&mut self, id: &str) {
+        self.release_migration_hold(&format!("resume:{id}"));
+    }
+
+    /// Synchronize a target-side migration reservation (`exec + peak` across CPU, Memory, Disk)
+    /// into the in-memory `ShardScheduler` `ResourceLedger` so central/local placement never
+    /// over-commits a node carrying active migration holds.
+    pub fn sync_migration_hold(&mut self, record: &crate::elasticity::MigrationRecord) {
+        let exec = record.target_exec_reserved();
+        let peak = record.transient_peak_held();
+        let total = adx_core::Resources {
+            cpu_millis: exec.cpu_milli.saturating_add(peak.cpu_milli),
+            memory_bytes: exec.memory_bytes.saturating_add(peak.memory_bytes),
+            disk_bytes: exec.disk_bytes.saturating_add(peak.disk_bytes),
+        };
+        let target_node = record.grant.target_identity.node_id.as_str();
+        let target_shard = self.node_shards.get(target_node).copied();
+        let mut touched_nodes: Vec<String> = Vec::new();
+        let mut released_any = false;
+        for (idx, shard) in self.shards.iter_mut().enumerate() {
+            if Some(idx) == target_shard && total != adx_core::Resources::default() {
+                if let Some(old_node) = shard.sync_migration_hold(&record.op_id, target_node, total)
+                {
+                    touched_nodes.push(old_node);
+                }
+                touched_nodes.push(target_node.to_owned());
+            } else if let Some(old_node) = shard.release_migration_hold(&record.op_id) {
+                touched_nodes.push(old_node);
+                released_any = true;
+            }
+        }
+        for node_id in touched_nodes {
+            self.journal.record(&node_id);
+        }
+        if released_any || total == adx_core::Resources::default() {
+            self.wake_pending(None);
+        }
+    }
+
+    /// Release an aborted or terminal migration hold from the in-memory `ShardScheduler`.
+    pub fn release_migration_hold(&mut self, op_id: &str) {
+        let mut touched = Vec::new();
+        for shard in &mut self.shards {
+            if let Some(old_node) = shard.release_migration_hold(op_id) {
+                touched.push(old_node);
+            }
+        }
+        for node_id in &touched {
+            self.journal.record(node_id);
+        }
+        if !touched.is_empty() {
+            self.wake_pending(None);
+        }
     }
 
     /// Apply a committed same-node resume to the incremental scheduling view.
@@ -1132,3 +1311,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod forecast_tests;

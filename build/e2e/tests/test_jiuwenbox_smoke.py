@@ -61,7 +61,7 @@ class JiuwenboxSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cleanup"):
                 smoke.verify_results(run)
 
-    def test_shared_mounts_are_retained_but_credentials_are_not_exported(self):
+    def test_credentials_are_not_exported(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run = root / "run"
@@ -77,7 +77,7 @@ class JiuwenboxSmokeTests(unittest.TestCase):
             (run / "runtime").mkdir()
             (run / "runtime/config.json").write_bytes(secret)
             (run / "service.log").write_bytes(b"failed with " + secret)
-            (run / "host-audit.json").write_text('{"retained_bootstrap_loops":["loop2"],"leftovers":[]}')
+            (run / "host-audit.json").write_text('{"leftovers":[]}')
             smoke.export_evidence(run, public)
             self.assertNotIn(secret, (public / "service.log").read_bytes())
             self.assertTrue((public / "host-audit.json").exists())
@@ -86,52 +86,16 @@ class JiuwenboxSmokeTests(unittest.TestCase):
             self.assertFalse((public / "runtime/config.json").exists())
             self.assertFalse((public / "tls").exists())
 
-    def test_teardown_only_unmounts_its_private_fixture(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            private = root / "private"
-            image = private / "package-sdk/runtime/adx-runtime-rootfs.img"
-            image.parent.mkdir(parents=True)
-            image.write_bytes(b"fixture")
-            protected = root / "protected"
-            protected.write_text("keep")
-            target = private / "runs/smoke/runtime/state/bootstrap" / smoke.sha(image)
-            listing = {"filesystems": [{"target": str(target), "fstype": "erofs"}]}
-            with (
-                patch.object(smoke.shutil, "which", side_effect=lambda tool: f"/tools/{tool}"),
-                patch.object(
-                    smoke.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(listing))
-                ) as command,
-            ):
-                result = smoke.cleanup_fixture(private)
-            self.assertTrue(result["fixture_mount_unmounted"])
-            self.assertFalse(private.exists())
-            self.assertEqual(protected.read_text(), "keep")
-            self.assertEqual(command.call_args_list[1].args[0], ["/tools/umount", "--", str(target)])
-
-    def test_teardown_refuses_an_unexpected_mount(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
+    def test_teardown_removes_only_the_private_execd_copy(self):
         with tempfile.TemporaryDirectory() as directory:
             private = Path(directory) / "private"
-            image = private / "package-sdk/runtime/adx-runtime-rootfs.img"
-            image.parent.mkdir(parents=True)
-            image.write_bytes(b"fixture")
-            listing = {"filesystems": [{"target": "/other-node/bootstrap", "fstype": "erofs"}]}
-            with (
-                patch.object(smoke.shutil, "which", side_effect=lambda tool: f"/tools/{tool}"),
-                patch.object(
-                    smoke.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(listing))
-                ) as command,
-            ):
-                with self.assertRaisesRegex(ValueError, "unexpected fixture mount"):
-                    smoke.cleanup_fixture(private)
-            self.assertEqual(command.call_count, 1)
-            self.assertTrue(private.exists())
+            private.mkdir()
+            protected = Path(directory) / "release"
+            protected.write_text("keep")
+            (private / "adx").symlink_to(protected)
+            self.assertTrue(smoke.cleanup_fixture(private)["private_directory_removed"])
+            self.assertFalse(private.exists())
+            self.assertEqual(protected.read_text(), "keep")
 
     def test_host_preflight_accepts_both_backend_cgroup_layouts(self):
         from unittest.mock import patch

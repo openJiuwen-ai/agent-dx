@@ -93,6 +93,7 @@ pub(super) struct Pending {
 }
 
 struct Ticket {
+    wait: Option<ScaleWait>,
     spec: EnvironmentSpec,
     creation: CreationSummary,
     deadline: tokio::time::Instant,
@@ -106,7 +107,13 @@ impl Ticket {
     }
 
     fn admissible(&self) -> bool {
-        !self.reply.is_closed() && tokio::time::Instant::now() < self.deadline
+        !self.reply.is_closed()
+            && tokio::time::Instant::now() < self.deadline
+            && !self.wait.as_ref().is_some_and(|w| {
+                w.context
+                    .cancelled
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
     }
 }
 
@@ -149,6 +156,7 @@ impl Inner {
             .map_err(|_| Status::unavailable("central scheduling admission queue closed"))?;
         permit.send(Pending {
             ticket: Ticket {
+                wait: ScaleWait::new(&admission, deadline),
                 spec: admission.spec,
                 creation,
                 deadline,
@@ -193,6 +201,7 @@ fn admit(state: &mut State, ticket: &Ticket) -> Result<bool> {
         return Ok(false);
     }
     state.scheduler.submit(spec.clone())?;
+    state.queue_seq = state.queue_seq.saturating_add(1);
     state.lifecycle.requests.upsert(&spec.id, |ids| {
         ids.insert(ticket.creation.request_id.clone());
     });
@@ -338,15 +347,42 @@ fn collect_ready(
 
 fn fallback(pending: Tickets) {
     for (_, ticket) in pending.entries {
+        ticket.stats.batch_fallbacks.fetch_add(1, Ordering::Relaxed);
         let deadline = ticket.deadline;
         ticket.respond(Ok((Some(deadline), None)));
     }
 }
 
 fn exclusively_owned(state: &State, pending: &Tickets) -> bool {
-    !state.needs_recovery
-        && state.scheduler.shards.len() == 1
-        && state.scheduler.pending(0) == Ok(pending.queued_len())
+    let [shard] = state.scheduler.shards.as_slice() else {
+        return false;
+    };
+    if state.needs_recovery {
+        return false;
+    }
+    let queued = shard.pending();
+    let expected = pending.queued_len();
+    if queued == expected {
+        return true;
+    }
+    // A maintenance round may have selected an actor ticket and released
+    // State for publication. The actual queue is then smaller than the
+    // actor's outstanding set. Check the remaining IDs under the same lock
+    // only on this mismatch. Never take over foreign work, renew a deadline
+    // or issue a second reservation for the selected ticket.
+    let owned = queued < expected
+        && shard.pending_requests().all(|entry| {
+            let id = &entry.spec.id;
+            !entry.recovery && !pending.reserved.contains(id) && pending.get(id).is_some()
+        });
+    adx_observability::debug!(
+        event = "central_batch_ownership",
+        queued,
+        expected,
+        owned,
+        "Rechecked central queue ownership"
+    );
+    owned
 }
 
 pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver<Pending>) {
@@ -376,11 +412,15 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
             let candidates = pending.candidates();
             let mut completed = Vec::with_capacity(MAX_CHECKS);
             let mut deferred_fallback = None;
+            let expansion = owner.expansion.as_ref().map(Expansion::current);
             let mut state = owner.state.lock().await;
             // Global authority repair has its own fenced maintenance path; never
             // run its Redis I/O from the ordinary admission critical section.
             let ready = state.healthy();
             if ready.is_ok() {
+                if let Some(signal) = expansion {
+                    pending.refresh(&mut state, &candidates, signal);
+                }
                 collect_ready(
                     &owner,
                     &mut state,
@@ -482,6 +522,11 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
         }
         if !pending.is_empty() {
             if let Some(deadline) = pending.next_deadline() {
+                let deadline = if owner.expansion.is_some() {
+                    deadline.min(tokio::time::Instant::now() + POLL)
+                } else {
+                    deadline
+                };
                 tokio::select! {
                     item = input.recv() => {
                         if let Some(item) = item {
@@ -502,3 +547,9 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
 #[cfg(test)]
 #[path = "central_batch_tests.rs"]
 mod tests;
+
+#[path = "scale_wait.rs"]
+mod scale_wait;
+pub(super) use scale_wait::Expansion;
+use scale_wait::*;
+pub(super) use scale_wait::{wait_context, WAIT};

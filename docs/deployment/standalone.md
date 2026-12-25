@@ -14,7 +14,7 @@
 
   安装器校验 `manifest.json`、所有文件摘要和主机架构，将版本安装到 `/opt/adx/releases/<commit>`，再原子切换 `/opt/adx/current`。它创建并保留 `/opt/adx/config`、`/opt/adx/data`、`/opt/adx/run`，并默认创建 `/usr/local/bin/adxctl`；重新安装同一个版本时才需要 `--replace`。`adxctl config init` 创建 `/opt/adx/config/deployment.yaml`。自定义根目录可使用 `--prefix`，自定义命令目录可使用 `--bin-dir`，同时需要调整部署 YAML 中的包、状态和数据路径。不要混用不同包的二进制或 SDK。
 - 按 `third_party/sandboxd/source.json` 准备外部 sandboxd。默认示例连接 `/run/sandboxd/sandboxd.sock`。sandboxd 的运行时、网络、镜像访问与主机权限由部署环境准备。
-- 配置随包部署的本地 `runtime/adx-runtime-rootfs.img`：默认用作实例根文件系统，自定义镜像时只读挂载内置环境，用户镜像不需要预装 Execd。配置及启动语义见 [本地运行环境](runtime-environment.md)。
+- 安装包提供独立的 RootFS、Execd 和 init。默认 runsc 使用只读目录挂载，`adxctl` 根据发布清单解析路径。用户镜像不需要预装 Execd。见[本地运行环境](runtime-environment.md)。
 - `adxctl config init` 默认生成由 ADX 托管本机 Redis 的单机配置；外置 Redis 使用 `--profile standalone-external-redis`。两种方式都应启用 AOF 和持久化磁盘；具体命令见 [`adxctl` Redis 部署](adxctl.md#单机-standalone-部署)。
 
 ```sh
@@ -81,6 +81,24 @@ ADX Relay 的目标 CIDR 需要覆盖实际使用的地址池。私有 OCI 镜�
 指向新的缓存目录，让 sandboxd 在新 umask 下重新解包同一镜像。
 自定义 ADX 安装路径时需相应调整 unit 和配置中的二进制路径。sandboxd 就绪后按下文启动
 ADX，使用 `runtime="runc"` 或 `runtime="runsc"` 创建实例。随包 runsc 及配套 helper 采用 AKernel `release-20261012.0-akernel.4`，版本和摘要固定在 `third_party/sandboxd/source.json`。
+
+### HostPath
+
+在可信管理环境中，用 `service_overrides.apiserver.config.allowed_host_paths` 明确列出授权路径，例如 `["/mnt/workload-logs"]`。拒绝列表仍然优先。根据存储可见性选择节点，确保每个可调度节点都挂载相同的存储，或将请求限定到已准备的节点。
+
+现有随包 sandboxd 只支持由 Adxlet 准备末级目录。需要递归创建时，先升级到报告 `supports_host_path_creation` 的 sandboxd 和支持该能力的 Adxlet，再为每个已挂载的根配置 sandboxd。以下示例假设独立的 XFS 文件系统。部署前在 sandboxd 挂载命名空间核对 `findmnt -M /mnt/workload-logs --nofsroot -no SOURCE,FSTYPE,FSROOT` 和预期值。
+
+```toml
+[[plugin.host_path_roots]]
+path = "/mnt/workload-logs"
+source = "/dev/mapper/workload"
+fs_type = "xfs"
+fs_root = "/"
+```
+
+启用前检查该根下已有的绑定挂载，包括未设置 `create_if_missing` 或将其设为 `false` 的挂载。sandboxd 对这些挂载也会校验存储根和路径，只允许目录绑定。请先迁移依赖普通文件、符号链接或嵌套挂载的用法。
+
+新建和恢复时，可信调用方可以对 `/mnt/workload-logs/demo/run-001` 设置 `create_if_missing=true`。由 sandboxd 验证挂载、创建缺失目录并绑定请求的目录。未匹配根时仅允许创建末级目录。旧 Adxlet 会先尝试本地创建，混用期间应保持该路径未授权。回滚前收回授权，排空依赖此能力的环境并保留存储，再移除根配置和回退二进制。已有检查点和暂停的环境仍可能依赖原目录。
 
 ## Coordinator 内存观测与回收
 
