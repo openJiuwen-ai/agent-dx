@@ -3,6 +3,7 @@ use adx_scheduling::{PlacedEnvironment, Snapshot};
 fn placed(id: &str, tenant: &str, labels: &[(&str, &str)]) -> PlacedEnvironment {
     PlacedEnvironment {
         node_id: "n".into(),
+        shard_id: 0,
         spec: EnvironmentSpec {
             envd: None,
             run_policy: None,
@@ -90,7 +91,7 @@ fn indexes_match_full_scan_across_replacement_release_and_negative_selectors() {
 }
 
 fn image_nodes<'a>(s: &'a Snapshot, request: &EnvironmentSpec) -> Vec<&'a str> {
-    s.image_peers(request)
+    s.image_peers(request, 0)
         .into_iter()
         .flat_map(|peers| peers.nodes())
         .collect()

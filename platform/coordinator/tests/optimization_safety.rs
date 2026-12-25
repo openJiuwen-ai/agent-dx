@@ -138,6 +138,20 @@ fn labels_and_access_share_ranking_but_recheck_runtime_capability() {
 }
 
 #[test]
+fn full_cache_keeps_scalar_rankings_on_node_policy_misses() {
+    for enabled in [false, true] {
+        let mut m = scheduler(1, 1, enabled, &["a", "b"]);
+        place(&mut m, spec("seed"), "a");
+        let mut pinned = spec("pinned");
+        pinned.scheduling.required_node.push(host("b"));
+        place(&mut m, pinned, "b");
+        place(&mut m, spec("again"), "a");
+        let stats = m.stats(0).unwrap();
+        assert_eq!((stats.cache_builds, stats.cache_hits), (1, 1));
+    }
+}
+
+#[test]
 fn node_local_signatures_isolate_constraints_and_refresh_on_registration() {
     for cache in [0, 32] {
         let mut m = scheduler(1, cache, true, &[]);
@@ -553,6 +567,14 @@ fn image_affinity_is_shard_local_and_never_changes_recovery_selection() {
             let shard = m.submit(spec(id)).unwrap();
             assert_eq!(shard, expected_shard);
             assert_eq!(m.schedule(shard).unwrap().unwrap().node_id, expected_node);
+        }
+        let snapshot = m.snapshot();
+        for (shard, node) in [(0, "a"), (1, "b")] {
+            let peers = snapshot.image_peers(&spec("check"), shard).unwrap();
+            assert!(
+                peers.nodes().eq([node]),
+                "unexpected peers for shard {shard}"
+            );
         }
         // The queue's recovery flag can be set without a VM/Execd restore marker.
         let shard = m.submit_recovery(spec("recovery")).unwrap();

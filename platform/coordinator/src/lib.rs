@@ -262,6 +262,7 @@ impl Coordinator {
                 Arc::make_mut(&mut coordinator.snapshot).place(PlacedEnvironment {
                     spec: environment.spec.clone(),
                     node_id: environment.assignment.node_id.clone(),
+                    shard_id: shard,
                 });
             } else {
                 coordinator.retired.insert(id.clone());
@@ -494,7 +495,7 @@ impl Coordinator {
                 &self.snapshot,
                 excluded,
                 self.volume_placement.get(&spec.id),
-                false, // No implicit image preference for global probes or recovery.
+                None, // No implicit image preference for global probes or recovery.
             )? {
                 if best.as_ref().is_none_or(|(old, old_node, _)| {
                     score > *old || (score == *old && node < *old_node)
@@ -827,6 +828,7 @@ impl Coordinator {
                 Ok(Attempt::Assigned(assignment, spec)) => {
                     self.generation = generation;
                     Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {
+                        shard_id: assignment.shard_id,
                         spec,
                         node_id: assignment.node_id.clone(),
                     });
@@ -905,6 +907,7 @@ impl Coordinator {
         self.requests
             .insert(spec.id.clone(), (assignment.shard_id, spec.clone()));
         Arc::make_mut(&mut self.snapshot).place(PlacedEnvironment {
+            shard_id: assignment.shard_id,
             spec: spec.clone(),
             node_id: assignment.node_id.clone(),
         });

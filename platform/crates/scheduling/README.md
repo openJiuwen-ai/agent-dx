@@ -46,11 +46,11 @@ peers does not increase it. Explicit user preferences take precedence and all
 hard filters still apply. Resource imbalance can outweigh the bonus.
 
 The existing Environment label index also stores the effective custom image as
-an internal label. User selectors cannot set or match this label. Each exact
+an internal label scoped to the Shard of the assignment. User labels retain their
+cluster-wide scope. User selectors cannot set or match the image label. Each exact
 label groups Environment IDs by node, so a same-node preference can check node
-membership directly. The selected Shard only scores its own nodes. Reservations
-are visible before startup, and normal snapshot placement, retry, release and
-restore update the same index. No registry access or persisted fields are needed.
+membership directly. Reservations are visible before startup. Placement, retry,
+release and restore update the same index. No registry access or persisted fields are needed.
 It cannot detect cached layers after the last assignment is released or guarantee
 a cache hit for a mutable tag. Local, S3 and deployment-default rootfs sources,
 Snapshot and recovery selection, ordinary Shard rotation and LocalFirst admission
@@ -60,11 +60,10 @@ With affinity on, the candidate cache shares resource rankings across
 image URLs and tenants while retaining runtime, custom-rootfs and bootstrap
 checks. With affinity off, the image stays in the key. Selection compares
 the highest eligible base score with the best eligible peer plus the fixed bonus.
-For more than 16 peer nodes, a free cache slot can hold a tenant/image-specific
-ranking updated through the existing node mutation journal. A full cache falls
-back to comparing all peers. The threshold changes computation only, with no
-limit on the number of matching nodes. Full evaluation uses the same bonus
-through the existing placement-group score.
+When a Shard has more than 16 matching nodes, a free cache slot can hold a
+tenant/image-specific ranking updated through the existing node mutation journal.
+If no slot is available for a new ranking, the Shard compares all local peers.
+Full evaluation uses the same bonus through the existing placement-group score.
 
 ## Topology spread
 

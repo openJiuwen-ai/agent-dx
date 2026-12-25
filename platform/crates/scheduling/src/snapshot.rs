@@ -11,6 +11,7 @@ use std::{collections::BTreeSet, sync::Arc};
 pub struct PlacedEnvironment {
     pub spec: EnvironmentSpec,
     pub node_id: String,
+    pub shard_id: usize,
 }
 
 // Keep derived labels outside the user namespace, even for a selector with
@@ -18,7 +19,7 @@ pub struct PlacedEnvironment {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Label {
     User(String),
-    Rootfs,
+    Rootfs(usize),
 }
 
 /// One exact label posting. Group the existing Environment IDs by node so
@@ -72,9 +73,10 @@ impl Snapshot {
     }
 
     fn indexed_labels(
-        spec: &EnvironmentSpec,
+        placement: &PlacedEnvironment,
         images: bool,
     ) -> impl Iterator<Item = (String, Label, String)> + '_ {
+        let spec = &placement.spec;
         let user = spec.scheduling.labels.iter().map(|(key, value)| {
             (
                 spec.tenant_id.clone(),
@@ -85,7 +87,13 @@ impl Snapshot {
         let rootfs = (images && !spec.restoring_runtime())
             .then(|| spec.rootfs_image())
             .flatten()
-            .map(|url| (spec.tenant_id.clone(), Label::Rootfs, url.to_owned()));
+            .map(|url| {
+                (
+                    spec.tenant_id.clone(),
+                    Label::Rootfs(placement.shard_id),
+                    url.to_owned(),
+                )
+            });
         user.chain(rootfs)
     }
 
@@ -93,7 +101,7 @@ impl Snapshot {
         self.labels.get(&(tenant.to_owned(), key, value.to_owned()))
     }
 
-    pub fn image_peers(&self, spec: &EnvironmentSpec) -> Option<&LabelPeers> {
+    pub fn image_peers(&self, spec: &EnvironmentSpec, shard_id: usize) -> Option<&LabelPeers> {
         let policy = &spec.scheduling;
         if !self.image_affinity
             || spec.restoring_runtime()
@@ -111,7 +119,11 @@ impl Snapshot {
         {
             return None;
         }
-        self.peers(&spec.tenant_id, Label::Rootfs, spec.rootfs_image()?)
+        self.peers(
+            &spec.tenant_id,
+            Label::Rootfs(shard_id),
+            spec.rootfs_image()?,
+        )
     }
 
     pub(crate) fn matching_nodes(
@@ -159,7 +171,7 @@ impl Snapshot {
             .entry(spec.tenant_id.clone())
             .or_default()
             .insert(id.clone());
-        for key in Self::indexed_labels(spec, self.image_affinity) {
+        for key in Self::indexed_labels(&placement, self.image_affinity) {
             self.labels
                 .entry(key)
                 .or_default()
@@ -186,7 +198,7 @@ impl Snapshot {
                     self.tenants.remove(tenant);
                 }
             }
-            for index in Self::indexed_labels(&p.spec, self.image_affinity) {
+            for index in Self::indexed_labels(&p, self.image_affinity) {
                 if let Some(peers) = self.labels.get_mut(&index) {
                     peers.remove(&p.node_id, id);
                     if peers.members == 0 {

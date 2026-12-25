@@ -8,7 +8,7 @@ use adx_core::scheduling::{
     PlacementGroup, WeightedSelector,
 };
 use adx_core::{Assignment, EnvironmentSpec, Error, ResourceLedger, Resources, Result};
-use adx_scheduling::{query::Prepared, Candidate, Framework, Node, Snapshot};
+use adx_scheduling::{query::Prepared, snapshot::LabelPeers, Candidate, Framework, Node, Snapshot};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -659,16 +659,14 @@ impl ShardScheduler {
         snapshot: &Snapshot,
         excluded: &BTreeSet<String>,
         placement: Option<&VolumePlacement>,
-        fresh_create: bool,
+        image_peers: Option<&LabelPeers>,
     ) -> Result<Option<(u64, String)>> {
         if placement.is_some_and(|placement| placement.waiting_for.is_some()) {
             return Ok(None);
         }
         self.stats.query_preparations += 1;
         let mut prepared = Prepared::new(request, snapshot);
-        if fresh_create {
-            prepared.preferred_peers = snapshot.image_peers(request).cloned();
-        }
+        prepared.preferred_peers = image_peers.cloned();
         let mut best: Option<(u64, String)> = None;
         for state in self.nodes.values() {
             if excluded.contains(&state.node.id)
@@ -698,6 +696,7 @@ impl ShardScheduler {
     }
     fn select(
         &mut self,
+        shard_id: usize,
         entry: &Entry,
         snapshot: &Snapshot,
         journal: &MutationJournal,
@@ -708,22 +707,25 @@ impl ShardScheduler {
             return Ok(None);
         }
         let request = &entry.spec;
+        let image_peers = (!entry.recovery)
+            .then(|| snapshot.image_peers(request, shard_id))
+            .flatten();
+        let full_scan = |shard: &mut Self| {
+            let best = shard.best_candidate(
+                request,
+                snapshot,
+                &shard.exclusions(&request.id),
+                placement,
+                image_peers,
+            )?;
+            Ok(best.map(|(_, id)| id))
+        };
         if config.candidate_cache_entries == 0
             || !self.framework.supports_aggregation(request, snapshot)
         {
-            return Ok(self
-                .best_candidate(
-                    request,
-                    snapshot,
-                    &self.exclusions(&request.id),
-                    placement,
-                    !entry.recovery,
-                )?
-                .map(|(_, id)| id));
+            return full_scan(self);
         }
-        let mut peers = (!entry.recovery)
-            .then(|| snapshot.image_peers(request))
-            .flatten();
+        let mut peers = image_peers;
         let mut key = Signature::new(request, config.image_affinity);
         let mut prepared = Prepared::default();
         // A large peer set is expensive to scan on every request. Let the
@@ -753,7 +755,17 @@ impl ShardScheduler {
             }
             (cached, changes)
         } else {
-            while self.cache.len() >= config.candidate_cache_entries {
+            // Newly cacheable policies may reuse a ranking or fill a free slot,
+            // but must not evict the original scalar workload on a miss.
+            if self.cache.len() >= config.candidate_cache_entries {
+                if key.disk != 0
+                    || !key.devices.is_empty()
+                    || !key.required_node.is_empty()
+                    || !key.preferred_node.is_empty()
+                    || !key.groups.is_empty()
+                {
+                    return full_scan(self);
+                }
                 if let Some(old) = self.cache_order.pop_front() {
                     self.cache.remove(&old);
                 }
@@ -853,6 +865,7 @@ impl ShardScheduler {
             return Ok(Attempt::Deferred(entry));
         }
         let best = match self.select(
+            shard_id,
             &entry,
             snapshot,
             journal,
