@@ -30,6 +30,7 @@ const UNSUPPORTED_RENAME_MODE: &str = "rename mode requires unsupported renameat
 #[cfg(all(test, feature = "ownerfs"))]
 thread_local! {
     pub(crate) static PARENT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FILE_METADATA_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static PATH_METADATA_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -513,6 +514,8 @@ impl FileHandle for LocalFile {
     }
 
     fn metadata(&self) -> io::Result<fs::Metadata> {
+        #[cfg(all(test, feature = "ownerfs"))]
+        FILE_METADATA_CALLS.set(FILE_METADATA_CALLS.get() + 1);
         self.file.metadata()
     }
 
