@@ -767,11 +767,11 @@ impl Coordinator {
         self.ready.retain(|id| *id != shard);
         d.begin_round();
         let started = Instant::now();
-        // Roots pin the base for this bounded round; subsequent writes are a
-        // structurally shared reservation overlay visible to the next request.
-        let base = self.snapshot.clone();
+        // Only the starting revision is reported. Holding an extra Arc here
+        // forces the first placement to copy every changed index path even
+        // when no reader retained a snapshot.
         let mut outcome = RoundOutcome {
-            snapshot_revision: base.revision,
+            snapshot_revision: self.snapshot.revision,
             ..Default::default()
         };
         let (max_attempts, max_duration) = if admissible.is_some() {
