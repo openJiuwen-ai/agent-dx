@@ -288,9 +288,11 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
     terminal = CommandResult("done", "", 0, status=CommandStatus.SUCCEEDED)
 
     def wait(timeout):
-        if clock.now < 3:
-            clock.now += 3
-            return CommandResult("", "", None, status=CommandStatus.RUNNING, error_code="WAIT_TIMEOUT")
+        clock.now += timeout
+        return CommandResult("", "", None, status=CommandStatus.RUNNING, error_code="WAIT_TIMEOUT")
+
+    def final_wait(timeout, *, final):
+        assert final
         # Capture publishes just after the execution deadline. A zero wait
         # would return the intermediate state instead of the final output.
         if timeout < 0.02:
@@ -299,10 +301,10 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
         return terminal
 
     handle.wait.side_effect = wait
+    handle._wait.side_effect = final_wait
     handle.kill.return_value = False
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
-    handle.kill.assert_called_once_with()
-    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
+    assert handle.method_calls == [mock_call.wait(3), mock_call.kill(), mock_call._wait(10, final=True)]
     assert clock.now == pytest.approx(3.02)
 
 
@@ -315,24 +317,20 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
 )
 def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, running, terminal):
     collection, handle = running
-    waits = []
 
     def wait(timeout):
-        waits.append(timeout)
-        if len(waits) == 1:
-            clock.now += 3
-            raise TimeoutError("notification wait expired")
-        return terminal
+        clock.now += timeout
+        raise TimeoutError("notification wait expired")
 
     handle.wait.side_effect = wait
+    handle._wait.return_value = terminal
     handle.kill.side_effect = EnvironmentHTTPError(
         400,
         {"error_code": "COMMAND_NOT_RUNNING", "killed": False},
         "already terminal",
     )
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
-    handle.kill.assert_called_once_with()
-    assert waits == [3, 10]
+    assert handle.method_calls == [mock_call.wait(3), mock_call.kill(), mock_call._wait(10, final=True)]
 
 
 @pytest.mark.parametrize(("error", "elapsed"), [
@@ -344,19 +342,21 @@ def test_final_wait_preserves_nonretryable_and_early_failures(clock, running, er
     collection, handle = running
 
     def wait(timeout):
-        if clock.now == 0:
-            clock.now += timeout
-            raise CommandWaitTimeout("environment", handle.id, timeout)
+        clock.now += timeout
+        raise CommandWaitTimeout("environment", handle.id, timeout)
+
+    def final_wait(timeout, *, final):
+        assert final and timeout == 10
         clock.now += elapsed
         raise error
 
     handle.wait.side_effect = wait
+    handle._wait.side_effect = final_wait
     handle.kill.return_value = False
     with pytest.raises(EnvironmentError) as raised:
         collection._run_with_poll("sleep 3", None, None, 3)
     assert raised.value is error
-    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
-    handle.kill.assert_called_once_with()
+    assert handle.method_calls == [mock_call.wait(3), mock_call.kill(), mock_call._wait(10, final=True)]
 
 
 @pytest.mark.parametrize("code,payload", [(401, {}), (400, {"error_code": "INVALID_COMMAND_ID"})])
