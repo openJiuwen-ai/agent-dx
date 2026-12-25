@@ -89,7 +89,7 @@ impl GatewayPolicy {
         }
     }
 
-    #[cfg(feature = "mock-e2e")]
+    #[cfg(any(test, feature = "mock-e2e"))]
     pub fn for_local_mock(allowed_networks: Vec<IpNet>) -> Self {
         Self {
             allowed_networks,

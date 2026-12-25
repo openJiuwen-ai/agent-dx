@@ -237,12 +237,12 @@ impl IngressExtension for AgentExtension {
         if request.headers().contains_key(header::UPGRADE) {
             if let Some(api) = &self.api {
                 if let Some((selection, backend_uri)) = api.take_service_selection(&mut request) {
-                    let stream = match api
+                    let (stream, selection) = match api
                         .service_access()
                         .connect_service(ingress, selection)
                         .await
                     {
-                        Ok((stream, _selection)) => stream,
+                        Ok(connected) => connected,
                         Err(ServiceAccessError::Agent(error)) => {
                             return agent_response::error_response(error, None);
                         }
@@ -250,6 +250,7 @@ impl IngressExtension for AgentExtension {
                             return error_response(error);
                         }
                     };
+                    ingress.set_request_environment(&request, selection.environment_id());
                     *request.uri_mut() = backend_uri;
                     return ingress
                         .proxy_upgraded_http(request, stream, "environment")
