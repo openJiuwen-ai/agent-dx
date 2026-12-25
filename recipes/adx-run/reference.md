@@ -266,7 +266,7 @@ prefer_golden_snapshot_source: false
 
 ### 与平台的连接
 
-独立 `adx-activator` 的 `environment_url` 指向 API Server 管理监听地址。创建调用 `POST /api/environment/v1/environments`，查询调用 `GET /api/instances?instance_id=...`，删除调用 `DELETE /api/environment/v1/environments/{id}`。稳定 ID `adx-<generation>` 映射为 namespace=`adx`、name=`<generation>`。默认无需为每个租户预先配置 Platform API Key：当未命中 `environment_api_key_envs` 映射且配置了 `ADX_ACTIVATOR_SERVICE_TOKEN` 时，Activator 会通过 `x-adx-agent-authorization` + `x-adx-tenant` 进行服务委托鉴权（按目标租户非管理员作用域访问），也仍保留 `environment_api_key_envs` 作为可选显式覆盖，详见 [Activator 配置](activator/README.md)。创建时的 runtime 注入由 API Server 部署配置负责。
+独立 `adx-activator` 的 `environment_url` 指向 API Server 管理监听地址。创建调用 `POST /api/environment/v1/environments`，查询调用 `GET /api/instances?instance_id=...`，删除调用 `DELETE /api/environment/v1/environments/{id}`。Environment ID `adx-<uuid>` 映射为 namespace=`adx`、name=`<uuid>`。默认无需为每个租户预先配置 Platform API Key：当未命中 `environment_api_key_envs` 映射且配置了 `ADX_ACTIVATOR_SERVICE_TOKEN` 时，Activator 会通过 `x-adx-agent-authorization` + `x-adx-tenant` 进行服务委托鉴权（按目标租户非管理员作用域访问），也仍保留 `environment_api_key_envs` 作为可选显式覆盖，详见 [Activator 配置](activator/README.md)。创建时的 runtime 注入由 API Server 部署配置负责。
 
 文件访问与 Execd `/direct` 复用 `data-plane-gateway` 通用 `environment_files` 能力；配置示例见 [Gateway 文档](../../gateway/README.md#common-environment-file-access)。
 
@@ -291,6 +291,8 @@ Agent 模板无需逐镜像注册预装 profile。Environment Running 仍不等�
 Platform 检测空闲、保存 checkpoint 并释放执行资源。持续 HTTP/WS/SSH 业务流仍视为活跃；长时间连接会阻止空闲暂停，断开后才开始计时。不能把网关连接存活检查的 `idle_timeout_seconds` 当成模板空闲回收策略。后台进程本身不一定阻止休眠，具体语义见 [节点生命周期](../../docs/testing/node-lifecycle.md)。
 
 Paused/Pausing/Resuming 保留原 AgentBinding generation 和 Sandbox ID；Activator 冷缓存及 bypass 查询可返回该身份，不创建第二个 Sandbox，也不调用 resume。鉴权后的业务 HTTP/WS/SSH 或文件访问经共享 Gateway 请求 Platform EnsureRunning，等待已提交 Running 路由后转发。并发首请求的恢复去重由 Platform 负责；管理查询、未授权访问和被动健康探测不唤醒。`Target` 表示可路由身份，不保证业务进程已 Ready；Failed/Deleted 和未就绪的创建仍返回原有错误。恢复超时沿用原身份重试，不能据此重建实例。
+
+已成功确认的旧 Environment 经认证查询不存在时，首次激活沿原 Binding generation、模板版本和参数准备新的 Environment ID，原卷 UID 保持不变。固定过的启动 Golden 继续使用原快照；未固定则使用原发布版本的有效镜像与配置。新实例 Running/Ready 后才切换 current。普通 Pause/Resume 仍沿用原 Environment ID。触发条件是 Platform 已完成回收或手工删除；recipe 不以 TTL 到期代替权威缺失判断。首次创建未知结果继续原 ID；没有成功确认且记录、600 秒回执均消失后仍保持未知，不保证无限迟到旧创建的隔离。详细行为与边界见 [已删除 Environment 的按需重建](activator/README.md#已删除-environment-的按需重建)。
 
 灰度别名升级是触发 checkpoint 的另一种场景：候选 E2 就绪后，若旧 current E1 已休眠，Activator 立即把 E2 pause 成 checkpoint 再切换，砍掉"E2 空转到模板 pause 超时才休眠"的窗口；若 E1 仍活跃则 E2 保持 Running 切换，省一次唤醒恢复。pause 预算取自 reconcile 步骤的剩余 deadline（clamp 到 API 契约 1..=3600），客户端等待预算与步骤预算对齐。详见 [休眠沙箱升级时立即 checkpoint](activator/README.md#休眠沙箱升级时立即-checkpoint)。
 
@@ -332,7 +334,7 @@ mounts:
 
 需要为非 root 应用创建目录时，可同时声明 `create_options: {"uid":10001,"gid":10001,"mode":"0700"}`。三个字段均必填，UID/GID 为 0–4294967294 的整数，mode 为 `0000`–`0777` 的四位八进制字符串。仅允许与 `create_if_missing: true` 一起使用；只对新目录设置所有权和权限，已有目录保持原状，不递归 chown。未声明时保持原有 0755（受节点 umask 影响）及节点进程所有权。节点直接创建最终源目录，再通过目录描述符设置所有权和权限；设置失败则本次启动失败并保留目录，需修正残留权限。该过程不承诺原子初始化，并发首次使用可能看到尚未设置完成的权限。需要包含该能力的 adxlet；单独更新 Ingress 或模板不能使旧节点支持它。
 
-Activator 在准备和激活时渲染 mounts 并通过 Environment HTTP 接口发送具体挂载，创建请求不传 parameters 或业务 user_id；Volume 管理的 owner_id 使用对应 Env 引用的实际 Environment ID，不代表业务用户。
+Activator 在准备和激活时渲染 mounts 并通过 Environment HTTP 接口发送具体挂载，创建请求不传 parameters 或业务 user_id。独立 Binding 首次创建卷时使用 `binding-<generation>` 作为 owner，直到 Binding 删除后释放；重建直接挂载已保存的 UID，不再调用 Ensure。共享池成员继续使用实际 Environment ID 作为 owner。这些 owner 不代表业务用户。
 
 使用 SQLite/WAL 的工作区必须保证旧 Sandbox 完全停止访问后才启用后继，不能同时运行新旧版本。详见[Volume 方案](../../docs/development/platform-volume-design.md)。
 
@@ -364,7 +366,7 @@ AliasConfig 保存 `tenant/template/alias/seed/versions/rules`。versions 为 `{
 
 Alias 下单条 Binding GET 额外返回 `rollout`，列表额外返回与 bindings 同序的 `rollouts`。每项含 binding_id、target_version 及从 1 开始的 matched_rule，未命中时 matched_rule 为 null。目标按读取时配置计算，实际服务版本见 current。列表按分片号、片内键排序，首次升级后从第一页重新查询。
 
-Scope 使用 `template_ref: {"version":"1"}` 或 `template_ref: {"alias":"production"}`。AgentBinding 保留 generation、parameters、跨版本 Volume ID/UID，并保存 current 及可选 secondary；Env 引用只有真实 version、environment_id，secondary 另带 `preparing` / `retiring` 意图。固定版本 Binding 始终使用 current。目标版本只在管理视图中计算，Binding 正文不持久化 target_version。
+Scope 使用 `template_ref: {"version":"1"}` 或 `template_ref: {"alias":"production"}`。AgentBinding 保留 generation、parameters、跨版本 Volume ID/UID，并保存 current 及可选 secondary；Env 引用保存真实 version、environment_id、固定启动快照决议；secondary 另带 `preparing` / `retiring` 意图。固定版本 Binding 始终使用 current。目标版本只在管理视图中计算，Binding 正文不持久化 target_version。
 
 升级为 `current=E1 → current=E1, secondary=E2/preparing → current=E2, secondary=E1/retiring → current=E2`。先保存候选 ID，再调用 Platform；候选 Ready Running 或已初始化 Paused 才进入切换决策点。切换前在唯一决策点重查旧 current E1 相态：E1 已休眠（Paused/Deleted/absent）则先 `checkpoint_candidate` 把候选 pause 成 Paused 再交换引用（切换后候选仅占存储）；E1 仍活跃则保持候选 Running 直接交换（切换后流量走 E2，省一次唤醒恢复）。候选已 Paused 时直接交换，不再 pause。交换引用前 CAS 核对最新 Alias revision 与 Binding 引用。配置连续变化时优先使用最新目标，但先清理不再需要的 secondary；已退役 Env 不再次提升，回退会准备新的 Env。每次平台调用使用保存的实际 ID，不从 BindingID 或 generation 反推。
 
@@ -396,7 +398,7 @@ cargo build --manifest-path recipes/adx-run/Cargo.toml --locked -p adx-activator
 
 `timeout_seconds` 默认 60 秒且必须为正，由入口确定一次绝对 deadline。管理面在鉴权后统一处理 trace、请求读取、业务调用和 JSON 响应；HTTP/WS 目标激活的模板查询、激活和内部目标重试共用同一期限。客户端将剩余预算传给 Activator，地址重选不重置期限。纯读超时返回 Unavailable，可能写入的操作超时返回 OutcomeUnknown，重试使用原身份；已到期的内部重试直接拒绝。网络连接及 Environment 后端配置上限只能缩短剩余预算。每次调用的 `deadline_unix_ms` 不进入执行规格或 Redis；后台收敛的下一次核对使用新的有界等待预算，沿用同一已持久化 EnvID 和固定创建规格。`adx-activator` 用剩余期限限制 HTTP 等待，但现有 API Server 没有该绝对期限字段；创建请求中的 `createTimeoutSeconds` 固定取 Activator 配置，保持相同身份重试的请求体与操作 ID 稳定。API Server 可能在调用方超时后继续创建，超时返回 OutcomeUnknown，不自动重放或换 ID。激活期限不覆盖建立后的 HTTP 响应流、WS 或 SSH 会话；SSH 模板校验、身份提示和后端握手共用 SSH 连接期限。
 
-Gateway 与 Activator 都缓存不可变模板，按 tenant/name/version 隔离，各最多 1024 条；同键在途读取合并，缺失和失败不缓存。Gateway 不缓存 AgentBinding/Target，每次解析都调用 Activator。Activator 的 AgentBinding 成功绑定采用 LRU，默认容量 200000，滑动 TTL 为 18000 秒（5 小时）；热命中直接返回并续期，不读 Redis、不调用 Environment API。TTL 只在请求访问时检查；别名收敛另由元数据事件及启动/重连/成员变化触发，不做周期全量 Binding 扫描；容量淘汰、闲置过期、重启和 bypass 会引起回源。缓存是派生状态，实际连通性由 Gateway/Relay 校验；删除中的并发请求允许成功或失败。Activator 进程与缓存内存测量见[进程说明](activator/README.md)，权威状态保证见[存储说明](crates/store/README.md)。
+Gateway 与 Activator 都缓存不可变模板，按 tenant/name/version 隔离，各最多 1024 条；同键在途读取合并，缺失和失败不缓存。Gateway 不缓存 AgentBinding/Target，每次解析都调用 Activator。Activator 的 AgentBinding 成功绑定采用 LRU，默认容量 200000，滑动 TTL 为 18000 秒（5 小时）；Binding 热命中直接返回并续期，不读 Redis、不调用 Environment API。TTL 只在请求访问时检查；别名收敛另由元数据事件及启动/重连/成员变化触发，不做周期全量 Binding 扫描；容量淘汰、闲置过期、重启和 bypass 会引起回源。缓存是派生状态，实际连通性由 Gateway/Relay 校验；删除中的并发请求允许成功或失败。Activator 进程与缓存内存测量见[进程说明](activator/README.md)，权威状态保证见[存储说明](crates/store/README.md)。
 
 `adx-run-ingress` 通过 `ActivatorClient` 调用独立 `adx-activator` 进程，复用上述缓存及 bypass 语义。
 
@@ -432,9 +434,9 @@ Activator 在相同 Redis namespace 注册实例 ID 和可直达地址。Gateway
 
 流量激活时会先保存稳定身份，再提交平台创建。创建失败、响应丢失或进程中断可能留下尚未激活成功的 AgentBinding；该记录供原身份重试，并非独立的创建功能。如果删除明确返回不存在，则清理绑定；如果删除结果未知，则保留 Deleting 记录并沿用原身份重试。冷启动还可能遇到 Running 与共享路由发布之间的短暂窗口；HTTP/WS 或 SSH 已返回 AgentBinding 身份后，调用方应使用该身份重试，不能通过换用新身份重试来绕过该绑定的生命周期。
 
-创建重试由Activator管理：Binding保存当前创建尝试序号及5→10→20→40→60秒封顶的退避时间，Env ID保持不变；每轮先查询Env。升级候选不存在时，在第一次创建及后续重试前统一检查旧Env已Paused/Deleted或不存在，不区分模板卷模式。旧Env尚未暂停只延后检查。确定分配前取消可推进Request ID；HTTP与嵌入式模式也可在原CREATE明确终态且原Env再次查询确认不存在后推进。序号单调递增且成功后不清零，不作为累计恢复次数上限；退避秒数同样跨删除事件累积，成功不归零，后续恢复沿用上次退避并在60秒封顶，引用退役清除元数据后才重置；每次推进后仍按持久化退避等待后续请求。普通404/409和未知结果均不授权推进。Activator为创建请求注入统一的3次故障重启策略，由Platform执行，模板无需新增配置。详见[创建排队取消与退避](activator/README.md#创建排队取消与退避)和[已删除Env的请求触发重试](activator/README.md#已删除-env-的请求触发重试)。
+创建排队重试由 Activator 管理：Binding 保存当前创建尝试序号及 5→10→20→40→60 秒封顶的退避时间，Env ID 保持不变。每轮先查询 Env；升级候选不存在时，在第一次创建及后续重试前统一检查旧 Env 已 Paused/Deleted 或不存在，不区分模板卷模式。旧 Env 尚未暂停只延后检查。确认分配前排队取消，或当前分配的精确终态 CREATE 回复并再次认证确认缺失后，可推进 Request ID；普通 GET 缺失和未知结果不能推进。终结的 secondary 候选复用既有替换流程，以新 Environment ID 继续。序号成功后不清零，持久化退避在引用退役清除元数据后重置。已保存成功确认的原 Environment 经认证查询不存在后，Activator 使用新 Environment ID，保留 Binding generation、模板版本、参数和 Volume UID。Activator 为创建请求注入统一的 3 次故障重启策略，由 Platform 执行。详见[创建排队取消与退避](activator/README.md#创建排队取消与退避)和[已删除 Environment 的按需重建](activator/README.md#已删除-environment-的按需重建)。
 
-候选创建通过后，reconcile 在切换前还会再查一次旧Env相态：已休眠则立即把候选checkpoint再切换，仍活跃则保持候选Running切换（详见[休眠沙箱升级时立即checkpoint](activator/README.md#休眠沙箱升级时立即-checkpoint)）。
+跨版本升级候选创建通过后，reconcile 在切换前还会再查一次旧Env相态：已休眠则立即把候选checkpoint再切换，仍活跃则保持候选Running切换；同版本按需重建保持新候选Running后切换（详见[休眠沙箱升级时立即checkpoint](activator/README.md#休眠沙箱升级时立即-checkpoint)）。
 
 ## 验证
 

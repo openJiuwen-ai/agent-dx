@@ -103,7 +103,7 @@ pub fn create_input(
     validate_identity(&request.tenant)?;
     validate_identity(&request.id)?;
     validate_timeout(timeout)?;
-    // AgentBinding generations use adx-<UUID>. The public API builds namespace-name IDs.
+    // The public API reconstructs the full ID from namespace and name.
     let name = request
         .id
         .strip_prefix("adx-")

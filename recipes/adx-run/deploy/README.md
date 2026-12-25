@@ -74,6 +74,36 @@
 }
 ```
 
+## 停机升级与回退
+
+当前仅支持停机后在新的产品 Redis namespace 中重建，不支持新旧 Run Ingress、
+Activator 混部、交叉调用或原地滚动回退。普通无卷 Binding 也受此限制：新版会写入
+`creation_attempts[].acknowledged`，重建期间还可能写入
+`secondary.replacement_environment_id`；旧版严格解码会拒绝这些字段，包含完整 Binding
+的 Activator `Target` 响应同样不兼容。`serde(default)` 仅帮助新版读取缺省字段。
+
+升级顺序：
+
+1. 停止业务入口流量并排空在途请求，保留旧版管理接口和 Activator，禁止其他写入方。
+2. 导出模板、Alias、Binding ID/参数以及 current、secondary、卷 ID/UID/owner 清单。
+   需要保留的数据先由存储或应用完成备份，包含文件权限；Redis 元数据备份不包含卷文件。
+3. 使用旧版公开 Binding DELETE 清理所有 Binding，等待 Deleting 和所引用的 Environment
+   完成清理。最后一个卷 owner 释放后卷定义可能被回收，必须在此之前完成数据备份。
+   共享卷仍有其他 owner 时保留它们；清理失败、结果未知或引用无法核对时停止升级。
+   不通过直接删除 Redis 键跳过 Environment、Golden 或卷引用清理。
+4. 停止全部旧版 Run Ingress 和 Activator，保留已清理的旧 namespace、配置和数据备份。
+   统一部署同一版本的 recipe 组件，为 Activator、入口 Session 存储和发现配置使用新的
+   产品 namespace；Core 的 Platform namespace 不因本次升级而切换。
+5. 通过新版管理接口重新发布模板和 Alias，按导出信息重建业务 Binding、恢复卷数据并
+   核对文件内容与权限，再开放流量。此部署重建不保留原 Binding generation、Environment
+   ID 或已被回收卷的 UID；运行期按需重建保留 generation 和固定卷 UID 的合同不变。
+
+新版开始写入后，不能只回退二进制或删除新增字段。回退时先停流量，按上述备份和清理
+步骤由**新版**管理接口完成新 Binding/Environment 的清理，再停止全部新版组件。
+旧版使用升级前已清理的 namespace 或另一个空 namespace，重新发布模板、重建 Binding
+并恢复所需数据，完成旧版读回和数据冒烟验证后再恢复流量。旧版不得连接新版写过的
+namespace；不单独恢复 Redis 旧记录去引用已经删除或换代的 Environment/卷。
+
 ## Helm 部署
 
 在 Core 所在的命名空间安装 `adx-run`。按快速开始准备 Worker、镜像、镜像拉取 Secret 和两份 values 文件。安装前可按下面的章节调整租户鉴权与传输方式。[Core 快速部署](../../../docs/deployment/helm-quickstart.md#安装-core) · [adx-run 安装](quickstart.md#安装-adx-run) · [Helm 配置](helm/README.md)

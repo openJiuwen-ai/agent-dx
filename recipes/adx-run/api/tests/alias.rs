@@ -345,7 +345,7 @@ async fn missing_candidate_template_retires_before_clearing_and_does_not_recreat
     let retained = recovered.binding(&scope).await.unwrap().unwrap();
     assert_eq!(retained.current, original.current);
     let secondary = retained.secondary.unwrap();
-    assert_eq!(secondary.environment, candidate);
+    assert_eq!(secondary.environment, candidate.clone());
     assert_eq!(secondary.intent, SecondaryIntent::Retiring);
     assert!(platform
         .0

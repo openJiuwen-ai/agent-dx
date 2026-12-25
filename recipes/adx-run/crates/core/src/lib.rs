@@ -526,6 +526,9 @@ pub struct AgentBinding {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationAttempt {
+    /// This allocation has a successful CREATE or a confirmed running/paused observation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub acknowledged: bool,
     pub number: u64,
     pub retry_after_unix_ms: u64,
     pub backoff_seconds: u64,
@@ -539,7 +542,7 @@ pub struct EnvironmentRef {
     /// Durable allocation intent until Catalog acknowledges this exact owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_snapshot_id: Option<String>,
-    /// Fixed by the first committed start decision. Later lifecycle moves default to cold.
+    /// Fixed startup snapshot decision, preserved across allocation replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
 }
@@ -564,6 +567,9 @@ pub enum SecondaryIntent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecondaryEnv {
+    /// Reserved successor while the old allocation is retiring; its startup decision stays frozen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_environment_id: Option<String>,
     pub environment: EnvironmentRef,
     pub intent: SecondaryIntent,
 }
@@ -571,3 +577,7 @@ pub struct SecondaryEnv {
 pub mod alias;
 
 pub mod discovery;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}

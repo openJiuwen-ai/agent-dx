@@ -171,6 +171,14 @@ async fn creation_cancellation_cas_advances_once_and_backoff_is_bounded() {
         assert_eq!(next.backoff_seconds, expected);
         assert_eq!(next.retry_after_unix_ms, 1000 + expected * 1000);
     }
+    let mut acknowledged = saved.creation_attempts[&candidate.environment_id].clone();
+    acknowledged.acknowledged = true;
+    state.acknowledge_creation(&saved, candidate).await.unwrap();
+    saved = state.binding(&scope).await.unwrap().unwrap();
+    assert_eq!(
+        saved.creation_attempts[&candidate.environment_id],
+        acknowledged
+    );
     let (rev, mut config) = state
         .alias("tenant", "agent", "production")
         .await
@@ -419,4 +427,41 @@ async fn dangling_member_is_corrupt_and_does_not_disappear_from_a_page() {
         state.list_bindings(&query).await,
         Err(adx_agent_store::Error::Corrupt(_))
     ));
+}
+
+#[tokio::test]
+async fn paused_rebuild_keeps_binding_generation_and_original_version() {
+    let (state, scope, mut config) = fixture().await;
+    let original = state.create_binding(scope.clone()).await.unwrap();
+    let (left, right) = tokio::join!(
+        state.prepare_paused_rebuild(&original),
+        state.prepare_paused_rebuild(&original)
+    );
+    let prepared = left.unwrap();
+    assert_eq!(prepared, right.unwrap());
+    let candidate = prepared.secondary.as_ref().unwrap();
+    assert_ne!(
+        candidate.environment.environment_id,
+        original.current.environment_id
+    );
+    assert_eq!(candidate.environment.version, original.current.version);
+    select(&state, &mut config, "2").await;
+    assert_eq!(state.prepare_binding(&scope).await.unwrap(), prepared);
+    let switched = state.switch_current(&prepared).await.unwrap();
+    assert_eq!(switched.generation, original.generation);
+    assert_eq!(switched.current, candidate.environment);
+    assert_eq!(switched.secondary.unwrap().environment, original.current);
+    assert!(state.switch_current(&prepared).await.is_err());
+}
+
+#[tokio::test]
+async fn paused_rebuild_never_replaces_an_upgrade_or_deleted_binding() {
+    let (state, scope, mut config) = fixture().await;
+    let original = state.create_binding(scope.clone()).await.unwrap();
+    select(&state, &mut config, "2").await;
+    let upgrade = state.prepare_binding(&scope).await.unwrap();
+    assert!(state.prepare_paused_rebuild(&original).await.is_err());
+    assert_eq!(state.binding(&scope).await.unwrap().unwrap(), upgrade);
+    state.begin_delete(&scope).await.unwrap();
+    assert!(state.prepare_paused_rebuild(&original).await.is_err());
 }

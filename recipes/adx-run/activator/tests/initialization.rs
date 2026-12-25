@@ -36,12 +36,35 @@ impl Environment for Capture {
     }
     async fn get(
         &self,
-        _: &str,
-        _: &str,
+        tenant: &str,
+        id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError> {
-        Ok(None)
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request.tenant == tenant && request.id == id)
+            .map(|request| EnvironmentObservation {
+                id: request.id.clone(),
+                tenant: request.tenant.clone(),
+                phase: EnvironmentPhase::Running,
+                ready: true,
+                assignment_generation: None,
+                creation_generation: None,
+                runtime_id: None,
+                message: None,
+            }))
     }
-    async fn delete(&self, _: &str, _: &str) -> Result<EnvironmentObservation, EnvironmentError> {
+    async fn delete(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|request| request.tenant != tenant || request.id != id);
         Err(EnvironmentError::NotFound)
     }
 }
@@ -96,6 +119,7 @@ async fn initialize_once_and_ignore_even_malformed_parameters_across_activators(
             .unwrap();
         assert_eq!(target.binding, first.binding);
     }
+    assert_eq!(platform.0.lock().unwrap().len(), 1);
     for request in platform.0.lock().unwrap().iter() {
         assert_eq!(request.execution.mounts[0].host_path, "/mnt/users/w-alice");
         assert_eq!(
