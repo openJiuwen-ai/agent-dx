@@ -77,6 +77,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     batch_get_environment_control(BatchGetEnvironmentControlRequest)
         -> BatchGetEnvironmentControlResponse,
     update_environment_control(UpdateEnvironmentControlRequest) -> EnvironmentControlRecord,
+    report_memory_batch(MemoryBatchRequest) -> MemoryBatchResponse,
 ]);
 
 #[tonic::async_trait]

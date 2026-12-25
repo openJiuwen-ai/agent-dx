@@ -31,6 +31,17 @@ for _=1,nodes do
 end
 if ARGV[cursor] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[cursor] then return 0 end
 local next_header=ARGV[cursor+1]; cursor=cursor+2
+local vol_count=tonumber(ARGV[cursor])
+local mem_cursor=cursor + 1 + vol_count * 2
+if ARGV[mem_cursor] and ARGV[mem_cursor] ~= '' then
+  local mem_checks=cjson.decode(ARGV[mem_cursor])
+  for i=1,#mem_checks,3 do
+    local nid=mem_checks[i]
+    local add_m=tonumber(mem_checks[i+1]) or 0
+    local cap_m=tonumber(mem_checks[i+2]) or 0
+    if cap_m > 0 and not node_mem_fits(nid, add_m, cap_m) then return 2 end
+  end
+end
 for i=first,first+tonumber(ARGV[2])*2-1,2 do environment_put(ARGV[i],ARGV[i+1]) end
 for i=node_start,node_start+nodes*2-1,2 do redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[i],14),1) end
 local count=tonumber(ARGV[cursor]); cursor=cursor+1
@@ -198,10 +209,16 @@ impl Session {
                     generation,
                     devices: candidate.devices.clone(),
                 },
+                detached_storage: None,
+                memory: None,
             };
             record.validate()?;
 
             let mut command = redis::cmd("EVAL");
+            let alloc_mem = record.booked_resources().memory_bytes;
+            let node_sched_cap = node
+                .schedulable_capacity(self.emergency_headroom_bps())
+                .memory_bytes;
             command.arg(membership::script(r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
                 if ARGV[5] ~= '' and redis.call('HGET', KEYS[2], ARGV[5]) ~= ARGV[6] then return 0 end
@@ -209,6 +226,10 @@ impl Session {
                 if redis.call('HGET',KEYS[1],ARGV[8]) ~= ARGV[9] then return 0 end
                 if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[10] then return 0 end
                 if redis.call('HEXISTS',KEYS[1],ARGV[3]) == 1 then return 0 end
+                local cap = tonumber(ARGV[12]) or 0
+                if cap > 0 and not node_mem_fits(string.sub(ARGV[8],14), tonumber(ARGV[11]) or 0, cap) then
+                    return 2
+                end
                 environment_put(ARGV[3],ARGV[4])
                 redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[8],14),1); return 1
             "#))
@@ -219,7 +240,9 @@ impl Session {
                 .arg(snapshot.as_deref().unwrap_or(""))
                 .arg(claim_fence.as_deref().unwrap_or("0"))
                 .arg(format!("node-session:{}", candidate.node_id))
-                .arg(&candidate.node_session_id).arg(upgrade_value.as_deref().unwrap_or(""));
+                .arg(&candidate.node_session_id).arg(upgrade_value.as_deref().unwrap_or(""))
+                .arg(alloc_mem.to_string())
+                .arg(node_sched_cap.to_string());
             let values = vec![PublicationValue::Environment(
                 record.spec.id.clone(),
                 Some(Arc::new(record.clone())),
@@ -228,8 +251,12 @@ impl Session {
                 .store
                 .publication_write(self.epoch, vec![field.clone()])
                 .await;
-            let applied = self.store.query::<u8>(command).await? == 1;
+            let res_code = self.store.query::<u8>(command).await?;
+            let applied = res_code == 1;
             write.finish(applied, values);
+            if res_code == 2 {
+                return Err(Error::NoCapacity);
+            }
             if applied {
                 return Ok(ClaimOutcome::Owned(record));
             }
@@ -274,6 +301,11 @@ impl Session {
             .iter()
             .map(|(_, candidate)| format!("node:{}", candidate.node_id))
             .collect();
+        let node_mem_fields: BTreeSet<_> = claims
+            .iter()
+            .map(|(_, candidate)| membership::node_mem_field(&candidate.node_id))
+            .collect();
+        let default_headroom_bps = self.emergency_headroom_bps();
         for _ in 0..ATTEMPTS {
             let fields: Vec<_> = [
                 HEADER.to_owned(),
@@ -283,6 +315,7 @@ impl Session {
             .into_iter()
             .chain(environment_fields.iter().cloned())
             .chain(node_fields.iter().cloned())
+            .chain(node_mem_fields.iter().cloned())
             .collect();
             let values = self.store.fields_vec(&fields).await?;
             let mut by_field: BTreeMap<_, _> = fields.into_iter().zip(values).collect();
@@ -328,6 +361,17 @@ impl Session {
                 let node = self.node_with_heartbeat(decode(&value)?);
                 nodes.insert(node.node.id.clone(), node);
             }
+            let mut node_pending_mem: BTreeMap<String, u64> = BTreeMap::new();
+            for field in &node_mem_fields {
+                if let Some(node_id) = field.strip_prefix(membership::NODE_MEM_PREFIX) {
+                    let cur = by_field
+                        .remove(field)
+                        .flatten()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    node_pending_mem.insert(node_id.to_owned(), cur);
+                }
+            }
             let snapshot_ids: BTreeSet<_> = claims
                 .iter()
                 .filter(|(spec, _)| !environments.contains_key(&spec.id))
@@ -344,6 +388,7 @@ impl Session {
             let mut results = Vec::with_capacity(claims.len());
             let mut writes = Vec::new();
             let mut writing_nodes = BTreeMap::new();
+            let mut batch_add_mem: BTreeMap<String, (u64, u64)> = BTreeMap::new();
             for ((spec, candidate), pinned) in claims.iter().zip(&pinned) {
                 let result = (|| {
                     let node = nodes.get(&candidate.node_id).ok_or(Error::NotFound)?;
@@ -405,14 +450,39 @@ impl Session {
                             generation,
                             devices: candidate.devices.clone(),
                         },
+                        detached_storage: None,
+                        memory: None,
                     };
                     record.validate()?;
+                    let alloc_mem = record.booked_resources().memory_bytes;
+                    let node_sched_cap =
+                        node.schedulable_capacity(default_headroom_bps).memory_bytes;
+                    let cur_mem = node_pending_mem
+                        .get(&candidate.node_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if node_sched_cap > 0
+                        && cur_mem
+                            .checked_add(alloc_mem)
+                            .is_none_or(|total| total > node_sched_cap)
+                    {
+                        return Err(Error::NoCapacity);
+                    }
                     if volumes::has_volumes(spec) {
                         catalog
                             .as_mut()
                             .ok_or(Error::Conflict)?
                             .reserve(&record, node)?;
                     }
+                    node_pending_mem
+                        .insert(candidate.node_id.clone(), cur_mem.saturating_add(alloc_mem));
+                    batch_add_mem
+                        .entry(candidate.node_id.clone())
+                        .and_modify(|(sum, cap)| {
+                            *sum = sum.saturating_add(alloc_mem);
+                            *cap = node_sched_cap;
+                        })
+                        .or_insert((alloc_mem, node_sched_cap));
                     environments.insert(spec.id.clone(), record.clone());
                     writing_nodes
                         .insert(candidate.node_id.clone(), candidate.node_session_id.clone());
@@ -458,6 +528,14 @@ impl Session {
             } else {
                 command.arg("").arg("").arg(0);
             }
+            let mut mem_checks_json: Vec<serde_json::Value> =
+                Vec::with_capacity(batch_add_mem.len() * 3);
+            for (nid, (add_m, cap_m)) in &batch_add_mem {
+                mem_checks_json.push(serde_json::Value::String(nid.clone()));
+                mem_checks_json.push(serde_json::Value::from(*add_m));
+                mem_checks_json.push(serde_json::Value::from(*cap_m));
+            }
+            command.arg(encode(&mem_checks_json)?);
             let values = RedisStore::publication_values(
                 writes
                     .iter()
@@ -470,7 +548,8 @@ impl Session {
                     writes.iter().map(|(f, _, _)| f.clone()).collect(),
                 )
                 .await;
-            let applied = self.store.query::<u8>(command).await? == 1;
+            let res_code = self.store.query::<u8>(command).await?;
+            let applied = res_code == 1;
             write.finish_with_fields(
                 applied,
                 values,
@@ -482,6 +561,8 @@ impl Session {
             if applied {
                 return Ok(results);
             }
+            // res_code == 2 means concurrent memory change invalidated batch capacity;
+            // retry loop re-reads live `mem:node:<id>` and rejects only overflowing entries.
         }
         Err(Error::Unavailable(
             "concurrent ownership batch registration; retry same Environment IDs".into(),
@@ -492,6 +573,7 @@ impl Session {
 fn claim_admission(node: &StoredNode) -> Result<()> {
     if node.scheduling_paused
         || !node.node.available
+        || node.memory_pressure_blocked
         || node.session.as_ref().is_none_or(|s| !s.routable)
     {
         return Err(Error::Unavailable(

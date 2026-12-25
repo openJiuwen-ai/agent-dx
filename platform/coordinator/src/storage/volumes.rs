@@ -946,6 +946,17 @@ impl Session {
             for field,value in pairs(expected) do if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end end
             local facts=cjson.decode(ARGV[4])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[4],facts[1]) or '') ~= facts[2] then return 0 end
+            local add_by_node = {}
+            local check_cursor = 6
+            for _=1,tonumber(ARGV[5]) do
+                local n, d = env_put_mem_delta(ARGV[check_cursor], ARGV[check_cursor+1])
+                if n and d > 0 then add_by_node[n] = (add_by_node[n] or 0) + d end
+                check_cursor = check_cursor + 2
+            end
+            for n, add_m in pairs(add_by_node) do
+                local gross_cap = node_gross_mem_cap(n)
+                if gross_cap > 0 and not node_mem_fits(n, add_m, gross_cap) then return 2 end
+            end
             business_apply(KEYS[4],facts)
                 local cursor=6
             for _=1,tonumber(ARGV[5]) do environment_put(ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
@@ -995,8 +1006,12 @@ impl Session {
             .store
             .publication_write(self.epoch, fields.iter().map(|(f, _)| f.clone()).collect())
             .await;
-        let applied = self.store.query::<u8>(command).await? == 1;
+        let res_code = self.store.query::<u8>(command).await?;
+        let applied = res_code == 1;
         write.finish_with_fields(applied, values, catalog.change_fields().collect());
+        if res_code == 2 {
+            return Err(Error::NoCapacity);
+        }
         Ok(applied)
     }
 

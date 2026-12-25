@@ -378,8 +378,10 @@ impl RedisStore {
                     );
                     catalog.node_owners.update(
                         id,
-                        previous.as_deref().map(|e| e.assignment.node_id.as_str()),
-                        Some(&environment.assignment.node_id),
+                        previous
+                            .as_deref()
+                            .and_then(|e| e.effective_physical_owner()),
+                        environment.effective_physical_owner(),
                     );
                     retired_environments.extend(previous);
                     retired_facts.extend(catalog.lifecycle_facts.remove(id));
@@ -401,7 +403,9 @@ impl RedisStore {
                     );
                     catalog.node_owners.update(
                         id,
-                        previous.as_deref().map(|e| e.assignment.node_id.as_str()),
+                        previous
+                            .as_deref()
+                            .and_then(|e| e.effective_physical_owner()),
                         None,
                     );
                     retired_environments.extend(previous);
@@ -444,7 +448,7 @@ impl RedisStore {
             .environments
             .into_iter()
             .map(|(id, environment)| {
-                node_owners.update(&id, None, Some(&environment.assignment.node_id));
+                node_owners.update(&id, None, environment.effective_physical_owner());
                 references.replace(
                     [],
                     super::artifacts::record_references_from_stored(&environment),
@@ -857,7 +861,7 @@ impl Session {
             .environments
             .iter()
             .map(|(id, environment)| {
-                node_owners.update(id, None, Some(&environment.assignment.node_id));
+                node_owners.update(id, None, environment.effective_physical_owner());
                 references.replace(
                     [],
                     super::artifacts::record_references_from_stored(environment),
@@ -1105,7 +1109,7 @@ impl Session {
                 let record = catalog
                     .environments
                     .get(id)
-                    .filter(|record| record.assignment.node_id == node)
+                    .filter(|record| record.effective_physical_owner() == Some(node))
                     .ok_or_else(|| {
                         Error::Unavailable("publication ownership is reconciling".into())
                     })?;
@@ -1651,6 +1655,7 @@ mod tests {
                 revision: 0,
                 nodes: BTreeMap::new(),
                 environments: BTreeMap::new(),
+                tombstones: Default::default(),
             },
             None,
             Default::default(),
@@ -1668,6 +1673,10 @@ mod tests {
             upgrade_index: Default::default(),
             releases: Default::default(),
             legacy_checkpoint_proofs: Default::default(),
+            local_resume_retry_backoff_seconds: Arc::new(AtomicU64::new(
+                super::resume::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS,
+            )),
+            emergency_headroom_bps: Arc::new(AtomicU32::new(0)),
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1793,6 +1802,7 @@ mod tests {
                 revision: 0,
                 nodes: BTreeMap::new(),
                 environments: BTreeMap::new(),
+                tombstones: Default::default(),
             },
             None,
             Default::default(),
@@ -1866,6 +1876,7 @@ mod tests {
             revision,
             nodes: BTreeMap::new(),
             environments: [("restored".into(), stored)].into(),
+            tombstones: Default::default(),
         };
         session
             .store

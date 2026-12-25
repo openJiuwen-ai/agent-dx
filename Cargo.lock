@@ -92,6 +92,7 @@ dependencies = [
  "opentelemetry_sdk 0.31.0",
  "prost 0.13.5",
  "redis",
+ "reqwest 0.13.5",
  "rustls",
  "rustls-pemfile",
  "serde",

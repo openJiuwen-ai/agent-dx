@@ -821,7 +821,7 @@ impl Controller {
                     .clone();
                 let path = services.store.prepare_restore(&artifact).await?;
                 let rollback = self
-                    .restore_execution(&path, execution)
+                    .restore_execution(&path, execution, None)
                     .await
                     .map_err(|failure| failure.error);
                 if self.held
@@ -888,6 +888,7 @@ impl Controller {
         &mut self,
         path: &Path,
         _accepted: &ExecutionLease,
+        memory: Option<crate::RestoreMemoryEnvelope>,
     ) -> std::result::Result<(), ResumeFailure> {
         // An admitted pause/resume settles under its original lease, including
         // rollback after new execution grants have been revoked.
@@ -902,7 +903,12 @@ impl Controller {
             .admission
             .lock()
             .expect("shared state lock poisoned")
-            .reserve(&runtime_id, &self.record.spec, &self.record.assignment)
+            .reserve_restore(
+                &runtime_id,
+                &self.record.spec,
+                &self.record.assignment,
+                memory,
+            )
             .map_err(ResumeFailure::admission)?;
         self.record.runtime.id = runtime_id;
         let previous_hash = self.record.runtime.control_token_hash.take();
@@ -932,7 +938,24 @@ impl Controller {
                 control_token: Some(&token),
             };
             let runtime_started = Instant::now();
-            self.record.runtime.ip = Some(
+            self.record.runtime.ip = Some(if let Some(envelope) = memory {
+                self.services
+                    .runtime
+                    .restore_from_with_memory(
+                        launch,
+                        &self.record.runtime.id,
+                        self.record.assignment.generation,
+                        &self.record.assignment.devices,
+                        path,
+                        self.record
+                            .checkpoint
+                            .as_ref()
+                            .or(self.record.snapshot_source.as_ref())
+                            .and_then(|cp| cp.origin.as_ref()),
+                        envelope,
+                    )
+                    .await?
+            } else {
                 self.services
                     .runtime
                     .restore_from(
@@ -947,8 +970,8 @@ impl Controller {
                             .or(self.record.snapshot_source.as_ref())
                             .and_then(|cp| cp.origin.as_ref()),
                     )
-                    .await?,
-            );
+                    .await?
+            });
             let runtime_ms = runtime_started.elapsed().as_secs_f64() * 1_000.0;
             // The resumed runtime is fenced before readiness is observable,
             // mirroring the create path: the start-class directive (resume
@@ -1016,7 +1039,11 @@ impl Controller {
         self.transition(Event::Ready)?;
         Ok(())
     }
-    pub(super) async fn recover(&mut self, mut request: ResumeRequest) -> Result<OperationResult> {
+    pub(super) async fn recover(
+        &mut self,
+        mut request: ResumeRequest,
+        memory: Option<crate::RestoreMemoryEnvelope>,
+    ) -> Result<OperationResult> {
         self.services.upgrade.check(
             &self.record.spec.id,
             self.record.assignment.generation,
@@ -1058,7 +1085,7 @@ impl Controller {
             }
             request.expected_revision = operation.expected_revision;
         }
-        let attempt = self.resume_attempt(request).await;
+        let attempt = self.resume_attempt(request, memory).await;
         let retry_admission = attempt
             .as_ref()
             .is_err_and(|failure| failure.retry_admission);
@@ -1092,7 +1119,7 @@ impl Controller {
         result
     }
     pub(super) async fn resume(&mut self, request: ResumeRequest) -> Result<OperationResult> {
-        self.resume_attempt(request)
+        self.resume_attempt(request, None)
             .await
             .map_err(|failure| failure.error)
     }
@@ -1100,6 +1127,7 @@ impl Controller {
     async fn resume_attempt(
         &mut self,
         mut request: ResumeRequest,
+        memory: Option<crate::RestoreMemoryEnvelope>,
     ) -> std::result::Result<OperationResult, ResumeFailure> {
         // Pinning a restore input advances the record before publication. A
         // retry may confirm that revision while the same resume is still pending.
@@ -1206,7 +1234,7 @@ impl Controller {
         self.capture_preparation = None;
         let input_commit_ms = input_started.elapsed().as_secs_f64() * 1_000.0;
         let execution_started = Instant::now();
-        let restored = self.restore_execution(&path, &execution).await;
+        let restored = self.restore_execution(&path, &execution, memory).await;
         let restore_execution_ms = execution_started.elapsed().as_secs_f64() * 1_000.0;
         if matches!(&restored, Err(failure) if failure.error == Error::NoCapacity) && !already_held
         {

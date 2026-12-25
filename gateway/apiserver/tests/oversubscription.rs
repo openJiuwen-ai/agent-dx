@@ -29,11 +29,11 @@ fn caller() -> pb::CallerContext {
 }
 
 #[tokio::test]
-async fn limits_control_reservations_for_all_three_request_priorities() {
+async fn cpu_memory_limits_ignore_old_ratios_and_storage_keeps_its_policy() {
     let service = service(json!({"cpu":4,"memory":2,"disk":8}));
     for mut body in [
         json!({"cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
-        json!({"cpu":9000,"memory":8192,"storageMb":800,
+        json!({"cpu":2000,"memory":1024,"storageMb":800,
                "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
         json!({"cpu":2000,"memory":1024,"storageMb":80}),
     ] {
@@ -47,7 +47,7 @@ async fn limits_control_reservations_for_all_three_request_priorities() {
                 requests.memory_bytes,
                 requests.disk_bytes
             ),
-            (500, 512 << 20, 10 << 20),
+            (2000, 1024 << 20, 10 << 20),
             "{body}"
         );
         assert_eq!(
@@ -75,7 +75,7 @@ async fn independent_defaults_and_fractional_ratios_round_up_in_base_units() {
             requests.memory_bytes,
             requests.disk_bytes
         ),
-        (1, 349526, 349526)
+        (1, 1 << 20, 349526)
     );
     let service = service_for_defaults();
     let spec = service
@@ -89,7 +89,7 @@ async fn independent_defaults_and_fractional_ratios_round_up_in_base_units() {
             requests.memory_bytes,
             requests.disk_bytes
         ),
-        (500, 2048 << 20, 0)
+        (1000, 2048 << 20, 0)
     );
     assert_eq!(
         (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),
@@ -102,8 +102,8 @@ fn service_for_defaults() -> std::sync::Arc<EnvironmentService> {
 }
 
 #[tokio::test]
-async fn decimal_ratios_preserve_integer_reservation_boundaries() {
-    for (limit, ratio, expected) in [
+async fn decimal_ratios_never_reduce_cpu_and_memory_limits() {
+    for (limit, ratio, _legacy_request) in [
         (1260_i64, 1.4, 900_u64),
         (1259, 1.4, 900),
         (1261, 1.4, 901),
@@ -122,7 +122,7 @@ async fn decimal_ratios_preserve_integer_reservation_boundaries() {
             .unwrap();
         assert_eq!(
             spec.resources.unwrap().cpu_millis,
-            expected,
+            limit as u64,
             "{limit} / {ratio}"
         );
         assert_eq!(
@@ -144,67 +144,32 @@ async fn decimal_ratios_preserve_integer_reservation_boundaries() {
             requests.memory_bytes,
             requests.disk_bytes
         ),
-        (900, 900 << 20, 900 << 20)
+        (1260, 1260 << 20, 900 << 20)
     );
 }
 
 #[tokio::test]
-async fn decimal_ratio_admits_into_exactly_900_millicores_remaining() {
-    use adx_core::{ResourceLedger, Resources};
-
-    let mut ledger = ResourceLedger::new(Resources {
-        cpu_millis: 1000,
-        memory_bytes: 4 << 20,
-        disk_bytes: 0,
-    });
-    ledger
-        .reserve(
-            "existing",
-            Resources {
-                cpu_millis: 100,
-                memory_bytes: 1 << 20,
-                disk_bytes: 0,
-            },
-        )
-        .unwrap();
-    assert_eq!(ledger.available().cpu_millis, 900);
+async fn legacy_ratio_cannot_change_the_runtime_limit() {
     let spec = service(json!({"cpu":1.4}))
         .prepare_create(
             json!({"image":"app:v1","cpu_limit":1260,"mem_limit":1}),
             &caller(),
         )
         .unwrap();
-    let request = spec.resources.unwrap();
-    ledger
-        .reserve(
-            "new",
-            Resources {
-                cpu_millis: request.cpu_millis,
-                memory_bytes: request.memory_bytes,
-                disk_bytes: request.disk_bytes,
-            },
-        )
-        .unwrap();
-    assert_eq!(ledger.available().cpu_millis, 0);
-    ledger.release("new").unwrap();
-    assert_eq!(ledger.available().cpu_millis, 900);
+    let spec: adx_core::EnvironmentSpec = spec.try_into().unwrap();
+    assert_eq!(spec.resources.cpu_millis, 1260);
+    assert_eq!(spec.execution.limits.cpu_millis, 1260);
+    assert_eq!(spec.admission_resources().cpu_millis, 0);
 }
 
 #[tokio::test]
-async fn ratio_one_still_uses_limit_instead_of_the_caller_request() {
-    let service = service(json!({}));
-    let spec = service
+async fn ratio_one_rejects_disagreeing_aliases() {
+    assert!(service(json!({}))
         .prepare_create(
-            json!({"image":"app:v1", "cpu":1,
-        "cpu_limit":250, "memory":1,"mem_limit":64}),
-            &caller(),
+            json!({"image":"app:v1", "cpu":1,"cpu_limit":250, "memory":1,"mem_limit":64}),
+            &caller()
         )
-        .unwrap();
-    let requests = spec.resources.unwrap();
-    assert_eq!(
-        (requests.cpu_millis, requests.memory_bytes),
-        (250, 64 << 20)
-    );
+        .is_err());
 }
 
 #[test]
@@ -245,8 +210,8 @@ async fn snapshot_defers_resource_policy_until_source_defaults_are_resolved() {
     );
     let spec = service
         .prepare_create(
-            json!({"snapshotId":"saved","cpu":500,
-        "memory":512,"storageMb":10,"cpu_limit":2000,"mem_limit":1024,
+            json!({"snapshotId":"saved","cpu":2000,
+        "memory":1024,"storageMb":10,"cpu_limit":2000,"mem_limit":1024,
         "storage_limit_mb":80}),
             &caller(),
         )
@@ -303,14 +268,14 @@ async fn omitted_policy_preserves_requests_limits_and_defaults() {
     let service = service(Value::Null);
     for (mut body, expected_request, expected_limit) in [
         (
-            json!({"cpu":500,"memory":256,"storageMb":10,
+            json!({"cpu":2000,"memory":1024,"storageMb":10,
                 "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
-            (500, 256 << 20, 10 << 20),
+            (2000, 1024 << 20, 10 << 20),
             (2000, 1024 << 20, 80 << 20),
         ),
         (
             json!({"cpu_limit":2000,"mem_limit":4096,"storage_limit_mb":80}),
-            (1000, 2048 << 20, 0),
+            (2000, 4096 << 20, 0),
             (2000, 4096 << 20, 80 << 20),
         ),
         (
@@ -341,8 +306,8 @@ async fn omitted_policy_preserves_requests_limits_and_defaults() {
         json!({"cpu":2000,"cpu_limit":500}),
         json!({"memory":1024,"mem_limit":256}),
         json!({"storageMb":80,"storage_limit_mb":10}),
-        json!({"cpu_limit":500}),
-        json!({"mem_limit":256}),
+        json!({"cpu":1,"cpu_limit":500}),
+        json!({"memory":1,"mem_limit":256}),
     ] {
         body["image"] = json!("app:v1");
         assert_eq!(
@@ -353,13 +318,13 @@ async fn omitted_policy_preserves_requests_limits_and_defaults() {
 }
 
 #[test]
-fn unconfigured_contract_preserves_caller_reservations() {
+fn unconfigured_contract_preserves_hard_limits() {
     let spec = adx_apiserver::contract::create_spec(
-        json!({"image":"app:v1","cpu":500,"cpu_limit":2000}),
+        json!({"image":"app:v1","cpu":2000,"cpu_limit":2000}),
         &caller(),
     )
     .unwrap();
-    assert_eq!(spec.resources.unwrap().cpu_millis, 500);
+    assert_eq!(spec.resources.unwrap().cpu_millis, 2000);
     assert_eq!(spec.execution.unwrap().limits.unwrap().cpu_millis, 2000);
 }
 

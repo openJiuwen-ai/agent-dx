@@ -68,6 +68,7 @@ fn same_owner(a: &StoredEnvironment, b: &StoredEnvironment) -> bool {
     a.creation_generation == b.creation_generation
         && a.assignment == b.assignment
         && a.invalidated == b.invalidated
+        && a.detached_storage.is_some() == b.detached_storage.is_some()
 }
 
 impl Directory {
@@ -91,12 +92,13 @@ impl Directory {
             // the node change token stable for duplicate commits.
             if let (Some(old), Some(new)) = (old, new) {
                 if !Arc::ptr_eq(old, new) {
-                    let node = &new.assignment.node_id;
-                    if let Some(members) = write(&self.nodes[self.node_shard(node)])
-                        .members
-                        .get_mut(node)
-                    {
-                        members.records.insert(id.to_owned(), Arc::clone(new));
+                    if let Some(node) = new.effective_physical_owner() {
+                        if let Some(members) = write(&self.nodes[self.node_shard(node)])
+                            .members
+                            .get_mut(node)
+                        {
+                            members.records.insert(id.to_owned(), Arc::clone(new));
+                        }
                     }
                 }
             }
@@ -120,8 +122,8 @@ impl Directory {
             old.map(Arc::as_ref),
             new.map(Arc::as_ref),
         );
-        let old_node = old.map(|record| record.assignment.node_id.as_str());
-        let new_node = new.map(|record| record.assignment.node_id.as_str());
+        let old_node = old.and_then(|record| record.effective_physical_owner());
+        let new_node = new.and_then(|record| record.effective_physical_owner());
         let old_shard = old_node.map(|node| self.node_shard(node));
         let new_shard = new_node.map(|node| self.node_shard(node));
         let update = |nodes: &mut Nodes, node: &str, record: Option<&Arc<StoredEnvironment>>| {

@@ -413,7 +413,7 @@ impl Operations {
         }
         for attempt in 0..2 {
             let mut node = pb::node_service_client::NodeServiceClient::new(
-                clients.channel(&owner.node_address).await?,
+                clients.node_channel(&owner.node_address).await?,
             );
             let assignment = Some(operation.assignment.clone());
             let caller_context = Some(caller.clone());

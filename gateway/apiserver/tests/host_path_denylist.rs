@@ -631,6 +631,7 @@ coordinator_stub![
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
     retire_dormant(RetireDormantRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    report_memory_batch(MemoryBatchRequest) -> MemoryBatchResponse,
 ];
 
 #[tonic::async_trait]

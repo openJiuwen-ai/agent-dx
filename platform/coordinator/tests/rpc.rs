@@ -4476,6 +4476,8 @@ async fn shared_checkpoint_recovery(
             record: Some(duplicate.try_into().unwrap()),
             node_session_id: "target-boot".into(),
             coordinator_epoch: 0,
+            booked_memory_bytes: None,
+            restore_peak_bytes: None,
         })
         .await
         .unwrap();

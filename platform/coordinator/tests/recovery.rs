@@ -80,6 +80,8 @@ fn saved() -> StoredSnapshot {
                 session: None,
                 scheduling_paused: false,
                 upgrade_pause: None,
+                emergency_headroom_bps: None,
+                memory_pressure_blocked: false,
                 process_maintenance: None,
                 checkpoint_scopes: Default::default(),
                 checkpoint_gc_fenced: false,
@@ -97,12 +99,15 @@ fn saved() -> StoredSnapshot {
                 failed_since_unix_seconds: None,
                 recovery: None,
                 invalidated: false,
+                detached_storage: None,
+                memory: None,
                 spec: request,
                 assignment,
                 result: None,
             },
         )]
         .into(),
+        tombstones: Default::default(),
     }
 }
 #[test]

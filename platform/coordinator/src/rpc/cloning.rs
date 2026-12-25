@@ -65,47 +65,44 @@ fn resolve_resources(
         return Ok(());
     }
     let saved = &template.execution.limits;
-    for (requested, limit, saved_request, saved_limit, ratio) in [
+    for (value, bound, inherited) in [
         (
             &mut resources.cpu_millis,
             &mut limits.cpu_millis,
-            template.resources.cpu_millis,
-            saved.cpu_millis,
-            policy.map(|p| p.cpu),
+            saved.cpu_millis.max(template.resources.cpu_millis),
         ),
         (
             &mut resources.memory_bytes,
             &mut limits.memory_bytes,
-            template.resources.memory_bytes,
-            saved.memory_bytes,
-            policy.map(|p| p.memory),
-        ),
-        (
-            &mut resources.disk_bytes,
-            &mut limits.disk_bytes,
-            template.resources.disk_bytes,
-            saved.disk_bytes,
-            policy.map(|p| p.disk),
+            saved.memory_bytes.max(template.resources.memory_bytes),
         ),
     ] {
-        if let Some(ratio) = ratio {
-            // Same priority as fresh creates: explicit limit, explicit request,
-            // then the source's effective runtime limit. Never scale twice.
-            if *limit == 0 {
-                *limit = if *requested != 0 {
-                    *requested
-                } else {
-                    saved_limit.max(saved_request)
-                };
-            }
-            *requested = Oversubscription::request(*limit, ratio);
-        } else {
-            if *requested == 0 {
-                *requested = saved_request;
-            }
-            if *limit == 0 {
-                *limit = saved_limit;
-            }
+        if *value > 0 && *bound > 0 && *value != *bound {
+            return Err(Error::Invalid(
+                "conflicting snapshot resource limits".into(),
+            ));
+        }
+        *bound = match (*bound).max(*value) {
+            0 => inherited,
+            supplied => supplied,
+        };
+        *value = *bound;
+    }
+    if let Some(policy) = policy {
+        if limits.disk_bytes == 0 {
+            limits.disk_bytes = if resources.disk_bytes == 0 {
+                saved.disk_bytes.max(template.resources.disk_bytes)
+            } else {
+                resources.disk_bytes
+            };
+        }
+        resources.disk_bytes = Oversubscription::request(limits.disk_bytes, policy.disk);
+    } else {
+        if resources.disk_bytes == 0 {
+            resources.disk_bytes = template.resources.disk_bytes;
+        }
+        if limits.disk_bytes == 0 {
+            limits.disk_bytes = saved.disk_bytes;
         }
     }
     Ok(())
@@ -125,6 +122,15 @@ fn inherit_template(
     // its geometry when restoring; Execd resumes its saved process rather than
     // starting the entrypoint again.
     let execution = request.execution.get_or_insert_with(Default::default);
+    if let Some(saved) = existing {
+        execution.demand_admission = saved.execution.demand_admission;
+        execution.birth_memory_bytes = saved.execution.birth_memory_bytes;
+        execution.floor_memory_bytes = saved.execution.floor_memory_bytes;
+    } else {
+        execution.demand_admission = template.runtime_class == "runsc";
+        execution.birth_memory_bytes = None;
+        execution.floor_memory_bytes = None;
+    }
     // A normalized retry may carry true, but it cannot enable metadata absent
     // from the source. Protobuf false has no presence bit and means inherit.
     if execution.inherit_entrypoint && !template.execution.inherit_entrypoint {
@@ -383,7 +389,7 @@ mod tests {
         let template = serde_json::from_value(serde_json::json!({
             "id": "source", "tenant_id": "tenant", "image": "image",
             "runtime_class": "runsc", "priority": 0,
-            "resources": {"cpu_millis": 100, "memory_bytes": 128, "disk_bytes": 0}
+            "resources": {"cpu_millis": 100, "memory_bytes": 4096, "disk_bytes": 0}
         }))
         .unwrap();
         Snapshot::new(
@@ -538,6 +544,14 @@ mod tests {
         };
         let mut scheduler = crate::Coordinator::new(1, crate::Placement::Pack).unwrap();
         scheduler.register(node).unwrap();
+        assert_eq!(scheduler.recovery_candidate(&local).unwrap(), None);
+        scheduler
+            .observe_node_load(
+                &snapshot.source_node_id,
+                adx_core::admission::Load::new(1, 0, 0, false),
+                &[],
+            )
+            .unwrap();
         assert_eq!(
             scheduler.recovery_candidate(&local).unwrap(),
             Some(snapshot.source_node_id)
@@ -573,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn clone_accepts_new_scheduling_requests_without_changing_saved_limits() {
+    fn clone_uses_new_hard_limits_without_changing_saved_limits() {
         let mut snapshot = source("s3");
         snapshot.template.execution.limits = adx_core::execution::ResourceLimits {
             cpu_millis: 4000,
@@ -583,17 +597,16 @@ mod tests {
         let mut request = clone_request(&snapshot);
         request.resources = Some(pb::Resources {
             cpu_millis: 2000,
-            memory_bytes: 1024,
+            memory_bytes: 4096,
             disk_bytes: 2048,
         });
         let restored = inherit_template(request, &snapshot, None).unwrap();
         assert_eq!(restored.resources.cpu_millis, 2000);
-        assert_eq!(restored.resources.memory_bytes, 1024);
+        assert_eq!(restored.resources.memory_bytes, 4096);
         assert_eq!(restored.resources.disk_bytes, 2048);
-        assert_eq!(
-            restored.execution.limits,
-            snapshot.template.execution.limits
-        );
+        assert_eq!(restored.execution.limits.cpu_millis, 2000);
+        assert_eq!(restored.execution.limits.memory_bytes, 4096);
+        assert_eq!(snapshot.template.execution.limits.cpu_millis, 4000);
         assert_eq!(snapshot.template.resources.cpu_millis, 100);
         let replay = inherit_template(restored.clone().into(), &snapshot, Some(&restored)).unwrap();
         assert_eq!(replay, restored);
@@ -605,10 +618,10 @@ mod tests {
         snapshot.template.resources.cpu_millis = 4000;
         snapshot.template.execution.limits.cpu_millis = 8000;
         for (explicit_request, explicit_limit, ratio, expected_request, expected_limit) in [
-            (0, 0, 4.0, 2000, 8000),
-            (99999, 16000, 4.0, 4000, 16000),
-            (12000, 0, 4.0, 3000, 12000),
-            (0, 1260, 1.4, 900, 1260),
+            (0, 0, 4.0, 8000, 8000),
+            (16000, 16000, 4.0, 16000, 16000),
+            (12000, 0, 4.0, 12000, 12000),
+            (0, 1260, 1.4, 1260, 1260),
         ] {
             let mut request = clone_request(&snapshot);
             request.snapshot_oversubscription = Some(pb::ResourceOversubscription {
@@ -630,8 +643,8 @@ mod tests {
             let resolved = inherit_template(request.clone(), &snapshot, None).unwrap();
             assert_eq!(resolved.resources.cpu_millis, expected_request);
             assert_eq!(resolved.execution.limits.cpu_millis, expected_limit);
-            assert_eq!(resolved.resources.memory_bytes, 64);
-            assert_eq!(resolved.execution.limits.memory_bytes, 128);
+            assert_eq!(resolved.resources.memory_bytes, 4096);
+            assert_eq!(resolved.execution.limits.memory_bytes, 4096);
             let normalized = pb::EnvironmentSpec::from(resolved.clone());
             assert!(normalized.snapshot_oversubscription.is_none());
             assert_eq!(
@@ -655,6 +668,13 @@ mod tests {
         let mut request = clone_request(&snapshot);
         request.resources = Some(pb::Resources {
             cpu_millis: 3000,
+            ..Default::default()
+        });
+        request.execution = Some(pb::ExecutionOptions {
+            limits: Some(pb::ResourceLimits {
+                cpu_millis: 2000,
+                ..Default::default()
+            }),
             ..Default::default()
         });
         assert!(inherit_template(request, &snapshot, None).is_err());
@@ -903,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn clone_inherits_execution_limits_separately_from_scheduling_requests() {
+    fn clone_discards_legacy_requests_and_inherits_limits() {
         let mut snapshot = source("local");
         snapshot.template.resources.cpu_millis = 10;
         snapshot.template.resources.memory_bytes = 64 * 1024 * 1024;
@@ -921,7 +941,12 @@ mod tests {
             ..Default::default()
         });
         let restored = inherit_template(request, &snapshot, None).unwrap();
-        assert_eq!(restored.resources, snapshot.template.resources);
+        assert_eq!(restored.resources.cpu_millis, 2000);
+        assert_eq!(restored.resources.memory_bytes, 8192 << 20);
+        assert_eq!(
+            restored.resources.disk_bytes,
+            snapshot.template.resources.disk_bytes
+        );
         assert_eq!(
             restored.execution.limits,
             snapshot.template.execution.limits
@@ -1282,6 +1307,14 @@ mod tests {
             let mut state = rpc.0.state.lock().await;
             for node in &nodes {
                 state.scheduler.register(node.clone()).unwrap();
+                state
+                    .scheduler
+                    .observe_node_load(
+                        &node.id,
+                        adx_core::admission::Load::new(1, 0, 0, false),
+                        &[],
+                    )
+                    .unwrap();
             }
             assert_eq!(state.scheduler.submit(spec.clone()).unwrap(), 0);
             state.specs.insert(spec.id.clone(), spec.clone());

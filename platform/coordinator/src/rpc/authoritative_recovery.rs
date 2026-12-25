@@ -41,6 +41,7 @@ struct Prepared {
     scheduler: Coordinator,
     specs: BTreeMap<String, EnvironmentSpec>,
     nodes: BTreeMap<String, StoredNode>,
+    tombstones: BTreeMap<String, crate::elasticity::NodeTombstone>,
     failed: BTreeSet<String>,
     environments: lifecycle::EnvironmentCatalog,
     metrics: metrics::Published,
@@ -48,6 +49,7 @@ struct Prepared {
 }
 
 impl Prepared {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         mut saved: StoredSnapshot,
         inputs: &Inputs,
@@ -56,6 +58,7 @@ impl Prepared {
         placement: Placement,
         heartbeat_timeout: Duration,
         owners: BTreeMap<String, Option<adx_core::volumes::Occupancy>>,
+        active_migrations: Vec<crate::elasticity::MigrationRecord>,
     ) -> Result<Self> {
         let current = lifecycle.environments.snapshot();
         // Preserve dispatched, not-yet-published assignments only when both
@@ -92,6 +95,13 @@ impl Prepared {
             }
         }
         let mut scheduler = Coordinator::restore(&saved, placement)?;
+        let initial_headroom_bps = session.emergency_headroom_bps();
+        if initial_headroom_bps > 0 {
+            scheduler.set_default_emergency_headroom_bps(initial_headroom_bps);
+        }
+        for mig in &active_migrations {
+            scheduler.sync_migration_hold(mig);
+        }
         scheduler.use_generation_source(session.clone());
         for (id, node) in &mut saved.nodes {
             // A maintenance receipt can predate a heartbeat that closed admission.
@@ -149,6 +159,7 @@ impl Prepared {
             scheduler,
             specs,
             nodes: saved.nodes,
+            tombstones: saved.tombstones,
             failed,
             environments: lifecycle.environments.build(saved.environments),
             metrics,
@@ -223,6 +234,7 @@ impl Inner {
                 session.refresh_inspection_inventory().await?;
             }
             let (saved, transport) = session.coordinator_recovery_snapshot().await?;
+            let active_migrations = session.active_migrations().await?;
             let revision = saved.revision;
             let owners = if inputs.waiters.is_empty() {
                 BTreeMap::new()
@@ -244,6 +256,7 @@ impl Inner {
                     placement,
                     heartbeat_timeout,
                     owners,
+                    active_migrations,
                 );
                 #[cfg(test)]
                 if let Some(pause) = pause {
@@ -302,10 +315,15 @@ impl Inner {
             std::mem::swap(&mut state.scheduler, &mut next.scheduler);
             std::mem::swap(&mut state.specs, &mut next.specs);
             std::mem::swap(&mut state.nodes, &mut next.nodes);
+            std::mem::swap(&mut state.tombstoned_nodes, &mut next.tombstones);
             std::mem::swap(&mut state.failed_environments, &mut next.failed);
             std::mem::swap(&mut state.volume_waiters, &mut next.waiters);
             state.live = old.live;
             state.recovering = old.recovering;
+            let tombstoned: BTreeSet<String> = state.tombstoned_nodes.keys().cloned().collect();
+            state.live.retain(|id, _| !tombstoned.contains(id));
+            state.recovering.retain(|id, _| !tombstoned.contains(id));
+            state.queue_rebuilt = true;
             let old_catalog = lifecycle.environments.install(next.environments);
             metrics_result = state.metrics.install(&next.metrics);
             state.recovery_backoff = claims::RecoveryBackoff::default();

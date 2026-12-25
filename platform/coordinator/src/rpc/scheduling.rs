@@ -4,6 +4,9 @@ use crate::storage::{scoped_migration_receiver, CreationSummary, UpgradeOperatio
 use futures_util::{stream, StreamExt};
 use std::sync::atomic::AtomicBool;
 
+#[path = "model_placement.rs"]
+mod model_placement;
+
 #[cfg(test)]
 #[path = "scheduling_tests.rs"]
 mod tests;
@@ -157,6 +160,8 @@ impl Reservation {
                 spec: self.spec.clone(),
                 assignment: self.assignment.clone(),
                 result: None,
+                detached_storage: None,
+                memory: None,
             },
             fence_source: false,
         })

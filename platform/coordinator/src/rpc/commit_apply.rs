@@ -129,9 +129,33 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
         // waking scheduling or acknowledging any item in this batch. Retain
         // each environment's publication guard through that boundary even if
         // the original RPC was cancelled after enqueueing.
+        let freed_nodes: BTreeSet<String> = completed
+            .iter()
+            .filter_map(|(_, _, result)| {
+                result
+                    .as_ref()
+                    .ok()
+                    .filter(|rec| !rec.resources_held)
+                    .map(|rec| rec.assignment.node_id.clone())
+            })
+            .collect();
         drop(state);
         drop(retired);
-        if completed.iter().any(|(_, _, result)| result.is_ok()) {
+        if !freed_nodes.is_empty() {
+            for node_id in freed_nodes {
+                let unblocked = owner.sync_relieved_node_pressure(&node_id, true).await;
+                if !unblocked {
+                    owner.publish_elasticity_event(
+                        crate::elasticity::ElasticityEventType::CapacityFreed,
+                        None,
+                        None,
+                        None,
+                        "",
+                        node_id,
+                    );
+                }
+            }
+        } else if completed.iter().any(|(_, _, result)| result.is_ok()) {
             owner.changed.notify_waiters();
         }
         for (_publication, reply, result) in completed {
@@ -218,7 +242,7 @@ async fn apply(
             }
             if accepted.state != EnvironmentState::Paused {
                 if let Some(recovery) = &mut stored.recovery {
-                    recovery.pending = false;
+                    recovery.finish(&accepted);
                 }
             }
         });
@@ -227,6 +251,9 @@ async fn apply(
         .environments
         .get(&accepted.spec.id)
         .is_some_and(|s| s.resources_held());
+    if held || accepted.state != EnvironmentState::Paused {
+        state.scheduler.finish_local_resume(&accepted.spec.id);
+    }
     if !state.needs_recovery {
         let allocated = state
             .scheduler

@@ -509,6 +509,73 @@ impl RuntimeControlClient {
         }
         self.http_request(record, "status", None, false).await
     }
+    /// Identity-fenced guest shim-wake over authenticated `execd` `/control/v1/shim/wake`
+    /// (Astra Gate 2 P0-4). Rejects mismatched identity, lineage_id, target_node_id, or
+    /// stale shim_ack_generation so peak drop never proceeds on unverified wake!
+    pub async fn shim_wake(
+        &self,
+        record: &EnvironmentRecord,
+        req: &ShimWakeControlRequest,
+    ) -> Result<ShimWakeControlResponse> {
+        let expected = Self::identity(record);
+        if req.identity != expected || req.target_generation == 0 {
+            return Err(Error::Conflict);
+        }
+        let key = self.key(record)?;
+        let connection = self.connection(&key);
+        let body = serde_json::to_vec(req).map_err(unavailable)?;
+        let call_timeout = req
+            .timeout_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| Duration::from_millis(u64::from(ms)).saturating_add(Duration::from_secs(2)))
+            .unwrap_or(self.timeout)
+            .max(self.timeout);
+        let result = tokio::time::timeout(call_timeout, async {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri("/control/v1/shim/wake")
+                .header(HOST, key.address.to_string());
+            if let Some(token) = &self.token {
+                builder = builder.header("X-Auth", token);
+            }
+            for (name, value) in adx_observability::trace::propagation_headers() {
+                builder = builder.header(name, value);
+            }
+            let request = builder
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .map_err(|_| Error::Invalid("invalid shim-wake HTTP request".into()))?;
+            let response = connection.send(request).await?;
+            match response.status() {
+                StatusCode::OK => {}
+                StatusCode::CONFLICT => return Err(Error::Conflict),
+                StatusCode::BAD_REQUEST => {
+                    return Err(Error::Invalid("guest rejected shim-wake payload".into()))
+                }
+                status => return Err(unavailable(format!("guest shim-wake HTTP {status}"))),
+            }
+            let bytes = Limited::new(response.into_body(), 65_536)
+                .collect()
+                .await
+                .map_err(unavailable)?
+                .to_bytes();
+            let ack: ShimWakeControlResponse =
+                serde_json::from_slice(&bytes).map_err(unavailable)?;
+            if ack.identity != expected
+                || ack.lineage_id != req.lineage_id
+                || ack.target_node_id != req.target_node_id
+                || ack.shim_ack_generation < req.target_generation
+            {
+                return Err(Error::Conflict);
+            }
+            Ok(ack)
+        })
+        .await
+        .map_err(|_| Error::DeadlineExceeded("guest shim-wake control deadline exceeded".into()))?;
+        connection.set_idle(true);
+        result
+    }
+
     pub async fn status(&self, record: &EnvironmentRecord) -> Result<RuntimeStatus> {
         self.request(record, "status", None).await
     }

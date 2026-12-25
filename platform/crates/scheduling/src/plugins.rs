@@ -17,7 +17,8 @@ impl Filter for ResourceFit {
         "resource-fit"
     }
     fn filter(&self, request: &EnvironmentSpec, candidate: &Candidate<'_>) -> Result<bool> {
-        Ok(request.resources.fits(&candidate.available))
+        Ok(request.admits(candidate.available)
+            && (!request.metered() || request.resources.fits(&candidate.node.capacity)))
     }
 }
 pub struct ResourceBalance(pub Placement);
@@ -26,7 +27,9 @@ impl Score for ResourceBalance {
         "resource-balance"
     }
     fn score(&self, request: &EnvironmentSpec, candidate: &Candidate<'_>) -> Result<u32> {
-        let available = candidate.available.saturating_sub(request.resources);
+        let available = candidate
+            .available
+            .saturating_sub(request.admission_resources());
         let capacity = candidate.node.capacity;
         let fraction = |free: u64, total: u64| -> u32 {
             if total == 0 {

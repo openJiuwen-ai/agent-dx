@@ -1,6 +1,7 @@
 //! Environment, runtime, and resource contracts shared by the control plane.
 
 pub mod access_control;
+pub mod admission;
 pub mod checkpoint;
 pub mod egress_ca;
 pub mod inline_access;
@@ -276,6 +277,92 @@ pub struct EnvironmentSpec {
 }
 
 impl EnvironmentSpec {
+    /// Only unambiguous static runsc allocations are eligible for adoption.
+    /// Preserve the saved specification and the current hard ceiling. The old
+    /// hold stays charged until a verified shrink, even when usage is low.
+    pub fn static_runsc_bounds(&self) -> Option<(u64, u64)> {
+        let old = self.resources.memory_bytes;
+        let ceiling = self.execution.limits.memory_bytes.max(old);
+        (self.runtime_class == "runsc"
+            && self.snapshot_id.is_none()
+            && !self.is_elastic_memory()
+            && !self.execution.demand_admission
+            && old > 0
+            && old.is_multiple_of(MEMORY_PAGE_SIZE_BYTES)
+            && ceiling.is_multiple_of(MEMORY_PAGE_SIZE_BYTES))
+        .then_some((old.min(64 << 20), ceiling))
+    }
+    /// Ceiling memory quota (maximum allowed limit for this environment).
+    pub fn ceiling_memory_bytes(&self) -> u64 {
+        self.resources.memory_bytes
+    }
+
+    /// Initial birth memory quota; defaults to ceiling for traditional static sandboxes.
+    pub fn birth_memory_bytes(&self) -> u64 {
+        self.execution
+            .birth_memory_bytes
+            .unwrap_or(self.resources.memory_bytes)
+    }
+
+    /// Minimum shrink floor memory quota; defaults to birth memory quota.
+    pub fn floor_memory_bytes(&self) -> u64 {
+        self.execution
+            .floor_memory_bytes
+            .unwrap_or_else(|| self.birth_memory_bytes())
+    }
+
+    /// Whether explicit elastic working-set memory bounds are configured.
+    pub fn is_elastic_memory(&self) -> bool {
+        self.execution.birth_memory_bytes.is_some() || self.execution.floor_memory_bytes.is_some()
+    }
+
+    /// Only the pool cgroup accounts for CPU and memory on these leases.
+    /// Old demand specs with explicit elastic bounds keep their saved semantics.
+    pub fn metered(&self) -> bool {
+        self.execution.demand_admission && !self.is_elastic_memory()
+    }
+
+    /// Queue and placement use the same transient estimate. Never persist this
+    /// as a request or change the execution limits.
+    pub fn scheduling_demand(&self, estimate: admission::Startup) -> Resources {
+        if !self.metered() {
+            return self.admission_resources();
+        }
+        let footprint = estimate.bounded(self.resources.cpu_millis, self.resources.memory_bytes);
+        Resources {
+            cpu_millis: footprint.cpu_millis,
+            memory_bytes: footprint.memory_bytes,
+            disk_bytes: self.resources.disk_bytes,
+        }
+    }
+
+    pub fn admits(&self, budget: Resources) -> bool {
+        (!self.metered() || (budget.cpu_millis != 0 && budget.memory_bytes != 0))
+            && self.admission_resources().fits(&budget)
+    }
+
+    /// Initial admission resources (`birth_memory_bytes` for elastic sandboxes,
+    /// identical to `self.resources` for traditional static sandboxes).
+    pub fn admission_resources(&self) -> Resources {
+        if self.metered() {
+            return Resources {
+                disk_bytes: self.resources.disk_bytes,
+                ..Default::default()
+            };
+        }
+        Resources {
+            memory_bytes: self.birth_memory_bytes(),
+            ..self.resources
+        }
+    }
+
+    /// Configure explicit elastic memory birth and floor bounds (both `<= ceiling`).
+    pub fn with_elastic_memory(mut self, birth_memory_bytes: u64, floor_memory_bytes: u64) -> Self {
+        self.execution.birth_memory_bytes = Some(birth_memory_bytes);
+        self.execution.floor_memory_bytes = Some(floor_memory_bytes);
+        self
+    }
+
     /// Compare assignment configuration, excluding the mutable network policy.
     /// Ownership and revision checks remain the caller's responsibility.
     pub fn matches_immutable_fields(&self, other: &Self) -> bool {
@@ -323,6 +410,26 @@ impl EnvironmentSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.execution.demand_admission
+            && (self.runtime_class != "runsc"
+                || self.execution.limits.cpu_millis == 0
+                || self.execution.limits.memory_bytes == 0
+                || self.execution.birth_memory_bytes.is_none()
+                    != self.execution.floor_memory_bytes.is_none()
+                || (self.metered()
+                    && self.execution.limits.cpu_millis != self.resources.cpu_millis)
+                || self.execution.limits.memory_bytes != self.resources.memory_bytes
+                || self.execution.limits.cpu_millis < self.resources.cpu_millis
+                || !self
+                    .resources
+                    .memory_bytes
+                    .is_multiple_of(MEMORY_PAGE_SIZE_BYTES)
+                || !self
+                    .birth_memory_bytes()
+                    .is_multiple_of(MEMORY_PAGE_SIZE_BYTES))
+        {
+            return Err(Error::Invalid("inconsistent dynamic runsc bounds".into()));
+        }
         if let Some(envd) = &self.envd {
             envd.validate_execution(&self.execution)?;
         }
@@ -391,12 +498,61 @@ impl EnvironmentSpec {
     }
 }
 
+/// Standard Linux memory page size (4 KiB) used for strict cgroup alignment.
+pub const MEMORY_PAGE_SIZE_BYTES: u64 = 4096;
+/// Maximum allowed node-level emergency memory headroom in basis points (50%).
+pub const MAX_EMERGENCY_HEADROOM_BPS: u32 = 5_000;
+
+/// Align `bytes` UP to the nearest 4 KiB page boundary (saturating on overflow).
+pub const fn align_up_page(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    let rem = bytes % MEMORY_PAGE_SIZE_BYTES;
+    if rem == 0 {
+        bytes
+    } else {
+        bytes.saturating_add(MEMORY_PAGE_SIZE_BYTES - rem)
+    }
+}
+
+/// Align `bytes` DOWN to the nearest 4 KiB page boundary.
+pub const fn align_down_page(bytes: u64) -> u64 {
+    (bytes / MEMORY_PAGE_SIZE_BYTES) * MEMORY_PAGE_SIZE_BYTES
+}
+
+/// Single-point floor arithmetic for memory-only emergency headroom `(0, h, 0)`:
+/// `N_mem = floor(G_mem * (10000 - h) / 10000)` and `R_mem = G_mem - N_mem`,
+/// guaranteeing `N_mem + R_mem == G_mem` exact byte conservation.
+pub const fn split_emergency_headroom_memory(
+    gross_memory_bytes: u64,
+    headroom_bps: u32,
+) -> (u64, u64) {
+    let clamped = if headroom_bps > MAX_EMERGENCY_HEADROOM_BPS {
+        MAX_EMERGENCY_HEADROOM_BPS
+    } else {
+        headroom_bps
+    };
+    let schedulable =
+        ((gross_memory_bytes as u128 * (10_000u128 - clamped as u128)) / 10_000u128) as u64;
+    let headroom = gross_memory_bytes - schedulable;
+    (schedulable, headroom)
+}
+
 /// In-memory accounting. A resource observation updates capacity, never usage.
 #[derive(Debug)]
 pub struct ResourceLedger {
+    pacer: admission::Pacer,
+    load: Option<admission::Load>,
+    // A covered execution remains marked until release, including across
+    // adxlet reconciliation. Runtime transfers move this marker atomically.
+    starts: BTreeMap<String, Option<(Resources, Option<u64>)>>,
+    warming: BTreeMap<String, std::time::Instant>,
+    returning: BTreeMap<String, (admission::Startup, u64, std::time::Instant)>,
     capacity: Resources,
     used: Resources,
     reservations: BTreeMap<String, Resources>,
+    emergency_headroom_bps: u32,
 }
 
 impl ResourceLedger {
@@ -405,10 +561,35 @@ impl ResourceLedger {
             capacity,
             used: Resources::default(),
             reservations: BTreeMap::new(),
+            load: None,
+            pacer: admission::Pacer::default(),
+            starts: BTreeMap::new(),
+            warming: BTreeMap::new(),
+            returning: BTreeMap::new(),
+            emergency_headroom_bps: 0,
         }
     }
     pub fn set_capacity(&mut self, capacity: Resources) {
         self.capacity = capacity;
+    }
+    pub fn set_emergency_headroom_bps(&mut self, bps: u32) {
+        self.emergency_headroom_bps = bps.min(MAX_EMERGENCY_HEADROOM_BPS);
+    }
+    pub fn emergency_headroom_bps(&self) -> u32 {
+        self.emergency_headroom_bps
+    }
+    pub fn emergency_headroom_bytes(&self) -> u64 {
+        split_emergency_headroom_memory(self.capacity.memory_bytes, self.emergency_headroom_bps).1
+    }
+    pub fn schedulable_capacity(&self) -> Resources {
+        let (schedulable_mem, _) = split_emergency_headroom_memory(
+            self.capacity.memory_bytes,
+            self.emergency_headroom_bps,
+        );
+        Resources {
+            memory_bytes: schedulable_mem,
+            ..self.capacity
+        }
     }
     pub fn capacity(&self) -> Resources {
         self.capacity
@@ -416,12 +597,262 @@ impl ResourceLedger {
     pub fn used(&self) -> Resources {
         self.used
     }
+    pub fn reservation(&self, id: &str) -> Option<Resources> {
+        self.reservations.get(id).copied()
+    }
     /// Whether this concrete execution already contributes to resource usage.
     pub fn contains(&self, id: &str) -> bool {
         self.reservations.contains_key(id)
     }
+    /// Configure before accepting samples. No token is charged for a queue probe.
+    pub fn set_pacing(&mut self, mode: admission::Pacing) {
+        if self.pacer.mode != mode {
+            self.pacer = admission::Pacer::default();
+            self.pacer.mode = mode;
+        }
+    }
+
+    /// Merge disjoint chunks of the same parent observation without refreshing its TTL.
+    /// Drops vanished holds, and older samples cannot reopen a pressured node.
+    pub fn observe_load<'a>(
+        &mut self,
+        mut next: admission::Load,
+        leaves: impl IntoIterator<Item = (&'a str, u64)>,
+    ) {
+        next.apply_pacing(self.pacer.mode);
+        let mut duplicate = false;
+        if let Some(old) = self.load.as_mut() {
+            if next.stamp_ms < old.stamp_ms {
+                return;
+            }
+            if next.stamp_ms == old.stamp_ms {
+                duplicate = true;
+                next.blocked |= old.blocked;
+                next.cpu_millis = next.cpu_millis.max(old.cpu_millis);
+                next.current_bytes = next.current_bytes.max(old.current_bytes);
+                if old.stale() {
+                    return;
+                }
+                next.covered = std::mem::take(&mut old.covered);
+                next.received = old.received;
+            }
+        }
+        if !duplicate || next.blocked {
+            self.pacer.observe(self.capacity.cpu_millis, &next);
+        }
+        self.warming
+            .retain(|_, t| t.elapsed() < std::time::Duration::from_secs(1));
+        for (id, bytes) in leaves {
+            if let Some(start) = self.starts.get_mut(id) {
+                if bytes == 0
+                    || next.stale()
+                    || next.current_bytes == 0
+                    || start
+                        .as_ref()
+                        .is_some_and(|(_, stamp)| stamp.is_some_and(|t| next.stamp_ms <= t))
+                {
+                    continue;
+                }
+                *start = None;
+                next.covered.insert(id.to_owned(), bytes);
+                continue;
+            }
+            if self.warming.contains_key(id)
+                && (self.pacer.mode == admission::Pacing::Off || bytes == 0)
+            {
+                continue;
+            }
+            if self.reservations.contains_key(id) {
+                next.covered.insert(id.to_owned(), bytes);
+            }
+        }
+        if !self.returning.is_empty() {
+            let now = std::time::Instant::now();
+            self.returning.retain(|_, (_, _, until)| *until > now);
+        }
+        self.load = Some(next);
+    }
+    pub fn load_ready(&self) -> bool {
+        self.load.as_ref().is_some_and(|l| !l.stale() && !l.blocked)
+    }
+    pub fn charged(&self) -> Resources {
+        let mut total = self
+            .load
+            .as_ref()
+            .map_or(self.used, |l| l.charge(self.used, &self.reservations));
+        for (start, _) in self.starts.values().flatten() {
+            total.cpu_millis = total.cpu_millis.saturating_add(start.cpu_millis);
+            total.memory_bytes = total.memory_bytes.saturating_add(start.memory_bytes);
+        }
+        total
+    }
+
+    /// Start with a hardware-derived share until the pool has resident samples.
+    /// A pressure stop still blocks admission independently of this estimate.
+    pub fn has_resident_sample(&self) -> bool {
+        self.load
+            .as_ref()
+            .is_some_and(|l| !l.stale() && !l.covered.is_empty() && l.current_bytes > 0)
+    }
+    pub fn startup(&self) -> admission::Startup {
+        if let Some(load) = self.load.as_ref().filter(|l| !l.stale()) {
+            let count = load.covered.len() as u64;
+            if count > 0 && load.current_bytes > 0 {
+                return admission::Startup {
+                    cpu_millis: load.cpu_millis.div_ceil(count).max(1),
+                    memory_bytes: load.current_bytes.div_ceil(count),
+                };
+            }
+        }
+        let cap = self.schedulable_capacity();
+        let shares = cap.cpu_millis.div_ceil(1000).saturating_add(1);
+        admission::Startup {
+            cpu_millis: (cap.cpu_millis / shares).max(1),
+            memory_bytes: (cap.memory_bytes / shares).max(1),
+        }
+    }
+
+    pub fn fits_start(&self, spec: &EnvironmentSpec, available: Resources) -> bool {
+        spec.admits(available)
+            && (!spec.metered() || spec.scheduling_demand(self.startup()).fits(&available))
+    }
+
+    /// Call under the reservation lock, after successful device allocation.
+    /// No wall-clock expiry. Only a newer observation or release retires it.
+    pub fn track_start(&mut self, id: &str, spec: &EnvironmentSpec) {
+        if spec.metered() && self.contains(id) && !self.starts.contains_key(id) {
+            let demand = spec.scheduling_demand(self.startup());
+            self.starts.insert(
+                id.to_owned(),
+                Some((demand, self.load.as_ref().map(|l| l.stamp_ms))),
+            );
+        }
+    }
+    /// One guard per resident execution. New information replaces a prediction,
+    /// never the live ledger or an outstanding startup hold.
+    pub fn guard_return(
+        &mut self,
+        id: &str,
+        peak: admission::Startup,
+        bps: u64,
+        until: std::time::Instant,
+    ) -> bool {
+        if !self.load_ready()
+            || !self
+                .load
+                .as_ref()
+                .is_some_and(|l| l.covered.contains_key(id))
+        {
+            return false;
+        }
+        self.returning
+            .insert(id.into(), (peak, bps.min(10000), until));
+        true
+    }
     pub fn available(&self) -> Resources {
-        self.capacity.saturating_sub(self.used)
+        let mut cap = self.schedulable_capacity();
+        if let Some(load) = &self.load {
+            if load.stale() || load.blocked {
+                return Resources::default();
+            }
+            cap.cpu_millis = cap.cpu_millis.saturating_sub(cap.cpu_millis.div_ceil(10));
+        }
+        cap.saturating_sub(self.charged())
+    }
+
+    /// Budget for a new demand start. Never mutate reported load or reservations.
+    pub fn demand_budget(&self) -> admission::StartBudget {
+        let measured = self.available();
+        let paced = if self.pacer.ready() && self.load_ready() {
+            measured
+        } else {
+            Resources::default()
+        };
+        let admitted = if self.pacer.mode == admission::Pacing::Predictive {
+            paced.saturating_sub(self.return_pressure())
+        } else {
+            paced
+        };
+        admission::StartBudget {
+            measured,
+            paced,
+            admitted,
+        }
+    }
+
+    /// Spend once, under the same lock as a successful new reservation.
+    pub fn started_demand(&mut self) {
+        self.pacer.spend();
+    }
+
+    /// Complete snapshots supersede prior hints in predictive mode.
+    pub fn clear_return_forecasts(&mut self) {
+        self.returning.clear();
+    }
+
+    /// Advisory demand, never charged to a reservation.
+    pub fn return_pressure(&self) -> Resources {
+        let mut pressure = Resources::default();
+        if let Some(load) = &self.load {
+            let now = std::time::Instant::now();
+            for (id, (peak, bps, until)) in &self.returning {
+                if *until <= now {
+                    continue;
+                }
+                let (Some(used), Some(hold)) = (load.covered.get(id), self.reservations.get(id))
+                else {
+                    continue;
+                };
+                let weighted = |x: u64| (u128::from(x) * u128::from(*bps)).div_ceil(10000) as u64;
+                let gap = peak
+                    .memory_bytes
+                    .saturating_sub(hold.memory_bytes.max(*used));
+                pressure.cpu_millis = pressure
+                    .cpu_millis
+                    .saturating_add(weighted(peak.cpu_millis));
+                pressure.memory_bytes = pressure.memory_bytes.saturating_add(weighted(gap));
+            }
+        }
+        pressure
+    }
+    /// Update an existing reservation's scalar resources (e.g. dynamic memory grow/shrink).
+    /// When `allow_headroom` is true, running sandboxes may burst into `emergency_headroom`
+    /// up to full physical `capacity`; shrinking always succeeds and frees capacity.
+    pub fn replace(
+        &mut self,
+        id: &str,
+        new_resources: Resources,
+        allow_headroom: bool,
+    ) -> Result<()> {
+        new_resources.validate()?;
+        let old = *self.reservations.get(id).ok_or(Error::NotFound)?;
+        if old == new_resources {
+            return Ok(());
+        }
+        let next_used = self.used.saturating_sub(old).checked_add(new_resources)?;
+        if new_resources.cpu_millis > old.cpu_millis
+            || new_resources.memory_bytes > old.memory_bytes
+            || new_resources.disk_bytes > old.disk_bytes
+        {
+            let cap = if allow_headroom {
+                self.capacity
+            } else {
+                self.schedulable_capacity()
+            };
+            if (self.load.is_none() && !next_used.fits(&cap))
+                || (new_resources.cpu_millis > old.cpu_millis
+                    && next_used.cpu_millis > cap.cpu_millis)
+                || (new_resources.memory_bytes > old.memory_bytes
+                    && next_used.memory_bytes > cap.memory_bytes)
+                || (new_resources.disk_bytes > old.disk_bytes
+                    && next_used.disk_bytes > cap.disk_bytes)
+            {
+                return Err(Error::NoCapacity);
+            }
+        }
+        self.reservations.insert(id.into(), new_resources);
+        self.used = next_used;
+        Ok(())
     }
     // A replay needs no scalar write, but may still repair missing device ownership.
     fn next_usage(
@@ -430,7 +861,9 @@ impl ResourceLedger {
         resources: Resources,
         check_capacity: bool,
     ) -> Result<Option<Resources>> {
-        resources.validate()?;
+        if resources.cpu_millis != 0 || resources.memory_bytes != 0 {
+            resources.validate()?;
+        }
         if let Some(existing) = self.reservations.get(id) {
             return if *existing == resources {
                 Ok(None)
@@ -447,11 +880,15 @@ impl ResourceLedger {
     fn record(&mut self, id: &str, resources: Resources, next: Option<Resources>) {
         if let Some(used) = next {
             self.reservations.insert(id.into(), resources);
+            if self.load.is_some() {
+                self.warming.insert(id.into(), std::time::Instant::now());
+            }
             self.used = used;
         }
     }
 
     pub fn reserve(&mut self, id: &str, resources: Resources) -> Result<()> {
+        resources.validate()?;
         let next = self.next_usage(id, resources, true)?;
         self.record(id, resources, next);
         Ok(())
@@ -459,6 +896,12 @@ impl ResourceLedger {
     pub fn release(&mut self, id: &str) -> Result<()> {
         let resources = self.reservations.remove(id).ok_or(Error::NotFound)?;
         self.used = self.used.saturating_sub(resources);
+        self.starts.remove(id);
+        self.warming.remove(id);
+        self.returning.remove(id);
+        if let Some(load) = &mut self.load {
+            load.covered.remove(id);
+        }
         Ok(())
     }
     /// Rebuild authoritative usage even after a capacity reduction.
@@ -506,6 +949,12 @@ impl ResourceLedger {
             return Err(error);
         }
         self.used = self.used.saturating_sub(resources);
+        self.starts.remove(id);
+        self.warming.remove(id);
+        self.returning.remove(id);
+        if let Some(load) = &mut self.load {
+            load.covered.remove(id);
+        }
         Ok(())
     }
 
@@ -531,6 +980,16 @@ impl ResourceLedger {
                 self.reservations.insert(to.into(), resources);
             }
             self.reservations.remove(from);
+            self.returning.remove(from);
+            if let Some(start) = self.starts.remove(from) {
+                self.starts.entry(to.to_owned()).or_insert(start);
+            }
+            if let Some(t) = self.warming.remove(from) {
+                self.warming.entry(to.to_owned()).or_insert(t);
+            }
+            if let Some(load) = &mut self.load {
+                load.covered.remove(from);
+            }
         }
         Ok(())
     }
@@ -916,5 +1375,37 @@ mod tests {
         for invalid in ["", "..", "a/b", len_257.as_str(), unicode_258.as_str()] {
             assert!(encode_delegated_tenant_header(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn emergency_headroom_single_point_floor_matches_golden_v3() {
+        // 48 GiB with 1500 bps -> N_mem = 43,808,666,419, R_mem = 7,730,941,133
+        let gross = 51_539_607_552u64;
+        let (sched, headroom) = split_emergency_headroom_memory(gross, 1500);
+        assert_eq!(sched, 43_808_666_419);
+        assert_eq!(headroom, 7_730_941_133);
+        assert_eq!(sched + headroom, gross);
+
+        let mut ledger = ResourceLedger::new(Resources {
+            cpu_millis: 30_000,
+            memory_bytes: gross,
+            disk_bytes: 107_374_182_400,
+        });
+        ledger.set_emergency_headroom_bps(1500);
+        assert_eq!(ledger.schedulable_capacity().memory_bytes, 43_808_666_419);
+        assert_eq!(ledger.emergency_headroom_bytes(), 7_730_941_133);
+        assert_eq!(ledger.schedulable_capacity().cpu_millis, 30_000);
+        assert_eq!(ledger.schedulable_capacity().disk_bytes, 107_374_182_400);
+
+        // Cap at 5000 bps.
+        ledger.set_emergency_headroom_bps(8000);
+        assert_eq!(ledger.emergency_headroom_bps(), MAX_EMERGENCY_HEADROOM_BPS);
+        assert_eq!(align_up_page(0), 0);
+        assert_eq!(align_up_page(1), 4096);
+        assert_eq!(align_up_page(4096), 4096);
+        assert_eq!(align_up_page(4097), 8192);
+        assert_eq!(align_down_page(493_921_239), 493_920_256);
+        assert_eq!(align_down_page(246_960_619), 246_960_128);
+        assert_eq!(align_down_page(987_842_478), 987_840_512);
     }
 }

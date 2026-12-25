@@ -31,6 +31,17 @@ mod business_summary;
 mod collection;
 mod create_receipts;
 mod credentials;
+pub(crate) mod elasticity;
+pub(crate) mod elasticity_v3;
+pub use elasticity::{
+    DetachOutcome, ElasticityControlState, ParkUnboundOutcome, SelectAndGrantOutcome,
+    TransitionOutcome,
+};
+pub mod memory;
+pub use memory::{
+    MemoryBatchOutcome, MemoryConfirmOutcome, MemoryControlPolicy, MemoryReportOutcome,
+    MemoryWindow, PendingMemoryTarget, StoredMemory,
+};
 mod failure;
 pub use failure::NodeFailure;
 pub(crate) use failure::NodeLoss;
@@ -55,6 +66,7 @@ pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 mod checkpoint_contention_tests;
 mod resume;
 pub(crate) use resume::ResumeAdmission;
+pub use resume::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS;
 mod process_maintenance;
 mod snapshot_preparation;
 mod snapshots;
@@ -74,7 +86,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -136,6 +148,7 @@ if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
 if (redis.call('HGET',KEYS[3],facts[4]) or '') ~= facts[5] then return 0 end
 local cleanup_cursor=12 + 2 * tonumber(ARGV[11])
 if ARGV[cleanup_cursor] ~= '' and redis.call('HEXISTS',KEYS[6],ARGV[cleanup_cursor]) ~= 0 then return 2 end
+if string.sub(ARGV[3], 1, 12) == 'environment:' and redis.call('HEXISTS', KEYS[1], 'elasticity-env-mig:' .. string.sub(ARGV[3], 13)) == 1 then return 2 end
 business_apply(KEYS[3],facts)
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
 redis.call('HSET',KEYS[3],facts[4],facts[6])
@@ -297,6 +310,13 @@ pub struct StoredNode {
     /// A task-owned pause retains the administrator's latest independent intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_pause: Option<UpgradePause>,
+    /// Optional per-node emergency memory headroom in basis points (1500 = 15%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_headroom_bps: Option<u32>,
+    /// Set true when running sandbox growth cannot be accommodated even using
+    /// emergency headroom; closes new allocations until pressure is relieved.
+    #[serde(default)]
+    pub memory_pressure_blocked: bool,
 }
 
 impl StoredNode {
@@ -323,6 +343,35 @@ pub struct Recovery {
     pub pending: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped_source: bool,
+    /// A transfer starts the new execution at revision one. Keep only the
+    /// identity of the fenced model pause, not its old node's lifecycle receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_pause_id: Option<String>,
+}
+
+impl Recovery {
+    /// The wake sink acknowledges durable demand before the gateway can
+    /// deliver. Retain only the matching resume proof through Running, even
+    /// when the same result is re-published after coordinator failover.
+    pub(crate) fn finish(&mut self, record: &EnvironmentRecord) {
+        self.pending = false;
+        let delivered_owner = self.stopped_source
+            && record.state == EnvironmentState::Running
+            && record.resources_held
+            && !record.restart_pending
+            && record.assignment.environment_id == self.source.environment_id
+            && record.assignment.node_id != self.source.node_id
+            && record.assignment.generation > self.source.generation
+            && self.model_pause_id.as_ref().is_some_and(|id| {
+                record.last_operation.as_ref().is_some_and(|op| {
+                    op.kind == adx_core::LifecycleKind::Resume
+                        && op.id.strip_prefix("wake-") == Some(id.as_str())
+                })
+            });
+        if !delivered_owner {
+            self.model_pause_id = None;
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeIntent {
@@ -358,6 +407,13 @@ pub struct StoredEnvironment {
     pub recovery: Option<Recovery>,
     #[serde(default)]
     pub invalidated: bool,
+    /// Typed detached location: historical `assignment` remains as immutable
+    /// provenance for storage invariants, while effective physical owner is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_storage: Option<crate::elasticity::DetachedStorage>,
+    /// Crash-safe dynamic working-set memory ledger (`booked = max(confirmed, pending)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<memory::StoredMemory>,
     pub spec: EnvironmentSpec,
     pub assignment: Assignment,
     pub result: Option<EnvironmentRecord>,
@@ -419,6 +475,15 @@ impl DeletedReceipt {
     }
 }
 impl StoredEnvironment {
+    /// Effective physical owner node. Returns `None` when the environment has been
+    /// atomically unbound into `DetachedStorage` (historical `assignment` stays as provenance).
+    pub fn effective_physical_owner(&self) -> Option<&str> {
+        if self.detached_storage.is_some() {
+            None
+        } else {
+            Some(self.assignment.node_id.as_str())
+        }
+    }
     fn fail_legacy_running(&mut self) -> Result<bool> {
         let Some(record) = self.result.as_mut().filter(|r| {
             r.state == EnvironmentState::Running && r.runtime.control_token_hash.is_none()
@@ -569,6 +634,21 @@ impl StoredEnvironment {
         }) {
             return Err(Error::Conflict);
         }
+        if let Some(detached) = &self.detached_storage {
+            detached.validate(&self.assignment.node_id, self.assignment.generation)?;
+            if !self.invalidated
+                || self.resources_held()
+                || self
+                    .result
+                    .as_ref()
+                    .is_none_or(|r| r.state != EnvironmentState::Paused)
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if let Some(memory) = &self.memory {
+            memory.validate(&self.spec)?;
+        }
         Ok(())
     }
 }
@@ -588,6 +668,7 @@ pub struct StoredSnapshot {
     pub revision: u64,
     pub nodes: BTreeMap<String, StoredNode>,
     pub environments: BTreeMap<String, StoredEnvironment>,
+    pub tombstones: BTreeMap<String, crate::elasticity::NodeTombstone>,
 }
 impl StoredSnapshot {
     pub fn validate(&self) -> Result<()> {
@@ -598,6 +679,9 @@ impl StoredSnapshot {
             return Err(Error::Conflict);
         }
         for (id, n) in &self.nodes {
+            if self.tombstones.contains_key(id) {
+                return Err(Error::Conflict);
+            }
             n.node.validate()?;
             if id != &n.node.id
                 || n.shard_id >= self.shard_count
@@ -607,20 +691,32 @@ impl StoredSnapshot {
                 return Err(Error::Conflict);
             }
         }
+        for (id, tombstone) in &self.tombstones {
+            tombstone.validate()?;
+            if id != &tombstone.node_id {
+                return Err(Error::Conflict);
+            }
+        }
         for (id, i) in &self.environments {
             if cancelled() {
                 return Err(Error::Unavailable("standby validation cancelled".into()));
             }
             i.validate()?;
-            let n = self
-                .nodes
-                .get(&i.assignment.node_id)
-                .ok_or(Error::Conflict)?;
-            if id != &i.spec.id
-                || i.assignment.shard_id != n.shard_id
-                || i.assignment.generation > self.generation
-            {
+            if id != &i.spec.id || i.assignment.generation > self.generation {
                 return Err(Error::Conflict);
+            }
+            match self.nodes.get(&i.assignment.node_id) {
+                Some(n) => {
+                    if i.assignment.shard_id != n.shard_id {
+                        return Err(Error::Conflict);
+                    }
+                }
+                None if i.detached_storage.is_some() => {
+                    if i.assignment.shard_id >= self.shard_count {
+                        return Err(Error::Conflict);
+                    }
+                }
+                None => return Err(Error::Conflict),
             }
         }
         Ok(())
@@ -633,6 +729,12 @@ impl StoredSnapshot {
             .environments
             .values()
             .filter_map(|i| {
+                if i.detached_storage.is_some()
+                    || self.tombstones.contains_key(&i.assignment.node_id)
+                {
+                    return None;
+                }
+                let node = self.nodes.get(&i.assignment.node_id)?;
                 i.result
                     .as_ref()
                     .filter(|r| {
@@ -640,15 +742,12 @@ impl StoredSnapshot {
                             && i.volume_execution.as_ref().is_none_or(|execution| {
                                 !execution.released && execution.runtime_id == r.runtime.id
                             })
-                            && self.nodes[&r.assignment.node_id]
-                                .session
-                                .as_ref()
-                                .is_none_or(|s| s.routable)
+                            && node.session.as_ref().is_none_or(|s| s.routable)
                     })
                     .map(|r| Route {
                         environment_id: r.spec.id.clone(),
                         node_id: r.assignment.node_id.clone(),
-                        proxy_address: self.nodes[&r.assignment.node_id].proxy_address.clone(),
+                        proxy_address: node.proxy_address.clone(),
                         generation: r.assignment.generation,
                         environment_revision: r.revision,
                     })
@@ -1209,12 +1308,20 @@ impl RedisStore {
             if ARGV[3] == '' then if old then return 0 end
             elseif old ~= ARGV[3] then return 0 end
             if not old and string.sub(ARGV[2],1,5) == 'node:' and redis.call('HEXISTS',KEYS[1],'retired-node:' .. string.sub(ARGV[2],6)) ~= 0 then return 0 end
+            if string.sub(ARGV[2],1,5) == 'node:' and redis.call('HEXISTS',KEYS[1],'elasticity-tombstone:' .. string.sub(ARGV[2],6)) ~= 0 then return 0 end
             local facts = cjson.decode(ARGV[7])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
             if ARGV[8] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[8] then return 0 end
             local checks = cjson.decode(ARGV[10])
             for field,value in pairs(checks) do
                 if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end
+            end
+            local new_node, add_mem = env_put_mem_delta(ARGV[2], ARGV[4])
+            if new_node and add_mem > 0 then
+                local gross_cap = node_gross_mem_cap(new_node)
+                if gross_cap > 0 and not node_mem_fits(new_node, add_mem, gross_cap) then
+                    return 2
+                end
             end
             business_apply(KEYS[3],facts)
             environment_put(ARGV[2],ARGV[4])
@@ -1251,8 +1358,12 @@ impl RedisStore {
         } else {
             write.begin_object_write();
         }
-        let applied = self.query::<u8>(cmd).await? == 1;
+        let res_code = self.query::<u8>(cmd).await?;
+        let applied = res_code == 1;
         write.finish_with_facts(applied, values, vec![], facts);
+        if res_code == 2 {
+            return Err(Error::NoCapacity);
+        }
         Ok(applied)
     }
     fn deleted_receipt_key(&self, id: &str) -> String {
@@ -1460,6 +1571,10 @@ impl RedisStore {
                         h.epoch.checked_mul(1_u64 << 32).ok_or(Error::Conflict)?,
                     )),
                     legacy_checkpoint_proofs: Default::default(),
+                    local_resume_retry_backoff_seconds: Arc::new(AtomicU64::new(
+                        resume::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS,
+                    )),
+                    emergency_headroom_bps: Arc::new(AtomicU32::new(0)),
                 };
                 // Object CAS does not advance the shared header. An old writer
                 // can therefore commit after the pre-fence scan but before the
@@ -1472,6 +1587,7 @@ impl RedisStore {
                 let indexes_started = std::time::Instant::now();
                 session.header(&active.get(HEADER).cloned())?;
                 session.rebuild_node_members(&active).await?;
+                session.seed_causal_epoch_tail(&active).await?;
                 // Only the fenced read is authoritative. Keep each resource hold until
                 // its owner confirms cleanup, and never publish an unauthenticated route.
                 let mut legacy = Vec::new();
@@ -1609,6 +1725,7 @@ fn snapshot_until(
         revision: h.revision,
         nodes: BTreeMap::new(),
         environments: BTreeMap::new(),
+        tombstones: BTreeMap::new(),
     };
     for (key, value) in raw {
         if cancelled() {
@@ -1626,6 +1743,45 @@ fn snapshot_until(
             out.environments.insert(id.into(), stored);
         } else if key == UPGRADE {
             decode::<UpgradeTask>(value)?.validate()?;
+        } else if let Some(id) = key.strip_prefix(elasticity::TOMBSTONE_PREFIX) {
+            let tombstone: crate::elasticity::NodeTombstone = decode(value)?;
+            tombstone.validate()?;
+            out.tombstones.insert(id.into(), tombstone);
+        } else if key.starts_with(elasticity::DRAIN_PREFIX) {
+            decode::<crate::elasticity::DrainLease>(value)?.validate()?;
+        } else if key.starts_with(elasticity::MIGRATION_PREFIX) {
+            let mig: crate::elasticity::MigrationRecord = decode(value)?;
+            mig.validate()?;
+            out.generation = out.generation.max(mig.grant.target_generation);
+        } else if key.starts_with(elasticity::GAP_HINT_PREFIX) {
+            decode::<crate::elasticity::GapHint>(value)?.validate()?;
+        } else if key.starts_with(elasticity::PARK_RESERVATION_PREFIX) {
+            decode::<crate::elasticity::ParkReservationRecord>(value)?.validate()?;
+        } else if key.starts_with(elasticity::RETIRE_OUTCOME_PREFIX) {
+            decode::<crate::elasticity::RetireOrCancelOutcome>(value)?.validate()?;
+        } else if key.starts_with(elasticity::PRESSURE_ALERT_PREFIX) {
+            decode::<crate::elasticity::NodePressureAlert>(value)?.validate()?;
+        } else if key.starts_with(elasticity::EXECUTION_PREFIX) {
+            decode::<crate::elasticity::MigrationExecutionRecord>(value)?.validate()?;
+        } else if key == elasticity::ORCH_LEASE_FIELD {
+            decode::<crate::elasticity::OrchestratorLeaseRecord>(value)?.validate()?;
+        } else if key.starts_with(elasticity::CAUSAL_EVENT_PREFIX) {
+            decode::<crate::elasticity::CausalAuditEvent>(value)?;
+        } else if key.starts_with(elasticity::OCCUPANCY_SEQ_PREFIX)
+            || key.starts_with(elasticity::MEMORY_SEQ_PREFIX)
+            || key.starts_with(elasticity::NODE_FENCE_PREFIX)
+            || key.starts_with(elasticity::DEBT_SEQ_PREFIX)
+            || key.starts_with(elasticity::POOL_QUEUE_SEQ_PREFIX)
+            || key.starts_with(elasticity::PRESSURE_SEQ_PREFIX)
+            || key.starts_with(membership::NODE_MEM_PREFIX)
+            || key == elasticity::PERMIT_COUNTER_FIELD
+            || key == elasticity::CAUSAL_SEQ_FIELD
+            || key == elasticity::CAUSAL_PREV_EPOCH_TAIL_FIELD
+            || key == membership::META_SCHEMA_VERSION_FIELD
+        {
+            value
+                .parse::<u64>()
+                .map_err(|_| Error::Unavailable("corrupt elasticity sequence field".into()))?;
         } else if key != HEADER
             && key != "epoch"
             && key != "claim-fence"
@@ -1634,6 +1790,7 @@ fn snapshot_until(
             && !key.starts_with("node-ownership:")
             && !key.starts_with("retired-node:")
             && !key.starts_with("node-departed:")
+            && !key.starts_with(membership::ENV_ACTIVE_MIG_PREFIX)
         {
             return Err(Error::Unavailable("unknown control metadata field".into()));
         }
@@ -1659,6 +1816,8 @@ pub struct Session {
     upgrade_index: Arc<Mutex<Option<Arc<upgrade::UpgradeCache>>>>,
     generations: Arc<AtomicU64>,
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
+    local_resume_retry_backoff_seconds: Arc<AtomicU64>,
+    emergency_headroom_bps: Arc<AtomicU32>,
 }
 impl Session {
     fn lease_args(&self) -> (&str, &str) {
@@ -1667,6 +1826,40 @@ impl Session {
             .map_or((&self.store.key, ""), |(key, holder)| (key, holder))
     }
 
+    pub fn with_local_resume_retry_backoff_seconds(self, seconds: u64) -> Self {
+        self.local_resume_retry_backoff_seconds
+            .store(seconds, Ordering::Release);
+        self
+    }
+
+    pub fn set_local_resume_retry_backoff_seconds(&self, seconds: u64) {
+        self.local_resume_retry_backoff_seconds
+            .store(seconds, Ordering::Release);
+    }
+
+    pub fn local_resume_retry_backoff_seconds(&self) -> u64 {
+        self.local_resume_retry_backoff_seconds
+            .load(Ordering::Acquire)
+    }
+
+    pub fn with_emergency_headroom_bps(self, bps: u32) -> Self {
+        self.emergency_headroom_bps.store(
+            bps.min(adx_core::MAX_EMERGENCY_HEADROOM_BPS),
+            Ordering::Release,
+        );
+        self
+    }
+
+    pub fn set_emergency_headroom_bps(&self, bps: u32) {
+        self.emergency_headroom_bps.store(
+            bps.min(adx_core::MAX_EMERGENCY_HEADROOM_BPS),
+            Ordering::Release,
+        );
+    }
+
+    pub fn emergency_headroom_bps(&self) -> u32 {
+        self.emergency_headroom_bps.load(Ordering::Acquire)
+    }
     pub(crate) fn committed_changes(&self) -> broadcast::Receiver<ControlChange> {
         self.store.connection.committed_changes.subscribe()
     }
@@ -1895,7 +2088,11 @@ impl Session {
         node.upgrade_pause = current.upgrade_pause.clone();
         node.process_maintenance = current.process_maintenance.clone();
         node.scheduling_paused = current.scheduling_paused;
-        node.node.available &= !node.scheduling_paused && node.process_maintenance.is_none();
+        node.memory_pressure_blocked = current.memory_pressure_blocked;
+        node.emergency_headroom_bps = current.emergency_headroom_bps;
+        node.node.available &= !node.scheduling_paused
+            && node.process_maintenance.is_none()
+            && !node.memory_pressure_blocked;
         if **current == node {
             return;
         }
@@ -2061,8 +2258,9 @@ impl Session {
                     &mut node,
                     previous.node.labels.get(NODE_HOST_UUID_LABEL),
                 );
-                node.available &=
-                    !previous.scheduling_paused && previous.process_maintenance.is_none();
+                node.available &= !previous.scheduling_paused
+                    && previous.process_maintenance.is_none()
+                    && !previous.memory_pressure_blocked;
                 if let Some(current) = session.as_ref().filter(|current| {
                     current.routable && previous.session.as_ref().is_some_and(|old| !old.routable)
                 }) {
@@ -2091,6 +2289,8 @@ impl Session {
                     checkpoint_scopes: checkpoint_scopes.clone(),
                     checkpoint_gc_fenced,
                     upgrade_pause: previous.upgrade_pause.clone(),
+                    emergency_headroom_bps: previous.emergency_headroom_bps,
+                    memory_pressure_blocked: previous.memory_pressure_blocked,
                 };
                 self.observe_node(record.clone());
                 return Ok(record);
@@ -2099,21 +2299,23 @@ impl Session {
         let field = format!("node:{}", node.id);
         for _ in 0..ATTEMPTS {
             let retired_field = format!("retired-node:{}", node.id);
+            let tombstone_key = elasticity::tombstone_field(&node.id);
             let departed_field = node_retirement::departure_field(
                 &node.id,
                 session.as_ref().map_or("", |s| s.id.as_str()),
             );
-            let [header_value, node_value, retired_value, departed, upgrade_value] = self
-                .store
-                .fields([
-                    HEADER.into(),
-                    field.clone(),
-                    retired_field.clone(),
-                    departed_field,
-                    UPGRADE.into(),
-                ])
-                .await?;
-            if departed.is_some() {
+            let [header_value, node_value, retired_value, departed, upgrade_value, tombstone_value] =
+                self.store
+                    .fields([
+                        HEADER.into(),
+                        field.clone(),
+                        retired_field.clone(),
+                        departed_field,
+                        UPGRADE.into(),
+                        tombstone_key,
+                    ])
+                    .await?;
+            if departed.is_some() || tombstone_value.is_some() {
                 return Err(Error::Conflict);
             }
             let header = self.header(&header_value)?;
@@ -2166,8 +2368,9 @@ impl Session {
                     && previous.proxy_address == proxy_address
                     && previous.session.as_ref().map(|s| &s.id) == session.as_ref().map(|s| &s.id)
                 {
-                    node.available &=
-                        !previous.scheduling_paused && previous.process_maintenance.is_none();
+                    node.available &= !previous.scheduling_paused
+                        && previous.process_maintenance.is_none()
+                        && !previous.memory_pressure_blocked;
                     if let Some(current) = session.as_ref().filter(|current| {
                         current.routable
                             && previous.session.as_ref().is_some_and(|old| !old.routable)
@@ -2197,6 +2400,8 @@ impl Session {
                         checkpoint_scopes: checkpoint_scopes.clone(),
                         checkpoint_gc_fenced,
                         upgrade_pause: previous.upgrade_pause.clone(),
+                        emergency_headroom_bps: previous.emergency_headroom_bps,
+                        memory_pressure_blocked: previous.memory_pressure_blocked,
                     };
                     self.observe_node(record.clone());
                     return Ok(record);
@@ -2294,6 +2499,12 @@ impl Session {
                 checkpoint_scopes: checkpoint_scopes.clone(),
                 checkpoint_gc_fenced,
                 upgrade_pause,
+                emergency_headroom_bps: previous
+                    .as_ref()
+                    .and_then(|old| old.emergency_headroom_bps),
+                memory_pressure_blocked: previous
+                    .as_ref()
+                    .is_some_and(|old| old.memory_pressure_blocked && !host_replaced),
             };
             let encoded = encode(&record)?;
             if node_value.as_ref() == Some(&encoded) {
@@ -2553,6 +2764,8 @@ impl Session {
             spec,
             assignment,
             result: None,
+            detached_storage: None,
+            memory: None,
         };
         record.validate()?;
         if record.assignment.generation >> 32 == self.epoch {
@@ -2965,8 +3178,9 @@ impl Session {
             }
             if result.state != EnvironmentState::Paused {
                 stored_environment.resume = None;
+                stored_environment.detached_storage = None;
                 if let Some(recovery) = &mut stored_environment.recovery {
-                    recovery.pending = false;
+                    recovery.finish(&result);
                 }
             }
             // Runtime network policy is the only mutable part of an Environment
@@ -2994,19 +3208,18 @@ impl Session {
                 } else {
                     counters.prepare_retirement(&self.store).await?;
                 }
-                self.store
-                    .retire_environment_with_cleanup(
-                        (
-                            header_value.as_deref().ok_or(Error::Conflict)?,
-                            environment_value,
-                        ),
-                        &header,
-                        &DeletedReceipt::from_result(&result, cleanup_artifacts)?,
-                        &counters,
-                        catalog.as_ref(),
-                        cleanup,
-                    )
-                    .await
+                Box::pin(self.store.retire_environment_with_cleanup(
+                    (
+                        header_value.as_deref().ok_or(Error::Conflict)?,
+                        environment_value,
+                    ),
+                    &header,
+                    &DeletedReceipt::from_result(&result, cleanup_artifacts)?,
+                    &counters,
+                    catalog.as_ref(),
+                    cleanup,
+                ))
+                .await
             } else {
                 self.assignment_cas_checked_with_cleanup(
                     &header,
@@ -3035,6 +3248,11 @@ impl Session {
             };
             if applied {
                 stored_environment.log_observation_change(previous_observation.as_ref());
+                if !result.resources_held {
+                    let _ = self
+                        .clear_node_memory_pressure_if_relieved_fast(&result.assignment.node_id)
+                        .await?;
+                }
                 let stored =
                     (result.state != EnvironmentState::Deleted).then_some(stored_environment);
                 return Ok((CommittedEnvironment { result, stored }, false));

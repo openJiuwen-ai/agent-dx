@@ -150,11 +150,12 @@ impl View {
     }
     fn remove_source(&mut self, id: &str) {
         if let Some(previous) = self.sources.remove(id) {
-            let node = &previous.assignment.node_id;
-            if let Some(members) = self.node_members.get_mut(node) {
-                members.remove(id);
-                if members.is_empty() {
-                    self.node_members.remove(node);
+            if let Some(node) = previous.effective_physical_owner() {
+                if let Some(members) = self.node_members.get_mut(node) {
+                    members.remove(id);
+                    if members.is_empty() {
+                        self.node_members.remove(node);
+                    }
                 }
             }
         }
@@ -162,10 +163,12 @@ impl View {
 
     fn replace_source(&mut self, id: String, environment: Arc<StoredEnvironment>) {
         self.remove_source(&id);
-        self.node_members
-            .entry(environment.assignment.node_id.clone())
-            .or_default()
-            .insert(id.clone());
+        if let Some(node) = environment.effective_physical_owner() {
+            self.node_members
+                .entry(node.to_owned())
+                .or_default()
+                .insert(id.clone());
+        }
         self.sources.insert(id, environment);
     }
 }
@@ -255,6 +258,9 @@ impl RoutePublisher {
         let (snapshot, receiver) = self.session.publication_snapshot()?;
         let mut next = BTreeMap::new();
         for (id, environment) in &snapshot.environments {
+            if environment.detached_storage.is_some() {
+                continue;
+            }
             let node = snapshot
                 .nodes
                 .get(&environment.assignment.node_id)
@@ -268,10 +274,12 @@ impl RoutePublisher {
             if environment.effective_record().state == adx_core::EnvironmentState::Deleted {
                 continue;
             }
-            let node = snapshot
-                .nodes
-                .get(&environment.assignment.node_id)
-                .ok_or(Error::Conflict)?;
+            let Some(node) = snapshot.nodes.get(&environment.assignment.node_id) else {
+                if environment.detached_storage.is_some() {
+                    continue;
+                }
+                return Err(Error::Conflict);
+            };
             next_environments.insert(
                 id.clone(),
                 Arc::new(published_environment(environment, node)?),
@@ -293,10 +301,12 @@ impl RoutePublisher {
             directory_history::measure(environment_frame).await?;
         let mut node_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (id, environment) in &snapshot.environments {
-            node_members
-                .entry(environment.assignment.node_id.clone())
-                .or_default()
-                .insert(id.clone());
+            if let Some(node) = environment.effective_physical_owner() {
+                node_members
+                    .entry(node.to_owned())
+                    .or_default()
+                    .insert(id.clone());
+            }
         }
         let mut view = self.view.lock().await;
         let frame = pb::RouteFrame {
@@ -440,11 +450,17 @@ impl RoutePublisher {
                 continue;
             };
             view.replace_source(id.clone(), environment.clone());
-            let node = view
-                .nodes
-                .get(&environment.assignment.node_id)
-                .cloned()
-                .ok_or(Error::NotFound)?;
+            let Some(node) = view.nodes.get(&environment.assignment.node_id).cloned() else {
+                if environment.detached_storage.is_some() {
+                    environment_upserts.remove(&id);
+                    if view.environments.remove(&id).is_some() {
+                        environment_deleted.insert(id.clone());
+                    }
+                    apply_route(&id, None, &mut view, &mut route_upserts, &mut route_deleted);
+                    continue;
+                }
+                return Err(Error::NotFound);
+            };
             if environment.effective_record().state == adx_core::EnvironmentState::Deleted {
                 environment_upserts.remove(&id);
                 if view.environments.remove(&id).is_some() {
@@ -457,9 +473,14 @@ impl RoutePublisher {
                     environment_upserts.insert(id.clone(), published.as_ref().clone());
                 }
             }
+            let route = if environment.detached_storage.is_some() {
+                None
+            } else {
+                published_route(&environment, &node)?
+            };
             apply_route(
                 &id,
-                published_route(&environment, &node)?,
+                route,
                 &mut view,
                 &mut route_upserts,
                 &mut route_deleted,

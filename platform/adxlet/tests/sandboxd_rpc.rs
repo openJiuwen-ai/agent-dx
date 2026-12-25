@@ -318,6 +318,32 @@ impl sandbox_service_server::SandboxService for Server {
             .push(request.into_inner());
         Ok(Response::new(SetNetworkPolicyResponse {}))
     }
+    async fn get_capabilities(
+        &self,
+        _: Request<GetCapabilitiesRequest>,
+    ) -> Result<Response<GetCapabilitiesResponse>, Status> {
+        Ok(Response::new(GetCapabilitiesResponse {
+            cgroup_v2_enabled: true,
+            prestart_memory_readback: true,
+            update_memory_limits_supported: true,
+            page_size_bytes: 4096,
+        }))
+    }
+    async fn update_memory_limits(
+        &self,
+        request: Request<UpdateMemoryLimitsRequest>,
+    ) -> Result<Response<UpdateMemoryLimitsResponse>, Status> {
+        let req = request.into_inner();
+        Ok(Response::new(UpdateMemoryLimitsResponse {
+            applied: true,
+            code: "applied".into(),
+            applied_seq: req.expected_seq,
+            effective_memory_max_bytes: req.memory_max_bytes.unwrap_or(0),
+            effective_memory_high_bytes: req.memory_high_bytes.unwrap_or(0),
+            frozen: req.freeze.unwrap_or(false),
+            ..Default::default()
+        }))
+    }
 }
 struct Harness {
     _directory: tempfile::TempDir,
@@ -1995,6 +2021,12 @@ async fn daemon_reconnect_adopts_preserved_runtime_without_second_start() {
     assert_eq!(observed[0].runtime_id, "i-1");
     assert_eq!(observed[0].generation, 1);
     assert!(reconnected.is_running("i-1").await.unwrap());
+    assert_eq!(
+        adxlet::dynamic_memory::MemoryBackend::sandbox_id(&reconnected, "i-1")
+            .await
+            .as_deref(),
+        Some("generated-backend-id")
+    );
     assert_eq!(
         server
             .requests

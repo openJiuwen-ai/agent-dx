@@ -19,6 +19,8 @@ mod create_dispatch;
 mod create_inspection;
 mod create_recovery;
 mod create_replay;
+mod elasticity;
+pub use elasticity::ElasticityTestExecutor;
 mod environment_control;
 mod host_path_policy;
 #[cfg(test)]
@@ -45,6 +47,7 @@ mod observation;
 mod process_maintenance;
 mod recovery;
 mod resume;
+mod return_forecast;
 mod scheduling;
 mod snapshot_preparation;
 mod snapshots;
@@ -352,6 +355,10 @@ struct State {
     live: BTreeMap<String, LiveNode>,
     recovering: BTreeMap<String, RecoveryWatch>,
     retired_sessions: BTreeSet<(String, String)>,
+    tombstoned_nodes: BTreeMap<String, crate::elasticity::NodeTombstone>,
+    queue_seq: u64,
+    live_seq: u64,
+    queue_rebuilt: bool,
     scheduling_deadlines: BTreeMap<String, tokio::time::Instant>,
     // Local ownership CAS batches run outside the state lock. Cancellation must
     // wait until their result has been synchronized or authoritatively fenced.
@@ -376,6 +383,8 @@ fn requires_node_reconciliation(environment: &StoredEnvironment) -> bool {
 #[derive(Default)]
 struct ScheduleStats {
     attempts: AtomicU32,
+    generic_attempts: AtomicU32,
+    batch_fallbacks: AtomicU32,
     rounds: AtomicU32,
     retries: AtomicU32,
     first_error: StdMutex<Option<(String, String)>>,
@@ -511,6 +520,7 @@ impl State {
     }
 
     fn forget_committed_delete(&mut self, id: &str) -> lifecycle::RetiredDelete {
+        self.scheduler.finish_local_resume(id);
         self.failed_environments.remove(id);
         self.scheduling_deadlines.remove(id);
         lifecycle::RetiredDelete {
@@ -522,6 +532,12 @@ impl State {
     }
 
     fn remember_environment(&mut self, stored: StoredEnvironment) {
+        if stored.invalidated
+            || stored.resources_held()
+            || stored.resume.as_ref().is_none_or(|r| r.local_rejected)
+        {
+            self.scheduler.finish_local_resume(&stored.spec.id);
+        }
         let id = stored.spec.id.clone();
         if stored
             .result
@@ -701,6 +717,7 @@ struct Inner {
     create_inspections: create_inspection::Inspections,
     inspection_sync: inspection_sync::SyncCache,
     claim_sender: mpsc::Sender<PendingClaim>,
+    expansion: Option<central_batch::Expansion>,
     central_admissions: mpsc::Sender<central_batch::Pending>,
     commit_preflights: mpsc::Sender<commit_preflight::Pending>,
     commit_applies: mpsc::Sender<commit_apply::Pending>,
@@ -710,7 +727,15 @@ struct Inner {
     /// living in `state`: the set is published independently of scheduler
     /// recovery, so a Coordinator that is still reconciling can answer it.
     host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
+    elasticity_events: StdMutex<ElasticityEventState>,
+    memory_policy: StdMutex<crate::storage::MemoryControlPolicy>,
+    cluster_id: StdMutex<Option<String>>,
+    causal_run_id: StdMutex<String>,
+    producer_instance_id: String,
+    test_elasticity_executor: StdMutex<Option<Arc<dyn elasticity::ElasticityTestExecutor>>>,
     changed: Notify,
+    model_ready: Notify,
+    model_pressure: StdMutex<BTreeMap<String, resume::PressureSample>>,
     node_directory: watch::Sender<Option<node_directory::Published>>,
     closing: watch::Sender<bool>,
     draining: watch::Sender<bool>,
@@ -786,6 +811,157 @@ async fn run_claim_batches(session: Session, mut requests: mpsc::Receiver<Pendin
                     let _ = request.response.send(Err(error.clone()));
                 }
             }
+        }
+    }
+}
+
+struct ElasticityEventState {
+    event_seq: u64,
+    durable_revision: u64,
+    queue_seq: u64,
+    live_seq: u64,
+    memory_seq: u64,
+    event_type: crate::elasticity::ElasticityEventType,
+    pool_id: String,
+    node_id: String,
+    node_session: Option<String>,
+    schedulable_free_delta: Option<crate::elasticity::ElasticityResources>,
+    reason: Option<String>,
+    pressure_alert: Option<crate::elasticity::NodePressureAlert>,
+}
+
+impl Default for ElasticityEventState {
+    fn default() -> Self {
+        Self {
+            event_seq: 0,
+            durable_revision: 0,
+            queue_seq: 0,
+            live_seq: 0,
+            memory_seq: 0,
+            event_type: crate::elasticity::ElasticityEventType::StateChanged,
+            pool_id: String::new(),
+            node_id: String::new(),
+            node_session: None,
+            schedulable_free_delta: None,
+            reason: None,
+            pressure_alert: None,
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn publish_elasticity_event(
+        &self,
+        event_type: crate::elasticity::ElasticityEventType,
+        durable_revision: Option<u64>,
+        queue_seq: Option<u64>,
+        live_seq: Option<u64>,
+        pool_id: impl Into<String>,
+        node_id: impl Into<String>,
+    ) {
+        self.publish_elasticity_event_v3(
+            event_type,
+            durable_revision,
+            queue_seq,
+            live_seq,
+            None,
+            pool_id,
+            node_id,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_elasticity_event_v3(
+        &self,
+        event_type: crate::elasticity::ElasticityEventType,
+        durable_revision: Option<u64>,
+        queue_seq: Option<u64>,
+        live_seq: Option<u64>,
+        memory_seq: Option<u64>,
+        pool_id: impl Into<String>,
+        node_id: impl Into<String>,
+        node_session: Option<String>,
+        schedulable_free_delta: Option<crate::elasticity::ElasticityResources>,
+        reason: Option<String>,
+        pressure_alert: Option<crate::elasticity::NodePressureAlert>,
+    ) {
+        let mut guard = self
+            .elasticity_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.event_seq = guard.event_seq.saturating_add(1);
+        if let Some(rev) = durable_revision {
+            guard.durable_revision = guard.durable_revision.max(rev);
+        }
+        if let Some(q) = queue_seq {
+            guard.queue_seq = guard.queue_seq.max(q);
+        }
+        if let Some(l) = live_seq {
+            guard.live_seq = guard.live_seq.max(l);
+        }
+        if let Some(m) = memory_seq {
+            guard.memory_seq = guard.memory_seq.max(m);
+        }
+        guard.event_type = event_type;
+        guard.pool_id = pool_id.into();
+        guard.node_id = node_id.into();
+        guard.node_session = node_session;
+        guard.schedulable_free_delta = schedulable_free_delta;
+        guard.reason = reason;
+        guard.pressure_alert = pressure_alert;
+        drop(guard);
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn snapshot_elasticity_event(
+        &self,
+        last_event_seq: &mut u64,
+    ) -> crate::elasticity::ElasticityEvent {
+        let guard = self
+            .elasticity_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (event_type, pool_id, node_id, node_session, delta, reason, alert) =
+            if guard.event_seq > *last_event_seq {
+                *last_event_seq = guard.event_seq;
+                (
+                    guard.event_type,
+                    guard.pool_id.clone(),
+                    guard.node_id.clone(),
+                    guard.node_session.clone(),
+                    guard.schedulable_free_delta,
+                    guard.reason.clone(),
+                    guard.pressure_alert.clone(),
+                )
+            } else {
+                (
+                    crate::elasticity::ElasticityEventType::StateChanged,
+                    guard.pool_id.clone(),
+                    guard.node_id.clone(),
+                    guard.node_session.clone(),
+                    None,
+                    None,
+                    None,
+                )
+            };
+        crate::elasticity::ElasticityEvent {
+            event_seq: guard.event_seq,
+            epoch: self.session.epoch(),
+            durable_revision: guard.durable_revision,
+            queue_seq: guard.queue_seq,
+            live_seq: guard.live_seq,
+            memory_seq: guard.memory_seq,
+            event_type,
+            pool_id,
+            node_id,
+            node_session,
+            schedulable_free_delta: delta,
+            reason,
+            pressure_alert: alert,
         }
     }
 }
@@ -1004,6 +1180,13 @@ impl CoordinatorRpc {
         // retained until it registers, a liveness probe rules it lost, or
         // the retention cap expires (see `expire_nodes`).
         let mut scheduler = Coordinator::restore(&saved, placement)?;
+        let initial_headroom_bps = session.emergency_headroom_bps();
+        if initial_headroom_bps > 0 {
+            scheduler.set_default_emergency_headroom_bps(initial_headroom_bps);
+        }
+        for mig in Box::pin(session.active_migrations()).await? {
+            scheduler.sync_migration_hold(&mig);
+        }
         scheduler.use_generation_source(session.clone());
         let specs = saved
             .environments
@@ -1133,6 +1316,10 @@ impl CoordinatorRpc {
                 live: BTreeMap::new(),
                 recovering,
                 retired_sessions: departed_sessions,
+                tombstoned_nodes: saved.tombstones,
+                queue_seq: 0,
+                live_seq: 0,
+                queue_rebuilt: true,
                 scheduling_deadlines: BTreeMap::new(),
                 claims_in_flight: BTreeMap::new(),
                 claims_by_node: BTreeMap::new(),
@@ -1141,6 +1328,7 @@ impl CoordinatorRpc {
             volume_domains: Default::default(),
             claim_sender,
             worker_releases,
+            expansion: central_batch::Expansion::configured(),
             central_admissions,
             commit_preflights,
             commit_applies,
@@ -1148,7 +1336,21 @@ impl CoordinatorRpc {
                 commit_apply::RESTORED_DELETION_CAPACITY,
             )),
             host_path_policy,
+            elasticity_events: StdMutex::new(ElasticityEventState {
+                durable_revision: saved.revision,
+                ..Default::default()
+            }),
+            memory_policy: StdMutex::new(crate::storage::MemoryControlPolicy {
+                emergency_headroom_bps: initial_headroom_bps,
+                ..Default::default()
+            }),
+            cluster_id: StdMutex::new(None),
+            causal_run_id: StdMutex::new("default".into()),
+            producer_instance_id: format!("coord-pid{}", std::process::id()),
+            test_elasticity_executor: StdMutex::new(None),
             changed: Notify::new(),
+            model_ready: Notify::new(),
+            model_pressure: Default::default(),
             node_directory: watch::channel(None).0,
             closing: watch::channel(false).0,
             draining: watch::channel(false).0,
@@ -1302,6 +1504,84 @@ impl CoordinatorRpc {
             .expect("reclaimer registry lock poisoned") = reclaimers;
         self
     }
+
+    /// Configure node-level emergency memory headroom in basis points (1500 = 15%, max 5000, 0 = disabled).
+    pub async fn with_emergency_headroom_bps(self, bps: u32) -> Self {
+        let clamped = bps.min(adx_core::MAX_EMERGENCY_HEADROOM_BPS);
+        self.0.session.set_emergency_headroom_bps(clamped);
+        {
+            let mut policy = self
+                .0
+                .memory_policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            policy.emergency_headroom_bps = clamped;
+        }
+        {
+            let mut state = self.0.state.lock().await;
+            state.scheduler.set_default_emergency_headroom_bps(clamped);
+        }
+        self
+    }
+
+    /// Bind an authoritative server-side `cluster_id` enforced on `/v2/elasticity/*` requests.
+    pub fn with_cluster_id(self, cluster_id: impl Into<String>) -> Self {
+        let cid = cluster_id.into();
+        let trimmed = cid.trim().to_owned();
+        if !trimmed.is_empty() {
+            *self
+                .0
+                .cluster_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trimmed);
+        }
+        self
+    }
+
+    /// Configure R11 causal audit `run_id`.
+    pub fn with_run_id(self, run_id: impl Into<String>) -> Self {
+        let rid = run_id.into();
+        if !rid.trim().is_empty() {
+            *self
+                .0
+                .causal_run_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = rid;
+        }
+        self
+    }
+
+    /// Test-only hook: attach an explicit in-process C5 executor for pure Redis/state-machine
+    /// unit tests that do not run live gRPC `adxlet` servers. Production binaries never call this.
+    pub fn with_test_elasticity_executor(
+        self,
+        executor: Arc<dyn elasticity::ElasticityTestExecutor>,
+    ) -> Self {
+        *self
+            .0
+            .test_elasticity_executor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(executor);
+        self
+    }
+
+    /// Configure retry backoff in seconds after a local resume admission rejection (default 2s).
+    pub fn with_local_resume_retry_backoff_seconds(self, seconds: u64) -> Self {
+        self.0
+            .session
+            .set_local_resume_retry_backoff_seconds(seconds);
+        self
+    }
+
+    /// Configure dynamic working-set memory control thresholds and observation window.
+    pub fn with_memory_control_policy(self, policy: crate::storage::MemoryControlPolicy) -> Self {
+        *self
+            .0
+            .memory_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+        self
+    }
     /// Invalidate expired executions and their routes before admitting a
     /// returning node. Driven by the binary's single maintenance loop. A
     /// node registered under this process that goes silent expires exactly
@@ -1370,28 +1650,46 @@ impl CoordinatorRpc {
                 .nodes
                 .iter()
                 .filter(|(id, node)| {
-                    node.session.is_some() && state.unconfirmed(id, self.0.heartbeat_timeout)
+                    !state.tombstoned_nodes.contains_key(*id)
+                        && node.session.is_some()
+                        && state.unconfirmed(id, self.0.heartbeat_timeout)
                 })
                 .filter_map(|(id, node)| {
                     Some((
                         id.clone(),
                         node.session.as_ref()?.id.clone(),
                         state.recovering.get(id)?.since,
+                        node.address.clone(),
                     ))
                 })
                 .collect()
         };
-        for (id, session_id, since) in unconfirmed {
-            let alive = self.probe_unconfirmed_node(&id).await;
+        // Bounded concurrent, off-lock liveness probes (per-node <= 3s) prevent
+        // offline historical nodes from blocking Coordinator maintenance or TTL renewal (#635).
+        const UNCONFIRMED_PROBE_CONCURRENCY: usize = 8;
+        let probed: Vec<_> = {
+            use futures_util::StreamExt;
+            futures_util::stream::iter(unconfirmed.into_iter().map(
+                |(id, session_id, since, address)| async move {
+                    let alive = self.probe_unconfirmed_node_at(&id, &address).await;
+                    (id, session_id, since, alive)
+                },
+            ))
+            .buffer_unordered(UNCONFIRMED_PROBE_CONCURRENCY)
+            .collect()
+            .await
+        };
+        for (id, session_id, since, alive) in probed {
             let lost = {
                 // The node may have registered while the probe was in
                 // flight; retention then ended on its own.
                 let mut state = self.0.state.lock().await;
-                if state
-                    .nodes
-                    .get(&id)
-                    .and_then(|n| n.session.as_ref())
-                    .is_none_or(|s| s.id != session_id)
+                if state.tombstoned_nodes.contains_key(&id)
+                    || state
+                        .nodes
+                        .get(&id)
+                        .and_then(|n| n.session.as_ref())
+                        .is_none_or(|s| s.id != session_id)
                 {
                     continue;
                 }
@@ -1428,35 +1726,37 @@ impl CoordinatorRpc {
     }
 
     /// Liveness probe for an unconfirmed recovered node: the process at its
-    /// stored address must answer and identify as the same node. A restarted
-    /// node answers with a new session id; that is still the node, and its
-    /// registration reconciles the facts.
-    async fn probe_unconfirmed_node(&self, id: &str) -> bool {
-        let address = {
-            let state = self.0.state.lock().await;
-            match state.nodes.get(id) {
-                Some(node) if !node.address.is_empty() => node.address.clone(),
-                _ => return false,
+    /// stored address must answer and identify as the same node within <= 3s.
+    /// Runs completely outside the Coordinator `State` lock.
+    async fn probe_unconfirmed_node_at(&self, id: &str, address: &str) -> bool {
+        const MAX_UNCONFIRMED_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+        if address.is_empty() {
+            return false;
+        }
+        let probe_timeout = self.0.timeout.min(MAX_UNCONFIRMED_PROBE_TIMEOUT);
+        let probe = async {
+            let Ok(endpoint) = self.0.node_tls.endpoint(address) else {
+                return false;
+            };
+            let Ok(channel) = endpoint
+                .connect_timeout(probe_timeout)
+                .timeout(probe_timeout)
+                .connect()
+                .await
+            else {
+                return false;
+            };
+            match pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel))
+                .get_session(pb::GetNodeSessionRequest {})
+                .await
+            {
+                Ok(actual) => actual.into_inner().node_id == id,
+                Err(_) => false,
             }
         };
-        let Ok(endpoint) = self.0.node_tls.endpoint(&address) else {
-            return false;
-        };
-        let Ok(channel) = endpoint
-            .connect_timeout(self.0.timeout)
-            .timeout(self.0.timeout)
-            .connect()
+        tokio::time::timeout(probe_timeout, probe)
             .await
-        else {
-            return false;
-        };
-        match pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel))
-            .get_session(pb::GetNodeSessionRequest {})
-            .await
-        {
-            Ok(actual) => actual.into_inner().node_id == id,
-            Err(_) => false,
-        }
+            .unwrap_or(false)
     }
 
     async fn expire_local_reservations(&self) -> Result<()> {
@@ -1606,6 +1906,8 @@ impl CoordinatorRpc {
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
         let schedule_timeout = scheduling_timeout(r.schedule_timeout_seconds)
             .ok_or_else(|| Status::invalid_argument("schedule timeout must not exceed 24 hours"))?;
+        let (wait, _cancel) =
+            central_batch::wait_context(r.schedule_timeout_seconds == 0, &self.0.changed);
         let deadline = create_deadline(&r)?;
         if r.request_id.len() > 256 {
             return Err(Status::invalid_argument("request ID too long"));
@@ -1624,7 +1926,8 @@ impl CoordinatorRpc {
         let service = self.clone();
         let environment_id = raw.id.clone();
         // Keep the large creation future behind a pointer before adding trace wrappers.
-        // The task remains detached from cancellation of the RPC response wait.
+        // The RPC guard can cancel a pending admission. After assignment the
+        // detached task must finish publishing ownership even on disconnect.
         let creation = Box::pin(async move {
             adx_observability::trace::attribute("environment.id", environment_id);
             let result = service
@@ -1654,9 +1957,10 @@ impl CoordinatorRpc {
             }
             result
         });
-        tokio::spawn(
+        tokio::spawn(central_batch::WAIT.scope(
+            wait,
             adx_observability::trace::Trace::child("coordinator.create").run_result(creation),
-        )
+        ))
         .await
         .map_err(|_| Status::internal("creation task failed"))?
     }
@@ -1794,6 +2098,10 @@ impl CoordinatorRpc {
             queue_wait_ms = %queue_wait_ms.unwrap_or_default(),
             queued = queue_wait_ms.is_some(),
             attempts,
+            generic_attempts = stats.generic_attempts.load(Ordering::Relaxed),
+            batch_fallbacks = stats.batch_fallbacks.load(Ordering::Relaxed),
+            rounds,
+            retries,
             "Environment create scheduling observed"
         );
         match &mut result {
@@ -2006,6 +2314,7 @@ impl CoordinatorRpc {
         let mut first_batched_round = schedule_deadline.is_some();
         loop {
             stats.attempt();
+            stats.generic_attempts.fetch_add(1, Ordering::Relaxed);
             create_deadline.remaining().map_err(|_| {
                 Status::deadline_exceeded("create deadline exceeded during central scheduling")
             })?;
@@ -2086,7 +2395,8 @@ impl CoordinatorRpc {
             };
             let mut state = self.0.state.lock().await;
             state.healthy().map_err(status)?;
-            if drive.as_ref().is_err() || drive.as_ref().is_ok_and(|progress| *progress) {
+            // Successful publication already wakes waiters in drive_scheduling.
+            if drive.is_err() {
                 self.0.changed.notify_waiters();
             }
             let progress = drive.map_err(status)?;
@@ -2191,18 +2501,23 @@ impl CoordinatorRpc {
             }
             drop(state);
             let deadline = schedule_deadline.expect("submitted request has a queue deadline");
-            if progress {
-                tokio::task::yield_now().await;
-            } else {
-                if tokio::time::timeout_at(deadline.min(create_deadline.instant()), changed)
-                    .await
-                    .is_ok()
-                {
+            // A continuously ready notification can win timeout_at even
+            // after expiry. Give the deadline priority on every loop,
+            // including no-assignment continuations. Cancellation still
+            // rechecks claims and assignment under the state lock.
+            if tokio::time::Instant::now() < deadline.min(create_deadline.instant()) {
+                if progress {
+                    tokio::task::yield_now().await;
                     continue;
                 }
-                if let Some(failure) = self.expire_pending(&spec, deadline).await? {
-                    return Err(adx_protocol::scheduling_deadline(failure));
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(deadline.min(create_deadline.instant())) => (),
+                    () = changed => continue,
                 }
+            }
+            if let Some(failure) = self.expire_pending(&spec, deadline).await? {
+                return Err(adx_protocol::scheduling_deadline(failure));
             }
         }
     }
@@ -2344,7 +2659,25 @@ impl CoordinatorRpc {
                 state.lifecycle.deadlines.remove(&record.spec.id);
                 state.scheduling_deadlines.remove(&record.spec.id);
             }
-            self.0.changed.notify_waiters();
+            drop(state);
+            if !record.resources_held {
+                let unblocked = self
+                    .0
+                    .sync_relieved_node_pressure(&record.assignment.node_id, true)
+                    .await;
+                if !unblocked {
+                    self.0.publish_elasticity_event(
+                        crate::elasticity::ElasticityEventType::CapacityFreed,
+                        None,
+                        None,
+                        None,
+                        "",
+                        record.assignment.node_id.clone(),
+                    );
+                }
+            } else {
+                self.0.changed.notify_waiters();
+            }
             return Ok(record);
         } else {
             // A rejected preflight cannot have retired anything.
@@ -2421,6 +2754,20 @@ impl CoordinatorRpc {
                 .retire(accepted.assignment.clone(), publication)
                 .await?;
             if applied {
+                let unblocked = self
+                    .0
+                    .sync_relieved_node_pressure(&accepted.assignment.node_id, true)
+                    .await;
+                if !unblocked {
+                    self.0.publish_elasticity_event(
+                        crate::elasticity::ElasticityEventType::CapacityFreed,
+                        None,
+                        None,
+                        None,
+                        "",
+                        accepted.assignment.node_id.clone(),
+                    );
+                }
                 return Ok(accepted);
             }
             guard
@@ -2630,12 +2977,61 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
     ) -> std::result::Result<Response<pb::GetSchedulingQueueResponse>, Status> {
         let state = self.0.state.lock().await;
         state.healthy().map_err(status)?;
-        let environments = state
-            .scheduler
-            .pending_requests()
+        let mut pending = state.scheduler.pending_requests();
+        let mut seen: BTreeSet<_> = pending.iter().map(|r| r.spec.id.clone()).collect();
+        let estimate = state.scheduler.runsc_startup();
+        let now = elasticity::now_unix_millis().map_err(status)?;
+        // Only a real resume intent with movable storage can use new nodes.
+        // Exclude already assigned transfers, in-flight restores and parked
+        // instances still waiting on their model.
+        for env in state.lifecycle.environments.values() {
+            if env.resume.is_none()
+                || env.resources_held()
+                || !env.spec.metered()
+                || env
+                    .detached_storage
+                    .as_ref()
+                    .is_some_and(|d| d.active_obligation)
+                || state.scheduler.resume_in_flight(&env.spec.id)
+                || seen.contains(&env.spec.id)
+            {
+                continue;
+            }
+            let Some(record) = env
+                .result
+                .as_ref()
+                .filter(|r| r.state == EnvironmentState::Paused)
+            else {
+                continue;
+            };
+            let Some(point) = record
+                .checkpoint
+                .as_ref()
+                .or(record.snapshot_source.as_ref())
+            else {
+                continue;
+            };
+            if point.artifact.storage == "local"
+                || point.artifact.scope.is_empty()
+                || point.expired(now / 1000)
+            {
+                continue;
+            }
+            seen.insert(env.spec.id.clone());
+            pending.push(crate::PendingRequest {
+                spec: env.spec.clone(),
+                recovery: true,
+                demand: env.spec.scheduling_demand(estimate),
+                enqueue_time_millis: now,
+            });
+        }
+        pending.sort_by_key(|r| !r.recovery);
+        let environments = pending
             .into_iter()
             .take(10_000)
             .map(|request| pb::PendingEnvironment {
+                demand: Some(request.demand.into()),
+                wake: request.recovery,
                 spec: Some(request.spec.into()),
                 enqueue_time_millis: request.enqueue_time_millis,
             })
@@ -3012,6 +3408,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             }
             let mut state = service.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
+            // Irreversible NodeTombstone blocks both old sessions and restarted new sessions.
+            if state.tombstoned_nodes.contains_key(&r.node_id) {
+                return Err(Status::failed_precondition(
+                    "node is permanently tombstoned",
+                ));
+            }
             if state.nodes.get(&r.node_id).is_some_and(|n| {
                 n.retirement.as_ref().is_some_and(|r| r.unregistered)
                     && n.session.as_ref().is_some_and(|s| s.id == r.session_id)
@@ -3289,7 +3691,35 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 state.refresh_volume_topology(&domains).map_err(status)?;
             }
             state.observe_live(&node_id);
-            service.0.changed.notify_waiters();
+            if let Some(saved_node) = state.nodes.get(&node_id) {
+                let is_ready = saved_node.node.available
+                    && !saved_node.scheduling_paused
+                    && !saved_node.memory_pressure_blocked
+                    && saved_node.session.as_ref().is_some_and(|s| s.routable);
+                if is_ready {
+                    let pool_id = saved_node
+                        .node
+                        .labels
+                        .get("pool_id")
+                        .or_else(|| saved_node.node.labels.get("akernel.pool"))
+                        .or_else(|| saved_node.node.labels.get("ADX_POOL_ID"))
+                        .filter(|v| !v.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "default".into());
+                    service.0.publish_elasticity_event(
+                        crate::elasticity::ElasticityEventType::NodeReady,
+                        None,
+                        Some(state.queue_seq),
+                        Some(state.live_seq),
+                        pool_id,
+                        node_id,
+                    );
+                } else {
+                    service.0.changed.notify_waiters();
+                }
+            } else {
+                service.0.changed.notify_waiters();
+            }
             Ok(Response::new(pb::RegisterNodeResponse {
                 shard_id: u32::try_from(shard).map_err(|_| Status::internal("shard overflow"))?,
                 coordinator_epoch: state.session.epoch(),
@@ -3457,6 +3887,131 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             })
             .await
     }
+    async fn report_memory_batch(
+        &self,
+        request: Request<pb::MemoryBatchRequest>,
+    ) -> std::result::Result<Response<pb::MemoryBatchResponse>, Status> {
+        let principal = self.0.peers.authenticate(&request)?;
+        let pb_req = request.into_inner();
+        match &principal {
+            Principal::Node(auth_node_id) => {
+                if auth_node_id != &pb_req.node_id {
+                    return Err(Status::permission_denied(
+                        "node principal does not match batch node_id",
+                    ));
+                }
+            }
+            Principal::Coordinator => {}
+            _ => {
+                return Err(Status::permission_denied(
+                    "node or coordinator principal required",
+                ));
+            }
+        }
+        let mut pb_req = pb_req;
+        let sample = pb_req.admission_load.take();
+        let metered = std::mem::take(&mut pb_req.metered);
+        let stamp = pb_req.sent_at_unix_ms;
+        let rows: Vec<_> = pb_req
+            .reports
+            .iter()
+            .map(|r| {
+                (
+                    r.environment_id.clone(),
+                    r.generation,
+                    r.usage_bytes,
+                    r.sample_seq,
+                )
+            })
+            .collect();
+        let req = elasticity::memory_batch_from_proto(pb_req);
+        let resp = self.report_memory_batch_v3(req).await.map_err(status)?;
+        if let Some(sample) = sample {
+            let now = elasticity::now_unix_millis().map_err(status)?;
+            let mut load = adx_core::admission::Load::new(
+                stamp,
+                sample.cpu_millis,
+                sample.memory_current_bytes,
+                sample.blocked,
+            );
+            load.soft_cpu_psi_bps = sample.soft_cpu_psi_bps;
+            load.account_age(std::time::Duration::from_millis(now.saturating_sub(stamp)));
+            let mut observed: Vec<_> = rows
+                .into_iter()
+                .zip(&resp.report_results)
+                .filter(|((id, g, _, seq), r)| {
+                    r.ok && r.code != "stale_sample_ignored"
+                        && id == &r.environment_id
+                        && *g == r.generation
+                        && *seq == r.sample_seq
+                })
+                .map(|((id, g, used, _), _)| (id, g, used))
+                .collect();
+            let mut state = self.0.state.lock().await;
+            if stamp <= now.saturating_add(250)
+                && !state.needs_recovery
+                && state.session.epoch() == resp.epoch
+                && state
+                    .nodes
+                    .get(&resp.node_id)
+                    .and_then(|n| n.session.as_ref())
+                    .is_some_and(|s| s.id == resp.node_session && s.routable)
+            {
+                // A read-only observation cannot credit a static reservation.
+                // Fence same-name restarts by both assignment and runtime.
+                for item in metered {
+                    if item.node_id != resp.node_id
+                        || item.node_session != resp.node_session
+                        || item.usage_bytes == 0
+                        || item.runtime_id.is_empty()
+                    {
+                        continue;
+                    }
+                    if state
+                        .lifecycle
+                        .environments
+                        .get(&item.environment_id)
+                        .is_some_and(|env| {
+                            env.spec.metered()
+                                && env.assignment.node_id == resp.node_id
+                                && env.assignment.generation == item.generation
+                                && env.result.as_ref().is_some_and(|r| {
+                                    r.state == EnvironmentState::Running
+                                        && r.resources_held
+                                        && r.runtime.id == item.runtime_id
+                                })
+                        })
+                    {
+                        observed.push((item.environment_id, item.generation, item.usage_bytes));
+                    }
+                }
+                // A sample can authorize at most one fenced, live waiter.
+                // Retransmission, split batches and ordinary pressure holds
+                // may not generate more permits for the same sample.
+                if !load.stale() && stamp <= now.saturating_add(50) {
+                    self.record_model_pressure(
+                        &resp.node_id,
+                        &resp.node_session,
+                        stamp,
+                        sample.blocked
+                            && sample.post_reclaim_pressure
+                            && sample.soft_cpu_psi_bps.is_none(),
+                        &observed,
+                        now,
+                    );
+                }
+                let wake = state
+                    .scheduler
+                    .publish_node_load(&resp.node_id, load, &observed)
+                    .map_err(status)?;
+                drop(state);
+                if wake {
+                    self.0.changed.notify_waiters();
+                }
+            }
+        }
+        Ok(Response::new(elasticity::memory_batch_to_proto(resp)))
+    }
 }
 
 #[cfg(test)]
@@ -3558,6 +4113,8 @@ mod reconciliation_tests {
                 restart_attempts: 0,
                 restart_pending: false,
             }),
+            detached_storage: None,
+            memory: None,
         };
         assert!(
             requires_node_reconciliation(&environment),

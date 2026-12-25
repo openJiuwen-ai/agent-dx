@@ -406,7 +406,7 @@ class Environment:
         cpu_limit: int = 0,
         mem_limit: int = 0,
         idle_timeout: int = 300,
-        schedule_timeout: int = 30,
+        schedule_timeout: Optional[int] = 30,
         env: Optional[Dict[str, str]] = None,
         name: Optional[str] = None,
         cwd: Optional[str] = None,
@@ -711,7 +711,7 @@ class Environment:
             "idleTimeoutSeconds": idle_timeout,
             "idleAction": idle_action.value,
             "createTimeoutSeconds": resolved_create_timeout,
-            "scheduleTimeoutSeconds": resolved_schedule_timeout,
+            **({"scheduleTimeoutSeconds": resolved_schedule_timeout} if schedule_timeout is not None else {}),
             "initCallTimeoutSeconds": init_timeout,
             "rootfs": ({"runtime": runtime} if runtime is not None else {}),
         }

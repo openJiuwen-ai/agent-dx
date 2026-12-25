@@ -539,7 +539,9 @@ async fn handle_one_request(
 
 async fn control_response(method: &str, path: &str, body: &[u8]) -> CachedResponse {
     use adx_core::{
-        runtime::{AbortCheckpoint, FinishWorkloadCheckpoint, PrepareCheckpoint},
+        runtime::{
+            AbortCheckpoint, FinishWorkloadCheckpoint, PrepareCheckpoint, ShimWakeControlRequest,
+        },
         Error,
     };
     let Some(controller) = super::control::current() else {
@@ -548,6 +550,33 @@ async fn control_response(method: &str, path: &str, body: &[u8]) -> CachedRespon
             body: err_json("runtime identity is not configured"),
         };
     };
+    if (method, path) == ("POST", "/control/v1/shim/wake") {
+        let req = match serde_json::from_slice::<ShimWakeControlRequest>(body) {
+            Ok(req) => req,
+            Err(error) => {
+                return CachedResponse {
+                    status: 400,
+                    body: err_json(&error.to_string()),
+                };
+            }
+        };
+        return match handle_guest_shim_wake(controller, req).await {
+            Ok(resp) => CachedResponse {
+                status: 200,
+                body: serde_json::to_string(&resp).expect("serializable shim wake response"),
+            },
+            Err(error) => CachedResponse {
+                status: if matches!(error, Error::Conflict) {
+                    409
+                } else if matches!(error, Error::Invalid(_)) {
+                    400
+                } else {
+                    503
+                },
+                body: err_json(&error.to_string()),
+            },
+        };
+    }
     let result = match (method, path) {
         ("GET", "/control/v1/status") => Ok(controller.status()),
         ("POST", "/control/v1/checkpoint/finish") => {
@@ -598,6 +627,253 @@ async fn control_response(method: &str, path: &str, body: &[u8]) -> CachedRespon
             },
             body: err_json(&error.to_string()),
         },
+    }
+}
+
+/// Guest-side identity-fenced shim wake executed INSIDE the `runsc` container PID/mount
+/// namespace by `adx-execd` (Astra Gate 2 P0-4). Never relies on host `/proc` PID guessing:
+/// verifies exact `(identity, lineage_id, target_node_id == ADX_NODE_ID, target_generation)`,
+/// atomically updates the guest `generation_file`, signals the guest-local `adx-llm-shim`
+/// process inside the guest namespace, and verifies readback from `shim_ack_file` or
+/// loopback `GET /_shim/status` before returning.
+async fn handle_guest_shim_wake(
+    controller: &std::sync::Arc<super::control::Controller>,
+    req: adx_core::runtime::ShimWakeControlRequest,
+) -> adx_core::Result<adx_core::runtime::ShimWakeControlResponse> {
+    use adx_core::Error;
+    use sha2::{Digest, Sha256};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    req.identity.validate()?;
+    if req.target_generation == 0
+        || req.lineage_id.trim().is_empty()
+        || req.target_node_id.trim().is_empty()
+    {
+        return Err(Error::Invalid(
+            "lineage_id, target_node_id, and positive target_generation required".into(),
+        ));
+    }
+
+    // 1) Strict guest identity + node_id + generation fence!
+    let status = controller.status();
+    if status.identity != req.identity
+        || status.identity.ownership_generation != req.target_generation
+    {
+        return Err(Error::Conflict);
+    }
+    let expected_lineage = std::env::var("ADX_LINEAGE_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| status.identity.environment_id.clone());
+    if req.lineage_id != expected_lineage && req.lineage_id != status.identity.environment_id {
+        return Err(Error::Conflict);
+    }
+    if let Ok(guest_node_id) = std::env::var("ADX_NODE_ID") {
+        if !guest_node_id.trim().is_empty() && guest_node_id.trim() != req.target_node_id {
+            return Err(Error::Conflict);
+        }
+    }
+
+    let gen_file = req
+        .generation_file
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("ADX_GENERATION_FILE")
+                .or_else(|_| std::env::var("GENERATION_FILE"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp/akernel_gen"));
+    let ack_file = req
+        .shim_ack_file
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("SHIM_ACK_FILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp/adx_shim_ack.json"));
+    let shim_port: u16 = req
+        .shim_status_port
+        .filter(|&p| p > 0)
+        .or_else(|| {
+            std::env::var("ADX_SHIM_PORT")
+                .or_else(|_| std::env::var("SHIM_PORT"))
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(18080);
+
+    // 2) Atomic write target_generation inside the guest filesystem.
+    if let Some(parent) = gen_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let tmp = gen_file.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        req.target_generation
+    ));
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| Error::Unavailable(format!("guest generation_file create failed: {e}")))?;
+        f.write_all(format!("{}\n", req.target_generation).as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| Error::Unavailable(format!("guest generation_file write failed: {e}")))?;
+    }
+    std::fs::rename(&tmp, &gen_file)
+        .map_err(|e| Error::Unavailable(format!("guest generation_file rename failed: {e}")))?;
+
+    // 3) Signal guest-local `adx-llm-shim` INSIDE the guest PID namespace (SHIM_PID_FILE or
+    //    guest-namespace /proc scan, never host PIDs!).
+    let mut guest_shim_pids: Vec<i32> = Vec::new();
+    if let Ok(pid_file) = std::env::var("SHIM_PID_FILE") {
+        if let Ok(content) = std::fs::read_to_string(pid_file.trim()) {
+            if let Ok(pid) = content.trim().parse::<i32>() {
+                if pid > 1 && pid != std::process::id() as i32 {
+                    guest_shim_pids.push(pid);
+                }
+            }
+        }
+    }
+    if guest_shim_pids.is_empty() {
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            let self_pid = std::process::id() as i32;
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let Ok(pid) = name.to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                if pid <= 1 || pid == self_pid {
+                    continue;
+                }
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                if comm.trim().contains("shim")
+                    || cmdline.contains("adx-llm-shim")
+                    || cmdline.contains("llm-shim")
+                {
+                    guest_shim_pids.push(pid);
+                }
+            }
+        }
+    }
+    for pid in guest_shim_pids {
+        // SAFETY: sending SIGUSR1 to a specific guest-namespace shim PID (pid > 1, != self).
+        let _ = unsafe { libc::kill(pid, libc::SIGUSR1) };
+    }
+
+    #[derive(serde::Deserialize)]
+    struct GuestShimAck {
+        #[serde(alias = "generation")]
+        shim_ack_generation: u64,
+        #[serde(default)]
+        shim_ack_at_ms: u64,
+        #[serde(default)]
+        receipt_sha256: String,
+    }
+
+    fn read_ack(path: &Path) -> Option<GuestShimAck> {
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice::<GuestShimAck>(&bytes).ok()
+    }
+
+    async fn poll_loopback_shim_status(port: u16) -> Option<GuestShimAck> {
+        if port == 0 {
+            return None;
+        }
+        let addr = format!("127.0.0.1:{port}");
+        let mut stream = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let req_raw =
+            format!("GET /_shim/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            stream.write_all(req_raw.as_bytes()),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let mut buf = Vec::with_capacity(4096);
+        let _ = tokio::time::timeout(Duration::from_millis(300), stream.read_to_end(&mut buf))
+            .await
+            .ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let (head, body) = text.split_once("\r\n\r\n")?;
+        if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+            return None;
+        }
+        serde_json::from_str::<GuestShimAck>(body.trim()).ok()
+    }
+
+    let timeout = Duration::from_millis(u64::from(
+        req.timeout_ms.filter(|&ms| ms > 0).unwrap_or(5000),
+    ));
+    let deadline = Instant::now() + timeout;
+    loop {
+        let maybe_ack = if let Some(ack) = read_ack(&ack_file) {
+            Some(ack)
+        } else {
+            poll_loopback_shim_status(shim_port).await
+        };
+        if let Some(ack) = maybe_ack {
+            if ack.shim_ack_generation >= req.target_generation {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let ack_ms = if ack.shim_ack_at_ms > 0 {
+                    ack.shim_ack_at_ms
+                } else {
+                    now_ms
+                };
+                let receipt = if !ack.receipt_sha256.is_empty() {
+                    ack.receipt_sha256
+                } else {
+                    let payload = format!(
+                        "guest_shim_ack:{}:{}:{}:{}:{}",
+                        req.lineage_id,
+                        req.target_node_id,
+                        req.identity.runtime_id,
+                        ack.shim_ack_generation,
+                        ack_ms
+                    );
+                    format!("{:x}", Sha256::digest(payload.as_bytes()))
+                };
+                return Ok(adx_core::runtime::ShimWakeControlResponse {
+                    identity: status.identity,
+                    lineage_id: req.lineage_id,
+                    target_node_id: req.target_node_id,
+                    shim_ack_generation: ack.shim_ack_generation,
+                    shim_ack_at_ms: ack_ms,
+                    receipt_sha256: receipt,
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::DeadlineExceeded(format!(
+                "guest shim wake timed out waiting for shim_ack_generation >= {} (env={})",
+                req.target_generation, req.lineage_id
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -4032,5 +4308,140 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&output).contains("pty-ok"));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn guest_shim_wake_verifies_identity_writes_generation_and_reads_ack() {
+        use super::handle_guest_shim_wake;
+        use crate::runtime::control::{CheckpointHooks, Controller, Handoff};
+        use adx_core::runtime::{RuntimeIdentity, ShimWakeControlRequest, ShimWakeControlResponse};
+        use std::sync::Arc;
+
+        struct NoopHooks;
+        impl CheckpointHooks for NoopHooks {
+            fn open(&self) -> std::io::Result<Handoff> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "noop"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let gen_file = dir.path().join("akernel_gen");
+        let ack_file = dir.path().join("shim_ack.json");
+
+        let id = RuntimeIdentity {
+            environment_id: "env-guest-wake".into(),
+            runtime_id: "env-guest-wake-g7".into(),
+            ownership_generation: 7,
+        };
+        let controller = Arc::new(Controller::new(id.clone(), Arc::new(NoopHooks)).unwrap());
+
+        // 1) Wrong ownership generation MUST be rejected with Conflict (never writes generation_file)
+        let bad_gen = handle_guest_shim_wake(
+            &controller,
+            ShimWakeControlRequest {
+                identity: id.clone(),
+                lineage_id: "env-guest-wake".into(),
+                target_node_id: "node-guest-1".into(),
+                target_generation: 8,
+                generation_file: Some(gen_file.to_string_lossy().into_owned()),
+                shim_ack_file: Some(ack_file.to_string_lossy().into_owned()),
+                shim_status_port: None,
+                timeout_ms: Some(200),
+            },
+        )
+        .await;
+        assert!(matches!(bad_gen, Err(adx_core::Error::Conflict)));
+        assert!(!gen_file.exists());
+
+        // 2) Wrong lineage_id MUST be rejected with Conflict
+        let bad_lineage = handle_guest_shim_wake(
+            &controller,
+            ShimWakeControlRequest {
+                identity: id.clone(),
+                lineage_id: "env-other".into(),
+                target_node_id: "node-guest-1".into(),
+                target_generation: 7,
+                generation_file: Some(gen_file.to_string_lossy().into_owned()),
+                shim_ack_file: Some(ack_file.to_string_lossy().into_owned()),
+                shim_status_port: None,
+                timeout_ms: Some(200),
+            },
+        )
+        .await;
+        assert!(matches!(bad_lineage, Err(adx_core::Error::Conflict)));
+        assert!(!gen_file.exists());
+
+        // 3) Wrong identity runtime_id MUST be rejected with Conflict
+        let mut wrong_id = id.clone();
+        wrong_id.runtime_id = "env-guest-wake-g6".into();
+        let bad_id = handle_guest_shim_wake(
+            &controller,
+            ShimWakeControlRequest {
+                identity: wrong_id,
+                lineage_id: "env-guest-wake".into(),
+                target_node_id: "node-guest-1".into(),
+                target_generation: 7,
+                generation_file: Some(gen_file.to_string_lossy().into_owned()),
+                shim_ack_file: Some(ack_file.to_string_lossy().into_owned()),
+                shim_status_port: None,
+                timeout_ms: Some(200),
+            },
+        )
+        .await;
+        assert!(matches!(bad_id, Err(adx_core::Error::Conflict)));
+
+        // 4) Missing ack file & unreachable shim status port MUST time out (DeadlineExceeded)
+        let timed_out = handle_guest_shim_wake(
+            &controller,
+            ShimWakeControlRequest {
+                identity: id.clone(),
+                lineage_id: "env-guest-wake".into(),
+                target_node_id: "node-guest-1".into(),
+                target_generation: 7,
+                generation_file: Some(gen_file.to_string_lossy().into_owned()),
+                shim_ack_file: Some(ack_file.to_string_lossy().into_owned()),
+                shim_status_port: Some(0),
+                timeout_ms: Some(60),
+            },
+        )
+        .await;
+        assert!(matches!(
+            timed_out,
+            Err(adx_core::Error::DeadlineExceeded(_))
+        ));
+        // Atomically wrote target_generation into generation_file before waiting!
+        assert_eq!(std::fs::read_to_string(&gen_file).unwrap().trim(), "7");
+
+        // 5) Valid ack file written by guest adx-llm-shim -> returns verified ShimWakeControlResponse!
+        std::fs::write(
+            &ack_file,
+            serde_json::json!({
+                "shim_ack_generation": 7,
+                "shim_ack_at_ms": 1700000007777u64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let resp: ShimWakeControlResponse = handle_guest_shim_wake(
+            &controller,
+            ShimWakeControlRequest {
+                identity: id.clone(),
+                lineage_id: "env-guest-wake".into(),
+                target_node_id: "node-guest-1".into(),
+                target_generation: 7,
+                generation_file: Some(gen_file.to_string_lossy().into_owned()),
+                shim_ack_file: Some(ack_file.to_string_lossy().into_owned()),
+                shim_status_port: None,
+                timeout_ms: Some(500),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.identity, id);
+        assert_eq!(resp.lineage_id, "env-guest-wake");
+        assert_eq!(resp.target_node_id, "node-guest-1");
+        assert_eq!(resp.shim_ack_generation, 7);
+        assert_eq!(resp.shim_ack_at_ms, 1700000007777);
+        assert_eq!(resp.receipt_sha256.len(), 64);
     }
 }

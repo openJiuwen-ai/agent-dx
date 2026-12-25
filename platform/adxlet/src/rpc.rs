@@ -609,9 +609,14 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .ok_or_else(|| Status::invalid_argument("recovery record required"))?
                     .try_into()
                     .map_err(status)?;
+                let memory = (r.booked_memory_bytes.is_some() || r.restore_peak_bytes.is_some())
+                    .then_some(crate::RestoreMemoryEnvelope {
+                        booked_memory_bytes: r.booked_memory_bytes,
+                        restore_peak_bytes: r.restore_peak_bytes.unwrap_or(0),
+                    });
                 response(
                     self.manager
-                        .recover_environment_with_timeout(record, r.run_timeout_seconds)
+                        .recover_environment_with_memory(record, r.run_timeout_seconds, memory)
                         .await
                         .map_err(status)?,
                 )
@@ -1192,6 +1197,118 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 response(result).map_err(status)
             })
             .await
+    }
+
+    async fn elasticity_pause_checkpoint(
+        &self,
+        request: Request<pb::ElasticityPauseCheckpointRequest>,
+    ) -> std::result::Result<Response<pb::ElasticityPauseCheckpointResponse>, Status> {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
+            return Err(Status::permission_denied("Coordinator identity required"));
+        }
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
+        let r = request.into_inner();
+        if self.session_id.is_empty() || r.node_session_id != self.session_id {
+            return Err(Status::failed_precondition("node process session changed"));
+        }
+        self.fence_coordinator_epoch(r.coordinator_epoch)?;
+        self.manager
+            .fence_orch_lease(r.orch_lease_epoch, &r.orch_lease_owner)
+            .map_err(status)?;
+        let resp = self
+            .manager
+            .elasticity_pause_checkpoint(r, &self.session_id)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn elasticity_restore(
+        &self,
+        request: Request<pb::ElasticityRestoreRequest>,
+    ) -> std::result::Result<Response<pb::ElasticityRestoreResponse>, Status> {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
+            return Err(Status::permission_denied("Coordinator identity required"));
+        }
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
+        let r = request.into_inner();
+        if self.session_id.is_empty() || r.node_session_id != self.session_id {
+            return Err(Status::failed_precondition("node process session changed"));
+        }
+        self.fence_coordinator_epoch(r.coordinator_epoch)?;
+        self.manager
+            .fence_orch_lease(r.orch_lease_epoch, &r.orch_lease_owner)
+            .map_err(status)?;
+        let resp = self
+            .manager
+            .elasticity_restore(r, &self.session_id)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn elasticity_shim_wake(
+        &self,
+        request: Request<pb::ElasticityShimWakeRequest>,
+    ) -> std::result::Result<Response<pb::ElasticityShimWakeResponse>, Status> {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
+            return Err(Status::permission_denied("Coordinator identity required"));
+        }
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
+        let r = request.into_inner();
+        if self.session_id.is_empty() || r.node_session_id != self.session_id {
+            return Err(Status::failed_precondition("node process session changed"));
+        }
+        self.fence_coordinator_epoch(r.coordinator_epoch)?;
+        self.manager
+            .fence_orch_lease(r.orch_lease_epoch, &r.orch_lease_owner)
+            .map_err(status)?;
+        let resp = self.manager.elasticity_shim_wake(r).await.map_err(status)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn elasticity_drop_peak(
+        &self,
+        request: Request<pb::ElasticityDropPeakRequest>,
+    ) -> std::result::Result<Response<pb::ElasticityDropPeakResponse>, Status> {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
+            return Err(Status::permission_denied("Coordinator identity required"));
+        }
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
+        let r = request.into_inner();
+        if self.session_id.is_empty() || r.node_session_id != self.session_id {
+            return Err(Status::failed_precondition("node process session changed"));
+        }
+        self.fence_coordinator_epoch(r.coordinator_epoch)?;
+        self.manager
+            .fence_orch_lease(r.orch_lease_epoch, &r.orch_lease_owner)
+            .map_err(status)?;
+        let resp = self.manager.elasticity_drop_peak(r).await.map_err(status)?;
+        Ok(Response::new(resp))
     }
 }
 

@@ -611,6 +611,17 @@ impl Adxlet {
         record: EnvironmentRecord,
         run_timeout_seconds: Option<u64>,
     ) -> Result<crate::OperationResult> {
+        self.recover_environment_with_memory(record, run_timeout_seconds, None)
+            .await
+    }
+
+    /// Resume a transferred execution with an optional elastic memory envelope (`exec + peak`).
+    pub async fn recover_environment_with_memory(
+        &self,
+        record: EnvironmentRecord,
+        run_timeout_seconds: Option<u64>,
+        memory: Option<crate::RestoreMemoryEnvelope>,
+    ) -> Result<crate::OperationResult> {
         if self.is_stopping() {
             return Err(Error::Unavailable("node is exiting".into()));
         }
@@ -730,6 +741,6 @@ impl Adxlet {
                 handle
             }
         };
-        handle.recover(request).await
+        handle.recover_with_memory(request, memory).await
     }
 }

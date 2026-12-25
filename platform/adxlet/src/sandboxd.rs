@@ -26,6 +26,73 @@ pub mod proto {
 }
 use proto::sandbox_service_client::SandboxServiceClient;
 
+/// Default `memory.high` ratio (920‰ = 92%) matching the v3.1 elasticity contract.
+pub const DEFAULT_ELASTIC_HIGH_PER_MILLE: u16 = 920;
+
+/// Compute exact 4 KiB floor-aligned `memory.high` bytes for a 4 KiB-aligned `limit_bytes`.
+pub fn elastic_high_bytes(limit_bytes: u64, high_per_mille: u16) -> u64 {
+    let raw = (u128::from(limit_bytes) * u128::from(high_per_mille) / 1000) as u64;
+    if limit_bytes >= adx_core::MEMORY_PAGE_SIZE_BYTES {
+        adx_core::align_down_page(raw)
+            .max(adx_core::MEMORY_PAGE_SIZE_BYTES)
+            .min(adx_core::align_down_page(limit_bytes))
+    } else {
+        raw.min(limit_bytes)
+    }
+}
+
+/// Deterministic 64-hex SHA-256 payload digest for `UpdateMemoryLimitsRequest`.
+pub fn memory_update_payload_digest(
+    memory_max_bytes: Option<u64>,
+    memory_high_bytes: Option<u64>,
+    freeze: Option<bool>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json::json!({
+        "memory_max_bytes": memory_max_bytes,
+        "memory_high_bytes": memory_high_bytes,
+        "freeze": freeze,
+    });
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Node-level elastic memory capabilities reported by `sandboxd.GetCapabilities`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElasticMemoryCapabilities {
+    pub cgroup_v2_enabled: bool,
+    pub prestart_memory_readback: bool,
+    pub update_memory_limits_supported: bool,
+    pub page_size_bytes: u32,
+}
+
+impl ElasticMemoryCapabilities {
+    pub fn supports_elastic_memory(&self) -> bool {
+        self.cgroup_v2_enabled
+            && self.prestart_memory_readback
+            && self.update_memory_limits_supported
+            && self.page_size_bytes == adx_core::MEMORY_PAGE_SIZE_BYTES as u32
+    }
+}
+
+/// Verified cgroup v2 lease metadata returned by `sandboxd.Start` (or recovered via `Stats`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxMemoryLease {
+    pub sandbox_id: String,
+    pub lease_generation: u64,
+    pub cgroup_path: String,
+    pub cgroup_inode: u64,
+    pub effective_memory_max_bytes: u64,
+    pub effective_memory_high_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
@@ -43,6 +110,10 @@ pub struct Config {
     pub network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     /// None keeps legacy exceptions; configured CIDRs constrain host-originated control traffic.
     pub platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
+    /// Authoritative node ID injected as `ADX_NODE_ID` so in-container shims bind real NodeID.
+    pub node_id: Option<String>,
+    /// Optional parent cgroup path for multi-node simulation/isolation.
+    pub sandbox_parent_cgroup: Option<PathBuf>,
 }
 
 impl Config {
@@ -84,6 +155,8 @@ impl Default for Config {
             network_baseline: None,
             network_peer_aliases: BTreeMap::new(),
             platform_ingress_sources: None,
+            node_id: None,
+            sandbox_parent_cgroup: None,
         }
     }
 }
@@ -108,6 +181,8 @@ pub struct Sandboxd {
     recovery_profiles: BTreeMap<String, BTreeMap<String, String>>,
     starts: Arc<Mutex<BTreeMap<String, Cell>>>,
     backend_ids: Arc<Mutex<BTreeMap<String, String>>>,
+    memory_leases: Arc<Mutex<BTreeMap<String, SandboxMemoryLease>>>,
+    elastic_caps: Arc<Mutex<Option<ElasticMemoryCapabilities>>>,
     overlaybd_connector: Option<Arc<OverlaybdConnector>>,
 }
 
@@ -371,8 +446,246 @@ impl Sandboxd {
             recovery_profiles,
             starts: Arc::default(),
             backend_ids: Arc::default(),
+            memory_leases: Arc::default(),
+            elastic_caps: Arc::default(),
             overlaybd_connector,
         })
+    }
+
+    /// Negotiate cgroup v2 & elastic memory capabilities with `sandboxd.GetCapabilities`.
+    /// Older `sandboxd` builds returning `Unimplemented` produce all-false capabilities
+    /// so static sandboxes keep working while elastic sandboxes are rejected before `Start`.
+    pub async fn get_capabilities(&self) -> Result<ElasticMemoryCapabilities> {
+        let caps = match self
+            .client
+            .clone()
+            .get_capabilities(self.request(proto::GetCapabilitiesRequest {}))
+            .await
+        {
+            Ok(resp) => {
+                let inner = resp.into_inner();
+                ElasticMemoryCapabilities {
+                    cgroup_v2_enabled: inner.cgroup_v2_enabled,
+                    prestart_memory_readback: inner.prestart_memory_readback,
+                    update_memory_limits_supported: inner.update_memory_limits_supported,
+                    page_size_bytes: inner.page_size_bytes,
+                }
+            }
+            Err(e) if e.code() == Code::Unimplemented => ElasticMemoryCapabilities::default(),
+            Err(e) => return Err(unavailable(e)),
+        };
+        *self
+            .elastic_caps
+            .lock()
+            .expect("shared state lock poisoned") = Some(caps);
+        Ok(caps)
+    }
+
+    /// Pre-start capability gate: reject elastic memory tasks before calling `Start`
+    /// when `sandboxd` lacks cgroup v2, prestart readback, or `UpdateMemoryLimits`.
+    pub async fn ensure_elastic_memory_supported(&self) -> Result<ElasticMemoryCapabilities> {
+        let cached = *self
+            .elastic_caps
+            .lock()
+            .expect("shared state lock poisoned");
+        let caps = match cached {
+            Some(c) if c.supports_elastic_memory() => c,
+            _ => self.get_capabilities().await?,
+        };
+        if !caps.supports_elastic_memory() {
+            return Err(Error::Invalid(format!(
+                "sandboxd does not support elastic memory controls \
+                 (cgroup_v2={}, prestart_readback={}, update_rpc={}, page_size={})",
+                caps.cgroup_v2_enabled,
+                caps.prestart_memory_readback,
+                caps.update_memory_limits_supported,
+                caps.page_size_bytes,
+            )));
+        }
+        Ok(caps)
+    }
+
+    /// Cached verified memory lease captured from `StartResponse` (or `Stats` requery).
+    pub fn memory_lease(&self, runtime_id: &str) -> Option<SandboxMemoryLease> {
+        self.memory_leases
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(runtime_id)
+            .cloned()
+    }
+
+    /// Read real physical memory usage (`memory.current`) of the node's sandbox parent cgroup
+    /// slice (Bug R2-5). Prefers configured `sandbox_parent_cgroup`, falling back to the parent
+    /// directory of a tracked sandbox's kernel `cgroup_path` if present.
+    pub fn parent_memory_current_bytes(&self) -> Option<u64> {
+        fn read_mem_current(dir: &Path) -> Option<u64> {
+            let text = std::fs::read_to_string(dir.join("memory.current")).ok()?;
+            text.trim().parse::<u64>().ok()
+        }
+        if let Some(parent) = self.config.sandbox_parent_cgroup.as_deref() {
+            if let Some(bytes) = read_mem_current(parent) {
+                return Some(bytes);
+            }
+        }
+        let parent_from_lease = {
+            let leases = self
+                .memory_leases
+                .lock()
+                .expect("shared state lock poisoned");
+            leases.values().find_map(|lease| {
+                let p = Path::new(&lease.cgroup_path);
+                if p.is_absolute() {
+                    p.parent().map(Path::to_path_buf)
+                } else {
+                    None
+                }
+            })
+        };
+        parent_from_lease.as_deref().and_then(read_mem_current)
+    }
+
+    /// Re-query a sandbox's active lease generation and effective memory limits via `Stats(id)`
+    /// (for recovery after a lost `Start` response or controller restart).
+    pub async fn requery_memory_lease_via_stats(
+        &self,
+        runtime_id: &str,
+    ) -> Result<SandboxMemoryLease> {
+        let physical = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        let stats = self
+            .client
+            .clone()
+            .stats(self.request(proto::StatsRequest {
+                id: physical.clone(),
+            }))
+            .await
+            .map_err(unavailable)?
+            .into_inner();
+        if stats.lease_generation == 0 {
+            return Err(unavailable(
+                "sandboxd Stats returned lease_generation=0 for elastic sandbox",
+            ));
+        }
+        let existing_path = self
+            .memory_leases
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(runtime_id)
+            .map(|l| (l.cgroup_path.clone(), l.cgroup_inode))
+            .unwrap_or_default();
+        let lease = SandboxMemoryLease {
+            sandbox_id: physical,
+            lease_generation: stats.lease_generation,
+            cgroup_path: existing_path.0,
+            cgroup_inode: existing_path.1,
+            effective_memory_max_bytes: stats.memory_limit_bytes,
+            effective_memory_high_bytes: stats.memory_high_bytes,
+        };
+        self.memory_leases
+            .lock()
+            .expect("shared state lock poisoned")
+            .insert(runtime_id.to_owned(), lease.clone());
+        Ok(lease)
+    }
+
+    /// Invoke `sandboxd.UpdateMemoryLimits` under strong lease + writer_epoch + expected_seq fencing.
+    pub async fn update_memory_limits(
+        &self,
+        runtime_id: &str,
+        mut req: proto::UpdateMemoryLimitsRequest,
+    ) -> Result<proto::UpdateMemoryLimitsResponse> {
+        if req.id.is_empty() {
+            req.id = self.physical_id(runtime_id).await?.ok_or(Error::NotFound)?;
+        }
+        if req.lease_generation == 0 {
+            if let Some(lease) = self.memory_lease(runtime_id) {
+                req.lease_generation = lease.lease_generation;
+            }
+        }
+        let resp = self
+            .client
+            .clone()
+            .update_memory_limits(self.request(req))
+            .await
+            .map_err(unavailable)?
+            .into_inner();
+        if resp.applied {
+            if let Some(lease) = self
+                .memory_leases
+                .lock()
+                .expect("shared state lock poisoned")
+                .get_mut(runtime_id)
+            {
+                if resp.effective_memory_max_bytes > 0 {
+                    lease.effective_memory_max_bytes = resp.effective_memory_max_bytes;
+                }
+                lease.effective_memory_high_bytes = resp.effective_memory_high_bytes;
+            }
+        }
+        Ok(resp)
+    }
+
+    /// Drop restore transient peak (`exec + peak -> exec`) ONLY after `rebind` and `shim`
+    /// generation cutover acknowledgement (`shim_ack_generation >= target_generation`),
+    /// verifying kernel readback before returning success so Coordinator `Settled` is safe.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drop_restore_peak_after_shim_ack(
+        &self,
+        runtime_id: &str,
+        writer_epoch: u64,
+        expected_seq: u64,
+        op_id: &str,
+        exec_memory_bytes: u64,
+        shim_ack_generation: u64,
+        target_generation: u64,
+    ) -> Result<proto::UpdateMemoryLimitsResponse> {
+        if target_generation == 0 || shim_ack_generation < target_generation {
+            return Err(Error::Conflict);
+        }
+        if exec_memory_bytes == 0 || exec_memory_bytes % adx_core::MEMORY_PAGE_SIZE_BYTES != 0 {
+            return Err(Error::Invalid(
+                "exec_memory_bytes must be positive and 4 KiB page-aligned".into(),
+            ));
+        }
+        let lease = match self.memory_lease(runtime_id) {
+            Some(lease) if lease.lease_generation > 0 => lease,
+            _ => self.requery_memory_lease_via_stats(runtime_id).await?,
+        };
+        let high_bytes = elastic_high_bytes(exec_memory_bytes, DEFAULT_ELASTIC_HIGH_PER_MILLE);
+        let resp = self
+            .update_memory_limits(
+                runtime_id,
+                proto::UpdateMemoryLimitsRequest {
+                    id: lease.sandbox_id,
+                    lease_generation: lease.lease_generation,
+                    writer_epoch,
+                    expected_seq,
+                    op_id: op_id.to_owned(),
+                    payload_digest: memory_update_payload_digest(
+                        Some(exec_memory_bytes),
+                        Some(high_bytes),
+                        None,
+                    ),
+                    memory_max_bytes: Some(exec_memory_bytes),
+                    memory_high_bytes: Some(high_bytes),
+                    freeze: None,
+                },
+            )
+            .await?;
+        if !resp.applied
+            || resp.effective_memory_max_bytes != exec_memory_bytes
+            || resp.effective_memory_high_bytes != high_bytes
+        {
+            return Err(unavailable(format!(
+                "restore peak drop readback mismatch (applied={}, code={}, max={} vs {}, high={} vs {})",
+                resp.applied,
+                resp.code,
+                resp.effective_memory_max_bytes,
+                exec_memory_bytes,
+                resp.effective_memory_high_bytes,
+                high_bytes
+            )));
+        }
+        Ok(resp)
     }
 
     /// Do not publish node admission before sandboxd's own housekeeping and
@@ -550,6 +863,19 @@ impl Sandboxd {
         devices: &[adx_core::scheduling::DeviceAllocation],
         source: crate::RestoreSource<'_>,
     ) -> Result<Request<proto::StartRequest>> {
+        self.restore_request_with_memory(launch, runtime_id, generation, devices, source, None)
+            .await
+    }
+
+    async fn restore_request_with_memory(
+        &self,
+        launch: crate::RuntimeLaunch<'_>,
+        runtime_id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        source: crate::RestoreSource<'_>,
+        memory: Option<crate::RestoreMemoryEnvelope>,
+    ) -> Result<Request<proto::StartRequest>> {
         let spec = launch.spec;
         let path = source.path;
         let origin = source.origin;
@@ -560,6 +886,29 @@ impl Sandboxd {
         let mut request = self
             .execution_request(launch, runtime_id, generation, devices, true)
             .await?;
+        if let Some(envelope) = memory.filter(|_| !spec.metered()) {
+            if spec.is_elastic_memory()
+                || envelope.restore_peak_bytes > 0
+                || envelope.booked_memory_bytes.is_some()
+            {
+                let target = envelope.effective_restore_limit_bytes(spec);
+                let (restore_limit, restore_high) = if spec.execution.demand_admission {
+                    let ceiling = spec.ceiling_memory_bytes();
+                    (ceiling, target.min(ceiling))
+                } else {
+                    (
+                        target,
+                        elastic_high_bytes(target, DEFAULT_ELASTIC_HIGH_PER_MILLE),
+                    )
+                };
+                let inner = request.get_mut();
+                inner.memory_limit_bytes = Some(restore_limit);
+                inner.memory_high_bytes = Some(restore_high);
+                inner
+                    .resources
+                    .insert("Memory".into(), restore_limit as f64 / 1_048_576.0);
+            }
+        }
         if let Some(origin) = origin {
             let context = adx_core::runtime::RuntimeRestore {
                 target: adx_core::runtime::RuntimeIdentity {
@@ -589,6 +938,13 @@ impl Sandboxd {
         request: Request<proto::StartRequest>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<IpAddr> {
+        let expected_memory = request
+            .get_ref()
+            .memory_limit_bytes
+            .map(|max_b| (max_b, request.get_ref().memory_high_bytes.unwrap_or(0)));
+        if expected_memory.is_some() {
+            self.ensure_elastic_memory_supported().await?;
+        }
         let mut state = self.cell(runtime_id).lock_owned().await;
         if let StartState::Started(ip) = *state {
             return Ok(ip);
@@ -602,8 +958,10 @@ impl Sandboxd {
         *state = StartState::Failed;
         let mut client = self.client.clone();
         let backend_ids = self.backend_ids.clone();
+        let memory_leases = self.memory_leases.clone();
         let logical_id = runtime_id.to_string();
         let overlaybd_connector = self.overlaybd_connector.clone();
+        let rpc_timeout = self.config.rpc_timeout;
         // The spawned task starts with an empty task-local context; keep the
         // sandbox.create trace on the identity-mapping log emitted below.
         tokio::spawn(adx_observability::trace::with_current_context(async move {
@@ -678,13 +1036,55 @@ impl Sandboxd {
                 backend_ids
                     .lock()
                     .expect("shared state lock poisoned")
-                    .insert(logical_id, response.id.clone());
+                    .insert(logical_id.clone(), response.id.clone());
             }
             if response.code != 0 {
                 return Err(unavailable(response.message));
             }
             if response.id.is_empty() {
                 return Err(unavailable("Start returned no backend identity"));
+            }
+            if let Some((expected_max, expected_high)) = expected_memory {
+                if response.lease_generation == 0
+                    || response.effective_memory_max_bytes != expected_max
+                    || response.effective_memory_high_bytes != expected_high
+                {
+                    let mut del_req = Request::new(proto::DeleteRequest {
+                        id: response.id.clone(),
+                        timeout: 0,
+                    });
+                    del_req.set_timeout(rpc_timeout);
+                    let _ = client.delete(del_req).await;
+                    backend_ids
+                        .lock()
+                        .expect("shared state lock poisoned")
+                        .remove(&logical_id);
+                    return Err(unavailable(format!(
+                        "sandboxd Start prestart memory readback mismatch \
+                         (lease_gen={}, max={} vs {}, high={} vs {})",
+                        response.lease_generation,
+                        response.effective_memory_max_bytes,
+                        expected_max,
+                        response.effective_memory_high_bytes,
+                        expected_high
+                    )));
+                }
+            }
+            if response.lease_generation > 0 {
+                memory_leases
+                    .lock()
+                    .expect("shared state lock poisoned")
+                    .insert(
+                        logical_id.clone(),
+                        SandboxMemoryLease {
+                            sandbox_id: response.id.clone(),
+                            lease_generation: response.lease_generation,
+                            cgroup_path: response.cgroup_path.clone(),
+                            cgroup_inode: response.cgroup_inode,
+                            effective_memory_max_bytes: response.effective_memory_max_bytes,
+                            effective_memory_high_bytes: response.effective_memory_high_bytes,
+                        },
+                    );
             }
             let ip: IpAddr = response
                 .sandbox_ip
@@ -1012,6 +1412,21 @@ pub(crate) fn build_start_request(
         envs.insert("ADX_RUNTIME_CONTROL_TOKEN".into(), token.to_owned());
     }
     envs.remove("ADX_RESTORE_ORIGIN");
+    envs.remove("ADX_NODE_ID");
+    if let Some(node_id) = config
+        .node_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            config
+                .env
+                .get("ADX_NODE_ID")
+                .map(String::as_str)
+                .filter(|id| !id.trim().is_empty())
+        })
+    {
+        envs.insert("ADX_NODE_ID".into(), node_id.to_owned());
+    }
     envs.insert("ADX_ENVIRONMENT_ID".into(), spec.id.clone());
     envs.insert("ADX_RUNTIME_ID".into(), runtime_id.into());
     envs.insert(
@@ -1142,7 +1557,36 @@ pub(crate) fn build_start_request(
         );
     }
     let cpu_limit = options.limits.cpu_millis.max(spec.resources.cpu_millis);
-    let memory_limit = options.limits.memory_bytes.max(spec.resources.memory_bytes);
+    let (memory_limit, elastic_memory_limit_bytes, elastic_memory_high_bytes) =
+        if spec.is_elastic_memory() {
+            let ceiling = spec.ceiling_memory_bytes();
+            let raw_birth = spec.birth_memory_bytes();
+            let birth = if ceiling >= adx_core::MEMORY_PAGE_SIZE_BYTES {
+                adx_core::align_up_page(raw_birth).min(adx_core::align_down_page(ceiling))
+            } else {
+                raw_birth.min(ceiling)
+            };
+            if birth == 0
+                || (ceiling >= adx_core::MEMORY_PAGE_SIZE_BYTES
+                    && birth % adx_core::MEMORY_PAGE_SIZE_BYTES != 0)
+            {
+                return Err(Error::Invalid(
+                    "elastic birth memory limit must be 4 KiB page-aligned".into(),
+                ));
+            }
+            if options.demand_admission {
+                (ceiling, Some(ceiling), Some(birth))
+            } else {
+                let high = elastic_high_bytes(birth, DEFAULT_ELASTIC_HIGH_PER_MILLE);
+                (birth, Some(birth), Some(high))
+            }
+        } else {
+            (
+                options.limits.memory_bytes.max(spec.resources.memory_bytes),
+                None,
+                None,
+            )
+        };
     let disk_limit = options.limits.disk_bytes.max(spec.resources.disk_bytes);
     let (stdout, stderr) = config
         .runtime_logs
@@ -1227,6 +1671,8 @@ pub(crate) fn build_start_request(
         } else {
             String::new()
         },
+        memory_limit_bytes: elastic_memory_limit_bytes,
+        memory_high_bytes: elastic_memory_high_bytes,
         ..Default::default()
     })
 }
@@ -1955,6 +2401,53 @@ impl RuntimeDriver for Sandboxd {
         result
             .map_err(|error| recovery::restore_error(launch.spec.execution.rootfs.as_ref(), error))
     }
+    async fn restore_from_with_memory(
+        &self,
+        launch: crate::RuntimeLaunch<'_>,
+        runtime_id: &str,
+        generation: u64,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        path: &Path,
+        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        memory: crate::RestoreMemoryEnvelope,
+    ) -> Result<IpAddr> {
+        let request = self
+            .restore_request_with_memory(
+                launch,
+                runtime_id,
+                generation,
+                devices,
+                crate::RestoreSource { path, origin },
+                Some(memory),
+            )
+            .await?;
+        self.execute_start(runtime_id, request, None).await
+    }
+    fn memory_lease(&self, runtime_id: &str) -> Option<SandboxMemoryLease> {
+        Sandboxd::memory_lease(self, runtime_id)
+    }
+    async fn drop_restore_peak_after_shim_ack(
+        &self,
+        runtime_id: &str,
+        writer_epoch: u64,
+        expected_seq: u64,
+        op_id: &str,
+        exec_memory_bytes: u64,
+        shim_ack_generation: u64,
+        target_generation: u64,
+    ) -> Result<proto::UpdateMemoryLimitsResponse> {
+        Sandboxd::drop_restore_peak_after_shim_ack(
+            self,
+            runtime_id,
+            writer_epoch,
+            expected_seq,
+            op_id,
+            exec_memory_bytes,
+            shim_ack_generation,
+            target_generation,
+        )
+        .await
+    }
     async fn restore_from_with_deadline(
         &self,
         launch: crate::RuntimeLaunch<'_>,
@@ -2136,6 +2629,10 @@ impl RuntimeDriver for Sandboxd {
             return Err(unavailable("runtime remains after Delete"));
         }
         self.backend_ids
+            .lock()
+            .expect("shared state lock poisoned")
+            .remove(runtime_id);
+        self.memory_leases
             .lock()
             .expect("shared state lock poisoned")
             .remove(runtime_id);

@@ -3,6 +3,106 @@ use super::create_recovery::ReconciliationEvidence;
 use super::*;
 use crate::storage::ResumeAdmission;
 
+/// Read-only authorization to deliver one sealed reply after a *completed*
+/// shared-storage transfer. It can neither reserve a target nor start it.
+/// The carried pause ID is published only by a source-stopped planned transfer.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletedDelivery {
+    lineage_id: String,
+    tenant_id: String,
+    flight_key: String,
+    turn_id: String,
+    origin_generation: u64,
+    source_generation: u64,
+    source_node: String,
+    target_node: String,
+    target_generation: u64,
+    runtime_id: String,
+}
+
+impl CompletedDelivery {
+    fn matches(&self, env: &crate::storage::StoredEnvironment) -> bool {
+        let (Some(transfer), Some(r)) = (&env.recovery, &env.result) else {
+            return false;
+        };
+        let Some((prefix, nonce)) = self.turn_id.split_once('.') else {
+            return false;
+        };
+        let pause = format!(
+            "pause-llm-{prefix}-{}-{}",
+            self.origin_generation, self.flight_key
+        );
+        !nonce.is_empty()
+            && prefix == env.creation_generation.to_string()
+            && env.creation_generation != 0
+            && self.flight_key.len() == 64
+            && self
+                .flight_key
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            && !self.tenant_id.is_empty()
+            && self.tenant_id == env.spec.tenant_id
+            && env.spec.metered()
+            && !env.invalidated
+            && env.detached_storage.is_none()
+            && env.resume.is_none()
+            && transfer.stopped_source
+            && !transfer.pending
+            && transfer.model_pause_id.as_deref() == Some(&pause)
+            && self.origin_generation != 0
+            && self.source_generation > 0
+            && transfer.source.generation == self.source_generation
+            && transfer.source.environment_id == self.lineage_id
+            && env.spec.id == self.lineage_id
+            && transfer.source.node_id == self.source_node
+            && self.source_node != self.target_node
+            && env.assignment.environment_id == self.lineage_id
+            && env.assignment.node_id == self.target_node
+            && env.assignment.generation == self.target_generation
+            && self.target_generation > self.source_generation
+            && r.assignment == env.assignment
+            && !self.runtime_id.is_empty()
+            && r.runtime.id == self.runtime_id
+            && r.state == EnvironmentState::Running
+            && r.resources_held
+            && !r.restart_pending
+            && r.last_operation.as_ref().is_some_and(|op| {
+                op.kind == adx_core::LifecycleKind::Resume && op.id == format!("wake-{pause}")
+            })
+    }
+}
+
+impl CoordinatorRpc {
+    pub(crate) async fn completed_model_delivery(
+        &self,
+        body: &[u8],
+    ) -> std::result::Result<String, Status> {
+        let request: CompletedDelivery = serde_json::from_slice(body)
+            .map_err(|_| Status::invalid_argument("invalid delivery claim"))?;
+        let state = self.0.state.lock().await;
+        state.healthy().map_err(status)?;
+        let deny = || Status::failed_precondition("delivery owner not confirmed");
+        let env = state
+            .lifecycle
+            .environments
+            .get(&request.lineage_id)
+            .ok_or_else(deny)?;
+        if !request.matches(&env) {
+            return Err(deny());
+        }
+        let session = state
+            .nodes
+            .get(&request.target_node)
+            .and_then(|node| node.session.as_ref())
+            .ok_or_else(deny)?;
+        state
+            .live_claimant(&request.target_node, &session.id, self.0.heartbeat_timeout)
+            .map_err(status)?;
+        Ok(session.id.clone())
+    }
+}
+
 #[derive(Debug)]
 enum ResumeDrive {
     Running(Box<pb::GetEnvironmentResponse>),
@@ -12,6 +112,10 @@ enum ResumeDrive {
 // Own the complete publication interval independently of the caller's timeout.
 // A cancelled caller must not leave an acknowledged resume CAS unsynchronized.
 enum ResumeMutation {
+    ModelWake {
+        pause_id: String,
+        lifetime: u64,
+    },
     Admit {
         expected_runtime_id: String,
         run_timeout_seconds: Option<u64>,
@@ -40,7 +144,259 @@ fn recovery_blocked_status(record: &EnvironmentRecord) -> Status {
     }
 }
 
+#[derive(Clone, serde::Deserialize)]
+struct Waiting {
+    lineage_id: String,
+    creation_generation: u64,
+    generation: u64,
+    runtime_id: String,
+    flight_key: String,
+    remaining_ms: u64,
+    state: String,
+}
+
+impl Waiting {
+    fn same_flight(&self, next: &Self) -> bool {
+        self.lineage_id == next.lineage_id
+            && self.creation_generation == next.creation_generation
+            && self.generation == next.generation
+            && self.runtime_id == next.runtime_id
+            && self.flight_key == next.flight_key
+    }
+}
+
+/// Short-lived evidence for one live node session. No payload, credentials
+/// or restore intent. Missing evidence delays a park until another sample.
+#[derive(Default)]
+pub(super) struct PressureSample {
+    session: String,
+    stamp: u64,
+    last_activity: u64,
+    last_sweep: u64,
+    offered: bool,
+    waiters: BTreeMap<String, (u64, Waiting)>,
+    selected: Option<(u64, Waiting)>,
+    candidates: BTreeMap<String, u64>,
+    saving: Option<(String, u64, u64)>,
+}
+
+impl PressureSample {
+    // The gateway polls every 100 ms. The deadline is an upper bound on the
+    // lifetime of this signal, never an estimate of time to first token.
+    const FRESH_MS: u64 = 300;
+
+    fn bind(&mut self, session: &str, now: u64) {
+        if self.session != session {
+            *self = Self {
+                session: session.to_owned(),
+                ..Default::default()
+            };
+        }
+        self.last_activity = now;
+        // Keep the registry bounded even during a telemetry outage.
+        if now.saturating_sub(self.last_sweep) >= Self::FRESH_MS {
+            self.waiters.retain(|_, (until, _)| now < *until);
+            self.last_sweep = now;
+        }
+    }
+
+    fn update(
+        &mut self,
+        session: &str,
+        stamp: u64,
+        offered: bool,
+        observed: &[(String, u64, u64)],
+        now: u64,
+    ) {
+        self.bind(session, now);
+        if stamp < self.stamp {
+            return;
+        }
+        if stamp > self.stamp {
+            self.stamp = stamp;
+            self.candidates.clear();
+            self.offered = offered;
+            self.selected = None;
+        }
+        if !offered {
+            self.offered = false;
+            self.selected = None;
+        }
+        if !self.offered {
+            return;
+        }
+        // Rank previously reported waits, not the first poll after pressure.
+        // The node reports current usage, not guaranteed reclaimable bytes.
+        // A retransmission cannot reopen a consumed sample.
+        for (id, generation, bytes) in observed {
+            let Some((until, waiter)) = self.waiters.get(id) else {
+                continue;
+            };
+            if *until <= now || *bytes == 0 || waiter.generation != *generation {
+                continue;
+            }
+            self.candidates.insert(id.clone(), *bytes);
+            if self
+                .selected
+                .as_ref()
+                .is_none_or(|(size, best)| bytes > size || (bytes == size && id < &best.lineage_id))
+            {
+                self.selected = Some((*bytes, waiter.clone()));
+            }
+        }
+    }
+
+    fn poll(&mut self, session: &str, now: u64, w: Waiting) -> bool {
+        self.bind(session, now);
+        let grant = self.offered
+            && now.abs_diff(self.stamp) <= 500
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|(_, selected)| selected.same_flight(&w))
+            && self
+                .waiters
+                .get(&w.lineage_id)
+                .is_some_and(|(until, old)| now < *until && old.same_flight(&w));
+        // A stale winner cannot refresh its old permission on the next poll.
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|(_, best)| best.lineage_id == w.lineage_id)
+        {
+            self.offered = false;
+            self.selected = None;
+        }
+        if grant {
+            self.waiters.remove(&w.lineage_id);
+        } else {
+            let until = now.saturating_add(Self::FRESH_MS.min(w.remaining_ms));
+            self.waiters.insert(w.lineage_id.clone(), (until, w));
+        }
+        grant
+    }
+}
+
 impl CoordinatorRpc {
+    pub(super) fn record_model_pressure(
+        &self,
+        node: &str,
+        session: &str,
+        stamp: u64,
+        offered: bool,
+        observed: &[(String, u64, u64)],
+        now: u64,
+    ) {
+        let mut map = self
+            .0
+            .model_pressure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !offered && !map.contains_key(node) {
+            return;
+        }
+        map.retain(|_, v| now.saturating_sub(v.last_activity) < 2000);
+        if offered || map.contains_key(node) {
+            map.entry(node.into())
+                .or_default()
+                .update(session, stamp, offered, observed, now);
+        }
+    }
+
+    /// The trusted gateway asks while a call is uncommitted. Never dispatch a
+    /// lifecycle mutation from a heartbeat. Harbor must still seal the flight,
+    /// prove quiescence and use the authenticated public Pause API.
+    pub(crate) async fn model_waiting(&self, body: &[u8]) -> std::result::Result<bool, Status> {
+        let w: Waiting = serde_json::from_slice(body)
+            .map_err(|_| Status::invalid_argument("invalid waiting flight"))?;
+        if w.flight_key.len() != 64
+            || !w
+                .flight_key
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || w.runtime_id.is_empty()
+            || w.lineage_id.is_empty()
+            || w.creation_generation == 0
+        {
+            return Err(Status::invalid_argument("invalid waiting flight"));
+        }
+        if w.state != "WAITING_MODEL" || w.remaining_ms == 0 {
+            return Ok(false);
+        }
+        let state = self.0.state.lock().await;
+        state.healthy().map_err(status)?;
+        let env = state
+            .lifecycle
+            .environments
+            .get(&w.lineage_id)
+            .ok_or_else(|| Status::not_found("unknown execution"))?;
+        if env.creation_generation != w.creation_generation
+            || env.assignment.generation != w.generation
+            || env.invalidated
+            || !env.spec.metered()
+            || env.resume.is_some()
+            || env.result.as_ref().is_none_or(|r| {
+                r.state != EnvironmentState::Running
+                    || !r.resources_held
+                    || r.runtime.id != w.runtime_id
+                    || r.restart_pending
+            })
+        {
+            return Err(Status::failed_precondition("stale waiting execution"));
+        }
+        let node = &env.assignment.node_id;
+        let Some(session) = state
+            .nodes
+            .get(node)
+            .filter(|n| !n.scheduling_paused && n.process_maintenance.is_none())
+            .and_then(|n| n.session.as_ref())
+            .filter(|s| s.routable)
+        else {
+            return Ok(false);
+        };
+        if state
+            .live_claimant(node, &session.id, self.0.heartbeat_timeout)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let now = crate::rpc::elasticity::now_unix_millis().map_err(status)?;
+        let mut map = self
+            .0
+            .model_pressure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pressure = map.entry(node.clone()).or_default();
+        // A repeated pressure sample while a save is in flight must not
+        // evict a second sandbox before the first one has released memory.
+        pressure.bind(&session.id, now);
+        if let Some((id, generation, until)) = &pressure.saving {
+            if now < *until
+                && state.lifecycle.environments.get(id).is_some_and(|old| {
+                    old.assignment.generation == *generation
+                        && old.assignment.node_id == *node
+                        && old.resources_held()
+                })
+            {
+                pressure.offered = false;
+                pressure.selected = None;
+            } else {
+                pressure.saving = None;
+            }
+        }
+        let size = pressure.selected.as_ref().map(|(size, _)| *size);
+        let granted = pressure.poll(&session.id, now, w);
+        if granted {
+            pressure.saving = Some((
+                env.spec.id.clone(),
+                env.assignment.generation,
+                now.saturating_add(30_000),
+            ));
+            adx_observability::info!(node = %node, environment_id = %env.spec.id, candidates = ?pressure.candidates, waiters = pressure.candidates.len(), selected_bytes = size.unwrap_or_default(), "model pressure grant");
+        }
+        Ok(granted)
+    }
+
     async fn resume_publication(
         &self,
         id: &str,
@@ -167,6 +523,11 @@ impl CoordinatorRpc {
                 .is_some_and(|intent| intent.local_rejected);
             let now = recovery::now().map_err(status)?;
             let result = match mutation {
+                ResumeMutation::ModelWake { pause_id, lifetime } => {
+                    session
+                        .admit_model_wake(&id, now, &pause_id, lifetime)
+                        .await
+                }
                 ResumeMutation::Admit {
                     only_pending: true, ..
                 } if before.resume.is_none() => Ok(ResumeAdmission::Demanded(before)),
@@ -312,6 +673,11 @@ impl CoordinatorRpc {
         let candidates = self
             .maintenance_candidates(maintenance::Cursor::Dormant, epoch, generation, |stored| {
                 Session::retirable(stored)
+                    && stored.resume.is_none()
+                    && !stored
+                        .detached_storage
+                        .as_ref()
+                        .is_some_and(|detached| detached.active_obligation)
                     && stored
                         .result
                         .as_ref()
@@ -340,6 +706,86 @@ impl CoordinatorRpc {
             return Err(error);
         }
         Ok(completed)
+    }
+
+    /// Wake the existing bounded resume driver, retaining its periodic crash
+    /// recovery scan. A burst coalesces into one notification.
+    pub async fn model_ready(&self) {
+        self.0.model_ready.notified().await;
+    }
+
+    /// P0 wake webhook. The gateway retains WakeIntent in its WAL until
+    /// a matching pause is committed AND Redis has accepted this exact wake.
+    /// A reply racing checkpoint save gets a retryable non-2xx response.
+    pub(crate) async fn accept_model_wake(&self, body: &[u8]) -> std::result::Result<(), Status> {
+        #[derive(serde::Deserialize)]
+        struct Event {
+            lineage_id: String,
+            flight_key: String,
+            intent_id: String,
+            response_sha256: String,
+            origin_generation: u64,
+            turn_id: String,
+            state: String,
+        }
+        let event: Event = serde_json::from_slice(body)
+            .map_err(|_| Status::invalid_argument("invalid flight event"))?;
+        let valid_hash = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        let lifetime = event
+            .turn_id
+            .split_once('.')
+            .and_then(|(t, nonce)| (!nonce.is_empty()).then_some(t))
+            .and_then(|t| t.parse::<u64>().ok())
+            .filter(|t| *t > 0)
+            .ok_or_else(|| Status::invalid_argument("turn missing creation generation"))?;
+        if !valid_hash(&event.flight_key)
+            || !valid_hash(&event.intent_id)
+            || !valid_hash(&event.response_sha256)
+            || event.origin_generation == 0
+            || event.lineage_id.is_empty()
+            || event.lineage_id.len() > 256
+            || event.state != "READY"
+        {
+            return Err(Status::failed_precondition(
+                "flight not ready for automatic delivery",
+            ));
+        }
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(format!(
+            "wake-intent\n{}\n{}\n{}",
+            event.lineage_id, event.flight_key, event.response_sha256
+        ));
+        if format!("{digest:x}") != event.intent_id {
+            return Err(Status::invalid_argument("inconsistent wake intent"));
+        }
+        let id = event.lineage_id;
+        let pause_id = format!(
+            "pause-llm-{lifetime}-{}-{}",
+            event.origin_generation, event.flight_key
+        );
+        Box::pin(self.place_model_wake(&id, lifetime, &pause_id))
+            .await
+            .map_err(status)?;
+        let (admission, _) = self
+            .resume_mutation(
+                &id,
+                ResumeMutation::ModelWake { pause_id, lifetime },
+                true,
+                None,
+            )
+            .await?;
+        match admission {
+            ResumeAdmission::Demanded(_) => {
+                self.0.model_ready.notify_one();
+                Ok(())
+            }
+            ResumeAdmission::Running(_) => Ok(()),
+            _ => Err(Status::unavailable("wake not durably accepted")),
+        }
     }
 
     pub(super) async fn ensure_running(
@@ -506,6 +952,27 @@ impl CoordinatorRpc {
                     continue;
                 }
                 let coordinator_epoch = state.session.epoch();
+                // Orchestrator takeover protection: when a paused environment is unbound
+                // with `active_obligation = true`, do NOT let `drive_resume` bypass
+                // `MigrationGrantV2` / `adx-response-proxy` by issuing raw `recover_environment`.
+                if stored
+                    .detached_storage
+                    .as_ref()
+                    .is_some_and(|d| d.active_obligation)
+                {
+                    if !wait_for_ready {
+                        return Err(Status::unavailable(
+                            "detached active_obligation resume awaits elasticity orchestrator MigrationGrantV2",
+                        ));
+                    }
+                    let changed = self.0.changed.notified();
+                    drop(state);
+                    tokio::select! {
+                        _ = changed => {}
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    continue;
+                }
                 if stored.resume.is_some()
                     && stored
                         .resume_point(recovery::now().map_err(status)?)
@@ -557,7 +1024,8 @@ impl CoordinatorRpc {
                         .map(|intent| intent.rejected_nodes.clone())
                         .unwrap_or_default();
                     let source_id = &stored.assignment.node_id;
-                    let source_available = stored.invalidated
+                    let source_available = stored.detached_storage.is_none()
+                        && stored.invalidated
                         && state.nodes.get(source_id).is_some_and(|node| {
                             node.node.available
                                 && !node.scheduling_paused
@@ -680,11 +1148,20 @@ impl CoordinatorRpc {
                 ) {
                     return Err(Status::failed_precondition("execution is not resumable"));
                 }
-                let node = state
-                    .nodes
-                    .get(&stored.assignment.node_id)
-                    .cloned()
-                    .ok_or_else(|| Status::unavailable("owner node missing"))?;
+                // DetachedStorage environments have no physical owner node until cross-node
+                // scheduling places them on a compatible healthy worker; skip the stale
+                // historical node_id lookup instead of failing with "owner node missing".
+                let Some(node) = state.nodes.get(&stored.assignment.node_id).cloned() else {
+                    if stored.detached_storage.is_some() {
+                        drop(state);
+                        if !wait_for_ready {
+                            return Err(Status::unavailable("resume remains pending"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    return Err(Status::unavailable("owner node missing"));
+                };
                 if record.state == EnvironmentState::Running
                     && stored.resume.is_none()
                     && !stored.invalidated
@@ -737,7 +1214,17 @@ impl CoordinatorRpc {
                     && !stored.resume.as_ref().is_some_and(|r| r.local_rejected)
                     && !waiting_for_volume
                 {
-                    Some((stored, node, record, coordinator_epoch))
+                    if stored.spec.metered()
+                        && !stored.resources_held()
+                        && !state
+                            .scheduler
+                            .start_local_resume(&stored.spec, &node.node.id)
+                            .map_err(status)?
+                    {
+                        None
+                    } else {
+                        Some((stored, node, record, coordinator_epoch))
+                    }
                 } else {
                     None
                 }
@@ -786,6 +1273,8 @@ impl CoordinatorRpc {
                         record: Some(record.try_into().map_err(status)?),
                         node_session_id: session.clone(),
                         coordinator_epoch,
+                        booked_memory_bytes: Some(stored.booked_resources().memory_bytes),
+                        restore_peak_bytes: None,
                     })
                     .await
             } else {
@@ -892,9 +1381,14 @@ impl CoordinatorRpc {
         let now = recovery::now()?;
         let pending = self
             .maintenance_candidates(maintenance::Cursor::Resume, epoch, generation, |record| {
-                record.resume.as_ref().is_some_and(|intent| {
-                    intent.retry_after_unix_seconds == 0 || now >= intent.retry_after_unix_seconds
-                })
+                !record
+                    .detached_storage
+                    .as_ref()
+                    .is_some_and(|d| d.active_obligation)
+                    && record.resume.as_ref().is_some_and(|intent| {
+                        intent.retry_after_unix_seconds == 0
+                            || now >= intent.retry_after_unix_seconds
+                    })
             })
             .await?;
         let selected = pending.len();
@@ -936,13 +1430,29 @@ mod tests {
         Session,
         CoordinatorRpc,
     ) {
+        fixture_with_park(None).await
+    }
+
+    async fn fixture_with_park(
+        park: Option<&str>,
+    ) -> (
+        crate::rpc::cancellation_test_redis::Redis,
+        Session,
+        CoordinatorRpc,
+    ) {
         let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
-        let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+        let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
             "id":"resume", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
             "priority":0, "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
         }))
         .unwrap();
+        if park.is_some() {
+            spec.resources.memory_bytes = 1 << 30;
+            spec.execution.demand_admission = true;
+            spec.execution.limits.cpu_millis = spec.resources.cpu_millis;
+            spec.execution.limits.memory_bytes = spec.resources.memory_bytes;
+        }
         session
             .register_session(
                 Node {
@@ -979,6 +1489,14 @@ mod tests {
         let mut record = stored.effective_record();
         record.state = EnvironmentState::Paused;
         record.revision = 1;
+        if let Some(op) = park {
+            record.revision = 2;
+            record.last_operation = Some(adx_core::CompletedOperation {
+                id: op.into(),
+                kind: adx_core::LifecycleKind::Pause,
+                expected_revision: 1,
+            });
+        }
         record.resources_held = false;
         record.checkpoint = Some(adx_core::RestorePoint {
             id: "point".into(),
@@ -1004,6 +1522,208 @@ mod tests {
         .await
         .unwrap();
         (redis, session, rpc)
+    }
+
+    fn waiting(id: &str, key: char) -> Waiting {
+        Waiting {
+            lineage_id: id.into(),
+            creation_generation: 1,
+            generation: 1,
+            runtime_id: format!("runtime-{id}"),
+            flight_key: key.to_string().repeat(64),
+            remaining_ms: 60000,
+            state: "WAITING_MODEL".into(),
+        }
+    }
+
+    #[test]
+    fn pressure_prefers_larger_live_waiter_regardless_of_poll_order() {
+        for small_first in [true, false] {
+            let mut sample = PressureSample::default();
+            let rows = [
+                ("small".to_string(), 1, 32),
+                ("large".to_string(), 1, 512),
+                ("busy".to_string(), 1, 2048),
+            ];
+            assert!(!sample.poll("s", 50, waiting("large", 'b')));
+            assert!(!sample.poll("s", 60, waiting("small", 'a')));
+            sample.update("s", 100, true, &rows, 100);
+            if small_first {
+                assert!(!sample.poll("s", 110, waiting("small", 'a')));
+            }
+            assert!(sample.poll("s", 120, waiting("large", 'b')));
+            sample.update("s", 100, true, &rows, 130);
+            assert!(!sample.poll("s", 140, waiting("small", 'a')));
+            assert!(!sample.poll("s", 150, waiting("large", 'b')));
+        }
+    }
+
+    #[test]
+    fn pressure_denies_stale_observations_and_replaced_flights() {
+        let rows = [("one".to_string(), 1, 100)];
+        for change in 0..6 {
+            let mut sample = PressureSample::default();
+            assert!(!sample.poll("s", 50, waiting("one", 'b')));
+            sample.update("s", 100, true, &rows, 100);
+            let mut next = waiting("one", 'b');
+            match change {
+                0 => next.creation_generation += 1,
+                1 => next.generation += 1,
+                2 => next.runtime_id.push('x'),
+                3 => next.flight_key = "c".repeat(64),
+                4 => sample.update("new", 110, true, &rows, 110),
+                _ => sample.update("s", 110, false, &rows, 110),
+            }
+            assert!(!sample.poll(if change == 4 { "new" } else { "s" }, 120, next));
+        }
+        let mut sample = PressureSample::default();
+        assert!(!sample.poll("s", 50, waiting("one", 'a')));
+        sample.update("s", 900, true, &rows, 900);
+        assert!(!sample.poll("s", 920, waiting("one", 'a')));
+        sample.update("s", 950, true, &rows, 950);
+        assert!(!sample.poll("s", 1600, waiting("one", 'a')));
+    }
+
+    #[test]
+    fn pressure_expired_winner_cannot_reactivate_old_offer() {
+        let rows = [("one".to_string(), 1, 100)];
+        let mut sample = PressureSample::default();
+        let mut short = waiting("one", 'b');
+        short.remaining_ms = 75;
+        assert!(!sample.poll("s", 50, short));
+        sample.update("s", 100, true, &rows, 100);
+        assert!(!sample.poll("s", 130, waiting("one", 'b')));
+        sample.update("s", 100, true, &rows, 150);
+        assert!(!sample.poll("s", 160, waiting("one", 'b')));
+    }
+
+    #[test]
+    fn pressure_requires_prior_wait_and_breaks_ties_by_id() {
+        let mut sample = PressureSample::default();
+        let rows = [("z".to_string(), 1, 128), ("a".to_string(), 1, 128)];
+        sample.update("s", 100, true, &rows, 100);
+        assert!(!sample.poll("s", 110, waiting("z", 'b')));
+        assert!(!sample.poll("s", 110, waiting("a", 'a')));
+        sample.update("s", 180, true, &rows[..1], 180);
+        sample.update("s", 180, true, &rows[1..], 180);
+        sample.update("s", 120, false, &rows, 185);
+        assert!(!sample.poll("s", 190, waiting("z", 'b')));
+        assert!(sample.poll("s", 191, waiting("a", 'a')));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn model_wake_matches_durable_pause_and_deduplicates() {
+        let key = "a".repeat(64);
+        let operation = format!("pause-llm-1-3-{key}");
+        let (_redis, session, rpc) = fixture_with_park(Some(&operation)).await;
+        use sha2::{Digest, Sha256};
+        let response = "b".repeat(64);
+        let intent = format!(
+            "{:x}",
+            Sha256::digest(format!("wake-intent\nresume\n{key}\n{response}"))
+        );
+        let event = |turn: &str, gen: u64, state: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "lineage_id":"resume","flight_key":key,"turn_id":turn,
+                "origin_generation":gen, "intent_id":intent, "response_sha256":response, "state":state
+            }))
+            .unwrap()
+        };
+        for invalid in [
+            event("2.other", 3, "READY"),
+            event("1.turn", 2, "READY"),
+            event("1.turn", 3, "UNKNOWN"),
+            event("1.turn", 3, "ERROR"),
+        ] {
+            assert!(rpc.accept_model_wake(&invalid).await.is_err());
+            assert!(session.get("resume").await.unwrap().resume.is_none());
+        }
+        let ready = event("1.turn", 3, "READY");
+        let mut corrupted: serde_json::Value = serde_json::from_slice(&ready).unwrap();
+        corrupted["response_sha256"] = "c".repeat(64).into();
+        assert!(rpc
+            .accept_model_wake(&serde_json::to_vec(&corrupted).unwrap())
+            .await
+            .is_err());
+        let (a, b) = tokio::join!(rpc.accept_model_wake(&ready), rpc.accept_model_wake(&ready));
+        tokio::time::timeout(Duration::from_millis(100), rpc.model_ready())
+            .await
+            .unwrap();
+        a.unwrap();
+        b.unwrap();
+        let stored = session.get("resume").await.unwrap();
+        assert_eq!(
+            stored.resume.as_ref().unwrap().operation_id,
+            format!("wake-{operation}")
+        );
+        assert_eq!(stored.booked_resources().cpu_millis, 0);
+        assert_eq!(stored.booked_resources().memory_bytes, 0);
+        let mut target = stored.clone();
+        target.resume = None;
+        target.recovery = Some(crate::storage::Recovery {
+            source: stored.assignment.clone(),
+            pending: false,
+            stopped_source: true,
+            model_pause_id: Some(operation.clone()),
+        });
+        target.assignment.generation += 1;
+        target.assignment.node_id = "different".into();
+        let r = target.result.as_mut().unwrap();
+        r.assignment = target.assignment.clone();
+        r.last_operation = None;
+        r.revision = 1;
+        assert!(target.model_pause_id().is_none());
+        let cp = target.result.as_mut().unwrap().checkpoint.as_mut().unwrap();
+        cp.artifact.storage = "shared".into();
+        cp.artifact.scope = "qualified".into();
+        assert_eq!(target.model_pause_id(), Some(operation.as_str()));
+        target.result.as_mut().unwrap().revision = 2;
+        assert!(target.model_pause_id().is_none());
+        let rec = target.result.as_mut().unwrap();
+        rec.state = EnvironmentState::Running;
+        rec.resources_held = true;
+        rec.runtime.id = "restored".into();
+        rec.last_operation = Some(adx_core::CompletedOperation {
+            id: format!("wake-{operation}"),
+            kind: adx_core::LifecycleKind::Resume,
+            expected_revision: 1,
+        });
+        // This fixture's delivery epoch is three.
+        target.assignment.generation = 4;
+        rec.assignment = target.assignment.clone();
+        let mut claim = CompletedDelivery {
+            lineage_id: target.spec.id.clone(),
+            tenant_id: target.spec.tenant_id.clone(),
+            flight_key: operation.rsplit('-').next().unwrap().into(),
+            turn_id: "1.turn".into(),
+            origin_generation: 3,
+            source_generation: stored.assignment.generation,
+            source_node: stored.assignment.node_id.clone(),
+            target_node: target.assignment.node_id.clone(),
+            target_generation: 4,
+            runtime_id: "restored".into(),
+        };
+        let transfer = target.recovery.as_mut().unwrap();
+        transfer.finish(rec);
+        transfer.finish(rec);
+        assert!(claim.matches(&target));
+        let restored = serde_json::to_vec(&target).unwrap();
+        assert!(claim.matches(&serde_json::from_slice(&restored).unwrap()));
+        claim.target_generation = 3;
+        assert!(!claim.matches(&target));
+        claim.target_generation = 4;
+        target.recovery.as_mut().unwrap().stopped_source = false;
+        assert!(!claim.matches(&target));
+        target.recovery.as_mut().unwrap().stopped_source = true;
+        target.result.as_mut().unwrap().last_operation = None;
+        target
+            .recovery
+            .as_mut()
+            .unwrap()
+            .finish(target.result.as_ref().unwrap());
+        assert!(target.recovery.as_ref().unwrap().model_pause_id.is_none());
+        assert!(!claim.matches(&target));
     }
 
     #[tokio::test]

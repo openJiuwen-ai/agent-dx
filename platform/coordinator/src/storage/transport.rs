@@ -267,7 +267,14 @@ impl RedisStore {
                 }
                 // Command rejection is a completed response, not transport loss.
                 // Mutations are never replayed here, even after a timeout.
-                return result.map_err(|_| unavailable());
+                return result.map_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("LEDGER_UNDERFLOW") {
+                        Error::Unavailable(format!("LEDGER_UNDERFLOW: {msg}"))
+                    } else {
+                        unavailable()
+                    }
+                });
             }
         };
         timeout(self.connection.timeout, operation)

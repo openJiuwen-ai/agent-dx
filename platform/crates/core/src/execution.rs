@@ -542,6 +542,15 @@ pub struct ExecutionOptions {
     pub inherit_entrypoint: bool,
     #[serde(default)]
     pub limits: ResourceLimits,
+    /// Per-instance, immutable choice of ledger semantics. Never inferred from a live max.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub demand_admission: bool,
+    /// Optional elastic memory birth quota (defaults to ceiling `spec.resources.memory_bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birth_memory_bytes: Option<u64>,
+    /// Optional elastic memory shrink floor (defaults to birth quota).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_memory_bytes: Option<u64>,
     #[serde(default)]
     pub extra_config: String,
 }
@@ -759,6 +768,22 @@ impl ExecutionOptions {
             return Err(Error::Invalid(
                 "execution limits cannot be lower than resource requests".into(),
             ));
+        }
+        let ceiling = requests.memory_bytes;
+        if let Some(birth) = self.birth_memory_bytes {
+            if birth == 0 || birth > ceiling {
+                return Err(Error::Invalid(
+                    "birth_memory_bytes must be positive and not exceed memory ceiling".into(),
+                ));
+            }
+        }
+        let birth = self.birth_memory_bytes.unwrap_or(ceiling);
+        if let Some(floor) = self.floor_memory_bytes {
+            if floor == 0 || floor > birth {
+                return Err(Error::Invalid(
+                    "floor_memory_bytes must be positive and not exceed birth_memory_bytes".into(),
+                ));
+            }
         }
         if self.inherit_entrypoint
             && !matches!(

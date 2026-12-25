@@ -70,6 +70,7 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
         revision: 1,
         nodes: BTreeMap::new(),
         environments: BTreeMap::new(),
+        tombstones: Default::default(),
     };
     let plain = request(None);
     let occupied = gpu.then(|| request(Some(0)));
@@ -94,6 +95,8 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
                 retirement: None,
                 last_incident_id: None,
                 upgrade_pause: None,
+                emergency_headroom_bps: None,
+                memory_pressure_blocked: false,
                 process_maintenance: None,
             },
         );
@@ -117,6 +120,8 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
                     failed_since_unix_seconds: None,
                     recovery: None,
                     invalidated: false,
+                    detached_storage: None,
+                    memory: None,
                 },
             );
         }

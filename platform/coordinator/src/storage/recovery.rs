@@ -198,6 +198,9 @@ impl StoredEnvironment {
         if record.state != EnvironmentState::Paused
             || record.resources_held
             || self.resume.is_none()
+            // A generic recovery cannot publish a completed delivery proof.
+            // Retry locally rather than silently losing the sealed lineage.
+            || self.resume.as_ref()?.operation_id.starts_with("wake-pause-llm-")
             || (!self.invalidated && !self.resume.as_ref()?.local_rejected)
         {
             return None;
@@ -280,7 +283,7 @@ impl Session {
         replacement: Assignment,
         now: u64,
     ) -> Result<StoredEnvironment> {
-        Box::pin(self.transfer_checkpoint(previous, replacement, now, None, None)).await
+        Box::pin(self.transfer_checkpoint(previous, replacement, now, None, None, None)).await
     }
 
     /// Planned transfer requires a published, stopped source; it never simulates node failure.
@@ -299,6 +302,29 @@ impl Session {
             now,
             Some(resume),
             Some((expected_source_session, expected_target_session)),
+            None,
+        ))
+        .await
+    }
+
+    /// Transfer exactly one stopped model wait. The caller has verified the
+    /// source runtime inventory and both node sessions. Revalidate its entire
+    /// observed record, both sessions and upgrade fences in the ownership CAS.
+    pub(crate) async fn reserve_model_handoff(
+        &self,
+        source: &StoredEnvironment,
+        replacement: Assignment,
+        now: u64,
+        source_session: &str,
+        target_session: &str,
+    ) -> Result<StoredEnvironment> {
+        Box::pin(self.transfer_checkpoint(
+            &source.assignment,
+            replacement,
+            now,
+            Some(false),
+            Some((source_session, target_session)),
+            Some(source),
         ))
         .await
     }
@@ -310,6 +336,7 @@ impl Session {
         now: u64,
         planned_resume: Option<bool>,
         expected_sessions: Option<(&str, &str)>,
+        model_source: Option<&StoredEnvironment>,
     ) -> Result<StoredEnvironment> {
         let (planned, resume) = (planned_resume.is_some(), planned_resume.unwrap_or(true));
         if previous.environment_id != replacement.environment_id
@@ -342,7 +369,26 @@ impl Session {
             let mut stored_environment: StoredEnvironment =
                 decode(environment_value.as_deref().ok_or(Error::NotFound)?)?;
             stored_environment.validate()?;
-            let stopped_revision = if planned {
+            let stopped_revision = if let Some(expected) = model_source {
+                if planned_resume != Some(false)
+                    || expected_sessions.is_none()
+                    || expected != &stored_environment
+                    || expected.resume.is_some()
+                    || expected.model_pause_id().is_none()
+                    || upgrade.as_ref().is_some_and(|u| u.active())
+                {
+                    return Err(Error::Conflict);
+                }
+                let record = expected.result.as_ref().ok_or(Error::Conflict)?;
+                if record.last_operation.is_none()
+                    || record.restart_pending
+                    || record.checkpoint.as_ref().map(|cp| cp.id.as_str())
+                        != expected.model_pause_id()
+                {
+                    return Err(Error::Conflict);
+                }
+                Some(record.revision)
+            } else if planned {
                 let task = upgrade.as_ref().ok_or(Error::Conflict)?;
                 task.require_protocol()?;
                 let operation = task
@@ -380,6 +426,17 @@ impl Session {
                 let source: StoredNode =
                     decode(source_node_value.as_deref().ok_or(Error::NotFound)?)?;
                 let target: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
+                if model_source.is_some()
+                    && [&source, &target].iter().any(|n| {
+                        n.scheduling_paused
+                            || n.retirement.is_some()
+                            || n.process_maintenance.is_some()
+                            || !n.node.available
+                            || n.session.as_ref().is_none_or(|s| !s.routable)
+                    })
+                {
+                    return Err(Error::Conflict);
+                }
                 if source_session.is_empty()
                     || target_session.is_empty()
                     || source
@@ -404,6 +461,11 @@ impl Session {
             }
             if &stored_environment.assignment != previous {
                 return Err(Error::Conflict);
+            }
+            if let Some(detached) = &stored_environment.detached_storage {
+                if replacement.generation <= detached.generation_floor {
+                    return Err(Error::Conflict);
+                }
             }
             if previous.node_id == replacement.node_id
                 && (!stored_environment.invalidated
@@ -492,6 +554,23 @@ impl Session {
                 .as_ref()
                 .ok_or(Error::Conflict)?
                 .clone();
+            // Bind proof to a paused-to-paused, source-stopped transfer only.
+            // Do not carry it across a running migration or a recovery retry.
+            let model_pause_id = if planned_resume == Some(false) && stopped_revision.is_some() {
+                stored_environment.model_pause_id().map(str::to_owned)
+            } else {
+                None
+            };
+            if model_source.is_some() {
+                let pause = model_pause_id.as_deref().ok_or(Error::Conflict)?;
+                stored_environment.resume = Some(ResumeIntent {
+                    operation_id: format!("wake-{pause}"),
+                    local_rejected: false,
+                    rejected_nodes: Default::default(),
+                    run_timeout_seconds: None,
+                    retry_after_unix_seconds: 0,
+                });
+            }
             let (checkpoint, snapshot_source) = if source.checkpoint.is_some() {
                 (Some(checkpoint), source.snapshot_source)
             } else {
@@ -518,6 +597,7 @@ impl Session {
                 restart_pending: false,
             });
             stored_environment.assignment = replacement.clone();
+            stored_environment.detached_storage = None;
             stored_environment.volume_execution = None;
             stored_environment.invalidated = false;
             if let Some(intent) = &mut stored_environment.resume {
@@ -528,6 +608,7 @@ impl Session {
                 source: previous.clone(),
                 pending: resume,
                 stopped_source: stopped_revision.is_some(),
+                model_pause_id,
             });
             if let Some(last) = stored_environment
                 .last_interruption
@@ -550,20 +631,28 @@ impl Session {
                 None
             };
 
+            let mut fences = vec![
+                (UPGRADE.into(), upgrade_value.clone()),
+                (
+                    format!("node:{}", previous.node_id),
+                    source_node_value.clone(),
+                ),
+                (format!("node:{}", replacement.node_id), node_value.clone()),
+            ];
+            if model_source.is_some() {
+                let key = membership::env_active_mig_field(&previous.environment_id);
+                if self.store.fields([key.clone()]).await?[0].is_some() {
+                    return Err(Error::Conflict);
+                }
+                fences.push((key, None));
+            }
             if Box::pin(self.assignment_cas_checked(
                 &header,
                 environment_value.as_deref(),
                 &stored_environment,
                 catalog.as_ref(),
                 None,
-                &[
-                    (UPGRADE.into(), upgrade_value.clone()),
-                    (
-                        format!("node:{}", previous.node_id),
-                        source_node_value.clone(),
-                    ),
-                    (format!("node:{}", replacement.node_id), node_value.clone()),
-                ],
+                &fences,
             ))
             .await?
             {

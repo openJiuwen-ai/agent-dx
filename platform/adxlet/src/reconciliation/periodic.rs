@@ -327,6 +327,17 @@ impl Adxlet {
             .fetch_add(work.len() as u64, Ordering::Relaxed);
         for (id, (assignment, handle)) in work {
             let record = catalog.records.get(&id).cloned();
+            // Protect freshly restored sandboxes during the brief handoff window between
+            // `elasticity_restore` and Coordinator committing `RunningBound`.
+            if record.is_none()
+                && self.is_recent_elastic_restore(
+                    &id,
+                    &assignment,
+                    std::time::Duration::from_secs(5),
+                )
+            {
+                continue;
+            }
             let references = catalog.references.clone();
             let manager = self.clone();
             let audit = audit.contains(&id);
@@ -395,6 +406,11 @@ impl Adxlet {
                         .is_some_and(|record| {
                             controller::protects_execution(record, &runtime.runtime_id)
                         })
+                        || self.is_recent_elastic_restore_runtime(
+                            &runtime.environment_id,
+                            &runtime.runtime_id,
+                            std::time::Duration::from_secs(5),
+                        )
                     {
                         continue;
                     }

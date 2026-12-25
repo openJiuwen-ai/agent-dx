@@ -50,6 +50,8 @@ Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate f
 
 API Server embeds Ingress by default, and adxlet embeds Relay by default. Both pairs keep the same contracts when configured as separate processes.
 
+[Demand admission for runsc](gateway/apiserver/docs/environment-lifecycle-api.md#runsc-demand-admission) lets callers specify only CPU and memory limits in a configured pool. Coordinator and adxlet both check recent pool measurements. The optional policy uses the existing memory control loop and sandboxd. An [optional return forecast](gateway/apiserver/docs/environment-lifecycle-api.md#optional-llm-return-forecasts) from llm-transducer helps choose among feasible nodes. Progressive [start pacing](gateway/apiserver/docs/environment-lifecycle-api.md#start-pacing) uses CPU pressure or measured spare CPU when PSI is unavailable. Under overload, [bounded short job turns](gateway/apiserver/docs/environment-lifecycle-api.md#queue-order-under-overload) use recent placement duration within a tenant and priority. Both the batch and fallback drivers park a single-shard demand-only queue when no start budget remains. Predictive pacing supports [tool-specific CPU and memory estimates](gateway/apiserver/docs/environment-lifecycle-api.md#tool-specific-return-demand).
+
 An opt-in experimental [E2B compatibility profile](docs/deployment/e2b-compatibility.md) adds E2B management adapters, a pinned guest envd service, token-aware routing and durable runtime deadlines. It also adapts tenant-bound API key management and IPv4/CIDR egress policies to native ADX services. The guide collects deployment instructions, supported scope, validation entrypoints and capability limits.
 
 ## 📦 Installation

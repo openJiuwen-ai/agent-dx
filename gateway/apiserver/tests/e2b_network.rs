@@ -77,6 +77,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    report_memory_batch(MemoryBatchRequest) -> MemoryBatchResponse,
 ]);
 
 #[tonic::async_trait]
@@ -216,6 +217,10 @@ service_impl!(pb::node_service_server::NodeService, {
     reload_environment(ReloadEnvironmentRequest) -> EnvironmentResult,
     collect_snapshot(CollectSnapshotRequest) -> CollectSnapshotResponse,
     collect_checkpoint_cleanup(CollectCheckpointCleanupRequest) -> CollectCheckpointCleanupResponse,
+    elasticity_pause_checkpoint(ElasticityPauseCheckpointRequest) -> ElasticityPauseCheckpointResponse,
+    elasticity_restore(ElasticityRestoreRequest) -> ElasticityRestoreResponse,
+    elasticity_shim_wake(ElasticityShimWakeRequest) -> ElasticityShimWakeResponse,
+    elasticity_drop_peak(ElasticityDropPeakRequest) -> ElasticityDropPeakResponse,
 ]);
 
 struct Fixture {

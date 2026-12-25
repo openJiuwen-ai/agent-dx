@@ -421,7 +421,7 @@ impl CoordinatorRpc {
         .unwrap_or(Ok(false))
     }
 
-    async fn node_view(
+    pub(super) async fn node_view(
         &self,
         node: &StoredNode,
         environment: &str,
@@ -3875,7 +3875,7 @@ fn migration_pause_matches(
 
 // This admission check covers the deployment-owned local EROFS root only.
 // Other roots need their own artifact compatibility contract before planned migration.
-fn matching_rootfs(
+pub(super) fn matching_rootfs(
     source: &pb::NodeUpgradeInspection,
     target: &pb::NodeUpgradeInspection,
     spec: Option<&EnvironmentSpec>,

@@ -91,6 +91,21 @@ struct Config {
     /// and releases the lease. Deployment grace periods must cover it.
     #[serde(default = "default_shutdown_timeout_seconds")]
     shutdown_timeout_seconds: u64,
+    /// Authoritative cluster identifier enforced on `/v2/elasticity/*` requests.
+    #[serde(default)]
+    cluster_id: Option<String>,
+    /// Optional causal audit run_id for R11 19-field event stream.
+    #[serde(default)]
+    causal_run_id: Option<String>,
+    /// Node-level emergency memory headroom in basis points (default 1500 = 15%, max 5000).
+    #[serde(default = "default_emergency_headroom_bps")]
+    emergency_headroom_bps: u32,
+    /// Dynamic working-set memory control thresholds and low-usage shrink window.
+    #[serde(default)]
+    memory_control_policy: adx_coordinator::storage::MemoryControlPolicy,
+    /// Retry backoff after a definitive local resume rejection (default 2s).
+    #[serde(default = "default_local_resume_retry_backoff_seconds")]
+    local_resume_retry_backoff_seconds: u64,
     redis_url: String,
     namespace: String,
     scheduler_shards: usize,
@@ -130,6 +145,12 @@ fn default_standby_check_seconds() -> u64 {
 }
 fn default_shutdown_timeout_seconds() -> u64 {
     15
+}
+fn default_emergency_headroom_bps() -> u32 {
+    adx_coordinator::elasticity::DEFAULT_EMERGENCY_HEADROOM_BPS
+}
+fn default_local_resume_retry_backoff_seconds() -> u64 {
+    adx_coordinator::storage::DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS
 }
 
 /// Resolve a literal `advertised_address: "auto"` to this process's outbound
@@ -251,6 +272,7 @@ async fn run_configured(
                 .into(),
         );
     }
+    config.memory_control_policy.validate()?;
     let placement = match config.placement.as_str() {
         "pack" => Placement::Pack,
         "spread" => Placement::Spread,
@@ -432,7 +454,10 @@ async fn run_primary(
         result = Box::pin(recover) => result?,
     };
     recovery_renewal.shutdown().await;
-    let session = session.with_legacy_checkpoint_proofs(config.legacy_checkpoint_proofs.clone());
+    let session = session
+        .with_legacy_checkpoint_proofs(config.legacy_checkpoint_proofs.clone())
+        .with_emergency_headroom_bps(config.emergency_headroom_bps)
+        .with_local_resume_retry_backoff_seconds(config.local_resume_retry_backoff_seconds);
     // Bind the epoch we just took to the lease, and gate the whole primary
     // role on it: anything but a successful renewal means the lease was
     // lost during begin (or another instance owns primaryship) and no
@@ -484,9 +509,37 @@ async fn run_primary(
     for reclaimer in &config.checkpoint_reclaimers {
         reclaimers.insert(reclaimer.clone().build()?)?;
     }
-    let rpc = rpc
+    let mut memory_policy = config.memory_control_policy;
+    memory_policy.emergency_headroom_bps = config
+        .emergency_headroom_bps
+        .min(adx_core::MAX_EMERGENCY_HEADROOM_BPS);
+    let mut rpc = rpc
         .with_volume_domains(config.storage_domains.clone())?
-        .with_reclaimers(reclaimers);
+        .with_reclaimers(reclaimers)
+        .with_local_resume_retry_backoff_seconds(config.local_resume_retry_backoff_seconds)
+        .with_memory_control_policy(memory_policy)
+        .with_emergency_headroom_bps(config.emergency_headroom_bps)
+        .await;
+    if let Some(cluster_id) = config.cluster_id.clone() {
+        rpc = rpc.with_cluster_id(cluster_id);
+    }
+    let effective_run_id = config
+        .causal_run_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("ADX_RUN_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("RUN_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(run_id) = effective_run_id {
+        rpc = rpc.with_run_id(run_id);
+    }
     let metrics_listener = match config.metrics_listen {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
@@ -558,6 +611,7 @@ async fn run_primary(
     let mut maintenance_stop = stop_rx.clone();
     let mut maintenance = tokio::spawn(async move {
         let mut tick = tokio::time::interval(maintenance_tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
@@ -636,6 +690,7 @@ async fn run_primary(
                     if changed.is_err() || *resume_stop.borrow() { return; }
                 }
                 _ = tick.tick() => {}
+                _ = resume_rpc.model_ready() => {}
             }
             if let Err(error) = resume_rpc.resume_pending().await {
                 adx_observability::warn!(%error, task = "resume", "maintenance deferred");
@@ -852,6 +907,9 @@ async fn run_primary(
     };
     let outcome: Option<Box<dyn std::error::Error>> = tokio::select! {
         error = discovery => Some(error.into()),
+        _ = rpc.track_return_forecasts() => {
+            return Err("forecast task terminated".into());
+        }
         _ = shutdown() => {
             drain_primary(
                 &rpc,
@@ -1068,6 +1126,55 @@ mod tests {
         assert!(!config.metrics.export_environment_labels);
         assert_eq!(config.metrics.environment_labels_max_bytes, 512);
         example["metrics"] = serde_json::json!({"typo": true});
+        assert!(serde_json::from_value::<super::Config>(example).is_err());
+    }
+
+    #[test]
+    fn memory_control_policy_defaults_and_custom_overrides_are_validated() {
+        let mut example: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../build/config/examples/coordinator.json"
+        ))
+        .unwrap();
+        // Omitting `memory_control_policy` preserves exact backward-compatible defaults (10s / 5 samples).
+        assert!(example.get("memory_control_policy").is_none());
+        let default_cfg: super::Config = serde_json::from_value(example.clone()).unwrap();
+        default_cfg.memory_control_policy.validate().unwrap();
+        assert_eq!(default_cfg.memory_control_policy.low_usage_seconds, 10);
+        assert_eq!(default_cfg.memory_control_policy.low_usage_samples, 5);
+        assert_eq!(default_cfg.memory_control_policy.grow_per_mille, 650);
+        assert_eq!(default_cfg.memory_control_policy.shrink_per_mille, 300);
+        assert_eq!(default_cfg.memory_control_policy.target_per_mille, 500);
+        assert_eq!(default_cfg.memory_control_policy.high_per_mille, 920);
+
+        // Partial override in coordinator.json applies custom thresholds and defaults omitted fields.
+        let mut custom_val = example.clone();
+        custom_val["memory_control_policy"] = serde_json::json!({
+            "low_usage_seconds": 3,
+            "low_usage_samples": 2,
+            "shrink_per_mille": 350,
+            "target_per_mille": 520,
+            "grow_per_mille": 700,
+            "high_per_mille": 880
+        });
+        let custom_cfg: super::Config = serde_json::from_value(custom_val).unwrap();
+        custom_cfg.memory_control_policy.validate().unwrap();
+        assert_eq!(custom_cfg.memory_control_policy.low_usage_seconds, 3);
+        assert_eq!(custom_cfg.memory_control_policy.low_usage_samples, 2);
+        assert_eq!(custom_cfg.memory_control_policy.shrink_per_mille, 350);
+        assert_eq!(custom_cfg.memory_control_policy.target_per_mille, 520);
+        assert_eq!(custom_cfg.memory_control_policy.grow_per_mille, 700);
+        assert_eq!(custom_cfg.memory_control_policy.high_per_mille, 880);
+
+        // Invalid ordering or unknown field must be rejected.
+        let mut invalid_order = example.clone();
+        invalid_order["memory_control_policy"] = serde_json::json!({
+            "shrink_per_mille": 600,
+            "target_per_mille": 500
+        });
+        let parsed_invalid: super::Config = serde_json::from_value(invalid_order).unwrap();
+        assert!(parsed_invalid.memory_control_policy.validate().is_err());
+
+        example["memory_control_policy"] = serde_json::json!({"unknown_key": 1});
         assert!(serde_json::from_value::<super::Config>(example).is_err());
     }
 

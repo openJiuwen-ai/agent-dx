@@ -1,0 +1,84 @@
+{
+  "request": {
+    "schema_version": 3,
+    "batch_id": "mb-node-a-000142",
+    "node_id": "node-a",
+    "node_session": "sess-node-a-001",
+    "epoch": 7,
+    "sent_at_unix_ms": 1797481945490,
+    "reports": [
+      {
+        "environment_id": "env-swe-001",
+        "assignment_id": "env-swe-001:node-a:4",
+        "generation": 4,
+        "runtime_id": "env-swe-001-4",
+        "node_id": "node-a",
+        "node_session": "sess-node-a-001",
+        "sample_seq": 512,
+        "usage_bytes": 469762048,
+        "memory_limit_bytes": 536870912,
+        "memory_high_bytes": 493920256,
+        "high_event_triggered": true,
+        "oom_events": 0,
+        "observed_at_unix_seconds": 1797481945,
+        "observed_at_unix_ms": 1797481945410,
+        "epoch": 7,
+        "urgency": "high_event"
+      }
+    ],
+    "confirms": [
+      {
+        "environment_id": "env-swe-002",
+        "assignment_id": "env-swe-002:node-a:2",
+        "generation": 2,
+        "runtime_id": "env-swe-002-2",
+        "node_id": "node-a",
+        "node_session": "sess-node-a-001",
+        "target_seq": 17,
+        "confirmed_limit_bytes": 268435456,
+        "confirmed_high_bytes": 246960128,
+        "observed_current_bytes": 134217728,
+        "epoch": 7
+      }
+    ]
+  },
+  "response": {
+    "schema_version": 3,
+    "batch_id": "mb-node-a-000142",
+    "node_id": "node-a",
+    "node_session": "sess-node-a-001",
+    "epoch": 7,
+    "memory_seq": 891,
+    "durable_revision": 4202,
+    "node_accepting_allocations": true,
+    "report_results": [
+      {
+        "ok": true,
+        "code": "applied",
+        "environment_id": "env-swe-001",
+        "generation": 4,
+        "sample_seq": 512,
+        "target_seq": 18,
+        "action": "grow",
+        "booked_bytes": 1073741824,
+        "target_limit_bytes": 1073741824,
+        "target_high_bytes": 987840512,
+        "node_accepting_allocations": true,
+        "durable_revision": 4202
+      }
+    ],
+    "confirm_results": [
+      {
+        "ok": true,
+        "code": "confirmed",
+        "environment_id": "env-swe-002",
+        "generation": 2,
+        "target_seq": 17,
+        "previous_booked_bytes": 536870912,
+        "booked_bytes": 268435456,
+        "freed_bytes": 268435456,
+        "durable_revision": 4202
+      }
+    ]
+  }
+}

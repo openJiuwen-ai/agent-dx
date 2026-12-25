@@ -46,9 +46,11 @@ pub struct Clients {
     pub workspace: Option<WorkspaceAffinityResolver>,
     directory: Mutex<crate::directory::Directory>,
     tls: RpcClient,
+    node_tls: RpcClient,
     discovery: Option<adx_discovery::RedisDiscovery>,
     endpoint: CacheLock<(), String>,
     channels: CacheLock<String, RpcChannel>,
+    node_channels: CacheLock<String, RpcChannel>,
     auth: AuthCache,
     environments: Arc<DirectoryLock>,
     batch_environment_directory: bool,
@@ -70,10 +72,13 @@ const DIRECTORY_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 impl Clients {
     pub fn new(config: Config) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         config.validate()?;
-        let tls = if config.internal_security == SecurityMode::Network {
-            RpcClient::network(adx_protocol::auth::Principal::ApiServer)
+        let (tls, node_tls) = if config.internal_security == SecurityMode::Network {
+            (
+                RpcClient::network(adx_protocol::auth::Principal::ApiServer),
+                RpcClient::network(adx_protocol::auth::Principal::ApiServer),
+            )
         } else {
-            RpcClient::tls(
+            let coord_tls = RpcClient::tls(
                 grpc_client_config(
                     &config.ca,
                     &config.certificate,
@@ -81,7 +86,18 @@ impl Clients {
                     &config.server_name,
                 )?,
                 adx_protocol::auth::Principal::ApiServer,
-            )
+            );
+            let node_sni = config.effective_node_server_name();
+            let node_tls = RpcClient::tls(
+                grpc_client_config(
+                    &config.ca,
+                    &config.certificate,
+                    &config.private_key,
+                    node_sni,
+                )?,
+                adx_protocol::auth::Principal::ApiServer,
+            );
+            (coord_tls, node_tls)
         };
         let discovery = config
             .discovery
@@ -110,9 +126,11 @@ impl Clients {
             workspace,
             directory: Mutex::default(),
             tls,
+            node_tls,
             discovery,
             endpoint: CacheLock::new(1, true),
             channels: CacheLock::new(limit, true),
+            node_channels: CacheLock::new(limit, true),
             auth: AuthCache::new(limit, true),
             environments: Arc::new(DirectoryLock::new(true)),
             batch_environment_directory: true,
@@ -378,7 +396,7 @@ impl Clients {
                 select.attribute("node.id", node.node_id.clone());
                 drop(select);
                 let mut client = pb::node_service_client::NodeServiceClient::new(
-                    self.channel(&node.address).await?,
+                    self.node_channel(&node.address).await?,
                 );
                 let mut request = trace::inject(pb::LocalEnvironmentCreateRequest {
                     persist_claim: self.config.persist_local_claim,
@@ -659,6 +677,30 @@ impl Clients {
                     .map_err(|_| Status::unavailable("invalid RPC endpoint or security mode"))?
                     .connect_timeout(self.config.timeout());
                 let channel = self.tls.wrap(endpoint.connect_lazy());
+                channels.insert(
+                    address.to_owned(),
+                    channel.clone(),
+                    Duration::from_secs(3600),
+                );
+                Ok(channel)
+            })
+            .await?
+    }
+
+    /// Direct APIServer -> NodeService channel using `node_tls` (honoring `node_server_name`
+    /// or `server_name="auto"` per-node SAN derivation while preserving full TLS verification).
+    pub async fn node_channel(&self, address: &str) -> Result<RpcChannel, Status> {
+        self.node_channels
+            .with(|channels| {
+                if let Some(v) = channels.get(&address.to_owned()) {
+                    return Ok(v);
+                }
+                let endpoint = self
+                    .node_tls
+                    .endpoint(address)
+                    .map_err(|_| Status::unavailable("invalid node RPC endpoint or security mode"))?
+                    .connect_timeout(self.config.timeout());
+                let channel = self.node_tls.wrap(endpoint.connect_lazy());
                 channels.insert(
                     address.to_owned(),
                     channel.clone(),
@@ -1357,9 +1399,11 @@ mod tests {
             workspace: None,
             directory: Mutex::default(),
             tls: RpcClient::network(adx_protocol::auth::Principal::ApiServer),
+            node_tls: RpcClient::network(adx_protocol::auth::Principal::ApiServer),
             discovery: None,
             endpoint: CacheLock::new(1, false),
             channels: CacheLock::new(8, false),
+            node_channels: CacheLock::new(8, false),
             auth: AuthCache::new(8, false),
             environments: Arc::new(DirectoryLock::new(synchronous)),
             batch_environment_directory: false,
@@ -1872,5 +1916,281 @@ mod tests {
         };
 
         assert!(local_owner(&node, &result).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn mtls_node_channel_auto_sni_succeeds_and_wrong_san_is_rejected() {
+        use std::path::Path;
+        use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/transport/tests/fixtures");
+        let ca_path = fixtures.join("ca.crt");
+        let cert_path = fixtures.join("server.crt");
+        let key_path = fixtures.join("server.key");
+
+        adx_transport::install_crypto_provider();
+        let server_tls = ServerTlsConfig::new()
+            .identity(Identity::from_pem(
+                std::fs::read(&cert_path).unwrap(),
+                std::fs::read(&key_path).unwrap(),
+            ))
+            .client_ca_root(Certificate::from_pem(std::fs::read(&ca_path).unwrap()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node_https = format!("https://{addr}");
+
+        // Minimal Tonic mTLS server returning Unimplemented (proves mTLS handshake succeeded
+        // and reached gRPC layer, whereas TLS SAN failure fails before reaching gRPC with Unavailable).
+        struct RejectOnlyNode;
+        #[tonic::async_trait]
+        impl pb::node_service_server::NodeService for RejectOnlyNode {
+            async fn create_environment(
+                &self,
+                _: tonic::Request<pb::StartAssignedEnvironmentRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn create_local_environment(
+                &self,
+                _: tonic::Request<pb::LocalEnvironmentCreateRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn delete_environment(
+                &self,
+                _: tonic::Request<pb::DeleteEnvironmentRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Ok(tonic::Response::new(pb::EnvironmentResult::default()))
+            }
+            async fn pause_environment(
+                &self,
+                _: tonic::Request<pb::PauseEnvironmentRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn resume_environment(
+                &self,
+                _: tonic::Request<pb::ResumeEnvironmentRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn ensure_environment_running(
+                &self,
+                _: tonic::Request<pb::EnsureEnvironmentRunningRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn update_network_policy(
+                &self,
+                _: tonic::Request<pb::UpdateNetworkPolicyRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn reload_environment(
+                &self,
+                _: tonic::Request<pb::ReloadEnvironmentRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn create_snapshot(
+                &self,
+                _: tonic::Request<pb::CreateSnapshotRequest>,
+            ) -> Result<tonic::Response<pb::CreateSnapshotResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn collect_snapshot(
+                &self,
+                _: tonic::Request<pb::CollectSnapshotRequest>,
+            ) -> Result<tonic::Response<pb::CollectSnapshotResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn collect_checkpoint_cleanup(
+                &self,
+                _: tonic::Request<pb::CollectCheckpointCleanupRequest>,
+            ) -> Result<tonic::Response<pb::CollectCheckpointCleanupResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn get_environment_control(
+                &self,
+                _: tonic::Request<pb::NodeGetEnvironmentControlRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentControlRecord>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn batch_get_environment_control(
+                &self,
+                _: tonic::Request<pb::NodeBatchGetEnvironmentControlRequest>,
+            ) -> Result<tonic::Response<pb::BatchGetEnvironmentControlResponse>, Status>
+            {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn update_environment_control(
+                &self,
+                _: tonic::Request<pb::NodeUpdateEnvironmentControlRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentControlRecord>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn apply_node_upgrade_control(
+                &self,
+                _: tonic::Request<pb::NodeUpgradeControl>,
+            ) -> Result<tonic::Response<pb::NodeUpgradeInspection>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn inspect_node_upgrade(
+                &self,
+                _: tonic::Request<pb::NodeUpgradeInspectRequest>,
+            ) -> Result<tonic::Response<pb::NodeUpgradeInspection>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn check_node_recovery_admission(
+                &self,
+                _: tonic::Request<pb::NodeRecoveryAdmissionRequest>,
+            ) -> Result<tonic::Response<pb::NodeRecoveryAdmissionResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn wake_node_reconciliation(
+                &self,
+                _: tonic::Request<pb::WakeNodeReconciliationRequest>,
+            ) -> Result<tonic::Response<pb::WakeNodeReconciliationResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn recover_environment(
+                &self,
+                _: tonic::Request<pb::RecoverEnvironmentRequest>,
+            ) -> Result<tonic::Response<pb::EnvironmentResult>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn get_session(
+                &self,
+                _: tonic::Request<pb::GetNodeSessionRequest>,
+            ) -> Result<tonic::Response<pb::GetNodeSessionResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn elasticity_pause_checkpoint(
+                &self,
+                _: tonic::Request<pb::ElasticityPauseCheckpointRequest>,
+            ) -> Result<tonic::Response<pb::ElasticityPauseCheckpointResponse>, Status>
+            {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn elasticity_restore(
+                &self,
+                _: tonic::Request<pb::ElasticityRestoreRequest>,
+            ) -> Result<tonic::Response<pb::ElasticityRestoreResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn elasticity_shim_wake(
+                &self,
+                _: tonic::Request<pb::ElasticityShimWakeRequest>,
+            ) -> Result<tonic::Response<pb::ElasticityShimWakeResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+            async fn elasticity_drop_peak(
+                &self,
+                _: tonic::Request<pb::ElasticityDropPeakRequest>,
+            ) -> Result<tonic::Response<pb::ElasticityDropPeakResponse>, Status> {
+                Err(Status::unimplemented("ok"))
+            }
+        }
+
+        let server_task = tokio::spawn(async move {
+            let incoming = adx_transport::rpc::server_tcp_incoming(listener).unwrap();
+            let _ = Server::builder()
+                .tls_config(server_tls)
+                .unwrap()
+                .add_service(pb::node_service_server::NodeServiceServer::new(
+                    RejectOnlyNode,
+                ))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        // 1) Positive: coordinator uses fixed server_name="coordinator", direct node channel uses
+        //    node_server_name="auto" (deriving IP SAN 127.0.0.1) -> direct DELETE succeeds!
+        let clients_auto = Clients::new(
+            serde_json::from_value(serde_json::json!({
+                "listen": "127.0.0.1:0",
+                "coordinator_address": "https://127.0.0.1:19000",
+                "internal_security": "mtls",
+                "ca": ca_path,
+                "certificate": cert_path,
+                "private_key": key_path,
+                "server_name": "coordinator",
+                "node_server_name": "auto",
+                "ingress_mode": "standalone",
+                "rpc_timeout_seconds": 3,
+                "cache_entries": 8,
+                "auth_cache_ttl_seconds": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut node_ok = pb::node_service_client::NodeServiceClient::new(
+            clients_auto.node_channel(&node_https).await.unwrap(),
+        );
+        let ok_res = node_ok
+            .delete_environment(pb::DeleteEnvironmentRequest::default())
+            .await;
+        assert!(
+            ok_res.is_ok(),
+            "direct node mTLS DELETE with node_server_name=auto must succeed: {ok_res:?}"
+        );
+
+        // 2) Positive: server_name="auto" without node_server_name also derives per-node SAN!
+        let clients_both_auto = Clients::new(
+            serde_json::from_value(serde_json::json!({
+                "listen": "127.0.0.1:0",
+                "coordinator_address": "https://127.0.0.1:19000",
+                "internal_security": "mtls",
+                "ca": ca_path,
+                "certificate": cert_path,
+                "private_key": key_path,
+                "server_name": "auto",
+                "ingress_mode": "standalone",
+                "rpc_timeout_seconds": 3,
+                "cache_entries": 8,
+                "auth_cache_ttl_seconds": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut node_ok2 = pb::node_service_client::NodeServiceClient::new(
+            clients_both_auto.node_channel(&node_https).await.unwrap(),
+        );
+        assert!(node_ok2
+            .delete_environment(pb::DeleteEnvironmentRequest::default())
+            .await
+            .is_ok());
+
+        // 3) Negative: wrong SAN ("wrong-san.internal") MUST be rejected during mTLS handshake!
+        let clients_bad = Clients::new(
+            serde_json::from_value(serde_json::json!({
+                "listen": "127.0.0.1:0",
+                "coordinator_address": "https://127.0.0.1:19000",
+                "internal_security": "mtls",
+                "ca": ca_path,
+                "certificate": cert_path,
+                "private_key": key_path,
+                "server_name": "coordinator",
+                "node_server_name": "wrong-san.internal",
+                "ingress_mode": "standalone",
+                "rpc_timeout_seconds": 3,
+                "cache_entries": 8,
+                "auth_cache_ttl_seconds": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut node_bad = pb::node_service_client::NodeServiceClient::new(
+            clients_bad.node_channel(&node_https).await.unwrap(),
+        );
+        let bad_err = node_bad
+            .delete_environment(pb::DeleteEnvironmentRequest::default())
+            .await
+            .expect_err("wrong SAN must be rejected by mTLS handshake");
+        assert_eq!(bad_err.code(), Code::Unavailable, "{bad_err:?}");
+
+        server_task.abort();
     }
 }

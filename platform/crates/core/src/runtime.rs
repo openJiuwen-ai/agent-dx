@@ -205,6 +205,37 @@ pub struct FinishWorkloadCheckpoint {
     pub error: Option<String>,
 }
 
+/// Identity-fenced guest shim-wake request sent by `adxlet` over authenticated `adx-execd`
+/// `/control/v1/shim/wake` (Astra Gate 2 P0-4: zero host `/proc` PID guessing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShimWakeControlRequest {
+    pub identity: RuntimeIdentity,
+    pub lineage_id: String,
+    pub target_node_id: String,
+    pub target_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_ack_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_status_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+}
+
+/// Verified guest shim-wake acknowledgement returned by `adx-execd` after writing
+/// `generation_file`, signaling the guest's `adx-llm-shim`, and verifying readback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShimWakeControlResponse {
+    pub identity: RuntimeIdentity,
+    pub lineage_id: String,
+    pub target_node_id: String,
+    pub shim_ack_generation: u64,
+    pub shim_ack_at_ms: u64,
+    pub receipt_sha256: String,
+}
+
 #[cfg(test)]
 mod required_service_tests {
     use super::*;

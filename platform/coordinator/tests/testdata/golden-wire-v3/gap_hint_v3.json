@@ -1,0 +1,100 @@
+{
+  "write_request": {
+    "schema_version": 3,
+    "cluster_id": "c-prod-v3",
+    "pool_id": "np-runsc-elastic",
+    "runtime": "runsc",
+    "epoch": 7,
+    "pool_epoch": 3,
+    "expected_revision": 4201,
+    "proposal_id": "prop-np-runsc-elastic-4201-01",
+    "ttl_seconds": 30,
+    "estimated_boot_remaining_seconds": 142,
+    "max_borrow_ratio_bps": 2500,
+    "raw_future_free": {
+      "cpu_milli": 30000,
+      "memory_bytes": 43808666419,
+      "disk_bytes": 0,
+      "cpuMilli": 30000,
+      "memoryMiB": 41779
+    },
+    "gross_future_free": {
+      "cpu_milli": 15000,
+      "memory_bytes": 21904333209,
+      "disk_bytes": 0,
+      "cpuMilli": 15000,
+      "memoryMiB": 20889
+    },
+    "newly_ready_nodes": ["node-c"],
+    "multi_type": false
+  },
+  "authoritative_read_view": {
+    "schema_version": 3,
+    "cluster_id": "c-prod-v3",
+    "pool_id": "np-runsc-elastic",
+    "runtime": "runsc",
+    "epoch": 7,
+    "pool_epoch": 3,
+    "hint_version": 19,
+    "debt_seq": 312,
+    "proposal_id": "prop-np-runsc-elastic-4201-01",
+    "ttl_seconds": 30,
+    "as_of_ms": 1797481945490,
+    "updated_at_unix_seconds": 1797481945,
+    "expires_at_unix_seconds": 1797481975,
+    "expires_at_unix_ms": 1797481975490,
+    "estimated_boot_remaining_seconds": 142,
+    "max_borrow_ratio_bps": 2500,
+    "raw_future_free": {
+      "cpu_milli": 30000,
+      "memory_bytes": 43808666419,
+      "disk_bytes": 0,
+      "cpuMilli": 30000,
+      "memoryMiB": 41779
+    },
+    "gross_future_free": {
+      "cpu_milli": 15000,
+      "memory_bytes": 21904333209,
+      "disk_bytes": 0,
+      "cpuMilli": 15000,
+      "memoryMiB": 20889
+    },
+    "committed_debt": {
+      "cpu_milli": 4000,
+      "memory_bytes": 4294967296,
+      "disk_bytes": 0,
+      "cpuMilli": 4000,
+      "memoryMiB": 4096
+    },
+    "pending_holds": {
+      "cpu_milli": 2000,
+      "memory_bytes": 2147483648,
+      "disk_bytes": 0,
+      "cpuMilli": 2000,
+      "memoryMiB": 2048
+    },
+    "accounted_debt": {
+      "cpu_milli": 6000,
+      "memory_bytes": 6442450944,
+      "disk_bytes": 0,
+      "cpuMilli": 6000,
+      "memoryMiB": 6144
+    },
+    "remaining_quota": {
+      "cpu_milli": 9000,
+      "memory_bytes": 15461882265,
+      "disk_bytes": 0,
+      "cpuMilli": 9000,
+      "memoryMiB": 14745
+    },
+    "future_free": {
+      "cpu_milli": 9000,
+      "memory_bytes": 15461882265,
+      "disk_bytes": 0,
+      "cpuMilli": 9000,
+      "memoryMiB": 14745
+    },
+    "newly_ready_nodes": ["node-c"],
+    "multi_type": false
+  }
+}

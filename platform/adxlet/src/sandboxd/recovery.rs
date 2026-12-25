@@ -283,6 +283,8 @@ mod tests {
             recovery_profiles: published,
             starts: Default::default(),
             backend_ids: Default::default(),
+            memory_leases: Default::default(),
+            elastic_caps: Default::default(),
             overlaybd_connector: None,
         };
         let spec = serde_json::from_value(serde_json::json!({

@@ -36,6 +36,11 @@ service SandboxService {
   rpc ListAvailableRuntimes(ListAvailableRuntimesRequest) returns (ListAvailableRuntimesResponse) {}
   // SetNetworkPolicy atomically replaces the network policy of a running sandbox.
   rpc SetNetworkPolicy(SetNetworkPolicyRequest) returns (SetNetworkPolicyResponse) {}
+  // GetCapabilities reports node-level cgroup v2 and elastic memory capabilities.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse) {}
+  // UpdateMemoryLimits updates a running sandbox's cgroup v2 memory controls
+  // under strong lease and sequence fencing and returns kernel readback values.
+  rpc UpdateMemoryLimits(UpdateMemoryLimitsRequest) returns (UpdateMemoryLimitsResponse) {}
 }
 
 // NetworkPolicyAction is the action selected by a network policy rule.
@@ -289,6 +294,12 @@ message StartRequest {
   // an explicit message containing zero values selects root (0:0).
   // UID/GID 4294967295 are reserved by Linux and are rejected.
   ProcessUser process_user = 24;
+  // MemoryLimitBytes sets an exact 4 KiB page-aligned memory.max limit in bytes.
+  // When set, it takes precedence over resources["Memory"].
+  optional uint64 memory_limit_bytes = 25;
+  // MemoryHighBytes sets an exact 4 KiB page-aligned memory.high limit in bytes.
+  // Zero or omitted selects "max" (unlimited).
+  optional uint64 memory_high_bytes = 26;
 }
 
 // StartResponse is returned after sandbox start.
@@ -301,6 +312,17 @@ message StartResponse {
   string id = 3;
   // SandboxIP is the address assigned to the sandbox network endpoint.
   string sandbox_ip = 4;
+  // EffectiveMemoryMaxBytes is the kernel-readback memory.max value after Prepare.
+  uint64 effective_memory_max_bytes = 5;
+  // EffectiveMemoryHighBytes is the kernel-readback memory.high value after Prepare
+  // (0 indicates "max" / unlimited).
+  uint64 effective_memory_high_bytes = 6;
+  // CgroupPath is the sandbox's cgroup path for read-only observation and audit.
+  string cgroup_path = 7;
+  // LeaseGeneration is the monotonic lease generation bound to this sandbox's cgroup.
+  uint64 lease_generation = 8;
+  // CgroupInode is the backing cgroup directory inode bound to this lease.
+  uint64 cgroup_inode = 9;
 }
 
 // CheckpointRequest describes a synchronous checkpoint operation.
@@ -510,6 +532,18 @@ message StatsResponse {
   uint64 cpu_kernel_ns = 5;
   // CPU usage in user mode in nanoseconds.
   uint64 cpu_user_ns = 6;
+  // Effective memory.high limit in bytes (0 indicates "max" / unlimited).
+  uint64 memory_high_bytes = 7;
+  // Cumulative memory.events "high" count since this lease began.
+  uint64 memory_high_events = 8;
+  // Cumulative memory.events "oom" count since this lease began.
+  uint64 memory_oom_events = 9;
+  // Cumulative memory.events "oom_kill" count since this lease began.
+  uint64 memory_oom_kill_events = 10;
+  // Whether the sandbox cgroup is currently frozen (cgroup.events frozen == 1).
+  bool memory_frozen = 11;
+  // Monotonic lease generation bound to this sandbox's cgroup.
+  uint64 lease_generation = 12;
 }
 
 // ListAvailableRuntimesRequest requests the runtime classes currently available
@@ -530,7 +564,7 @@ message RuntimeInfo {
   string checkpoint_handoff_path = 3;
   // RestoreEnvPath exposes the target OCI process environment after restore.
   string restore_env_path = 4;
-  // True when runsc can admit PROXY delivery on this node.
+  // True when this runtime can admit PROXY delivery on this node.
   bool selective_egress_v1 = 6;
   // The server handles HostPath directory creation on Start, including restore.
   bool supports_host_path_creation = 7;
@@ -563,4 +597,74 @@ message HostPathCreateOptions {
   uint32 uid = 1;
   uint32 gid = 2;
   uint32 mode = 3;
+}
+
+// GetCapabilitiesRequest queries sandboxd node capabilities before Start.
+message GetCapabilitiesRequest {}
+
+// GetCapabilitiesResponse reports cgroup v2 and elastic memory capabilities.
+message GetCapabilitiesResponse {
+  // CgroupV2Enabled reports whether unified cgroup v2 management is active.
+  bool cgroup_v2_enabled = 1;
+  // PrestartMemoryReadback reports whether Start verifies and returns kernel
+  // memory.max/memory.high readback before guest execution begins.
+  bool prestart_memory_readback = 2;
+  // UpdateMemoryLimitsSupported reports whether UpdateMemoryLimits RPC is enabled.
+  bool update_memory_limits_supported = 3;
+  // PageSizeBytes is the host memory page size required for alignment (4096).
+  uint32 page_size_bytes = 4;
+}
+
+// UpdateMemoryLimitsRequest requests a fenced single-writer update to a running
+// sandbox's cgroup v2 memory controls.
+message UpdateMemoryLimitsRequest {
+  // ID is the target sandbox ID.
+  string id = 1;
+  // LeaseGeneration must match the active cgroup lease generation returned by Start.
+  uint64 lease_generation = 2;
+  // WriterEpoch fences single-writer ownership across controller restarts.
+  uint64 writer_epoch = 3;
+  // ExpectedSeq is the monotonically increasing sequence number for this update.
+  uint64 expected_seq = 4;
+  // OpID is the caller-assigned operation identifier for idempotency tracking.
+  string op_id = 5;
+  // PayloadDigest identifies the requested payload to detect same-seq conflicts.
+  string payload_digest = 6;
+  // MemoryMaxBytes sets a 4 KiB page-aligned memory.max target in bytes.
+  optional uint64 memory_max_bytes = 7;
+  // MemoryHighBytes sets a 4 KiB page-aligned memory.high target in bytes (0 = "max").
+  optional uint64 memory_high_bytes = 8;
+  // Freeze sets cgroup.freeze (true = "1", false = "0") and waits for cgroup.events readback.
+  optional bool freeze = 9;
+}
+
+// UpdateMemoryLimitsResponse returns fencing outcome and live kernel readback.
+message UpdateMemoryLimitsResponse {
+  // Applied is true when the requested state was applied or matched idempotently.
+  bool applied = 1;
+  // Code is one of: "applied", "stale_seq", "idempotent", "conflict_payload",
+  // "lease_mismatch", or "partial_applied".
+  string code = 2;
+  // AppliedSeq is the latest sequence number applied to this lease.
+  uint64 applied_seq = 3;
+  // EffectiveMemoryMaxBytes is the live kernel memory.max value in bytes.
+  uint64 effective_memory_max_bytes = 4;
+  // EffectiveMemoryHighBytes is the live kernel memory.high value in bytes (0 = "max").
+  uint64 effective_memory_high_bytes = 5;
+  // CurrentBytes is the live kernel memory.current value in bytes.
+  uint64 current_bytes = 6;
+  // ShmemBytes is the live kernel memory.stat shmem value in bytes.
+  uint64 shmem_bytes = 7;
+  // AnonBytes is the live kernel memory.stat anon value in bytes.
+  uint64 anon_bytes = 8;
+  // FileBytes is the live kernel memory.stat file value in bytes.
+  uint64 file_bytes = 9;
+  // Frozen reports the live cgroup.events frozen state.
+  bool frozen = 10;
+  // HighEvents is the lease-relative memory.events "high" counter.
+  uint64 high_events = 11;
+  // OomEvents is the lease-relative memory.events "oom" counter.
+  uint64 oom_events = 12;
+  // OomKillEvents is the lease-relative memory.events "oom_kill" counter.
+  uint64 oom_kill_events = 13;
 }

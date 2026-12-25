@@ -3,8 +3,12 @@ use crate::rpc::CoordinatorRpc;
 use adx_core::{Error, Result as DomainResult};
 use adx_protocol::control::{self as pb, coordinator_service_server::CoordinatorService};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::Incoming, Method, Request, Response, StatusCode};
+use futures_util::StreamExt;
+use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
+use hyper::{
+    body::{Frame, Incoming},
+    Method, Request, Response, StatusCode,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -13,6 +17,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status};
 
 #[derive(Debug)]
@@ -62,6 +67,8 @@ pub(crate) struct InstanceView {
     pub restart_pending: bool,
     pub resume_pending: bool,
     pub recovery_pending: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
 }
 
 #[derive(Serialize)]
@@ -128,6 +135,19 @@ async fn dispatch(
         }
     }
     match (method, uri.path()) {
+        (&Method::POST, "/global-scheduler/scaling_status") => {
+            if query.len() != 3 {
+                return Err(Status::invalid_argument("expected pool, task_id and state"));
+            }
+            let arg = |k: &str| {
+                query
+                    .get(k)
+                    .map(String::as_str)
+                    .ok_or_else(|| Status::invalid_argument("missing scale field"))
+            };
+            coordinator.report_expansion(arg("pool")?, arg("task_id")?, arg("state")?)?;
+            Ok(json!({"status":"ok"}))
+        }
         (&Method::GET, "/global-scheduler/scheduling_queue") => {
             let queue = coordinator
                 .get_scheduling_queue(tonic::Request::new(pb::GetSchedulingQueueRequest {}))
@@ -174,12 +194,12 @@ fn queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
         .into_iter()
         .filter_map(|pending| {
             let spec = pending.spec?;
-            let resources = spec.resources.unwrap_or_default();
+            let resources = pending.demand.or(spec.resources).unwrap_or_default();
             let mut values = serde_json::Map::from_iter([
                 ("cpu".into(), json!(format!("{}m", resources.cpu_millis))),
                 (
                     "memory".into(),
-                    json!(format!("{}Mi", resources.memory_bytes / 1_048_576)),
+                    json!(format!("{}Mi", resources.memory_bytes.div_ceil(1_048_576))),
                 ),
                 (
                     "Disk".into(),
@@ -204,7 +224,7 @@ fn queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
                 values.insert("NPU".into(), json!(npu.to_string()));
             }
             Some(
-                json!({"instanceID": spec.id, "requestID": spec.id, "resources": values,
+                json!({"instanceID": spec.id, "requestID": spec.id, "kind": if pending.wake {"wake"} else {"normal"}, "resources": values,
             "schedulingRequirements": {"runtimeClass": spec.runtime_class},
             "enqueueTimeMs": pending.enqueue_time_millis.to_string(),
             "waitDurationMs": now.saturating_sub(pending.enqueue_time_millis).to_string()}),
@@ -214,9 +234,108 @@ fn queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
     json!({"count": instances.len(), "instanceInfos": instances})
 }
 
-fn response(result: Result<Value, Status>) -> Response<Full<Bytes>> {
-    let (status, body) = match result {
-        Ok(value) => (StatusCode::OK, value),
+type HttpBody = BoxBody<Bytes, Infallible>;
+
+fn json_response(status: StatusCode, body: Value) -> Response<HttpBody> {
+    let causal_id = body
+        .get("causal_ref")
+        .or_else(|| body.get("causal_event_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let mut response = Response::new(Full::new(Bytes::from(body.to_string())).boxed());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    if let Some(id) = causal_id {
+        if let Ok(val) = hyper::header::HeaderValue::from_str(&id) {
+            response.headers_mut().insert(
+                hyper::header::HeaderName::from_static("x-akernel-causal-event-id"),
+                val,
+            );
+        }
+    }
+    response
+}
+
+fn merge_elasticity_headers(headers: &hyper::HeaderMap, value: &mut Value) -> DomainResult<()> {
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(raw_ep) = headers
+        .get("x-akernel-orch-lease-epoch")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let hdr_ep = raw_ep
+            .parse::<u64>()
+            .map_err(|_| Error::Invalid("invalid X-AKernel-Orch-Lease-Epoch header".into()))?;
+        match obj.get("orch_lease_epoch").and_then(Value::as_u64) {
+            Some(body_ep) if body_ep > 0 && body_ep != hdr_ep => return Err(Error::Conflict),
+            Some(body_ep) if body_ep > 0 => {}
+            _ => {
+                obj.insert("orch_lease_epoch".into(), Value::from(hdr_ep));
+            }
+        }
+    }
+    if let Some(hdr_owner) = headers
+        .get("x-akernel-orch-lease-owner")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match obj
+            .get("orch_lease_owner")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(body_owner) if body_owner != hdr_owner => return Err(Error::Conflict),
+            Some(_) => {}
+            None => {
+                obj.insert(
+                    "orch_lease_owner".into(),
+                    Value::String(hdr_owner.to_owned()),
+                );
+            }
+        }
+    }
+    if let Some(raw_prev) = headers
+        .get("x-akernel-causal-prev")
+        .and_then(|v| v.to_str().ok())
+    {
+        let extra: Vec<String> = raw_prev
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !extra.is_empty() {
+            let entry = obj
+                .entry("causal_prev")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = entry.as_array_mut() {
+                for item in extra {
+                    if !arr.iter().any(|v| v.as_str() == Some(item.as_str())) {
+                        arr.push(Value::String(item));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn response(result: Result<Value, Status>) -> Response<HttpBody> {
+    match result {
+        Ok(value) => json_response(StatusCode::OK, value),
         Err(error) => {
             let status = match error.code() {
                 Code::InvalidArgument => StatusCode::BAD_REQUEST,
@@ -229,26 +348,82 @@ fn response(result: Result<Value, Status>) -> Response<Full<Bytes>> {
                 Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (
+            json_response(
                 status,
                 json!({"error": {"code": format!("{:?}", error.code()), "message": error.message()}}),
             )
         }
-    };
-    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
-    *response.status_mut() = status;
+    }
+}
+
+fn sse_response(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Response<HttpBody> {
+    let stream = ReceiverStream::new(rx).map(|chunk| Ok::<_, Infallible>(Frame::data(chunk)));
+    let mut response = Response::new(BodyExt::boxed(StreamBody::new(stream)));
+    *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
+        hyper::header::HeaderValue::from_static("text/event-stream"),
     );
     response.headers_mut().insert(
         hyper::header::CACHE_CONTROL,
-        hyper::header::HeaderValue::from_static("no-store"),
+        hyper::header::HeaderValue::from_static("no-cache"),
+    );
+    response.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("keep-alive"),
     );
     response
 }
 
-/// Serve the Coordinator's unauthenticated management HTTP interface.
+/// A dedicated service credential gates this route independently of management
+/// network policy. Missing configuration disables it. Never log bearer values.
+async fn model_wake(coordinator: &CoordinatorRpc, req: Request<Incoming>) -> Response<HttpBody> {
+    let Some(path) = std::env::var_os("ADX_MODEL_WAKE_TOKEN_FILE") else {
+        return response(Err(Status::not_found("wake sink disabled")));
+    };
+    let expected = tokio::fs::read_to_string(path)
+        .await
+        .ok()
+        .and_then(|v| crate::auth::digest(v.trim()).ok());
+    let supplied = req
+        .headers()
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|s| crate::auth::digest(s).ok());
+    if expected.is_none() || expected != supplied {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"accepted":false}));
+    }
+    let delivery = req.uri().path() == "/v2/elasticity/llm/delivery";
+    let waiting = req.uri().path() == "/v2/elasticity/llm/waiting";
+    let Ok(body) = Limited::new(req.into_body(), 8192).collect().await else {
+        return response(Err(Status::invalid_argument("invalid flight event")));
+    };
+    if delivery {
+        return response(
+            coordinator
+                .completed_model_delivery(&body.to_bytes())
+                .await
+                .map(|id| json!({"accepted":true,"node_session":id})),
+        );
+    }
+    if waiting {
+        return response(
+            coordinator
+                .model_waiting(&body.to_bytes())
+                .await
+                .map(|checkpoint| json!({"checkpoint":checkpoint})),
+        );
+    }
+    response(
+        coordinator
+            .accept_model_wake(&body.to_bytes())
+            .await
+            .map(|_| json!({"accepted":true,"durable":true})),
+    )
+}
+
+/// Serve the Coordinator's private management HTTP interface.
 /// Returns when accepting a connection fails; individual connections have a bounded lifetime.
 pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::io::Result<()> {
     loop {
@@ -258,6 +433,16 @@ pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::i
             let service = hyper::service::service_fn(move |request: Request<Incoming>| {
                 let coordinator = coordinator.clone();
                 async move {
+                    if request.method() == Method::POST
+                        && matches!(
+                            request.uri().path(),
+                            "/v2/elasticity/llm/wake"
+                                | "/v2/elasticity/llm/waiting"
+                                | "/v2/elasticity/llm/delivery"
+                        )
+                    {
+                        return Ok::<_, Infallible>(model_wake(&coordinator, request).await);
+                    }
                     let result = if request.uri().path().starts_with("/v1/node-upgrades/")
                         || request
                             .uri()
@@ -308,6 +493,83 @@ pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::i
                             Err(_) => Err(Status::invalid_argument(
                                 "upgrade body exceeds limit or cannot be read",
                             )),
+                        }
+                    } else if request.method() == Method::GET
+                        && request.uri().path().trim_end_matches('/') == "/v2/elasticity/events"
+                    {
+                        let rx = coordinator.subscribe_elasticity_events();
+                        return Ok::<_, Infallible>(sse_response(rx));
+                    } else if request.uri().path().starts_with("/v2/elasticity/") {
+                        let (parts, body) = request.into_parts();
+                        let mut query = HashMap::new();
+                        let mut duplicate_query = false;
+                        for (key, value) in
+                            url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes())
+                        {
+                            if query.insert(key.into_owned(), value.into_owned()).is_some() {
+                                duplicate_query = true;
+                                break;
+                            }
+                        }
+                        if duplicate_query {
+                            return Ok::<_, Infallible>(response(Err(Status::invalid_argument(
+                                "duplicate query parameter",
+                            ))));
+                        }
+                        match Limited::new(body, 262_144).collect().await {
+                            Ok(body) => {
+                                let raw = body.to_bytes();
+                                let parsed = if raw.is_empty() {
+                                    Ok(Value::Null)
+                                } else {
+                                    serde_json::from_slice::<Value>(&raw)
+                                };
+                                match parsed {
+                                    Ok(mut value) => {
+                                        if let Err(error) =
+                                            merge_elasticity_headers(&parts.headers, &mut value)
+                                        {
+                                            return Ok::<_, Infallible>(response(Err(
+                                                adx_protocol::status(error),
+                                            )));
+                                        }
+                                        match coordinator
+                                            .elasticity_http(
+                                                &parts.method,
+                                                parts.uri.path(),
+                                                &query,
+                                                value,
+                                            )
+                                            .await
+                                        {
+                                            Ok((status, payload)) => {
+                                                return Ok::<_, Infallible>(json_response(
+                                                    status, payload,
+                                                ));
+                                            }
+                                            Err(error) => {
+                                                return Ok::<_, Infallible>(response(Err(
+                                                    adx_protocol::status(error),
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        return Ok::<_, Infallible>(response(Err(
+                                            Status::invalid_argument(
+                                                "JSON elasticity request required",
+                                            ),
+                                        )));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                return Ok::<_, Infallible>(response(Err(
+                                    Status::invalid_argument(
+                                        "elasticity body exceeds limit or cannot be read",
+                                    ),
+                                )));
+                            }
                         }
                     } else {
                         dispatch(&coordinator, request.method(), request.uri()).await

@@ -109,6 +109,19 @@ struct Config {
     /// Egress data plane of this node; absent on nodes without one.
     #[serde(default)]
     egress: Option<adxlet::egress_config::EgressSection>,
+    /// Optional host UUID file path (defaults to `/sys/class/dmi/id/product_uuid`), enabling
+    /// multi-node Stage 2 simulation on a single host without mutating DMI.
+    #[serde(default)]
+    host_uuid_path: Option<PathBuf>,
+    /// Optional parent cgroup path for multi-node sandbox isolation on a single host.
+    #[serde(default)]
+    sandbox_parent_cgroup: Option<PathBuf>,
+    /// Optional emergency memory headroom in basis points (0..=5000).
+    #[serde(default)]
+    emergency_headroom_bps: Option<u32>,
+    /// Optional native WP-1B dynamic memory controller configuration.
+    #[serde(default)]
+    dynamic_memory: Option<adxlet::dynamic_memory::DynamicMemoryConfig>,
 }
 fn reconciliation_full_interval() -> u64 {
     60
@@ -340,6 +353,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("platform_ingress_sources must not be empty".into());
     }
+    if let Some(parent_cgroup) = &config.sandbox_parent_cgroup {
+        if !parent_cgroup.is_absolute()
+            || parent_cgroup
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err("sandbox_parent_cgroup must be an absolute path without '..'".into());
+        }
+    }
+    if let Some(bps) = config.emergency_headroom_bps {
+        if bps > adx_core::MAX_EMERGENCY_HEADROOM_BPS {
+            return Err("emergency_headroom_bps must be <= 5000".into());
+        }
+    }
+    if config.sandbox_parent_cgroup.is_none()
+        || !config
+            .dynamic_memory
+            .as_ref()
+            .is_some_and(|d| d.enabled && d.sample_interval_ms <= 1000)
+    {
+        return Err("measured admission requires sandbox_parent_cgroup and dynamic_memory enabled at <= 1000 ms".into());
+    }
+    if let Some(dm) = &config.dynamic_memory {
+        dm.validate()?;
+        if !dm.state_file.as_deref().is_some_and(|path| {
+            path.is_absolute()
+                && path.file_name().is_some()
+                && !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        }) {
+            return Err("measured admission requires an absolute dynamic_memory.state_file on persistent node storage".into());
+        }
+    }
     if config.sandboxd_socket.is_none() && config.jiuwenbox.is_none() {
         return Err("configure sandboxd_socket and/or jiuwenbox".into());
     }
@@ -405,6 +452,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(_) => {
                 tokio::select! {
                     _ = tokio::time::sleep(period) => {}
+                    _ = preserve.recv() => return Ok(()),
                     _ = shutdown() => return Ok(()),
                 }
             }
@@ -429,8 +477,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(journal) => journal.clone(),
         None => sink.clone(),
     };
-    let mut coordinator = pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
+    let mut coordinator =
+        pb::coordinator_service_client::CoordinatorServiceClient::new(channel.clone());
+    let memory_batch_client = Arc::new(adxlet::dynamic_memory::GrpcMemoryCoordinatorClient::new(
+        channel,
+        report_timeout,
+    )?);
     let mut env = config.execd_env;
+    env.insert("ADX_NODE_ID".into(), config.node_id.clone());
     if config.checkpoint_dir.is_some() || config.checkpoint_storage.is_some() {
         env.entry("ADX_EXECD_CONTROL_SOCKET_PATH".into())
             .or_insert_with(|| "/tmp/adx".into());
@@ -490,6 +544,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         network_baseline: config.network_baseline,
         network_peer_aliases: config.network_peer_aliases,
         platform_ingress_sources: config.platform_ingress_sources,
+        node_id: Some(config.node_id.clone()),
+        sandbox_parent_cgroup: config.sandbox_parent_cgroup.clone(),
     };
     let jiuwenbox = match config.jiuwenbox {
         Some(backend) => Some(Jiuwenbox::connect(backend, runtime_config.clone()).await?),
@@ -501,10 +557,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             result = connect_when_ready(socket, runtime_config,
                 Duration::from_secs(config.runtime_ready_timeout_seconds),
                 period) => result?,
+            // The supervisor can request a preserving stop before sandboxd
+            // becomes ready. No local executions have been admitted yet.
+            _ = preserve.recv() => return Ok(()),
             _ = shutdown() => return Ok(()),
         }),
         None => None,
     };
+    let sandboxd_for_memory = sandboxd.clone();
     let runtime = Arc::new(RuntimeRouter::new(sandboxd, jiuwenbox)?);
     // The sandboxd network plugin may create the configured bridge during
     // initialization. Bind only after backend readiness, before admitting work.
@@ -575,6 +635,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         manager.configure_pressure(pressure.resources(), pressure.paths().unwrap_or_default());
     }
     let manager = Arc::new(manager);
+    if let Some(bps) = config.emergency_headroom_bps {
+        manager.set_emergency_headroom_bps(bps)?;
+    }
+    let dynamic_memory_controller = match (&config.dynamic_memory, sandboxd_for_memory) {
+        (Some(dm_cfg), Some(sb)) if dm_cfg.enabled => Some(Arc::new(
+            adxlet::dynamic_memory::DynamicMemoryController::open(
+                manager.clone(),
+                Arc::new(sb),
+                memory_batch_client.clone(),
+                dm_cfg.clone(),
+                config.node_id.clone(),
+                session_id.clone(),
+                1,
+            )?
+            .with_parent_cgroup_path(config.sandbox_parent_cgroup.clone()),
+        )),
+        _ => None,
+    };
     if std::env::var("ADX_NODE_UPGRADE_ISOLATED").as_deref() == Ok("true") {
         manager.isolate_upgrade_bootstrap()?;
     }
@@ -586,6 +664,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 adx_observability::warn!("waiting for first valid capacity observation: {error}");
                 tokio::select! {
                     _ = tokio::time::sleep(period) => {}
+                    _ = preserve.recv() => return Ok(()),
                     _ = shutdown() => return Ok(()),
                 }
             }
@@ -626,13 +705,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     labels.remove(NODE_HOST_UUID_LABEL);
     labels.remove(NODE_INLINE_ACCESS_LABEL);
-    match read_host_uuid(Path::new(DMI_HOST_UUID_PATH)) {
+    let host_uuid_file = config
+        .host_uuid_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DMI_HOST_UUID_PATH));
+    match read_host_uuid(host_uuid_file) {
         Ok(host_uuid) => {
             labels.insert(NODE_HOST_UUID_LABEL.into(), host_uuid.to_string());
         }
         Err(error) => adx_observability::warn!(
             node_id = %config.node_id,
-            path = DMI_HOST_UUID_PATH,
+            path = %host_uuid_file.display(),
             %error,
             "worker host UUID unavailable; registration will preserve any existing scheduling pause"
         ),
@@ -841,6 +924,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let channel =
                             coordinator_channel(&client_tls, &found.address, report_timeout)?;
                         sink.reconnect(channel.clone())?;
+                        memory_batch_client.reconnect(channel.clone())?;
                         coordinator =
                             pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
                         reporting.reconnect(coordinator.clone()).await?;
@@ -915,6 +999,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok::<(), tonic::transport::Error>(())
     };
+    let dynamic_memory_loop = async {
+        if let Some(controller) = &dynamic_memory_controller {
+            // Before catalog adoption an empty local inventory says nothing about
+            // live runtimes. Do not prune persisted bindings or acknowledge takeover.
+            while manager.retained_runtime_ids().is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            controller.clone().run().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     let services = async {
         tokio::select! {
             result = control_server => result?,
@@ -926,6 +1022,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             result = metrics => result?,
             _ = claim_retries => {}
             _ = monitoring => {}
+            _ = dynamic_memory_loop => {}
             _ = log_gc => {}
             result = admin => result.map_err(|error| -> Box<dyn std::error::Error> { error })?,
         }
@@ -1232,5 +1329,52 @@ mod tests {
     #[test]
     fn execd_readiness_poll_keeps_startup_jitter_below_twenty_milliseconds() {
         assert!(execd_ready_poll_interval() <= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn optional_stage2_multinode_and_dynamic_memory_config_fields_are_backward_compatible() {
+        let mut base: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node-jiuwenbox.json"
+        )))
+        .unwrap();
+        let obj = base.as_object_mut().unwrap();
+        obj.insert(
+            "host_uuid_path".into(),
+            serde_json::json!("/tmp/node1-uuid"),
+        );
+        obj.insert(
+            "sandbox_parent_cgroup".into(),
+            serde_json::json!("/sys/fs/cgroup/adx-node1.slice"),
+        );
+        obj.insert("emergency_headroom_bps".into(), serde_json::json!(1500));
+        obj.insert(
+            "dynamic_memory".into(),
+            serde_json::json!({
+                "enabled": true,
+                "sample_interval_ms": 250,
+                "shrink_per_mille": 600,
+                "target_per_mille": 780,
+                "grow_per_mille": 860,
+                "high_per_mille": 920
+            }),
+        );
+        let parsed: Config = serde_json::from_value(base).unwrap();
+        assert_eq!(
+            parsed.host_uuid_path.as_deref(),
+            Some(Path::new("/tmp/node1-uuid"))
+        );
+        assert_eq!(
+            parsed.sandbox_parent_cgroup.as_deref(),
+            Some(Path::new("/sys/fs/cgroup/adx-node1.slice"))
+        );
+        assert_eq!(parsed.emergency_headroom_bps, Some(1500));
+        assert!(parsed.dynamic_memory.as_ref().unwrap().enabled);
+        parsed.dynamic_memory.as_ref().unwrap().validate().unwrap();
+        assert_eq!(
+            parsed.max_concurrent_checkpoints,
+            adxlet::DEFAULT_MAX_CONCURRENT_CHECKPOINTS
+        );
+        assert_eq!(adxlet::DEFAULT_MAX_CONCURRENT_CHECKPOINTS, 4);
     }
 }

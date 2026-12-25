@@ -83,6 +83,15 @@ impl RuntimeRouter {
                 .ok_or_else(|| Error::Invalid("sandboxd backend is not configured".into()))?)
         }
     }
+    fn class_for_spec(&self, spec: &EnvironmentSpec) -> Result<&dyn RuntimeDriver> {
+        if spec.is_elastic_memory() && matches!(spec.runtime_class.as_str(), "supervisor" | "conch")
+        {
+            return Err(Error::Invalid(
+                "elastic memory is unsupported on unverified backend jiuwenbox".into(),
+            ));
+        }
+        self.class(&spec.runtime_class)
+    }
     async fn owner(&self, id: &str) -> Result<&dyn RuntimeDriver> {
         if let Some(runtime) = &self.jiuwenbox {
             if runtime.owns(id).await? {
@@ -135,7 +144,7 @@ impl RuntimeDriver for RuntimeRouter {
         generation: u64,
         devices: &[DeviceAllocation],
     ) -> Result<IpAddr> {
-        self.class(&launch.spec.runtime_class)?
+        self.class_for_spec(launch.spec)?
             .start(launch, id, generation, devices)
             .await
     }
@@ -165,7 +174,7 @@ impl RuntimeDriver for RuntimeRouter {
         trace.attribute("sandbox.backend", launch.spec.runtime_class.clone());
         trace
             .run(async {
-                let driver = self.class(&launch.spec.runtime_class)?;
+                let driver = self.class_for_spec(launch.spec)?;
                 let result = driver
                     .start_with_deadline(launch, id, generation, devices, deadline)
                     .await;
@@ -304,7 +313,7 @@ impl RuntimeDriver for RuntimeRouter {
         devices: &[DeviceAllocation],
         path: &Path,
     ) -> Result<IpAddr> {
-        self.class(&launch.spec.runtime_class)?
+        self.class_for_spec(launch.spec)?
             .restore(launch, id, generation, devices, path)
             .await
     }
@@ -317,8 +326,22 @@ impl RuntimeDriver for RuntimeRouter {
         path: &Path,
         origin: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<IpAddr> {
-        self.class(&launch.spec.runtime_class)?
+        self.class_for_spec(launch.spec)?
             .restore_from(launch, id, generation, devices, path, origin)
+            .await
+    }
+    async fn restore_from_with_memory(
+        &self,
+        launch: crate::RuntimeLaunch<'_>,
+        id: &str,
+        generation: u64,
+        devices: &[DeviceAllocation],
+        path: &Path,
+        origin: Option<&adx_core::runtime::RuntimeIdentity>,
+        memory: crate::RestoreMemoryEnvelope,
+    ) -> Result<IpAddr> {
+        self.class_for_spec(launch.spec)?
+            .restore_from_with_memory(launch, id, generation, devices, path, origin, memory)
             .await
     }
     async fn restore_from_with_deadline(
@@ -330,8 +353,37 @@ impl RuntimeDriver for RuntimeRouter {
         source: RestoreSource<'_>,
         deadline: Instant,
     ) -> Result<IpAddr> {
-        self.class(&launch.spec.runtime_class)?
+        self.class_for_spec(launch.spec)?
             .restore_from_with_deadline(launch, id, generation, devices, source, deadline)
+            .await
+    }
+    fn memory_lease(&self, runtime_id: &str) -> Option<crate::sandboxd::SandboxMemoryLease> {
+        self.sandboxd
+            .as_ref()
+            .and_then(|sb| sb.memory_lease(runtime_id))
+    }
+    async fn drop_restore_peak_after_shim_ack(
+        &self,
+        runtime_id: &str,
+        writer_epoch: u64,
+        expected_seq: u64,
+        op_id: &str,
+        exec_memory_bytes: u64,
+        shim_ack_generation: u64,
+        target_generation: u64,
+    ) -> Result<crate::sandboxd::proto::UpdateMemoryLimitsResponse> {
+        self.sandboxd
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("sandboxd backend is not configured".into()))?
+            .drop_restore_peak_after_shim_ack(
+                runtime_id,
+                writer_epoch,
+                expected_seq,
+                op_id,
+                exec_memory_bytes,
+                shim_ack_generation,
+                target_generation,
+            )
             .await
     }
 }

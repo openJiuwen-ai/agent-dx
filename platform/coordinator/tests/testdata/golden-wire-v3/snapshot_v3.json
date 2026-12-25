@@ -1,0 +1,470 @@
+{
+  "cluster": "c-prod-v3",
+  "schema": 3,
+  "epoch": 7,
+  "durable_revision": 4201,
+  "queue_seq": 88,
+  "live_seq": 915,
+  "as_of": 1797481945490,
+  "complete": true,
+  "queue_rebuilt": true,
+  "pools": [
+    {
+      "pool_id": "np-runsc-elastic",
+      "runtime": "runsc",
+      "membership_revision": 4190,
+      "demand_revision": 4201,
+      "debt_seq": 312,
+      "logical_active": {
+        "normal": {
+          "cpu_milli": 18000,
+          "memory_bytes": 40802189312,
+          "disk_bytes": 0,
+          "cpuMilli": 18000,
+          "memoryMiB": 38912
+        },
+        "drain": {
+          "cpu_milli": 2000,
+          "memory_bytes": 4294967296,
+          "disk_bytes": 0,
+          "cpuMilli": 2000,
+          "memoryMiB": 4096
+        },
+        "future": {
+          "cpu_milli": 0,
+          "memory_bytes": 0,
+          "disk_bytes": 0,
+          "cpuMilli": 0,
+          "memoryMiB": 0
+        },
+        "parked_active": {
+          "cpu_milli": 2000,
+          "memory_bytes": 4294967296,
+          "disk_bytes": 0,
+          "cpuMilli": 2000,
+          "memoryMiB": 4096
+        },
+        "total": {
+          "cpu_milli": 22000,
+          "memory_bytes": 49392123904,
+          "disk_bytes": 0,
+          "cpuMilli": 22000,
+          "memoryMiB": 47104
+        }
+      },
+      "parked_active": {
+        "cpu_milli": 2000,
+        "memory_bytes": 4294967296,
+        "disk_bytes": 0,
+        "cpuMilli": 2000,
+        "memoryMiB": 4096
+      },
+      "parked_count": 1,
+      "dormant_count": 0,
+      "wake_count": 0,
+      "bridge_debt": {
+        "cpu_milli": 2000,
+        "memory_bytes": 4294967296,
+        "disk_bytes": 0,
+        "cpuMilli": 2000,
+        "memoryMiB": 4096
+      },
+      "transient_peak_held": {
+        "cpu_milli": 0,
+        "memory_bytes": 3221225472,
+        "disk_bytes": 0,
+        "cpuMilli": 0,
+        "memoryMiB": 3072
+      },
+      "pool_future_free": {
+        "cpu_milli": 4000,
+        "memory_bytes": 8589934592,
+        "disk_bytes": 0,
+        "cpuMilli": 4000,
+        "memoryMiB": 8192
+      },
+      "max_restore": {
+        "cpu_milli": 2000,
+        "memory_bytes": 7516192768,
+        "disk_bytes": 0,
+        "cpuMilli": 2000,
+        "memoryMiB": 7168
+      },
+      "ambiguous": false,
+      "nodes": [
+        {
+          "id": "node-a",
+          "uid": "11111111-1111-1111-1111-111111111111",
+          "host_uuid": "aaaaaaaa-1111-1111-1111-111111111111",
+          "instance": "i-bp1nodea000001",
+          "session": "sess-node-a-001",
+          "pool_id": "np-runsc-elastic",
+          "runtime_classes": ["runsc"],
+          "admission": {
+            "scheduling_paused": false,
+            "accepting_allocations": false,
+            "routable": true,
+            "admission_blockers": ["memory_pressure"]
+          },
+          "emergency_headroom_bps": 1500,
+          "emergency_headroom": {
+            "cpu_milli": 0,
+            "memory_bytes": 7730941133,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 7373
+          },
+          "capacity": {
+            "cpu_milli": 30000,
+            "memory_bytes": 51539607552,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 30000,
+            "memoryMiB": 49152
+          },
+          "schedulable_capacity": {
+            "cpu_milli": 30000,
+            "memory_bytes": 43808666419,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 30000,
+            "memoryMiB": 41779
+          },
+          "physical_held": {
+            "cpu_milli": 20000,
+            "memory_bytes": 45097156608,
+            "disk_bytes": 0,
+            "cpuMilli": 20000,
+            "memoryMiB": 43008
+          },
+          "migration_exec_reserved": {
+            "cpu_milli": 2000,
+            "memory_bytes": 4294967296,
+            "disk_bytes": 0,
+            "cpuMilli": 2000,
+            "memoryMiB": 4096
+          },
+          "transient_peak_held": {
+            "cpu_milli": 0,
+            "memory_bytes": 3221225472,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 3072
+          },
+          "held_resources": {
+            "cpu_milli": 20000,
+            "memory_bytes": 48318382080,
+            "disk_bytes": 0,
+            "cpuMilli": 20000,
+            "memoryMiB": 46080
+          },
+          "physical_free": {
+            "cpu_milli": 10000,
+            "memory_bytes": 3221225472,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 10000,
+            "memoryMiB": 3072
+          },
+          "steady_free": {
+            "cpu_milli": 10000,
+            "memory_bytes": 6442450944,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 10000,
+            "memoryMiB": 6144
+          },
+          "schedulable_free": {
+            "cpu_milli": 10000,
+            "memory_bytes": 0,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 10000,
+            "memoryMiB": 0
+          },
+          "emergency_used_bytes": 4509715661,
+          "node_fence": 14,
+          "occupancy_seq": 145,
+          "memory_seq": 890,
+          "tombstoned": false,
+          "blocked_non_migratable": false,
+          "blocker_version": 0,
+          "source_refs": 0,
+          "target_refs": 1,
+          "holds": [
+            {
+              "reservation_id": "res-f2a3b4c5d6e708192a3b4c5d6e7f8091-a1",
+              "environment_id": "env-parked-1",
+              "op_id": "f2a3b4c5d6e708192a3b4c5d6e7f8091",
+              "attempt": 1,
+              "role": "target",
+              "stage": "restoring",
+              "exec": {
+                "cpu_milli": 2000,
+                "memory_bytes": 4294967296,
+                "disk_bytes": 0,
+                "cpuMilli": 2000,
+                "memoryMiB": 4096
+              },
+              "restore_peak": {
+                "cpu_milli": 0,
+                "memory_bytes": 3221225472,
+                "disk_bytes": 0,
+                "cpuMilli": 0,
+                "memoryMiB": 3072
+              }
+            }
+          ]
+        },
+        {
+          "id": "node-b",
+          "uid": "22222222-2222-2222-2222-222222222222",
+          "host_uuid": "bbbbbbbb-2222-2222-2222-222222222222",
+          "instance": "i-bp1nodeb000002",
+          "session": "sess-node-b-002",
+          "pool_id": "np-runsc-elastic",
+          "runtime_classes": ["runsc"],
+          "admission": {
+            "scheduling_paused": true,
+            "accepting_allocations": false,
+            "routable": true,
+            "admission_blockers": ["draining"]
+          },
+          "emergency_headroom_bps": 1500,
+          "emergency_headroom": {
+            "cpu_milli": 0,
+            "memory_bytes": 7730941133,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 7373
+          },
+          "capacity": {
+            "cpu_milli": 30000,
+            "memory_bytes": 51539607552,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 30000,
+            "memoryMiB": 49152
+          },
+          "schedulable_capacity": {
+            "cpu_milli": 30000,
+            "memory_bytes": 43808666419,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 30000,
+            "memoryMiB": 41779
+          },
+          "physical_held": {
+            "cpu_milli": 2000,
+            "memory_bytes": 4294967296,
+            "disk_bytes": 0,
+            "cpuMilli": 2000,
+            "memoryMiB": 4096
+          },
+          "migration_exec_reserved": {
+            "cpu_milli": 0,
+            "memory_bytes": 0,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 0
+          },
+          "transient_peak_held": {
+            "cpu_milli": 0,
+            "memory_bytes": 0,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 0
+          },
+          "held_resources": {
+            "cpu_milli": 2000,
+            "memory_bytes": 4294967296,
+            "disk_bytes": 0,
+            "cpuMilli": 2000,
+            "memoryMiB": 4096
+          },
+          "physical_free": {
+            "cpu_milli": 28000,
+            "memory_bytes": 47244640256,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 28000,
+            "memoryMiB": 45056
+          },
+          "steady_free": {
+            "cpu_milli": 28000,
+            "memory_bytes": 47244640256,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 28000,
+            "memoryMiB": 45056
+          },
+          "schedulable_free": {
+            "cpu_milli": 28000,
+            "memory_bytes": 39513699123,
+            "disk_bytes": 107374182400,
+            "cpuMilli": 28000,
+            "memoryMiB": 37683
+          },
+          "emergency_used_bytes": 0,
+          "node_fence": 9,
+          "occupancy_seq": 41,
+          "memory_seq": 210,
+          "tombstoned": false,
+          "blocked_non_migratable": false,
+          "blocker_version": 0,
+          "source_refs": 0,
+          "target_refs": 0,
+          "active_drain_op_id": "drain-consolidate-2",
+          "holds": []
+        }
+      ],
+      "pending": [],
+      "active_drains": [
+        {
+          "drain_op_id": "drain-consolidate-2",
+          "mode": "consolidate",
+          "node_id": "node-b",
+          "node_uid": "22222222-2222-2222-2222-222222222222",
+          "host_uuid": "bbbbbbbb-2222-2222-2222-222222222222",
+          "node_session": "sess-node-b-002",
+          "node_fence": 9,
+          "epoch": 7,
+          "expires_at_unix_seconds": 1797482245
+        }
+      ],
+      "pressure_alerts": [
+        {
+          "pressure_id": "press-node-a-42",
+          "node_id": "node-a",
+          "node_session": "sess-node-a-001",
+          "pressure_seq": 42,
+          "deficit_bytes": 4509715661,
+          "urgency": "high",
+          "as_of_ms": 1797481945490,
+          "expires_at_unix_ms": 1797481960490,
+          "clear_when_schedulable_free_bytes_ge": 1073741824
+        }
+      ],
+      "environment_owners": {
+        "env-normal-1": "normal",
+        "env-drain-1": "drain",
+        "env-parked-1": "parked_active"
+      },
+      "environments": [
+        {
+          "environment_id": "env-normal-1",
+          "tenant_id": "tenant-alpha",
+          "node_id": "node-a",
+          "node_session": "sess-node-a-001",
+          "generation": 4,
+          "state": "running",
+          "held": {
+            "cpu_milli": 18000,
+            "memory_bytes": 40802189312,
+            "disk_bytes": 0,
+            "cpuMilli": 18000,
+            "memoryMiB": 38912
+          },
+          "held_resources": {
+            "cpu_milli": 18000,
+            "memory_bytes": 40802189312,
+            "disk_bytes": 0,
+            "cpuMilli": 18000,
+            "memoryMiB": 38912
+          },
+          "restore_peak_estimate": {
+            "cpu_milli": 0,
+            "memory_bytes": 536870912,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 512
+          },
+          "migratable": true,
+          "detached": false,
+          "active_obligation": false
+        },
+        {
+          "environment_id": "env-drain-1",
+          "tenant_id": "tenant-alpha",
+          "node_id": "node-b",
+          "node_session": "sess-node-b-002",
+          "generation": 2,
+          "state": "running",
+          "held": {
+            "cpu_milli": 2000,
+            "memory_bytes": 4294967296,
+            "disk_bytes": 0,
+            "cpuMilli": 2000,
+            "memoryMiB": 4096
+          },
+          "held_resources": {
+            "cpu_milli": 2000,
+            "memory_bytes": 4294967296,
+            "disk_bytes": 0,
+            "cpuMilli": 2000,
+            "memoryMiB": 4096
+          },
+          "restore_peak_estimate": {
+            "cpu_milli": 0,
+            "memory_bytes": 536870912,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 512
+          },
+          "migratable": true,
+          "detached": false,
+          "active_obligation": false
+        },
+        {
+          "environment_id": "env-parked-1",
+          "tenant_id": "tenant-alpha",
+          "node_id": null,
+          "node_session": null,
+          "generation": 5,
+          "state": "paused",
+          "held": {
+            "cpu_milli": 2000,
+            "memory_bytes": 4294967296,
+            "disk_bytes": 0,
+            "cpuMilli": 2000,
+            "memoryMiB": 4096
+          },
+          "held_resources": {
+            "cpu_milli": 2000,
+            "memory_bytes": 4294967296,
+            "disk_bytes": 0,
+            "cpuMilli": 2000,
+            "memoryMiB": 4096
+          },
+          "restore_peak_estimate": {
+            "cpu_milli": 0,
+            "memory_bytes": 3221225472,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 3072
+          },
+          "migratable": false,
+          "detached": true,
+          "active_obligation": true
+        }
+      ],
+      "active_migrations": [
+        {
+          "op_id": "f2a3b4c5d6e708192a3b4c5d6e7f8091",
+          "attempt": 1,
+          "environment_id": "env-parked-1",
+          "target_node_id": "node-a",
+          "target_node_session": "sess-node-a-001",
+          "stage": "restoring",
+          "target_exec_held": true,
+          "target_peak_held": true,
+          "exec": {
+            "cpu_milli": 2000,
+            "memory_bytes": 4294967296,
+            "disk_bytes": 0,
+            "cpuMilli": 2000,
+            "memoryMiB": 4096
+          },
+          "restore_peak": {
+            "cpu_milli": 0,
+            "memory_bytes": 3221225472,
+            "disk_bytes": 0,
+            "cpuMilli": 0,
+            "memoryMiB": 3072
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -42,6 +42,9 @@ service CoordinatorService {
   // Node-owned state decisions are persisted by Coordinator. This does not transfer
   // ownership of the Environment lifecycle to Coordinator.
   rpc CommitEnvironment(CommitEnvironmentRequest) returns (CommitEnvironmentResponse);
+  // Batched dynamic working-set memory reports, readback confirms, and pending
+  // directive queries from adxlet (shares handler with HTTP POST /v2/elasticity/nodes/{id}/memory/batch).
+  rpc ReportMemoryBatch(MemoryBatchRequest) returns (MemoryBatchResponse);
 }
 
 message GetCapabilitiesRequest {}
@@ -82,6 +85,11 @@ service NodeService {
   rpc CreateSnapshot(CreateSnapshotRequest) returns (CreateSnapshotResponse);
   rpc CollectSnapshot(CollectSnapshotRequest) returns (CollectSnapshotResponse);
   rpc CollectCheckpointCleanup(CollectCheckpointCleanupRequest) returns (CollectCheckpointCleanupResponse);
+  // Authorized C5 elasticity execution RPCs (Coordinator -> adxlet -> sandboxd).
+  rpc ElasticityPauseCheckpoint(ElasticityPauseCheckpointRequest) returns (ElasticityPauseCheckpointResponse);
+  rpc ElasticityRestore(ElasticityRestoreRequest) returns (ElasticityRestoreResponse);
+  rpc ElasticityShimWake(ElasticityShimWakeRequest) returns (ElasticityShimWakeResponse);
+  rpc ElasticityDropPeak(ElasticityDropPeakRequest) returns (ElasticityDropPeakResponse);
 }
 
 message NodeGetEnvironmentControlRequest {
@@ -110,6 +118,10 @@ message RecoverEnvironmentRequest {
   uint64 coordinator_epoch = 4;
   reserved 5;
   reserved "access";
+  // Authorized execution memory limit (exec) for dynamic memory restore.
+  optional uint64 booked_memory_bytes = 7;
+  // Transient restore peak allowance added on top of booked_memory_bytes during restore.
+  optional uint64 restore_peak_bytes = 8;
 }
 message EnsureRunningRequest {
   string environment_id = 1; CallerContext caller = 2; reserved 3;
@@ -465,7 +477,13 @@ message ListDeniedHostPathsResponse {
   uint64 revision = 2;
 }
 message GetSchedulingQueueRequest {}
-message PendingEnvironment { EnvironmentSpec spec = 1; uint64 enqueue_time_millis = 2; }
+message PendingEnvironment {
+  EnvironmentSpec spec = 1;
+  uint64 enqueue_time_millis = 2;
+  // Transient demand for the scheduler and scaler. Spec retains hard limits.
+  Resources demand = 3;
+  bool wake = 4;
+}
 message GetSchedulingQueueResponse { repeated PendingEnvironment environments = 1; }
 message SetNodeSchedulingRequest {
   string node_id = 1;
@@ -551,4 +569,213 @@ message NodeUpgradeInspection {
   uint32 protocol_version = 17;
   bool guarded_resume = 18;
   string observed_pod_uid = 19;
+}
+
+message MemoryReportItem {
+  string environment_id = 1;
+  string assignment_id = 2;
+  uint64 generation = 3;
+  string runtime_id = 4;
+  string node_id = 5;
+  string node_session = 6;
+  uint64 sample_seq = 7;
+  uint64 usage_bytes = 8;
+  uint64 memory_limit_bytes = 9;
+  uint64 memory_high_bytes = 10;
+  bool high_event_triggered = 11;
+  uint64 oom_events = 12;
+  uint64 observed_at_unix_seconds = 13;
+  uint64 observed_at_unix_ms = 14;
+  uint64 epoch = 15;
+  string urgency = 16;
+}
+
+message MemoryConfirmItem {
+  string environment_id = 1;
+  string assignment_id = 2;
+  uint64 generation = 3;
+  string runtime_id = 4;
+  string node_id = 5;
+  string node_session = 6;
+  uint64 target_seq = 7;
+  uint64 confirmed_limit_bytes = 8;
+  uint64 confirmed_high_bytes = 9;
+  uint64 observed_current_bytes = 10;
+  uint64 epoch = 11;
+}
+
+// Parent pool observation shared by all report chunks at sent_at_unix_ms.
+message AdmissionLoad {
+  uint64 cpu_millis = 1;
+  uint64 memory_current_bytes = 2;
+  bool blocked = 3;
+  // Present only for an opted-in worker with valid PSI and no hard stop.
+  // Legacy readers still see the conservative binary blocked flag.
+  optional uint32 soft_cpu_psi_bps = 4;
+  // One sample after the sandbox parent remains pressured following reclaim.
+  // This is never permission to pause an arbitrary execution.
+  bool post_reclaim_pressure = 5;
+}
+message MemoryBatchRequest {
+  uint32 schema_version = 1;
+  string batch_id = 2;
+  string node_id = 3;
+  string node_session = 4;
+  uint64 epoch = 5;
+  uint64 sent_at_unix_ms = 6;
+  repeated MemoryReportItem reports = 7;
+  repeated MemoryConfirmItem confirms = 8;
+  // Monotonic per-adxlet restart handshake epoch; changing resets low-water window.
+  uint64 restart_session_epoch = 9;
+  // When true, response includes all outstanding pending directives for this node.
+  bool include_pending_directives = 10;
+  AdmissionLoad admission_load = 11;
+  // Read-only observations. Never enter the elastic limit writer.
+  repeated MemoryReportItem metered = 12;
+}
+
+message MemoryReportResultItem {
+  bool ok = 1;
+  string code = 2;
+  string environment_id = 3;
+  uint64 generation = 4;
+  uint64 sample_seq = 5;
+  uint64 target_seq = 6;
+  string action = 7;
+  uint64 booked_bytes = 8;
+  uint64 target_limit_bytes = 9;
+  uint64 target_high_bytes = 10;
+  bool node_accepting_allocations = 11;
+  uint64 durable_revision = 12;
+}
+
+message MemoryConfirmResultItem {
+  bool ok = 1;
+  string code = 2;
+  string environment_id = 3;
+  uint64 generation = 4;
+  uint64 target_seq = 5;
+  uint64 previous_booked_bytes = 6;
+  uint64 booked_bytes = 7;
+  uint64 freed_bytes = 8;
+  uint64 durable_revision = 9;
+}
+
+message PendingMemoryDirectiveItem {
+  string environment_id = 1;
+  string assignment_id = 2;
+  uint64 generation = 3;
+  uint64 target_seq = 4;
+  string action = 5;
+  uint64 confirmed_limit_bytes = 6;
+  uint64 confirmed_high_bytes = 7;
+  uint64 target_limit_bytes = 8;
+  uint64 target_high_bytes = 9;
+  uint64 booked_bytes = 10;
+  uint64 coordinator_epoch = 11;
+}
+
+message MemoryBatchResponse {
+  uint32 schema_version = 1;
+  string batch_id = 2;
+  string node_id = 3;
+  string node_session = 4;
+  uint64 epoch = 5;
+  uint64 memory_seq = 6;
+  uint64 durable_revision = 7;
+  bool node_accepting_allocations = 8;
+  repeated MemoryReportResultItem report_results = 9;
+  repeated MemoryConfirmResultItem confirm_results = 10;
+  repeated PendingMemoryDirectiveItem pending_directives = 11;
+}
+
+message ElasticityPauseCheckpointRequest {
+  Assignment assignment = 1;
+  string node_session_id = 2;
+  uint64 coordinator_epoch = 3;
+  string operation_id = 4;
+  uint64 expected_revision = 5;
+  uint32 timeout_seconds = 6;
+  uint64 retention_seconds = 7;
+  uint64 orch_lease_epoch = 8;
+  string orch_lease_owner = 9;
+}
+
+message ElasticityPauseCheckpointResponse {
+  EnvironmentRecord record = 1;
+  string checkpoint_id = 2;
+  string storage_alias = 3;
+  string checkpoint_location = 4;
+  uint64 checkpoint_size_bytes = 5;
+  string manifest_digest = 6;
+  string content_digest = 7;
+  string source_exit_proof = 8;
+}
+
+message ElasticityRestoreRequest {
+  EnvironmentRecord record = 1;
+  string node_session_id = 2;
+  uint64 coordinator_epoch = 3;
+  string operation_id = 4;
+  uint64 booked_memory_bytes = 5;
+  uint64 restore_peak_bytes = 6;
+  string shim_ack_file = 7;
+  string generation_file = 8;
+  uint64 orch_lease_epoch = 9;
+  string orch_lease_owner = 10;
+}
+
+message ElasticityRestoreResponse {
+  EnvironmentRecord record = 1;
+  string target_node_id = 2;
+  string target_node_session = 3;
+  string target_runtime_id = 4;
+  string target_ip = 5;
+  uint64 lease_generation = 6;
+  uint64 readback_max_bytes = 7;
+  uint64 readback_high_bytes = 8;
+  string cgroup_path = 9;
+  string sandbox_id = 10;
+}
+
+message ElasticityShimWakeRequest {
+  string environment_id = 1;
+  string runtime_id = 2;
+  string target_ip = 3;
+  string node_session_id = 4;
+  uint64 coordinator_epoch = 5;
+  uint64 target_generation = 6;
+  string generation_file = 7;
+  string shim_ack_file = 8;
+  uint32 shim_status_port = 9;
+  uint32 timeout_ms = 10;
+  uint64 orch_lease_epoch = 11;
+  string orch_lease_owner = 12;
+}
+
+message ElasticityShimWakeResponse {
+  uint64 shim_ack_generation = 1;
+  uint64 shim_ack_at_ms = 2;
+  string receipt_sha256 = 3;
+}
+
+message ElasticityDropPeakRequest {
+  string environment_id = 1;
+  string runtime_id = 2;
+  string node_session_id = 3;
+  uint64 coordinator_epoch = 4;
+  string op_id = 5;
+  uint64 target_generation = 6;
+  uint64 shim_ack_generation = 7;
+  uint64 exec_memory_bytes = 8;
+  uint64 writer_epoch = 9;
+  uint64 orch_lease_epoch = 10;
+  string orch_lease_owner = 11;
+}
+
+message ElasticityDropPeakResponse {
+  uint64 readback_memory_max_bytes = 1;
+  uint64 readback_memory_high_bytes = 2;
+  uint64 shim_ack_generation = 3;
+  uint64 applied_seq = 4;
 }

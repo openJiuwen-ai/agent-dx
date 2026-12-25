@@ -120,7 +120,7 @@ fn clone_request_does_not_turn_omitted_limits_into_scheduling_requests() {
 fn sandboxd_options_are_typed_and_preserved() {
     let spec = create_spec(json!({
         "image":"registry.example/app:v1",
-        "cpu":500,"cpu_limit":1500,"memory":256,"mem_limit":512,
+        "cpu":1500,"cpu_limit":1500,"memory":512,"mem_limit":512,
         "storageMb":32,"storage_limit_mb":64,
         "failover":true,"inheritEntrypoint":true,
         "ports":["8080"],
@@ -1139,6 +1139,42 @@ fn termination_evidence_is_retained_verbatim() {
     assert_eq!(quota.quota_bytes, 1_099_511_627_776);
     assert_eq!(quota.usage_bytes, 1_154_483_189_186);
     assert_eq!(quota.sampled_at_unix_millis, 1_767_168_000_000);
+}
+
+#[test]
+fn public_create_rejects_elastic_bounds() {
+    // Omitted fields keep None -> backward-compatible static ceiling behavior.
+    let static_spec = create_spec(
+        json!({"image": "image", "cpu": 250, "memory": 1024}),
+        &caller(),
+    )
+    .unwrap();
+    let static_exec = static_spec.execution.unwrap();
+    assert_eq!(static_exec.birth_memory_bytes, None);
+    assert_eq!(static_exec.floor_memory_bytes, None);
+
+    // Formerly valid small hints and invalid bounds are equally unsupported.
+    for invalid_payload in [
+        json!({"image":"image","memory":512,"birth_memory_bytes":256<<20}),
+        json!({"image":"image","memory":512,"floorMemoryMiB":128}),
+        json!({"image": "image", "memory": 512, "birth_memory_bytes": 0}),
+        json!({"image": "image", "memory": 512, "floor_memory_bytes": -1}),
+        json!({"image": "image", "memory": 512, "birthMemoryMiB": 1024}),
+        json!({"image": "image", "memory": 512, "birthMemoryMiB": 256, "floorMemoryMiB": 300}),
+        json!({
+            "image": "image",
+            "memory": 1024,
+            "birth_memory_bytes": 256 * 1_048_576_i64,
+            "birthMemoryMiB": 300
+        }),
+    ] {
+        let err = create_spec(invalid_payload.clone(), &caller()).unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "expected InvalidArgument for {invalid_payload}"
+        );
+    }
 }
 
 #[test]

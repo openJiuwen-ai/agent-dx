@@ -353,6 +353,7 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
     remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
     list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
+    report_memory_batch(MemoryBatchRequest) -> MemoryBatchResponse,
 ]);
 
 #[tonic::async_trait]
@@ -909,4 +910,8 @@ service_impl!(pb::node_service_server::NodeService, {
     create_snapshot(CreateSnapshotRequest) -> CreateSnapshotResponse,
     collect_snapshot(CollectSnapshotRequest) -> CollectSnapshotResponse,
     collect_checkpoint_cleanup(CollectCheckpointCleanupRequest) -> CollectCheckpointCleanupResponse,
+    elasticity_pause_checkpoint(ElasticityPauseCheckpointRequest) -> ElasticityPauseCheckpointResponse,
+    elasticity_restore(ElasticityRestoreRequest) -> ElasticityRestoreResponse,
+    elasticity_shim_wake(ElasticityShimWakeRequest) -> ElasticityShimWakeResponse,
+    elasticity_drop_peak(ElasticityDropPeakRequest) -> ElasticityDropPeakResponse,
 ]);

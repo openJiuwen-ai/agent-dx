@@ -1215,23 +1215,23 @@ components:
           format: int64
           minimum: 0
           default: 1000
-          description: CPU request in millicores. With an explicit cluster oversubscription policy, new creates derive the request from cpu_limit (falling back to cpu) divided by the CPU ratio, rounded up. Without that policy the caller request is preserved. Snapshot-based creates resolve source defaults before applying the same policy.
+          description: CPU limit in millicores. If cpu_limit is also positive the values must match.
         cpu_limit:
           type: integer
           format: int64
           minimum: 0
-          description: Execution CPU limit in millicores; zero follows cpu for fresh creates. With an explicit cluster oversubscription policy, a positive limit determines the scheduling request; otherwise a limit below cpu is rejected. For snapshot-based creates with the policy enabled, an explicit request supplies an omitted/zero limit; otherwise the saved limit is inherited.
+          description: Compatibility alias for the CPU limit. Zero follows cpu.
         memory:
           type: integer
           format: int64
           minimum: 0
           default: 2048
-          description: Memory request in MiB. With an explicit cluster oversubscription policy, new creates derive the request from mem_limit (falling back to memory) in bytes divided by the memory ratio, rounded up. Without that policy the caller request is preserved. Snapshot-based creates resolve source defaults before applying the same policy.
+          description: Memory limit in MiB. If mem_limit is also positive the values must match.
         mem_limit:
           type: integer
           format: int64
           minimum: 0
-          description: Execution memory limit in MiB; zero follows memory for fresh creates. With an explicit cluster oversubscription policy, a positive limit determines the scheduling request; otherwise a limit below memory is rejected. For snapshot-based creates with the policy enabled, an explicit request supplies an omitted/zero limit; otherwise the saved limit is inherited.
+          description: Compatibility alias for the memory limit. Zero follows memory.
         storageMb:
           type: integer
           format: int64

@@ -451,6 +451,30 @@ mod tests {
         ) -> std::result::Result<Response<pb::CollectCheckpointCleanupResponse>, Status> {
             Err(Status::unimplemented("fixture"))
         }
+        async fn elasticity_pause_checkpoint(
+            &self,
+            _: Request<pb::ElasticityPauseCheckpointRequest>,
+        ) -> std::result::Result<Response<pb::ElasticityPauseCheckpointResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
+        async fn elasticity_restore(
+            &self,
+            _: Request<pb::ElasticityRestoreRequest>,
+        ) -> std::result::Result<Response<pb::ElasticityRestoreResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
+        async fn elasticity_shim_wake(
+            &self,
+            _: Request<pb::ElasticityShimWakeRequest>,
+        ) -> std::result::Result<Response<pb::ElasticityShimWakeResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
+        async fn elasticity_drop_peak(
+            &self,
+            _: Request<pb::ElasticityDropPeakRequest>,
+        ) -> std::result::Result<Response<pb::ElasticityDropPeakResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
     }
 
     fn node_request<T>(node_id: &str, message: T) -> Request<T> {

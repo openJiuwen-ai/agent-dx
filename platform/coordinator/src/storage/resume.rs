@@ -1,7 +1,43 @@
 //! Durable demand and placement decisions share the Environment's Redis CAS.
 use super::*;
 
-enum ResumeAdmitMode {
+impl StoredEnvironment {
+    pub(crate) fn model_pause_id(&self) -> Option<&str> {
+        let r = self.result.as_ref()?;
+        if r.state != EnvironmentState::Paused
+            || r.resources_held
+            || r.assignment != self.assignment
+            || !self.spec.metered()
+            || self.invalidated
+            || self.detached_storage.is_some()
+        {
+            return None;
+        }
+        if let Some(op) = &r.last_operation {
+            return (op.kind == adx_core::LifecycleKind::Pause && op.id.starts_with("pause-llm-"))
+                .then_some(op.id.as_str());
+        }
+        let transfer = self.recovery.as_ref()?;
+        let checkpoint = r.checkpoint.as_ref()?;
+        if r.revision != 1
+            || transfer.pending
+            || !transfer.stopped_source
+            || transfer.source.environment_id != self.spec.id
+            || transfer.source.generation >= self.assignment.generation
+            || checkpoint.artifact.storage == "local"
+            || checkpoint.artifact.scope.is_empty()
+        {
+            return None;
+        }
+        transfer.model_pause_id.as_deref()
+    }
+}
+
+/// Default retry backoff after a local admission rejection (previously hardcoded to 30s).
+pub const DEFAULT_LOCAL_RESUME_RETRY_BACKOFF_SECONDS: u64 = 2;
+
+enum ResumeAdmitMode<'a> {
+    ModelWake { pause_id: &'a str, lifetime: u64 },
     CreateOrJoin,
     ExistingOnly,
 }
@@ -52,6 +88,13 @@ impl Session {
     ) -> Result<CommittedEnvironment> {
         let stored = self.get(&expected.spec.id).await?;
         if stored != *expected || !Self::retirable(&stored) {
+            return Err(Error::Conflict);
+        }
+        let [active_mig] = self
+            .store
+            .fields([membership::env_active_mig_field(&expected.spec.id)])
+            .await?;
+        if active_mig.is_some() {
             return Err(Error::Conflict);
         }
         let mut retired = stored.result.ok_or(Error::Conflict)?;
@@ -114,6 +157,25 @@ impl Session {
         .await
     }
 
+    /// The pause receipt and the new intent share the existing Environment CAS.
+    /// A delivery retry must not wake a reused name or a later user pause.
+    pub(crate) async fn admit_model_wake(
+        &self,
+        id: &str,
+        now: u64,
+        pause_id: &str,
+        lifetime: u64,
+    ) -> Result<ResumeAdmission> {
+        self.admit_resume_mode(
+            id,
+            now,
+            "",
+            None,
+            ResumeAdmitMode::ModelWake { pause_id, lifetime },
+        )
+        .await
+    }
+
     pub(crate) async fn admit_existing_resume(
         &self,
         id: &str,
@@ -129,7 +191,7 @@ impl Session {
         now: u64,
         expected_runtime_id: &str,
         run_timeout_seconds: Option<u64>,
-        mode: ResumeAdmitMode,
+        mode: ResumeAdmitMode<'_>,
     ) -> Result<ResumeAdmission> {
         let field = format!("environment:{id}");
         for _ in 0..ATTEMPTS {
@@ -144,6 +206,35 @@ impl Session {
             let mut stored: StoredEnvironment = decode(value.as_deref().ok_or(Error::NotFound)?)?;
             stored.validate()?;
             // Internal retries may advance existing demand, never recreate it.
+            if let ResumeAdmitMode::ModelWake { pause_id, lifetime } = mode {
+                if stored.creation_generation != lifetime
+                    || stored.invalidated
+                    || stored.detached_storage.is_some()
+                    || !stored.spec.metered()
+                {
+                    return Err(Error::Conflict);
+                }
+                let record = stored.result.as_ref().ok_or(Error::Conflict)?;
+                let wake_id = format!("wake-{pause_id}");
+                if record.state == EnvironmentState::Running
+                    && record.last_operation.as_ref().is_some_and(|op| {
+                        op.kind == adx_core::LifecycleKind::Resume && op.id == wake_id
+                    })
+                {
+                    return Ok(ResumeAdmission::Running(stored));
+                }
+                if stored.model_pause_id() != Some(pause_id)
+                    || stored
+                        .resume
+                        .as_ref()
+                        .is_some_and(|intent| intent.operation_id != wake_id)
+                {
+                    return Err(Error::Conflict);
+                }
+                if stored.resume.is_some() {
+                    return Ok(ResumeAdmission::Demanded(stored));
+                }
+            }
             if matches!(mode, ResumeAdmitMode::ExistingOnly) && stored.resume.is_none() {
                 return Ok(ResumeAdmission::Idle);
             }
@@ -213,7 +304,10 @@ impl Session {
             } else {
                 stored.resume = Some(ResumeIntent {
                     run_timeout_seconds,
-                    operation_id: format!("wake-{}", uuid::Uuid::new_v4()),
+                    operation_id: match mode {
+                        ResumeAdmitMode::ModelWake { pause_id, .. } => format!("wake-{pause_id}"),
+                        _ => format!("wake-{}", uuid::Uuid::new_v4()),
+                    },
                     local_rejected: false,
                     rejected_nodes: Default::default(),
                     retry_after_unix_seconds: 0,
@@ -240,6 +334,23 @@ impl Session {
         operation_id: &str,
         now: u64,
     ) -> Result<StoredEnvironment> {
+        self.reject_local_resume_with_backoff(
+            assignment,
+            operation_id,
+            now,
+            self.local_resume_retry_backoff_seconds(),
+        )
+        .await
+    }
+
+    /// Record a definitive local admission rejection with a configurable retry backoff.
+    pub async fn reject_local_resume_with_backoff(
+        &self,
+        assignment: &Assignment,
+        operation_id: &str,
+        now: u64,
+        retry_backoff_seconds: u64,
+    ) -> Result<StoredEnvironment> {
         let field = format!("environment:{}", assignment.environment_id);
         for _ in 0..ATTEMPTS {
             let [header_value, value] = self.store.fields([HEADER.into(), field.clone()]).await?;
@@ -264,7 +375,7 @@ impl Session {
             intent.local_rejected = true;
             intent.rejected_nodes.insert(assignment.node_id.clone());
             if intent.retry_after_unix_seconds == 0 {
-                intent.retry_after_unix_seconds = now.saturating_add(30);
+                intent.retry_after_unix_seconds = now.saturating_add(retry_backoff_seconds);
             }
             if self
                 .store

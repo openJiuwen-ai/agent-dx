@@ -304,6 +304,12 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
     ) -> Result<Response<pb::CommitEnvironmentResponse>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
+    async fn report_memory_batch(
+        &self,
+        _: Request<pb::MemoryBatchRequest>,
+    ) -> Result<Response<pb::MemoryBatchResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
 }
 
 pub struct Fixture {

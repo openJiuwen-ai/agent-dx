@@ -894,8 +894,12 @@ impl Api {
                 .environment_service
                 .create_with_deadline(spec, input, &request_id, &caller, Some(deadline));
             tokio::pin!(create);
+            let cancel_admission = std::env::var_os("ADX_SCALE_POOL").is_some();
             let result = loop {
                 tokio::select! {
+                    // Drop the RPC while queued. Only the Coordinator can decide
+                    // whether assignment already committed.
+                    _ = sender.closed(), if cancel_admission => return,
                     result = &mut create => break result,
                     _ = tokio::time::sleep(Duration::from_secs(10)) => {
                         let heartbeat = Frame::data(Bytes::from_static(b": heartbeat\n\n"));
@@ -1950,12 +1954,12 @@ fn scheduling_queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
         .into_iter()
         .filter_map(|pending| {
             let spec = pending.spec?;
-            let resources = spec.resources.unwrap_or_default();
+            let resources = pending.demand.or(spec.resources).unwrap_or_default();
             let mut public_resources = serde_json::Map::from_iter([
                 ("cpu".into(), json!(format!("{}m", resources.cpu_millis))),
                 (
                     "memory".into(),
-                    json!(format!("{}Mi", resources.memory_bytes / 1_048_576)),
+                    json!(format!("{}Mi", resources.memory_bytes.div_ceil(1_048_576))),
                 ),
                 (
                     "Disk".into(),
@@ -1981,7 +1985,7 @@ fn scheduling_queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
             }
             Some(json!({
                 "instanceID": spec.id,
-                "requestID": spec.id,
+                "requestID": spec.id, "kind": if pending.wake {"wake"} else {"normal"},
                 "resources": public_resources,
                 "schedulingRequirements": {"runtimeClass": spec.runtime_class},
                 "enqueueTimeMs": pending.enqueue_time_millis.to_string(),
@@ -2466,6 +2470,7 @@ mod error_contract_tests {
                         ..Default::default()
                     }),
                     enqueue_time_millis: 1,
+                    ..Default::default()
                 })
                 .collect(),
         });
@@ -2506,6 +2511,7 @@ mod error_contract_tests {
                     ..Default::default()
                 }),
                 enqueue_time_millis: 1,
+                ..Default::default()
             }],
         });
         assert_eq!(value["count"], 1);

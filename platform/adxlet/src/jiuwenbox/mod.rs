@@ -1028,6 +1028,11 @@ impl RuntimeDriver for Jiuwenbox {
         deadline: Instant,
     ) -> Result<IpAddr> {
         let spec = launch.spec;
+        if spec.is_elastic_memory() {
+            return Err(Error::Invalid(
+                "elastic memory is unsupported on unverified backend jiuwenbox".into(),
+            ));
+        }
         if Instant::now() >= deadline {
             return Err(Error::DeadlineExceeded(
                 "Jiuwenbox create expired before admission".into(),

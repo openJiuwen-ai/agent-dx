@@ -10,11 +10,15 @@ fn spec(id: &str) -> EnvironmentSpec {
 }
 
 async fn fixture() -> (cancellation_test_redis::Redis, CoordinatorRpc) {
+    fixture_for(Placement::Pack).await
+}
+
+async fn fixture_for(placement: Placement) -> (cancellation_test_redis::Redis, CoordinatorRpc) {
     let redis = cancellation_test_redis::Redis::new().await;
     let session = redis.store().await.begin(1).await.unwrap();
     let rpc = CoordinatorRpc::new(
         session,
-        Placement::Pack,
+        placement,
         Peers::network(),
         RpcClient::network(Principal::Coordinator),
         Duration::from_secs(2),
@@ -71,11 +75,20 @@ async fn register_with_labels(
     count: u64,
     labels: std::collections::BTreeMap<String, String>,
 ) {
+    register_resources(rpc, count, count, labels).await;
+}
+
+async fn register_resources(
+    rpc: &CoordinatorRpc,
+    cpu_millis: u64,
+    memory_bytes: u64,
+    labels: std::collections::BTreeMap<String, String>,
+) {
     let node = Node {
         id: "node".into(),
         capacity: adx_core::Resources {
-            cpu_millis: count,
-            memory_bytes: count,
+            cpu_millis,
+            memory_bytes,
             disk_bytes: 0,
         },
         available: true,
@@ -116,6 +129,9 @@ async fn register_with_labels(
     drop(state);
     rpc.0.changed.notify_waiters();
 }
+
+#[path = "central_batch_tests/admission_wake.rs"]
+mod admission_wake;
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
@@ -313,6 +329,7 @@ async fn actor_multiple_shards_stay_on_generic_path() {
 fn completed(spec: EnvironmentSpec) -> StoredEnvironment {
     let (reply, _result) = oneshot::channel();
     let ticket = Ticket {
+        wait: None,
         spec,
         creation: CreationSummary::new("old-request").unwrap(),
         deadline: tokio::time::Instant::now() + Duration::from_secs(4),
@@ -405,6 +422,7 @@ fn queued_ticket(
     let (reply, receiver) = oneshot::channel();
     (
         Ticket {
+            wait: None,
             spec: spec(id),
             creation: CreationSummary::new(id).unwrap(),
             deadline,
@@ -441,6 +459,39 @@ fn rotating_candidate_budget_reaches_the_tail_during_continuous_arrivals() {
     }
     assert!(seen.contains("original-00127"));
     assert_eq!(pending.next_deadline(), Some(deadline));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn external_reservation_does_not_evict_the_remaining_batch() {
+    let (_redis, rpc) = fixture().await;
+    register(&rpc, 8).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut pending = Tickets::default();
+    let mut replies = Vec::new();
+    let mut state = rpc.0.state.lock().await;
+    for i in 0..1000 {
+        let (ticket, reply) = queued_ticket(&format!("batch-{i}"), deadline);
+        assert!(admit(&mut state, &ticket).unwrap());
+        pending.insert(ticket);
+        replies.push(reply);
+    }
+    assert!(exclusively_owned(&state, &pending));
+    // Another driver has reserved work but has not published its result.
+    for _ in 0..2 {
+        state.scheduler.schedule(0).unwrap().unwrap();
+    }
+    assert_eq!(state.scheduler.pending(0), Ok(998));
+    assert!(
+        exclusively_owned(&state, &pending),
+        "evicted surviving tickets"
+    );
+    assert_eq!(pending.next_deadline(), Some(deadline));
+    state.scheduler.submit(spec("foreign")).unwrap();
+    assert_eq!(state.scheduler.pending(0), Ok(999));
+    assert!(!exclusively_owned(&state, &pending));
+    assert!(state.scheduler.cancel_pending("foreign"));
+    assert!(exclusively_owned(&state, &pending));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -661,4 +712,77 @@ async fn live_expiry_runs_worker_filters_after_state_unlock_and_exact_cancellati
     let failure = adx_protocol::scheduling_failure(&error).unwrap();
     assert_eq!(failure.node_count, 1);
     assert_eq!(failure.rejections["unlocked_diagnostic_probe"], 1);
+}
+
+#[test]
+fn lease_never_renews_expired_or_explicit_tickets() {
+    let when = tokio::time::Instant::now();
+    let initial = when + Duration::from_secs(30);
+    let max = when + Duration::from_secs(140);
+    assert_eq!(scale_deadline(when, initial, initial, None, true), initial);
+    assert_eq!(scale_deadline(when, initial, initial, Some(max), true), max);
+    assert_eq!(
+        scale_deadline(initial, initial, initial, Some(max), true),
+        initial
+    );
+    assert_eq!(
+        scale_deadline(when, max, initial, Some(max), false),
+        initial
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn dropped_rpc_cancels_before_new_capacity_can_assign() {
+    let (_redis, rpc) = fixture().await;
+    let (ctx, caller) = enabled_context(true, &rpc.0.changed);
+    let child = rpc.clone();
+    let request = tokio::spawn(WAIT.scope(ctx, async move {
+        let guard = child.create_guard("publication:abandoned".into()).await;
+        child
+            .0
+            .batch_admit(admission(spec("abandoned"), Duration::from_secs(4)), guard)
+            .await
+    }));
+    queued(&rpc, "abandoned", true).await;
+    drop(caller);
+    register(&rpc, 1).await;
+    queued(&rpc, "abandoned", false).await;
+    assert!(request.await.unwrap().is_err());
+    assert!(!rpc
+        .0
+        .state
+        .lock()
+        .await
+        .lifecycle
+        .environments
+        .contains_key("abandoned"));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn receipt_updates_both_indexes_and_failure_revokes_it() {
+    let (_redis, rpc) = fixture().await;
+    let now = tokio::time::Instant::now();
+    let initial = now + Duration::from_secs(30);
+    let (mut ticket, _reply) = queued_ticket("owned", initial);
+    let (ctx, _guard) = enabled_context(true, &rpc.0.changed);
+    let mut a = admission(ticket.spec.clone(), Duration::from_secs(30));
+    a.deadline = adx_transport::deadline::Deadline::after(Duration::from_secs(100)).unwrap();
+    ticket.wait = WAIT.scope(ctx, async { ScaleWait::new(&a, initial) }).await;
+    let mut state = rpc.0.state.lock().await;
+    assert!(admit(&mut state, &ticket).unwrap());
+    let mut pending = Tickets::default();
+    pending.insert(ticket);
+    pending.refresh(&mut state, &["owned".into()], Progress::Ready);
+    assert_eq!(pending.next_deadline(), Some(initial));
+    pending.refresh(&mut state, &["owned".into()], Progress::Expanding);
+    let extended = state.scheduling_deadlines["owned"];
+    assert!(extended > initial && extended <= a.deadline.instant() - Duration::from_secs(30));
+    assert_eq!(pending.next_deadline(), Some(extended));
+    pending.refresh(&mut state, &["owned".into()], Progress::Ready);
+    assert_eq!(pending.next_deadline(), Some(extended));
+    pending.refresh(&mut state, &["owned".into()], Progress::Idle);
+    assert_eq!(state.scheduling_deadlines["owned"], initial);
+    assert_eq!(pending.next_deadline(), Some(initial));
 }

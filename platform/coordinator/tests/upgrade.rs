@@ -285,6 +285,30 @@ impl pb::node_service_server::NodeService for SourceNode {
     ) -> Result<Response<pb::CollectCheckpointCleanupResponse>, Status> {
         Err(Status::unimplemented("unused upgrade fixture RPC"))
     }
+    async fn elasticity_pause_checkpoint(
+        &self,
+        _: Request<pb::ElasticityPauseCheckpointRequest>,
+    ) -> Result<Response<pb::ElasticityPauseCheckpointResponse>, Status> {
+        Err(Status::unimplemented("unused upgrade fixture RPC"))
+    }
+    async fn elasticity_restore(
+        &self,
+        _: Request<pb::ElasticityRestoreRequest>,
+    ) -> Result<Response<pb::ElasticityRestoreResponse>, Status> {
+        Err(Status::unimplemented("unused upgrade fixture RPC"))
+    }
+    async fn elasticity_shim_wake(
+        &self,
+        _: Request<pb::ElasticityShimWakeRequest>,
+    ) -> Result<Response<pb::ElasticityShimWakeResponse>, Status> {
+        Err(Status::unimplemented("unused upgrade fixture RPC"))
+    }
+    async fn elasticity_drop_peak(
+        &self,
+        _: Request<pb::ElasticityDropPeakRequest>,
+    ) -> Result<Response<pb::ElasticityDropPeakResponse>, Status> {
+        Err(Status::unimplemented("unused upgrade fixture RPC"))
+    }
 }
 fn node_request<T>(id: &str, value: T) -> Request<T> {
     let mut request = Request::new(value);

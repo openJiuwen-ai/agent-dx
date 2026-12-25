@@ -123,7 +123,7 @@ enum Command {
         operation_id: String,
         expected_revision: u64,
     },
-    Recover(ResumeRequest),
+    Recover(ResumeRequest, Option<crate::RestoreMemoryEnvelope>),
     Create(Option<tokio::time::Instant>),
     Clone(
         Box<adx_core::snapshots::Snapshot>,
@@ -334,12 +334,16 @@ impl EnvironmentHandle {
         })
         .await
     }
-    pub(crate) async fn recover(&self, request: ResumeRequest) -> Result<OperationResult> {
+    pub(crate) async fn recover_with_memory(
+        &self,
+        request: ResumeRequest,
+        memory: Option<crate::RestoreMemoryEnvelope>,
+    ) -> Result<OperationResult> {
         self.submissions
             .restore(
                 &self.tx,
                 RestoreKey::Recover(request.operation_id.clone()),
-                Command::Recover(request),
+                Command::Recover(request, memory),
             )
             .await
     }
@@ -517,6 +521,18 @@ pub(crate) fn spawn_restored(
     services: Arc<Services>,
 ) -> EnvironmentHandle {
     spawn_controller(record, services, None, false, None)
+}
+
+/// Register an already-running sandbox restored via C5 `elasticity_restore` as a full
+/// published controller in `Adxlet::environments` (R2-1): holds local admission capacity,
+/// matches Coordinator's `RunningBound` record at `revision = 1`, and is immediately eligible
+/// for authoritative reconciliation, `dynamic_memory`, subsequent `elasticity_pause_checkpoint`,
+/// and `DELETE`.
+pub(crate) fn spawn_elastic_restored(
+    record: EnvironmentRecord,
+    services: Arc<Services>,
+) -> EnvironmentHandle {
+    spawn_controller(record, services, Some(Durability::Published), false, None)
 }
 
 pub(crate) fn spawn_journaled(
@@ -1182,7 +1198,7 @@ impl Controller {
                 &command,
                 Command::Resume(_)
                     | Command::EnsureRunning(..)
-                    | Command::Recover(_)
+                    | Command::Recover(_, _)
                     | Command::Create(_)
                     | Command::Clone(_, _)
             )
@@ -1196,7 +1212,7 @@ impl Controller {
             Command::EnsureRunning(..) => "ensure_running",
             Command::Network { .. } => "network",
             Command::Reload { .. } => "reload",
-            Command::Recover(_) => "recover",
+            Command::Recover(_, _) => "recover",
             Command::Create(_) | Command::Clone(_, _) => "create",
             Command::Delete | Command::Terminate(_) => "delete",
             Command::DeleteAt(_) => "delete_expired",
@@ -1258,7 +1274,7 @@ impl Controller {
                 operation_id,
                 expected_revision,
             } => self.reload(operation_id, expected_revision).await,
-            Command::Recover(request) => self.recover(request).await,
+            Command::Recover(request, memory) => self.recover(request, memory).await,
             Command::Create(deadline) => {
                 self.create_deadline = deadline;
                 let result = self.create().await;
@@ -1933,12 +1949,7 @@ impl Controller {
 
     /// Arm the stream before calling either backend: Hello may precede the Start reply.
     fn prepare_runtime_control(&mut self) -> Result<String> {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes)
-            .map_err(|_| Error::Unavailable("cannot generate runtime control token".into()))?;
-        let token = hex::encode(bytes);
-        self.record.runtime.control_token_hash =
-            Some(adx_protocol::runtime_stream::token_hash(&token));
+        let token = issue_runtime_token(&mut self.record)?;
         self.services.readiness.expect_runtime(&self.record)?;
         Ok(token)
     }
@@ -2673,4 +2684,13 @@ impl Controller {
             self.durability = None;
         }
     }
+}
+
+pub(crate) fn issue_runtime_token(record: &mut adx_core::EnvironmentRecord) -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| Error::Unavailable("cannot generate runtime control token".into()))?;
+    let token = hex::encode(bytes);
+    record.runtime.control_token_hash = Some(adx_protocol::runtime_stream::token_hash(&token));
+    Ok(token)
 }
