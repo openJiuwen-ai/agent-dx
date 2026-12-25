@@ -1,0 +1,19 @@
+{
+  "name": "dsh-sdk-agent",
+  "image": "registry.example.com/your-project/dsh-sdk-agent:v1",
+  "isolation_runtime": "runsc",
+  "resources": {"cpu_millis": 1000, "memory_mib": 1024},
+  "env": {
+    "DEEPSEEK_API_KEY": "${model_api_key}",
+    "DEEPSEEK_BASE_URL": "${model_api_base}",
+    "DSH_MODEL": "${model_name}",
+    "DSH_LLM_PROTOCOL": "${model_protocol}"
+  },
+  "service": [{"protocol": "http", "port": 8080}, {"protocol": "ws", "port": 8080}],
+  "readiness_probe": {
+    "http_get": {"port": 8080, "path": "/health"},
+    "initial_delay_seconds": 0,
+    "period_seconds": 2,
+    "timeout_seconds": 2
+  }
+}

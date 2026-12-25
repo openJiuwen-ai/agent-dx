@@ -12,7 +12,7 @@
 2. 在同一命名空间安装 `adx-run`，并将入口转发到本机。[安装 adx-run](deploy/quickstart.md#安装-adx-run)
 3. 构建一个 HTTP 服务镜像，发布模板，再向指定绑定发送第一条请求。[启动第一个 Agent](deploy/quickstart.md#构建一个-http-服务镜像)
 
-可以用业务网关案例练习为账号分配绑定并按需启动 Agent，也可以用 Agent Core 案例按需创建独立的工具沙箱。[快速开始与案例](quickstart.md)
+可以用 DSH SDK 业务网关案例练习为账号分配绑定并按需启动 Agent，也可以用 Agent Core 案例按需创建独立的工具沙箱。[快速开始与案例](quickstart.md)
 
 ## 模板、绑定与运行环境
 
