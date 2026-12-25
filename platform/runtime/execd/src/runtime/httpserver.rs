@@ -313,12 +313,16 @@ async fn handle_one_request(
     // Ordinary observations are silent; explicit diagnostic parents and all
     // mutations retain their HTTP context and lifecycle spans.
     let trace = (!passive).then(|| {
+        let parent_request_id =
+            parse_header(&head, adx_observability::trace::PARENT_REQUEST_ID_HEADER);
+        let session_id = parse_header(&head, adx_observability::trace::SESSION_ID_HEADER);
         adx_observability::trace::Trace::http(
             &trace_method,
             adx_observability::trace::http_route(&trace_path),
             parent.as_deref(),
             parse_header(&head, "tracestate").as_deref(),
         )
+        .with_request_correlation_values(parent_request_id.as_deref(), session_id.as_deref())
     });
     let request = async {
         let (method, path) = parse_request_line(&head);

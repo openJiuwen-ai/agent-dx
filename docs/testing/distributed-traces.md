@@ -41,7 +41,11 @@ HTTP 入口同时接受 W3C `traceparent`/`tracestate`。提取前对 version �
 
 Span 字符串属性超过 1024 字节时保留首尾并插入省略号；请求体、文件内容、URL 和凭据不得写入属性。失败 Span 可记录 `exception` 事件（`exception.type` / `exception.message`），并使用有界错误描述作为状态消息。
 
-请求作用域内（`Trace::run` 或 `scope` 仍在执行）的组件日志自动附加 `trace_id`/`span_id`：JSON 日志写入同名字段，文本日志追加在行尾。作用域外的日志（例如异步关闭回调）需要显式传递编号。WebSocket 握手或 JSON 隧道头需要携带上下文时使用 `adx_observability::trace::propagation_headers()`；CONNECT 建立后的字节流是 L4 透传，不解析也不注入，只有 CONNECT 头与握手帧可以携带 `traceparent`。
+Ingress HTTP 入口与 Relay `relay.connect` 解析出 Environment 时同时写入裸名 `instance_id`、兼容属性 `instance.id` 与别名 `environment.id`；控制面、反向代理和未匹配请求不写入空的身份属性。Ingress 按最终选定的转发目标记录环境身份，包括扩展改写 URI 或重试重选后的目标；无效 E2B 选择器返回 400 且不记录环境身份。API Server HTTP 入口 Span 写入最终 `request.id`，与请求头及响应头 `X-Request-Id` 一致；请求未携带可用编号时记录生成的 UUID。
+
+HTTP 与 gRPC 入口识别 `X-AgentOS-Parent-Request-Id`、`X-AgentOS-Session-Id`，去除首尾空白后要求非空、仅可见 ASCII 且不超过 256 字节；合法值写入 `adx.parent_request_id` 与 `gen_ai.conversation.id`，缺失、超长、含空白/控制字符或非 ASCII 的值被忽略，不写入空属性。入口 Span 及其请求上下文中的后代 Span 携带这两个属性，值随 HTTP 请求头、gRPC metadata 与隧道传播字段向 Coordinator、adxlet、Ingress、API Server、Relay 和 Execd 传递，覆盖 Coordinator/adxlet 的恢复 RPC。`adx.parent_request_id` 表示外部调用方请求 ID，与 ADX 内部幂等/关联属性 `request.id` 相互独立。
+
+请求作用域内（`Trace::run` 或 `scope` 仍在执行）的组件日志自动附加 `trace_id`/`span_id`：JSON 日志写入同名字段，文本日志追加在行尾。作用域外的日志（例如异步关闭回调）需要显式传递编号。WebSocket 握手或 JSON 隧道头需要携带上下文时使用 `adx_observability::trace::propagation_headers()`，存在外部关联上下文时同时携带 `X-AgentOS-Parent-Request-Id` 与 `X-AgentOS-Session-Id`；CONNECT 建立后的字节流是 L4 透传，不解析也不注入，只有 CONNECT 头与握手帧可以携带 `traceparent`。
 
 ## 配置与部署
 
@@ -65,7 +69,7 @@ adxlet 同时把这些变量写入 `execd_env`，并补 `ADX_NODE_ID` 与 `ADX_E
 
 如需比例采样，可在具体服务的 `env` 中显式设置 `ADX_TRACE_SAMPLE_RATIO`（0–1，默认 1）；部署级 `tracing` 不写入该变量，因此服务级配置可覆盖。
 
-每个 Span 的资源属性包含 `service.name`、`service.instance.id`、`node.id`（存在 `ADX_NODE_ID` 时）与 `adx_env`（存在 `ADX_ENV` 时）；嵌入 Ingress 的 Span 另带 `adx.component=ingress`。`build/observability/collector.json` 的 traces 流水线通过 `resource/adx` 处理器补齐 `adx_env` 与 `adx.node.id`。
+每个 ADX Span 的资源属性包含 `service.name`（可用 `ADX_SERVICE_NAME` 覆盖）、`service.instance.id`（默认 `<role>-<host>-<pid>-<start_epoch>`，`host` 依次取 `ADX_HOST_NAME`、`HOSTNAME`、`ADX_NODE_ID`，均不存在时为 `adx`；`start_epoch` 取自初始化时的纳秒精度 UNIX 时间戳或 `ADX_SERVICE_START_TIME`；可用 `ADX_SERVICE_INSTANCE_ID` 覆盖）、`service.namespace=agentos-adx`、`service.version`（`ADX_SERVICE_VERSION`，默认取构建包版本）、`process.pid` 与 SDK 检测器生成的 `telemetry.sdk.*`。存在对应环境变量时另写入 `node.id`（`ADX_NODE_ID`）、`adx_env`（`ADX_ENV`）、`deployment.environment.name`（`ADX_DEPLOYMENT_ENVIRONMENT`，否则回退 `ADX_ENV`）、`host.name`（`ADX_HOST_NAME`、`HOSTNAME`，否则回退 `ADX_NODE_ID`）、`k8s.node.name`（`K8S_NODE_NAME` 或 `KUBERNETES_NODE_NAME`）、`container.id`（`ADX_CONTAINER_ID` 或 `CONTAINER_ID`）与 `container.name`（`ADX_CONTAINER_NAME` 或 `CONTAINER_NAME`）。`OTEL_RESOURCE_ATTRIBUTES` 同时由 SDK 环境检测器读取，上述显式属性优先；嵌入 Ingress 的 Span 另带 `adx.component=ingress`。`build/observability/collector.json` 的 traces 流水线通过 `resource/adx` 处理器补齐 `adx_env` 与 `adx.node.id`。
 
 `ADX_TRACE_SAMPLE_RATIO` 在 0–1 之间。开启时使用父采样决定，根请求按比例采样；要完全关闭导出，应设置 `ADX_TRACE_ENABLED=false`。不合法的布尔值或比例使启动失败。
 

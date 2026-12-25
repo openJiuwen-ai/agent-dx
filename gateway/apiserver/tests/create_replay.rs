@@ -3043,6 +3043,143 @@ async fn traced_create(
 }
 
 #[tokio::test]
+async fn http_entry_span_records_final_request_id() {
+    let _serial = TRACE_TEST_LOCK.lock().await;
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let fixture = Fixture::new().await;
+    let authorization = (
+        "Authorization",
+        format!("Bearer {}", "ordinary-key-00000000000000000000"),
+    );
+    for supplied in [Some("trace-http-request-1"), None] {
+        exporter.reset();
+        let mut headers = vec![authorization.clone()];
+        if let Some(request_id) = supplied {
+            headers.push(("X-Request-Id", request_id.to_owned()));
+        }
+        let response =
+            http::request(fixture.api.clone(), "GET", "/api/instances", &headers, "").await;
+        assert!(
+            response.status().is_success(),
+            "unexpected status {}",
+            response.status()
+        );
+        let expected = supplied.map(str::to_owned).unwrap_or_else(|| {
+            response
+                .headers()
+                .get("x-request-id")
+                .and_then(|value| value.to_str().ok())
+                .expect("generated request id")
+                .to_owned()
+        });
+        assert_eq!(
+            response
+                .headers()
+                .get("x-request-id")
+                .and_then(|value| value.to_str().ok()),
+            Some(expected.as_str())
+        );
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert!(
+            spans.iter().any(|span| {
+                span.name == "GET /api/instances"
+                    && span.attributes.iter().any(|attribute| {
+                        attribute.key.as_str() == "request.id"
+                            && attribute.value.to_string() == expected
+                    })
+            }),
+            "root span missing request.id={expected}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_entry_span_records_external_request_correlation() {
+    let _serial = TRACE_TEST_LOCK.lock().await;
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let fixture = Fixture::new().await;
+    let authorization = (
+        "Authorization",
+        format!("Bearer {}", "ordinary-key-00000000000000000000"),
+    );
+    let long = "a".repeat(adx_observability::trace::MAX_CORRELATION_BYTES + 1);
+    let cases = [
+        (
+            "trace-correlation-valid",
+            Some("gw-parent-1"),
+            Some("session-1"),
+            Some("gw-parent-1"),
+            Some("session-1"),
+        ),
+        ("trace-correlation-missing", None, None, None, None),
+        (
+            "trace-correlation-invalid",
+            Some(long.as_str()),
+            Some("bad value"),
+            None,
+            None,
+        ),
+    ];
+    for (request_id, parent, session, expected_parent, expected_session) in cases {
+        exporter.reset();
+        let mut headers = vec![
+            authorization.clone(),
+            ("X-Request-Id", request_id.to_owned()),
+        ];
+        if let Some(parent) = parent {
+            headers.push(("X-AgentOS-Parent-Request-Id", parent.to_owned()));
+        }
+        if let Some(session) = session {
+            headers.push(("X-AgentOS-Session-Id", session.to_owned()));
+        }
+        let response =
+            http::request(fixture.api.clone(), "GET", "/api/instances", &headers, "").await;
+        assert!(
+            response.status().is_success(),
+            "unexpected status {}",
+            response.status()
+        );
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        let root = spans
+            .iter()
+            .find(|span| {
+                span.name == "GET /api/instances"
+                    && span.attributes.iter().any(|attribute| {
+                        attribute.key.as_str() == "request.id"
+                            && attribute.value.to_string() == request_id
+                    })
+            })
+            .unwrap_or_else(|| panic!("root span missing request.id={request_id}"));
+        let value = |key: &str| {
+            root.attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == key)
+                .map(|attribute| attribute.value.to_string())
+        };
+        assert_eq!(
+            value("adx.parent_request_id").as_deref(),
+            expected_parent,
+            "{request_id}"
+        );
+        assert_eq!(
+            value("gen_ai.conversation.id").as_deref(),
+            expected_session,
+            "{request_id}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn create_total_span_matches_metric_boundary_for_json_and_sse() {
     let _serial = TRACE_TEST_LOCK.lock().await;
     let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();

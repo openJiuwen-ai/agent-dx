@@ -24,6 +24,10 @@ use std::{
 
 /// Attribute values are bounded so request bodies or user paths cannot inflate spans.
 pub const MAX_ATTRIBUTE_BYTES: usize = 1024;
+/// External AgentOS correlation headers accepted at ADX entry points.
+pub const PARENT_REQUEST_ID_HEADER: &str = "x-agentos-parent-request-id";
+pub const SESSION_ID_HEADER: &str = "x-agentos-session-id";
+pub const MAX_CORRELATION_BYTES: usize = 256;
 
 fn floor_char_boundary(value: &str, mut index: usize) -> usize {
     index = index.min(value.len());
@@ -70,6 +74,91 @@ pub fn correlation_id<'a>(
 /// of a missing header.
 pub fn traceparent_header(value: Option<&http::HeaderValue>) -> Option<&str> {
     value.map(|value| value.to_str().unwrap_or(""))
+}
+
+fn bounded_correlation(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty()
+        || value.len() > MAX_CORRELATION_BYTES
+        || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RequestCorrelation {
+    parent_request_id: Option<String>,
+    session_id: Option<String>,
+}
+
+impl RequestCorrelation {
+    fn from_headers(headers: &http::HeaderMap) -> Self {
+        let value = |name: &str| {
+            bounded_correlation(headers.get(name).and_then(|value| value.to_str().ok()))
+        };
+        Self {
+            parent_request_id: value(PARENT_REQUEST_ID_HEADER),
+            session_id: value(SESSION_ID_HEADER),
+        }
+    }
+
+    fn from_metadata(metadata: &tonic::metadata::MetadataMap) -> Self {
+        let value = |name: &str| {
+            bounded_correlation(metadata.get(name).and_then(|value| value.to_str().ok()))
+        };
+        Self {
+            parent_request_id: value(PARENT_REQUEST_ID_HEADER),
+            session_id: value(SESSION_ID_HEADER),
+        }
+    }
+
+    fn from_values(parent_request_id: Option<&str>, session_id: Option<&str>) -> Self {
+        Self {
+            parent_request_id: bounded_correlation(parent_request_id),
+            session_id: bounded_correlation(session_id),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.parent_request_id.is_none() && self.session_id.is_none()
+    }
+
+    fn attributes(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.parent_request_id
+            .as_deref()
+            .map(|value| (crate::semconv::PARENT_REQUEST_ID, value))
+            .into_iter()
+            .chain(
+                self.session_id
+                    .as_deref()
+                    .map(|value| (crate::semconv::GEN_AI_CONVERSATION_ID, value)),
+            )
+    }
+
+    fn headers(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.parent_request_id
+            .as_deref()
+            .map(|value| (PARENT_REQUEST_ID_HEADER, value))
+            .into_iter()
+            .chain(
+                self.session_id
+                    .as_deref()
+                    .map(|value| (SESSION_ID_HEADER, value)),
+            )
+    }
+
+    fn apply(&self, context: &Context) {
+        let span = context.span();
+        for (key, value) in self.attributes() {
+            span.set_attribute(KeyValue::new(key, bounded_attribute(value.to_owned())));
+        }
+    }
+}
+
+fn current_correlation() -> Option<RequestCorrelation> {
+    Context::current().get::<RequestCorrelation>().cloned()
 }
 
 /// OTel Rust 0.31 rejects version 00 traceparents whose flags carry bits
@@ -205,13 +294,16 @@ pub struct Trace {
 }
 impl Trace {
     fn start(name: &'static str, parent: Context, kind: SpanKind) -> Self {
+        let correlation = parent.get::<RequestCorrelation>();
         let span = global::tracer("adx")
             .span_builder(name)
             .with_kind(kind)
             .start_with_context(&global::tracer("adx"), &parent);
-        Self {
-            context: parent.with_span(span),
+        let context = parent.with_span(span);
+        if let Some(correlation) = correlation {
+            correlation.apply(&context);
         }
+        Self { context }
     }
     fn start_root_with_trace_id(name: &'static str, trace_id: TraceId, kind: SpanKind) -> Self {
         let tracer = global::tracer("adx");
@@ -300,6 +392,32 @@ impl Trace {
         self.attribute(crate::semconv::HTTP_ROUTE, route.to_owned());
         self
     }
+    /// Record AgentOS external request/session correlation headers on this
+    /// span and retain them in the trace context for downstream hops.
+    pub fn with_request_correlation_headers(self, headers: &http::HeaderMap) -> Self {
+        self.with_request_correlation(RequestCorrelation::from_headers(headers))
+    }
+    /// Record correlation values parsed from a raw HTTP header block.
+    pub fn with_request_correlation_values(
+        self,
+        parent_request_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Self {
+        self.with_request_correlation(RequestCorrelation::from_values(
+            parent_request_id,
+            session_id,
+        ))
+    }
+    fn with_metadata_correlation(self, metadata: &tonic::metadata::MetadataMap) -> Self {
+        self.with_request_correlation(RequestCorrelation::from_metadata(metadata))
+    }
+    fn with_request_correlation(mut self, correlation: RequestCorrelation) -> Self {
+        if !correlation.is_empty() {
+            correlation.apply(&self.context);
+            self.context = self.context.with_value(correlation);
+        }
+        self
+    }
     pub fn rpc<T>(name: &'static str, request: &tonic::Request<T>) -> Self {
         Self::remote(
             name,
@@ -312,6 +430,7 @@ impl Trace {
                 .get("tracestate")
                 .and_then(|v| v.to_str().ok()),
         )
+        .with_metadata_correlation(request.metadata())
     }
     pub fn child(name: &'static str) -> Self {
         Self::start(name, Context::current(), SpanKind::Internal)
@@ -534,12 +653,25 @@ pub fn inject_metadata(metadata: &mut tonic::metadata::MetadataMap) {
             metadata.insert(key, value);
         }
     }
+    if let Some(correlation) = current_correlation() {
+        for (key, value) in correlation.headers() {
+            if let Ok(value) = value.parse() {
+                metadata.insert(key, value);
+            }
+        }
+    }
 }
-/// W3C propagation fields for protocols that carry key/value metadata
-/// (WebSocket handshakes, JSON tunnel headers). Empty when no span is active.
+/// W3C propagation fields and external correlation headers for protocols that
+/// carry key/value metadata (WebSocket handshakes, JSON tunnel headers). Empty
+/// when no span is active.
 pub fn propagation_headers() -> Vec<(String, String)> {
     let mut values = HashMap::new();
     TraceContextPropagator::new().inject_context(&Context::current(), &mut values);
+    if let Some(correlation) = current_correlation() {
+        for (key, value) in correlation.headers() {
+            values.insert(key.to_owned(), value.to_owned());
+        }
+    }
     values.into_iter().collect()
 }
 pub fn inject_headers(headers: &mut http::HeaderMap) {
@@ -550,11 +682,32 @@ pub fn inject_headers(headers: &mut http::HeaderMap) {
             headers.insert(key, value);
         }
     }
+    if let Some(correlation) = current_correlation() {
+        for (key, value) in correlation.headers() {
+            if let Ok(value) = http::HeaderValue::from_str(value) {
+                headers.insert(key, value);
+            }
+        }
+    }
 }
 pub fn attribute(key: &'static str, value: String) {
     Context::current()
         .span()
         .set_attribute(KeyValue::new(key, bounded_attribute(value)));
+}
+
+/// Record an Environment identity on the current span. The bare `instance_id`
+/// name mirrors the core-flow-tracing contract; `instance.id` is kept as the
+/// ingress/relay compatibility alias and `environment.id` as the component
+/// alias. An empty target writes none of them.
+pub fn environment_identity(instance_id: &str) {
+    let instance_id = instance_id.trim();
+    if instance_id.is_empty() {
+        return;
+    }
+    attribute(crate::semconv::INSTANCE_ID, instance_id.to_owned());
+    attribute("instance.id", instance_id.to_owned());
+    attribute(crate::semconv::ENVIRONMENT_ID, instance_id.to_owned());
 }
 
 pub fn error() {
@@ -612,30 +765,137 @@ fn resolved_service_name(service: &str) -> String {
     optional_env("ADX_SERVICE_NAME").unwrap_or_else(|| service.to_owned())
 }
 
-fn resolved_instance_id() -> String {
-    optional_env("ADX_SERVICE_INSTANCE_ID").unwrap_or_else(|| {
-        let host = optional_env("HOSTNAME").unwrap_or_else(|| "adx".to_owned());
-        format!("{host}-{}", std::process::id())
+fn default_instance_id(service: &str, host: &str, pid: u32, start: &str) -> String {
+    format!("{service}-{host}-{pid}-{start}")
+}
+
+fn instance_id_from(
+    service: &str,
+    host: &str,
+    override_id: Option<String>,
+    start_time: Option<String>,
+    pid: u32,
+    now_epoch_ns: u128,
+) -> String {
+    override_id.unwrap_or_else(|| {
+        let start = start_time.unwrap_or_else(|| now_epoch_ns.to_string());
+        default_instance_id(service, host, pid, &start)
     })
 }
+
+fn instance_id_from_lookup(
+    service: &str,
+    host: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+    pid: u32,
+    now_epoch_ns: u128,
+) -> String {
+    instance_id_from(
+        service,
+        host,
+        lookup("ADX_SERVICE_INSTANCE_ID"),
+        lookup("ADX_SERVICE_START_TIME"),
+        pid,
+        now_epoch_ns,
+    )
+}
+
+fn resolved_instance_id(service: &str, host: &str) -> String {
+    let now_epoch_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    instance_id_from_lookup(
+        service,
+        host,
+        optional_env,
+        std::process::id(),
+        now_epoch_ns,
+    )
+}
+
+#[derive(Debug, Default)]
+struct ResourceIdentity {
+    service_version: String,
+    deployment_environment: Option<String>,
+    host_name: Option<String>,
+    k8s_node_name: Option<String>,
+    container_id: Option<String>,
+    container_name: Option<String>,
+    node_id: Option<String>,
+    environment: Option<String>,
+    pid: u32,
+}
+
+impl ResourceIdentity {
+    fn from_env() -> Self {
+        Self::from_lookup(optional_env)
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let node_id = lookup("ADX_NODE_ID");
+        Self {
+            service_version: lookup("ADX_SERVICE_VERSION")
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+            deployment_environment: lookup("ADX_DEPLOYMENT_ENVIRONMENT")
+                .or_else(|| lookup("ADX_ENV")),
+            host_name: lookup("ADX_HOST_NAME")
+                .or_else(|| lookup("HOSTNAME"))
+                .or_else(|| node_id.clone()),
+            k8s_node_name: lookup("K8S_NODE_NAME").or_else(|| lookup("KUBERNETES_NODE_NAME")),
+            container_id: lookup("ADX_CONTAINER_ID").or_else(|| lookup("CONTAINER_ID")),
+            container_name: lookup("ADX_CONTAINER_NAME").or_else(|| lookup("CONTAINER_NAME")),
+            node_id,
+            environment: lookup("ADX_ENV"),
+            pid: std::process::id(),
+        }
+    }
+}
+
+const SERVICE_NAMESPACE: &str = "agentos-adx";
 
 fn resource_attributes(
     service: &str,
     instance: &str,
-    node: Option<&str>,
-    environment: Option<&str>,
-) -> Vec<(&'static str, String)> {
+    identity: &ResourceIdentity,
+) -> Vec<KeyValue> {
     let mut attributes = vec![
-        ("service.name", service.to_owned()),
-        ("service.instance.id", instance.to_owned()),
+        KeyValue::new("service.name", service.to_owned()),
+        KeyValue::new("service.instance.id", instance.to_owned()),
+        KeyValue::new("service.namespace", SERVICE_NAMESPACE),
+        KeyValue::new("service.version", identity.service_version.clone()),
+        KeyValue::new("process.pid", i64::from(identity.pid)),
     ];
-    if let Some(node) = node {
-        attributes.push(("node.id", node.to_owned()));
+    if let Some(node) = identity.node_id.as_deref() {
+        attributes.push(KeyValue::new("node.id", node.to_owned()));
     }
-    if let Some(environment) = environment {
-        attributes.push(("adx_env", environment.to_owned()));
+    if let Some(environment) = identity.environment.as_deref() {
+        attributes.push(KeyValue::new("adx_env", environment.to_owned()));
+    }
+    if let Some(environment) = identity.deployment_environment.as_deref() {
+        attributes.push(KeyValue::new(
+            "deployment.environment.name",
+            environment.to_owned(),
+        ));
+    }
+    if let Some(host) = identity.host_name.as_deref() {
+        attributes.push(KeyValue::new("host.name", host.to_owned()));
+    }
+    if let Some(node) = identity.k8s_node_name.as_deref() {
+        attributes.push(KeyValue::new("k8s.node.name", node.to_owned()));
+    }
+    if let Some(container) = identity.container_id.as_deref() {
+        attributes.push(KeyValue::new("container.id", container.to_owned()));
+    }
+    if let Some(container) = identity.container_name.as_deref() {
+        attributes.push(KeyValue::new("container.name", container.to_owned()));
     }
     attributes
+}
+
+fn build_resource(service: &str, instance: &str, identity: &ResourceIdentity) -> Resource {
+    Resource::builder()
+        .with_attributes(resource_attributes(service, instance, identity))
+        .build()
 }
 
 pub fn init(service: &str) -> Result<TraceGuard, Box<dyn std::error::Error + Send + Sync>> {
@@ -658,22 +918,11 @@ pub fn init(service: &str) -> Result<TraceGuard, Box<dyn std::error::Error + Sen
     } else {
         Sampler::AlwaysOff
     };
+    let identity = ResourceIdentity::from_env();
     let service_name = resolved_service_name(service);
-    let instance_id = resolved_instance_id();
-    let node_id = optional_env("ADX_NODE_ID");
-    let environment = optional_env("ADX_ENV");
-    let resource = Resource::builder_empty()
-        .with_attributes(
-            resource_attributes(
-                &service_name,
-                &instance_id,
-                node_id.as_deref(),
-                environment.as_deref(),
-            )
-            .into_iter()
-            .map(|(key, value)| KeyValue::new(key, value)),
-        )
-        .build();
+    let host = identity.host_name.as_deref().unwrap_or("adx");
+    let instance_id = resolved_instance_id(service, host);
+    let resource = build_resource(&service_name, &instance_id, &identity);
     let mut builder = SdkTracerProvider::builder()
         .with_sampler(sampler)
         .with_resource(resource);
@@ -813,7 +1062,30 @@ pub fn http_route(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_traceparent, resource_attributes};
+    use super::{
+        bounded_correlation, build_resource, default_instance_id, instance_id_from,
+        instance_id_from_lookup, normalize_traceparent, resource_attributes, RequestCorrelation,
+        ResourceIdentity, MAX_CORRELATION_BYTES, PARENT_REQUEST_ID_HEADER, SESSION_ID_HEADER,
+    };
+
+    fn env_map<'a>(entries: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            entries
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    fn assert_child_ran_one_test(output: std::process::Output) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && (stdout.contains("1 passed") || stderr.contains("1 passed")),
+            "isolated test did not run and pass: status={} stdout={stdout} stderr={stderr}",
+            output.status
+        );
+    }
 
     #[test]
     fn traceparent_flags_are_normalized_to_the_sampled_bit() {
@@ -869,22 +1141,284 @@ mod tests {
     }
 
     #[test]
-    fn resource_attributes_carry_service_instance_node_and_environment() {
-        let attributes = resource_attributes("ingress", "node-1-42", Some("node-1"), Some("prod"));
-        assert!(attributes
-            .iter()
-            .any(|(key, value)| *key == "service.name" && value == "ingress"));
-        assert!(attributes
-            .iter()
-            .any(|(key, value)| *key == "service.instance.id" && value == "node-1-42"));
-        assert!(attributes
-            .iter()
-            .any(|(key, value)| *key == "node.id" && value == "node-1"));
-        assert!(attributes
-            .iter()
-            .any(|(key, value)| *key == "adx_env" && value == "prod"));
+    fn resource_attributes_carry_semantic_identity_and_legacy_aliases() {
+        let identity = ResourceIdentity {
+            service_version: "1.2.3".into(),
+            deployment_environment: Some("staging".into()),
+            host_name: Some("host-1".into()),
+            k8s_node_name: Some("k8s-node-1".into()),
+            container_id: Some("container-1".into()),
+            container_name: Some("container-name-1".into()),
+            node_id: Some("node-1".into()),
+            environment: Some("prod".into()),
+            pid: 42,
+        };
+        let attributes = resource_attributes("ingress", "ingress-42-1700000000", &identity);
+        let value = |key: &str| {
+            attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == key)
+                .map(|attribute| attribute.value.to_string())
+        };
+        assert_eq!(value("service.name").as_deref(), Some("ingress"));
+        assert_eq!(
+            value("service.instance.id").as_deref(),
+            Some("ingress-42-1700000000")
+        );
+        assert_eq!(value("service.namespace").as_deref(), Some("agentos-adx"));
+        assert_eq!(value("service.version").as_deref(), Some("1.2.3"));
+        assert_eq!(value("process.pid").as_deref(), Some("42"));
+        assert_eq!(value("node.id").as_deref(), Some("node-1"));
+        assert_eq!(value("adx_env").as_deref(), Some("prod"));
+        assert_eq!(
+            value("deployment.environment.name").as_deref(),
+            Some("staging")
+        );
+        assert_eq!(value("host.name").as_deref(), Some("host-1"));
+        assert_eq!(value("k8s.node.name").as_deref(), Some("k8s-node-1"));
+        assert_eq!(value("container.id").as_deref(), Some("container-1"));
+        assert_eq!(value("container.name").as_deref(), Some("container-name-1"));
 
-        let minimal = resource_attributes("adxlet", "host-7", None, None);
-        assert_eq!(minimal.len(), 2);
+        let minimal = resource_attributes(
+            "adxlet",
+            "adxlet-7-1700000000",
+            &ResourceIdentity {
+                service_version: "1.2.3".into(),
+                pid: 7,
+                ..ResourceIdentity::default()
+            },
+        );
+        assert_eq!(minimal.len(), 5);
+        assert!(!minimal.iter().any(|attribute| matches!(
+            attribute.key.as_str(),
+            "node.id"
+                | "adx_env"
+                | "deployment.environment.name"
+                | "host.name"
+                | "k8s.node.name"
+                | "container.id"
+                | "container.name"
+        )));
+    }
+
+    #[test]
+    fn resource_identity_reads_documented_environment_variables() {
+        let identity = ResourceIdentity::from_lookup(env_map(&[]));
+        assert_eq!(identity.service_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(identity.deployment_environment, None);
+        assert_eq!(identity.host_name, None);
+        assert_eq!(identity.k8s_node_name, None);
+        assert_eq!(identity.container_id, None);
+        assert_eq!(identity.container_name, None);
+        assert_eq!(identity.node_id, None);
+        assert_eq!(identity.environment, None);
+
+        let identity = ResourceIdentity::from_lookup(env_map(&[
+            ("ADX_ENV", "staging"),
+            ("ADX_NODE_ID", "node-1"),
+        ]));
+        assert_eq!(identity.deployment_environment.as_deref(), Some("staging"));
+        assert_eq!(identity.host_name.as_deref(), Some("node-1"));
+        assert_eq!(identity.environment.as_deref(), Some("staging"));
+        assert_eq!(identity.node_id.as_deref(), Some("node-1"));
+
+        let identity = ResourceIdentity::from_lookup(env_map(&[
+            ("ADX_SERVICE_VERSION", "1.2.3"),
+            ("ADX_DEPLOYMENT_ENVIRONMENT", "workbench:verify"),
+            ("ADX_ENV", "verify-legacy"),
+            ("ADX_HOST_NAME", "host-override"),
+            ("HOSTNAME", "host-env"),
+            ("ADX_NODE_ID", "node-1"),
+            ("K8S_NODE_NAME", "k8s-primary"),
+            ("KUBERNETES_NODE_NAME", "k8s-fallback"),
+            ("ADX_CONTAINER_ID", "container-primary"),
+            ("CONTAINER_ID", "container-fallback"),
+            ("ADX_CONTAINER_NAME", "container-name-primary"),
+            ("CONTAINER_NAME", "container-name-fallback"),
+        ]));
+        assert_eq!(identity.service_version, "1.2.3");
+        assert_eq!(
+            identity.deployment_environment.as_deref(),
+            Some("workbench:verify")
+        );
+        assert_eq!(identity.host_name.as_deref(), Some("host-override"));
+        assert_eq!(identity.environment.as_deref(), Some("verify-legacy"));
+        assert_eq!(identity.k8s_node_name.as_deref(), Some("k8s-primary"));
+        assert_eq!(identity.container_id.as_deref(), Some("container-primary"));
+        assert_eq!(
+            identity.container_name.as_deref(),
+            Some("container-name-primary")
+        );
+
+        let identity = ResourceIdentity::from_lookup(env_map(&[
+            ("HOSTNAME", "host-env"),
+            ("KUBERNETES_NODE_NAME", "k8s-fallback"),
+            ("CONTAINER_ID", "container-fallback"),
+            ("CONTAINER_NAME", "container-name-fallback"),
+        ]));
+        assert_eq!(identity.host_name.as_deref(), Some("host-env"));
+        assert_eq!(identity.k8s_node_name.as_deref(), Some("k8s-fallback"));
+        assert_eq!(identity.container_id.as_deref(), Some("container-fallback"));
+        assert_eq!(
+            identity.container_name.as_deref(),
+            Some("container-name-fallback")
+        );
+    }
+
+    #[test]
+    fn resource_uses_sdk_detectors_for_telemetry_identity() {
+        const ISOLATED: &str = "ADX_RESOURCE_DETECTOR_CHILD";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "trace::tests::resource_uses_sdk_detectors_for_telemetry_identity",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(ISOLATED, "1")
+                .env(
+                    "OTEL_RESOURCE_ATTRIBUTES",
+                    "service.name=env-name,service.namespace=env-ns,custom.key=env-custom",
+                )
+                .env_remove("OTEL_SERVICE_NAME")
+                .output()
+                .unwrap();
+            assert_child_ran_one_test(output);
+            return;
+        }
+        let identity = ResourceIdentity {
+            service_version: "1.2.3".into(),
+            pid: 42,
+            ..ResourceIdentity::default()
+        };
+        let resource = build_resource("ingress", "ingress-42-1700000000", &identity);
+        let value = |key: &'static str| {
+            resource
+                .get(&opentelemetry::Key::new(key))
+                .map(|value| value.to_string())
+        };
+        assert_eq!(value("service.name").as_deref(), Some("ingress"));
+        assert_eq!(value("service.namespace").as_deref(), Some("agentos-adx"));
+        assert_eq!(value("custom.key").as_deref(), Some("env-custom"));
+        assert_eq!(
+            value("telemetry.sdk.name").as_deref(),
+            Some("opentelemetry")
+        );
+        assert_eq!(value("telemetry.sdk.language").as_deref(), Some("rust"));
+        assert!(value("telemetry.sdk.version").is_some_and(|version| !version.is_empty()));
+    }
+
+    #[test]
+    fn instance_id_resolution_honors_override_start_time_and_clock() {
+        const NOW_NS: u128 = 1_700_000_000_000_000_000;
+        assert_eq!(
+            instance_id_from("adxlet", "node-1", None, None, 42, NOW_NS),
+            "adxlet-node-1-42-1700000000000000000"
+        );
+        assert_eq!(
+            instance_id_from("adxlet", "node-1", None, Some("1234".into()), 42, NOW_NS),
+            "adxlet-node-1-42-1234"
+        );
+        assert_eq!(
+            instance_id_from(
+                "adxlet",
+                "node-1",
+                Some("explicit".into()),
+                Some("1234".into()),
+                42,
+                NOW_NS
+            ),
+            "explicit"
+        );
+        assert_eq!(
+            default_instance_id("adxlet", "node-1", 42, "1700000000"),
+            "adxlet-node-1-42-1700000000"
+        );
+    }
+
+    #[test]
+    fn host_deployment_instance_id_uses_node_host_without_hostname_env() {
+        let lookup = env_map(&[("ADX_NODE_ID", "node-10-0-0-2")]);
+        let identity = ResourceIdentity::from_lookup(&lookup);
+        assert_eq!(identity.host_name.as_deref(), Some("node-10-0-0-2"));
+        assert_eq!(identity.node_id.as_deref(), Some("node-10-0-0-2"));
+        let host = identity.host_name.as_deref().unwrap();
+        assert_eq!(
+            instance_id_from_lookup(
+                "adx-coordinator",
+                host,
+                &lookup,
+                1234,
+                1_700_000_000_000_000_000
+            ),
+            "adx-coordinator-node-10-0-0-2-1234-1700000000000000000"
+        );
+    }
+
+    #[test]
+    fn request_correlation_validates_bounded_headers_and_metadata() {
+        let mut headers = http::HeaderMap::new();
+        assert!(RequestCorrelation::from_headers(&headers).is_empty());
+        headers.insert(PARENT_REQUEST_ID_HEADER, " gw-parent-1 ".parse().unwrap());
+        headers.insert(SESSION_ID_HEADER, "session-1".parse().unwrap());
+        let correlation = RequestCorrelation::from_headers(&headers);
+        assert_eq!(
+            correlation.parent_request_id.as_deref(),
+            Some("gw-parent-1")
+        );
+        assert_eq!(correlation.session_id.as_deref(), Some("session-1"));
+        assert_eq!(
+            correlation.attributes().collect::<Vec<_>>(),
+            vec![
+                (crate::semconv::PARENT_REQUEST_ID, "gw-parent-1"),
+                (crate::semconv::GEN_AI_CONVERSATION_ID, "session-1"),
+            ]
+        );
+        assert_eq!(
+            correlation.headers().collect::<Vec<_>>(),
+            vec![
+                (PARENT_REQUEST_ID_HEADER, "gw-parent-1"),
+                (SESSION_ID_HEADER, "session-1"),
+            ]
+        );
+
+        let long = "a".repeat(MAX_CORRELATION_BYTES + 1);
+        let exact = "a".repeat(MAX_CORRELATION_BYTES);
+        assert_eq!(bounded_correlation(Some(&long)), None);
+        assert_eq!(bounded_correlation(Some(&exact)), Some(exact.clone()));
+        for invalid in [
+            "",
+            "   ",
+            "bad value",
+            "bad\tvalue",
+            "非ASCII",
+            "line\nbreak",
+        ] {
+            assert_eq!(bounded_correlation(Some(invalid)), None, "{invalid:?}");
+        }
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(PARENT_REQUEST_ID_HEADER, long.parse().unwrap());
+        headers.insert(SESSION_ID_HEADER, "bad value".parse().unwrap());
+        assert!(RequestCorrelation::from_headers(&headers).is_empty());
+
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        assert!(RequestCorrelation::from_metadata(&metadata).is_empty());
+        metadata.insert(PARENT_REQUEST_ID_HEADER, "gw-parent-2".parse().unwrap());
+        metadata.insert(SESSION_ID_HEADER, "session-2".parse().unwrap());
+        let correlation = RequestCorrelation::from_metadata(&metadata);
+        assert_eq!(
+            correlation.parent_request_id.as_deref(),
+            Some("gw-parent-2")
+        );
+        assert_eq!(correlation.session_id.as_deref(), Some("session-2"));
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert(PARENT_REQUEST_ID_HEADER, long.parse().unwrap());
+        metadata.insert(SESSION_ID_HEADER, "bad value".parse().unwrap());
+        assert!(RequestCorrelation::from_metadata(&metadata).is_empty());
+
+        let correlation = RequestCorrelation::from_values(Some(" gw-2 "), Some(""));
+        assert_eq!(correlation.parent_request_id.as_deref(), Some("gw-2"));
+        assert_eq!(correlation.session_id, None);
     }
 }
