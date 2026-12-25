@@ -63,6 +63,15 @@ pub fn correlation_id<'a>(
         .find(|value| !value.trim().is_empty())
 }
 
+/// Decode an optional `traceparent` header while preserving presence.
+///
+/// `None` means the header was absent. A present value that is not valid UTF-8
+/// maps to an empty string so callers report it as an invalid parent instead
+/// of a missing header.
+pub fn traceparent_header(value: Option<&http::HeaderValue>) -> Option<&str> {
+    value.map(|value| value.to_str().unwrap_or(""))
+}
+
 /// OTel Rust 0.31 rejects version 00 traceparents whose flags carry bits
 /// beyond the W3C sampled bit (for example OTel Python's 0x03). Validate the
 /// W3C version 00 shape (four fields, 32/16/2 lowercase hex lengths) before
@@ -117,37 +126,32 @@ fn valid_extracted_context(parent: Option<&str>, state: Option<&str>) -> Option<
     context.span().span_context().is_valid().then_some(context)
 }
 
-fn derived_ids(correlation: &str) -> (TraceId, SpanId) {
-    let digest = Sha256::digest(correlation.as_bytes());
-    let trace_id = TraceId::from_hex(correlation)
+fn full_hex_trace_id(value: &str) -> Option<TraceId> {
+    if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    TraceId::from_hex(value)
         .ok()
         .filter(|trace_id| *trace_id != TraceId::INVALID)
-        .unwrap_or_else(|| {
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&digest[..16]);
-            TraceId::from_bytes(bytes)
-        });
-    let mut span_bytes = [0u8; 8];
-    span_bytes.copy_from_slice(&digest[16..24]);
-    (trace_id, SpanId::from_bytes(span_bytes))
 }
 
-fn derived_context(correlation: &str) -> Context {
-    let (trace_id, span_id) = derived_ids(correlation);
-    // Mark the synthetic parent sampled so ParentBased sampling records the
-    // request. A disabled provider still drops it through AlwaysOff.
-    Context::new().with_remote_span_context(SpanContext::new(
-        trace_id,
-        span_id,
-        TraceFlags::SAMPLED,
-        true,
-        TraceState::default(),
-    ))
+fn derived_trace_id_value(correlation: &str) -> TraceId {
+    if let Some(trace_id) = full_hex_trace_id(correlation) {
+        return trace_id;
+    }
+    let digest = Sha256::digest(correlation.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    TraceId::from_bytes(bytes)
 }
 
 /// Deterministic 32-hex trace id for a caller-supplied correlation id.
+///
+/// Complete 32-digit non-zero hex ids are reused. Other values are derived
+/// with SHA-256 so short ids cannot map to low numeric trace ids and skew
+/// trace-id ratio sampling.
 pub fn derived_trace_id(correlation: &str) -> String {
-    derived_ids(correlation).0.to_string()
+    derived_trace_id_value(correlation).to_string()
 }
 
 static SUPPRESSED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -209,13 +213,38 @@ impl Trace {
             context: parent.with_span(span),
         }
     }
+    fn start_root_with_trace_id(name: &'static str, trace_id: TraceId, kind: SpanKind) -> Self {
+        let tracer = global::tracer("adx");
+        let span = tracer
+            .span_builder(name)
+            .with_kind(kind)
+            .with_trace_id(trace_id)
+            .start_with_context(&tracer, &Context::new());
+        Self {
+            context: Context::new().with_span(span),
+        }
+    }
     pub fn remote(name: &'static str, parent: Option<&str>, state: Option<&str>) -> Self {
         Self::start(name, extract_context(parent, state), SpanKind::Server)
     }
-    /// Root server span whose trace id is derived from an application
-    /// correlation id. Used when the caller only sends X-Trace-Id/X-Request-Id.
+    /// Root server span with a deterministic trace id derived from an
+    /// application correlation id.
     pub fn remote_derived(name: &'static str, correlation: &str) -> Self {
-        Self::start(name, derived_context(correlation), SpanKind::Server)
+        Self::remote_derived_with_source(name, correlation, "correlation")
+    }
+    fn remote_derived_with_source(
+        name: &'static str,
+        correlation: &str,
+        source: &'static str,
+    ) -> Self {
+        let trace = Self::start_root_with_trace_id(
+            name,
+            derived_trace_id_value(correlation),
+            SpanKind::Server,
+        );
+        trace.attribute("adx.parent.source", source.to_owned());
+        trace.attribute("adx.correlation_id", correlation.to_owned());
+        trace
     }
     /// Name HTTP spans by their bounded route template, never a concrete URL.
     pub fn http(
@@ -226,9 +255,11 @@ impl Trace {
     ) -> Self {
         Self::remote("http.request", parent, state).finish_http(method, route)
     }
-    /// HTTP entry span that falls back to a deterministic trace id when only an
-    /// application correlation id is available. A valid W3C traceparent wins;
-    /// an absent or invalid one falls back to the correlation id.
+    /// HTTP entry span that uses a real root with a deterministic trace id when
+    /// only an application correlation id is available. A valid W3C traceparent
+    /// wins; an absent or invalid one falls back to the correlation id. Callers
+    /// pass `Some` whenever the header exists so empty or undecodable values are
+    /// reported as invalid rather than missing.
     pub fn http_with_correlation(
         method: &str,
         route: &'static str,
@@ -236,12 +267,26 @@ impl Trace {
         state: Option<&str>,
         correlation: Option<&str>,
     ) -> Self {
-        let parent = parent.filter(|value| !value.trim().is_empty());
         let correlation = correlation.filter(|value| !value.trim().is_empty());
+        let parent_source = if parent.is_some() {
+            "invalid_traceparent"
+        } else {
+            "missing_traceparent"
+        };
         let trace = match (valid_extracted_context(parent, state), correlation) {
-            (Some(context), _) => Self::start("http.request", context, SpanKind::Server),
-            (None, Some(correlation)) => Self::remote_derived("http.request", correlation),
-            (None, None) => Self::remote("http.request", None, state),
+            (Some(context), _) => {
+                let trace = Self::start("http.request", context, SpanKind::Server);
+                trace.attribute("adx.parent.source", "traceparent".to_owned());
+                trace
+            }
+            (None, Some(correlation)) => {
+                Self::remote_derived_with_source("http.request", correlation, parent_source)
+            }
+            (None, None) => {
+                let trace = Self::remote("http.request", None, state);
+                trace.attribute("adx.parent.source", parent_source.to_owned());
+                trace
+            }
         };
         trace.finish_http(method, route)
     }

@@ -151,7 +151,7 @@ impl Api {
         let trace = trace::Trace::http_with_correlation(
             request.method().as_str(),
             trace::http_route(request.uri().path()),
-            header(&request, "traceparent"),
+            trace::traceparent_header(request.headers().get("traceparent")),
             header(&request, "tracestate"),
             correlation,
         );
