@@ -36,7 +36,7 @@ struct Bindings {
     versions: HashMap<String, UpdateBindingRequest>,
     snapshot: Option<proto::BindingSnapshot>,
     takeover: Option<proto::TakeoverBindingsRequest>,
-    admissions: HashMap<String, (proto::EnvironmentAdmissionRequest, bool)>,
+    admissions: HashMap<(String, bool), (proto::EnvironmentAdmissionRequest, bool)>,
 }
 impl BindingService {
     pub fn new(proxy: Arc<Relay>) -> Self {
@@ -54,6 +54,8 @@ impl BindingService {
             sync_epoch: s.epoch,
             ready: s.ready && self.proxy.ready(),
             controller_session_id: s.owner.clone(),
+            runtime_unavailable: Vec::new(),
+            runtime_admission_supported: true,
         }
     }
     pub async fn inspect(&self) -> proto::BindingState {
@@ -70,6 +72,15 @@ impl BindingService {
         if expected.proxy_session_id != self.session || expected.sync_epoch != s.epoch {
             return Err(Status::failed_precondition(
                 "proxy synchronization session changed",
+            ));
+        }
+        if !expected.runtime_admission_supported
+            && s.versions
+                .values()
+                .any(|binding| binding.runtime_unavailable)
+        {
+            return Err(Status::failed_precondition(
+                "controller cannot restore existing runtime admission",
             ));
         }
         s.epoch = s
@@ -98,7 +109,7 @@ impl BindingService {
         }
         if s.ready {
             return if s.snapshot.as_ref() == Some(&request) {
-                Ok(self.state_message(&s))
+                Ok(self.synchronized_state(&s))
             } else {
                 Err(Status::failed_precondition(
                     "full snapshot already completed",
@@ -110,35 +121,25 @@ impl BindingService {
             validate(binding)?;
             if binding.proxy_session_id != self.session
                 || binding.sync_epoch != s.epoch
-                || next
-                    .insert(binding.environment_id.clone(), binding.clone())
-                    .is_some()
+                || next.contains_key(&binding.environment_id)
             {
                 return Err(Status::invalid_argument(
                     "duplicate binding or session mismatch",
                 ));
             }
-            check_version(s.versions.get(&binding.environment_id), binding)?;
+            let mut retained = binding.clone();
+            check_binding_update(s.versions.get(&binding.environment_id), &mut retained)?;
+            next.insert(retained.environment_id.clone(), retained);
         }
-        // Preserve negative knowledge for identities omitted from this authoritative snapshot.
-        for (id, old) in &s.versions {
-            next.entry(id.clone())
-                .or_insert_with(|| UpdateBindingRequest {
-                    environment_id: id.clone(),
-                    ownership_generation: old.ownership_generation,
-                    binding_revision: u64::MAX,
-                    binding: Some(Binding::Retired(proto::Retired {})),
-                    proxy_session_id: self.session.clone(),
-                    sync_epoch: s.epoch,
-                });
-        }
+        self.retain_retired_bindings(&s, &mut next, s.epoch);
         for binding in next.values() {
             if let Some(Binding::Active(target)) = &binding.binding {
                 self.proxy
-                    .activate_route(
+                    .activate_route_with_availability(
                         binding.environment_id.clone(),
                         target.runtime_id.clone(),
                         target.ip.parse().unwrap(),
+                        binding.runtime_unavailable,
                     )
                     .await;
             }
@@ -148,11 +149,11 @@ impl BindingService {
         s.ready = true;
         self.proxy.notify_activity_change();
         self.proxy.set_bindings_ready(true);
-        Ok(self.state_message(&s))
+        Ok(self.synchronized_state(&s))
     }
     pub async fn apply(
         &self,
-        request: UpdateBindingRequest,
+        mut request: UpdateBindingRequest,
     ) -> Result<UpdateBindingResponse, Status> {
         validate(&request)?;
         let mut s = self.state.lock().await;
@@ -161,35 +162,46 @@ impl BindingService {
                 "complete binding synchronization required",
             ));
         }
-        check_version(s.versions.get(&request.environment_id), &request)?;
-        if let Some(previous) = s.versions.get(&request.environment_id) {
-            if previous.ownership_generation == request.ownership_generation
-                && previous.binding == request.binding
-            {
-                // A record revision can advance without replacing its execution.
-                // Preserve accepted streams and admission state while fencing older updates.
-                let response = ack(&request);
-                s.versions.insert(request.environment_id.clone(), request);
-                return Ok(response);
-            }
-            if let Some(Binding::Active(old)) = &previous.binding {
-                self.proxy
-                    .retire_route(request.environment_id.clone(), old.runtime_id.clone())
-                    .await;
-            }
-        }
-        if let Some(Binding::Active(target)) = &request.binding {
-            self.proxy
-                .activate_route(
-                    request.environment_id.clone(),
-                    target.runtime_id.clone(),
-                    target.ip.parse().unwrap(),
-                )
-                .await;
-        }
+        check_binding_update(s.versions.get(&request.environment_id), &mut request)?;
+        self.apply_route_update(s.versions.get(&request.environment_id), &mut request)
+            .await?;
         let response = ack(&request);
         s.versions.insert(request.environment_id.clone(), request);
         Ok(response)
+    }
+
+    async fn apply_route_update(
+        &self,
+        previous: Option<&UpdateBindingRequest>,
+        binding: &mut UpdateBindingRequest,
+    ) -> Result<(), Status> {
+        if let Some(old) = previous.filter(|old| {
+            old.ownership_generation == binding.ownership_generation
+                && old.binding == binding.binding
+        }) {
+            // Advancing the record alone preserves streams and the live gate.
+            binding.runtime_unavailable = old.runtime_unavailable;
+            return Ok(());
+        }
+        if let Some(Binding::Active(old)) = previous.and_then(|old| old.binding.as_ref()) {
+            self.proxy
+                .retire_route(binding.environment_id.clone(), old.runtime_id.clone())
+                .await;
+        }
+        if let Some(Binding::Active(target)) = &binding.binding {
+            self.proxy
+                .activate_route_with_availability(
+                    binding.environment_id.clone(),
+                    target.runtime_id.clone(),
+                    target
+                        .ip
+                        .parse()
+                        .map_err(|_| Status::invalid_argument("invalid runtime IP"))?,
+                    binding.runtime_unavailable,
+                )
+                .await;
+        }
+        Ok(())
     }
 
     /// Atomically transfer a live directory without rebuilding unchanged routes.
@@ -238,7 +250,7 @@ impl BindingService {
             return Err(Status::invalid_argument("duplicate environment binding"));
         }
         if s.owner == request.new_controller_session_id && s.takeover.as_ref() == Some(&request) {
-            return Ok(self.state_message(&s));
+            return Ok(self.synchronized_state(&s));
         }
         if s.epoch == 0
             || request.expected_sync_epoch != s.epoch
@@ -250,43 +262,23 @@ impl BindingService {
         }
         let mut next = HashMap::new();
         for binding in &request.bindings {
-            check_version(s.versions.get(&binding.environment_id), binding)?;
-            next.insert(binding.environment_id.clone(), binding.clone());
+            let mut retained = binding.clone();
+            check_binding_update(s.versions.get(&binding.environment_id), &mut retained)?;
+            if retained.runtime_unavailable && !request.runtime_admission_supported {
+                return Err(Status::failed_precondition(
+                    "controller cannot restore existing runtime admission",
+                ));
+            }
+            next.insert(retained.environment_id.clone(), retained);
         }
-        for (id, old) in &s.versions {
-            next.entry(id.clone())
-                .or_insert_with(|| UpdateBindingRequest {
-                    environment_id: id.clone(),
-                    ownership_generation: old.ownership_generation,
-                    binding_revision: u64::MAX,
-                    binding: Some(Binding::Retired(proto::Retired {})),
-                    proxy_session_id: self.session.clone(),
-                    sync_epoch: epoch,
-                });
-        }
+        self.retain_retired_bindings(&s, &mut next, epoch);
         // All validation precedes physical effects under the same directory lock.
-        for (id, binding) in &next {
-            let old = s.versions.get(id);
-            if old.is_some_and(|old| {
-                old.ownership_generation == binding.ownership_generation
-                    && old.binding == binding.binding
-            }) {
-                continue;
+        for (id, binding) in &mut next {
+            if matches!(binding.binding, Some(Binding::Active(_))) {
+                // Newly installed routes wait for the new owner's readiness check.
+                binding.runtime_unavailable = request.runtime_admission_supported;
             }
-            if let Some(Binding::Active(target)) = old.and_then(|old| old.binding.as_ref()) {
-                self.proxy
-                    .retire_route(id.clone(), target.runtime_id.clone())
-                    .await;
-            }
-            if let Some(Binding::Active(target)) = &binding.binding {
-                let ip = target
-                    .ip
-                    .parse()
-                    .map_err(|_| Status::invalid_argument("invalid runtime IP"))?;
-                self.proxy
-                    .activate_route(id.clone(), target.runtime_id.clone(), ip)
-                    .await;
-            }
+            self.apply_route_update(s.versions.get(id), binding).await?;
         }
         s.epoch = epoch;
         s.owner = request.new_controller_session_id.clone();
@@ -296,7 +288,40 @@ impl BindingService {
         s.admissions.clear();
         self.proxy.set_bindings_ready(true);
         self.proxy.notify_activity_change();
-        Ok(self.state_message(&s))
+        Ok(self.synchronized_state(&s))
+    }
+
+    // Retain a fence for executions omitted from a complete binding catalog.
+    fn retain_retired_bindings(
+        &self,
+        previous: &Bindings,
+        next: &mut HashMap<String, UpdateBindingRequest>,
+        epoch: u64,
+    ) {
+        for (id, old) in &previous.versions {
+            next.entry(id.clone())
+                .or_insert_with(|| UpdateBindingRequest {
+                    environment_id: id.clone(),
+                    ownership_generation: old.ownership_generation,
+                    binding_revision: u64::MAX,
+                    binding: Some(Binding::Retired(proto::Retired {})),
+                    proxy_session_id: self.session.clone(),
+                    sync_epoch: epoch,
+                    ..Default::default()
+                });
+        }
+    }
+
+    fn synchronized_state(&self, state: &Bindings) -> proto::BindingState {
+        let mut response = self.state_message(state);
+        response.runtime_unavailable = state
+            .versions
+            .values()
+            .filter(|binding| binding.runtime_unavailable)
+            .map(|binding| binding.environment_id.clone())
+            .collect();
+        response.runtime_unavailable.sort_unstable();
+        response
     }
 }
 #[allow(clippy::result_large_err)]
@@ -308,6 +333,11 @@ fn validate(r: &UpdateBindingRequest) -> Result<(), Status> {
         || (r.binding_revision == 0 && !matches!(r.binding, Some(Binding::Suspended(_))))
     {
         return Err(Status::invalid_argument("versioned binding required"));
+    }
+    if r.runtime_unavailable && matches!(r.binding, Some(Binding::Retired(_))) {
+        return Err(Status::invalid_argument(
+            "runtime admission requires an owned execution",
+        ));
     }
     match &r.binding {
         Some(Binding::Active(t))
@@ -326,9 +356,9 @@ fn validate(r: &UpdateBindingRequest) -> Result<(), Status> {
     }
 }
 #[allow(clippy::result_large_err)]
-fn check_version(
+fn check_binding_update(
     old: Option<&UpdateBindingRequest>,
-    new: &UpdateBindingRequest,
+    new: &mut UpdateBindingRequest,
 ) -> Result<(), Status> {
     if let Some(old) = old {
         let a = (old.ownership_generation, old.binding_revision);
@@ -340,6 +370,15 @@ fn check_version(
             return Err(Status::failed_precondition(
                 "stale or conflicting binding version",
             ));
+        }
+        // Suspension and rollback can change the binding without replacing
+        // the execution whose runtime gate has already been closed.
+        if old.ownership_generation == new.ownership_generation
+            && matches!((&old.binding, &new.binding),
+                (Some(Binding::Active(a) | Binding::Suspended(a)),
+                 Some(Binding::Active(b) | Binding::Suspended(b))) if a.runtime_id == b.runtime_id)
+        {
+            new.runtime_unavailable |= old.runtime_unavailable;
         }
     }
     Ok(())
@@ -455,19 +494,24 @@ impl RelayService for BindingService {
     ) -> Result<Response<proto::EnvironmentAdmissionResponse>, Status> {
         let r = request.into_inner();
         let mut state = self.state.lock().await;
+        let binding = state.versions.get(&r.environment_id);
+        let runtime_gate = r.runtime_unavailable_generation != 0;
         if !state.ready
             || r.proxy_session_id != self.session
             || r.sync_epoch != state.epoch
             || r.admission_revision == 0
-            || !matches!(
-            state.versions.get(&r.environment_id).and_then(|v| v.binding.as_ref()),
-            Some(Binding::Active(t)) if t.runtime_id == r.runtime_id)
+            || !binding.is_some_and(|binding| {
+                matches!(&binding.binding, Some(Binding::Active(t)) if t.runtime_id == r.runtime_id)
+                    && (!runtime_gate
+                        || binding.ownership_generation == r.runtime_unavailable_generation)
+            })
         {
             return Err(Status::failed_precondition(
                 "current binding and session required",
             ));
         }
-        if let Some((previous, closed)) = state.admissions.get(&r.environment_id) {
+        let key = (r.environment_id.clone(), runtime_gate);
+        if let Some((previous, closed)) = state.admissions.get(&key) {
             if r.admission_revision < previous.admission_revision
                 || (r.admission_revision == previous.admission_revision && &r != previous)
             {
@@ -481,7 +525,20 @@ impl RelayService for BindingService {
                 }));
             }
         }
-        let closed = if r.drain {
+        let closed = if runtime_gate {
+            if r.drain || r.activity_revision != 0 {
+                return Err(Status::invalid_argument(
+                    "invalid runtime admission request",
+                ));
+            }
+            self.proxy
+                .set_runtime_unavailable(&r.environment_id, &r.runtime_id, r.close)
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+            if let Some(binding) = state.versions.get_mut(&r.environment_id) {
+                binding.runtime_unavailable = r.close;
+            }
+            r.close
+        } else if r.drain {
             if !r.close || r.activity_revision != 0 {
                 return Err(Status::invalid_argument(
                     "drain requires close without an idle revision",
@@ -501,9 +558,7 @@ impl RelayService for BindingService {
                 )
                 .map_err(|e| Status::unavailable(e.to_string()))?
         };
-        state
-            .admissions
-            .insert(r.environment_id.clone(), (r, closed));
+        state.admissions.insert(key, (r, closed));
         Ok(Response::new(proto::EnvironmentAdmissionResponse {
             closed,
         }))
@@ -635,6 +690,7 @@ mod takeover_tests {
             environment_id: "env".into(),
             ownership_generation: 3,
             binding_revision: 4,
+            runtime_unavailable: false,
             proxy_session_id: state.proxy_session_id.clone(),
             sync_epoch: state.sync_epoch,
             binding: Some(Binding::Active(proto::RuntimeTarget {
@@ -661,6 +717,7 @@ mod takeover_tests {
             expected_sync_epoch: state.sync_epoch,
             expected_controller_session_id: state.controller_session_id.clone(),
             new_controller_session_id: "new".into(),
+            runtime_admission_supported: true,
             bindings: bindings
                 .into_iter()
                 .map(|mut b| {
@@ -706,7 +763,7 @@ mod takeover_tests {
                     sync_epoch: state.sync_epoch,
                     admission_revision: 1,
                     close: true,
-                    drain: true,
+                    runtime_unavailable_generation: 3,
                     ..Default::default()
                 }))
                 .await
@@ -715,6 +772,99 @@ mod takeover_tests {
             tonic::Code::FailedPrecondition
         );
     }
+    async fn close_runtime_gate(
+        service: &BindingService,
+        binding: &UpdateBindingRequest,
+    ) -> proto::EnvironmentAdmissionRequest {
+        let request = proto::EnvironmentAdmissionRequest {
+            environment_id: binding.environment_id.clone(),
+            runtime_id: "runtime".into(),
+            proxy_session_id: binding.proxy_session_id.clone(),
+            sync_epoch: binding.sync_epoch,
+            admission_revision: 1,
+            runtime_unavailable_generation: binding.ownership_generation,
+            close: true,
+            ..Default::default()
+        };
+        service
+            .set_environment_admission(Request::new(request.clone()))
+            .await
+            .unwrap();
+        request
+    }
+
+    #[tokio::test]
+    async fn full_resynchronization_keeps_a_closed_gate_for_the_same_execution() {
+        let (service, mut binding, state) = initialized().await;
+        let mut admission = close_runtime_gate(&service, &binding).await;
+
+        let state = service.begin(state).await.unwrap();
+        binding.sync_epoch = state.sync_epoch;
+        let synchronized = service
+            .replace(proto::BindingSnapshot {
+                proxy_session_id: state.proxy_session_id,
+                sync_epoch: state.sync_epoch,
+                bindings: vec![binding],
+            })
+            .await
+            .unwrap();
+        assert_eq!(synchronized.runtime_unavailable, ["env"]);
+        assert!(service.state.lock().await.versions["env"].runtime_unavailable);
+        admission.sync_epoch = state.sync_epoch;
+        admission.close = false;
+        service
+            .set_environment_admission(Request::new(admission))
+            .await
+            .unwrap();
+        assert!(!service.state.lock().await.versions["env"].runtime_unavailable);
+    }
+
+    #[tokio::test]
+    async fn legacy_takeover_cannot_inherit_a_runtime_gate() {
+        let (service, binding, state) = initialized().await;
+        let mut admission = close_runtime_gate(&service, &binding).await;
+        let mut legacy = request(&state, vec![binding]);
+        legacy.runtime_admission_supported = false;
+        let error = service.takeover(legacy.clone()).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        let mut old_begin = service.inspect().await;
+        old_begin.runtime_admission_supported = false;
+        assert_eq!(
+            service.begin(old_begin).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        admission.admission_revision += 1;
+        admission.close = false;
+        service
+            .set_environment_admission(Request::new(admission))
+            .await
+            .unwrap();
+        assert!(service
+            .takeover(legacy)
+            .await
+            .unwrap()
+            .runtime_unavailable
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_generation_cannot_open_a_reused_runtime_target() {
+        let (service, mut binding, _) = initialized().await;
+        binding.ownership_generation += 1;
+        service.apply(binding.clone()).await.unwrap();
+        let mut request = close_runtime_gate(&service, &binding).await;
+        request.runtime_unavailable_generation -= 1;
+        request.admission_revision += 1;
+        request.close = false;
+        let error = service
+            .set_environment_admission(Request::new(request))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(service.state.lock().await.versions["env"].runtime_unavailable);
+    }
+
     #[tokio::test]
     async fn takeover_validates_entire_snapshot_before_mutation_and_keeps_tombstones() {
         let (service, binding, state) = initialized().await;
@@ -909,6 +1059,7 @@ mod tests {
             environment_id: "download-environment".into(),
             ownership_generation: 1,
             binding_revision: 1,
+            runtime_unavailable: false,
             binding: Some(Binding::Active(proto::RuntimeTarget {
                 runtime_id: "download-runtime".into(),
                 ip: "127.0.0.1".into(),
@@ -1106,6 +1257,7 @@ mod tests {
             expected_controller_session_id: state.controller_session_id.clone(),
             new_controller_session_id: "replacement-controller".into(),
             bindings: vec![binding],
+            runtime_admission_supported: true,
         }
     }
 
@@ -1159,6 +1311,56 @@ mod tests {
             download.finish().await.unwrap(),
             vec![b'b'; DOWNLOAD_BYTES - PREFIX_BYTES]
         );
+    }
+
+    #[tokio::test]
+    async fn unavailable_runtime_preserves_accepted_streams_and_rejects_only_new_connects() {
+        let (service, binding, mut download) = downloading().await;
+        let state = service.inspect().await;
+        let mut admission = proto::EnvironmentAdmissionRequest {
+            environment_id: binding.environment_id.clone(),
+            runtime_id: "download-runtime".into(),
+            proxy_session_id: state.proxy_session_id,
+            sync_epoch: state.sync_epoch,
+            admission_revision: 1,
+            runtime_unavailable_generation: binding.ownership_generation,
+            close: true,
+            ..Default::default()
+        };
+        service
+            .set_environment_admission(Request::new(admission.clone()))
+            .await
+            .unwrap();
+        assert!(download.new_request().await.is_none());
+        // A planned reopen must not clear the runtime's availability gate.
+        let mut reopen = admission.clone();
+        reopen.runtime_unavailable_generation = 0;
+        reopen.close = false;
+        service
+            .set_environment_admission(Request::new(reopen))
+            .await
+            .unwrap();
+        assert!(download.new_request().await.is_none());
+        assert_eq!(
+            download.finish().await.unwrap().len(),
+            DOWNLOAD_BYTES - PREFIX_BYTES
+        );
+        let Some(Binding::Active(target)) = binding.binding.clone() else {
+            panic!("download fixture has no active binding");
+        };
+        let mut suspended = binding.clone();
+        suspended.binding = Some(Binding::Suspended(target));
+        service.apply(suspended).await.unwrap();
+        service.apply(binding).await.unwrap();
+        assert!(download.new_request().await.is_none());
+
+        admission.close = false;
+        admission.admission_revision += 1;
+        service
+            .set_environment_admission(Request::new(admission))
+            .await
+            .unwrap();
+        assert_eq!(download.new_request().await.unwrap(), b"new request");
     }
 
     #[tokio::test]

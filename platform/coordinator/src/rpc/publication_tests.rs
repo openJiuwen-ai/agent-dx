@@ -133,6 +133,7 @@ async fn first_publication_installs_the_access_authority_of_a_memory_reservation
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: format!("{}-{}", spec.id, assignment.generation),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -241,6 +242,7 @@ async fn publication_race(action: &str) {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: format!("{}-{}", spec.id, assignment.generation),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

@@ -4,8 +4,9 @@
 //! and CPU model equality cannot establish runtime compatibility.
 use crate::{execd_history::VerifiedTree, RuntimeRootfsIdentity};
 use adx_core::{
+    execution::{Rootfs, StorageSource},
     runtime_profile::{Bootstrap, RuntimeProfile},
-    Error, Result,
+    BackendFailureCode, Error, Result,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,6 +14,29 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+
+// Local checkpoints can lack a recovery profile. Only a definitive runsc rejection
+// may signal incompatibility: clients can discard the checkpoint on Invalid.
+pub(super) fn restore_error(rootfs: Option<&Rootfs>, error: Error) -> Error {
+    let Error::BackendFailure {
+        code: BackendFailureCode::Unknown | BackendFailureCode::Internal,
+        message,
+    } = &error
+    else {
+        return error;
+    };
+    if matches!(rootfs.map(|root| &root.source), Some(StorageSource::Local(_)))
+        && message
+            .strip_prefix("sandboxd: runtime start (runsc): restore root container ")
+            .and_then(|detail| detail.split_once(": "))
+            .is_some_and(|(_, cause)| cause.starts_with(
+                "failed to load kernel: error executing callbacks: superblock mismatch detected on restore,"
+            ))
+    {
+        return Error::Invalid("checkpoint EROFS superblock is incompatible".into());
+    }
+    error
+}
 
 pub(super) fn profiles(
     rootfs: Option<&RuntimeRootfsIdentity>,
@@ -161,6 +185,42 @@ fn measure_binary(path: &Path, arch: &str) -> Result<(String, std::fs::Metadata)
 mod tests {
     use super::*;
 
+    fn local_root() -> Rootfs {
+        Rootfs {
+            readonly: true,
+            source: StorageSource::Local("/images/tools".into()),
+        }
+    }
+
+    #[test]
+    fn only_explicit_local_restore_mismatch_is_incompatible() {
+        use tonic::Code::{DeadlineExceeded, Internal, Unavailable, Unknown};
+        let root = local_root();
+        let local = Some(&root);
+        let mismatch = "runtime start (runsc): restore root container sbox-1: failed to load kernel: error executing callbacks: superblock mismatch detected on restore, got {Magic:3774210530}";
+        let failure =
+            |code, message| adx_protocol::backend_error(tonic::Status::new(code, message));
+        for code in [Unknown, Internal] {
+            assert!(matches!(
+                restore_error(local, failure(code, mismatch)),
+                Error::Invalid(_)
+            ));
+        }
+        for (rootfs, code, message) in [
+            (None, Unknown, mismatch),
+            (local, DeadlineExceeded, mismatch),
+            (local, Unavailable, mismatch),
+            (
+                local,
+                Unknown,
+                "runtime start (runsc): restore root container sbox-1: failed to load kernel",
+            ),
+        ] {
+            let error = failure(code, message);
+            assert_eq!(restore_error(rootfs, error.clone()), error);
+        }
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -234,7 +294,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(driver.recovery_profile(&spec, None).unwrap(), expected);
+        let mut local = spec.clone();
+        local.execution.rootfs = Some(local_root());
+        let mut mutable = spec.clone();
+        mutable.image = "image:latest".into();
+        assert!(driver.recovery_profile(&mutable, None).unwrap().is_empty());
         std::fs::write(&root, b"other-rootfs").unwrap();
+        assert!(driver.recovery_profile(&local, None).unwrap().is_empty());
         assert!(matches!(
             driver.recovery_profile(&spec, None),
             Err(Error::Unavailable(_))

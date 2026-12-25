@@ -10,6 +10,14 @@ use tokio::time::timeout;
 
 mod authority;
 mod events;
+use events::RuntimeFence;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryDeferral {
+    RuntimeCheck,
+    FencedRuntimeCheck,
+}
+
 mod lifecycle;
 pub(super) use authority::{AuthorityCheck, AuthorityResult};
 mod monitor;
@@ -71,6 +79,23 @@ pub(super) fn protects_execution(record: &EnvironmentRecord, runtime_id: &str) -
             record.state,
             EnvironmentState::Paused | EnvironmentState::Failed | EnvironmentState::Deleted
         )
+}
+
+pub(super) fn terminal_can_release_before_stop(record: &EnvironmentRecord) -> bool {
+    !record.restart_pending
+        && !record.spec.execution.failover
+        && record.assignment.devices.is_empty()
+        && record.spec.scheduling.devices.is_empty()
+        && record.spec.snapshot_id.is_none()
+        && record.checkpoint.is_none()
+        && record.snapshot_source.is_none()
+        && record.execution_artifacts.is_empty()
+        && !record
+            .spec
+            .execution
+            .mounts
+            .iter()
+            .any(|mount| matches!(mount.source, adx_core::execution::MountSource::Volume(_)))
 }
 
 enum Command {
@@ -477,6 +502,7 @@ pub(crate) fn spawn(
             spec,
             assignment,
             runtime: adx_core::Runtime {
+                control_token_hash: None,
                 id: runtime_id,
                 ip: None,
             },
@@ -579,6 +605,7 @@ fn spawn_controller(
         pause_publication_pending: false,
         retired: false,
         authority_fenced,
+        authority_recovery_due: None,
         recovery_pending: false,
         obsolete_checkpoints,
         idle: None,
@@ -588,6 +615,7 @@ fn spawn_controller(
         observed,
         metrics_registration: metrics_registration.clone(),
         cleanup_pending: cleanup_pending.clone(),
+        failed_stop_pending: false,
         demand: demand.clone(),
         observed_demand: 0,
         auto_pause_guard: None,
@@ -619,10 +647,11 @@ fn spawn_controller(
             let record = controller.record.clone();
             let routes = controller.services.routes.clone();
             let proxy_stamp = controller.proxy_stamp();
-            let running = record.state == EnvironmentState::Running
-                && !controller.authority_fenced
-                && !stopping
-                && !controller.retired;
+            let active =
+                record.state == EnvironmentState::Running && !stopping && !controller.retired;
+            let running = active && !controller.authority_fenced;
+            let watch_control =
+                active && (running || controller.events.runtime_fence == RuntimeFence::Polling);
             enum Wake {
                 Command(Option<Envelope>),
                 Delete(Option<Envelope>),
@@ -645,7 +674,7 @@ fn spawn_controller(
                     } => Wake::RunDeadline,
                     command = rx.recv(), if commands_open => Wake::Command(command),
                     status = async {
-                        if !running { return std::future::pending().await; }
+                        if !watch_control { return std::future::pending().await; }
                         let Some(changes) = observers.control.as_mut() else {
                             return std::future::pending().await;
                         };
@@ -719,6 +748,13 @@ fn spawn_controller(
                     {
                         observers.control = None;
                     }
+                    if controller.authority_fenced {
+                        if status.is_some() {
+                            controller.note_control_recovered();
+                        }
+                        controller.refresh_stream_disconnect();
+                        continue;
+                    }
                     let result = controller.control_observed(status).await;
                     controller.trace_observation_error("runtime.control", &result);
                     if let Err(error) = result {
@@ -778,9 +814,13 @@ fn spawn_controller(
                 reply,
                 trace,
             } = envelope;
-            let trace = match &command {
-                Command::CheckAuthority(check, _) => controller.authority_trace(check),
-                _ => trace,
+            let (trace, authority_reason) = match &command {
+                Command::CheckAuthority(check, _) => {
+                    let reason = controller.authority_trace_reason(check);
+                    let trace = reason.is_some().then(|| controller.authority_trace());
+                    (trace, reason)
+                }
+                _ => (trace, None),
             };
             if let Some(trace) = &trace {
                 trace.attribute("environment.id", controller.record.spec.id.clone());
@@ -790,7 +830,7 @@ fn spawn_controller(
             let retry_count = controller.record.restart_attempts.to_string();
             // Keep the large command future out of the actor's tracing wrappers.
             // Commands still execute serially within this task.
-            let dispatch = Box::pin(controller.dispatch(command, reply));
+            let dispatch = Box::pin(controller.dispatch(command, reply, authority_reason));
             if let Some(trace) = trace {
                 let work = trace.scope(|| {
                     adx_observability::trace::with_current_context(async {
@@ -831,7 +871,12 @@ fn spawn_controller(
 }
 
 impl Controller {
-    async fn dispatch(&mut self, command: Command, reply: Reply) {
+    async fn dispatch(
+        &mut self,
+        command: Command,
+        reply: Reply,
+        authority_reason: Option<(&'static str, Option<&'static str>)>,
+    ) {
         let command = match command {
             Command::RestoreTimer(entry, saved_at, ack) => {
                 let _ = ack.send(self.restore_handoff_timer(&entry, saved_at));
@@ -839,6 +884,9 @@ impl Controller {
             }
             Command::PreserveTimer(ack) => {
                 self.authority_fenced = true;
+                if self.events.runtime_fence == RuntimeFence::Polling {
+                    self.events.runtime_fence = RuntimeFence::Held;
+                }
                 self.recovery_pending = true;
                 let _ = ack.send(self.handoff_timer());
                 return;
@@ -871,12 +919,63 @@ impl Controller {
             Command::CheckAuthority(mut check, ack) => {
                 check.recover |= self.recovery_pending;
                 let recovering = check.recover;
+                let retrying_failed_release = self.record.state == EnvironmentState::Failed
+                    && !self.record.resources_held
+                    && !self.record.restart_pending;
+                let had_pending_diagnostic = self.authority_recovery_due.is_some();
+                let was_unclean = self.authority_fenced
+                    || self.recovery_pending
+                    || self.retired
+                    || had_pending_diagnostic;
+                // Healthy cycles keep the original fast path and avoid cloning
+                // the full record or emitting diagnostics.
+                let before_record = authority_reason.is_some().then(|| self.record.clone());
+                let before_durability = self.durability;
+                let before_retired = self.retired;
                 let authority = check.record.clone();
                 self.authority_fenced = true;
-                let result = self.check_authority(*check).await;
-                if result.is_err() {
+                let previous_fence = self.events.runtime_fence;
+                let mut deferral = None;
+                let result = self.check_authority(*check, &mut deferral).await;
+                let stale = matches!(&result, Ok(AuthorityResult::Stale));
+                let poll_runtime = match deferral {
+                    Some(RecoveryDeferral::FencedRuntimeCheck) => true,
+                    Some(RecoveryDeferral::RuntimeCheck) => {
+                        previous_fence != RuntimeFence::None
+                            || self.durability != Some(Durability::Published)
+                    }
+                    None => false,
+                };
+                let changed_diff = before_record
+                    .as_ref()
+                    .and_then(|before| authority::first_record_diff(before, &self.record));
+                let durability_changed = before_durability != self.durability;
+                let retired_changed = before_retired != self.retired;
+                let changed = changed_diff.is_some() || durability_changed || retired_changed;
+                let recovered = authority::reconciliation_recovered(&result, was_unclean);
+                let (reason_label, reason_diff) = authority_reason.unwrap_or(("stable", None));
+                let changed_field = changed_diff
+                    .or_else(|| durability_changed.then_some("durability"))
+                    .or_else(|| retired_changed.then_some("retired"))
+                    .unwrap_or("");
+                if let Err(error) = &result {
                     adx_observability::trace::error();
-                    if let Some(authority) = authority {
+                    adx_observability::warn!(
+                        event = "environment_authority_reconciliation",
+                        environment_id = %self.record.spec.id,
+                        outcome = "error",
+                        reason = reason_label,
+                        diff = reason_diff.unwrap_or(""),
+                        state = ?self.record.state,
+                        revision = self.record.revision,
+                        durability = ?self.durability,
+                        changed,
+                        changed_fields = changed_field,
+                        recovered = false,
+                        error = %adx_core::observation::bounded_detail(&error.to_string()),
+                        "Environment authority reconciliation failed"
+                    );
+                    if let Some(authority) = authority.filter(|_| deferral.is_none()) {
                         let route = if self.record.assignment == authority.assignment
                             && self.record.revision >= authority.revision
                         {
@@ -899,14 +998,55 @@ impl Controller {
                             adx_observability::warn!(environment_id=%route.spec.id, %error, "environment route recovery deferred");
                         }
                     }
+                } else if changed || recovered {
+                    let (log_reason, log_diff) = if recovered && authority_reason.is_none() {
+                        self.authority_recovery_due
+                            .unwrap_or((reason_label, reason_diff))
+                    } else {
+                        (reason_label, reason_diff)
+                    };
+                    adx_observability::info!(
+                        event = "environment_authority_reconciliation",
+                        environment_id = %self.record.spec.id,
+                        outcome = if recovered { "recovered" } else { "changed" },
+                        reason = log_reason,
+                        diff = changed_diff.or(log_diff).unwrap_or(""),
+                        state = ?self.record.state,
+                        revision = self.record.revision,
+                        durability = ?self.durability,
+                        changed,
+                        changed_fields = changed_field,
+                        recovered,
+                        "Environment authority reconciliation updated"
+                    );
                 }
-                self.authority_fenced = result.is_err();
+                // A stale catalog or another failure cannot complete pending recovery.
+                self.events.runtime_fence = if poll_runtime {
+                    RuntimeFence::Polling
+                } else if stale {
+                    previous_fence
+                } else if result.is_err() && previous_fence != RuntimeFence::None {
+                    RuntimeFence::Held
+                } else {
+                    RuntimeFence::None
+                };
+                self.authority_fenced = self.events.runtime_fence != RuntimeFence::None
+                    || (result.is_err() && deferral.is_none());
                 // Retry suspended Running bindings and preserve takeover recovery.
                 // A live Pending claim must remain available to its first Create.
-                self.recovery_pending = (recovering
-                    && (result.is_err() || matches!(&result, Ok(AuthorityResult::Stale))))
+                self.recovery_pending = (recovering && (result.is_err() || stale))
                     || (self.record.state == EnvironmentState::Running && result.is_err());
-                self.publish_view();
+                self.authority_recovery_due = match &result {
+                    Err(_) => Some((reason_label, reason_diff.or(changed_diff))),
+                    Ok(AuthorityResult::Current | AuthorityResult::Retired) => None,
+                    Ok(AuthorityResult::Stale) if was_unclean => self
+                        .authority_recovery_due
+                        .or(Some((reason_label, reason_diff))),
+                    Ok(AuthorityResult::Stale) => None,
+                };
+                // The failed comparison already puts this object back in
+                // the reconciliation queue. Let the existing retry wake it.
+                self.publish_view_with_wake(!retrying_failed_release || result.is_ok());
                 let _ = ack.send(result);
                 return;
             }
@@ -1247,6 +1387,8 @@ struct Controller {
     pause_publication_pending: bool,
     retired: bool,
     authority_fenced: bool,
+    // Latest unresolved reconciliation diagnostic, preserved across stale catalogs.
+    authority_recovery_due: Option<(&'static str, Option<&'static str>)>,
     // Retrying full recovery must not consume a fresh claim fenced only by comparison.
     recovery_pending: bool,
     obsolete_checkpoints: Vec<adx_core::CheckpointArtifact>,
@@ -1257,13 +1399,15 @@ struct Controller {
     observed: tokio::sync::watch::Sender<(EnvironmentRecord, Option<Durability>)>,
     metrics_registration: crate::metrics::Registration,
     cleanup_pending: Arc<std::sync::atomic::AtomicBool>,
+    // A released Failed result still needs confirmation that its Runtime stopped.
+    failed_stop_pending: bool,
 }
 
 impl Drop for Controller {
     fn drop(&mut self) {
         // A controller can disappear before a fenced execution is known to
         // have stopped. Keep that tree out of this session's eviction set.
-        if self.held && self.execd_pin.is_some() {
+        if (self.held || self.failed_stop_pending) && self.execd_pin.is_some() {
             if let Some((history, bind)) = self.execd_history() {
                 let _ = history.retain_uncertain(bind);
             }
@@ -1357,6 +1501,10 @@ impl Controller {
     }
 
     fn publish_view(&self) {
+        self.publish_view_with_wake(true);
+    }
+
+    fn publish_view_with_wake(&self, wake: bool) {
         let eligible = self.record.state == EnvironmentState::Running
             && !self.retired
             && !self.authority_fenced
@@ -1379,7 +1527,9 @@ impl Controller {
                 .lock()
                 .expect("local change queue poisoned")
                 .insert(self.record.spec.id.clone());
-            self.services.local_change_requested.notify_one();
+            if wake {
+                self.services.local_change_requested.notify_one();
+            }
         }
     }
 
@@ -1572,7 +1722,11 @@ impl Controller {
         Ok(())
     }
 
-    async fn reconcile(&mut self) -> Result<OperationResult> {
+    async fn reconcile(
+        &mut self,
+        deferral: &mut Option<RecoveryDeferral>,
+        same_running_execution: bool,
+    ) -> Result<OperationResult> {
         // Quarantine preserves authoritative records without reopening old executions.
         if self.record.state != EnvironmentState::Paused
             && self
@@ -1608,13 +1762,30 @@ impl Controller {
             }
             return self.sync().await;
         }
+        if self.record.state == EnvironmentState::Failed && !self.record.restart_pending {
+            self.cleanup_failed().await?;
+            return self.replay_or_sync().await;
+        }
+        let mut runtime_admission = None;
         let observation = if self.record.state == EnvironmentState::Running {
-            Some(
-                self.services
-                    .runtime
-                    .observe(&self.record.runtime.id)
-                    .await?,
-            )
+            if (same_running_execution || self.durability == Some(Durability::Published))
+                && self
+                    .record
+                    .observation
+                    .as_ref()
+                    .is_none_or(|o| o.intent.is_none())
+            {
+                runtime_admission = self.services.routes.runtime_admission(&self.record).await;
+            }
+            match self.services.runtime.observe(&self.record.runtime.id).await {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    if runtime_admission.is_some() && self.note_backend_unavailable(&error, false) {
+                        *deferral = Some(RecoveryDeferral::RuntimeCheck);
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -1627,7 +1798,15 @@ impl Controller {
                 control.expect_runtime(&self.record)?;
                 // Reconnect must deliver a full snapshot before pending-operation reconciliation.
                 if control.uses_stream() {
-                    control.status(&self.record).await?;
+                    if let Err(error) = control.status(&self.record).await {
+                        let retain_route = runtime_admission
+                            .is_some_and(|closed| closed || same_running_execution);
+                        if retain_route && self.note_control_unavailable(&error) {
+                            *deferral = Some(RecoveryDeferral::FencedRuntimeCheck);
+                        }
+                        return Err(error);
+                    }
+                    self.note_control_recovered();
                 }
             }
             if self.runtime_probe_failure().await? {
@@ -1638,8 +1817,17 @@ impl Controller {
                 return self.sync().await;
             }
             self.retain_inputs().await?;
-            tokio::time::timeout(self.services.operation_timeout, async {
+            let result = tokio::time::timeout(self.services.operation_timeout, async {
                 self.services.readiness.wait_ready(&self.record).await?;
+                let gated =
+                    self.services.routes.runtime_admission(&self.record).await == Some(true);
+                let control_session = self.connected_control_session();
+                if gated {
+                    self.services
+                        .readiness
+                        .check_data_plane(&self.record)
+                        .await?;
+                }
                 if let Some(control) = &self.services.runtime_control {
                     if control.uses_stream() {
                         // A previous node process may have lost the idle barrier reply.
@@ -1647,10 +1835,39 @@ impl Controller {
                     }
                 }
                 let _lease = self.services.execution(&self.record, "route").await?;
-                self.services.routes.recover_running(&self.record).await
+                if gated && self.control_stream_disconnected() {
+                    return Err(Error::Unavailable(
+                        "runtime control disconnected during recovery".into(),
+                    ));
+                }
+                self.services.routes.recover_running(&self.record).await?;
+                if self.services.routes.runtime_admission(&self.record).await == Some(true) {
+                    if !gated {
+                        self.services
+                            .readiness
+                            .check_data_plane(&self.record)
+                            .await?;
+                    }
+                    self.set_runtime_unavailable(false, control_session).await?;
+                }
+                Ok(())
             })
             .await
-            .map_err(|_| Error::Unavailable("recovery readiness timed out".into()))??;
+            .unwrap_or_else(|_| Err(Error::Unavailable("recovery readiness timed out".into())));
+            if let Err(error) = result {
+                if let Error::ProbeFailed(failure) = error {
+                    self.record.failure = Some(failure.into());
+                    self.unexpected_exit().await?;
+                    return self.sync().await;
+                }
+                if runtime_admission == Some(true) && self.note_backend_unavailable(&error, false) {
+                    *deferral = Some(RecoveryDeferral::RuntimeCheck);
+                }
+                return Err(error);
+            }
+            if runtime_admission == Some(true) {
+                self.runtime_admission_recovered();
+            }
         } else if self.record.state == EnvironmentState::Paused {
             let restorable = self
                 .record
@@ -1728,6 +1945,13 @@ impl Controller {
             }
         }
         self.sync().await
+    }
+
+    /// Arm the stream before calling either backend: Hello may precede the Start reply.
+    fn prepare_runtime_control(&mut self) -> Result<String> {
+        let token = issue_runtime_token(&mut self.record)?;
+        self.services.readiness.expect_runtime(&self.record)?;
+        Ok(token)
     }
 
     fn transition(&mut self, event: Event) -> Result<()> {
@@ -1863,6 +2087,21 @@ impl Controller {
         Ok(result)
     }
 
+    // Keep the recorded spec intact for Coordinator and replay. Explicit execution
+    // roots still take precedence over this deployment default in sandboxd.
+    fn select_vm_artifacts(&self, execution: &mut EnvironmentSpec) {
+        if execution.restoring_runtime() || execution.vm_bootstrap().is_none() {
+            return;
+        }
+        if let (Some(profile), Some((root, drive))) = (
+            execution.runtime_profile.as_mut(),
+            self.services.runtime.vm_artifacts(),
+        ) {
+            root.clone_into(&mut profile.rootfs.path);
+            drive.clone_into(&mut profile.bootstrap.root);
+        }
+    }
+
     async fn start_attempt(
         &mut self,
         restart: bool,
@@ -1899,6 +2138,7 @@ impl Controller {
         }
         if restart {
             self.record.runtime.id = runtime_id;
+            self.record.runtime.control_token_hash = None;
             self.record.runtime.ip = None;
             // restart_attempts belongs to the configured cold-restart policy.
             // Checkpoint replacement (explicit reload or failover) has its own
@@ -1943,13 +2183,21 @@ impl Controller {
                     .checkpoint_supported(&self.record.spec.runtime_class)
                     .await?;
             }
-            self.services.readiness.expect_runtime(&self.record)?;
-            let execution = self
+            let token = self.prepare_runtime_control()?;
+            let mut execution = self
                 .services
                 .sink
                 .prepare_execution(&self.record, &previous_runtime_id)
                 .await?;
             self.create_stage(adx_core::observation::CreateStage::RuntimeStart);
+            let restoring = restore_checkpoint || self.record.spec.snapshot_id.is_some();
+            if !restart && !restoring {
+                self.select_vm_artifacts(&mut execution);
+            }
+            let launch = crate::RuntimeLaunch {
+                spec: &execution,
+                control_token: Some(&token),
+            };
             let runtime_start_started = Instant::now();
             self.record.runtime.ip = Some(
                 adx_observability::trace::Trace::child("environment.runtime.start")
@@ -1962,7 +2210,7 @@ impl Controller {
                             "restart.count",
                             self.record.restart_attempts.to_string(),
                         );
-                        if restore_checkpoint || self.record.spec.snapshot_id.is_some() {
+                        if restoring {
                             let cp = self
                                 .record
                                 .checkpoint
@@ -1993,7 +2241,7 @@ impl Controller {
                                 .services
                                 .runtime
                                 .restore_from_with_deadline(
-                                    &execution,
+                                    launch,
                                     &self.record.runtime.id,
                                     self.record.assignment.generation,
                                     &self.record.assignment.devices,
@@ -2022,14 +2270,14 @@ impl Controller {
                             let (history, bind) = self.execd_history().ok_or(Error::Conflict)?;
                             let tree = history.prepare_restart(&self.services, bind).await?;
                             self.services.runtime.restart_with_execd(
-                                &execution, &self.record, &tree,
+                                launch, &self.record, &tree,
                                 tokio::time::Instant::now() + initialization_timeout,
                             ).await
                         } else {
                             self.services
                                 .runtime
                                 .start_with_deadline(
-                                    &execution,
+                                    launch,
                                     &self.record.runtime.id,
                                     self.record.assignment.generation,
                                     &self.record.assignment.devices,
@@ -2248,11 +2496,29 @@ impl Controller {
     }
 
     async fn cleanup(&mut self, egress: EgressTeardown) -> Result<()> {
+        self.cleanup_runtime(egress, false).await
+    }
+
+    async fn cleanup_runtime(
+        &mut self,
+        egress: EgressTeardown,
+        terminal_failure: bool,
+    ) -> Result<()> {
+        let can_release = terminal_failure
+            && terminal_can_release_before_stop(&self.record)
+            && self.capture_preparation.is_none()
+            && self.snapshot_publication.is_none()
+            && self.recovery_files.is_none()
+            && self.execution_files.is_empty()
+            && self.protection_pending.is_empty()
+            && self.obsolete_checkpoints.is_empty();
         self.services.metrics.remove(&self.metrics_registration);
         self.cleanup_pending
             .store(true, std::sync::atomic::Ordering::Release);
-        timeout(self.services.operation_timeout, async {
+        let mut traffic_retired = false;
+        let result = timeout(self.services.operation_timeout, async {
             self.services.routes.retire(&self.record).await?;
+            let mut egress_retired = true;
             // Fence release runs between route retirement and runtime
             // removal. A crash-pending restart keeps the entry's truth for
             // the local restart; every other teardown deletes the entry
@@ -2265,18 +2531,39 @@ impl Controller {
                             .await;
                     }
                     EgressTeardown::Terminal => {
-                        self.services.drop_egress(&self.record.spec.id).await;
+                        egress_retired = self
+                            .services
+                            .drop_egress(&self.record.spec.id)
+                            .await
+                            .is_ok();
                     }
                 }
             }
             if let Some(control) = &self.services.runtime_control {
                 control.retire(&self.record);
             }
+            traffic_retired = egress_retired;
             self.services.runtime.remove(&self.record.runtime.id).await
         })
         .await
-        .map_err(|_| Error::Unavailable("environment cleanup timed out".into()))??;
+        .map_err(|_| Error::Unavailable("environment cleanup timed out".into()))
+        .and_then(|result| result);
+        if let Err(error) = result {
+            if can_release && traffic_retired && self.record.resources_held {
+                // Only the ledger is settled here. Reconciliation still owns the stop.
+                self.release_capacity()?;
+                self.failed_stop_pending = true;
+            } else if terminal_failure
+                && self.record.state == EnvironmentState::Failed
+                && !self.record.resources_held
+            {
+                // A recovered Failed release may predate this controller.
+                self.failed_stop_pending = true;
+            }
+            return Err(error);
+        }
         self.record_stopped_runtime();
+        self.failed_stop_pending = false;
         self.cleanup_pending
             .store(false, std::sync::atomic::Ordering::Release);
         self.capture_preparation = None;
@@ -2344,6 +2631,7 @@ impl Controller {
                 .is_some_and(|failure| self.record.failure.as_ref() == Some(failure))
             && !self.record.resources_held
             && self.record.checkpoint.is_none()
+            && !self.failed_stop_pending
         {
             return self.replay_or_sync().await;
         }
@@ -2351,7 +2639,7 @@ impl Controller {
         if self.record.state != EnvironmentState::Deleting {
             self.transition(Event::Delete)?;
         }
-        if let Err(error) = self.cleanup(EgressTeardown::Terminal).await {
+        if let Err(error) = self.cleanup_runtime(EgressTeardown::Terminal, true).await {
             if let Some(failure) = termination {
                 self.record.failure = Some(failure);
             }
@@ -2396,4 +2684,13 @@ impl Controller {
             self.durability = None;
         }
     }
+}
+
+pub(crate) fn issue_runtime_token(record: &mut adx_core::EnvironmentRecord) -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| Error::Unavailable("cannot generate runtime control token".into()))?;
+    let token = hex::encode(bytes);
+    record.runtime.control_token_hash = Some(adx_protocol::runtime_stream::token_hash(&token));
+    Ok(token)
 }

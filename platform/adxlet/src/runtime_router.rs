@@ -119,6 +119,10 @@ impl RuntimeDriver for RuntimeRouter {
             .recovery_profile(spec, verified)
     }
 
+    fn vm_artifacts(&self) -> Option<(&str, &str)> {
+        self.sandboxd.as_ref().and_then(RuntimeDriver::vm_artifacts)
+    }
+
     fn runtime_rootfs_identity(&self) -> Option<crate::RuntimeRootfsIdentity> {
         self.sandboxd
             .as_ref()
@@ -135,44 +139,44 @@ impl RuntimeDriver for RuntimeRouter {
     }
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
     ) -> Result<IpAddr> {
-        self.class_for_spec(spec)?
-            .start(spec, id, generation, devices)
+        self.class_for_spec(launch.spec)?
+            .start(launch, id, generation, devices)
             .await
     }
     async fn restart_with_execd(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         record: &adx_core::EnvironmentRecord,
         tree: &crate::execd_history::VerifiedTree,
         deadline: tokio::time::Instant,
     ) -> Result<std::net::IpAddr> {
-        self.class(&spec.runtime_class)?
-            .restart_with_execd(spec, record, tree, deadline)
+        self.class(&launch.spec.runtime_class)?
+            .restart_with_execd(launch, record, tree, deadline)
             .await
     }
 
     async fn start_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         deadline: Instant,
     ) -> Result<IpAddr> {
         let trace = adx_observability::trace::Trace::child("sandbox.create");
-        trace.attribute("environment.id", spec.id.clone());
+        trace.attribute("environment.id", launch.spec.id.clone());
         trace.attribute("runtime.id", id.to_owned());
-        trace.attribute("sandbox.backend", spec.runtime_class.clone());
+        trace.attribute("sandbox.backend", launch.spec.runtime_class.clone());
         trace
             .run(async {
-                let driver = self.class_for_spec(spec)?;
+                let driver = self.class_for_spec(launch.spec)?;
                 let result = driver
-                    .start_with_deadline(spec, id, generation, devices, deadline)
+                    .start_with_deadline(launch, id, generation, devices, deadline)
                     .await;
                 match &result {
                     Ok(_) => {
@@ -303,32 +307,32 @@ impl RuntimeDriver for RuntimeRouter {
     }
     async fn restore(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         path: &Path,
     ) -> Result<IpAddr> {
-        self.class_for_spec(spec)?
-            .restore(spec, id, generation, devices, path)
+        self.class_for_spec(launch.spec)?
+            .restore(launch, id, generation, devices, path)
             .await
     }
     async fn restore_from(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         path: &Path,
         origin: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<IpAddr> {
-        self.class_for_spec(spec)?
-            .restore_from(spec, id, generation, devices, path, origin)
+        self.class_for_spec(launch.spec)?
+            .restore_from(launch, id, generation, devices, path, origin)
             .await
     }
     async fn restore_from_with_memory(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
@@ -336,21 +340,21 @@ impl RuntimeDriver for RuntimeRouter {
         origin: Option<&adx_core::runtime::RuntimeIdentity>,
         memory: crate::RestoreMemoryEnvelope,
     ) -> Result<IpAddr> {
-        self.class_for_spec(spec)?
-            .restore_from_with_memory(spec, id, generation, devices, path, origin, memory)
+        self.class_for_spec(launch.spec)?
+            .restore_from_with_memory(launch, id, generation, devices, path, origin, memory)
             .await
     }
     async fn restore_from_with_deadline(
         &self,
-        spec: &EnvironmentSpec,
+        launch: crate::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[DeviceAllocation],
         source: RestoreSource<'_>,
         deadline: Instant,
     ) -> Result<IpAddr> {
-        self.class_for_spec(spec)?
-            .restore_from_with_deadline(spec, id, generation, devices, source, deadline)
+        self.class_for_spec(launch.spec)?
+            .restore_from_with_deadline(launch, id, generation, devices, source, deadline)
             .await
     }
     fn memory_lease(&self, runtime_id: &str) -> Option<crate::sandboxd::SandboxMemoryLease> {

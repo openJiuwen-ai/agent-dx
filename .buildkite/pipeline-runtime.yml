@@ -1,0 +1,123 @@
+steps:
+  - label: Build sandboxd · Linux AMD64
+    key: sandboxd-amd64
+    if: &sandboxd 'build.env("ADX_RUNTIME_COMPONENT") != "gvisor"'
+    agents: &amd64 {queue: default, os: linux, arch: amd64}
+    env: &linux {BUILDKITE_AGENT_NAME: agent-stack-k8s}
+    command: bash .buildkite/step.sh sandboxd-amd64 bash .buildkite/build-sandboxd.sh amd64
+    timeout_in_minutes: 45
+    artifact_paths:
+      - out/buildkite/runtime/backend-*-linux-amd64.tar.gz
+      - out/buildkite/logs/step-sandboxd-amd64.log
+    plugins:
+      - kubernetes:
+          podSpec:
+            imagePullSecrets: &registry [{name: swr-pull-secret}]
+            containers:
+              - image: &builder swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:7cd63f1d779963576ba3ddbf258a01af9fad289fb4f0e848a34dfb75d5139ade
+                resources: &resources
+                  requests: {cpu: '4', memory: 8Gi}
+                  limits: {cpu: '8', memory: 16Gi}
+
+  - label: Build sandboxd · Linux ARM64
+    key: sandboxd-arm64
+    if: *sandboxd
+    agents: {queue: default, os: linux, arch: arm64, linux_arch: arm64}
+    env: {BUILDKITE_AGENT_NAME: agent-stack-k8s-arm64}
+    command: bash .buildkite/step.sh sandboxd-arm64 bash .buildkite/build-sandboxd.sh arm64
+    timeout_in_minutes: 45
+    artifact_paths:
+      - out/buildkite/runtime/backend-*-linux-arm64.tar.gz
+      - out/buildkite/logs/step-sandboxd-arm64.log
+    plugins:
+      - kubernetes:
+          podSpec:
+            nodeSelector: {kubernetes.io/arch: arm64}
+            imagePullSecrets: *registry
+            containers:
+              - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:85699f1615b06b46ed214a8a7d689d5b13d5a052d19d498bc1c380ce5c759719
+                resources: *resources
+
+  - label: Build gVisor · Linux AMD64
+    key: gvisor-amd64
+    if: &gvisor 'build.env("ADX_RUNTIME_COMPONENT") != "sandboxd"'
+    agents: *amd64
+    env: *linux
+    command: bash .buildkite/step.sh gvisor-amd64 bash .buildkite/build-gvisor.sh amd64
+    timeout_in_minutes: 60
+    artifact_paths:
+      - out/buildkite/runtime/*/gvisor-amd64.tar.bz2*
+      - out/buildkite/logs/step-gvisor-amd64.log
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - image: &jammy docker.m.daocloud.io/library/ubuntu@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+                resources: *resources
+
+  - label: Build gVisor · Linux ARM64
+    key: gvisor-arm64
+    if: *gvisor
+    agents: {queue: default, os: linux, arch: arm64, linux_arch: arm64}
+    env: {BUILDKITE_AGENT_NAME: agent-stack-k8s-arm64}
+    command: bash .buildkite/step.sh gvisor-arm64 bash .buildkite/build-gvisor.sh arm64
+    timeout_in_minutes: 60
+    artifact_paths:
+      - out/buildkite/runtime/*/gvisor-arm64.tar.bz2*
+      - out/buildkite/logs/step-gvisor-arm64.log
+    plugins:
+      - kubernetes:
+          podSpec:
+            nodeSelector: {kubernetes.io/arch: arm64}
+            containers:
+              - image: *jammy
+                resources: *resources
+
+  - wait
+
+  - label: Verify runtime bundles · dry run
+    key: runtime-verify
+    if: 'build.env("ADX_OBS_UPLOAD") != "1"'
+    agents: *amd64
+    env: *linux
+    command: &publish bash .buildkite/step.sh runtime bash .buildkite/publish-runtime.sh
+    timeout_in_minutes: 30
+    artifact_paths:
+      - out/buildkite/runtime/preview/*.json
+      - out/buildkite/logs/step-runtime.log
+    plugins:
+      - kubernetes:
+          podSpec:
+            imagePullSecrets: *registry
+            containers:
+              - image: *builder
+                resources: &verification
+                  requests: {cpu: '1', memory: 2Gi}
+                  limits: {cpu: '2', memory: 4Gi}
+
+  - label: Verify and publish runtime bundles · OBS
+    key: runtime-publish
+    if: 'build.env("ADX_OBS_UPLOAD") == "1"'
+    concurrency: 1
+    concurrency_group: adx/runtime-obs
+    agents: *amd64
+    env: *linux
+    command: *publish
+    timeout_in_minutes: 30
+    artifact_paths:
+      - out/buildkite/runtime/*.json
+      - out/buildkite/logs/step-runtime.log
+    plugins:
+      - kubernetes:
+          podSpec:
+            imagePullSecrets: *registry
+            containers:
+              - image: *builder
+                resources: *verification
+                env:
+                  - name: OBS_ACCESS_KEY_ID
+                    valueFrom:
+                      secretKeyRef: {name: obs-credentials, key: AK}
+                  - name: OBS_SECRET_ACCESS_KEY
+                    valueFrom:
+                      secretKeyRef: {name: obs-credentials, key: SK}

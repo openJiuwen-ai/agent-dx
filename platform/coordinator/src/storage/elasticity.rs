@@ -2702,6 +2702,19 @@ impl Session {
                         runtime: adx_core::Runtime {
                             id: req_runtime_id.to_owned(),
                             ip: Some(parsed_ip),
+                            control_token_hash: raw
+                                .get(&execution_field(op_id, record.attempt))
+                                .map(|v| decode::<MigrationExecutionRecord>(v))
+                                .transpose()?
+                                .filter(|proof| {
+                                    proof.environment_id == stored_env.spec.id
+                                        && proof.target_node_session.as_deref() == Some(req_session)
+                                        && proof.target_generation
+                                            == Some(record.grant.target_generation)
+                                        && proof.target_runtime_id.as_deref()
+                                            == Some(req_runtime_id)
+                                })
+                                .and_then(|proof| proof.target_control_hash),
                         },
                         spec: stored_env.spec.clone(),
                         assignment: next_assignment.clone(),

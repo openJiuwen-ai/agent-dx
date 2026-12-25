@@ -87,7 +87,13 @@ async fn static_configuration_is_installed_and_released_over_the_contract() {
         )
         .await
         .unwrap();
-    control.drop_environment("env-1").await;
+    control.drop_environment("env-1").await.unwrap();
+    let offline = EgressControl::new(
+        directory.path().join("missing.sock"),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(offline.drop_environment("env-1").await.is_err());
     control.drop_binding_for_restart("env-1").await;
     control.drop_runtime("env-1-1-r1").await;
 

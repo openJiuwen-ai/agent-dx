@@ -53,11 +53,21 @@ impl Filter for RuntimeFit {
             return Ok(false);
         }
         let labels = &c.node.labels;
+        if let Some(drive) = r.vm_bootstrap() {
+            return Ok(labels
+                .get(adx_core::checkpoint::VM_BOOTSTRAP)
+                .is_some_and(|path| {
+                    if r.restoring_runtime() {
+                        path == drive
+                    } else {
+                        std::path::Path::new(path).is_absolute()
+                    }
+                }));
+        }
         Ok(match r.execd_bind() {
             Some(bind) => {
                 bind.matches_execd(labels)
-                    || ((r.scheduling.recovering || r.snapshot_id.is_some())
-                        && bind.history_compatible(labels))
+                    || (r.restoring_runtime() && bind.history_compatible(labels))
             }
             None => {
                 (r.runtime_class != "runsc" && !r.custom_rootfs())

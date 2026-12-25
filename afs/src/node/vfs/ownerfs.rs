@@ -761,6 +761,17 @@ impl OwnerFsPeerExecutor {
         access: &PresentedRootAccess,
         file: &files::RemoteFile,
     ) -> Result<()> {
+        self.authorize_data_write_alignment(peer_node_id, access, file)
+            .map(|_| ())
+    }
+
+    /// Authorize the write and return the Home buffer alignment for this handle.
+    pub(crate) fn authorize_data_write_alignment(
+        &self,
+        peer_node_id: &str,
+        access: &PresentedRootAccess,
+        file: &files::RemoteFile,
+    ) -> Result<usize> {
         self.local
             .peer_authorize_data_write(peer_node_id, access, file)
     }
@@ -2873,11 +2884,11 @@ impl LocalOwnerFs {
             .check_peer(peer_node_id, access, identity)
     }
 
-    fn check_peer_file_handle_writable(&self, handle: FileHandle) -> Result<()> {
+    fn peer_write_alignment(&self, handle: FileHandle) -> Result<usize> {
         self.open_file_handle(handle)?
             .lock()
             .map_err(|_| poisoned())?
-            .check_writable()
+            .write_alignment()
     }
 
     fn check_peer_directory_handle(
@@ -3062,7 +3073,7 @@ impl LocalOwnerFs {
         self.validate_peer(access, peer_node_id, RootRight::Lookup)?;
         let relative = storage_path_from_os(path)?;
         if !relative.is_root() {
-            let (parent, _) = split_parent_name(path)?;
+            let (parent, name) = split_parent_name(path)?;
             if !parent.is_root() {
                 let expected = expected_parent.ok_or_else(|| {
                     Error::coded(
@@ -3072,6 +3083,25 @@ impl LocalOwnerFs {
                 })?;
                 let _namespace_guard = self.namespace_lock.lock().map_err(|_| poisoned())?;
                 let root_use = self.roots.enter_root(&access.id, RootRight::Lookup)?;
+                // Native writers may rename ancestors outside namespace_lock.
+                // Keep resolving the child by path on native Home: reusing the
+                // fd would follow the original directory even after a rename.
+                // On walk errors use the original path to preserve error order
+                // (e.g. a stale parent takes precedence over a missing child).
+                let physical = root_use
+                    .data_dir()
+                    .join_path(&parent)
+                    .map_err(Error::from)?;
+                if !self.native_home_enabled()
+                    && let Ok(dir) = self.disk.open_metadata_parent(&physical)
+                {
+                    let actual = identity_from_metadata(&dir.metadata().map_err(Error::from)?)?;
+                    check_expected_identity(Some(expected), &actual)?;
+                    // Preserve the second grant check after parent validation.
+                    let _lookup = self.roots.enter_root(&access.id, RootRight::Lookup)?;
+                    let metadata = dir.child_metadata(&name).map_err(Error::from)?;
+                    return self.owner_entry_from_metadata(&access.id, relative, None, metadata);
+                }
                 self.check_peer_parent(root_use.data_dir(), &parent, expected)?;
                 return self.owner_entry_for_path(&access.id, relative, None);
             }
@@ -3171,7 +3201,8 @@ impl LocalOwnerFs {
         let file = self
             .disk
             .open_file(&physical, OpenSpec::new(reopen_flags, 0))
-            .map_err(Error::from)?;
+            .map_err(Error::from)?
+            .for_peer(reopen_flags);
         let reopened_identity = identity_from_metadata(&file.metadata().map_err(Error::from)?)?;
         if reopened_identity != created_identity {
             return Err(stale("created file was replaced before readonly reopen"));
@@ -3819,6 +3850,13 @@ impl LocalOwnerFs {
         check_remote_directory_scope(access, directory)?;
         let handle = decode_directory_handle(directory)?;
         self.check_peer_directory_handle(handle, peer_node_id, access, &directory.identity)?;
+        if !self.native_home_enabled()
+            && let Some(rows) =
+                self.peer_readdir_checked(peer_node_id, access, handle, cookie, max_entries)?
+        {
+            return Ok(rows);
+        }
+        // Native Home and directories changed during the batch use the original path.
         let entries = self.readdir(handle, cookie, max_entries)?;
         entries
             .into_iter()
@@ -3839,6 +3877,106 @@ impl LocalOwnerFs {
                 })
             })
             .collect()
+    }
+
+    fn peer_readdir_checked(
+        &self,
+        peer_node_id: &str,
+        access: &PresentedRootAccess,
+        handle: DirectoryHandle,
+        cookie: u64,
+        max_entries: usize,
+    ) -> Result<Option<Vec<remote::RemoteDirectoryEntry>>> {
+        let (parent, names) = {
+            let state = self.state.lock().map_err(|_| poisoned())?;
+            let directory = state
+                .dir_handles
+                .get(&handle)
+                .ok_or_else(|| stale("unknown directory handle"))?;
+            let OpenLocalDirectory::Local(open) = &directory.handle else {
+                return Err(stale("peer directory handle is not local to Home"));
+            };
+            state.local_directory_page(directory.inode, open, cookie, max_entries)?
+        };
+        self.peer_readdir_entries(peer_node_id, access, &parent, names)
+    }
+
+    fn peer_readdir_entries(
+        &self,
+        peer_node_id: &str,
+        access: &PresentedRootAccess,
+        parent: &NodeRecord,
+        mut names: impl Iterator<Item = (u64, OsString)>,
+    ) -> Result<Option<Vec<remote::RemoteDirectoryEntry>>> {
+        let mut rows = Vec::with_capacity(names.size_hint().0);
+        while let Some(first) = names.next() {
+            let root = self.roots.enter_root(&parent.root_id, RootRight::Lookup)?;
+            let physical = root
+                .data_dir()
+                .join_path(&parent.relative)
+                .map_err(Error::from)?;
+            let dir = match self.disk.open_metadata_parent(&physical) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    // A stale parent takes precedence over a failed metadata walk.
+                    self.check_peer_parent(root.data_dir(), &parent.relative, &parent.identity)?;
+                    return Err(Error::from(error));
+                }
+            };
+            let before = dir.metadata().map_err(Error::from)?;
+            check_expected_identity(Some(&parent.identity), &identity_from_metadata(&before)?)?;
+            // A slow child lookup must not hold up writes in other workspaces.
+            let start = rows.len();
+            for (next_cookie, name) in std::iter::once(first).chain(&mut names).take(128) {
+                let _lookup = self.roots.enter_root(&parent.root_id, RootRight::Lookup)?;
+                let metadata = dir.child_metadata(&name).map_err(Error::from)?;
+                let entry = files::OwnerEntry {
+                    root_id: parent.root_id.clone(),
+                    identity: identity_from_metadata(&metadata)?,
+                    attributes: attributes_from_metadata(metadata)?,
+                };
+                rows.push(remote::RemoteDirectoryEntry {
+                    name,
+                    entry,
+                    next_cookie,
+                });
+            }
+            // An open fd survives both an outlet rename and workspace deletion.
+            // Check the original peer grant (including epoch) before publishing.
+            self.roots
+                .validate_peer_root_access(access, peer_node_id, RootRight::Lookup)?;
+            let _namespace = if parent.relative.is_root() {
+                None
+            } else {
+                Some(self.namespace_lock.lock().map_err(|_| poisoned())?)
+            };
+            let current = self.disk.open_dir(&physical)?.metadata()?;
+            check_expected_identity(Some(&parent.identity), &identity_from_metadata(&current)?)?;
+            // Don't reattach a child removed or renamed while we read the batch.
+            if PeerBatchDirectoryVersion::from_metadata(&before)
+                != PeerBatchDirectoryVersion::from_metadata(&current)
+            {
+                return Ok(None);
+            }
+            let mut state = self.state.lock().map_err(|_| poisoned())?;
+            if !parent.version.0.is_empty() && state.root_version(&access.id) != parent.version {
+                return Err(stale("workspace changed during peer readdir"));
+            }
+            for row in &rows[start..] {
+                let child = parent
+                    .relative
+                    .join_component(&row.name)
+                    .map_err(Error::from)?;
+                state.inode_for_observed_path(
+                    parent.root_id.clone(),
+                    child,
+                    row.entry.identity.clone(),
+                    row.entry.attributes.clone(),
+                    row.entry.attributes.kind,
+                );
+            }
+        }
+        Ok(Some(rows))
     }
 
     fn peer_fsyncdir(
@@ -3910,7 +4048,8 @@ impl LocalOwnerFs {
         let file = self
             .disk
             .open_file(&physical, OpenSpec::new(open_flags, 0))
-            .map_err(Error::from)?;
+            .map_err(Error::from)?
+            .for_peer(open_flags);
         let metadata = file.metadata().map_err(Error::from)?;
         let identity = identity_from_metadata(&metadata)?;
         check_expected_identity(expected, &identity)?;
@@ -3926,10 +4065,12 @@ impl LocalOwnerFs {
         if options.kill_suidgid {
             clear_suidgid_on_file(&file)?;
         }
-        let attributes = file
-            .metadata()
-            .map_err(Error::from)
-            .and_then(attributes_from_metadata)?;
+        let metadata = if flags & libc::O_TRUNC != 0 || options.kill_suidgid {
+            file.metadata().map_err(Error::from)?
+        } else {
+            metadata
+        };
+        let attributes = attributes_from_metadata(metadata)?;
         // A small read-only OPEN carries the contents in its reply. Read from
         // the just-opened OS file before inserting the handle: a separate
         // peer_read would repeat grant validation and a handle-table lookup.
@@ -4075,13 +4216,13 @@ impl LocalOwnerFs {
         peer_node_id: &str,
         access: &PresentedRootAccess,
         file: &files::RemoteFile,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         self.validate_peer(access, peer_node_id, RootRight::Write)
             .map_err(write_authorization_failure)?;
         check_remote_file_scope(access, file)?;
         let handle = decode_file_handle(file)?;
         self.check_peer_file_handle(handle, peer_node_id, access, &file.identity)?;
-        self.check_peer_file_handle_writable(handle)
+        self.peer_write_alignment(handle)
     }
 
     fn peer_flush(
@@ -4246,6 +4387,16 @@ impl LocalOwnerFs {
     ) -> Result<files::OwnerEntry> {
         let physical = data_dir.join_path(&relative).map_err(Error::from)?;
         let metadata = self.disk.metadata(&physical).map_err(Error::from)?;
+        self.owner_entry_from_metadata(root_id, relative, expected, metadata)
+    }
+
+    fn owner_entry_from_metadata(
+        &self,
+        root_id: &RootId,
+        relative: StoragePath,
+        expected: Option<&files::FileIdentity>,
+        metadata: fs::Metadata,
+    ) -> Result<files::OwnerEntry> {
         let kind = kind_from_metadata(&metadata)?;
         let identity = identity_from_metadata(&metadata)?;
         check_expected_identity(expected, &identity)?;
@@ -5295,27 +5446,18 @@ impl LocalOwnerFs {
             match &directory.handle {
                 OpenLocalDirectory::OwnerRoot => drop(state),
                 OpenLocalDirectory::Local(open) => {
-                    let mut names = open.directory.read_dir().map_err(Error::from)?;
-                    names.sort();
-                    let mut parent = state
-                        .inodes
-                        .get(&directory.inode)
-                        .ok_or_else(|| stale("directory inode missing"))?
-                        .clone();
-                    parent.identity = open.identity.clone();
-                    let parent_relative = parent.relative.clone();
+                    let (parent, names) =
+                        state.local_directory_page(directory.inode, open, cookie, max_entries)?;
                     drop(state);
-                    let start = directory_cookie_start(cookie)?;
-                    let mut selected = Vec::new();
-                    for (index, name) in names.into_iter().enumerate().skip(start).take(max_entries)
-                    {
-                        let child = parent_relative.join_component(&name).map_err(Error::from)?;
+                    let mut selected = Vec::with_capacity(names.len());
+                    for (next_cookie, name) in names {
+                        let child = parent.relative.join_component(&name).map_err(Error::from)?;
                         let entry = self.lookup_selected_readdir_entry(&parent, child)?;
                         selected.push(DirectoryEntry {
                             name,
                             inode: entry.inode,
                             kind: entry.attributes.kind,
-                            next_cookie: u64::try_from(index + 1).unwrap_or(u64::MAX),
+                            next_cookie,
                         });
                     }
                     return Ok(selected);
@@ -7573,6 +7715,34 @@ impl OwnerState {
         id
     }
 
+    fn local_directory_page(
+        &self,
+        inode: u64,
+        open: &files::LocalOpenDirectory,
+        cookie: u64,
+        max_entries: usize,
+    ) -> Result<(
+        NodeRecord,
+        impl ExactSizeIterator<Item = (u64, OsString)> + use<>,
+    )> {
+        let mut names = open.directory.read_dir().map_err(Error::from)?;
+        names.sort();
+        let mut parent = self
+            .inodes
+            .get(&inode)
+            .ok_or_else(|| stale("directory inode missing"))?
+            .clone();
+        parent.identity = open.identity.clone();
+        let start = directory_cookie_start(cookie)?;
+        let page = names
+            .into_iter()
+            .enumerate()
+            .skip(start)
+            .take(max_entries)
+            .map(|(index, name)| (u64::try_from(index + 1).unwrap_or(u64::MAX), name));
+        Ok((parent, page))
+    }
+
     fn insert_dir_handle(&mut self, inode: u64, handle: OpenLocalDirectory) -> DirectoryHandle {
         let id = DirectoryHandle(self.next_dir_handle);
         self.next_dir_handle += 1;
@@ -7639,7 +7809,7 @@ impl OpenFileHandleSlot {
         Ok(())
     }
 
-    fn check_writable(&self) -> Result<()> {
+    fn write_alignment(&self) -> Result<usize> {
         self.ensure_open()?;
         let OpenFileHandle::Local(local) = &self.file else {
             return Err(stale("peer file handle is not local to Home"));
@@ -7647,7 +7817,7 @@ impl OpenFileHandleSlot {
         if !local.writable {
             return Err(stale("peer file handle is not writable"));
         }
-        Ok(())
+        Ok(local.handle.file.peer_alignment())
     }
 
     fn attributes(&self) -> Result<FileAttributes> {
@@ -12986,6 +13156,69 @@ mod tests {
     }
 
     #[test]
+    fn ownerfs_opt_nested_lookup_uses_checked_parent() {
+        assert_nested_lookup(false);
+        assert_nested_lookup(true);
+    }
+
+    fn assert_nested_lookup(native_home: bool) {
+        use crate::node::storage::localfs::{PARENT_WALKS, PATH_METADATA_CALLS};
+
+        let (_temp, fs, ctx, _disk) = native_home_tests::fixture(native_home);
+        let root = backend_inode(OWNERFS_ROOT_INODE);
+        let workspace = fs.mkdir(&ctx, root, OsStr::new("job-a"), 0o755).unwrap();
+        let sub = fs
+            .mkdir(&ctx, workspace.inode, OsStr::new("sub"), 0o755)
+            .unwrap();
+        fs.symlink(&ctx, sub.inode, OsStr::new("link"), OsStr::new("missing"))
+            .unwrap();
+        let local = fs.require_local().unwrap();
+        let access = presented(&test_grant(
+            root::root_id_from_name(OsStr::new("job-a")).unwrap(),
+        ));
+        let parent = local
+            .peer_lookup("node-b", &access, OsStr::new("sub"), None)
+            .unwrap();
+        let lookup =
+            |expected| local.peer_lookup("node-b", &access, OsStr::new("sub/link"), expected);
+        assert_eq!(
+            lookup(None).unwrap_err().code(),
+            afs_error::NODE_VFS_INVALID
+        );
+        let before = PATH_METADATA_CALLS.get();
+        let walks = PARENT_WALKS.get();
+        let link = lookup(Some(&parent.identity)).unwrap();
+        // The metadata walk opens each ancestor with O_RDONLY. A single
+        // openat2 of the parent only checks search permission on ancestors.
+        if !native_home {
+            assert_eq!(PARENT_WALKS.get() - walks, 1);
+        }
+        assert_eq!(link.attributes.kind, FileKind::Symlink);
+        assert_eq!(
+            lookup(Some(&link.identity)).unwrap_err().code(),
+            afs_error::NODE_OWNER_STALE_HANDLE
+        );
+        assert_eq!(PATH_METADATA_CALLS.get() - before, usize::from(native_home));
+    }
+
+    #[test]
+    fn ownerfs_opt_only_remote_path_getattr_uses_peer_scheduling() {
+        use crate::node::fuse::policy::FuseMountPolicy;
+
+        let root = backend_inode(OWNERFS_ROOT_INODE);
+        let (_temp, fs, ctx) = fixture();
+        let workspace = fs.mkdir(&ctx, root, OsStr::new("job-a"), 0o755).unwrap();
+        let local = fuse_policy::OwnerFsFusePolicy(Arc::new(fs));
+        assert!(!local.dispatch_getattr(root));
+        assert!(!local.dispatch_getattr(workspace.inode));
+
+        let (_temp, fs, ctx, _meta, _remote, _root_id) = remote_fixture();
+        let workspace = fs.lookup(&ctx, root, OsStr::new("job-42")).unwrap();
+        let remote = fuse_policy::OwnerFsFusePolicy(Arc::new(fs));
+        assert!(remote.dispatch_getattr(workspace.inode));
+    }
+
+    #[test]
     fn peer_batch_directory_lists_and_opens_only_regular_files() {
         let (_temp, fs, ctx) = fixture();
         let root = BackendInode {
@@ -16720,6 +16953,308 @@ mod tests {
     }
 
     #[test]
+    fn ownerfs_opt_peer_readdir_reuses_checked_directory_per_page() {
+        use crate::node::storage::localfs::{PARENT_WALKS, PATH_METADATA_CALLS};
+
+        for native in [false, true] {
+            let (temp, fs, ctx, _disk) = native_home_tests::fixture(native);
+            let root = backend_inode(OWNERFS_ROOT_INODE);
+            let workspace = fs.mkdir(&ctx, root, OsStr::new("job-a"), 0o755).unwrap();
+            let sub = fs
+                .mkdir(&ctx, workspace.inode, OsStr::new("sub"), 0o755)
+                .unwrap();
+            fs.symlink(&ctx, sub.inode, OsStr::new("b"), OsStr::new("missing"))
+                .unwrap();
+            fs.mkdir(&ctx, sub.inode, OsStr::new("c"), 0o755).unwrap();
+            let file = pf1_file(&fs, &ctx, &sub, libc::O_RDWR);
+            fs.write(&ctx, file.handle, 0, b"data").unwrap();
+            fs.release(&ctx, file.handle).unwrap();
+            let local = fs.require_local().unwrap();
+            let access = presented(&test_grant(
+                root::root_id_from_name(OsStr::new("job-a")).unwrap(),
+            ));
+            let dir = local
+                .peer_opendir("node-b", &access, OsStr::new("sub"), None)
+                .unwrap();
+            let read = |cookie, count| local.peer_readdir("node-b", &access, &dir, cookie, count);
+            assert!(read(0, 0).unwrap().is_empty());
+            let walks = PARENT_WALKS.get();
+            let calls = PATH_METADATA_CALLS.get();
+            let rows = read(0, 2).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].name, "b");
+            assert_eq!(rows[0].entry.attributes.kind, FileKind::Symlink);
+            assert_eq!(rows[0].next_cookie, 1);
+            assert_eq!(rows[1].name, "c");
+            assert_eq!(rows[1].entry.attributes.kind, FileKind::Directory);
+            assert_eq!(rows[1].next_cookie, 2);
+            if native {
+                assert!(PATH_METADATA_CALLS.get() > calls);
+            } else {
+                assert_eq!(PATH_METADATA_CALLS.get(), calls);
+                assert_eq!(PARENT_WALKS.get() - walks, 1);
+            }
+            let tail = read(rows[1].next_cookie, 2).unwrap();
+            assert_eq!(tail.len(), 1);
+            assert_eq!(tail[0].name, "file");
+            assert_eq!(tail[0].entry.attributes.size, 4);
+            assert_eq!(tail[0].next_cookie, 3);
+            assert!(read(3, 2).unwrap().is_empty());
+
+            // The open directory still lists its original children. Never
+            // resolve those names under a replacement at the same path.
+            let grant = local
+                .roots
+                .enter_root(&access.id, RootRight::Lookup)
+                .unwrap();
+            let data = temp.path().join(grant.data_dir().as_path());
+            std::fs::rename(data.join("sub"), data.join("old")).unwrap();
+            std::fs::create_dir(data.join("sub")).unwrap();
+            assert_eq!(
+                read(0, 2).unwrap_err().code(),
+                afs_error::NODE_OWNER_STALE_HANDLE
+            );
+            local.peer_releasedir("node-b", &access, dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn ownerfs_opt_peer_readdir_rechecks_parent_between_batches() {
+        use crate::node::storage::localfs::PARENT_WALKS;
+
+        let (temp, fs, ctx, _) = native_home_tests::fixture(false);
+        let root = native_home_tests::mkdir_root(&fs, &ctx, "job-a");
+        let sub = fs
+            .mkdir(&ctx, root.inode, OsStr::new("sub"), 0o755)
+            .unwrap();
+        let local = fs.require_local().unwrap();
+        let parent = local.record(sub.inode.value).unwrap();
+        let access = presented(&test_grant(parent.root_id.clone()));
+        let data = home_data_dir(&temp, &fs, &parent.root_id);
+        let path = data.join("sub");
+        for i in 0..=129 {
+            fs::write(path.join(format!("{i:03}")), []).unwrap();
+        }
+        let dir = local
+            .peer_opendir("node-b", &access, OsStr::new("sub"), None)
+            .unwrap();
+        let walks = PARENT_WALKS.get();
+        let rows = local.peer_readdir("node-b", &access, &dir, 1, 129).unwrap();
+        assert_eq!(PARENT_WALKS.get() - walks, 2);
+        assert_eq!(rows.len(), 129);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.name, format!("{:03}", i + 1).as_str());
+            assert_eq!(row.next_cookie, i as u64 + 2);
+        }
+
+        // Replace the parent exactly as the second batch starts.
+        let names = rows.into_iter().enumerate().map(|(i, row)| {
+            if i == 0 || i == 128 {
+                let _guard = local
+                    .namespace_lock
+                    .try_lock()
+                    .expect("fetch each batch's first name before locking");
+                if i == 128 {
+                    fs::rename(&path, data.join("old")).unwrap();
+                    fs::create_dir(&path).unwrap();
+                }
+            }
+            (row.next_cookie, row.name)
+        });
+        assert_eq!(
+            local
+                .peer_readdir_entries("node-b", &access, &parent, names)
+                .unwrap_err()
+                .code(),
+            afs_error::NODE_OWNER_STALE_HANDLE
+        );
+        local.peer_releasedir("node-b", &access, dir).unwrap();
+    }
+
+    fn peer_readdir_parent(fs: &OwnerFs, ctx: &RequestContext, nested: bool) -> NodeRecord {
+        let root = native_home_tests::mkdir_root(fs, ctx, "job-a");
+        let dir = if nested {
+            fs.mkdir(ctx, root.inode, OsStr::new("sub"), 0o755).unwrap()
+        } else {
+            root
+        };
+        fs.require_local().unwrap().record(dir.inode.value).unwrap()
+    }
+
+    #[test]
+    fn ownerfs_opt_peer_readdir_rejects_replaced_parent_before_indexing() {
+        for nested in [true, false] {
+            let (temp, fs, ctx) = fixture();
+            let parent = peer_readdir_parent(&fs, &ctx, nested);
+            let local = fs.require_local().unwrap();
+            let access = presented(&test_grant(parent.root_id.clone()));
+            let path = home_data_dir(&temp, &fs, &access.id).join(parent.relative.as_path());
+            let moved = temp.path().join("moved");
+            fs::write(path.join("a"), b"a").unwrap();
+            fs::write(path.join("z"), b"z").unwrap();
+            let names = [(1, "a"), (2, "z")].into_iter().map(|(cookie, name)| {
+                if cookie == 2 {
+                    fs::rename(&path, &moved).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("z"), b"ab").unwrap();
+                    fs::write(moved.join("z"), b"0123456789").unwrap();
+                }
+                (cookie, OsString::from(name))
+            });
+            let result = local.peer_readdir_entries("node-b", &access, &parent, names);
+            assert_eq!(
+                result.unwrap_err().code(),
+                afs_error::NODE_OWNER_STALE_HANDLE
+            );
+            let state = local.state.lock().unwrap();
+            for name in ["a", "z"] {
+                let child = parent.relative.join_component(OsStr::new(name)).unwrap();
+                assert!(!state.paths.contains_key(&(access.id.clone(), child)));
+            }
+        }
+    }
+
+    #[test]
+    fn ownerfs_opt_peer_readdir_does_not_restore_a_removed_child() {
+        let (temp, fs, ctx) = fixture();
+        let parent = peer_readdir_parent(&fs, &ctx, false);
+        let local = fs.require_local().unwrap();
+        let access = presented(&test_grant(parent.root_id.clone()));
+        let data = home_data_dir(&temp, &fs, &access.id);
+        fs::write(data.join("a"), []).unwrap();
+        fs::write(data.join("b"), []).unwrap();
+        let names = [(1, "a"), (2, "b")].into_iter().map(|(cookie, name)| {
+            if cookie == 2 {
+                fs::remove_file(data.join("a")).unwrap();
+                // Force a distinct directory timestamp even on coarse clocks.
+                fs::File::open(&data)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH)
+                    .unwrap();
+            }
+            (cookie, OsString::from(name))
+        });
+        assert!(
+            local
+                .peer_readdir_entries("node-b", &access, &parent, names)
+                .unwrap()
+                .is_none()
+        );
+        let key = (access.id.clone(), StoragePath::new("a").unwrap());
+        assert!(!local.state.lock().unwrap().paths.contains_key(&key));
+    }
+
+    #[test]
+    fn ownerfs_opt_peer_readdir_rechecks_access_after_last_child() {
+        for recreate in [false, true] {
+            let (temp, fs, ctx) = fixture();
+            let parent = peer_readdir_parent(&fs, &ctx, false);
+            let local = fs.require_local().unwrap();
+            let access = presented(&test_grant(parent.root_id.clone()));
+            let location = local
+                .roots
+                .lookup_root_location(&access.id)
+                .unwrap()
+                .unwrap();
+            let data = home_data_dir(&temp, &fs, &access.id);
+            fs::write(data.join("old"), b"old").unwrap();
+            // Revoke at end of iteration, after the final child lookup.
+            let end = std::iter::from_fn(|| {
+                fs.delete_workspace(&location).unwrap();
+                if recreate {
+                    native_home_tests::mkdir_root(&fs, &ctx, "job-a");
+                }
+                None
+            });
+            let names = std::iter::once((1, OsString::from("old"))).chain(end);
+            let result = local.peer_readdir_entries("node-b", &access, &parent, names);
+            let expected = if recreate {
+                afs_error::NODE_OWNER_INVALID_GRANT
+            } else {
+                afs_error::NODE_OWNER_GRANT_UNAVAILABLE
+            };
+            assert_eq!(result.unwrap_err().code(), expected);
+            let key = (access.id.clone(), StoragePath::new("old").unwrap());
+            assert!(!local.state.lock().unwrap().paths.contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn ownerfs_opt_peer_readdir_allows_other_workspace_mkdir_during_batch() {
+        for nested in [false, true] {
+            let (temp, fs, ctx) = fixture();
+            let parent = peer_readdir_parent(&fs, &ctx, nested);
+            let local = fs.require_local().unwrap();
+            let access = presented(&test_grant(parent.root_id.clone()));
+            let path = home_data_dir(&temp, &fs, &access.id).join(parent.relative.as_path());
+            let other = native_home_tests::mkdir_root(&fs, &ctx, "job-b");
+            fs::write(path.join("a"), []).unwrap();
+            fs::write(path.join("b"), []).unwrap();
+            let names = [(1, "a"), (2, "b")].into_iter().map(|(cookie, name)| {
+                if cookie == 2 {
+                    // Check first so a regression fails rather than deadlocking.
+                    drop(local.namespace_lock.try_lock().expect("batch blocks mkdir"));
+                    fs.mkdir(&ctx, other.inode, OsStr::new("new"), 0o755)
+                        .unwrap();
+                }
+                (cookie, OsString::from(name))
+            });
+            let rows = local
+                .peer_readdir_entries("node-b", &access, &parent, names)
+                .unwrap()
+                .expect("other workspace should not invalidate the batch");
+            assert_eq!(rows.len(), 2);
+        }
+    }
+
+    #[test]
+    fn ownerfs_opt_peer_open_refreshes_metadata_only_after_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::node::storage::localfs::FILE_METADATA_CALLS;
+
+        let (temp, fs, ctx, root, binding) = pf1_fixture();
+        let access = pf1_peer(&fs, &binding);
+        let file = pf1_file(&fs, &ctx, &root, libc::O_RDWR);
+        fs.write(&ctx, file.handle, 0, b"data").unwrap();
+        fs.release(&ctx, file.handle).unwrap();
+        let path = home_data_dir(&temp, &fs, &binding.root_id).join("file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o6755)).unwrap();
+        let local = fs.require_local().unwrap();
+        for (flags, kill_suidgid, size, calls) in [
+            (libc::O_RDONLY, false, 4, 1),
+            (libc::O_RDWR, false, 4, 1),
+            (libc::O_RDWR, true, 4, 3),
+            (libc::O_RDWR | libc::O_TRUNC, false, 0, 2),
+        ] {
+            if kill_suidgid {
+                assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o6755);
+            }
+            let before = FILE_METADATA_CALLS.get();
+            let (handle, attr, data) = local
+                .peer_open_with_options(
+                    "node-b",
+                    &access,
+                    OsStr::new("file"),
+                    flags,
+                    None,
+                    OpenOptions { kill_suidgid },
+                )
+                .unwrap();
+            assert_eq!(attr.size, size);
+            assert_eq!(FILE_METADATA_CALLS.get() - before, calls);
+            if kill_suidgid {
+                assert_eq!(attr.mode & 0o7777, 0o755);
+                assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o755);
+            }
+            if flags == libc::O_RDONLY {
+                assert_eq!(data.as_deref(), Some(b"data".as_slice()));
+            }
+            local.peer_release("node-b", &access, handle).unwrap();
+        }
+    }
+
+    #[test]
     fn peer_open_buffers_o_direct_reads_without_prefetch() {
         let (_temp, fs, ctx, root, binding) = pf1_fixture();
         let access = pf1_peer(&fs, &binding);
@@ -16783,6 +17318,41 @@ mod tests {
             .write("node-b", &access, &writer, 0, &payload.0)
             .unwrap();
         assert_eq!(written, payload.0.len());
+
+        // RPC decoding and exported slots do not preserve the caller's buffer address.
+        #[repr(align(4096))]
+        struct Shifted([u8; 4097]);
+        let input = Shifted([0xBB; 4097]);
+        let mut output = Shifted([0; 4097]);
+        assert_eq!(
+            executor
+                .write("node-b", &access, &writer, 0, &input.0[1..])
+                .unwrap(),
+            4096
+        );
+        assert_eq!(
+            executor
+                .read("node-b", &access, &writer, 0, &mut output.0[1..])
+                .unwrap(),
+            4096
+        );
+        assert_eq!(output.0[1..], input.0[1..]);
+        output.0.fill(0);
+        assert_eq!(
+            executor
+                .peer_read_positional("node-b", &access, &writer, 0, &mut output.0[1..])
+                .unwrap(),
+            4096
+        );
+        assert_eq!(output.0[1..], input.0[1..]);
+        assert_eq!(
+            crate::error::errno(
+                &executor
+                    .write("node-b", &access, &writer, 1, &input.0[1..])
+                    .unwrap_err()
+            ),
+            libc::EINVAL
+        );
 
         let mut observed = [0u8; 4096];
         executor

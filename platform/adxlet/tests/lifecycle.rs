@@ -78,7 +78,7 @@ impl RuntimeDriver for Dependencies {
     }
     async fn start(
         &self,
-        _spec: &EnvironmentSpec,
+        _launch: adxlet::RuntimeLaunch<'_>,
         _runtime_id: &str,
         _generation: u64,
         _devices: &[adx_core::scheduling::DeviceAllocation],
@@ -655,18 +655,41 @@ async fn failed_readiness_is_cleaned_before_resources_are_reused() {
 }
 
 #[tokio::test]
-async fn failed_runtime_cleanup_keeps_reservation_and_can_be_retried() {
+async fn failed_runtime_cleanup_releases_reservation_and_can_be_retried() {
     let deps = Dependencies::new(false);
     let node = node(&deps);
     let environment = node.environment(spec("a"), assignment("a")).unwrap();
     environment.create().await.unwrap();
     *deps.fail_at.lock().unwrap() = Some("remove".into());
-    assert!(environment.delete().await.is_err());
-    assert_eq!(node.used(), resources());
-    assert!(environment.sync().await.unwrap().record.resources_held);
-    *deps.fail_at.lock().unwrap() = None;
-    environment.delete().await.unwrap();
+    assert_eq!(
+        environment.delete().await.unwrap_err(),
+        Error::Unavailable("remove".into())
+    );
     assert_eq!(node.used(), Resources::default());
+    let failed = deps.records.lock().unwrap().last().unwrap().clone();
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert!(!failed.resources_held);
+    assert!(deps.actual.load(std::sync::atomic::Ordering::SeqCst));
+
+    let peer = node.environment(spec("b"), assignment("b")).unwrap();
+    peer.create().await.unwrap();
+    assert!(environment.tick().await.is_err());
+    assert_eq!(node.used(), resources());
+    assert_eq!(
+        deps.records
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|record| record.spec.id == "a"),
+        Some(&failed)
+    );
+    *deps.fail_at.lock().unwrap() = None;
+    assert_eq!(
+        environment.delete().await.unwrap().record.state,
+        EnvironmentState::Deleted
+    );
+    assert_eq!(node.used(), resources());
 }
 
 #[tokio::test]
@@ -1367,10 +1390,14 @@ async fn drain_does_not_ignore_not_found_before_resource_cleanup_completes() {
 
     assert_eq!(node.drain().await.unwrap_err(), Error::NotFound);
     assert!(deps.actual.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(node.used(), resources());
+    let failed = deps.records.lock().unwrap().last().unwrap().clone();
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert!(!failed.resources_held);
+    assert_eq!(node.used(), Resources::default());
 
     *deps.missing_at.lock().unwrap() = None;
     assert_eq!(node.drain().await.unwrap(), 1);
+    assert!(!deps.actual.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(node.used(), Resources::default());
     assert_eq!(node.drain().await.unwrap(), 0);
 }
@@ -1628,9 +1655,9 @@ async fn backend_oom_is_committed_before_cleanup_and_retained_on_retry() {
     let record = environment.sync().await.unwrap().record;
     assert_eq!(record.state, EnvironmentState::Failed);
     assert_eq!(record.failure, Some(failure.clone()));
-    // Cleanup remains unresolved; publishing the reason must not claim the
-    // backend is absent or silently release a still-held reservation.
-    assert!(record.resources_held);
+    // This is terminal; publication releases the hold while cleanup retries.
+    assert!(!record.resources_held);
+    assert_eq!(node.used(), Resources::default());
     deps.fail_cleanup
         .store(false, std::sync::atomic::Ordering::SeqCst);
     environment.tick().await.unwrap();
@@ -1983,13 +2010,14 @@ async fn quota_termination_retries_cleanup_after_a_failed_attempt() {
     let error = environment.terminate(quota_failure()).await.unwrap_err();
     assert_eq!(adx_protocol::status(error).code(), tonic::Code::Unavailable);
 
-    // The failure record is published but the hold is still retained: a replay
-    // must retry cleanup instead of acknowledging the termination.
+    // The Failed result releases the hold while the physical stop is pending.
     let interim = environment.sync().await.unwrap().record;
     assert_eq!(interim.state, EnvironmentState::Failed);
     assert_eq!(interim.failure.as_ref(), Some(&quota_failure()));
-    assert!(interim.resources_held);
-    assert_ne!(node.used(), Resources::default());
+    assert!(!interim.resources_held);
+    assert_eq!(node.used(), Resources::default());
+    assert!(environment.terminate(quota_failure()).await.is_err());
+    assert!(deps.actual.load(std::sync::atomic::Ordering::SeqCst));
 
     deps.fail_cleanup
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1997,6 +2025,7 @@ async fn quota_termination_retries_cleanup_after_a_failed_attempt() {
     assert_eq!(retried.record.state, EnvironmentState::Failed);
     assert!(!retried.record.resources_held);
     assert_eq!(retried.record.failure.as_ref(), Some(&quota_failure()));
+    assert!(!deps.actual.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(node.used(), Resources::default());
 }
 

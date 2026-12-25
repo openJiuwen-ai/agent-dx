@@ -31,7 +31,14 @@ async fn same_execution_takeover_preserves_the_original_idle_deadline() {
 async fn recovered_pause(takeover: bool) {
     let previous = Fixture::new().await;
     let backend = previous.backend.clone();
-    let mut record = backend.records.borrow().as_ref().unwrap().clone();
+    let encoded = serde_json::to_string(backend.records.borrow().as_ref().unwrap()).unwrap();
+    assert!(!encoded.contains(backend.token.lock().unwrap().as_str()));
+    let wire: adx_protocol::control::EnvironmentRecord =
+        serde_json::from_str::<EnvironmentRecord>(&encoded)
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let mut record: EnvironmentRecord = wire.try_into().unwrap();
     drop(previous);
     record.spec.lifecycle = serde_json::from_value(serde_json::json!({
         "idle_timeout_seconds":600, "idle_action":"pause",
@@ -41,7 +48,7 @@ async fn recovered_pause(takeover: bool) {
     backend.records.send_replace(Some(record.clone()));
     backend.proxy_streams.store(1, Ordering::SeqCst);
     let directory = tempfile::tempdir().unwrap();
-    let hub = RuntimeControlHub::new(SECRET.to_vec(), Duration::from_secs(2)).unwrap();
+    let hub = RuntimeControlHub::new(Duration::from_secs(2)).unwrap();
     let control = RuntimeControlClient::new(50090, Duration::from_secs(2))
         .unwrap()
         .with_stream(hub.clone());

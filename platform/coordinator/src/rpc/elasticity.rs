@@ -1392,9 +1392,9 @@ impl CoordinatorRpc {
             .clone();
 
         // Astra Gate 2 P0-1: NEVER fabricate a restore receipt when target node is offline!
-        let (real_lease_gen, real_runtime_id) = if let Some(exec) = test_exec {
+        let (real_lease_gen, real_runtime_id, target_hash) = if let Some(exec) = test_exec {
             let (lg, rt) = exec.restore(env_id, &mut req, &mig).await?;
-            (Some(lg), Some(rt))
+            (Some(lg), Some(rt), None)
         } else {
             let (mut client, node_session_id) = self
                 .require_online_node_client(&target_node_id, Duration::from_secs(30), "restore")
@@ -1461,6 +1461,7 @@ impl CoordinatorRpc {
                 runtime: adx_core::Runtime {
                     id: mig.grant.target_identity.runtime_id.clone(),
                     ip: None,
+                    control_token_hash: None,
                 },
                 spec: stored.spec.clone(),
                 assignment: target_assignment,
@@ -1495,12 +1496,31 @@ impl CoordinatorRpc {
                 .await
                 .map_err(adx_protocol::dependency_status)?
                 .into_inner();
+            let observed: adx_core::EnvironmentRecord =
+                resp.record.ok_or(Error::Conflict)?.try_into()?;
+            if observed.assignment.environment_id != env_id
+                || observed.assignment.node_id != target_node_id
+                || observed.assignment.generation != mig.grant.target_generation
+                || observed.runtime.id != resp.target_runtime_id
+                || observed.runtime.id != mig.grant.target_identity.runtime_id
+                || observed.runtime.ip.map(|ip| ip.to_string()).as_deref()
+                    != Some(resp.target_ip.as_str())
+                || observed.state != EnvironmentState::Running
+                || !observed.resources_held
+            {
+                return Err(Error::Conflict);
+            }
+            let hash = observed.runtime.control_token_hash.ok_or(Error::Conflict)?;
             req.target_node_id = Some(resp.target_node_id);
             req.target_node_session = Some(resp.target_node_session);
             req.target_ip = Some(resp.target_ip);
             req.readback_max_bytes = Some(resp.readback_max_bytes);
             req.readback_high_bytes = Some(resp.readback_high_bytes);
-            (Some(resp.lease_generation), Some(resp.target_runtime_id))
+            (
+                Some(resp.lease_generation),
+                Some(resp.target_runtime_id),
+                Some(hash),
+            )
         };
 
         session
@@ -1509,6 +1529,7 @@ impl CoordinatorRpc {
                 &req,
                 real_lease_gen,
                 real_runtime_id,
+                target_hash,
                 policy,
                 now,
                 now_ms,
@@ -1526,7 +1547,9 @@ impl CoordinatorRpc {
             state.healthy()?;
             state.session.clone()
         };
-        session.get_migration_execution(op_id, attempt).await
+        let mut record = session.get_migration_execution(op_id, attempt).await?;
+        record.target_control_hash = None;
+        Ok(record)
     }
 
     pub async fn shim_wake_api(

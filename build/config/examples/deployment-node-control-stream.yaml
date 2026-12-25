@@ -10,6 +10,5 @@ service_overrides:
       runtime_control:
         listen: 0.0.0.0:19003
         advertised_address: ${ADX_RUNTIME_CONTROL_ADDRESS}
-        key_file: /opt/adx/data/runtime-control-key
     env:
       ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS: ${ADX_NODE_ADDRESS}:19002

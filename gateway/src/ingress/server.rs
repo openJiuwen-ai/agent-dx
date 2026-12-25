@@ -1404,10 +1404,7 @@ impl Ingress {
         let trace = adx_observability::trace::Trace::http_with_correlation(
             request.method().as_str(),
             route,
-            request
-                .headers()
-                .get("traceparent")
-                .and_then(|v| v.to_str().ok()),
+            adx_observability::trace::traceparent_header(request.headers().get("traceparent")),
             request
                 .headers()
                 .get("tracestate")

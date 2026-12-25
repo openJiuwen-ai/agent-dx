@@ -484,6 +484,27 @@ impl StoredEnvironment {
             Some(self.assignment.node_id.as_str())
         }
     }
+    fn fail_legacy_running(&mut self) -> Result<bool> {
+        let Some(record) = self.result.as_mut().filter(|r| {
+            r.state == EnvironmentState::Running && r.runtime.control_token_hash.is_none()
+        }) else {
+            return Ok(false);
+        };
+        validate_result_shape(record)?;
+        record.state = EnvironmentState::Failed;
+        record.runtime.ip = None;
+        record.revision = record.revision.checked_add(1).ok_or(Error::Conflict)?;
+        record.failure = Some(adx_core::RuntimeFailure {
+            reason: RuntimeFailureReason::RuntimeStopped,
+            message: "legacy execution cannot reconnect without a control token hash".into(),
+            exit_code: None,
+            probe_failure: None,
+            quota: None,
+        });
+        self.track_failure(collection::now()?);
+        Ok(true)
+    }
+
     pub(crate) fn tracks_failure_age(&self) -> bool {
         // A quota termination keeps its record and its name until an explicit
         // plain delete; automatic GC must never release it.
@@ -552,6 +573,7 @@ impl StoredEnvironment {
             restart_attempts: 0,
             restart_pending: false,
             runtime: adx_core::Runtime {
+                control_token_hash: None,
                 id: adx_core::runtime_id(&self.spec.id, self.assignment.generation),
                 ip: None,
             },
@@ -567,6 +589,7 @@ impl StoredEnvironment {
             if !self.invalidated && !execution.released && record.runtime.id != execution.runtime_id
             {
                 record.runtime.id = execution.runtime_id.clone();
+                record.runtime.control_token_hash = None;
                 record.runtime.ip = None;
                 record.state = EnvironmentState::Pending;
                 record.revision = execution.revision.saturating_sub(1);
@@ -741,6 +764,15 @@ pub(crate) fn decode<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T> {
     serde_json::from_str(v).map_err(|_| Error::Unavailable("corrupt control record".into()))
 }
 fn validate_result(r: &EnvironmentRecord) -> Result<()> {
+    if r.state == EnvironmentState::Running && r.runtime.control_token_hash.is_none() {
+        return Err(Error::Invalid(
+            "running execution has no control token hash".into(),
+        ));
+    }
+    validate_result_shape(r)
+}
+
+fn validate_result_shape(r: &EnvironmentRecord) -> Result<()> {
     if r.restart_attempts
         > r.spec
             .lifecycle
@@ -850,6 +882,21 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
     if let Some(previous) = &old.result {
         if previous == r {
             return Ok(false);
+        }
+        if previous.runtime.id == r.runtime.id
+            && previous.runtime.control_token_hash != r.runtime.control_token_hash
+        {
+            // Invalidation can precede the first publication. The release checks
+            // above still apply when cleanup reports the execution's first hash.
+            let late_cleanup = old.invalidated
+                && previous.runtime.control_token_hash.is_none()
+                && matches!(
+                    r.state,
+                    EnvironmentState::Failed | EnvironmentState::Deleted
+                );
+            if !late_cleanup {
+                return Err(Error::Conflict);
+            }
         }
         let restarting = previous.state == EnvironmentState::Failed
             && previous.restart_pending
@@ -1028,7 +1075,7 @@ impl RedisStore {
                 let raw = redis::from_redis_value(reply)
                     .map_err(|_| Error::Unavailable("invalid control hash response".into()))?;
                 adx_observability::info!("standby validating control records");
-                let saved = snapshot_until(&raw, || tx.is_closed())?;
+                let saved = snapshot_until(&raw, || tx.is_closed(), Some(&mut Vec::new()))?;
                 Ok((saved.revision, saved.generation))
             })();
             // Do not wake a caller while the completed scan still owns its permit.
@@ -1486,7 +1533,7 @@ impl RedisStore {
                         retired.push(field.clone());
                     }
                 }
-                let saved = snapshot(&normalized)
+                let saved = snapshot_until(&normalized, || false, Some(&mut Vec::new()))
                     .map_err(|_| Error::Unavailable("control snapshot incompatible".into()))?;
                 h.epoch = h.epoch.checked_add(1).ok_or(Error::Conflict)?.max(
                     (saved.generation >> 32)
@@ -1541,7 +1588,26 @@ impl RedisStore {
                 session.header(&active.get(HEADER).cloned())?;
                 session.rebuild_node_members(&active).await?;
                 session.seed_causal_epoch_tail(&active).await?;
-                let saved = snapshot(&active)?;
+                // Only the fenced read is authoritative. Keep each resource hold until
+                // its owner confirms cleanup, and never publish an unauthenticated route.
+                let mut legacy = Vec::new();
+                let saved = snapshot_until(&active, || false, Some(&mut legacy))?;
+                for id in &legacy {
+                    let key = format!("environment:{id}");
+                    let next = encode(&saved.environments[id])?;
+                    if !self
+                        .object_cas(&active[HEADER], &h, Some((&key, Some(&active[&key]), next)))
+                        .await?
+                    {
+                        return Err(Error::Conflict);
+                    }
+                }
+                if !legacy.is_empty() {
+                    adx_observability::warn!(
+                        count = legacy.len(),
+                        "Failed legacy executions without control token hashes"
+                    );
+                }
                 session.rebuild_maintenance_owners(&saved.nodes).await?;
                 session.rebuild_maintenance_indexes().await?;
                 self.seed_publication(
@@ -1640,12 +1706,13 @@ fn legacy_deleted_capsule(id: &str, encoded: &str) -> Result<StoredEnvironment> 
     Ok(record)
 }
 fn snapshot(raw: &BTreeMap<String, String>) -> Result<StoredSnapshot> {
-    snapshot_until(raw, || false)
+    snapshot_until(raw, || false, None)
 }
 
 fn snapshot_until(
     raw: &BTreeMap<String, String>,
     cancelled: impl Fn() -> bool,
+    mut legacy: Option<&mut Vec<String>>,
 ) -> Result<StoredSnapshot> {
     let h: Header = decode(
         raw.get(HEADER)
@@ -1667,7 +1734,13 @@ fn snapshot_until(
         if let Some(id) = key.strip_prefix("node:") {
             out.nodes.insert(id.into(), decode(value)?);
         } else if let Some(id) = key.strip_prefix("environment:") {
-            out.environments.insert(id.into(), decode(value)?);
+            let mut stored: StoredEnvironment = decode(value)?;
+            if let Some(ids) = legacy.as_deref_mut() {
+                if stored.fail_legacy_running()? {
+                    ids.push(id.to_owned());
+                }
+            }
+            out.environments.insert(id.into(), stored);
         } else if key == UPGRADE {
             decode::<UpgradeTask>(value)?.validate()?;
         } else if let Some(id) = key.strip_prefix(elasticity::TOMBSTONE_PREFIX) {

@@ -1,5 +1,8 @@
 //! Authenticated Gateway/Activator contracts. No platform runtime state is persisted here.
-use crate::{AgentBinding, Scope, Service};
+use crate::{
+    environment::{EnvironmentObservation, EnvironmentPhase},
+    AgentBinding, Scope, Service,
+};
 use serde::{Deserialize, Serialize};
 
 pub const DEADLINE_HEADER: &str = "x-adx-deadline-ms";
@@ -141,6 +144,46 @@ pub struct ActivationRequest {
     /// From a trusted business gateway, never from the public Binding resolve body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reuse_subject_binding: bool,
+    /// Keep the request open while the current Environment is creating, until the deadline.
+    /// Sent only when set, so that requests which do not wait stay readable by an Activator
+    /// that does not know this field yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_ready: bool,
+}
+/// Explicit pause of the current Environment of one Binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PauseRequest {
+    pub scope: Scope,
+    /// Checkpoint capture budget in seconds. `None` uses the template policy, then 300 seconds.
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// One authoritative Binding snapshot with the Platform-owned state of its current Environment.
+/// Runtime state is read from Platform for every response and never stored by the Agent layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingStatus {
+    pub binding: AgentBinding,
+    /// `None` when Platform currently has no record for the current Environment.
+    pub runtime_phase: Option<EnvironmentPhase>,
+    pub ready: bool,
+    /// Platform's recorded failure reason for the current Environment, if any.
+    pub failure: Option<adx_core::RuntimeFailure>,
+}
+impl BindingStatus {
+    /// Build a snapshot from the authoritative Binding and one Platform observation.
+    pub fn new(binding: AgentBinding, observed: Option<EnvironmentObservation>) -> Self {
+        Self {
+            binding,
+            runtime_phase: observed.as_ref().map(|observation| observation.phase),
+            ready: observed
+                .as_ref()
+                .is_some_and(|observation| observation.ready),
+            failure: observed.and_then(|observation| observation.failure),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +276,9 @@ pub struct AliasUpdate {
     pub service_pool: Option<crate::service_pool::ServicePoolPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Authenticated caller recorded in the service-pool audit trail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 impl AliasUpdate {
     /// Stable fingerprint of the update and its compare revision.

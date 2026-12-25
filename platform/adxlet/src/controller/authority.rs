@@ -34,7 +34,10 @@ impl Controller {
         .await
         .map_err(|_| Error::Unavailable("orphan cleanup timed out".into()))??;
         if runtime.runtime_id == self.record.runtime.id {
-            self.release_capacity()?;
+            // The Failed cleanup tick owns the versioned hold release.
+            if self.record.state != EnvironmentState::Failed || !self.record.resources_held {
+                self.release_capacity()?;
+            }
         } else {
             let mut admission = self
                 .services
@@ -60,24 +63,56 @@ impl Controller {
             && self.record.runtime == record.runtime
     }
 
-    pub(super) fn authority_trace(
+    pub(super) fn authority_trace_reason(
         &self,
         check: &AuthorityCheck,
-    ) -> Option<adx_observability::trace::Trace> {
-        // Classify only telemetry here. Every check still executes the same
-        // ownership, publication and cleanup logic below in the serial queue.
-        if !self.authority_fenced
-            && !self.retired
-            && check.record.as_ref().is_some_and(|record| {
-                self.matches_unstarted(record)
-                    || (self.durability == Some(Durability::Published) && self.record == *record)
-            })
-        {
+    ) -> Option<(&'static str, Option<&'static str>)> {
+        if self.authority_fenced {
+            return Some((
+                "fenced",
+                check
+                    .record
+                    .as_ref()
+                    .and_then(|record| first_record_diff(&self.record, record)),
+            ));
+        }
+        if self.retired {
+            return Some((
+                "retired",
+                check
+                    .record
+                    .as_ref()
+                    .and_then(|record| first_record_diff(&self.record, record)),
+            ));
+        }
+        let Some(record) = check.record.as_ref() else {
+            return Some(("missing_record", None));
+        };
+        if check.recover || self.recovery_pending {
+            return Some(("recover", first_record_diff(&self.record, record)));
+        }
+        if self.matches_unstarted(record) {
             return None;
         }
-        let trace = adx_observability::trace::Trace::child("environment.authority_reconcile");
-        trace.attribute("environment.id", self.record.spec.id.clone());
-        Some(trace)
+        if self.durability != Some(Durability::Published) {
+            return Some((
+                "not_published",
+                first_record_diff(&self.record, record).or(Some("durability")),
+            ));
+        }
+        if self.record == *record {
+            return None;
+        }
+        if self.record.revision > record.revision {
+            return Some(("stale_catalog", first_record_diff(&self.record, record)));
+        }
+        Some(("record_mismatch", first_record_diff(&self.record, record)))
+    }
+
+    pub(super) fn authority_trace(&self) -> adx_observability::trace::Trace {
+        // Reconciliation is telemetry-silent; keep the context unsampled so
+        // nested spans and downstream RPCs are not exported as orphan roots.
+        adx_observability::trace::Trace::suppressed_child("environment.authority_reconcile")
     }
 
     fn compare_authority(&self, record: &EnvironmentRecord) -> Result<AuthorityComparison> {
@@ -101,6 +136,7 @@ impl Controller {
     pub(super) async fn check_authority(
         &mut self,
         check: AuthorityCheck,
+        deferral: &mut Option<RecoveryDeferral>,
     ) -> Result<AuthorityResult> {
         let Some(record) = check.record else {
             self.discard_execution(check.references.as_deref()).await?;
@@ -177,13 +213,32 @@ impl Controller {
         if self.durability == Some(Durability::Published) {
             self.pause_publication_pending = false;
         }
+        let same_running_execution = record.state == EnvironmentState::Running
+            && self.record.state == EnvironmentState::Running
+            && record.resources_held
+            && self.record.resources_held
+            && record.runtime == self.record.runtime
+            && [&record, &self.record]
+                .iter()
+                .all(|r| r.observation.as_ref().is_none_or(|o| o.intent.is_none()));
+        if self.events.runtime_fence != RuntimeFence::None && record.revision < self.record.revision
+        {
+            return Ok(AuthorityResult::Stale);
+        }
         let comparison = self.compare_authority(&record)?;
+        let recover_released_failed = check.recover
+            && self.record.state == EnvironmentState::Failed
+            && !self.record.resources_held
+            && !self.record.restart_pending
+            && terminal_can_release_before_stop(&self.record);
         if comparison == AuthorityComparison::Unstarted && !check.recover {
             return Ok(AuthorityResult::Current);
         }
         if comparison == AuthorityComparison::StaleCatalog {
-            if check.recover && !terminal(&self.record) {
-                self.reconcile().await?;
+            if recover_released_failed {
+                self.tick().await?;
+            } else if check.recover && !terminal(&self.record) {
+                self.reconcile(deferral, same_running_execution).await?;
             }
             return Ok(AuthorityResult::Stale);
         }
@@ -193,6 +248,17 @@ impl Controller {
         if record.spec != self.record.spec {
             return Err(Error::Conflict);
         }
+        if comparison == AuthorityComparison::Unpublished
+            && !terminal(&record)
+            && record.revision < self.record.revision
+            && self.failed_stop_pending
+        {
+            // Publish released capacity while the Runtime stop still needs retrying.
+            if self.sync().await?.durability != Durability::Published {
+                return Err(Error::Unavailable("environment publication pending".into()));
+            }
+            return Ok(AuthorityResult::Stale);
+        }
         if terminal(&record) {
             if comparison != AuthorityComparison::Published || self.retired {
                 self.discard_execution(check.references.as_deref()).await?;
@@ -200,9 +266,11 @@ impl Controller {
                 self.held = false;
                 self.retired = false;
                 self.durability = Some(Durability::Published);
+            } else if self.failed_stop_pending || recover_released_failed {
+                self.tick().await?;
             }
             if check.recover && !self.record.execution_artifacts.is_empty() {
-                self.reconcile().await?;
+                self.reconcile(deferral, false).await?;
             }
             // Authority supersedes the old outcome, not the stop proof just
             // obtained by cleaning a late execution with an exclusive volume.
@@ -215,7 +283,7 @@ impl Controller {
         }
         self.align_authority(record.clone()).await?;
         if comparison != AuthorityComparison::Published || check.recover {
-            let result = self.reconcile().await?;
+            let result = self.reconcile(deferral, same_running_execution).await?;
             if result.durability != Durability::Published {
                 return Err(Error::Unavailable(
                     "reconciliation state is not published".into(),
@@ -224,6 +292,62 @@ impl Controller {
         }
         Ok(AuthorityResult::Current)
     }
+}
+
+pub(super) fn reconciliation_recovered(
+    result: &Result<AuthorityResult>,
+    was_unclean: bool,
+) -> bool {
+    was_unclean && matches!(result, Ok(AuthorityResult::Current))
+}
+
+pub(super) fn first_record_diff(
+    local: &EnvironmentRecord,
+    authority: &EnvironmentRecord,
+) -> Option<&'static str> {
+    if local.spec != authority.spec {
+        return Some("spec");
+    }
+    if local.assignment != authority.assignment {
+        return Some("assignment");
+    }
+    if local.state != authority.state {
+        return Some("state");
+    }
+    if local.revision != authority.revision {
+        return Some("revision");
+    }
+    if local.runtime != authority.runtime {
+        return Some("runtime");
+    }
+    if local.resources_held != authority.resources_held {
+        return Some("resources_held");
+    }
+    if local.checkpoint != authority.checkpoint {
+        return Some("checkpoint");
+    }
+    if local.execution_artifacts != authority.execution_artifacts {
+        return Some("execution_artifacts");
+    }
+    if local.snapshot_source != authority.snapshot_source {
+        return Some("snapshot_source");
+    }
+    if local.last_operation != authority.last_operation {
+        return Some("last_operation");
+    }
+    if local.failure != authority.failure {
+        return Some("failure");
+    }
+    if local.restart_attempts != authority.restart_attempts {
+        return Some("restart_attempts");
+    }
+    if local.restart_pending != authority.restart_pending {
+        return Some("restart_pending");
+    }
+    if local.observation != authority.observation {
+        return Some("observation");
+    }
+    None
 }
 
 fn settled(record: &EnvironmentRecord) -> bool {
@@ -236,4 +360,161 @@ fn settled(record: &EnvironmentRecord) -> bool {
 
 fn terminal(record: &EnvironmentRecord) -> bool {
     record.state != EnvironmentState::Paused && settled(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_record_diff, reconciliation_recovered, AuthorityResult};
+    use adx_core::EnvironmentRecord;
+    use serde_json::{json, Value};
+
+    fn record() -> EnvironmentRecord {
+        serde_json::from_value(json!({
+            "observation": {},
+            "failure": {"reason": "Missing", "exit_code": null, "message": "base"},
+            "restart_attempts": 0,
+            "restart_pending": false,
+            "spec": {
+                "id": "trace-authority",
+                "tenant_id": "tenant",
+                "image": "image",
+                "runtime_class": "runsc",
+                "resources": {"cpu_millis": 1, "memory_bytes": 1024, "disk_bytes": 0},
+                "priority": 0
+            },
+            "assignment": {
+                "environment_id": "trace-authority",
+                "node_id": "n",
+                "shard_id": 0,
+                "generation": 1,
+                "devices": []
+            },
+            "state": "Pending",
+            "revision": 0,
+            "runtime": {"id": "trace-authority-1", "ip": null},
+            "resources_held": false,
+            "checkpoint": {
+                "id": "checkpoint-base",
+                "artifact": {
+                    "storage": "local",
+                    "scope": "",
+                    "location": "/tmp/base",
+                    "size_bytes": 1
+                },
+                "expires_at_unix_seconds": null,
+                "source_runtime_id": "trace-authority-1"
+            },
+            "execution_artifacts": [{
+                "storage": "local",
+                "scope": "",
+                "location": "/tmp/base",
+                "size_bytes": 1
+            }],
+            "snapshot_source": {
+                "id": "snapshot-base",
+                "artifact": {
+                    "storage": "local",
+                    "scope": "",
+                    "location": "/tmp/snapshot-base",
+                    "size_bytes": 1
+                },
+                "expires_at_unix_seconds": null,
+                "source_runtime_id": "trace-authority-1"
+            },
+            "last_operation": {"id": "op-base", "kind": "Pause", "expected_revision": 0}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn first_record_diff_classifies_each_record_field() {
+        let local = record();
+        assert_eq!(first_record_diff(&local, &local), None);
+        let restore_point = json!({
+            "id": "checkpoint-changed",
+            "artifact": {
+                "storage": "local",
+                "scope": "",
+                "location": "/tmp/checkpoint",
+                "size_bytes": 1
+            },
+            "expires_at_unix_seconds": null,
+            "source_runtime_id": "trace-authority-1"
+        });
+        let snapshot = json!({
+            "id": "snapshot-changed",
+            "artifact": {
+                "storage": "local",
+                "scope": "",
+                "location": "/tmp/snapshot",
+                "size_bytes": 1
+            },
+            "expires_at_unix_seconds": null,
+            "source_runtime_id": "trace-authority-1"
+        });
+        let cases: [(&str, Value, &str); 14] = [
+            ("/spec/image", json!("other-image"), "spec"),
+            ("/assignment/node_id", json!("other-node"), "assignment"),
+            ("/state", json!("Running"), "state"),
+            ("/revision", json!(1), "revision"),
+            ("/runtime/id", json!("trace-authority-2"), "runtime"),
+            ("/resources_held", json!(true), "resources_held"),
+            ("/checkpoint", restore_point, "checkpoint"),
+            (
+                "/execution_artifacts",
+                json!([{
+                    "storage": "local",
+                    "scope": "",
+                    "location": "/tmp/artifact",
+                    "size_bytes": 1
+                }]),
+                "execution_artifacts",
+            ),
+            ("/snapshot_source", snapshot, "snapshot_source"),
+            (
+                "/last_operation",
+                json!({"id": "op-1", "kind": "Pause", "expected_revision": 0}),
+                "last_operation",
+            ),
+            (
+                "/failure",
+                json!({"reason": "Missing", "exit_code": null, "message": "failed"}),
+                "failure",
+            ),
+            ("/restart_attempts", json!(1), "restart_attempts"),
+            ("/restart_pending", json!(true), "restart_pending"),
+            ("/observation", json!({"intent": "user"}), "observation"),
+        ];
+        for (pointer, value, expected) in cases {
+            let mut serialized = serde_json::to_value(&local).unwrap();
+            *serialized.pointer_mut(pointer).unwrap() = value;
+            let authority: EnvironmentRecord = serde_json::from_value(serialized).unwrap();
+            assert_eq!(
+                first_record_diff(&local, &authority),
+                Some(expected),
+                "mutation at {pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_current_result_recovers_an_unclean_authority_cycle() {
+        assert!(reconciliation_recovered(
+            &Ok(AuthorityResult::Current),
+            true
+        ));
+        assert!(!reconciliation_recovered(&Ok(AuthorityResult::Stale), true));
+        assert!(!reconciliation_recovered(
+            &Ok(AuthorityResult::Retired),
+            true
+        ));
+        assert!(!reconciliation_recovered(
+            &Ok(AuthorityResult::Current),
+            false
+        ));
+        assert!(!reconciliation_recovered(
+            &Err(adx_core::Error::Conflict),
+            true
+        ));
+    }
 }

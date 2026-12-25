@@ -138,7 +138,9 @@ fn checkpoint_placement(
     required.insert("ADX_CHECKPOINT_STORAGE".into(), alias.clone());
     required.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
     let mut spec = stored.spec.clone();
-    spec.scheduling.recovering = history.is_some();
+    // A migration can restore a VM without a snapshot_id. Pin its drive
+    // during placement even when there is no runsc Execd archive.
+    spec.scheduling.recovering = history.is_some() || spec.vm_bootstrap().is_some();
     require_checkpoint(&mut spec.scheduling, required, history);
     let source_id = &stored.assignment.node_id;
     let mut excluded = excluded.clone();
@@ -541,6 +543,29 @@ mod tests {
         point = fixture().1;
         point.artifact.scope.clear();
         assert!(checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).is_err());
+    }
+
+    #[test]
+    fn vm_resume_without_snapshot_id_still_requires_the_original_drive() {
+        let (mut stored, mut point, mut target) = fixture();
+        stored.spec.runtime_class = "firecracker".into();
+        point.recovery_profile = crate::rpc::recovery_test_profile::qualify(&mut stored.spec);
+        stored.spec.runtime_profile.as_mut().unwrap().bootstrap.root = "/original.img".into();
+        target.runtime_classes = vec![stored.spec.runtime_class.clone()];
+        target.labels.extend(point.recovery_profile.clone());
+        let request = checkpoint_resume_spec(&stored, &point, &BTreeSet::new(), false).unwrap();
+        assert!(request.snapshot_id.is_none());
+        for (drive, expected) in [("/other.img", None), ("/original.img", Some("target"))] {
+            target
+                .labels
+                .insert(adx_core::checkpoint::VM_BOOTSTRAP.into(), drive.into());
+            let mut scheduler = Coordinator::new(1, Placement::Pack).unwrap();
+            scheduler.register(target.clone()).unwrap();
+            assert_eq!(
+                scheduler.recovery_candidate(&request).unwrap().as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]

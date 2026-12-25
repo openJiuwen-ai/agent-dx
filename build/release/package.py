@@ -168,6 +168,7 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
             "target": identity.target,
             "profile": identity.profile,
             "redis_version": "7.2.5",
+            "runtime_control": "execution_token",
             "files": files,
         }
         if backend_dir is not None:

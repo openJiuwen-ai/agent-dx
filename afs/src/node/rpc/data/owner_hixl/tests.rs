@@ -427,6 +427,7 @@ fn negotiate_authorizes_the_presented_grant_and_reports_lanes() {
     let reply = service
         .negotiate_blocking("node-b", negotiate_request("root-a"))
         .unwrap();
+    assert!(reply.direct_io_supported);
     assert_ne!(reply.session_id, 0);
     assert_eq!(reply.home_session_id, "home-session-a");
     assert_eq!(reply.lanes.len(), 1);

@@ -119,13 +119,48 @@ fn delete_fence(
         }),
     }
 }
+/// Local rootfs preparation failure before execution starts is deterministic;
+/// transient backend classifications stay on the existing retry path.
+fn terminal_rootfs_failure(error: &Error) -> Option<String> {
+    let Error::BackendFailure { code, message } = error else {
+        return None;
+    };
+    if matches!(
+        code,
+        adx_core::BackendFailureCode::Unavailable
+            | adx_core::BackendFailureCode::Cancelled
+            | adx_core::BackendFailureCode::DeadlineExceeded
+            | adx_core::BackendFailureCode::ResourceExhausted
+            | adx_core::BackendFailureCode::Aborted
+    ) {
+        return None;
+    }
+    adx_error::local_rootfs_missing(message).then(|| message.clone())
+}
+
 fn creation_error(handle: &crate::EnvironmentHandle, error: Error) -> Status {
     let (record, durability) = handle.view();
+    creation_failure_status(&record, durability, error)
+}
+
+fn creation_failure_status(
+    record: &EnvironmentRecord,
+    durability: Option<Durability>,
+    error: Error,
+) -> Status {
     let stage = record
         .observation
         .as_ref()
         .and_then(|o| o.create_stage)
         .unwrap_or(adx_core::observation::CreateStage::Unknown);
+    let confirmed_terminal = durability == Some(Durability::Published)
+        && record.state == adx_core::EnvironmentState::Failed
+        && !record.restart_pending;
+    let terminal_rootfs = if confirmed_terminal {
+        terminal_rootfs_failure(&error)
+    } else {
+        None
+    };
     let reason = match &error {
         Error::NoCapacity => "capacity",
         Error::Conflict => "conflict",
@@ -136,15 +171,22 @@ fn creation_error(handle: &crate::EnvironmentHandle, error: Error) -> Status {
         Error::ResponseTimeout(_) => "transport",
         _ => "unknown",
     };
-    let mut status = adx_protocol::create_status(status(error), stage);
+    let mut status = match terminal_rootfs.as_deref() {
+        Some(message) => {
+            let mut status = tonic::Status::failed_precondition(message.to_owned());
+            status.metadata_mut().insert(
+                "adx-backend-failure",
+                tonic::metadata::MetadataValue::from_static("true"),
+            );
+            adx_protocol::create_status(status, stage)
+        }
+        None => adx_protocol::create_status(status(error), stage),
+    };
     status.metadata_mut().insert(
         "adx-create-reason",
         tonic::metadata::MetadataValue::from_static(reason),
     );
-    if durability == Some(Durability::Published)
-        && record.state == adx_core::EnvironmentState::Failed
-        && !record.restart_pending
-    {
+    if confirmed_terminal {
         status.metadata_mut().insert(
             "adx-create-terminal",
             tonic::metadata::MetadataValue::from_static("true"),
@@ -1535,5 +1577,150 @@ mod preparation_authorization_tests {
             delete_fence(Principal::Coordinator, None, Some(3)).unwrap(),
             Some(RetiredDeleteFence::Revision(3))
         );
+    }
+}
+
+#[cfg(test)]
+mod terminal_create_failure_tests {
+    use super::*;
+
+    #[test]
+    fn missing_local_rootfs_is_a_deterministic_create_failure() {
+        let missing = Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unknown,
+            message: "sandboxd: filesystem preparation: rootfs preparation: failed to create rootfs: failed to stat local rootfs path /x.img: no such file or directory".into(),
+        };
+        assert!(terminal_rootfs_failure(&missing).is_some());
+        let transient = Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unavailable,
+            message: "sandboxd: backend temporarily unavailable".into(),
+        };
+        assert!(terminal_rootfs_failure(&transient).is_none());
+        let helper_missing = Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unknown,
+            message: "sandboxd: rootfs preparation: helper socket not found".into(),
+        };
+        assert!(terminal_rootfs_failure(&helper_missing).is_none());
+        let unavailable_local_rootfs = Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unavailable,
+            message:
+                "sandboxd: rootfs preparation: local rootfs path /x.img: no such file or directory"
+                    .into(),
+        };
+        assert!(terminal_rootfs_failure(&unavailable_local_rootfs).is_none());
+        let unrelated = Error::Unavailable("connection reset by peer".into());
+        assert!(terminal_rootfs_failure(&unrelated).is_none());
+        let unavailable_rootfs = Error::Unavailable(
+            "rootfs preparation: local rootfs path /x.img: no such file or directory".into(),
+        );
+        assert!(terminal_rootfs_failure(&unavailable_rootfs).is_none());
+    }
+
+    fn creation_record(
+        state: adx_core::EnvironmentState,
+        restart_pending: bool,
+    ) -> EnvironmentRecord {
+        serde_json::from_value(serde_json::json!({
+            "spec":{"id":"env","tenant_id":"t","image":"image","runtime_class":"runc","priority":0,
+                "resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0},
+                "run_policy":{"timeout_seconds":60,"action":"delete"}},
+            "assignment":{"environment_id":"env","node_id":"n","shard_id":0,"generation":3,"devices":[]},
+            "state": state,
+            "revision":2,"runtime":{"id":"env-3","ip":"10.0.0.2"},"resources_held":true,
+            "checkpoint":null,"last_operation":null,"restart_attempts":0,"restart_pending":restart_pending,
+            "execution_artifacts":[],"snapshot_source":null,"failure":null
+        }))
+        .unwrap()
+    }
+
+    fn missing_rootfs_error() -> Error {
+        Error::BackendFailure {
+            code: adx_core::BackendFailureCode::Unknown,
+            message: "sandboxd: failed to stat local rootfs path /x.img: no such file or directory"
+                .into(),
+        }
+    }
+
+    #[test]
+    fn rootfs_failure_is_terminal_only_after_published_failed_record() {
+        let failed = creation_record(adx_core::EnvironmentState::Failed, false);
+        let status =
+            creation_failure_status(&failed, Some(Durability::Published), missing_rootfs_error());
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.metadata().get("adx-backend-failure").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            status.metadata().get("adx-create-terminal").unwrap(),
+            "true"
+        );
+        assert!(status.metadata().get("adx-create-generation").is_none());
+        assert!(status.metadata().get("adx-create-cacheable").is_none());
+
+        for durability in [None, Some(Durability::Journaled)] {
+            let status = creation_failure_status(&failed, durability, missing_rootfs_error());
+            assert_eq!(status.code(), tonic::Code::Unknown);
+            assert_eq!(
+                status.metadata().get("adx-backend-failure").unwrap(),
+                "true"
+            );
+            assert!(status.metadata().get("adx-create-terminal").is_none());
+            assert!(status.metadata().get("adx-create-generation").is_none());
+            assert!(status.metadata().get("adx-create-cacheable").is_none());
+        }
+
+        let restarting = creation_record(adx_core::EnvironmentState::Failed, true);
+        let status = creation_failure_status(
+            &restarting,
+            Some(Durability::Published),
+            missing_rootfs_error(),
+        );
+        assert_eq!(status.code(), tonic::Code::Unknown);
+        assert!(status.metadata().get("adx-create-terminal").is_none());
+
+        let non_rootfs = creation_failure_status(
+            &failed,
+            Some(Durability::Published),
+            Error::BackendFailure {
+                code: adx_core::BackendFailureCode::Unknown,
+                message: "sandboxd: runtime start failed".into(),
+            },
+        );
+        assert_eq!(non_rootfs.code(), tonic::Code::Unknown);
+        assert_eq!(
+            non_rootfs.metadata().get("adx-create-terminal").unwrap(),
+            "true"
+        );
+    }
+
+    #[test]
+    fn transient_failures_keep_original_grpc_classification() {
+        let running = creation_record(adx_core::EnvironmentState::Running, false);
+        let status = creation_failure_status(
+            &running,
+            Some(Durability::Published),
+            Error::Unavailable("backend temporarily unavailable".into()),
+        );
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.metadata().get("adx-create-terminal").is_none());
+        assert!(status.metadata().get("adx-backend-failure").is_none());
+
+        let failed = creation_record(adx_core::EnvironmentState::Failed, false);
+        let status = creation_failure_status(
+            &failed,
+            Some(Durability::Journaled),
+            Error::Unavailable("transport interrupted".into()),
+        );
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.metadata().get("adx-create-terminal").is_none());
+
+        let restarting = creation_record(adx_core::EnvironmentState::Failed, true);
+        let status = creation_failure_status(
+            &restarting,
+            Some(Durability::Published),
+            missing_rootfs_error(),
+        );
+        assert!(status.metadata().get("adx-create-terminal").is_none());
     }
 }

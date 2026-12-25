@@ -18,10 +18,10 @@ use catalog::{validate_inventory, Catalog};
 use futures_util::{stream, StreamExt};
 pub(crate) use live::{LiveState, Version};
 pub(crate) use periodic::ComparisonBasis;
-pub(crate) use periodic::ReconciliationOutcome;
+pub(crate) use periodic::{ReconciliationOutcome, StaleReason};
 pub(crate) use queue::AuthorityTasks;
-pub(crate) use stats::Counters;
 pub use stats::ReconciliationStats;
+pub(crate) use stats::{Counters, StaleSeries};
 
 fn terminal_without_execution(record: &EnvironmentRecord) -> bool {
     matches!(
@@ -363,6 +363,19 @@ impl Adxlet {
         .map_err(|_| Error::Unavailable("inventory timed out".into()))??;
         validate_inventory(&actual, &catalog)?;
         for runtime in &actual {
+            // A published or authorized journal release survives process replacement.
+            // Physical cleanup still runs below and must not recharge ordinary capacity.
+            if recovery.get(&runtime.environment_id).is_some_and(|record| {
+                record.spec.tenant_id == runtime.tenant_id
+                    && record.assignment.generation == runtime.generation
+                    && record.runtime.id == runtime.runtime_id
+                    && record.state == EnvironmentState::Failed
+                    && !record.resources_held
+                    && !record.restart_pending
+                    && controller::terminal_can_release_before_stop(record)
+            }) {
+                continue;
+            }
             if let Some(record) = facts.iter().find(|r| {
                 r.spec.id == runtime.environment_id
                     && r.assignment.generation == runtime.generation

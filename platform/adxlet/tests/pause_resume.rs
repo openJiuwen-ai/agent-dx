@@ -72,6 +72,8 @@ struct Backend {
     quiesce_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     quiesce_entered: tokio::sync::Notify,
     suspend_keeps_streams: Mutex<bool>,
+    runtime_unavailable: Mutex<bool>,
+    lost_detach_reply: Mutex<bool>,
     idle_race: Mutex<bool>,
     recovery_profile: Mutex<Option<BTreeMap<String, String>>>,
     measurement_error: Mutex<Option<Error>>,
@@ -163,7 +165,7 @@ impl RuntimeDriver for Backend {
     }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         id: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -247,13 +249,14 @@ impl RuntimeDriver for Backend {
     }
     async fn restore_from(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         path: &Path,
         origin: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         if let Some(origin) = origin {
             assert_eq!(origin.environment_id, "environment");
             if spec.id == origin.environment_id {
@@ -262,11 +265,11 @@ impl RuntimeDriver for Backend {
                 assert_eq!(spec.id, "clone");
             }
         }
-        self.restore(spec, id, generation, devices, path).await
+        self.restore(launch, id, generation, devices, path).await
     }
     async fn restore(
         &self,
-        _: &EnvironmentSpec,
+        _: adxlet::RuntimeLaunch<'_>,
         id: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -414,12 +417,19 @@ impl Readiness for Backend {
 }
 #[async_trait]
 impl Routes for Backend {
+    async fn runtime_admission(&self, _: &EnvironmentRecord) -> Option<bool> {
+        (*self.runtime_unavailable.lock().unwrap()).then_some(true)
+    }
+
     async fn suspend(&self, _: &EnvironmentRecord) -> Result<()> {
         self.event("suspend");
         let mut activity = self.proxy_activity.lock().unwrap();
         activity.2 = true;
         if !*self.suspend_keeps_streams.lock().unwrap() {
             activity.1 = 0;
+        }
+        if std::mem::take(&mut *self.lost_detach_reply.lock().unwrap()) {
+            return Err(Error::Unavailable("lost route suspension reply".into()));
         }
         Ok(())
     }
@@ -467,6 +477,7 @@ impl Routes for Backend {
     }
     async fn retire(&self, _: &EnvironmentRecord) -> Result<()> {
         self.event("retire");
+        *self.runtime_unavailable.lock().unwrap() = false;
         Ok(())
     }
 }
@@ -638,6 +649,32 @@ async fn assert_pending<F: Future>(future: &mut Pin<Box<F>>) {
 }
 
 #[tokio::test]
+async fn pause_rollback_after_lost_route_reply_keeps_runtime_admission_closed() {
+    let (_temp, backend, node, spec, assignment) = fixture();
+    let handle = node.environment(spec, assignment).unwrap();
+    let running = handle.create().await.unwrap().record;
+    *backend.runtime_unavailable.lock().unwrap() = true;
+    *backend.lost_detach_reply.lock().unwrap() = true;
+
+    assert!(matches!(
+        handle.pause(pause(running.revision)).await,
+        Err(Error::Unavailable(_))
+    ));
+    assert!(*backend.runtime_unavailable.lock().unwrap());
+    assert!(backend
+        .running
+        .lock()
+        .unwrap()
+        .contains(&running.runtime.id));
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|event| event != "checkpoint"));
+}
+
+#[tokio::test]
 async fn replacing_checkpoint_cleans_previous_only_after_retry_publishes() {
     let (temp, backend, node, spec, assignment) = fixture();
     let h = node.environment(spec, assignment).unwrap();
@@ -757,6 +794,10 @@ async fn pause_resume_preserves_environment_changes_execution_and_fences_delayed
     assert_eq!(running.record.state, EnvironmentState::Running);
     assert_eq!(running.record.spec.id, created.record.spec.id);
     assert_ne!(running.record.runtime.id, created.record.runtime.id);
+    assert_ne!(
+        running.record.runtime.control_token_hash.unwrap(),
+        created.record.runtime.control_token_hash.unwrap()
+    );
     assert_eq!(node.used(), spec.resources);
     assert_eq!(
         &backend.events.lock().unwrap()[6..],
@@ -1204,6 +1245,10 @@ async fn unexpected_exit_restarts_with_fresh_identity_and_bounded_backoff() {
     let new = h.sync().await.unwrap().record;
     assert_eq!(new.state, EnvironmentState::Running);
     assert_ne!(new.runtime.id, old.runtime.id);
+    assert_ne!(
+        new.runtime.control_token_hash.unwrap(),
+        old.runtime.control_token_hash.unwrap()
+    );
     assert_eq!(new.restart_attempts, 1);
     b.running.lock().unwrap().clear();
     *b.fail_start.lock().unwrap() = true;
@@ -2475,6 +2520,7 @@ async fn recovery_with_unusable_checkpoint_settles_failed_without_image_start() 
         spec,
         assignment,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "environment-2".into(),
             ip: None,
         },
@@ -2577,6 +2623,7 @@ async fn shared_recovery_fixture() -> (
         spec,
         assignment,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: "environment-2".into(),
             ip: None,
         },
@@ -2829,6 +2876,7 @@ async fn recovery_retries_publication_without_repeating_backend_restore() {
             spec,
             assignment,
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: "environment-2".into(),
                 ip: None,
             },
@@ -3146,7 +3194,7 @@ async fn restart_retires_uncommitted_workload_checkpoint_without_recapture() {
 async fn pause_retires_control_state_only_after_the_backend_stop_barrier() {
     use adxlet::{control_stream::RuntimeControlHub, runtime_control::RuntimeControlClient};
     let (_temp, backend, node, spec, assignment) = fixture();
-    let hub = RuntimeControlHub::new(vec![1; 32], Duration::from_secs(2)).unwrap();
+    let hub = RuntimeControlHub::new(Duration::from_secs(2)).unwrap();
     let node = node
         .with_runtime_control(
             RuntimeControlClient::new(1, Duration::from_secs(2))
@@ -3157,7 +3205,7 @@ async fn pause_retires_control_state_only_after_the_backend_stop_barrier() {
     let handle = node.environment(spec, assignment).unwrap();
     let created = handle.create().await.unwrap();
     let identity = RuntimeControlClient::identity(&created.record);
-    hub.expect(&identity).unwrap();
+    hub.expect(&identity, [1; 32]).unwrap();
     let paused = handle.pause(pause(created.record.revision)).await.unwrap();
     assert_eq!(paused.record.state, EnvironmentState::Paused);
     assert!(
@@ -3168,7 +3216,7 @@ async fn pause_retires_control_state_only_after_the_backend_stop_barrier() {
 
     let running = handle.resume(resume(paused.record.revision)).await.unwrap();
     let identity = RuntimeControlClient::identity(&running.record);
-    hub.expect(&identity).unwrap();
+    hub.expect(&identity, [1; 32]).unwrap();
     *backend.fail_remove.lock().unwrap() = true;
     let mut request = pause(running.record.revision);
     request.operation_id = "pause-stop-unknown".into();
@@ -3719,7 +3767,7 @@ async fn refused_resume_admission_preserves_previous_runtime_and_can_retry() {
         let waiting = handle.sync().await.unwrap();
         assert_eq!(waiting.record.state, EnvironmentState::Paused);
         assert!(!waiting.record.resources_held);
-        assert_eq!(waiting.record.runtime.id, paused.record.runtime.id);
+        assert_eq!(waiting.record.runtime, paused.record.runtime);
         *backend.execution_admission_error.lock().unwrap() = None;
         let restored = handle
             .resume(resume(waiting.record.revision))
@@ -3758,28 +3806,31 @@ enum WorkloadRetryFailure {
 
 async fn workload_retry_case(failure: WorkloadRetryFailure) {
     use adx_core::runtime::{RuntimePhase, RuntimeStatus};
-    use adx_protocol::{runtime as pb, runtime_stream::execution_token};
+    use adx_protocol::{runtime as pb, runtime_stream::token_hash};
     use adxlet::{control_stream::RuntimeControlHub, runtime_control::RuntimeControlClient};
     use tokio::sync::mpsc;
     let (_temp, backend, node, mut spec, assignment) = fixture();
     spec.execution.failover = true;
     spec.runtime_class = "runsc".into();
-    let secret = b"0123456789abcdef0123456789abcdef";
-    let hub = RuntimeControlHub::new(secret.to_vec(), Duration::from_secs(1)).unwrap();
+    let token = "bb".repeat(32);
+    let hub = RuntimeControlHub::new(Duration::from_secs(1)).unwrap();
     let control = RuntimeControlClient::new(50090, Duration::from_secs(1))
         .unwrap()
         .with_stream(hub.clone());
     let node = node.with_runtime_control(control).unwrap();
-    hub.expect(&adx_core::runtime::RuntimeIdentity {
-        environment_id: spec.id.clone(),
-        runtime_id: "environment-1".into(),
-        ownership_generation: 1,
-    })
+    hub.expect(
+        &adx_core::runtime::RuntimeIdentity {
+            environment_id: spec.id.clone(),
+            runtime_id: "environment-1".into(),
+            ownership_generation: 1,
+        },
+        token_hash(&token),
+    )
     .unwrap();
     let handle = node.environment(spec, assignment).unwrap();
     let created = handle.create().await.unwrap();
     let identity = RuntimeControlClient::identity(&created.record);
-    hub.expect(&identity).unwrap();
+    hub.expect(&identity, token_hash(&token)).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let server_hub = hub.clone();
@@ -3827,7 +3878,7 @@ async fn workload_retry_case(failure: WorkloadRetryFailure) {
     }
     send.send(pb::RuntimeEvent {
         event: Some(pb::runtime_event::Event::Hello(pb::RuntimeHello {
-            token: execution_token(secret, &identity).unwrap(),
+            token,
             status_json: serde_json::to_vec(&status).unwrap(),
         })),
     })

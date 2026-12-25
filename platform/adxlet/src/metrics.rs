@@ -435,6 +435,7 @@ impl Adxlet {
             devices_fresh,
         );
         drop(admission);
+        self.reconciliation_counters.render(&mut text);
         if self
             .pressure_configured
             .load(std::sync::atomic::Ordering::Acquire)
@@ -643,6 +644,7 @@ mod tests {
                 devices: vec![],
             },
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: runtime.into(),
                 ip: None,
             },

@@ -4,12 +4,12 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -74,13 +74,25 @@ def download(url, output):
             '--connect-timeout',
             '20',
             '--max-time',
-            '300',
+            '900',
             url,
             '-o',
             str(output),
         ],
         check=True,
     )
+
+
+def runtime_repository(component):
+    """Resolve release inputs before passing a remote URL to git or logging it."""
+    key = f'ADX_{component.upper()}_REPOSITORY'
+    repository = os.getenv(key)
+    if not repository:
+        pins = json.loads((ROOT / 'third_party/sandboxd/artifacts.json').read_text())
+        repository = pins['sandboxd_repository'] if component == 'sandboxd' else pins['gvisor']['repository']
+    if not re.fullmatch(r'https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*', repository):
+        raise ValueError(f'{key} must be a GitHub HTTPS repository URL without credentials')
+    return repository
 
 
 def fetch_pinned_source(source, repository, revision, *, attempts=3, command=run, sleeper=time.sleep):
@@ -98,11 +110,7 @@ def fetch_pinned_source(source, repository, revision, *, attempts=3, command=run
             if attempt == attempts:
                 raise
             delay = 2 ** (attempt - 1)
-            print(
-                f'sandboxd source fetch attempt {attempt}/{attempts} failed; retrying in {delay}s',
-                file=sys.stderr,
-                flush=True,
-            )
+            logging.warning("%s fetch attempt %d/%d failed; retrying in %ds", repository, attempt, attempts, delay)
             sleeper(delay)
 
 
@@ -112,6 +120,7 @@ def main():
     p.add_argument('--source', type=Path)
     p.add_argument('--redis-cli', type=Path, required=True)
     p.add_argument('--jobs', type=int, default=2)
+    p.add_argument('--candidate-revision', help='Build an explicit sandboxd commit for independent OBS publication')
     a = p.parse_args()
     if platform.system() != 'Linux' or a.jobs < 1:
         raise ValueError('native Linux builder and positive jobs required')
@@ -120,6 +129,12 @@ def main():
         raise ValueError('unsupported architecture')
     target = {'amd64': 'x86_64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-linux-gnu'}[arch]
     pinned = json.loads((ROOT / 'third_party/sandboxd/source.json').read_text())
+    updating = a.candidate_revision and a.candidate_revision != pinned['revision']
+    if a.candidate_revision:
+        pinned['repository'] = runtime_repository('sandboxd')
+        if not re.fullmatch(r'[0-9a-f]{40}', a.candidate_revision):
+            raise ValueError('expected a full sandboxd commit SHA')
+        pinned['revision'] = a.candidate_revision
     a.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='adx-sandboxd-build-') as tmp:
         source = a.source.resolve() if a.source else Path(tmp) / 'source'
@@ -129,10 +144,19 @@ def main():
             ['git', '-C', source, 'status', '--porcelain']
         ):
             raise ValueError('sandboxd source must match the clean pinned revision')
+        if a.candidate_revision:
+            if run(['git', '-C', source, 'remote', 'get-url', 'origin']) != pinned['repository']:
+                raise ValueError('sandboxd repository mismatch')
+            logging.info("Building %s@%s", pinned['repository'], pinned['revision'])
         for file in pinned['files']:
-            if sha(source / file['source']) != file['sha256']:
+            checksum = sha(source / file['source'])
+            if updating:
+                file['sha256'] = checksum
+            elif checksum != file['sha256']:
                 raise ValueError('sandboxd source integrity mismatch')
         env = {**os.environ, 'GOFLAGS': '-p=' + str(a.jobs), 'GOMAXPROCS': str(a.jobs)}
+        if a.candidate_revision:
+            env['GOFLAGS'] += ' -trimpath -buildvcs=false'
         subprocess.run(
             [_executable('make', cwd=source, environment=env), 'RELEASE_GOARCH=' + arch, *SANDBOXD_BUILD_TARGETS],
             cwd=source,
@@ -147,14 +171,21 @@ def main():
             if line and not line.startswith('#') and '=' in line
         )
         url = versions['RUNC_RELEASE_BASE_URL'] + '/v' + versions['RUNC_VERSION'] + '/'
-        if arch == 'amd64':
-            # The verified sandboxd revision already pins this release's digest.
-            expected = versions['RUNC_AMD64_SHA256']
-        else:
+        expected = versions.get(f'RUNC_{arch.upper()}_SHA256')
+        if not expected and (arch == 'amd64' or a.candidate_revision):
+            raise ValueError('missing pinned runc checksum for ' + arch)
+        if not expected:
             checksums = Path(tmp) / 'runc.sha256sum'
             download(url + 'runc.sha256sum', checksums)
             expected = release_checksum(checksums.read_text(), 'runc.' + arch)
-        download(url + 'runc.' + arch, a.output / 'runc')
+        binary_url = url + 'runc.' + arch
+        if a.candidate_revision and binary_url.startswith('https://github.com/opencontainers/runc/releases/download/'):
+            try:
+                download('https://gh-proxy.com/' + binary_url, a.output / 'runc')
+            except subprocess.CalledProcessError:
+                download(binary_url, a.output / 'runc')
+        else:
+            download(binary_url, a.output / 'runc')
         if sha(a.output / 'runc') != expected:
             raise ValueError('runc checksum mismatch')
         (a.output / 'runc').chmod(0o755)
@@ -165,10 +196,12 @@ def main():
         (a.output / 'manifest.json').write_text(
             json.dumps(
                 {
+                    'sandboxd_repository': pinned['repository'],
                     'sandboxd_revision': pinned['revision'],
                     'target': target,
                     'runc_version': versions['RUNC_VERSION'],
-                    'files': files,
+                    'files': dict(sorted(files.items())),
+                    **({'source_files': pinned['files']} if a.candidate_revision else {}),
                 },
                 indent=2,
             )
@@ -177,4 +210,5 @@ def main():
 
 
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(message)s')
     main()

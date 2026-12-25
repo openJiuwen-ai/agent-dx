@@ -509,6 +509,8 @@ impl Adxlet {
             ));
         };
 
+        // This is a new execution. Idempotent replay returned above.
+        let token = crate::controller::issue_runtime_token(&mut record)?;
         // 2) Reserve `exec + peak` in local Admission `ResourceLedger`.
         {
             let mut admission = self
@@ -557,7 +559,10 @@ impl Adxlet {
             .services
             .runtime
             .restore_from_with_memory(
-                &start_spec,
+                crate::RuntimeLaunch {
+                    spec: &start_spec,
+                    control_token: Some(&token),
+                },
                 &record.runtime.id,
                 record.assignment.generation,
                 &record.assignment.devices,

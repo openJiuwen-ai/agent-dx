@@ -56,6 +56,7 @@ impl Environment for Platform {
                 creation_generation: None,
                 runtime_id: Some("runtime".into()),
                 message: None,
+                failure: None,
             })
             .clone();
         if self.lose_create_response.swap(false, Ordering::SeqCst) {
@@ -210,6 +211,7 @@ async fn start_mode_distinguishes_cold_warm_cache_and_resume() {
             bypass_cache,
             parameters: None,
             reuse_subject_binding: false,
+            wait_ready: false,
         },
         service: selector,
     };
@@ -901,6 +903,7 @@ async fn active_previous_environment_keeps_candidate_running_before_switch() {
             creation_generation: None,
             runtime_id: Some("runtime".into()),
             message: None,
+            failure: None,
         },
     );
     platform
@@ -987,6 +990,7 @@ async fn failed_previous_environment_takes_the_active_path_without_checkpointing
             creation_generation: None,
             runtime_id: Some("runtime".into()),
             message: None,
+            failure: None,
         },
     );
     platform
@@ -1171,6 +1175,7 @@ async fn checkpoint_is_skipped_when_the_step_deadline_already_expired() {
             creation_generation: None,
             runtime_id: Some("runtime".into()),
             message: None,
+            failure: None,
         },
     );
     // The switch-time dormant recheck GETs E1; make that call sleep past the step deadline so

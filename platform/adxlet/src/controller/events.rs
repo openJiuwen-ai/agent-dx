@@ -9,13 +9,47 @@ type ExitWait = Pin<Box<dyn Future<Output = Result<adx_core::RuntimeFailure>> + 
 pub(super) struct LifecycleEvents {
     runtime: Option<RuntimeStatus>,
     proxy: Option<(String, u64, u64)>,
-    disconnected: Option<Deadline>,
+    disconnected: Option<Disconnect>,
+    runtime_availability: Option<RuntimeAvailability>,
     retry: Option<Deadline>,
     retry_attempts: u32,
     pub(super) reopen_idle: bool,
     pub(super) reactivate_route: bool,
+    pub(super) runtime_fence: RuntimeFence,
     workload: Option<PendingWorkload>,
 }
+#[derive(Clone, Copy)]
+enum Disconnect {
+    Grace(Deadline),
+    Stream { deadline: Deadline, session: u64 },
+    Retry(Deadline),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum RuntimeFence {
+    #[default]
+    None,
+    Held,
+    Polling,
+}
+
+#[derive(Clone, Copy)]
+struct RuntimeAvailability {
+    check_at: Deadline,
+    wait_errors: u8,
+    control_unavailable: bool,
+}
+
+impl RuntimeAvailability {
+    fn at(check_at: Deadline) -> Self {
+        Self {
+            check_at,
+            wait_errors: 0,
+            control_unavailable: false,
+        }
+    }
+}
+
 struct PendingWorkload {
     identity: RuntimeIdentity,
     operation_id: String,
@@ -116,15 +150,24 @@ impl Observers {
 
 impl Controller {
     pub(super) fn lifecycle_deadline(&self) -> Option<Deadline> {
-        if self.retired || self.authority_fenced {
+        if self.retired {
             return None;
+        }
+        let runtime_check = self.runtime_check_deadline();
+        if self.authority_fenced {
+            if self.events.runtime_fence != RuntimeFence::Polling {
+                return None;
+            }
+            return runtime_check
+                .map(|check| self.events.retry.map_or(check, |retry| check.max(retry)));
         }
         let reopen_idle = self.record.state == EnvironmentState::Running && self.events.reopen_idle;
         if self.services.runtime_control.is_none() && !reopen_idle {
-            return None;
+            return runtime_check
+                .map(|check| self.events.retry.map_or(check, |retry| check.min(retry)));
         }
         if let Some(retry) = self.events.retry {
-            return Some(retry);
+            return Some(runtime_check.map_or(retry, |check| check.min(retry)));
         }
         let mut deadline = (self.record.state == EnvironmentState::Failed
             && self.record.restart_pending)
@@ -140,8 +183,10 @@ impl Controller {
                     ),
             );
         }
-        if let Some(since) = self.events.disconnected {
-            include(since + self.reconnect_grace());
+        if let Some(check) = runtime_check {
+            include(check);
+        } else if let Some(deadline) = self.runtime_disconnect_deadline() {
+            include(deadline);
         }
         if let Some(expires) = self
             .record
@@ -172,11 +217,91 @@ impl Controller {
         std::time::Duration::from_secs(5)
             .saturating_mul(self.services.health_failure_threshold.unwrap_or(1))
     }
+    fn runtime_disconnect_deadline(&self) -> Option<Deadline> {
+        self.events.disconnected.map(|disconnect| match disconnect {
+            Disconnect::Grace(deadline)
+            | Disconnect::Stream { deadline, .. }
+            | Disconnect::Retry(deadline) => deadline,
+        })
+    }
+
+    fn configured_disconnect_deadline(&self) -> Option<Deadline> {
+        self.runtime_disconnect_deadline()
+            .filter(|_| !self.authority_fenced && self.services.health_failure_threshold.is_some())
+    }
+
+    fn runtime_check_deadline(&self) -> Option<Deadline> {
+        self.stream_disconnect()
+            .map(|(deadline, _)| deadline)
+            .into_iter()
+            .chain(self.events.runtime_availability.map(|check| {
+                self.configured_disconnect_deadline()
+                    .map_or(check.check_at, |deadline| deadline.min(check.check_at))
+            }))
+            .min()
+    }
+
+    fn runtime_disconnect_due(&self) -> bool {
+        self.runtime_disconnect_deadline()
+            .is_some_and(|deadline| deadline <= Deadline::now())
+    }
+
+    pub(super) fn control_stream_disconnected(&self) -> bool {
+        self.disconnected_control_session().is_some()
+    }
+
+    fn disconnected_control_session(&self) -> Option<u64> {
+        self.services
+            .runtime_control
+            .as_ref()
+            .and_then(|control| control.disconnected_session(&self.record))
+    }
+
+    pub(super) fn connected_control_session(&self) -> Option<u64> {
+        self.services
+            .runtime_control
+            .as_ref()
+            .and_then(|control| control.connected_session(&self.record))
+    }
+
+    fn stream_disconnect(&self) -> Option<(Deadline, u64)> {
+        match self.events.disconnected {
+            Some(Disconnect::Stream { deadline, session }) => Some((deadline, session)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn refresh_stream_disconnect(&mut self) -> bool {
+        let session = self.disconnected_control_session();
+        let previous = self.stream_disconnect().map(|(_, session)| session);
+        if previous != session {
+            if previous.is_some() {
+                self.note_control_recovered();
+            }
+            if let Some(session) = session {
+                self.events.disconnected = Some(Disconnect::Stream {
+                    deadline: Deadline::now() + self.reconnect_grace(),
+                    session,
+                });
+            }
+        }
+        session.is_some()
+    }
+
+    fn control_disconnected(&mut self) {
+        self.events.runtime = None;
+        self.idle = None;
+        if !self.refresh_stream_disconnect() {
+            let deadline = Deadline::now() + self.reconnect_grace();
+            self.events
+                .disconnected
+                .get_or_insert(Disconnect::Grace(deadline));
+        }
+    }
+
     pub(super) async fn control_observed(&mut self, status: Option<RuntimeStatus>) -> Result<()> {
         let Some(status) = status else {
-            self.events.runtime = None;
-            self.idle = None;
-            self.events.disconnected.get_or_insert_with(Deadline::now);
+            self.control_disconnected();
             return Ok(());
         };
         if status.identity != crate::runtime_control::RuntimeControlClient::identity(&self.record) {
@@ -259,9 +384,7 @@ impl Controller {
             .ok_or_else(|| Error::Unavailable("runtime control unavailable".into()))?
             .pending_checkpoint(&self.record)?
         else {
-            self.events.runtime = None;
-            self.idle = None;
-            self.events.disconnected.get_or_insert_with(Deadline::now);
+            self.control_disconnected();
             return Ok(());
         };
         self.remember_workload(&status);
@@ -333,6 +456,32 @@ impl Controller {
     }
     pub(super) async fn lifecycle_due(&mut self) -> Result<()> {
         self.events.retry = None;
+        if self.authority_fenced {
+            return self.check_runtime_availability().await;
+        }
+        if self.record.state == EnvironmentState::Running {
+            if self.stream_disconnect().is_none()
+                && self.runtime_disconnect_due()
+                && (self.services.health_failure_threshold.is_some()
+                    || self.events.runtime_availability.is_none())
+            {
+                let status = match self
+                    .observe_runtime(Deadline::now() + self.services.operation_timeout)
+                    .await
+                {
+                    Ok(status) => status,
+                    Err(error) => {
+                        self.retry_disconnect_confirmation(&error);
+                        return Err(error);
+                    }
+                };
+                self.confirm_disconnected_runtime(status).await?;
+                if self.record.state != EnvironmentState::Running {
+                    return Ok(());
+                }
+            }
+            self.check_runtime_availability().await?;
+        }
         if self.record.state == EnvironmentState::Running && self.events.reopen_idle {
             self.recover_idle_admission().await?;
         }
@@ -343,27 +492,6 @@ impl Controller {
             self.continue_workload().await?;
             if self.record.state != EnvironmentState::Running {
                 return Ok(());
-            }
-            if self
-                .events
-                .disconnected
-                .is_some_and(|since| since.elapsed() >= self.reconnect_grace())
-            {
-                // Only an exceptional lost stream triggers a backend confirmation.
-                let status = timeout(
-                    self.services.operation_timeout,
-                    self.services.runtime.observe(&self.record.runtime.id),
-                )
-                .await
-                .map_err(|_| Error::Unavailable("exit confirmation timed out".into()))??;
-                if !status.running {
-                    self.record.failure = status.failure;
-                    return self.runtime_stopped().await;
-                }
-                if self.services.health_failure_threshold.is_some() {
-                    return self.unexpected_exit().await;
-                }
-                self.events.disconnected = Some(Deadline::now());
             }
             self.update_idle();
             if let Some((stamp, since)) = self.idle.clone() {
@@ -614,8 +742,341 @@ impl Controller {
                 self.record.failure = Some(failure);
                 self.runtime_stopped().await
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.note_backend_unavailable(&error, true);
+                Err(error)
+            }
         }
+    }
+
+    pub(super) fn runtime_admission_recovered(&mut self) {
+        self.events.runtime_availability = None;
+        self.health_failures = 0;
+    }
+
+    pub(super) async fn set_runtime_unavailable(
+        &self,
+        closed: bool,
+        session: Option<u64>,
+    ) -> Result<()> {
+        let changed =
+            || self.control_stream_disconnected() || self.connected_control_session() != session;
+        if !closed && changed() {
+            return Err(Error::Unavailable(
+                "runtime control changed before reopen".into(),
+            ));
+        }
+        let result = self
+            .services
+            .routes
+            .set_runtime_unavailable(&self.record, closed)
+            .await;
+        if !closed && changed() {
+            // Restore the gate even if Relay applied reopen but its reply was lost.
+            self.services
+                .routes
+                .set_runtime_unavailable(&self.record, true)
+                .await?;
+            return Err(Error::Unavailable(
+                "runtime control changed during reopen".into(),
+            ));
+        }
+        result
+    }
+
+    pub(super) fn note_backend_unavailable(&mut self, error: &Error, from_wait: bool) -> bool {
+        let Some(check) = self.runtime_check_for(error) else {
+            return false;
+        };
+        if from_wait {
+            check.wait_errors = check.wait_errors.saturating_add(1);
+        } else {
+            self.idle = None;
+        }
+        true
+    }
+
+    pub(super) fn note_control_unavailable(&mut self, error: &Error) -> bool {
+        let Some(check) = self.runtime_check_for(error) else {
+            return false;
+        };
+        check.control_unavailable = true;
+        self.idle = None;
+        true
+    }
+
+    pub(super) fn note_control_recovered(&mut self) {
+        // The next watch value can already represent a second disconnect.
+        if matches!(self.events.disconnected, Some(Disconnect::Stream { .. })) {
+            self.events.disconnected = None;
+        }
+        if let Some(check) = &mut self.events.runtime_availability {
+            check.control_unavailable = false;
+        }
+    }
+
+    fn runtime_check_for(&mut self, error: &Error) -> Option<&mut RuntimeAvailability> {
+        if self.record.state != EnvironmentState::Running
+            || !matches!(error, Error::Unavailable(_) | Error::DeadlineExceeded(_))
+        {
+            return None;
+        }
+        let check_at = self
+            .runtime_check_deadline()
+            .unwrap_or_else(|| Deadline::now() + self.reconnect_grace());
+        Some(
+            self.events
+                .runtime_availability
+                .get_or_insert(RuntimeAvailability::at(check_at)),
+        )
+    }
+
+    async fn observe_runtime(&self, deadline: Deadline) -> Result<crate::RuntimeStatus> {
+        tokio::time::timeout_at(
+            deadline,
+            self.services.runtime.observe(&self.record.runtime.id),
+        )
+        .await
+        .unwrap_or_else(|_| Err(Error::Unavailable("runtime observation timed out".into())))
+    }
+
+    async fn confirm_disconnected_runtime(&mut self, status: crate::RuntimeStatus) -> Result<()> {
+        if !status.running {
+            self.record.failure = status.failure;
+            return self.runtime_stopped().await;
+        }
+        if self.services.health_failure_threshold.is_some() {
+            return self.unexpected_exit().await;
+        }
+        self.events.disconnected =
+            Some(Disconnect::Grace(Deadline::now() + self.reconnect_grace()));
+        Ok(())
+    }
+
+    fn retry_disconnect_confirmation(&mut self, error: &Error) {
+        self.note_backend_unavailable(error, false);
+        if self.events.runtime_availability.is_some()
+            && self.services.health_failure_threshold.is_some()
+        {
+            // Wait may have backed off already. Preserve the first short
+            // retry for the independently scheduled confirmation.
+            if !matches!(self.events.disconnected, Some(Disconnect::Retry(_))) {
+                self.events.retry_attempts = 0;
+            }
+            self.retry_lifecycle();
+            self.events.disconnected = self.events.retry.map(Disconnect::Retry);
+        }
+    }
+
+    async fn check_connected_control(&self, deadline: Deadline) -> Option<(u64, Result<bool>)> {
+        let control = self.services.runtime_control.as_ref()?;
+        let session = control.connected_session(&self.record)?;
+        let health = tokio::time::timeout_at(deadline, control.status(&self.record))
+            .await
+            .unwrap_or_else(|_| Err(Error::Unavailable("runtime control timed out".into())))
+            .map(|status| {
+                status.phase == RuntimePhase::Running
+                    && status.failure.is_none()
+                    && status
+                        .validate_required_services(self.record.spec.required_services())
+                        .is_ok()
+            });
+        Some((session, health))
+    }
+
+    async fn check_runtime_availability(&mut self) -> Result<()> {
+        self.refresh_stream_disconnect();
+        let now = Deadline::now();
+        let Some(due) = self
+            .runtime_check_deadline()
+            .filter(|deadline| *deadline <= now)
+        else {
+            return Ok(());
+        };
+        let stream = self.stream_disconnect();
+        let stream_due = stream.is_some_and(|(deadline, _)| deadline <= now);
+        let pending = self.events.runtime_availability;
+        let check = pending.unwrap_or_else(|| RuntimeAvailability::at(due));
+        // Both observations are scoped to this controller's current execution.
+        // The event loop resets the episode when the execution identity changes.
+        let budget = self.services.operation_timeout.min(self.reconnect_grace());
+        let disconnect_deadline = self.configured_disconnect_deadline();
+        let backend_deadline = if !self.authority_fenced && stream_due {
+            // Preserve the existing backend RPC budget for exit confirmation.
+            now + self.services.operation_timeout
+        } else {
+            disconnect_deadline
+                .filter(|due| *due > now)
+                .map_or(now + budget, |due| due.min(now + budget))
+        };
+        let backend = self.observe_runtime(backend_deadline).await;
+        if stream.is_some_and(|(_, session)| self.disconnected_control_session() != Some(session)) {
+            self.refresh_stream_disconnect();
+            return Ok(());
+        }
+        let backend_unknown = matches!(
+            &backend,
+            Err(Error::Unavailable(_) | Error::DeadlineExceeded(_))
+        );
+        let backend_available = match backend {
+            Ok(status) if stream_due && disconnect_deadline.is_some() => {
+                return self.confirm_disconnected_runtime(status).await;
+            }
+            Ok(status) if !status.running && !self.authority_fenced => {
+                self.record.failure = status.failure;
+                return self.runtime_stopped().await;
+            }
+            Ok(status) => status.running,
+            Err(_) => false,
+        };
+        let now = Deadline::now();
+        if !stream_due && disconnect_deadline.is_some_and(|due| due <= now) {
+            return Ok(());
+        }
+        // Backend latency is not evidence of an HTTP failure. Give the probe
+        // its own budget, still bounded by a pending disconnect deadline.
+        let deadline = disconnect_deadline
+            .filter(|due| *due > now)
+            .map_or(now + budget, |due| due.min(now + budget));
+        let (data_plane, control_health) = tokio::join!(
+            tokio::time::timeout_at(
+                deadline,
+                self.services.readiness.check_data_plane(&self.record)
+            ),
+            self.check_connected_control(deadline),
+        );
+        let now = Deadline::now();
+        if stream.is_some_and(|(_, session)| self.disconnected_control_session() != Some(session)) {
+            self.refresh_stream_disconnect();
+            return Ok(());
+        }
+        if !stream_due && disconnect_deadline.is_some_and(|due| due <= now) {
+            // Confirm again at the owned deadline, without another HTTP wait.
+            return Ok(());
+        }
+        // Apply the configured grace once per loss, then sample failures at
+        // the ordinary interval instead of multiplying both delay and count.
+        let next_check = now + std::time::Duration::from_secs(5);
+        if let Some((_, session)) = stream.filter(|_| stream_due) {
+            self.events.disconnected = Some(Disconnect::Stream {
+                deadline: next_check,
+                session,
+            });
+        }
+        let check_at = self
+            .stream_disconnect()
+            .map_or(next_check, |(deadline, _)| deadline);
+        if pending.is_some() {
+            self.events.runtime_availability = Some(RuntimeAvailability { check_at, ..check });
+        }
+        let data_unavailable = matches!(
+            &data_plane,
+            Err(_) | Ok(Err(Error::Unavailable(_) | Error::DeadlineExceeded(_)))
+        );
+        let data_available = match data_plane {
+            Ok(Ok(())) => true,
+            Ok(Err(Error::ProbeFailed(failure))) if !self.authority_fenced => {
+                self.record.failure = Some(failure.into());
+                return self.unexpected_exit().await;
+            }
+            _ => false,
+        };
+        let control_session = self.connected_control_session();
+        let control_health = control_health
+            .filter(|(session, _)| Some(*session) == control_session)
+            .map(|(_, health)| health);
+        let control_ready = matches!(&control_health, Some(Ok(true)));
+        let control_unavailable = stream_due
+            || matches!(
+                &control_health,
+                Some(Err(Error::Unavailable(_) | Error::DeadlineExceeded(_)))
+            );
+        let control_unverified = control_session.is_some() && !control_ready;
+        if control_ready {
+            self.runtime_health_failed(true);
+        }
+        // A failed backend observation skips the ordinary health check.
+        // Count a failed check only when both Execd channels are unavailable.
+        if backend_unknown
+            && !self.authority_fenced
+            && !self.recovery_pending
+            && self.durability == Some(Durability::Published)
+            && self
+                .record
+                .observation
+                .as_ref()
+                .is_none_or(|o| o.intent.is_none())
+            && control_unavailable
+            && data_unavailable
+            && self.runtime_health_failed(false)
+        {
+            return self.unexpected_exit().await;
+        }
+        let update_deadline = self.configured_disconnect_deadline();
+        let update = async {
+            let was_closed =
+                self.services.routes.runtime_admission(&self.record).await == Some(true);
+            let closed = if was_closed {
+                // Recovery also reconciles pending checkpoint and idle barriers.
+                self.recovery_pending
+                    || stream.is_some()
+                    || control_unverified
+                    || !(backend_available && data_available)
+            } else {
+                !data_available
+                    && (control_unavailable
+                        || !backend_available
+                        || (stream.is_none() && check.control_unavailable)
+                        || check.wait_errors >= 2)
+            };
+            if closed || was_closed {
+                let _lease = self.services.execution(&self.record, "route").await?;
+                if !was_closed
+                    && stream.is_some_and(|(_, session)| {
+                        self.disconnected_control_session() != Some(session)
+                    })
+                {
+                    return Ok((false, false));
+                }
+                // A gate attempt can outlive this stream episode, including a
+                // close whose response is lost.
+                self.events
+                    .runtime_availability
+                    .get_or_insert(RuntimeAvailability::at(check_at));
+                self.set_runtime_unavailable(closed, control_session)
+                    .await?;
+            }
+            Ok::<_, Error>((was_closed, closed))
+        };
+        // Admission I/O must not delay the existing cleanup deadline.
+        let (was_closed, closed) = if let Some(deadline) = update_deadline {
+            match tokio::time::timeout_at(deadline, update).await {
+                Ok(result) => result?,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            update.await?
+        };
+        if closed != was_closed {
+            adx_observability::warn!(
+                environment_id = %self.record.spec.id,
+                runtime_id = %self.record.runtime.id,
+                generation = self.record.assignment.generation,
+                closed,
+                "runtime admission changed"
+            );
+        }
+        let signal_cleared = pending.is_some()
+            && stream.is_none()
+            && !check.control_unavailable
+            && !control_unverified
+            && (data_available || check.wait_errors == 0);
+        if !closed && (was_closed || signal_cleared) {
+            self.runtime_admission_recovered();
+        }
+        // A successful Status in authority recovery clears the control
+        // failure. A healthy HTTP probe alone does not.
+        Ok(())
     }
 }
 

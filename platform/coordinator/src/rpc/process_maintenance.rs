@@ -618,6 +618,7 @@ mod tests {
             revision: 1,
             state: adx_core::EnvironmentState::Running,
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: runtime_id,
                 ip: Some("10.0.0.10".parse().unwrap()),
             },

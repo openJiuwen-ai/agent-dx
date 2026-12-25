@@ -244,6 +244,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: "i-9".into(),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -271,6 +272,9 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
     failure.message = "backend stopped".into();
     let wire_stopped = control::EnvironmentRecord::try_from(stopped.clone()).unwrap();
     assert_eq!(EnvironmentRecord::try_from(wire_stopped).unwrap(), stopped);
+    let mut invalid = wire.clone();
+    invalid.runtime.as_mut().unwrap().control_token_hash.pop();
+    assert!(EnvironmentRecord::try_from(invalid).is_err());
     let mut invalid = wire.clone();
     invalid.state = 0;
     assert!(EnvironmentRecord::try_from(invalid).is_err());
@@ -366,6 +370,7 @@ fn workspace_quota_failure_roundtrips_with_its_evidence() {
         state: EnvironmentState::Failed,
         revision: 2,
         runtime: Runtime {
+            control_token_hash: Some([1; 32]),
             id: "i-9".into(),
             ip: None,
         },

@@ -8,7 +8,7 @@ ADX 使用 OpenTelemetry SDK 和 W3C `traceparent` / `tracestate`。采样与导
 - Rust API Server 创建以 HTTP 方法和接口模板命名的服务端 Span，gRPC 客户端拦截器在发送时注入当前上下文，保证远端服务端 Span 是当前客户端 RPC Span 的子节点；节点地址缓存命中后的直达操作也经过同一拦截器。
 - Coordinator 在创建、查询、提交和快照 RPC 入口接收上下文；独立创建/提交任务显式携带子 Span。周期节点注册/心跳及内部调度轮次不创建 Span。中心排队耗时仍包含在该请求的 `coordinator.create` Span 中，不额外导出服务多个请求的调度轮次。
 - adxlet 对用户生命周期命令在入队时保存 `environment.queue` Span，在出队时结束它；随后使用保留的上下文创建 `environment.execute`。queue 仅计入入队背压和串行等待，execute 计入实际处理，两者时间不重叠。执行 Span 的父节点仍为对应的已结束队列 Span。创建链路在执行 Span 内继续划分 `environment.runtime.start`、`environment.runtime.ready`、`environment.route.activate` 和 `environment.state.commit`，分别覆盖执行后端启动、Execd 就绪、本机路由绑定和持久化提交。调用方断开后，已接受操作继续保持原上下文；状态提交继续向 Coordinator 透传。
-- 周期 Tick 和恢复点有效期扫描不生成 queue/execute Span。巡检确认退出时创建 `environment.unexpected_exit`，触发自动暂停时创建 `environment.auto_pause`，实际状态提交、恢复和启动保留生命周期 Span。
+- 周期 Tick 和恢复点有效期扫描不生成 queue/execute Span。巡检确认退出时创建 `environment.unexpected_exit`，触发自动暂停时创建 `environment.auto_pause`，实际状态提交、恢复和启动保留生命周期 Span。Controller 的 authority 对账（`environment.authority_reconcile`、`environment.execute` 及该周期内产生的任何嵌套/下游 Span）统一使用未采样上下文，不导出 Span；失败、恢复和状态变化通过 `environment_authority_reconciliation` 日志（含 `environment_id`、`reason`、`diff`、状态/修订号）及周期告警保留。
 - Relay 的 `relay.connect` Span 只覆盖建连段（策略/路由校验、TCP 拨号、CONNECT 成功响应），随后显式结束；后续字节泵不在该 Span 内。Execd 的 HTTP Span 延续 Ingress 注入的上下文，是同一请求下与建连 Span 并列的子 Span。
 - Execd 对没有入站 Trace 上下文的 `GET /healthz`、`GET /metrics` 和 `GET /control/v1/status` 不创建 Span；带上下文的诊断请求和其他操作继续跟踪。Execd 在解析 HTTP 头后创建以 HTTP 方法和接口模板命名的 Span，Environment ID 作为属性；`/invoke` 另外记录有界的 `rpc.method` 操作名和 `http.response.status_code`，5xx 标记 Error。此 Span 覆盖 HTTP 操作处理；异步提交命令之后的用户进程运行时间尚不属于该 HTTP Span。
 - 文件 API、数字人 WebSocket 后端握手、adxlet→Execd 控制请求与 adxlet→Relay 路由控制都会注入当前 W3C 上下文；CONNECT 之后的原始字节流不再解析或注入。
@@ -20,7 +20,9 @@ JSON、SSE 和内嵌创建共用此埋点；重放也记录本次调用耗时，
 `environment.create.outcome` 区分 success、failure、unknown、cancelled，失败结果标记 Error；
 unknown/cancelled 不表示已确认实例创建失败。`environment_create_completed` 日志使用同一服务边界。
 创建终结时同时写入 `result`、`error.code`、`error.message`、`instance_id`、`user.id`（当前取租户）
-与 `newly_created`；阶段 Span（`apiserver.create`、`coordinator.create_environment`、`node.create_environment`、
+与 `newly_created`；创建 Span 另写入 `adx.environment_id`，成功时写入 `adx.rootfs.missing=false`，
+失败时写入 `adx.rootfs.missing`（布尔值）、`adx.create.stage`（与错误契约 `stage` 一致，缺失时为
+`unknown`）、`adx.error.code`（稳定错误码）、`adx.error.retry` 与 `adx.error.outcome`。阶段 Span（`apiserver.create`、`coordinator.create_environment`、`node.create_environment`、
 `environment.execute`、`environment.runtime.*`、`environment.state.commit`）写入 `environment.id`，
 失败分支写入 `result=fail` 与有界错误信息。`environment.runtime.start` 内部另有 `sandbox.create` Span，
 记录 `sandbox.backend`、`environment.id` 与结果。
@@ -35,7 +37,7 @@ sandboxd 是独立运行时服务。本版本在 adxlet→sandboxd 的 gRPC 边�
 
 ## 入口相关性 ID 与 Span 内容边界
 
-HTTP 入口同时接受 W3C `traceparent`/`tracestate`。`traceparent` 能解析出有效远端上下文时，入口 Span 使用该上下文作为父节点；没有有效 `traceparent`（缺失、格式非法或超长）时，入口按 `X-Trace-Id`（其次 `X-Request-Id`）确定性地派生 32 位十六进制 Trace ID；两个头都不存在时仍生成新的根 Trace。处于记录态的请求在响应中回写 `X-Trace-Id`，便于用同一编号检索日志与 Trace；关闭态不添加该响应头。
+HTTP 入口同时接受 W3C `traceparent`/`tracestate`。提取前对 version 为 `00` 的 `traceparent` 校验恰好 4 段、trace ID 32 位/span ID 16 位/flags 2 位小写十六进制，再将其 flags 归一化为 `flags & 0x01`（例如 `03` → `01`、`02` → `00`），以兼容 OTel Rust 0.31 对 sampled 位的限制；不满足该格式的 version `00` 头视为无效并忽略，其他 version 保持原样交由传播器规则处理。`traceparent` 能解析出有效远端上下文时，入口 Span 使用该上下文作为父节点；没有有效 `traceparent`（缺失、格式非法或超长）时，入口按 `X-Trace-Id`（其次 `X-Request-Id`）确定性地派生 32 位十六进制 Trace ID，并创建真实根 Span（不设置远端父 Span ID）；仅当 correlation 本身为完整的 32 位非零十六进制时才直接复用为 Trace ID，其余值（包括数字型、短十六进制或其他字符串）使用 SHA-256 派生，避免短 ID 补零后低位偏斜采样。两个头都不存在时仍生成新的根 Trace。入口 Span 通过 `adx.parent.source` 记录来源（`traceparent`、`missing_traceparent`、`invalid_traceparent`）：仅未提供 `traceparent` 头时记为 `missing_traceparent`，提供但为空值、非法或无法解码时记为 `invalid_traceparent`；按 correlation 回退时另记录 `adx.correlation_id`。派生根 Span 遵循服务采样配置（`ADX_TRACE_SAMPLE_RATIO < 1` 时按比例采样）。处于记录态的请求在响应中回写 `X-Trace-Id`，便于用同一编号检索日志与 Trace；关闭态不添加该响应头。
 
 Span 字符串属性超过 1024 字节时保留首尾并插入省略号；请求体、文件内容、URL 和凭据不得写入属性。失败 Span 可记录 `exception` 事件（`exception.type` / `exception.message`），并使用有界错误描述作为状态消息。
 
@@ -100,7 +102,7 @@ API 请求日志包含 Trace ID 和 Span ID；adxlet 操作完成日志包含 `t
 
 ## 验收
 
-真实 Redis 合约测试验证连续心跳和资源不足的调度轮次不导出 Span，而创建请求保留调用方 Trace ID、排队期限与超时清理；用例纳入 `control-rpc` / `api-control` 组件套件。组件测试覆盖跨任务/队列的并发隔离、调用方取消后已接受操作继续关联、采样关闭、导出端不可用时提交不阻塞、失败计数与退出时间。真实部署验收检查完整创建链路的Trace ID，以及每个 `environment.execute` 的父Span确为同Trace内的 `environment.queue`，同时核对EXECD收到远端上下文。
+真实 Redis 合约测试验证连续心跳和资源不足的调度轮次不导出 Span，而创建请求保留调用方 Trace ID、排队期限与超时清理；用例纳入 `control-rpc` / `api-control` 组件套件。组件测试覆盖跨任务/队列的并发隔离、调用方取消后已接受操作继续关联、采样关闭、导出端不可用时提交不阻塞、失败计数与退出时间；`traceparent_flags` 用例验证非标准 flags 的父链与采样位归一化。真实部署验收检查完整创建链路的Trace ID，以及每个 `environment.execute` 的父Span确为同Trace内的 `environment.queue`，同时核对EXECD收到远端上下文。
 
 本地与Rust API Server重写后的 [Buildkite #24 正式验收](2026-09-17-rust-apiserver-k8s.md) 已通过；统一实时队列满丢弃指标后置，详见 [事项清单](control-plane-remaining.json)。节点恢复后产生新的后台Trace，以Environment/代次/状态关联，不承诺跨进程重启续接已结束的Span。
 

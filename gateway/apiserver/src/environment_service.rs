@@ -2,6 +2,7 @@
 use crate::{
     clients::{authorize, Clients},
     contract,
+    errors::{DenialDetail, ErrorDetail},
     metrics::Attempt,
     operations::{Kind, Operations},
     ownership::Cache,
@@ -257,6 +258,9 @@ impl EnvironmentService {
                         policy_revision = decision.revision,
                         "host_path denied by the Coordinator policy"
                     );
+                    if let Some(denial) = decision.denial {
+                        return Err(denial_status(denial));
+                    }
                     return Err(Status::permission_denied(
                         "host_path is denied by denied_host_paths",
                     ));
@@ -307,7 +311,7 @@ impl EnvironmentService {
     }
 
     /// Create admission with the Workspace owner as a soft node preference.
-    /// A missing Workspace mount leaves the request unchanged.
+    /// When no public path matches, try one best-effort batch of Local sources.
     pub async fn prepare_create_with_workspace_affinity(
         &self,
         input: Value,
@@ -325,13 +329,49 @@ impl EnvironmentService {
             .unwrap_or_default();
         let owner = match workspace_affinity::derive_owner(resolver.root(), mounts) {
             Ok(Some(owner)) => owner,
-            Ok(None) => return Ok(spec),
+            Ok(None) => {
+                let paths: Vec<_> = workspace_affinity::local_paths(mounts).collect();
+                if !paths.is_empty() {
+                    use workspace_affinity::ResolutionFailure;
+                    // A path outside the public root could be any ordinary bind mount.
+                    // This branch must never turn a previously valid create into a rejection.
+                    let result =
+                        resolver
+                            .resolve_paths(&paths, request_id)
+                            .await
+                            .and_then(|node| {
+                                workspace_affinity::prefer_node(
+                                    spec.scheduling.get_or_insert_with(Default::default),
+                                    &node,
+                                )
+                                .map_err(|_| ResolutionFailure::Conflict)
+                            });
+                    let outcome = match result {
+                        Ok(()) => "hit",
+                        Err(error) => {
+                            if !matches!(
+                                error,
+                                ResolutionFailure::Miss | ResolutionFailure::Unsupported
+                            ) {
+                                adx_observability::warn!(
+                                    request_id = request_id,
+                                    reason = error.label(),
+                                    "Workspace path resolution skipped"
+                                );
+                            }
+                            error.label()
+                        }
+                    };
+                    self.creation_metrics.workspace_resolution(outcome);
+                }
+                return Ok(spec);
+            }
             Err(error) => return self.fall_back_without_affinity(spec, resolver, None, error),
         };
         let node_id = match resolver.node_id(&owner).await {
             Ok(node_id) => node_id,
             Err(error) => {
-                return self.fall_back_without_affinity(spec, resolver, Some(&owner), error)
+                return self.fall_back_without_affinity(spec, resolver, Some(&owner), error);
             }
         };
         match workspace_affinity::prefer_node(
@@ -375,6 +415,18 @@ impl EnvironmentService {
         request_id: &str,
         caller: &pb::CallerContext,
     ) -> Result<Value, Status> {
+        self.create_with_deadline(spec, input, request_id, caller, None)
+            .await
+    }
+
+    pub(crate) async fn create_with_deadline(
+        &self,
+        spec: pb::EnvironmentSpec,
+        input: Value,
+        request_id: &str,
+        caller: &pb::CallerContext,
+        deadline: Option<Deadline>,
+    ) -> Result<Value, Status> {
         self.validate_host_mounts(&spec)
             .inspect_err(|error| self.creation_metrics.rejection(error))?;
         let trace = adx_observability::trace::Trace::child("environment.create");
@@ -386,6 +438,7 @@ impl EnvironmentService {
         let mut outcome_guard = trace.attribute_guard("environment.create.outcome", "cancelled");
         let tenant_id = caller.tenant_id.clone();
         let environment_id = spec.id.clone();
+        trace.attribute("adx.environment_id", environment_id.clone());
         let mut attempt = self.creation_metrics.attempt();
         let result = trace
             .scope_result(Box::pin(self.create_inner(
@@ -393,6 +446,7 @@ impl EnvironmentService {
                 input,
                 request_id,
                 caller,
+                deadline,
                 &mut attempt,
             )))
             .await;
@@ -402,6 +456,7 @@ impl EnvironmentService {
         match &result {
             Ok(value) => {
                 trace.attribute("result", "success".into());
+                trace.boolean_attribute("adx.rootfs.missing", false);
                 if let Some(id) = value.get("environmentId").and_then(Value::as_str) {
                     trace.attribute("instance_id", id.to_owned());
                 }
@@ -410,9 +465,28 @@ impl EnvironmentService {
                 }
             }
             Err(error) => {
+                let detail =
+                    ErrorDetail::from_status(error, request_id, None, Some(&environment_id), true);
                 trace.attribute("result", "fail".into());
                 trace.attribute("error.code", i32::from(error.code()).to_string());
                 trace.attribute("error.message", error.message().to_owned());
+                trace.attribute(
+                    "adx.create.stage",
+                    detail
+                        .stage
+                        .map_or("unknown", adx_core::observation::CreateStage::as_str)
+                        .to_owned(),
+                );
+                trace.attribute("adx.error.code", detail.code.as_str().to_owned());
+                trace.attribute(
+                    "adx.error.retry",
+                    retry_directive_label(detail.retry).to_owned(),
+                );
+                trace.attribute(
+                    "adx.error.outcome",
+                    operation_outcome_label(detail.outcome).to_owned(),
+                );
+                trace.boolean_attribute("adx.rootfs.missing", rootfs_missing(error));
                 // Sets Error status and records the bounded `exception` event;
                 // the terminal attributes above stay unchanged.
                 trace.record_error("create", error.message().to_owned());
@@ -450,6 +524,7 @@ impl EnvironmentService {
         input: Value,
         request_id: &str,
         caller: &pb::CallerContext,
+        deadline: Option<Deadline>,
         attempt: &mut Attempt<'_>,
     ) -> Result<Value, Status> {
         if request_id.is_empty() || request_id.len() > 256 {
@@ -469,9 +544,12 @@ impl EnvironmentService {
                     spec,
                     result: None,
                     created_at: Instant::now(),
-                    deadline: Deadline::after(Duration::from_secs(contract::create_timeout(
-                        &input,
-                    )?))?,
+                    deadline: match deadline {
+                        Some(deadline) => deadline,
+                        None => {
+                            Deadline::after(Duration::from_secs(contract::create_timeout(&input)?))?
+                        }
+                    },
                     unknown_since: None,
                     assignment: None,
                 }));
@@ -881,6 +959,39 @@ fn write_retry_result_attributes(result: &pb::EnvironmentResult) {
     }
 }
 
+fn retry_directive_label(value: adx_error::RetryDirective) -> &'static str {
+    match value {
+        adx_error::RetryDirective::Never => "never",
+        adx_error::RetryDirective::SameOperation => "same_operation",
+        adx_error::RetryDirective::AfterBackoff => "after_backoff",
+    }
+}
+
+fn operation_outcome_label(value: adx_error::OperationOutcome) -> &'static str {
+    match value {
+        adx_error::OperationOutcome::NotStarted => "not_started",
+        adx_error::OperationOutcome::Unknown => "unknown",
+        adx_error::OperationOutcome::Committed => "committed",
+        adx_error::OperationOutcome::Terminal => "terminal",
+    }
+}
+
+fn rootfs_missing(status: &Status) -> bool {
+    let metadata = |key: &str| {
+        status
+            .metadata()
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+    };
+    if metadata("adx-create-cacheable") == Some("rootfs_missing")
+        || metadata("adx-create-reason") == Some("rootfs_missing")
+        || metadata("adx-create-rootfs-missing") == Some("true")
+    {
+        return true;
+    }
+    adx_error::local_rootfs_missing(status.message())
+}
+
 fn write_retry_status_attributes(status: &Status) {
     let value = |key: &str| {
         status
@@ -927,6 +1038,14 @@ pub(super) fn owner_covers_create(
             && cached.revision >= created.revision
             && cached.state == pb::EnvironmentState::Running as i32,
     )
+}
+
+pub(crate) fn denial_status(denial: DenialDetail) -> Status {
+    let message = denial.message.clone();
+    match serde_json::to_vec(&serde_json::json!({ "denial": denial })) {
+        Ok(details) => Status::with_details(Code::PermissionDenied, message, details.into()),
+        Err(_) => Status::internal("denial detail encoding failed"),
+    }
 }
 
 fn map_create_owner_error(error: Status) -> Status {
@@ -1339,6 +1458,24 @@ mod tests {
             &record
         )
         .unwrap());
+    }
+
+    #[test]
+    fn rootfs_missing_span_marker_distinguishes_local_rootfs_failures() {
+        let missing = Status::failed_precondition(
+            "sandboxd: failed to stat local rootfs path /x.img: no such file or directory",
+        );
+        assert!(rootfs_missing(&missing));
+        let helper_missing =
+            Status::failed_precondition("sandboxd: rootfs preparation: helper socket not found");
+        assert!(!rootfs_missing(&helper_missing));
+        let image = Status::invalid_argument("image is not bound on this Jiuwenbox node");
+        assert!(!rootfs_missing(&image));
+        let mut marked = Status::failed_precondition("injected");
+        marked
+            .metadata_mut()
+            .insert("adx-create-cacheable", "rootfs_missing".parse().unwrap());
+        assert!(rootfs_missing(&marked));
     }
 
     #[test]

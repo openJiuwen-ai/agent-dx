@@ -154,7 +154,6 @@ class FullSDK(Acceptance):
                 "runtime_control": {
                     "listen": "0.0.0.0:27003",
                     "advertised_address": f"http://{control_host}:27003",
-                    "key_file": str(self.run / "runtime-control-key"),
                 },
                 "execd_health_failure_threshold": 3,
                 "execd_env": {},

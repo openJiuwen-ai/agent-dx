@@ -500,21 +500,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .runtime_control
         .as_ref()
         .map(|config| -> adx_core::Result<_> {
-            let secret = config.load_key()?;
+            config.validate()?;
             env.insert(
                 "ADX_RUNTIME_CONTROL_ADDRESS".into(),
                 config.advertised_address.clone(),
             );
-            // Host-only input to the Start adapter; removed before runtime injection.
-            env.insert(
-                "ADX_RUNTIME_CONTROL_SECRET".into(),
-                String::from_utf8(secret.clone()).map_err(|_| {
-                    adx_core::Error::Invalid("runtime control key must be UTF-8".into())
-                })?,
-            );
             Ok((
                 config.listen,
-                adxlet::control_stream::RuntimeControlHub::new(secret, timeout)?,
+                adxlet::control_stream::RuntimeControlHub::new(timeout)?,
             ))
         })
         .transpose()?;
@@ -910,7 +903,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let (reporting, reporting_task) = adxlet::node_reconciliation::NodeReporting::new(
+    let (mut reporting, reporting_task) = adxlet::node_reconciliation::NodeReporting::new(
         (*manager).clone(),
         coordinator.clone(),
         registration.clone(),
@@ -943,21 +936,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // Every poll receives complete authority. Unchanged versions reuse
             // converted records; local events and budgeted audits select work.
-            match adxlet::node_reconciliation::reconcile_node(
+            // The cycle logs its typed result before returning the RPC status.
+            let _ = adxlet::node_reconciliation::reconcile_node(
                 &mut coordinator,
-                &reporting,
+                &mut reporting,
                 &manager,
                 journal.as_deref(),
                 report_timeout,
                 period,
             )
-            .await
-            {
-                Ok(()) => (),
-                Err(error) => {
-                    adx_observability::warn!(accepting_allocations=manager.accepting_allocations(), %error, "authoritative node reconciliation incomplete")
-                }
-            }
+            .await;
         }
         #[allow(unreachable_code)]
         Ok::<(), Box<dyn std::error::Error>>(())

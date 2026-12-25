@@ -1773,6 +1773,7 @@ mod tests {
         let mut running = paused.clone();
         running.revision += 1;
         running.state = EnvironmentState::Running;
+        running.runtime.control_token_hash = Some([1; 32]);
         running.resources_held = true;
         running.runtime.ip = Some("10.0.0.2".parse().unwrap());
         running.runtime.id = "resume-1-r2".into();
@@ -1801,6 +1802,7 @@ mod tests {
         let mut running = new.result.clone().unwrap();
         running.revision += 1;
         running.state = EnvironmentState::Running;
+        running.runtime.control_token_hash = Some([1; 32]);
         running.resources_held = true;
         running.runtime.ip = Some("10.0.0.2".parse().unwrap());
         running.runtime.id = "resume-1-r4".into();

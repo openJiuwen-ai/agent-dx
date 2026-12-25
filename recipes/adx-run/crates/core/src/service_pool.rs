@@ -3,12 +3,22 @@ use crate::{alias::VersionWeight, ValidationResult};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
+fn default_scale_in_window_seconds() -> u32 {
+    60
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServicePoolPolicy {
     pub reserved_replicas: u32,
     pub max_replicas: u32,
     pub target_concurrency: u32,
+    #[serde(default = "default_scale_in_window_seconds")]
+    pub scale_in_window_seconds: u32,
+    #[serde(default)]
+    pub scale_out_cooldown_seconds: u32,
+    #[serde(default)]
+    pub scale_in_cooldown_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_timeout_ms: Option<NonZeroU32>,
 }
@@ -31,6 +41,9 @@ impl ServicePoolPolicy {
         }
         if self.target_concurrency == 0 {
             return Err("service_pool.target_concurrency must be positive".into());
+        }
+        if self.scale_in_window_seconds == 0 {
+            return Err("service_pool.scale_in_window_seconds must be positive".into());
         }
         Ok(())
     }
@@ -68,6 +81,10 @@ pub struct ScaleControl {
     /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
     pub pending_creates: Vec<String>,
     pub demand_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scale_out_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scale_in_ms: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

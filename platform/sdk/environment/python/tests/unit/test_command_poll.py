@@ -103,6 +103,10 @@ def test_long_command_client_closed_exits_without_retry_or_kill(clock, running, 
         httpx.ReadTimeout("timeout"),
         httpx.ConnectError("reset"),
         EnvironmentError("gateway unavailable", retry="after_backoff"),
+        EnvironmentHTTPError(
+            504, {"error": {"outcome": "unknown"}}, "processing deadline", code="PROCESSING_DEADLINE_EXCEEDED",
+            retry="never", outcome="unknown", request_forwarded=True,
+        ),
     ],
 )
 def test_wait_error_retries_then_returns_result(clock, running, error):
@@ -122,6 +126,12 @@ def test_wait_error_retries_then_returns_result(clock, running, error):
         EnvironmentError("environment exited", code="ENVIRONMENT_EXITED", retry="after_backoff", request_id="req-3"),
         EnvironmentHTTPError(409, {}, "scheduling failed", code="SCHEDULE_FAILED", retry="never"),
         EnvironmentHTTPError(403, {}, "forbidden", request_id="req-2"),
+        EnvironmentHTTPError(504, {}, "gateway timeout", retry="never", outcome="unknown"),
+        EnvironmentHTTPError(
+            504, {"error": {"outcome": "terminal"}}, "terminal", code="PROCESSING_DEADLINE_EXCEEDED",
+            retry="never", outcome="terminal", request_forwarded=True,
+        ),
+        EnvironmentHTTPError(500, {}, "server error", code="PROCESSING_DEADLINE_EXCEEDED", retry="never"),
         RuntimeError("unexpected response"),
         ValueError("bad data"),
     ],
@@ -323,6 +333,30 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
     handle.kill.assert_called_once_with()
     assert waits == [3, 10]
+
+
+@pytest.mark.parametrize(("error", "elapsed"), [
+    (EnvironmentHTTPError(403, {}, "forbidden", retry="never", request_id="denied"), 10),
+    (EnvironmentError("exited", code="ENVIRONMENT_EXITED", outcome="terminal", retry="same_operation"), 10),
+    (EnvironmentError("attempts exhausted", retry="same_operation", outcome="unknown", request_id="early"), 2),
+])
+def test_final_wait_preserves_nonretryable_and_early_failures(clock, running, error, elapsed):
+    collection, handle = running
+
+    def wait(timeout):
+        if clock.now == 0:
+            clock.now += timeout
+            raise CommandWaitTimeout("environment", handle.id, timeout)
+        clock.now += elapsed
+        raise error
+
+    handle.wait.side_effect = wait
+    handle.kill.return_value = False
+    with pytest.raises(EnvironmentError) as raised:
+        collection._run_with_poll("sleep 3", None, None, 3)
+    assert raised.value is error
+    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
+    handle.kill.assert_called_once_with()
 
 
 @pytest.mark.parametrize("code,payload", [(401, {}), (400, {"error_code": "INVALID_COMMAND_ID"})])

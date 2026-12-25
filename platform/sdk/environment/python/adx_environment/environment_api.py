@@ -5,6 +5,7 @@ plane. Commands, filesystem operations, shell sessions, direct file transfer,
 and reverse tunnel helpers are exposed as Python objects on ``Environment``.
 """
 
+import contextlib
 import logging
 import os
 import random
@@ -1280,12 +1281,13 @@ class Environment:
         if self._closed:
             raise RuntimeError("environment is closed")
         body = {} if policy is None or policy.is_empty else policy.to_dict()
-        result = self._client.update_network_policy(self._sid, body)
-        if not bool(result.get("success", False)):
-            raise EnvironmentError("network policy update was not acknowledged")
         tunnel = getattr(self, "_tunnel_client", None)
-        if tunnel is not None:
-            tunnel.reconnect()
+        with tunnel.policy_update() if tunnel is not None else contextlib.nullcontext():
+            result = self._client.update_network_policy(self._sid, body)
+            if not bool(result.get("success", False)):
+                raise EnvironmentError("network policy update was not acknowledged")
+            if tunnel is not None:
+                tunnel.reconnect()
 
     def _close(self, *, delete_remote: bool) -> None:
         if self._closed:

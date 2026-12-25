@@ -212,7 +212,10 @@ impl RuntimeControlClient {
     }
     pub fn expect_runtime(&self, record: &EnvironmentRecord) -> Result<()> {
         if let Some(stream) = &self.stream {
-            stream.expect(&Self::identity(record))?;
+            let hash = record.runtime.control_token_hash.ok_or_else(|| {
+                Error::Invalid("execution is missing its runtime control token hash".into())
+            })?;
+            stream.expect(&Self::identity(record), hash)?;
         }
         Ok(())
     }
@@ -276,6 +279,16 @@ impl RuntimeControlClient {
             .map(|s| s.observed(&Self::identity(record)))
             .transpose()
             .map(Option::flatten)
+    }
+    pub(crate) fn disconnected_session(&self, record: &EnvironmentRecord) -> Option<u64> {
+        self.stream
+            .as_ref()
+            .and_then(|hub| hub.disconnected_session(&Self::identity(record)))
+    }
+    pub(crate) fn connected_session(&self, record: &EnvironmentRecord) -> Option<u64> {
+        self.stream
+            .as_ref()
+            .and_then(|hub| hub.connected_session(&Self::identity(record)))
     }
     pub async fn wait_resume_notification(
         &self,
@@ -394,17 +407,22 @@ impl RuntimeControlClient {
             }
             return Err(unavailable("runtime control unavailable"));
         }
-        self.http_request(record, path, body).await
+        self.http_request(record, path, body, false).await
     }
     async fn http_request(
         &self,
         record: &EnvironmentRecord,
         path: &str,
         body: Option<Vec<u8>>,
+        fresh_connection: bool,
     ) -> Result<RuntimeStatus> {
         let expected = Self::identity(record);
         let key = self.key(record)?;
-        let connection = self.connection(&key);
+        let connection = if fresh_connection {
+            Arc::new(RuntimeConnection::new(key.address, self.timeout))
+        } else {
+            self.connection(&key)
+        };
         let method = if body.is_some() {
             Method::POST
         } else {
@@ -472,6 +490,14 @@ impl RuntimeControlClient {
         connection.set_idle(true);
         result
     }
+    /// Verify a new guest TCP connection with a fresh, identity-checked status request.
+    pub(crate) async fn fresh_http_status(
+        &self,
+        record: &EnvironmentRecord,
+    ) -> Result<RuntimeStatus> {
+        self.http_request(record, "status", None, true).await
+    }
+
     /// Probe observations use the last full stream snapshot, with authenticated
     /// HTTP status polling while that stream has no observation. Mutations remain
     /// on their configured transport and retain their existing fencing.
@@ -481,7 +507,7 @@ impl RuntimeControlClient {
                 return Ok(status);
             }
         }
-        self.http_request(record, "status", None).await
+        self.http_request(record, "status", None, false).await
     }
     /// Identity-fenced guest shim-wake over authenticated `execd` `/control/v1/shim/wake`
     /// (Astra Gate 2 P0-4). Rejects mismatched identity, lineage_id, target_node_id, or
@@ -702,6 +728,7 @@ mod tests {
             state: EnvironmentState::Running,
             revision: 2,
             runtime: adx_core::Runtime {
+                control_token_hash: Some([1; 32]),
                 id: "runtime-a".into(),
                 ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             },

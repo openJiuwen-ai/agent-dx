@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -58,14 +60,15 @@ class TraceCollectionTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             telemetry.check_trace_links(rows)
 
-    def test_recovery_execution_can_follow_its_authority_reconcile_span(self):
+    def test_authority_reconcile_execution_parent_is_rejected(self):
         rows = [
             {'traceId': 'create', 'spanId': 'q', 'name': 'environment.queue'},
             {'traceId': 'create', 'spanId': 'e', 'parentSpanId': 'q', 'name': 'environment.execute'},
             {'traceId': 'recovery', 'spanId': 'r', 'name': 'environment.authority_reconcile'},
             {'traceId': 'recovery', 'spanId': 'e', 'parentSpanId': 'r', 'name': 'environment.execute'},
         ]
-        self.assertEqual(telemetry.check_trace_links(rows), 2)
+        with self.assertRaises(AssertionError):
+            telemetry.check_trace_links(rows)
 
     def test_recovery_trace_cannot_substitute_for_a_queue_execution(self):
         rows = [
@@ -84,6 +87,93 @@ class TraceCollectionTests(unittest.TestCase):
         ]
         with self.assertRaises(AssertionError):
             telemetry.check_trace_links(rows)
+
+
+class MultiNodeTraceValidationTests(unittest.TestCase):
+    @staticmethod
+    def otlp_batch(rows):
+        by_service = {}
+        for row in rows:
+            row = dict(row)
+            service = row.pop('service', 'adxlet')
+            by_service.setdefault(service, []).append(row)
+        return {
+            'resourceSpans': [
+                {
+                    'resource': {
+                        'attributes': [
+                            {'key': 'service.name', 'value': {'stringValue': service}}
+                        ]
+                    },
+                    'scopeSpans': [{'spans': spans}],
+                }
+                for service, spans in by_service.items()
+            ]
+        }
+
+    def validate_rows(self, node, rows):
+        with tempfile.TemporaryDirectory() as directory:
+            old_d, old_e = telemetry.D, telemetry.E
+            telemetry.D = telemetry.E = Path(directory)
+            try:
+                (telemetry.D / 'collected-traces.jsonl').write_text(
+                    json.dumps(self.otlp_batch(rows)) + '\n'
+                )
+                telemetry.validate_traces(node)
+            finally:
+                telemetry.D, telemetry.E = old_d, old_e
+
+    @staticmethod
+    def valid_rows():
+        return [
+            {'traceId': 'user', 'spanId': 'q', 'parentSpanId': '0', 'name': 'environment.queue'},
+            {
+                'traceId': 'user',
+                'spanId': 'e',
+                'parentSpanId': 'q',
+                'name': 'environment.execute',
+            },
+            {
+                'traceId': 'user',
+                'spanId': 'x',
+                'parentSpanId': '1',
+                'name': 'POST /invoke',
+                'service': 'adx-execd',
+                'attributes': [{'key': 'http.route', 'value': {'stringValue': '/invoke'}}],
+            },
+        ]
+
+    def test_validate_traces_rejects_leaked_authority_root_on_any_node(self):
+        rows = self.valid_rows() + [
+            {
+                'traceId': 'leak',
+                'spanId': 'r',
+                'parentSpanId': '0',
+                'name': 'environment.authority_reconcile',
+            }
+        ]
+        with self.assertRaisesRegex(
+            AssertionError, 'authority reconciliation spans must not be exported'
+        ):
+            self.validate_rows('node2', rows)
+
+    def test_validate_traces_rejects_authority_execution_child_on_any_node(self):
+        rows = self.valid_rows() + [
+            {
+                'traceId': 'leak',
+                'spanId': 'r',
+                'parentSpanId': '0',
+                'name': 'environment.authority_reconcile',
+            },
+            {
+                'traceId': 'leak',
+                'spanId': 'e',
+                'parentSpanId': 'r',
+                'name': 'environment.execute',
+            },
+        ]
+        with self.assertRaises(AssertionError):
+            self.validate_rows('node2', rows)
 
 
 class HttpTraceContractTests(unittest.TestCase):

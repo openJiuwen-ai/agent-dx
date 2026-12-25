@@ -42,6 +42,8 @@ fn other_control_environment_keys_remain_reserved() {
         "ADX_TOKEN_EXTRA",
         "EXECD_HTTP_TOKEN",
         "EXECD_TUNNEL_TOKEN",
+        "EXECD_SAMPLE",
+        "RRT_SAMPLE",
     ] {
         let error = create_spec(
             json!({"image":"app:v1", "env":{

@@ -147,6 +147,15 @@ API Server 的已完成创建响应使用 600 秒 TTL 与 `cache_entries` 容量
 sandboxd 应用明确返回的 Start 超时使用 gRPC `DeadlineExceeded`，并携带内部 trailer
 `sandboxd-start-failure: true`。adxlet 保留其阶段和原因，将节点失败结果按既有机制发布；
 发布确认后 HTTP/JSON 与 SSE final 均为 `DEADLINE_EXCEEDED / never / terminal`。
+本地 rootfs 缺失（sandboxd 明确报告 rootfs preparation 失败且本地 rootfs path 不存在，
+非 `Unavailable`/`DeadlineExceeded`/`ResourceExhausted` 等瞬时分类）由 adxlet 识别，但仅在
+记录已发布 `Failed` 且无 `restart_pending` 时按平台确认终态处理：以 `FailedPrecondition` 返回并携带
+`adx-backend-failure: true` 与 `adx-create-terminal: true`，API 返回 HTTP 409 及
+`UNAVAILABLE / never / terminal`。未发布、仅 `Journaled` 或 `restart_pending` 时保留原始后端错误分类
+（例如 `BackendFailure(Unknown)` 保持 `Unknown`），不附加终态标记，继续按
+`OUTCOME_UNKNOWN / same_operation / unknown` 语义允许原身份恢复。API Server 不跨 Request ID 缓存
+rootfs 失败；重复 Create 保持 Coordinator 成功回执优先、未知结果按原身份刷新权威归属，以及同名重建后重放
+重新读取当前环境并返回新环境的既有语义。
 非超时 Start 失败保留后端 gRPC 分类和原始 message，不统一转换成 `Unavailable`。
 镜像无效请求、认证失败、权限拒绝、不存在和限流分别映射为 `InvalidArgument`、
 `Unauthenticated`、`PermissionDenied`、`NotFound` 和 `ResourceExhausted`，公开错误
@@ -178,11 +187,28 @@ Healthcheck 达到连续失败阈值后，由 adxlet 清理并按既有策略处
 
 Python SDK 对结构化错误抛出 `EnvironmentHTTPError`，并公开 `status_code`、`code`、`retry`、`outcome`、`request_id`、`operation_id`、`environment_id` 和可选的 `probe_failure`、`scheduling_failure`。自动重试只能发生在 `same_operation` 或 `after_backoff`，且复用原身份；`never` 立即返回调用方。创建重试耗尽若最后收到完整服务失败，仍抛出 `EnvironmentHTTPError` 并保留状态码、载荷与诊断；连接/流中断才使用传输失败文案。旧服务没有 `error` 对象时，SDK 保留原有 HTTP 状态兼容路径，但无法给出稳定码。
 
-命令的 watch-backed `wait()` / `wait_async()` 已读到非终态快照后，若后续可重试状态读取耗尽调用方等待期限，返回
-`CommandResult(status=RUNNING, error_code="WAIT_TIMEOUT", exit_code=None)`，保留最后一次观测到的输出。
-这表示本地等待结束；调用方可用同一 `command_id` 继续等待最终结果，SDK 不重放命令或发送 kill。
-首次状态读取失败仍抛出原异常；首次异步读取的本地计时器到期仍报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。
-明确终态、不可重试错误，以及在调用方等待期限之前耗尽 30 秒读取重试预算的错误保留原有异常与诊断。
+命令的 `wait()` 和 `wait_async()` 在读取原命令的 `process.get` 收到 HTTP 504，且原始响应的 `error` 对象明确包含
+`code=PROCESSING_DEADLINE_EXCEEDED`、`requestForwarded=true`、`outcome=unknown` 时，
+可在剩余预算内使用新请求 ID 查询同一命令。原 `retry=never` 的请求不重放。命令提交和通用 `invoke` 的规则保持不变。
+仅由传输层归一化得到的 `unknown` 不满足上述条件。
+
+若首次读取遇到上述 504 且本轮正数等待时限已到，SDK 返回
+`CommandResult(status=RUNNING, error_code="WAIT_TIMEOUT", exit_code=None)`，标准输出和错误输出均为空。
+这里的 `RUNNING` 只表示本轮等待未取得终态。SDK 记录命令 ID、请求 ID 和错误码，递增
+`command_wait_initial_504_total`，不沿用上轮快照。若本轮已取得非终态快照，后续可重试的状态读取
+耗尽等待期限时仍返回 `WAIT_TIMEOUT`，并保留本轮最后一次观测到的输出。
+调用方可在任务总时限内使用原 `command_id` 继续等待，SDK 不重新提交命令或发送 kill。
+
+`wait(0)` 和 `wait_async(0)` 仍只查询一次。其他首次读取失败、明确终态错误以及在调用方等待期限前
+耗尽读取重试次数或 30 秒重试预算的错误保留原异常。首次异步读取在收到 HTTP 响应前由本地计时器
+触发超时，仍报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。
+
+前台长命令执行期限到达且 `kill()` 返回 `False` 时，SDK 再等待最多 10 秒获取终态。
+若这次等待超时，`run()` 抛出 `EnvironmentError`，保留 `environment_id`，以 `operation_id` 携带原命令 ID，
+并报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。若最终等待因可重试的状态查询异常耗尽时限，
+SDK 同时保留该异常的 `request_id` 和异常链。不可重试的错误以及时限到达前耗尽重试次数的错误仍原样抛出。
+调用方可在相同环境中用
+`commands.get(error.operation_id)` 继续查询，不能据此重新提交命令。
 
 watch 传输连续不可用达到 30 秒时，SDK 唤醒该连接上的等待者，继续通过 HTTP 查询原 `command_id`，不将通知通道故障报告为命令失败。后续等待仍按最多 10 秒的间隔读取状态，并沿用调用方的等待期限；watch 可在后续等待区间重新连接。服务端明确拒绝订阅仍抛出 `CommandUnavailable`，HTTP 查询的鉴权、终态和不可重试错误保留原语义。
 
@@ -293,7 +319,7 @@ Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点�
 创建请求的 Local 挂载源（包括 `create_if_missing` 触发的目录创建）在进入调度前按固定顺序判定：
 
 1. canonical 校验失败返回 `INVALID_ARGUMENT`；
-2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`，message 为 `host_path is denied by denied_host_paths`；
+2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`。普通条目 message 为 `host_path is denied by denied_host_paths`，不带 `error.denial`。条目带有调用方写入的 `denial: {code, message}` 时，ADX 原样保存并下发，创建拒绝的顶层 `message` 复制 `denial.message`，`error.denial` 返回同一对 `code` 和 `message`。ADX 不解析 `reason` 或 `denial.message`；两者只做通用非空、长度上限（`code` 256 个 UTF-8 字节、`message` 1024 个 UTF-8 字节）和控制字符校验。管理员通过管理接口写入非法 `denial` 时返回 400 `INVALID_ARGUMENT`；API Server 从策略帧读取显式 `denial` 时，如果该详情不合法，只忽略该详情，路径仍按黑名单拒绝并返回通用 `host_path is denied by denied_host_paths` 文案，不回退到旧配额提示。多个条目覆盖同一路径时使用最长路径前缀对应的 `denial`。为兼容旧 watchdog，精确等于 `workspace quota exceeded` 且没有显式 `denial` 的条目继续返回固定配额提示和 `error.denial.code=WorkspaceQuotaExceeded`，不解析括号或数字；
 3. 不匹配 `allowed_host_paths` 返回 403 `PERMISSION_DENIED / never / not_started`。
 
 黑名单优先于白名单，包括 `allowed_host_paths: ["*"]`；administrator 身份不豁免。判定作用于构建后的 `spec.execution.mounts`，因此覆盖 HTTP 原生创建、E2B `/v2/sandboxes`、Agent Activator 的共同创建路径，以及快照恢复继承和模板渲染产生的挂载。它只作用于创建准入：已运行沙箱不受影响，由运行中盘点与带原因终止处理。
@@ -305,6 +331,7 @@ Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点�
 - 首帧未到（Coordinator 刚启动或 watch 不可达）时 **fail-open**：视为空集合放行，`adx_apiserver_host_path_policy_revision` 为 0，创建拒绝日志携带判定所用帧 revision，运维据此识别该窗口。窗口内新增条目不生效，由监控服务的"盘点 + 带原因终止"兜底。
 - 首帧到达后断流沿用最后已知帧；帧损坏或同 epoch 的 revision 回退时丢弃缓存，等待重连重发全量。
 - 每次变更写入审计日志（动作、path、reason、操作者租户、revision），不含凭据。
+- `denial` 是可选调用方文本，管理员 `comment` 仍只作为内部备注保存和列出，不出现在创建拒绝响应中。写入时如果 Coordinator 不识别该字段并丢弃它，API Server 返回确定性的 400 `INVALID_ARGUMENT`，调用方可回退到不带 `denial` 的最小请求。`DenialDetail` 的 `code` 和 `message` 分别按 256 和 1024 个 UTF-8 字节校验；OpenAPI 的 `maxLength` 按 Unicode 码点计数，仅能作为字符数近似约束，不能代替字节校验。`path`、`reason` 和 `comment` 继续保留历史字节语义：`path` 最多 4096 个 UTF-8 字节，`reason` 和 `comment` 各最多 256 个 UTF-8 字节；它们的 `maxLength` 同样不表达 UTF-8 字节上限。
 
 ### 配额终止与自动恢复
 

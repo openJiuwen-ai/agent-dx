@@ -1,5 +1,6 @@
+use adx_core::execution::is_reserved_env_key;
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::process::Command;
 use std::sync::{OnceLock, RwLock};
 
@@ -14,7 +15,7 @@ where
 {
     environment
         .into_iter()
-        .filter(|(key, _)| !is_reserved(key))
+        .filter(|(key, _)| !is_reserved_env_key(&key.to_string_lossy()))
         .collect()
 }
 
@@ -61,15 +62,9 @@ pub(crate) fn apply_pty(command: &mut portable_pty::CommandBuilder) {
     }
 }
 
-pub(crate) fn is_reserved(key: &OsStr) -> bool {
-    key != "ADX_TOKEN" && key.to_string_lossy().starts_with("ADX_")
-}
-
 pub(crate) fn validate_override(key: &str) -> Result<(), String> {
-    if is_reserved(OsStr::new(key)) {
-        return Err(format!(
-            "environment variable {key} uses the reserved ADX_ prefix"
-        ));
+    if is_reserved_env_key(key) {
+        return Err(format!("environment variable {key} is reserved"));
     }
     Ok(())
 }
@@ -95,19 +90,35 @@ mod tests {
                 OsString::from("ADX_TOKEN_EXTRA"),
                 OsString::from("reserved"),
             ),
+            (
+                OsString::from("EXECD_HTTP_TOKEN"),
+                OsString::from("secret-execd-token"),
+            ),
+            (OsString::from("RRT_HTTP_PORT"), OsString::from("50090")),
         ]);
         assert_eq!(values.len(), 3);
         assert!(values.contains(&(
             OsString::from("ADX_TOKEN"),
             OsString::from("application-token")
         )));
-        assert!(values.iter().all(|(key, _)| !is_reserved(key)));
+        assert!(values
+            .iter()
+            .all(|(key, _)| !is_reserved_env_key(&key.to_string_lossy())));
     }
 
     #[test]
     fn rejects_reserved_user_override() {
-        assert!(validate_override("ADX_INTERNAL").is_err());
-        assert!(validate_override("ADX_TOKEN_EXTRA").is_err());
+        for key in [
+            "ADX_INTERNAL",
+            "ADX_TOKEN_EXTRA",
+            "EXECD_HTTP_TOKEN",
+            "RRT_HTTP_PORT",
+        ] {
+            assert_eq!(
+                validate_override(key).unwrap_err(),
+                format!("environment variable {key} is reserved")
+            );
+        }
         assert!(validate_override("ADX_TOKEN").is_ok());
         assert!(validate_override("USER_VALUE").is_ok());
     }

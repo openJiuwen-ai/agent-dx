@@ -2244,6 +2244,7 @@ pub struct MigrationExecutionRecord {
     pub target_node_id: Option<String>,
     pub target_node_session: Option<String>,
     pub target_runtime_id: Option<String>,
+    pub(crate) target_control_hash: Option<[u8; 32]>,
     pub target_ip: Option<String>,
     pub target_generation: Option<u64>,
     pub lease_generation: Option<u64>,
@@ -2283,6 +2284,7 @@ impl<'de> Deserialize<'de> for MigrationExecutionRecord {
             target_node_session: Option<String>,
             #[serde(default)]
             target_runtime_id: Option<String>,
+            target_control_hash: Option<[u8; 32]>,
             #[serde(default)]
             target_ip: Option<String>,
             #[serde(default)]
@@ -2332,6 +2334,7 @@ impl<'de> Deserialize<'de> for MigrationExecutionRecord {
             target_node_id: wire.target_node_id,
             target_node_session: wire.target_node_session,
             target_runtime_id: wire.target_runtime_id,
+            target_control_hash: wire.target_control_hash,
             target_ip: wire.target_ip,
             target_generation: wire.target_generation,
             lease_generation: wire.lease_generation,
@@ -2370,6 +2373,8 @@ impl Serialize for MigrationExecutionRecord {
             target_node_session: &'a Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             target_runtime_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            target_control_hash: &'a Option<[u8; 32]>,
             #[serde(skip_serializing_if = "Option::is_none")]
             target_ip: &'a Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -2410,6 +2415,7 @@ impl Serialize for MigrationExecutionRecord {
             target_node_id: &self.target_node_id,
             target_node_session: &self.target_node_session,
             target_runtime_id: &self.target_runtime_id,
+            target_control_hash: &self.target_control_hash,
             target_ip: &self.target_ip,
             target_generation: &self.target_generation,
             cgroup_lease_generation: &self.lease_generation,

@@ -185,6 +185,8 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let api = Arc::new(AgentApi {
                 managed: Arc::new(ManagedService::new(control).with_sessions(state.clone())),
                 request_timeout: timeout,
+                execd_http_port: adx_agent_gateway::agent_api::DEFAULT_EXECD_HTTP_PORT,
+                execd_access: false,
             });
             adx_transport::install_crypto_provider();
             let certificate =
@@ -296,13 +298,14 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 creation_generation: None,
                 runtime_id: Some("runtime".into()),
                 message: None,
+                failure: None,
             });
             let mut occupied = Vec::new();
             for index in 0..8 {
                 let input = AdmissionRequest {
                     scope: SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S1".into() },
                     request_id: format!("existing-{index}"), owner:"fixture".into(),
-                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), metadata_digest: None,
+                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), member_id: None,transient:false,metadata_digest: None,
                 };
                 let adx_agent_core::session::Admission::Reserved(receipt) =
                     state.try_admit_service(&input, adx_agent_core::unix_time_millis()+1000).await.unwrap()

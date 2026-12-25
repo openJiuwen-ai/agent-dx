@@ -1231,7 +1231,7 @@ mod tests {
             "spec":{"id":"recovery-race","tenant_id":"tenant","image":"image","runtime_class":"runsc",
                 "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}},
             "assignment":{"environment_id":"recovery-race","node_id":"node","shard_id":0,"generation":1,"devices":[]},
-            "state":"Running","revision":1,"runtime":{"id":"recovery-race-1","ip":"10.0.0.1"},
+            "state":"Running","revision":1,"runtime":{"id":"recovery-race-1","ip":"10.0.0.1","control_token_hash":vec![1u8;32]},
             "resources_held":true,"restart_attempts":0,"restart_pending":false
         })).unwrap();
         session
@@ -1602,7 +1602,7 @@ mod tests {
         assert!(saved.environments[&spec.id].result.is_none());
         let record: EnvironmentRecord = serde_json::from_value(serde_json::json!({
             "spec":spec, "assignment":assignment, "state":"Running", "revision":2,
-            "runtime":{"id":"owner-1","ip":"10.0.0.2"}, "resources_held":true,
+            "runtime":{"id":"owner-1","ip":"10.0.0.2","control_token_hash":vec![1u8;32]}, "resources_held":true,
             "restart_attempts":0,"restart_pending":false,"execution_artifacts":[artifact]
         }))
         .unwrap();

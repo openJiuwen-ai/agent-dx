@@ -47,6 +47,7 @@ impl Controller {
             match running {
                 Err(error) => {
                     self.idle = None;
+                    self.note_backend_unavailable(&error, false);
                     return Err(error);
                 }
                 Ok(status) if !status.running => {
@@ -93,15 +94,8 @@ impl Controller {
             if services_require_health && runtime_activity.is_err() {
                 return self.unexpected_exit().await;
             }
-            if let Some(threshold) = self.services.health_failure_threshold {
-                if runtime_activity.is_ok() {
-                    self.health_failures = 0;
-                } else {
-                    self.health_failures = self.health_failures.saturating_add(1);
-                    if self.health_failures >= threshold {
-                        return self.unexpected_exit().await;
-                    }
-                }
+            if self.runtime_health_failed(runtime_activity.is_ok()) {
+                return self.unexpected_exit().await;
             }
             if self.record.spec.lifecycle.idle_timeout_seconds == 0 {
                 return Ok(());
@@ -189,24 +183,26 @@ impl Controller {
                 self.start_attempt(true, false, None).await?;
             }
         } else if self.record.state == EnvironmentState::Failed {
-            let held = self.record.resources_held;
-            let input_count = self.record.execution_artifacts.len();
-            // Failed creates release capacity independently of backend cleanup.
-            // Retrying cleanup must not delay publication of that released ledger.
-            let cleanup = self.cleanup(EgressTeardown::Terminal).await;
-            let record_changed = held != self.record.resources_held
-                || input_count != self.record.execution_artifacts.len();
-            if record_changed {
-                self.record.revision =
-                    self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
-                self.durability = None;
-            }
-            if self.durability != Some(crate::Durability::Published) {
-                self.sync().await?;
-            }
-            cleanup?;
+            self.cleanup_failed().await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn cleanup_failed(&mut self) -> Result<()> {
+        let held = self.record.resources_held;
+        let input_count = self.record.execution_artifacts.len();
+        let cleanup = self.cleanup_runtime(EgressTeardown::Terminal, true).await;
+        if held != self.record.resources_held
+            || input_count != self.record.execution_artifacts.len()
+        {
+            self.record.revision = self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+            self.durability = None;
+        }
+        // Publish a changed ledger even when the physical stop still needs another attempt.
+        if self.durability != Some(crate::Durability::Published) {
+            self.sync().await?;
+        }
+        cleanup
     }
 
     pub(super) fn published_delete(&self) -> Option<crate::OperationResult> {
@@ -249,6 +245,18 @@ impl Controller {
         }
     }
 
+    pub(super) fn runtime_health_failed(&mut self, healthy: bool) -> bool {
+        let Some(threshold) = self.services.health_failure_threshold else {
+            return false;
+        };
+        self.health_failures = if healthy {
+            0
+        } else {
+            self.health_failures.saturating_add(1)
+        };
+        self.health_failures >= threshold
+    }
+
     pub(super) async fn unexpected_exit(&mut self) -> Result<()> {
         let source = if self
             .record
@@ -272,7 +280,15 @@ impl Controller {
 
     async fn unexpected_exit_inner(&mut self) -> Result<()> {
         self.idle = None;
-        let cleanup = self.cleanup(EgressTeardown::RestartPending).await;
+        let restarting = self.record.spec.execution.failover
+            || self
+                .restart_policy()
+                .is_some_and(|policy| self.record.restart_attempts < policy.max_attempts);
+        let cleanup = if restarting {
+            self.cleanup(EgressTeardown::RestartPending).await
+        } else {
+            self.cleanup_runtime(EgressTeardown::Terminal, true).await
+        };
         self.transition(Event::Fail)?;
         if self.record.spec.execution.failover {
             self.record.restart_pending = false;
@@ -299,27 +315,26 @@ impl Controller {
         self.sync().await?;
         cleanup
     }
-    pub(super) fn schedule_restart(&mut self) {
+    fn restart_policy(&self) -> Option<&adx_core::lifecycle::RestartPolicy> {
         // A quota termination must never self-recover: the record stays Failed
         // with its name held until an explicit plain delete clears it.
         if self.record.failure.as_ref().is_some_and(|failure| {
             failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded
         }) {
-            self.record.restart_pending = false;
-            self.restart_after = None;
-            return;
+            return None;
         }
-        self.record.restart_pending = self
-            .record
-            .spec
-            .lifecycle
-            .restart
-            .as_ref()
-            .is_some_and(|p| self.record.restart_attempts < p.max_attempts);
-        self.restart_after = self.record.spec.lifecycle.restart.as_ref().and_then(|p| {
+        self.record.spec.lifecycle.restart.as_ref()
+    }
+
+    pub(super) fn schedule_restart(&mut self) {
+        let policy = self.restart_policy();
+        let pending = policy.is_some_and(|p| self.record.restart_attempts < p.max_attempts);
+        let restart_after = policy.and_then(|p| {
             Instant::now().checked_add(Duration::from_secs(
                 p.backoff_seconds(self.record.restart_attempts),
             ))
         });
+        self.record.restart_pending = pending;
+        self.restart_after = restart_after;
     }
 }

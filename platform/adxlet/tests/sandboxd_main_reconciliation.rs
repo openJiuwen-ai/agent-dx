@@ -103,7 +103,7 @@ impl sandbox_service_server::SandboxService for Proxy {
 
 async fn cycle(authority: &mut authority::Fixture, node: &adxlet::Adxlet) -> Result<(), Status> {
     authority.start_reporting(node, Duration::from_secs(30), Duration::from_secs(1));
-    let reporting = authority.reporting.as_ref().unwrap();
+    let reporting = authority.reporting.as_mut().unwrap();
     let result = adxlet::node_reconciliation::reconcile_node(
         &mut authority.client,
         reporting,
@@ -159,7 +159,7 @@ async fn main_backend_timeout_late_start_lost_response_and_restart_converge() {
         });
     }
     let mut sentinel =
-        adxlet::sandboxd::start_request(&spec, "native-fault-1", 1, &[], &config).unwrap();
+        adxlet::sandboxd::start_request((&spec).into(), "native-fault-1", 1, &[], &config).unwrap();
     sentinel.labels = HashMap::from([("fixture".into(), "unmanaged-sentinel".into())]);
     let sentinel = client.start(sentinel).await.unwrap().into_inner();
     assert!(!sentinel.id.is_empty());
@@ -180,7 +180,7 @@ async fn main_backend_timeout_late_start_lost_response_and_restart_converge() {
                     .serve_with_incoming(UnixListenerStream::new(listener)).await.unwrap();
             });
             let adapter = Sandboxd::connect(socket.clone(), config.clone()).await.unwrap();
-            let error = adapter.start(&spec, "native-fault-1", 1, &[]).await.unwrap_err();
+            let error = adapter.start((&spec).into(), "native-fault-1", 1, &[]).await.unwrap_err();
             assert!(proxy.request.lock().unwrap().is_some(), "fault must reach Start: {error:?}");
             let mut node = authority::manager(Arc::new(adapter.clone()));
             let mut authority = authority::Fixture::new().await;

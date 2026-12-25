@@ -18,7 +18,7 @@ adx-core = { path = "../core" }
 prost = "0.13"
 tonic = { version = "0.12", features = ["tls"] }
 sha2 = "0.10"
-hmac = "0.12"
+subtle = "2.6"
 
 [build-dependencies]
 protoc-bin-vendored = "3"

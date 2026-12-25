@@ -4,6 +4,8 @@ mod authority;
 mod failure_domains;
 #[path = "reconciliation/isolation.rs"]
 mod isolation;
+#[path = "common/log_buffer.rs"]
+mod log_buffer;
 #[path = "reconciliation/recovery_phases.rs"]
 mod recovery_phases;
 use adx_core::{
@@ -88,12 +90,13 @@ impl RuntimeDriver for Backend {
     }
     async fn restore(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
         path: &std::path::Path,
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         assert_eq!(
             std::fs::read(path.join("state")).unwrap(),
             b"checkpoint data"
@@ -101,12 +104,12 @@ impl RuntimeDriver for Backend {
         if spec.id == "busy" && self.block_restore.load(std::sync::atomic::Ordering::SeqCst) {
             // Backend inventory can expose the successor before Restore replies
             // and before the controller publishes its new runtime view.
-            let result = self.start(spec, id, generation, devices).await;
+            let result = self.start(launch, id, generation, devices).await;
             self.restore_entered.notify_one();
             self.restore_release.notified().await;
             return result;
         }
-        self.start(spec, id, generation, devices).await
+        self.start(launch, id, generation, devices).await
     }
     async fn inventory(&self) -> Result<Vec<RuntimeObservation>> {
         if self
@@ -138,11 +141,12 @@ impl RuntimeDriver for Backend {
     }
     async fn start(
         &self,
-        spec: &EnvironmentSpec,
+        launch: adxlet::RuntimeLaunch<'_>,
         id: &str,
         generation: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<std::net::IpAddr> {
+        let spec = launch.spec;
         assert!(
             self.allow_start.load(std::sync::atomic::Ordering::SeqCst),
             "reconciliation must not recreate an image without restart policy"
@@ -176,6 +180,10 @@ impl RuntimeDriver for Backend {
 }
 #[async_trait]
 impl Readiness for Backend {
+    async fn check_data_plane(&self, _: &EnvironmentRecord) -> Result<()> {
+        Ok(())
+    }
+
     async fn wait_ready(&self, record: &EnvironmentRecord) -> Result<()> {
         self.recovery_fault(&record.spec.id, "readiness")?;
         self.readiness_calls
@@ -313,6 +321,7 @@ fn record(id: &str, state: EnvironmentState) -> EnvironmentRecord {
             2
         },
         runtime: adx_core::Runtime {
+            control_token_hash: (state != EnvironmentState::Pending).then_some([1; 32]),
             id: format!("{id}-7"),
             ip: Some("10.0.0.2".parse().unwrap()),
         },
@@ -676,6 +685,9 @@ async fn periodic_current_spec_conflict_remains_fenced_until_authority_matches()
     conflict.spec.image = "conflicting-image".into();
     *authority.authority.records.lock().unwrap() = vec![conflict.try_into().unwrap()];
     assert!(authority.cycle(&node).await.is_err());
+    assert!(node
+        .metrics()
+        .contains("adx_node_reconciliation_total{outcome=\"incomplete\"} 1\n"));
     assert!(matches!(
         handle.delete().await,
         Err(adx_core::Error::Unavailable(_))
@@ -1026,6 +1038,7 @@ async fn periodic_revoked_ownership_still_drains_accepted_work() {
         .unwrap()
         .unwrap()
         .record;
+        let new_resources = new.spec.resources;
         authority
             .authority
             .records
@@ -1046,8 +1059,252 @@ async fn periodic_revoked_ownership_still_drains_accepted_work() {
             .unwrap()
             .iter()
             .any(|r| r.runtime_id == "busy-7"));
+        assert_eq!(node.used(), new_resources);
+        if !terminal {
+            let retired = record("busy", EnvironmentState::Running);
+            assert!(node.environment(retired.spec, retired.assignment).is_err());
+        }
         assert!(node.accepting_allocations());
     }
+}
+
+async fn running_catalog(ids: &[&str], batch: usize) -> (Adxlet, authority::Fixture) {
+    let backend = Arc::new(Backend::default());
+    *backend.actual.lock().unwrap() = ids.iter().map(|id| observed(id)).collect();
+    let node = manager(&backend)
+        .with_reconciliation_policy(Duration::from_secs(3600), batch)
+        .unwrap();
+    let mut fixture = authority::Fixture::new().await;
+    *fixture.authority.records.lock().unwrap() = ids
+        .iter()
+        .map(|id| record(id, EnvironmentState::Running).try_into().unwrap())
+        .collect();
+    fixture.start_reporting(&node, Duration::from_secs(2), Duration::from_secs(60));
+    assert!(node
+        .metrics()
+        .contains("adx_node_reconciliation_last_success_timestamp_seconds 0\n"));
+    fixture.cycle(&node).await.unwrap();
+    (node, fixture)
+}
+
+fn stale_record(id: &str) -> adx_protocol::control::EnvironmentRecord {
+    let mut stale = record(id, EnvironmentState::Pending);
+    stale.runtime.ip = None;
+    stale.try_into().unwrap()
+}
+
+#[tokio::test]
+async fn inventory_requested_during_inspection_defers_recovery() {
+    use std::sync::atomic::Ordering;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
+    let (node, mut fixture) = running_catalog(&["kept"], 128).await;
+    let control = fixture.authority.clone();
+    let running = std::mem::replace(
+        &mut control.records.lock().unwrap()[0],
+        stale_record("kept"),
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            fixture.cycle(&node).await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+    }
+    control.records.lock().unwrap()[0] = running;
+    control.block_inspect.store(true, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(fixture.cycle(&node), async {
+        tokio::time::timeout(Duration::from_secs(2), control.inspect_entered.notified())
+            .await
+            .expect("InspectNode must start after sampling");
+        node.observe_runtime_event(&adx_core::runtime::RuntimeIdentity {
+            environment_id: "unknown".into(),
+            runtime_id: "unknown-1".into(),
+            ownership_generation: 1,
+        })
+        .await
+        .unwrap();
+        control.block_inspect.store(false, Ordering::SeqCst);
+        control.inspect_release.notify_one();
+    });
+    result.unwrap();
+    assert!(node.accepting_allocations());
+    let metrics = node.metrics();
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"pending\"} 1\n"));
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"complete\"} 1\n"));
+    assert_eq!(logs.events("node_reconciliation").len(), 3);
+
+    let scans = node.reconciliation_stats().inventories;
+    fixture.cycle(&node).await.unwrap();
+    assert_eq!(node.reconciliation_stats().inventories, scans + 1);
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3]["fields"]["outcome"], "recovered");
+    assert_eq!(events[3]["fields"]["stale_rounds"], 3);
+}
+
+#[tokio::test]
+async fn authority_change_during_full_retry_keeps_stale_warning() {
+    use std::sync::atomic::Ordering;
+    use tracing_subscriber::util::SubscriberInitExt;
+    for change_epoch in [true, false] {
+        let logs = log_buffer::LogBuffer::default();
+        let _guard = logs.subscriber().set_default();
+        let (node, mut fixture) = running_catalog(&["kept"], 128).await;
+        fixture.authority.records.lock().unwrap()[0] = stale_record("kept");
+        assert_eq!(
+            fixture.cycle(&node).await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+        let scans = node.reconciliation_stats().inventories;
+        if change_epoch {
+            fixture.authority.epoch.store(1, Ordering::SeqCst);
+        } else {
+            fixture
+                .authority
+                .recovery_generation
+                .store(1, Ordering::SeqCst);
+        }
+        assert_eq!(
+            fixture.cycle(&node).await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+        assert_eq!(node.reconciliation_stats().inventories, scans + 1);
+        assert!(node.accepting_allocations());
+        let events = logs.events("node_reconciliation");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["level"], "DEBUG");
+        assert_eq!(events[1]["level"], "WARN");
+        assert_eq!(events[1]["fields"]["reason"], "authority_changed");
+    }
+}
+
+#[tokio::test]
+async fn pending_batches_preserve_stale_warnings_until_a_new_session() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
+    let (node, mut fixture) = running_catalog(&["a", "b", "c", "d", "e"], 1).await;
+    let running = fixture.authority.records.lock().unwrap().clone();
+    // FIFO with a one-object budget alternates stale records and healthy peers.
+    // A successful batch still has queued work, including stale retries.
+    for (index, id) in [(0, "a"), (2, "c"), (4, "e")] {
+        fixture.authority.records.lock().unwrap()[index] = stale_record(id);
+    }
+    for stale in [true, false, true, false, true] {
+        let result = fixture.cycle(&node).await;
+        if stale {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::Aborted);
+        } else {
+            result.unwrap();
+        }
+        assert!(node.accepting_allocations());
+    }
+    let metrics = node.metrics();
+    for (outcome, value) in [("complete", 1), ("pending", 2), ("stale_catalog", 3)] {
+        assert!(metrics.contains(&format!(
+            "adx_node_reconciliation_total{{outcome=\"{outcome}\"}} {value}\n"
+        )));
+    }
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2]["level"], "WARN");
+
+    // A new handshake discards the old warning without a spurious recovery.
+    *fixture.authority.records.lock().unwrap() = running;
+    fixture
+        .authority
+        .requires_handshake
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        fixture.cycle(&node).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(fixture.registration.reconciling);
+    assert!(!node.accepting_allocations());
+    fixture.cycle(&node).await.unwrap();
+    fixture.authority.records.lock().unwrap()[0] = stale_record("a");
+    assert_eq!(
+        fixture.cycle(&node).await.unwrap_err().code(),
+        tonic::Code::Aborted
+    );
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[3]["level"], "WARN");
+    assert_eq!(events[4]["level"], "DEBUG");
+    assert_eq!(events[4]["fields"]["stale_rounds"], 1);
+}
+
+#[tokio::test]
+async fn a_conflict_takes_precedence_over_stale_in_the_same_batch() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
+    let (node, mut fixture) = running_catalog(&["old", "peer"], 2).await;
+    let mut conflict = record("peer", EnvironmentState::Running);
+    conflict.spec.image = "changed".into();
+    *fixture.authority.records.lock().unwrap() =
+        vec![stale_record("old"), conflict.try_into().unwrap()];
+    assert_eq!(
+        fixture.cycle(&node).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(node.accepting_allocations());
+    let events = logs.events("node_reconciliation");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["level"], "WARN");
+    assert_eq!(events[0]["fields"]["reason"], "incomplete");
+    let metrics = node.metrics();
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"incomplete\"} 1\n"));
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"stale_catalog\"} 0\n"));
+}
+
+#[tokio::test]
+async fn stale_catalog_logs_only_warn_when_persistent_and_recover_once() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    let logs = log_buffer::LogBuffer::default();
+    let _guard = logs.subscriber().set_default();
+    let (node, mut fixture) = running_catalog(&["kept"], 128).await;
+    let running = fixture.authority.records.lock().unwrap().clone();
+    let last_success = "adx_node_reconciliation_last_success_timestamp_seconds";
+    let metrics = node.metrics();
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"complete\"} 1\n"));
+    assert!(
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{last_success} ")))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    for rounds in [1, 4, 1] {
+        *fixture.authority.records.lock().unwrap() = vec![stale_record("kept")];
+        for _ in 0..rounds {
+            assert_eq!(
+                fixture.cycle(&node).await.unwrap_err().code(),
+                tonic::Code::Aborted
+            );
+            assert!(node.accepting_allocations());
+        }
+        *fixture.authority.records.lock().unwrap() = running.clone();
+        fixture.cycle(&node).await.unwrap();
+        fixture.cycle(&node).await.unwrap();
+    }
+    let events = logs.events("node_reconciliation");
+    let levels: Vec<_> = events
+        .iter()
+        .map(|event| event["level"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        levels,
+        ["DEBUG", "DEBUG", "DEBUG", "WARN", "DEBUG", "INFO", "DEBUG"]
+    );
+    assert_eq!(events[3]["fields"]["stale_rounds"], 3);
+    assert_eq!(events[5]["fields"]["stale_rounds"], 4);
+    assert!(node
+        .metrics()
+        .contains("adx_node_reconciliation_total{outcome=\"stale_catalog\"} 6\n"));
 }
 
 #[tokio::test]
@@ -1805,7 +2062,16 @@ async fn pressure_sampling_failure_is_published_to_coordinator() {
 #[tokio::test]
 async fn periodic_catalog_retry_reports_current_admission_without_closing_on_transport_failure() {
     use std::sync::atomic::Ordering;
-    for mode in ["ready", "unavailable", "fenced", "heartbeat-fenced"] {
+    use tracing_subscriber::util::SubscriberInitExt;
+    for mode in [
+        "ready",
+        "closed",
+        "unavailable",
+        "fenced",
+        "heartbeat-fenced",
+    ] {
+        let logs = log_buffer::LogBuffer::default();
+        let _guard = logs.subscriber().set_default();
         let backend = Arc::new(Backend::default());
         *backend.actual.lock().unwrap() = vec![observed("kept")];
         let node = Arc::new(manager(&backend));
@@ -1844,7 +2110,7 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
         });
         control.inspect_entered.notified().await;
         node.set_pressure_state(&adxlet::resources::PressureUpdate {
-            accepting: true,
+            accepting: mode != "closed",
             state: adxlet::resources::NodePressureState::default(),
         });
         if mode == "unavailable" {
@@ -1875,7 +2141,26 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
             )),
             _ => assert_eq!(code, tonic::Code::Aborted),
         }
-        if matches!(mode, "fenced" | "heartbeat-fenced") {
+        let events = logs.events("node_reconciliation");
+        assert_eq!(events.len(), 1, "{mode}: {events:?}");
+        assert_eq!(
+            events[0]["level"],
+            if mode == "ready" { "DEBUG" } else { "WARN" }
+        );
+        if mode == "unavailable" {
+            assert!(events[0]["fields"]["report_error"]
+                .as_str()
+                .unwrap()
+                .contains("ready report rejected"));
+            assert!(node
+                .metrics()
+                .contains("adx_node_reconciliation_total{outcome=\"error\"} 1\n"));
+        }
+        if mode == "closed" {
+            assert!(!node.accepting_allocations());
+            assert!(!fixture.registration.accepting_allocations);
+            assert!(!fixture.registration.reconciling);
+        } else if matches!(mode, "fenced" | "heartbeat-fenced") {
             assert!(!node.accepting_allocations());
             assert!(fixture.registration.reconciling);
         } else {

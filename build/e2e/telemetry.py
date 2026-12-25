@@ -233,9 +233,9 @@ def check_trace_links(rows):
     queued = 0
     for span in executions:
         parent = index.get((span['traceId'], span.get('parentSpanId')))
-        if not (parent and parent['name'] in {'environment.queue', 'environment.authority_reconcile'}):
+        if not (parent and parent['name'] == 'environment.queue'):
             raise AssertionError('execution parent missing, invalid or belongs to another trace')
-        queued += parent['name'] == 'environment.queue'
+        queued += 1
     if not queued:
         raise AssertionError('queue execution spans missing')
     return len(executions)
@@ -301,6 +301,8 @@ def validate_traces(node):
             raise AssertionError('no complete Ingress/API/Coordinator/Node/state-commit creation trace')
         if not any(s['name'] == 'node.delete_environment' for s in rows):
             raise AssertionError('delete trace missing')
+    if any(s['name'] == 'environment.authority_reconcile' for s in rows):
+        raise AssertionError('authority reconciliation spans must not be exported')
     result = {
         'status': 'passed',
         'span_count': len(rows),

@@ -25,10 +25,19 @@ enum OrphanTarget {
     Unowned,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaleReason {
+    LocalChange,
+    VersionRegression,
+    AuthorityChanged,
+}
+
 pub(crate) enum ReconciliationOutcome {
     Complete,
+    // The selected batch completed, but more objects or audit work remain.
+    Backlog,
     Pending,
-    StaleCatalog,
+    StaleCatalog(StaleReason),
     Incomplete(Error),
 }
 
@@ -469,7 +478,7 @@ impl Adxlet {
         Ok(if let Some(error) = failure {
             ReconciliationOutcome::Incomplete(error)
         } else if stale {
-            ReconciliationOutcome::StaleCatalog
+            ReconciliationOutcome::StaleCatalog(StaleReason::LocalChange)
         } else if !self
             .authority_tasks
             .lock()

@@ -63,7 +63,7 @@ struct NullBackend;
 impl RuntimeDriver for NullBackend {
     async fn start(
         &self,
-        _spec: &adx_core::EnvironmentSpec,
+        _launch: adxlet::RuntimeLaunch<'_>,
         _runtime_id: &str,
         _generation: u64,
         _devices: &[adx_core::scheduling::DeviceAllocation],

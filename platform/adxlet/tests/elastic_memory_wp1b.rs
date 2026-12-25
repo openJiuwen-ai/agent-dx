@@ -578,7 +578,7 @@ async fn sandboxd_precheck_prestart_readback_node_id_and_restore_peak_drop() {
     let ckpt_dir = tempfile::tempdir().unwrap();
     let _ip_r = sb
         .restore_from_with_memory(
-            &spec,
+            (&spec).into(),
             "env-el-1-3",
             3,
             &[],

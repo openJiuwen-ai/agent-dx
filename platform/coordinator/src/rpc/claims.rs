@@ -195,7 +195,7 @@ impl CoordinatorRpc {
             )?)
         };
         let request_id = request.request_id.clone();
-        let spec: EnvironmentSpec = request
+        let mut spec: EnvironmentSpec = request
             .spec
             .ok_or_else(|| Status::invalid_argument("spec required"))?
             .try_into()
@@ -319,6 +319,7 @@ impl CoordinatorRpc {
             }
         }
         if let Some(existing) = state.specs.get(&spec.id) {
+            state.restore_pending_preference(&mut spec, &request_id);
             if existing != &spec {
                 return Err(Status::already_exists("environment specification conflict"));
             }

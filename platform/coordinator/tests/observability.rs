@@ -58,6 +58,7 @@ fn record(id: &str, generation: u64) -> EnvironmentRecord {
         state: EnvironmentState::Running,
         revision: 2,
         runtime: adx_core::Runtime {
+            control_token_hash: Some([1; 32]),
             id: format!("{id}-{generation}"),
             ip: Some("10.0.0.2".parse().unwrap()),
         },

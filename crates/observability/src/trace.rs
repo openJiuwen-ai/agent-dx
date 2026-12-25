@@ -15,7 +15,12 @@ use opentelemetry_sdk::{
     Resource,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, future::Future, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Attribute values are bounded so request bodies or user paths cannot inflate spans.
 pub const MAX_ATTRIBUTE_BYTES: usize = 1024;
@@ -58,11 +63,53 @@ pub fn correlation_id<'a>(
         .find(|value| !value.trim().is_empty())
 }
 
+/// Decode an optional `traceparent` header while preserving presence.
+///
+/// `None` means the header was absent. A present value that is not valid UTF-8
+/// maps to an empty string so callers report it as an invalid parent instead
+/// of a missing header.
+pub fn traceparent_header(value: Option<&http::HeaderValue>) -> Option<&str> {
+    value.map(|value| value.to_str().unwrap_or(""))
+}
+
+/// OTel Rust 0.31 rejects version 00 traceparents whose flags carry bits
+/// beyond the W3C sampled bit (for example OTel Python's 0x03). Validate the
+/// W3C version 00 shape (four fields, 32/16/2 lowercase hex lengths) before
+/// normalizing flags to bit 0. Malformed version 00 headers are dropped so the
+/// lenient propagator cannot accept them; future versions are left unchanged.
+fn normalize_traceparent(value: &str) -> Option<String> {
+    let mut fields = value.split('-');
+    let version = fields.next()?;
+    if version != "00" {
+        return Some(value.to_owned());
+    }
+    let (Some(trace_id), Some(span_id), Some(flags), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return None;
+    };
+    if !lowercase_hex(trace_id, 32) || !lowercase_hex(span_id, 16) || !lowercase_hex(flags, 2) {
+        return None;
+    }
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    Some(format!("00-{trace_id}-{span_id}-{:02x}", flags & 0x01))
+}
+
+fn lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn extract_context(parent: Option<&str>, state: Option<&str>) -> Context {
     let mut headers = HashMap::new();
     // Only W3C trace fields; never copy baggage, credentials, URLs or request bodies.
-    if let Some(value) = parent.filter(|value| value.len() <= 512) {
-        headers.insert("traceparent".into(), value.into());
+    if let Some(value) = parent
+        .filter(|value| value.len() <= 512)
+        .and_then(normalize_traceparent)
+    {
+        headers.insert("traceparent".into(), value);
     }
     if let Some(value) = state.filter(|value| value.len() <= 512) {
         headers.insert("tracestate".into(), value.into());
@@ -79,37 +126,78 @@ fn valid_extracted_context(parent: Option<&str>, state: Option<&str>) -> Option<
     context.span().span_context().is_valid().then_some(context)
 }
 
-fn derived_ids(correlation: &str) -> (TraceId, SpanId) {
-    let digest = Sha256::digest(correlation.as_bytes());
-    let trace_id = TraceId::from_hex(correlation)
+fn full_hex_trace_id(value: &str) -> Option<TraceId> {
+    if value.len() != 32 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    TraceId::from_hex(value)
         .ok()
         .filter(|trace_id| *trace_id != TraceId::INVALID)
-        .unwrap_or_else(|| {
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&digest[..16]);
-            TraceId::from_bytes(bytes)
-        });
-    let mut span_bytes = [0u8; 8];
-    span_bytes.copy_from_slice(&digest[16..24]);
-    (trace_id, SpanId::from_bytes(span_bytes))
 }
 
-fn derived_context(correlation: &str) -> Context {
-    let (trace_id, span_id) = derived_ids(correlation);
-    // Mark the synthetic parent sampled so ParentBased sampling records the
-    // request. A disabled provider still drops it through AlwaysOff.
+fn derived_trace_id_value(correlation: &str) -> TraceId {
+    if let Some(trace_id) = full_hex_trace_id(correlation) {
+        return trace_id;
+    }
+    let digest = Sha256::digest(correlation.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    TraceId::from_bytes(bytes)
+}
+
+/// Deterministic 32-hex trace id for a caller-supplied correlation id.
+///
+/// Complete 32-digit non-zero hex ids are reused. Other values are derived
+/// with SHA-256 so short ids cannot map to low numeric trace ids and skew
+/// trace-id ratio sampling.
+pub fn derived_trace_id(correlation: &str) -> String {
+    derived_trace_id_value(correlation).to_string()
+}
+
+static SUPPRESSED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_unsampled_context() -> Context {
+    let sequence = SUPPRESSED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let seed = format!("{}-{nanos}-{sequence}", std::process::id());
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut trace_bytes = [0u8; 16];
+    trace_bytes.copy_from_slice(&digest[..16]);
+    if trace_bytes.iter().all(|byte| *byte == 0) {
+        trace_bytes[15] = 1;
+    }
+    let mut span_bytes = [0u8; 8];
+    span_bytes.copy_from_slice(&digest[16..24]);
+    if span_bytes.iter().all(|byte| *byte == 0) {
+        span_bytes[7] = 1;
+    }
     Context::new().with_remote_span_context(SpanContext::new(
-        trace_id,
-        span_id,
-        TraceFlags::SAMPLED,
+        TraceId::from_bytes(trace_bytes),
+        SpanId::from_bytes(span_bytes),
+        TraceFlags::default(),
         true,
         TraceState::default(),
     ))
 }
 
-/// Deterministic 32-hex trace id for a caller-supplied correlation id.
-pub fn derived_trace_id(correlation: &str) -> String {
-    derived_ids(correlation).0.to_string()
+fn unsampled_context(parent: &Context) -> Context {
+    if !parent.has_active_span() {
+        return fresh_unsampled_context();
+    }
+    let parent_span = parent.span();
+    let span_context = parent_span.span_context();
+    if !span_context.is_valid() {
+        return fresh_unsampled_context();
+    }
+    Context::new().with_remote_span_context(SpanContext::new(
+        span_context.trace_id(),
+        span_context.span_id(),
+        TraceFlags::default(),
+        true,
+        span_context.trace_state().clone(),
+    ))
 }
 
 pub struct Trace {
@@ -125,13 +213,38 @@ impl Trace {
             context: parent.with_span(span),
         }
     }
+    fn start_root_with_trace_id(name: &'static str, trace_id: TraceId, kind: SpanKind) -> Self {
+        let tracer = global::tracer("adx");
+        let span = tracer
+            .span_builder(name)
+            .with_kind(kind)
+            .with_trace_id(trace_id)
+            .start_with_context(&tracer, &Context::new());
+        Self {
+            context: Context::new().with_span(span),
+        }
+    }
     pub fn remote(name: &'static str, parent: Option<&str>, state: Option<&str>) -> Self {
         Self::start(name, extract_context(parent, state), SpanKind::Server)
     }
-    /// Root server span whose trace id is derived from an application
-    /// correlation id. Used when the caller only sends X-Trace-Id/X-Request-Id.
+    /// Root server span with a deterministic trace id derived from an
+    /// application correlation id.
     pub fn remote_derived(name: &'static str, correlation: &str) -> Self {
-        Self::start(name, derived_context(correlation), SpanKind::Server)
+        Self::remote_derived_with_source(name, correlation, "correlation")
+    }
+    fn remote_derived_with_source(
+        name: &'static str,
+        correlation: &str,
+        source: &'static str,
+    ) -> Self {
+        let trace = Self::start_root_with_trace_id(
+            name,
+            derived_trace_id_value(correlation),
+            SpanKind::Server,
+        );
+        trace.attribute("adx.parent.source", source.to_owned());
+        trace.attribute("adx.correlation_id", correlation.to_owned());
+        trace
     }
     /// Name HTTP spans by their bounded route template, never a concrete URL.
     pub fn http(
@@ -142,9 +255,11 @@ impl Trace {
     ) -> Self {
         Self::remote("http.request", parent, state).finish_http(method, route)
     }
-    /// HTTP entry span that falls back to a deterministic trace id when only an
-    /// application correlation id is available. A valid W3C traceparent wins;
-    /// an absent or invalid one falls back to the correlation id.
+    /// HTTP entry span that uses a real root with a deterministic trace id when
+    /// only an application correlation id is available. A valid W3C traceparent
+    /// wins; an absent or invalid one falls back to the correlation id. Callers
+    /// pass `Some` whenever the header exists so empty or undecodable values are
+    /// reported as invalid rather than missing.
     pub fn http_with_correlation(
         method: &str,
         route: &'static str,
@@ -152,12 +267,26 @@ impl Trace {
         state: Option<&str>,
         correlation: Option<&str>,
     ) -> Self {
-        let parent = parent.filter(|value| !value.trim().is_empty());
         let correlation = correlation.filter(|value| !value.trim().is_empty());
+        let parent_source = if parent.is_some() {
+            "invalid_traceparent"
+        } else {
+            "missing_traceparent"
+        };
         let trace = match (valid_extracted_context(parent, state), correlation) {
-            (Some(context), _) => Self::start("http.request", context, SpanKind::Server),
-            (None, Some(correlation)) => Self::remote_derived("http.request", correlation),
-            (None, None) => Self::remote("http.request", None, state),
+            (Some(context), _) => {
+                let trace = Self::start("http.request", context, SpanKind::Server);
+                trace.attribute("adx.parent.source", "traceparent".to_owned());
+                trace
+            }
+            (None, Some(correlation)) => {
+                Self::remote_derived_with_source("http.request", correlation, parent_source)
+            }
+            (None, None) => {
+                let trace = Self::remote("http.request", None, state);
+                trace.attribute("adx.parent.source", parent_source.to_owned());
+                trace
+            }
         };
         trace.finish_http(method, route)
     }
@@ -186,6 +315,12 @@ impl Trace {
     }
     pub fn child(name: &'static str) -> Self {
         Self::start(name, Context::current(), SpanKind::Internal)
+    }
+    /// Root-style span for a telemetry-silent flow. Descendants inherit the
+    /// unsampled parent context and stay non-recording without becoming roots.
+    pub fn suppressed_child(name: &'static str) -> Self {
+        let context = unsampled_context(&Context::current());
+        Self::start(name, context, SpanKind::Internal)
     }
     /// Client-side span that continues the current trace.
     pub fn client(name: &'static str) -> Self {
@@ -678,7 +813,60 @@ pub fn http_route(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::resource_attributes;
+    use super::{normalize_traceparent, resource_attributes};
+
+    #[test]
+    fn traceparent_flags_are_normalized_to_the_sampled_bit() {
+        let trace = "11111111111111111111111111111111";
+        let span = "2222222222222222";
+        for flags in ["00", "01"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(normalize_traceparent(&value), Some(value));
+        }
+        for flags in ["03", "05", "07", "09", "ff"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(format!("00-{trace}-{span}-01"))
+            );
+        }
+        for flags in ["02", "06", "fe"] {
+            let value = format!("00-{trace}-{span}-{flags}");
+            assert_eq!(
+                normalize_traceparent(&value),
+                Some(format!("00-{trace}-{span}-00"))
+            );
+        }
+        for malformed in [
+            format!("00-{trace}-{span}"),
+            format!("00-{trace}-{span}-1"),
+            format!("00-{trace}-{span}-001"),
+            format!("00-{trace}-{span}-0z"),
+            format!("00-{trace}-{span}-01-extra"),
+            "00-1-2-03".to_owned(),
+            format!("00-{}-{span}-01", "0".repeat(31)),
+            format!("00-{}-{span}-01", "1".repeat(33)),
+            format!("00-{trace}-{}-01", "2".repeat(15)),
+            format!("00-{trace}-{}-01", "2".repeat(17)),
+            format!("00-{}-{span}-01", "A".repeat(32)),
+            format!("00-{trace}-{}-01", "B".repeat(16)),
+            format!("00-{trace}-{span}-0A"),
+        ] {
+            assert_eq!(
+                normalize_traceparent(&malformed),
+                None,
+                "{malformed} must be rejected"
+            );
+        }
+        assert_eq!(
+            normalize_traceparent("not-a-traceparent"),
+            Some("not-a-traceparent".to_owned())
+        );
+        for version in ["0", "01", "02", "ff"] {
+            let value = format!("{version}-{trace}-{span}-03");
+            assert_eq!(normalize_traceparent(&value), Some(value));
+        }
+    }
 
     #[test]
     fn resource_attributes_carry_service_instance_node_and_environment() {

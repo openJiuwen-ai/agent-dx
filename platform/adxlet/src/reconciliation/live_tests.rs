@@ -2,7 +2,7 @@ use super::*;
 use crate::{Durability, Readiness, Routes, RuntimeDriver, StateSink};
 use adx_core::{
     scheduling::{Device, DeviceAllocation, DeviceKind, DeviceRequest},
-    EnvironmentRecord, EnvironmentSpec, Resources,
+    EnvironmentRecord, Resources,
 };
 use async_trait::async_trait;
 use std::sync::{
@@ -15,6 +15,10 @@ struct Hooks {
     stopped: AtomicBool,
     actual: Mutex<Vec<crate::RuntimeObservation>>,
     removed: AtomicUsize,
+    stall_next_remove: AtomicBool,
+    remove_times_out: AtomicBool,
+    fail_next_failed_commit: AtomicBool,
+    published: Mutex<Option<EnvironmentRecord>>,
 }
 #[async_trait]
 impl RuntimeDriver for Hooks {
@@ -26,7 +30,7 @@ impl RuntimeDriver for Hooks {
     }
     async fn start(
         &self,
-        _: &EnvironmentSpec,
+        _: crate::RuntimeLaunch<'_>,
         _: &str,
         _: u64,
         _: &[adx_core::scheduling::DeviceAllocation],
@@ -34,6 +38,12 @@ impl RuntimeDriver for Hooks {
         Err(Error::Conflict)
     }
     async fn remove(&self, id: &str) -> Result<()> {
+        if self.remove_times_out.load(Ordering::SeqCst) {
+            return Err(Error::DeadlineExceeded("injected delete timeout".into()));
+        }
+        if self.stall_next_remove.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.actual.lock().unwrap().retain(|r| r.runtime_id != id);
         self.removed.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -59,7 +69,13 @@ impl Routes for Hooks {
 }
 #[async_trait]
 impl StateSink for Hooks {
-    async fn commit(&self, _: &EnvironmentRecord) -> Result<Durability> {
+    async fn commit(&self, record: &EnvironmentRecord) -> Result<Durability> {
+        if record.state == adx_core::EnvironmentState::Failed
+            && self.fail_next_failed_commit.swap(false, Ordering::SeqCst)
+        {
+            return Err(Error::Unavailable("injected publication error".into()));
+        }
+        *self.published.lock().unwrap() = Some(record.clone());
         Ok(Durability::Published)
     }
 }
@@ -369,7 +385,7 @@ async fn identity_changes_force_conversion_and_regression_keeps_previous_authori
         n.compare_live(basis(false, vec![]), bad, Duration::ZERO)
             .await
             .unwrap(),
-        ReconciliationOutcome::StaleCatalog
+        ReconciliationOutcome::StaleCatalog(StaleReason::VersionRegression)
     ));
     assert_eq!(
         n.live_reconciliation
@@ -475,7 +491,7 @@ async fn epoch_or_recovery_change_requests_a_sample_before_applying_new_authorit
         n.compare_live(basis(false, vec![]), next, Duration::ZERO)
             .await
             .unwrap(),
-        ReconciliationOutcome::StaleCatalog
+        ReconciliationOutcome::StaleCatalog(StaleReason::AuthorityChanged)
     ));
     assert!(n.live_basis(Duration::from_millis(10)).await.full);
     assert_eq!(
@@ -633,14 +649,30 @@ async fn a_healthy_inventory_larger_than_the_batch_does_not_close_node_admission
             running: true,
         })
         .collect();
-    n.compare_live(
-        basis(true, inventory),
-        incoming(&records, 1, "refs-1"),
-        Duration::from_millis(10),
-    )
-    .await
-    .unwrap();
+    let outcome = n
+        .compare_live(
+            basis(true, inventory),
+            incoming(&records, 1, "refs-1"),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
     assert!(n.live_reconciliation.lock().await.inventory.len() >= 272);
+    assert!(matches!(
+        outcome,
+        ReconciliationOutcome::Backlog | ReconciliationOutcome::Pending
+    ));
+    n.observe_cycle(
+        &mut Default::default(),
+        crate::node_reconciliation::Observation {
+            comparison: Some(outcome),
+            retry_report: None,
+        },
+        None,
+    );
+    let metrics = n.metrics();
+    assert!(metrics.contains("adx_node_reconciliation_total{outcome=\"pending\"} 1\n"));
+    assert!(metrics.contains("adx_node_reconciliation_last_success_timestamp_seconds 0\n"));
     assert!(n.accepting_allocations());
 }
 
@@ -822,3 +854,173 @@ async fn failed_live_comparison_retries_selected_ids_without_a_new_version() {
 
 #[path = "ledger_tests.rs"]
 mod ledger_tests;
+
+fn observed_runtime(record: &EnvironmentRecord) -> crate::RuntimeObservation {
+    crate::RuntimeObservation {
+        environment_id: record.spec.id.clone(),
+        generation: record.assignment.generation,
+        runtime_id: record.runtime.id.clone(),
+        tenant_id: record.spec.tenant_id.clone(),
+        running: true,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_timeout_releases_capacity_before_runtime_cleanup() {
+    use futures_util::FutureExt;
+
+    for first_commit_fails in [false, true] {
+        let (n, hooks) = node();
+        let n = n.with_operation_timeout(Duration::from_millis(50)).unwrap();
+        let running = record(0, true);
+        n.restore_execution(&running, &running.runtime.id).unwrap();
+        let handle = crate::controller::spawn_restored(running.clone(), n.services.clone());
+        handle.sync().await.unwrap();
+        let runtime = observed_runtime(&running);
+        hooks.actual.lock().unwrap().push(runtime.clone());
+
+        hooks.stall_next_remove.store(true, Ordering::SeqCst);
+        hooks
+            .fail_next_failed_commit
+            .store(first_commit_fails, Ordering::SeqCst);
+        assert!(handle.delete().await.is_err());
+        let released = handle.view().0;
+        assert_eq!(released.state, adx_core::EnvironmentState::Failed);
+        assert!(!released.resources_held);
+        assert_eq!(n.used(), Resources::default());
+        assert_eq!(hooks.inventory().await.unwrap().len(), 1);
+
+        let authority = |record| crate::controller::AuthorityCheck {
+            record: Some(record),
+            references: None,
+            recover: false,
+        };
+        if first_commit_fails {
+            let published = hooks.published.lock().unwrap().clone().unwrap();
+            assert!(published.resources_held);
+            let wake = &n.reconciliation_requested;
+            assert!(wake.notified().now_or_never().is_some());
+            hooks.fail_next_failed_commit.store(true, Ordering::SeqCst);
+            assert!(handle
+                .check_authority(authority(published.clone()))
+                .await
+                .is_err());
+            assert!(wake.notified().now_or_never().is_none());
+            handle.check_authority(authority(published)).await.unwrap();
+            assert_eq!(hooks.inventory().await.unwrap().len(), 1);
+        } else {
+            handle.reap_orphan(runtime).await.unwrap();
+            assert!(hooks.inventory().await.unwrap().is_empty());
+        }
+        assert_eq!(hooks.published.lock().unwrap().as_ref(), Some(&released));
+        handle
+            .check_authority(authority(released.clone()))
+            .await
+            .unwrap();
+        assert!(hooks.inventory().await.unwrap().is_empty());
+        assert_eq!(n.used(), Resources::default());
+        assert_eq!(handle.view(), (released, Some(Durability::Published)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_timeout_retains_unconfirmed_or_exclusive_resources() {
+    for exclusive_device in [false, true] {
+        let (n, hooks) = node();
+        let n = n.with_operation_timeout(Duration::from_millis(50)).unwrap();
+        let running = if exclusive_device {
+            gpu_record(0, &card())
+        } else {
+            let mut running = record(0, true);
+            running.spec.access = Some(Default::default());
+            running
+        };
+        n.restore_execution(&running, &running.runtime.id).unwrap();
+        let handle = crate::controller::spawn_restored(running.clone(), n.services.clone());
+        handle.sync().await.unwrap();
+        hooks.stall_next_remove.store(true, Ordering::SeqCst);
+
+        assert!(handle.delete().await.is_err());
+        assert!(handle.view().0.resources_held);
+        assert_eq!(n.used(), running.spec.resources);
+    }
+}
+
+#[tokio::test]
+async fn released_failed_recovery_does_not_recharge_a_late_runtime() {
+    for (originally_held, exclusive_device, failover) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
+        let (n, hooks) = node();
+        let mut failed = if exclusive_device {
+            let mut released = gpu_record(0, &card());
+            released.state = adx_core::EnvironmentState::Failed;
+            released
+        } else {
+            record(0, false)
+        };
+        failed.resources_held = originally_held;
+        failed.spec.execution.failover = failover;
+        let quota = (!originally_held && !exclusive_device && !failover).then(|| {
+            adx_core::RuntimeFailure {
+                reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+                message: "test workspace quota exceeded".into(),
+                exit_code: None,
+                probe_failure: None,
+                quota: Some(adx_core::WorkspaceQuota {
+                    host_path: "/tmp/test-workspace".into(),
+                    quota_bytes: 1024,
+                    usage_bytes: 2048,
+                    sampled_at_unix_millis: 1,
+                }),
+            }
+        });
+        failed.failure = quota.clone();
+        let runtime = observed_runtime(&failed);
+        hooks.actual.lock().unwrap().push(runtime);
+        hooks.remove_times_out.store(true, Ordering::SeqCst);
+
+        assert!(n.reconcile(vec![failed.clone()]).await.is_err());
+        let expected = if exclusive_device || failover {
+            failed.spec.resources
+        } else {
+            Resources::default()
+        };
+        assert_eq!(n.used(), expected);
+        assert_eq!(hooks.inventory().await.unwrap().len(), 1);
+        let quota_replay = quota.map(|quota| {
+            let handle = n
+                .environment(failed.spec.clone(), failed.assignment.clone())
+                .unwrap();
+            (handle, quota)
+        });
+        if let Some((handle, quota)) = &quota_replay {
+            assert!(handle.terminate(quota.clone()).await.is_err());
+            failed = handle.view().0;
+            assert_eq!(failed.state, adx_core::EnvironmentState::Failed);
+            assert_eq!(failed.failure.as_ref(), Some(quota));
+            assert!(!failed.resources_held);
+        }
+        if originally_held && !failover {
+            let published = hooks.published.lock().unwrap().clone().unwrap();
+            assert_eq!(published.revision, failed.revision + 1);
+            assert!(!published.resources_held);
+            failed = published;
+        }
+
+        hooks.remove_times_out.store(false, Ordering::SeqCst);
+        let revision = failed.revision;
+        n.reconcile(vec![failed]).await.unwrap();
+        assert!(hooks.inventory().await.unwrap().is_empty());
+        assert_eq!(n.used(), Resources::default());
+        if let Some((handle, quota)) = quota_replay {
+            assert_eq!(
+                handle.terminate(quota).await.unwrap().record.revision,
+                revision
+            );
+        }
+    }
+}

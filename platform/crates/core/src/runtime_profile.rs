@@ -11,6 +11,9 @@ use std::{
 pub struct RuntimeProfile {
     pub rootfs: Rootfs,
     pub bootstrap: Bootstrap,
+    /// Deployment only. Environment RPCs carry just the selected bootstrap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_bootstrap: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
@@ -53,6 +56,10 @@ fn absolute(value: &str) -> bool {
 }
 pub const INIT_ENTRY: &str = "/__adx_init/adx-init";
 pub const EXECD_ENTRY: &str = "/__adx/usr/local/bin/adx-execd";
+
+pub fn uses_vm_bootstrap(runtime: &str) -> bool {
+    matches!(runtime, "kata" | "firecracker" | "firecracker-pvm")
+}
 
 pub fn bind_entry(runtime: &str) -> Option<&'static str> {
     match runtime {
@@ -108,6 +115,12 @@ impl RuntimeProfile {
         if self.bootstrap.r#type == "bind" {
             if let Some(entry) = bind_entry(runtime) {
                 self.bootstrap.entrypoint = vec![entry.into()];
+            } else if uses_vm_bootstrap(runtime) {
+                if let Some(drive) = self.vm_bootstrap.take() {
+                    self.bootstrap.r#type = "erofs".into();
+                    self.bootstrap.root = drive;
+                    self.bootstrap.entrypoint = vec![EXECD_ENTRY.into()];
+                }
             }
         }
     }
@@ -148,6 +161,9 @@ impl RuntimeProfile {
         };
         if !rootfs_source
             || !bootstrap_source
+            || self.vm_bootstrap.as_ref().is_some_and(|path| {
+                self.bootstrap.r#type != "bind" || !absolute(path) || *path == self.rootfs.path
+            })
             || !matching_sources
             || self.rootfs.runtime_class.trim().is_empty()
             || !absolute(&self.bootstrap.target)

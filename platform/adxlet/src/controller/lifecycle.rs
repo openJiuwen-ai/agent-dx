@@ -700,21 +700,25 @@ impl Controller {
         }
         self.capture_preparation = None;
         self.transition(Event::Pause)?;
-        let retired = self
-            .services
-            .routes
-            .retire(&self.record)
-            .await
-            .and_then(|()| {
-                if tokio::time::Instant::now() >= deadline {
-                    Err(Error::Unavailable(
-                        "pause deadline exceeded before checkpoint".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            });
-        if let Err(error) = retired {
+        // Before capture, a failed detach can roll back to this execution. A
+        // suspension preserves any runtime gate when that happens.
+        let preserve_gate =
+            self.services.routes.runtime_admission(&self.record).await == Some(true);
+        let detached = if preserve_gate {
+            self.services.routes.suspend(&self.record).await
+        } else {
+            self.services.routes.retire(&self.record).await
+        };
+        let detached = detached.and_then(|()| {
+            if tokio::time::Instant::now() >= deadline {
+                Err(Error::Unavailable(
+                    "pause deadline exceeded before checkpoint".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = detached {
             let abort = services
                 .cooperation
                 .abort_unstarted(&self.record, &request.operation_id)
@@ -763,7 +767,7 @@ impl Controller {
         // Withdraw the old IP before sandboxd can reuse it. Resume installs
         // the policy from the retained spec for its new execution.
         if self.record.spec.access.is_some() {
-            self.services.drop_egress(&self.record.spec.id).await;
+            let _ = self.services.drop_egress(&self.record.spec.id).await;
         }
         // Source deletion must be confirmed before releasing local resources.
         if let Err(error) = self.services.runtime.remove(&self.record.runtime.id).await {
@@ -907,6 +911,7 @@ impl Controller {
             )
             .map_err(ResumeFailure::admission)?;
         self.record.runtime.id = runtime_id;
+        let previous_hash = self.record.runtime.control_token_hash.take();
         self.held = true;
         self.record.resources_held = true;
         self.transition(Event::Resume)?;
@@ -920,7 +925,7 @@ impl Controller {
         let mut execution_admitted = false;
         let submissions = self.submissions.clone();
         let initialization = async {
-            self.services.readiness.expect_runtime(&self.record)?;
+            let token = self.prepare_runtime_control()?;
             let execution = self
                 .services
                 .sink
@@ -928,12 +933,16 @@ impl Controller {
                 .await
                 .map_err(ResumeFailure::admission)?;
             execution_admitted = true;
+            let launch = crate::RuntimeLaunch {
+                spec: &execution,
+                control_token: Some(&token),
+            };
             let runtime_started = Instant::now();
             self.record.runtime.ip = Some(if let Some(envelope) = memory {
                 self.services
                     .runtime
                     .restore_from_with_memory(
-                        &execution,
+                        launch,
                         &self.record.runtime.id,
                         self.record.assignment.generation,
                         &self.record.assignment.devices,
@@ -950,7 +959,7 @@ impl Controller {
                 self.services
                     .runtime
                     .restore_from(
-                        &execution,
+                        launch,
                         &self.record.runtime.id,
                         self.record.assignment.generation,
                         &self.record.assignment.devices,
@@ -1013,6 +1022,7 @@ impl Controller {
                         // Admission refused before granting this attempt. Keep
                         // the previous identity for the next Paused retry.
                         self.record.runtime.id = previous_runtime_id;
+                        self.record.runtime.control_token_hash = previous_hash;
                     }
                     self.transition(Event::Rollback)?;
                 }

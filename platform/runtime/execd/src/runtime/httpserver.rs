@@ -320,6 +320,11 @@ async fn handle_one_request(
             parse_header(&head, "tracestate").as_deref(),
         )
     });
+    // Sampling is known only after extracting the incoming trace context.
+    let invoke_start = (trace_method == "POST"
+        && request_path(&trace_path) == "/invoke"
+        && trace.as_ref().is_some_and(|span| span.is_recording()))
+    .then(Instant::now);
     let request = async {
         let (method, path) = parse_request_line(&head);
         adx_observability::trace::attribute(
@@ -335,18 +340,18 @@ async fn handle_one_request(
         let auth = parse_header(&head, "x-auth");
         let trace_id = parse_header(&head, "x-trace-id").unwrap_or_default();
         let route = request_path(&path);
-        execd_info!(
-        "[execd-http] request method={} path={} body_mode={} content_len={} initial_body={} trace={}",
-        method,
-        route,
-        body_mode.label(),
-        body_mode
-            .expected_len()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "-".to_string()),
-        buf[header_end..].len(),
-        trace_id
-    );
+        super::logging::log(super::logging::Level::Access, format_args!(
+            "[execd-http] request method={} path={} body_mode={} content_len={} initial_body={} trace={}",
+            method,
+            route,
+            body_mode.label(),
+            body_mode
+                .expected_len()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            buf[header_end..].len(),
+            trace_id
+        ));
 
         // Health checks do not need a body.
         if method == "GET" && route == "/healthz" {
@@ -360,7 +365,7 @@ async fn handle_one_request(
         if method == "GET" && route == "/metrics" {
             let metrics = super::cmd::command_metrics();
             let body = format!(
-            "command_records {}\ncommand_running {}\ncommand_completed {}\ncommand_result_bytes {}\ncommand_result_truncated_total {}\ncommand_record_expired_total {}\ncommand_id_conflict_total {}\ncommand_watch_connections {}\ncommand_output_pipes {}\ncommand_output_drain_timeout_total {}\ncommand_output_read_error_total {}\n",
+            "command_records {}\ncommand_running {}\ncommand_completed {}\ncommand_result_bytes {}\ncommand_result_truncated_total {}\ncommand_record_expired_total {}\ncommand_id_conflict_total {}\ncommand_watch_connections {}\ncommand_output_pipes {}\ncommand_output_drain_timeout_total {}\ncommand_output_read_error_total {}\nexecd_access_log_dropped_total {}\nexecd_stdout_log_dropped_total {}\nexecd_stderr_log_dropped_total {}\n",
             metrics.records,
             metrics.running,
             metrics.completed,
@@ -372,6 +377,9 @@ async fn handle_one_request(
             metrics.output_pipes,
             metrics.output_drain_timeout_total,
             metrics.output_read_error_total,
+            super::logging::ACCESS_DROPPED.load(Ordering::Relaxed),
+            super::logging::STDOUT_DROPPED.load(Ordering::Relaxed),
+            super::logging::STDERR_DROPPED.load(Ordering::Relaxed),
         );
             return write_resp(sock, 200, &body).await;
         }
@@ -500,7 +508,8 @@ async fn handle_one_request(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if let Some(operation) = super::dispatch::normalize_environment_action(&action) {
+        let operation = super::dispatch::normalize_environment_action(&action);
+        if let Some(operation) = operation {
             adx_observability::trace::attribute("rpc.method", operation.to_owned());
             if operation == "cmd_run" && parsed.get("args").is_some_and(|args| !args.is_object()) {
                 let error = super::dispatch::exec_argument_error("args must be an object".into());
@@ -510,8 +519,17 @@ async fn handle_one_request(
         let kw = json_args_to_kwargs(parsed.get("args"));
         let request_id = request_id_from(&head, &parsed);
 
-        let resp = execute_invoke(request_id, action, kw, trace_id).await;
-        write_resp(sock, resp.status, &resp.body).await
+        let timing = invoke_start.filter(|_| operation == Some("cmd_get"));
+        let resp = execute_invoke(
+            request_id,
+            action,
+            kw,
+            trace_id,
+            operation,
+            timing.is_some(),
+        )
+        .await;
+        write_json_response(sock, resp.status, &resp.body, timing).await
     };
     match trace {
         Some(trace) => trace.run_result(request).await,
@@ -1243,13 +1261,19 @@ async fn execute_invoke(
     action: String,
     kw: BTreeMap<String, rmpv::Value>,
     trace_id: String,
+    normalized_action: Option<&'static str>,
+    timed: bool,
 ) -> CachedResponse {
-    let normalized_action = super::dispatch::normalize_environment_action(&action);
     // Blocking pool threads do not inherit the task's OTel context. Capture it
     // before the hop so dispatch logs keep the request trace.
     let context = adx_observability::trace::current_context();
+    let queued = timed.then(Instant::now);
     let result = tokio::task::spawn_blocking(move || {
+        let queue_time = queued.map(|start| start.elapsed());
         adx_observability::trace::attach_context(&context, || {
+            if let Some(elapsed) = queue_time {
+                super::record_micros("execd.blocking_queue_us", elapsed);
+            }
             super::dispatch::execute_environment_action_once(
                 request_id.as_deref(),
                 &action,
@@ -2179,6 +2203,15 @@ async fn write_resp(
     status: u16,
     body: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_json_response(sock, status, body, None).await
+}
+
+async fn write_json_response(
+    sock: &mut tokio::net::TcpStream,
+    status: u16,
+    body: &str,
+    invoke_start: Option<Instant>,
+) -> Result<(), Box<dyn std::error::Error>> {
     record_http_status(status);
     let reason = match status {
         200 => "OK",
@@ -2199,7 +2232,25 @@ async fn write_resp(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
         body.len()
     );
-    sock.write_all(resp.as_bytes()).await?;
+    let mut bytes = resp.as_bytes();
+    if let Some(invoke_start) = invoke_start {
+        // Keep the common single write. If the socket accepts only a prefix,
+        // finish the headers before timing any remaining response body.
+        let write_start = Instant::now();
+        let written = sock.write(bytes).await?;
+        let header_end = resp.len() - body.len();
+        if written < header_end {
+            sock.write_all(&bytes[written..header_end]).await?;
+        }
+        let headers = Instant::now();
+        bytes = &bytes[written.max(header_end)..];
+        super::record_micros(
+            "execd.response_headers_us",
+            headers.duration_since(invoke_start),
+        );
+        super::record_micros("execd.header_write_us", headers.duration_since(write_start));
+    }
+    sock.write_all(bytes).await?;
     sock.flush().await?;
     Ok(())
 }

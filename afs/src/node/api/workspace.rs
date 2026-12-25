@@ -23,7 +23,7 @@ use axum::{
     },
     http::{HeaderMap, StatusCode, header::RETRY_AFTER},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -312,6 +312,7 @@ impl WorkspaceApi {
     pub(crate) fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/healthz", get(health))
+            .route("/v1/workspace-locations/resolve", post(resolve_paths))
             .route("/v1/workspaces", get(list).post(create))
             .route("/v1/workspaces/{owner}", get(lookup).delete(delete))
             .route("/v1/workspaces/{owner}/quota", get(quota).put(update_quota))
@@ -332,6 +333,10 @@ impl WorkspaceApi {
             .get("x-request-id")
             .and_then(|value| value.to_str().ok())
             .filter(|id| {
+                // Resolve uses the ADX request ID only for log correlation.
+                if operation == "resolve" {
+                    return !id.trim().is_empty() && id.len() <= 256;
+                }
                 !id.is_empty()
                     && id.len() <= 128
                     && id
@@ -339,12 +344,18 @@ impl WorkspaceApi {
                         .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
             })
             .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        let unavailable = if operation == "resolve" {
+            "meta_unavailable"
+        } else {
+            "owner_node_unavailable"
+        };
         let work_request_id = request_id.clone();
         let this = self.clone();
         let work = bridge::spawn_blocking(move || {
             // A request queued behind blocked work must not start after its caller gave up.
             if Instant::now() >= deadline {
-                return Err(ApiError::home(
+                return Err(ApiError::unavailable(
+                    unavailable,
                     "workspace operation expired before it started",
                 ));
             }
@@ -353,8 +364,11 @@ impl WorkspaceApi {
         });
         let result = match tokio::time::timeout(self.timeout(), work).await {
             Ok(Ok(result)) => result,
-            Ok(Err(error)) => Err(ApiError::home(error)),
-            Err(_) => Err(ApiError::home("workspace operation timed out")),
+            Ok(Err(error)) => Err(ApiError::unavailable(unavailable, error)),
+            Err(_) => Err(ApiError::unavailable(
+                unavailable,
+                "workspace operation timed out",
+            )),
         };
         let (owner_label, owner) = owner
             .as_deref()
@@ -362,7 +376,10 @@ impl WorkspaceApi {
         let response = match result {
             Ok((status, value)) => {
                 let status_code = status.as_u16();
-                if matches!(operation, "health" | "lookup" | "list" | "quota") {
+                if matches!(
+                    operation,
+                    "health" | "lookup" | "list" | "quota" | "resolve"
+                ) {
                     afs_logging::debug!("Workspace {operation}{owner_label}{owner} succeeded (HTTP {status_code})";
                         "request_id" => request_id.as_str());
                 } else if operation != "delete" {
@@ -374,7 +391,10 @@ impl WorkspaceApi {
             Err(error) => {
                 let status = error.status.as_u16();
                 let reason = error.log_reason();
-                if error.status == StatusCode::INTERNAL_SERVER_ERROR {
+                if operation == "resolve" && error.status == StatusCode::NOT_FOUND {
+                    afs_logging::debug!("No workspace matched the supplied paths";
+                        "request_id" => request_id.as_str());
+                } else if error.status == StatusCode::INTERNAL_SERVER_ERROR {
                     afs_logging::error!("Workspace {operation}{owner_label}{owner} failed (HTTP {status}): {reason}";
                         "request_id" => request_id.as_str());
                 } else {
@@ -828,6 +848,60 @@ impl WorkspaceApi {
             .as_ref()
             .map(|outlet| outlet.public_root.join(owner))
             .unwrap_or_default()
+    }
+
+    // Placement needs one authoritative location, not Home attributes or an outlet probe.
+    fn resolve_paths(&self, paths: &[String]) -> ApiResult {
+        if paths.is_empty()
+            || paths.iter().any(|path| {
+                !path.starts_with('/')
+                    || path.len() > 4096
+                    || path.chars().any(char::is_control)
+                    || path.split('/').any(|part| matches!(part, "." | ".."))
+            })
+        {
+            return Err(ApiError::invalid(
+                "expected absolute paths without traversal",
+            ));
+        }
+        let outlet = self
+            .node
+            .config
+            .outlet
+            .as_ref()
+            .ok_or_else(ApiError::missing)?;
+        let mut owner = None;
+        let mut expected_home = None;
+        for path in paths {
+            let Some((name, home)) = outlet_owner(outlet, std::path::Path::new(path)) else {
+                continue;
+            };
+            validate_owner(name)?;
+            if owner.replace(name).is_some_and(|previous| previous != name) {
+                return Err(ApiError::conflict("paths reference multiple workspaces"));
+            }
+            if let Some(home) = home
+                && expected_home
+                    .replace(home)
+                    .is_some_and(|previous| previous != home)
+            {
+                return Err(ApiError::conflict("paths reference different Homes"));
+            }
+        }
+        let owner = owner.ok_or_else(ApiError::missing)?;
+        let id = root_id_from_name(OsStr::new(owner)).map_err(ApiError::invalid_error)?;
+        let location = self
+            .meta
+            .lookup_root(&id)
+            .map_err(ApiError::meta)?
+            .ok_or_else(ApiError::missing)?;
+        if expected_home.is_some_and(|home| home != location.home_node_id) {
+            return Err(ApiError::conflict("path does not match the current Home"));
+        }
+        Ok((
+            StatusCode::OK,
+            json!({"owner":owner, "node_id":location.home_node_id, "state":"ready"}),
+        ))
     }
 
     fn lookup(&self, owner: String, deadline: Instant, request_id: &str) -> ApiResult {
@@ -1514,6 +1588,45 @@ async fn create(
     })
     .await
 }
+#[derive(Deserialize)]
+struct ResolvePaths {
+    paths: Vec<String>,
+}
+
+/// Recognize only paths published by the outlet. Never follow caller-supplied links.
+fn outlet_owner<'a>(
+    outlet: &crate::config::OutletConfig,
+    path: &'a std::path::Path,
+) -> Option<(&'a str, Option<&'a str>)> {
+    // The more specific root owns its whole subtree, even for incomplete paths.
+    let nested_public = outlet.public_root.starts_with(&outlet.import_root)
+        && path.starts_with(&outlet.public_root);
+    if !nested_public && let Ok(relative) = path.strip_prefix(&outlet.import_root) {
+        let mut parts = relative.iter();
+        let home = parts.next()?.to_str()?;
+        if home == mirror::LEGACY_MOUNT_DIR {
+            return Some((parts.next()?.to_str()?, None));
+        }
+        if crate::config::is_safe_node_id(home) && parts.next()? == "users" {
+            return Some((parts.next()?.to_str()?, Some(home)));
+        }
+        return None;
+    }
+    let relative = path.strip_prefix(&outlet.public_root).ok()?;
+    Some((relative.iter().next()?.to_str()?, None))
+}
+
+async fn resolve_paths(
+    State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
+    body: Result<Json<ResolvePaths>, JsonRejection>,
+) -> Response {
+    api.execute("resolve", None, &headers, move |api, _| {
+        api.resolve_paths(&body.map_err(ApiError::invalid_body)?.paths)
+    })
+    .await
+}
+
 async fn lookup(
     State(api): State<Arc<WorkspaceApi>>,
     headers: HeaderMap,

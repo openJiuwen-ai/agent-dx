@@ -433,6 +433,12 @@ message DeniedHostPath {
   string comment = 3;
   // When the path first became denied; an overwrite keeps the original moment.
   uint64 created_at_unix_millis = 4;
+  // Optional caller-supplied detail returned verbatim on create rejection.
+  DenialDetail denial = 5;
+}
+message DenialDetail {
+  string code = 1;
+  string message = 2;
 }
 // Every frame is a complete policy view: the entry set is bounded, so a caller
 // replaces its cache atomically instead of tracking deltas.
@@ -449,6 +455,8 @@ message AddDeniedHostPathRequest {
   string path = 2;
   string reason = 3;
   string comment = 4;
+  // Optional caller-supplied detail; absent preserves the legacy denial.
+  DenialDetail denial = 5;
 }
 message AddDeniedHostPathResponse {
   DeniedHostPath entry = 1;

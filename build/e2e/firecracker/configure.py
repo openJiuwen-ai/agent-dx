@@ -465,7 +465,6 @@ for service in deployment["services"]:
             "advertised_address": os.getenv(
                 "ADX_E2E_RUNTIME_CONTROL_ADDRESS", "http://10.231.16.1:19003"
             ),
-            "key_file": str(RUN / "runtime-control-key"),
         }
         c["checkpoint_storage"] = {
             "kind": "s3",

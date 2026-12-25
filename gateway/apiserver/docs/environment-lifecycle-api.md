@@ -49,7 +49,10 @@ policy requires `maxAttempts` from 1 through 4294967295, a positive
 `initialBackoffSeconds`, and `maxBackoffSeconds >= initialBackoffSeconds`.
 
 Rootfs values overlay the deployment Runtime Environment. Omitted fields inherit
-the deployment default; `runtime` and `readonly` replace only those fields, while
+the deployment default. The runtime also selects the deployment-owned launcher.
+On standard local bind deployments, `kata`, `firecracker` and `firecracker-pvm`
+use the configured read-only EROFS drive at `/__adx`. Requests cannot supply
+the drive path or mount over this directory. The `readonly` option applies to the rootfs, while
 an explicit Image, S3 or Local source replaces the source. Adxlet still
 requires the deployment-owned source, bootstrap and environment to match the
 local node when no source replacement was requested.
@@ -676,6 +679,18 @@ Server after configuration changes; existing Environments and their resume paths
 are not rewritten. This endpoint does not mount shared storage or coordinate
 multiple sandboxes accessing the same directory.
 
+
+With Workspace affinity enabled, Environment creation first checks authorized
+Local sources against `workspace_affinity.root`. If none match, the API Server
+sends their paths to the configured Workspace service for a single batch lookup.
+Either lookup counts against `createTimeoutSeconds`. If the create budget expires
+during lookup, the API Server returns HTTP 504 before dispatch or SSE acceptance.
+A unique Home may add a soft node preference. Failure of this additional lookup
+leaves placement unchanged under both error policies. It never rewrites a
+mount, grants access or overrides a required placement constraint.
+Once Coordinator assigns a node and creation is pending, a retry with the same
+tenant, Environment ID and request ID retains the original node preferences
+for Local mounts. Changes to mounts or required placement still conflict.
 
 For runsc host/Volume bind mounts, callers may explicitly request
 `options: ["rw", "disable_file_handle_sharing"]`. The component preparing the source normalizes
