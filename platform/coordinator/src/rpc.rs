@@ -539,6 +539,12 @@ impl State {
             .get(id)
             .is_some_and(|node| node.process_maintenance.is_some())
     }
+    fn is_unregistered_session(&self, id: &str, session: &str) -> bool {
+        self.nodes.get(id).is_some_and(|node| {
+            node.retirement.as_ref().is_some_and(|r| r.unregistered)
+                && node.session.as_ref().is_some_and(|s| s.id == session)
+        })
+    }
     /// A node that registered during this process's life and then went
     /// silent: its silence is evidence, exactly as before relay-01.
     fn heartbeat_expired(&self, id: &str, timeout: Duration) -> bool {
@@ -3012,10 +3018,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             }
             let mut state = service.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
-            if state.nodes.get(&r.node_id).is_some_and(|n| {
-                n.retirement.as_ref().is_some_and(|r| r.unregistered)
-                    && n.session.as_ref().is_some_and(|s| s.id == r.session_id)
-            }) {
+            if state.is_unregistered_session(&r.node_id, &r.session_id) {
                 return Err(Status::failed_precondition("unregistered node session"));
             }
             if state
@@ -3109,6 +3112,9 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     inspected =
                         live.inspected && live.last_seen.elapsed() < service.0.heartbeat_timeout;
                 } else if live.last_seen.elapsed() < service.0.heartbeat_timeout
+                    // An upgrade can retain a departed node past unregister.
+                    // Heartbeat loss alone still allows the old session to return.
+                    && !(live.expired && state.is_unregistered_session(&r.node_id, &live.session))
                     && predecessor.as_ref().is_none_or(|proof| {
                         proof.session_id != live.session
                             || (!proof.pod_replaced
