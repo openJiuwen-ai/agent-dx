@@ -250,8 +250,13 @@ fn inherit_template(
                 weight: 1,
             });
         }
-        require_shared_storage(policy, &snapshot.artifact.storage);
-        if scoped {
+        require_label(policy, "ADX_CHECKPOINT_STORAGE", &snapshot.artifact.storage);
+        if let Some(capability) = crate::storage::ownerfs_capability(
+            &snapshot.artifact.storage,
+            &snapshot.artifact.scope,
+        )? {
+            require_label(policy, crate::storage::OWNERFS_LABEL, &capability);
+        } else if scoped {
             require_label(policy, "ADX_CHECKPOINT_SCOPE", &snapshot.artifact.scope);
         }
     }
@@ -353,10 +358,6 @@ fn has_placement(policy: &pb::SchedulingPolicy, shared_pause: bool) -> bool {
         || !policy.preferred_anti_affinity.is_empty()
         || !policy.topology_spread.is_empty()
         || !policy.placement_groups.is_empty()
-}
-
-fn require_shared_storage(policy: &mut pb::SchedulingPolicy, storage: &str) {
-    require_label(policy, "ADX_CHECKPOINT_STORAGE", storage);
 }
 
 fn require_label(policy: &mut pb::SchedulingPolicy, key: &str, value: &str) {
@@ -1112,7 +1113,7 @@ mod tests {
                 _ => continue,
             }
             request.scheduling = Some(policy.clone());
-            require_shared_storage(&mut policy, "juicefs");
+            require_label(&mut policy, "ADX_CHECKPOINT_STORAGE", "juicefs");
             let normalized = inherit_template(request, &snapshot, None).unwrap();
             let actual: pb::SchedulingPolicy = normalized.scheduling.into();
             assert_eq!(actual, policy, "{field}");
@@ -1340,9 +1341,9 @@ mod tests {
                     ..Default::default()
                 });
             }
-            require_shared_storage(&mut policy, "shared-fs");
+            require_label(&mut policy, "ADX_CHECKPOINT_STORAGE", "shared-fs");
             let normalized = policy.clone();
-            require_shared_storage(&mut policy, "shared-fs");
+            require_label(&mut policy, "ADX_CHECKPOINT_STORAGE", "shared-fs");
             assert_eq!(policy, normalized);
             assert!(policy.required_node.iter().all(|alternative| {
                 alternative

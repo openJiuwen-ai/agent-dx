@@ -399,6 +399,11 @@ impl Session {
     }
 }
 pub(crate) fn artifact_key(a: &CheckpointArtifact) -> String {
+    if adx_checkpoint_storage::parse_afs_scope(&a.scope).is_ok() {
+        // This new backend has no legacy keys. Its canonical scope is the
+        // physical store identity, independent of a configurable alias.
+        return format!("\0{}:{}", a.scope, a.location);
+    }
     format!("{}:{}", a.storage, a.location)
 }
 pub(crate) fn record_artifacts(r: &EnvironmentRecord) -> Vec<CheckpointArtifact> {
@@ -423,7 +428,53 @@ pub(super) fn hold_key(a: &Assignment) -> String {
 }
 
 pub(crate) fn same_artifact(a: &CheckpointArtifact, b: &CheckpointArtifact) -> bool {
-    a.storage == b.storage && a.location == b.location
+    ownerfs_artifacts_match(a, b)
+        .unwrap_or_else(|| a.storage == b.storage && a.location == b.location)
+}
+
+fn ownerfs_artifacts_match(a: &CheckpointArtifact, b: &CheckpointArtifact) -> Option<bool> {
+    if adx_checkpoint_storage::parse_afs_scope(&a.scope).is_ok()
+        && adx_checkpoint_storage::parse_afs_scope(&b.scope).is_ok()
+    {
+        return Some(a.scope == b.scope && a.location == b.location);
+    }
+    None
+}
+
+pub(crate) fn scoped_artifacts_alias(a: &CheckpointArtifact, b: &CheckpointArtifact) -> bool {
+    ownerfs_artifacts_match(a, b).unwrap_or_else(|| a.aliases(b))
+}
+
+#[cfg(test)]
+mod ownerfs_tests {
+    use super::*;
+
+    #[test]
+    fn ownerfs_registry_keys_track_physical_store_instance() {
+        let first = CheckpointArtifact {
+            storage: "afs-checkpoints".into(),
+            location: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".into(),
+            size_bytes: 1,
+            scope: "afs-ownerfs:v1:aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa:aaaaaaaa-3333-4333-8333-aaaaaaaaaaaa".into(),
+        };
+        let mut second = first.clone();
+        second.scope = "afs-ownerfs:v1:aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa:aaaaaaaa-4444-4444-8444-aaaaaaaaaaaa".into();
+        assert_ne!(artifact_key(&first), artifact_key(&second));
+        assert!(!same_artifact(&first, &second));
+
+        let mut renamed = first.clone();
+        renamed.storage = "renamed-afs-checkpoints".into();
+        assert_eq!(artifact_key(&first), artifact_key(&renamed));
+        assert!(same_artifact(&first, &renamed));
+
+        let mut legacy = first.clone();
+        legacy.scope.clear();
+        assert_eq!(
+            artifact_key(&legacy),
+            format!("afs-checkpoints:{}", first.location)
+        );
+        assert!(same_artifact(&first, &legacy));
+    }
 }
 
 pub(super) fn record_references_from_stored(r: &StoredEnvironment) -> Vec<CheckpointArtifact> {

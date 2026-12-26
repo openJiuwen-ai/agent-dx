@@ -231,6 +231,7 @@ pub enum StoreOperation {
     MarkRootTombstonesIsolated,
     /// Appended last: earlier variant indexes are on disk.
     UpdateRootQuota,
+    RegisterCheckpointStore,
 }
 
 impl StoreOperation {
@@ -266,6 +267,7 @@ impl StoreOperation {
             Self::ClearRootTombstones => "clear_root_tombstones",
             Self::MarkRootTombstonesIsolated => "mark_root_tombstones_isolated",
             Self::UpdateRootQuota => "update_root_quota",
+            Self::RegisterCheckpointStore => "register_checkpoint_store",
             Self::DfsSetXattr => "dfs_set_xattr",
             Self::DfsRemoveXattr => "dfs_remove_xattr",
             Self::DfsAcquireWriteLease => "dfs_acquire_write_lease",

@@ -1,4 +1,5 @@
 //! Checkpoint data access and authoritative reclamation for node-local, S3, and shared filesystems.
+mod afs_ownerfs;
 pub mod cache;
 pub mod execd;
 mod filesystem;
@@ -6,6 +7,7 @@ mod object;
 mod orphans;
 pub mod reclaim;
 use adx_core::{CheckpointArtifact, Error, Result};
+pub use afs_ownerfs::{afs_ownerfs_capability, parse_afs_scope, AfsStoreIdentity};
 use async_trait::async_trait;
 pub use filesystem::FilesystemCheckpointStore;
 pub use object::ObjectCheckpointStore;
@@ -43,6 +45,24 @@ pub trait CheckpointAccess: Send + Sync {
     /// unpinned remote configurations must not participate in delegation.
     fn shared_scope(&self) -> Option<&str> {
         None
+    }
+    /// AFS target capability, distinct from an artifact scope.
+    fn afs_ownerfs_capability(&self) -> Option<&str> {
+        None
+    }
+    /// Register the local OwnerFS store before advertising this backend.
+    async fn register_afs_ownerfs(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Locally owned namespace identity (alias, scope); never an imported store.
+    fn ownerfs_checkpoint_identity(&self) -> Option<(&str, &str)> {
+        None
+    }
+    /// Reclaim an instance-local checkpoint after Coordinator authorization.
+    async fn reclaim_owner_checkpoint(&self, _artifact: &CheckpointArtifact) -> Result<()> {
+        Err(Error::Invalid(
+            "checkpoint backend has no OwnerFS reclaim authority".into(),
+        ))
     }
     fn validate_policy(&self, policy: adx_core::lifecycle::CheckpointStorage) -> Result<()> {
         if policy == adx_core::lifecycle::CheckpointStorage::Shared
@@ -302,6 +322,11 @@ impl CheckpointAccess for LocalCheckpointStore {
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StorageConfig {
+    AfsOwnerfs {
+        alias: String,
+        root: PathBuf,
+        socket: PathBuf,
+    },
     DistributedFs {
         alias: String,
         mount_root: PathBuf,
@@ -358,6 +383,13 @@ impl StorageConfig {
     fn build_owned(self, owner: Option<(String, String)>) -> Result<Arc<dyn CheckpointAccess>> {
         let scope = self.shared_scope().unwrap_or_default();
         match self {
+            Self::AfsOwnerfs {
+                alias,
+                root,
+                socket,
+            } => Ok(Arc::new(afs_ownerfs::AfsOwnerfsStore::new(
+                alias, root, socket,
+            )?)),
             Self::DistributedFs {
                 alias,
                 mount_root,

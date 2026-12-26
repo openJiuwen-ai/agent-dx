@@ -82,7 +82,16 @@ service NodeService {
   rpc CreateSnapshot(CreateSnapshotRequest) returns (CreateSnapshotResponse);
   rpc CollectSnapshot(CollectSnapshotRequest) returns (CollectSnapshotResponse);
   rpc CollectCheckpointCleanup(CollectCheckpointCleanupRequest) returns (CollectCheckpointCleanupResponse);
+  rpc ReclaimOwnerCheckpoint(ReclaimOwnerCheckpointRequest) returns (ReclaimOwnerCheckpointResponse);
 }
+
+// Coordinator-only physical reclamation at the exact configured storage owner.
+message ReclaimOwnerCheckpointRequest {
+  CheckpointArtifact artifact = 1;
+  string node_session_id = 2;
+  uint64 coordinator_epoch = 3;
+}
+message ReclaimOwnerCheckpointResponse { CheckpointArtifact artifact = 1; }
 
 message NodeGetEnvironmentControlRequest {
   Assignment assignment = 1;

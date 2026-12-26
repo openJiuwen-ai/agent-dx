@@ -5,6 +5,31 @@ use afs_error::Result;
 use std::path::Component;
 
 pub(super) fn validate(role: Role, cfg: &Config) -> Result<()> {
+    if let Some(checkpoint) = &cfg.checkpoint_store {
+        let paths = [
+            &checkpoint.socket_path,
+            &checkpoint.data_root,
+            &checkpoint.import_root,
+        ];
+        if role != Role::Node
+            || !cfg.ownerfs
+            || cfg.auth_mode != super::AuthMode::Mtls
+            || paths
+                .iter()
+                .any(|path| !crate::checkpoint::valid_export_path(path))
+            || !crate::checkpoint::valid_export_path(&checkpoint.export_path)
+            || !cfg.tls_encryption_enabled
+            || !crate::checkpoint::export_owned_by(checkpoint.export_host, &cfg.id)
+            || checkpoint.import_root.starts_with(&checkpoint.data_root)
+            || checkpoint.data_root.starts_with(&checkpoint.import_root)
+            || checkpoint.socket_path.starts_with(&checkpoint.data_root)
+            || checkpoint.socket_path.starts_with(&checkpoint.import_root)
+        {
+            return Err(invalid(
+                "checkpoint_store requires an mTLS OwnerFs Node, an IP export, and separate absolute local paths",
+            ));
+        }
+    }
     if let Some(api) = &cfg.ownerfs_workspace_api {
         if role != Role::Node || !cfg.ownerfs || cfg.ownerfs_mount.is_none() || cfg.outlet.is_none()
         {

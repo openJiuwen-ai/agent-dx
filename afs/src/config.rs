@@ -162,6 +162,17 @@ pub struct WorkspaceApiConfig {
     pub listen: SocketAddr,
 }
 
+/// Optional private checkpoint import service on AFS Node only.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointStoreConfig {
+    pub socket_path: PathBuf,
+    pub data_root: PathBuf,
+    pub export_path: PathBuf,
+    pub import_root: PathBuf,
+    pub export_host: Ipv4Addr,
+}
+
 /// External object storage durability. Deployment of the S3 service is external
 /// to AFS. Credentials remain in the process environment or an administrator file.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -744,6 +755,7 @@ struct FileConfig {
     experimental_ownerfs_workspace_bind: Option<bool>,
     ownerfs_workspace_bind: Option<WorkspaceBindConfig>,
     ownerfs_workspace_api: Option<WorkspaceApiConfig>,
+    checkpoint_store: Option<CheckpointStoreConfig>,
     ownerfs_workspace_default_user: Option<String>,
     ownerfs_workspace_default_uid: Option<u32>,
     ownerfs_workspace_default_gid: Option<u32>,
@@ -915,6 +927,7 @@ pub struct Config {
     pub experimental_ownerfs_workspace_bind: bool,
     pub ownerfs_workspace_bind: Option<WorkspaceBindConfig>,
     pub ownerfs_workspace_api: Option<WorkspaceApiConfig>,
+    pub checkpoint_store: Option<CheckpointStoreConfig>,
     pub ownerfs_workspace_default_user: String,
     pub ownerfs_workspace_default_uid: Option<u32>,
     pub ownerfs_workspace_default_gid: Option<u32>,
@@ -1205,6 +1218,7 @@ impl Config {
                 .unwrap_or(false),
             ownerfs_workspace_bind: file.ownerfs_workspace_bind,
             ownerfs_workspace_api: file.ownerfs_workspace_api,
+            checkpoint_store: file.checkpoint_store,
             ownerfs_workspace_default_user: file
                 .ownerfs_workspace_default_user
                 .unwrap_or_else(|| "agentos".into()),

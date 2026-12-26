@@ -639,6 +639,13 @@ impl Heap for super::MetaKey {
             Self::DfsReplicationConfig
             | Self::DfsDurabilityPolicy
             | Self::DfsReplicaFailureConfig => Ok(()),
+            Self::CheckpointStore {
+                store_id,
+                incarnation,
+            } => {
+                c.value(store_id)?;
+                c.value(incarnation)
+            }
             Self::RootTombstone {
                 home_node_id,
                 root_id,
@@ -695,8 +702,17 @@ entity_heap!(
     DfsReference,
     DfsGc,
     DfsReplicaFailureConfig,
-    RootTombstone
+    RootTombstone,
+    CheckpointStore
 );
+fields_heap!(super::CheckpointStoreRecord {
+    store_id,
+    incarnation,
+    home_node_id,
+    home_session_id,
+    export_host,
+    export_path
+});
 impl Heap for super::WatchChange {
     fn heap(&self, c: &mut Charge) -> Result<()> {
         match self {

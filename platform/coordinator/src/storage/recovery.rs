@@ -140,6 +140,16 @@ pub(crate) fn checkpoint_requirements(
     Ok(required)
 }
 
+pub(crate) const OWNERFS_LABEL: &str = "ADX_CHECKPOINT_AFS_OWNERFS";
+
+pub(crate) fn ownerfs_capability(alias: &str, scope: &str) -> Result<Option<String>> {
+    if !scope.starts_with("afs-ownerfs:") {
+        return Ok(None);
+    }
+    adx_checkpoint_storage::parse_afs_scope(scope)?;
+    Ok(Some(adx_checkpoint_storage::afs_ownerfs_capability(alias)))
+}
+
 pub(crate) fn validate_checkpoint_target(
     spec: &EnvironmentSpec,
     checkpoint: &adx_core::RestorePoint,
@@ -153,17 +163,25 @@ pub(crate) fn validate_checkpoint_target(
         required.remove(RECOVERY_EXECD_BIND);
         required.remove(RECOVERY_EXECD_SHA256);
     }
+    let scope = &checkpoint.artifact.scope;
+    let backend_matches = match ownerfs_capability(&checkpoint.artifact.storage, scope)? {
+        Some(capability) => {
+            target.checkpoint_scopes.contains(&capability)
+                && target.node.labels.get(OWNERFS_LABEL) == Some(&capability)
+        }
+        None => {
+            target.checkpoint_scopes.contains(scope)
+                && target.node.labels.get("ADX_CHECKPOINT_SCOPE") == Some(scope)
+        }
+    };
     if (spec.runtime_class == "runsc"
         && spec.execd_bind().is_none()
         && target.node.labels.contains_key(RECOVERY_EXECD_BIND))
         || checkpoint.artifact.storage == "local"
         || checkpoint.artifact.scope.is_empty()
         || target.checkpoint_gc_fenced
-        || !target
-            .checkpoint_scopes
-            .contains(&checkpoint.artifact.scope)
+        || !backend_matches
         || target.node.labels.get("ADX_CHECKPOINT_STORAGE") != Some(&checkpoint.artifact.storage)
-        || target.node.labels.get("ADX_CHECKPOINT_SCOPE") != Some(&checkpoint.artifact.scope)
         || !target.node.runtime_classes.contains(&spec.runtime_class)
         || required
             .iter()

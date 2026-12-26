@@ -8,7 +8,11 @@ use std::{
 
 pub(crate) type Identity = (String, String);
 pub(crate) fn identity(a: &CheckpointArtifact) -> Identity {
-    (a.storage.clone(), a.location.clone())
+    if adx_checkpoint_storage::parse_afs_scope(&a.scope).is_ok() {
+        (a.scope.clone(), a.location.clone())
+    } else {
+        (a.storage.clone(), a.location.clone())
+    }
 }
 const HISTORY_CHANGES: usize = 4096;
 

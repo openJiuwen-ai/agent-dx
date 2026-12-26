@@ -90,7 +90,7 @@ async fn recovery_places_history_without_node_rpc_and_rejects_foreign_scope() {
     .unwrap();
     {
         let mut state = rpc.0.state.lock().await;
-        report_recovery_target(&mut state).await;
+        report_recovery_node(&mut state, "target").await;
         state.invalidate_node("source").await.unwrap();
     }
     let result = rpc.recover_environments().await;

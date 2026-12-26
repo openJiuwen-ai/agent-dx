@@ -1,5 +1,5 @@
 //! Durable outbox for checkpoint objects whose Environment has left the catalog.
-use super::*;
+use super::{artifacts::scoped_artifacts_alias, *};
 use adx_core::{CheckpointArtifact, CheckpointCleanup};
 
 /// Canonical request payload for the bounded Deleted receipt.
@@ -110,7 +110,7 @@ impl Session {
                 artifact.storage == "local"
                     || !registered
                         .iter()
-                        .any(|registered| registered.aliases(artifact))
+                        .any(|registered| scoped_artifacts_alias(registered, artifact))
             });
         }
         let artifacts = normalized_artifacts(&artifacts);
@@ -160,23 +160,29 @@ impl Session {
                     .chain(record.snapshot_source.iter())
                     .map(|point| &point.artifact)
                     .chain(record.execution_artifacts.iter())
-                    .any(|artifact| task.artifacts.iter().any(|a| a.aliases(artifact)))
+                    .any(|artifact| {
+                        task.artifacts
+                            .iter()
+                            .any(|a| scoped_artifacts_alias(a, artifact))
+                    })
             }) {
                 return Ok(false);
             }
         }
         if self.execution_holds().await?.iter().any(|hold| {
-            hold.artifacts
-                .iter()
-                .any(|artifact| task.artifacts.iter().any(|a| a.aliases(artifact)))
+            hold.artifacts.iter().any(|artifact| {
+                task.artifacts
+                    .iter()
+                    .any(|a| scoped_artifacts_alias(a, artifact))
+            })
         }) {
             return Ok(false);
         }
-        Ok(!self
-            .retained_snapshots()
-            .await?
-            .iter()
-            .any(|s| task.artifacts.iter().any(|a| a.aliases(&s.artifact))))
+        Ok(!self.retained_snapshots().await?.iter().any(|s| {
+            task.artifacts
+                .iter()
+                .any(|a| scoped_artifacts_alias(a, &s.artifact))
+        }))
     }
 
     pub(crate) async fn checkpoint_cleanup_indexed_unreferenced(

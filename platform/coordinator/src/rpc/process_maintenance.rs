@@ -322,6 +322,12 @@ mod tests {
 
     #[tonic::async_trait]
     impl pb::node_service_server::NodeService for LoopbackNodeSession {
+        async fn reclaim_owner_checkpoint(
+            &self,
+            _: Request<pb::ReclaimOwnerCheckpointRequest>,
+        ) -> std::result::Result<Response<pb::ReclaimOwnerCheckpointResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
         async fn get_session(
             &self,
             _: Request<pb::GetNodeSessionRequest>,

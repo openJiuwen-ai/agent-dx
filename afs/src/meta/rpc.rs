@@ -52,6 +52,7 @@ use super::store::{
     RootReservationRecord, RootRight, StoreRevision,
 };
 
+pub(super) mod checkpoint;
 mod dfs;
 mod dfs_wire;
 mod node;

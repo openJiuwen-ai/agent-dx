@@ -15,6 +15,14 @@ struct ResumeFailure {
 }
 
 impl ResumeFailure {
+    fn restore_input(error: Error, ownerfs: bool) -> Self {
+        Self {
+            retry_admission: error == Error::NotFound
+                || (ownerfs && matches!(error, Error::Unavailable(_))),
+            error,
+        }
+    }
+
     fn admission(error: Error) -> Self {
         Self {
             retry_admission: matches!(
@@ -32,6 +40,24 @@ impl From<Error> for ResumeFailure {
             error,
             retry_admission: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownerfs_transport_failure_can_retry_before_runtime_restore() {
+        let outage = Error::Unavailable("export unavailable".into());
+        assert!(ResumeFailure::restore_input(outage.clone(), true).retry_admission);
+        assert!(!ResumeFailure::restore_input(outage.clone(), false).retry_admission);
+        assert!(!ResumeFailure::from(outage).retry_admission);
+        assert!(!ResumeFailure::restore_input(Error::Conflict, true).retry_admission);
+        assert!(
+            !ResumeFailure::restore_input(Error::Invalid("bad manifest".into()), true)
+                .retry_admission
+        );
     }
 }
 
@@ -1168,9 +1194,11 @@ impl Controller {
                 .store
                 .prepare_restore(&cp.artifact)
                 .await
-                .map_err(|error| ResumeFailure {
-                    retry_admission: error == Error::NotFound,
-                    error,
+                .map_err(|error| {
+                    ResumeFailure::restore_input(
+                        error,
+                        services.store.afs_ownerfs_capability().is_some(),
+                    )
                 })?;
             Ok::<_, ResumeFailure>((path, verify_restore_ms, prepare_started))
         };

@@ -235,13 +235,8 @@ impl CoordinatorRpc {
                     .claim_maintenance_artifact_deletion(&snapshot.artifact, Some(&snapshot.id))
                     .await?;
                 if snapshot.artifact.storage != "local" {
-                    let reclaimers = self
-                        .0
-                        .reclaimers
-                        .read()
-                        .expect("reclaimer registry lock poisoned")
-                        .clone();
-                    reclaimers.remove(&snapshot.artifact).await?;
+                    self.remove_guarded_shared_artifact(&session, &snapshot.artifact)
+                        .await?;
                     session.forget_artifact(&snapshot.artifact).await?;
                     session.finish_snapshot_deletion(&snapshot).await?;
                     return Ok(());
@@ -462,7 +457,7 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     _ => {
                         return Err(Status::permission_denied(
                             "Frontend or source node identity required",
-                        ))
+                        ));
                     }
                 }
                 let session = state.session.clone();

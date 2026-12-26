@@ -90,6 +90,24 @@ impl Adxlet {
         Ok(())
     }
 
+    /// Physical collection is distinct from releasing a restore cache entry.
+    pub(crate) async fn reclaim_owner_checkpoint(
+        &self,
+        artifact: &adx_core::CheckpointArtifact,
+    ) -> Result<()> {
+        let checkpoint = self
+            .services
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| Error::Unavailable("checkpoint storage is not configured".into()))?;
+        if checkpoint.store.ownerfs_checkpoint_identity()
+            != Some((artifact.storage.as_str(), artifact.scope.as_str()))
+        {
+            return Err(Error::Conflict);
+        }
+        checkpoint.store.reclaim_owner_checkpoint(artifact).await
+    }
+
     /// Remove artifacts authorized by a durable Coordinator cleanup task.
     /// Repeating a task after a lost acknowledgement is safe because storage
     /// removal is idempotent; a later artifact remains pending on failure.

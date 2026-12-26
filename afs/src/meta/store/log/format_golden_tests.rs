@@ -153,6 +153,10 @@ fn meta_store_enum_variant_indices_are_pinned() {
                 isolated: false,
             },
         ),
+        22: MetaEntity::CheckpointStore(_) => MetaEntity::CheckpointStore(crate::meta::store::CheckpointStoreRecord {
+            store_id: "store".into(), incarnation: "generation".into(), home_node_id: "a".into(),
+            home_session_id: "s".into(), export_host: "192.0.2.1".into(), export_path: "/checkpoint".into(),
+        }),
     });
     pin_variants!(MetaKey {
         0: MetaKey::NodeSession { .. } => MetaKey::NodeSession {
@@ -207,6 +211,7 @@ fn meta_store_enum_variant_indices_are_pinned() {
             root_id: "r".into(),
             root_epoch: 1,
         },
+        25: MetaKey::CheckpointStore { .. } => MetaKey::CheckpointStore { store_id: "store".into(), incarnation: "generation".into() },
     });
     pin_variants!(StoreOperation {
         0: StoreOperation::RegisterNode => StoreOperation::RegisterNode,
@@ -253,6 +258,7 @@ fn meta_store_enum_variant_indices_are_pinned() {
         41: StoreOperation::ClearRootTombstones => StoreOperation::ClearRootTombstones,
         42: StoreOperation::MarkRootTombstonesIsolated => StoreOperation::MarkRootTombstonesIsolated,
         43: StoreOperation::UpdateRootQuota => StoreOperation::UpdateRootQuota,
+        44: StoreOperation::RegisterCheckpointStore => StoreOperation::RegisterCheckpointStore,
     });
 }
 

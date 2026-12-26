@@ -225,13 +225,13 @@ pub(in crate::node) struct LocalApiMetrics {
 }
 
 #[derive(Clone, Copy)]
-struct SocketIdentity {
+pub(super) struct SocketIdentity {
     dev: u64,
     ino: u64,
 }
 
 impl SocketIdentity {
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
         Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
@@ -705,7 +705,7 @@ async fn secure_bound_socket(path: &Path) -> io::Result<()> {
     }
 }
 
-fn acquire_local_api_socket_lock(socket_path: &Path) -> io::Result<File> {
+pub(super) fn acquire_local_api_socket_lock(socket_path: &Path) -> io::Result<File> {
     let lock_path = local_api_socket_lock_path(socket_path)?;
     let file = match OpenOptions::new()
         .read(true)
@@ -773,7 +773,7 @@ fn local_socket_lock_exists_error(socket_path: &Path, lock_path: &Path, detail: 
     )
 }
 
-async fn reclaim_stale_local_api_socket(path: &Path) -> io::Result<()> {
+pub(super) async fn reclaim_stale_local_api_socket(path: &Path) -> io::Result<()> {
     let metadata = match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -838,7 +838,7 @@ async fn remove_stale_socket_if_same(path: &Path, identity: SocketIdentity) -> i
     }
 }
 
-fn remove_owned_socket_sync(path: &Path, identity: SocketIdentity) -> io::Result<()> {
+pub(super) fn remove_owned_socket_sync(path: &Path, identity: SocketIdentity) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata)
             if metadata.file_type().is_socket()
