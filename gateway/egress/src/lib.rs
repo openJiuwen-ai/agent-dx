@@ -11,6 +11,9 @@
 pub mod egress_control;
 pub mod egress_engine;
 pub mod egress_manager;
+pub mod egress_monitor;
+pub mod egress_monitor_chain;
+pub mod egress_monitor_grpc;
 mod egress_pool;
 pub mod egress_proxy;
 pub mod egress_service;
