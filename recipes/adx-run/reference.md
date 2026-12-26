@@ -32,7 +32,7 @@ Activator 负责创建、回收和故障查证。它暂时不可用时，已就�
 
 HTTP、SSE 和 WebSocket 握手通过请求头 `X-ADX-Affinity` 指定共享池亲和键，目标须为开启共享池的别名。该头只能出现一次，值为非空的可见 ASCII 字符串，最多 512 字节，不含逗号，按原值使用，不做 URL 解码。入口消费该头及 TTL 头，不转发给 Harness。
 
-URL 查询参数中只有 `target` 和 `port` 由平台解析；其余字段（如业务自有的 `sessionId`）由业务使用，平台原样透传给 Harness，保留原始编码、顺序和重复值。缺少 `X-ADX-Affinity` 且未指定池成员时沿用普通 Binding 路径，即使带有这类业务字段也不会触发共享池查询。
+URL 查询参数 `sessionId` 由业务使用，保留原始编码、顺序和重复值。它可以与请求头取不同的值。缺少 `X-ADX-Affinity` 且未指定池成员时沿用普通 Binding 路径，即使带有 `sessionId` 也不会触发共享池查询。
 
 
 同一租户、模板、别名和亲和键 ID 在亲和有效期内使用原成员和运行代次。请求头 `X-ADX-Affinity-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并将亲和置为 `closing`。每次成功准入更新有效 TTL。正数 TTL 从最后一项活动确认结束后开始计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
@@ -66,7 +66,7 @@ WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求
 | 共享别名和 `X-ADX-Affinity` | 首次按版本选健康成员，绑定有效期间只用原成员。满载在原处等待 |
 | 共享别名、`X-ADX-Affinity` 和 `X-ADX-Binding-ID` | 仅可指定池内就绪成员，普通 Binding ID 返回 400，已有亲和与指定成员冲突时返回 409 |
 | 共享别名和内部池成员 ID，无亲和键 | 仅为本次转发占用并发名额，定向请求同样遵循 FIFO。固定版本和跨池请求拒绝 |
-| 无 `X-ADX-Affinity` 且未指定池成员 | 沿用普通 AgentBinding，除 `target`/`port` 外的业务查询参数透传 |
+| 无 `X-ADX-Affinity` 且未指定池成员 | 沿用普通 AgentBinding，业务查询参数 `sessionId` 透传 |
 
 共享成员使用 `pool-<UUID>` 形式的内部 Binding ID。禁止经普通 Binding、实例直达或 SSH 绕过共享池准入。
 
@@ -148,7 +148,7 @@ Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{
 
 亲和空闲到期解绑后，成员连续 `scale_in_window_seconds` 秒无亲和、在途转发和待服务需求，且 `scale_in_cooldown_seconds` 允许缩容、回收后仍满足保底，才进入空闲回收。扩容计划撤销但未实际下发创建任务时不消耗 `scale_out_cooldown_seconds`；空池且无待创建任务时可以立即冷启动。排空成员的告警观察阈值由 Activator 运维配置 `drain_alert_seconds`（默认 60 秒）控制，超过阈值后由周期扫描输出告警日志。
 
-Run Ingress 启动时读取 `ADX_RUN_AFFINITY_QUEUE_LIMIT`（默认 32）和 `ADX_RUN_POOL_QUEUE_LIMIT`（默认 1000）。前者限制每个亲和键的等待请求数，后者限制每池等待请求总数。两个值均为正的 32 位无符号整数，非法值导致启用共享池的入口启动失败。所有入口副本须保持一致，修改后重启生效。
+Run Ingress 启动时读取 `ADX_RUN_SESSION_QUEUE_LIMIT`（默认 32）和 `ADX_RUN_POOL_QUEUE_LIMIT`（默认 1000）。前者限制每个亲和键的等待请求数，后者限制每池等待请求总数。两个值均为正的 32 位无符号整数，非法值导致启用共享池的入口启动失败。所有入口副本须保持一致，修改后重启生效。
 
 SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文件入口从 Activator 的只读 Binding/模板联合结果读取实际版本配置与 EnvID，不重新根据 Alias 选择模板，也不因查询元数据创建 Env。业务会话鉴权、下载令牌与文件范围检查仍由 Ingress 负责。
 
