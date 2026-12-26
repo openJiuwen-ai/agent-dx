@@ -1,7 +1,7 @@
 """DFS fault scenarios (suite local-fault): kills, stops, wiped disks, corrupted replicas, a full disk, lost or
 stalled S3 deleters and Meta log backends, each on its own short-lived cluster.
 
-Every case stops the suite cluster's products and runs ``faults/harness.sh`` on the single host with one phase
+After artifact staging each case runs ``faults/harness.sh`` on the single host with one phase
 script from ``faults/``: the harness starts one Meta and up to two DFS Nodes in separate network namespaces,
 the phase injects the fault and exits non-zero when its acceptance fails. Evidence (phase output, product logs,
 ERROR-level lines) is recorded in checks.json and fault-<case>.tgz of the case.
@@ -37,14 +37,13 @@ def _tools(c, names):
 def run_fault(c, label, phase, *, mode="r2", env=None, tools=(), timeout=900, tmpfs_mib=None):
     if not is_single_host(c.config):
         raise Blocked("local-fault runs every product on one host")
-    # The suite cluster is not used: free its mounts and ports first.
-    for role in reversed(c.roles):
-        c.stop(role)
     base = c.root("M")
     faults = base + "/faults"
+    inputs = {}
     for path in sorted(FAULTS.iterdir()):
         if path.is_file():
-            c.channel("M").upload(path, faults + "/" + path.name, 0o755)
+            inputs[path.name] = c.channel("M").upload(path, faults + "/" + path.name, 0o755)
+    c.record("fault.inputs", inputs)
     # The suite uploads only the product binaries; the SDK client phases (R76, R18) need the bench tool.
     bench = Path(c.binary_dir) / "afs-bench"
     if not bench.is_file():
@@ -223,4 +222,9 @@ CASES = (
         "reader-partition", "phase-reader-lease-lapse.sh", env={"COPIES_R2": "1", "READER_LAPSE": "partition"})),
     _case("unlinked_reopen_reader", ("LF33",), scenario(
         "unlinked-reopen", "phase-unlinked-reopen.sh", mode="native")),
+    _case("proxy_writer_owner_crash", ("LF34",), scenario(
+        "proxy-writer-owner-crash", "phase-proxy-writer-owner-crash.sh", env={"COPIES_R2": "2"})),
+    _case("proxy_writer_same_node_reopen", ("LF35",), scenario(
+        "proxy-writer-same-node", "phase-proxy-writer-owner-crash.sh",
+        env={"COPIES_R2": "2", "PROXY_REOPEN_ON_B": "1"})),
 )

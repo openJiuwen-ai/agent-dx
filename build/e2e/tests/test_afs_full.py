@@ -72,17 +72,24 @@ class FullTests(unittest.TestCase):
                     self.assertFalse(volumes)
                     self.assertFalse(mounts)
 
-    def test_kubernetes_local_records_one_pod_without_claiming_a_vm(self):
-        config = {'kind': 'kubernetes', 'topology': 'local', 'uid': 10000, 'gid': 10000,
-                  'other_uid': 10001, 'other_gid': 10001,
-                  'roles': {r: {'host': 'local', 'address': '127.0.0.' + str(i)}
-                            for i, r in enumerate('MABC', 2)},
-                  'hosts': {'local': {'transport': 'kubernetes', 'base': '/a'}}}
-        cases = [c for c in discover() if c.id == 'fuse.contracts.ordering']
-        self.assertEqual(validate(config, cases), ['local'])
-        config['topology'] = 'cluster'
-        with self.assertRaises(Blocked):
-            validate(config, cases)
+    def test_full_local_keeps_one_worker_and_distinct_nonloopback_identities(self):
+        component = load('full_local_env', 'build/e2e/kubernetes/afs_component.py')
+        cases = [case for case in discover() if case.id == 'fuse.contracts.ordering']
+        for kind in ('kubernetes', 'docker'):
+            with self.subTest(kind=kind):
+                cluster = {'kind': kind, 'uid': 10000, 'gid': 10000, 'other_uid': 10001, 'other_gid': 10001,
+                           'hosts': {'m': {'transport': kind, 'base': '/a'}}, 'roles': {}}
+                matrix = component.full_matrix(cluster)
+                self.assertIs(matrix['environments']['cluster'], cluster)
+                local = matrix['environments']['local']
+                self.assertEqual(validate(local, cases), ['local'])
+                self.assertIs(local['hosts']['local'], cluster['hosts']['m'])
+                self.assertEqual(local['kind'], kind)
+                self.assertEqual(len({role['address'] for role in local['roles'].values()}), 4)
+                for bad in ('127.0.0.4', local['roles']['M']['address']):
+                    local['roles']['B']['address'] = bad
+                    with self.assertRaises(Blocked):
+                        validate(local, cases)
 
     def test_missing_elf_blocks_full_before_kubernetes_mutation(self):
         component = load('full_admission_component', 'build/e2e/kubernetes/afs_component.py')

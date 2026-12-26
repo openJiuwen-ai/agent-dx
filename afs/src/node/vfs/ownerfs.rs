@@ -9632,6 +9632,7 @@ mod tests {
         started_writes: AtomicUsize,
         flush_calls: AtomicUsize,
         fsync_calls: AtomicUsize,
+        last_fsync_data_only: AtomicBool,
         setattr_calls: AtomicUsize,
         release_calls: AtomicUsize,
         lock_session_release_calls: AtomicUsize,
@@ -9653,6 +9654,7 @@ mod tests {
                 started_writes: AtomicUsize::new(0),
                 flush_calls: AtomicUsize::new(0),
                 fsync_calls: AtomicUsize::new(0),
+                last_fsync_data_only: AtomicBool::new(false),
                 setattr_calls: AtomicUsize::new(0),
                 release_calls: AtomicUsize::new(0),
                 lock_session_release_calls: AtomicUsize::new(0),
@@ -9975,7 +9977,8 @@ mod tests {
             Ok(())
         }
 
-        fn fsync(&self, _: &RootGrant, _: &files::RemoteFile, _: bool) -> Result<()> {
+        fn fsync(&self, _: &RootGrant, _: &files::RemoteFile, data_only: bool) -> Result<()> {
+            self.last_fsync_data_only.store(data_only, Ordering::SeqCst);
             self.fsync_calls.fetch_add(1, Ordering::SeqCst);
             if self.fail_fsync_once.swap(false, Ordering::SeqCst) {
                 return Err(Error::coded(
@@ -13897,6 +13900,20 @@ mod tests {
 
         fs.release(&ctx, handle).unwrap();
         assert_eq!(remote.release_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn remote_fsync_preserves_the_requested_mode() {
+        let (_temp, fs, ctx) = fixture();
+        let root_id = root::root_id_from_name(OsStr::new("job-42")).unwrap();
+        let remote = Arc::new(SlowRemoteFiles::new(root_id, Duration::ZERO));
+        for (id, mode, expected) in [(1, SyncMode::DataOnly, true), (2, SyncMode::Full, false)] {
+            let handle = insert_slow_remote_handle(&fs, remote.clone(), id);
+            fs.fsync(&ctx, handle, mode).unwrap();
+            assert_eq!(remote.fsync_calls.load(Ordering::SeqCst), usize::from(id));
+            assert_eq!(remote.last_fsync_data_only.load(Ordering::SeqCst), expected);
+            fs.release(&ctx, handle).unwrap();
+        }
     }
 
     #[test]

@@ -252,6 +252,10 @@ class HarnessTransferTests(unittest.TestCase):
             self.assertIn("afs-tests/run.py", files)
             self.assertIn("afs-tests/fixtures/worker.py", files)
             self.assertIn("afs-tests/runner_tests/test_specials.py", files)
+            # These are imported by the runner contract tests inside the M Pod.
+            self.assertIn("afs-tests/faults/bad_replica_read.py", files)
+            self.assertIn("afs-tests/faults/dfs_recovery.py", files)
+            self.assertNotIn("afs-tests/faults/harness.sh", files)
             self.assertIn("afs-tests/inputs/artifact-identity.json", files)
             self.assertNotIn("afs-tests/fuse_contract.rs", files)
             manifest = json.loads((output / "afs-tests/manifest.json").read_text())

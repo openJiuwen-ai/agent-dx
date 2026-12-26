@@ -42,6 +42,17 @@ Linux 可用同一个 `tools.version_switch.exercise`，传入既有 role 配置
 
 DFS 原目录升级与回退使用同一版本切换工具。固定制品和专项选择参数见 [E2E 入口](../../../build/e2e/README.md)。
 
+## DFS 日志和历史恢复
+
+使用固定基线包和候选包，选择 `ADX_E2E_TARGET_CASE=afs-component-upgrade-rollback` 和
+`AFS_E2E_UPGRADE_CASE=dfs.version.meta_history_recovery`。这是独占 local-file Meta 专项。
+两个版本需要支持同一份持久化目录，候选应能产生增量布局记录。
+默认短测在 WAL 回放阶段缩小历史和 checkpoint 窗口。长稳在受控 Linux 环境中传入
+`AFS_META_HISTORY_SECONDS`（正数，最短观察秒数），使用默认历史配置。
+`AFS_META_HISTORY_TIMEOUT_SECONDS` 限制最长观察时间，需给历史填充和两次连续淘汰留足余量。
+`AFS_META_HISTORY_CAPACITY_MIB` 仅用于记录 RSS 相对部署容量的差值，默认 2048。
+核对 `history.jsonl` 和每阶段 `checks.json`，达到观察时间且两类历史持续淘汰后再重启验证。
+
 ## 资产去向
 
 | 资产 | 维护位置 |
