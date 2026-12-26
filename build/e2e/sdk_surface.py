@@ -1,5 +1,16 @@
 """Machine-readable ownership of the public Environment SDK E2E surface."""
 
+_COMMAND_HANDLE_OPERATIONS = (
+    'id',
+    'environment_id',
+    'poll',
+    'wait',
+    'wait_async',
+    'wait_for_final_result',
+    'kill',
+    'send_stdin',
+    'close_stdin',
+)
 _FILESYSTEM_OPERATIONS = (
     'read',
     'write',
@@ -49,13 +60,7 @@ SURFACE = {
         'kill': 'standalone',
         'delete': 'standalone',
     },
-    'CommandHandle': {
-        name: 'standalone'
-        for name in (
-            'id', 'environment_id', 'poll', 'wait', 'wait_async', 'wait_for_final_result', 'kill',
-            'send_stdin', 'close_stdin',
-        )
-    },
+    'CommandHandle': {name: 'standalone' for name in _COMMAND_HANDLE_OPERATIONS},
     'Commands': {name: 'standalone' for name in ('run', 'get', 'list', 'kill', 'send_stdin', 'close_stdin')},
     'Filesystem': {name: 'standalone' for name in _FILESYSTEM_OPERATIONS},
     'PtySession': {
