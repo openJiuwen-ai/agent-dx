@@ -262,6 +262,8 @@ For snapshot creation, the enabled oversubscription policy derives each new requ
 
 Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
 
+If the original worker rejects a paused Environment's restore as invalid before execution, Coordinator clears that wake request before returning HTTP 400. Correcting the runtime deployment alone will not wake the Environment. A new Resume request or authorized traffic can wake it. An RPC timeout or lost response leaves the pending request available for recovery.
+
 ## Inline access
 
 On runtimes advertising selective delivery, `access` adds HTTP constraints to selected destinations without

@@ -1,7 +1,7 @@
 //! One durable on-demand restore path for public resume and Ingress demand.
 use super::create_recovery::ReconciliationEvidence;
 use super::*;
-use crate::storage::ResumeAdmission;
+use crate::storage::{ResumeAdmission, ResumeRejection};
 
 #[derive(Debug)]
 enum ResumeDrive {
@@ -20,6 +20,7 @@ enum ResumeMutation {
     Reject {
         assignment: adx_core::Assignment,
         operation_id: String,
+        rejection: ResumeRejection,
     },
 }
 
@@ -148,6 +149,7 @@ impl CoordinatorRpc {
                 if let ResumeMutation::Reject {
                     assignment,
                     operation_id,
+                    ..
                 } = &mutation
                 {
                     if before.assignment != *assignment
@@ -185,8 +187,9 @@ impl CoordinatorRpc {
                 ResumeMutation::Reject {
                     assignment,
                     operation_id,
+                    rejection,
                 } => session
-                    .reject_local_resume(&assignment, &operation_id, now)
+                    .record_resume_rejection(&assignment, &operation_id, now, rejection)
                     .await
                     .map(ResumeAdmission::Demanded),
             };
@@ -779,6 +782,8 @@ impl CoordinatorRpc {
             let mut client =
                 pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel));
             let transferred = stored.recovery.as_ref().is_some_and(|r| r.pending);
+            let revision = record.revision;
+            let paused = record.state == EnvironmentState::Paused;
             let result = if transferred {
                 client
                     .recover_environment(pb::RecoverEnvironmentRequest {
@@ -823,6 +828,24 @@ impl CoordinatorRpc {
                     // existing owner and recheck the same Volume wait condition.
                     continue;
                 }
+                // Only the original owner can definitively refuse this wake.
+                // A transferred restore belongs to the recovery state machine.
+                Err(error)
+                    if paused && !transferred && error.code() == tonic::Code::InvalidArgument =>
+                {
+                    self.resume_mutation(
+                        id,
+                        ResumeMutation::Reject {
+                            assignment: stored.assignment,
+                            operation_id: intent.operation_id,
+                            rejection: ResumeRejection::Invalid { revision },
+                        },
+                        true,
+                        None,
+                    )
+                    .await?;
+                    return Err(error);
+                }
                 Err(error)
                     if matches!(
                         error.code(),
@@ -835,6 +858,7 @@ impl CoordinatorRpc {
                             ResumeMutation::Reject {
                                 assignment: stored.assignment.clone(),
                                 operation_id: intent.operation_id.clone(),
+                                rejection: ResumeRejection::Retry,
                             },
                             // Record a definitive response even when a local writer is busy.
                             true,
@@ -1074,6 +1098,24 @@ mod tests {
         assert!(session.get("resume").await.unwrap().resume.is_none());
         let new = session.request_resume("resume", 3).await.unwrap();
         assert_ne!(new.resume, old.resume);
+        // Neither an older wake nor a refusal from before a progress update
+        // may clear the pending operation on this same assignment.
+        let previous = old.resume.as_ref().unwrap();
+        let current = new.resume.as_ref().unwrap();
+        let revision = new.result.as_ref().unwrap().revision;
+        for (intent, revision) in [(previous, revision), (current, revision - 1)] {
+            assert_eq!(
+                session
+                    .record_resume_rejection(
+                        &new.assignment,
+                        &intent.operation_id,
+                        3,
+                        ResumeRejection::Invalid { revision },
+                    )
+                    .await,
+                Err(Error::Conflict)
+            );
+        }
         match session.admit_existing_resume("resume", 4).await.unwrap() {
             ResumeAdmission::Demanded(joined) => assert_eq!(joined.resume, new.resume),
             _ => panic!("new legitimate demand must remain admitted"),

@@ -1,6 +1,11 @@
 //! Durable demand and placement decisions share the Environment's Redis CAS.
 use super::*;
 
+pub(crate) enum ResumeRejection {
+    Retry,
+    Invalid { revision: u64 },
+}
+
 enum ResumeAdmitMode {
     CreateOrJoin,
     ExistingOnly,
@@ -240,16 +245,26 @@ impl Session {
         operation_id: &str,
         now: u64,
     ) -> Result<StoredEnvironment> {
+        self.record_resume_rejection(assignment, operation_id, now, ResumeRejection::Retry)
+            .await
+    }
+
+    pub(crate) async fn record_resume_rejection(
+        &self,
+        assignment: &Assignment,
+        operation_id: &str,
+        now: u64,
+        rejection: ResumeRejection,
+    ) -> Result<StoredEnvironment> {
         let field = format!("environment:{}", assignment.environment_id);
         for _ in 0..ATTEMPTS {
             let [header_value, value] = self.store.fields([HEADER.into(), field.clone()]).await?;
             let header = self.header(&header_value)?;
             let mut stored: StoredEnvironment = decode(value.as_deref().ok_or(Error::NotFound)?)?;
+            let result = stored.result.as_ref().ok_or(Error::Conflict)?;
             if stored.assignment != *assignment
-                || stored
-                    .result
-                    .as_ref()
-                    .is_none_or(|r| r.state != EnvironmentState::Paused || r.resources_held)
+                || result.state != EnvironmentState::Paused
+                || result.resources_held
             {
                 return Err(Error::Conflict);
             }
@@ -258,13 +273,26 @@ impl Session {
                 .as_mut()
                 .filter(|r| r.operation_id == operation_id)
                 .ok_or(Error::Conflict)?;
-            if intent.local_rejected {
-                return Ok(stored);
-            }
-            intent.local_rejected = true;
-            intent.rejected_nodes.insert(assignment.node_id.clone());
-            if intent.retry_after_unix_seconds == 0 {
-                intent.retry_after_unix_seconds = now.saturating_add(30);
+            match rejection {
+                ResumeRejection::Invalid { revision } => {
+                    // A delayed refusal must not cancel a restore that has advanced
+                    // or been handed over to recovery while the RPC was in flight.
+                    if stored.invalidated || stored.resources_held() || result.revision != revision
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    stored.resume = None;
+                }
+                ResumeRejection::Retry => {
+                    if intent.local_rejected {
+                        return Ok(stored);
+                    }
+                    intent.local_rejected = true;
+                    intent.rejected_nodes.insert(assignment.node_id.clone());
+                    if intent.retry_after_unix_seconds == 0 {
+                        intent.retry_after_unix_seconds = now.saturating_add(30);
+                    }
+                }
             }
             if self
                 .store

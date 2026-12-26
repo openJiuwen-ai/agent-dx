@@ -1437,6 +1437,32 @@ async fn multiple_ingress_and_manual_resume_restore_once_on_original_node() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn incompatible_resume_stays_paused_until_new_demand() {
+    let rig = Rig::new(Duration::from_secs(2)).await;
+    let paused = rig.session.get("sleep").await.unwrap();
+    let backend = &rig.source.backend;
+    backend
+        .missing_recovery_profile
+        .store(true, Ordering::SeqCst);
+    let error = rig.resume(false).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("checkpoint recovery profile"));
+
+    backend
+        .missing_recovery_profile
+        .store(false, Ordering::SeqCst);
+    let rejected = rig.session.get("sleep").await.unwrap();
+    assert!(rejected.resume.is_none());
+    assert_eq!(rejected.result, paused.result);
+    assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);
+    assert_eq!(backend.restored.load(Ordering::SeqCst), 0);
+
+    rig.resume(false).await.unwrap();
+    assert_eq!(backend.restored.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn definite_local_capacity_rejection_restores_same_state_on_another_node() {
     use adx_checkpoint_storage::CheckpointAccess;
     let mut rig = Rig::new(Duration::from_secs(2)).await;
