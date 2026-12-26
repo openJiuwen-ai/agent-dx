@@ -3,14 +3,14 @@
   "sandboxd_revision": "69e38e113025fd88722c758c70da8d9c6ab5015e",
   "artifacts": {
     "x86_64-unknown-linux-gnu": {
-      "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/sandboxd-69e38e113025fd88722c758c70da8d9c6ab5015e/linux/amd64/266d48efb0851ef469afdf56ec9138d6d4328135fcf35d8cbde806f6a6bb3b7b/backend-69e38e113025-linux-amd64.tar.gz",
-      "sha256": "266d48efb0851ef469afdf56ec9138d6d4328135fcf35d8cbde806f6a6bb3b7b",
-      "bytes": 32825377
+      "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/sandboxd-69e38e113025fd88722c758c70da8d9c6ab5015e/linux/amd64/f5cf43bae92cc754927ac0cacdfa2836e8ae6ed2ad60bec66746c3437bd52c5c/backend-69e38e113025-linux-amd64.tar.gz",
+      "sha256": "f5cf43bae92cc754927ac0cacdfa2836e8ae6ed2ad60bec66746c3437bd52c5c",
+      "bytes": 33080309
     },
     "aarch64-unknown-linux-gnu": {
-      "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/sandboxd-69e38e113025fd88722c758c70da8d9c6ab5015e/linux/arm64/8e079b5ebfdcb713defa72d242a5a88a4484cb833cee6b320ce09dcd8e9baccd/backend-69e38e113025-linux-arm64.tar.gz",
-      "sha256": "8e079b5ebfdcb713defa72d242a5a88a4484cb833cee6b320ce09dcd8e9baccd",
-      "bytes": 29515811
+      "url": "https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/release/sandboxd-69e38e113025fd88722c758c70da8d9c6ab5015e/linux/arm64/45abf97971b7648841adb38b0eb030ff402ddcaa56ce02e06efccf0b00a1547a/backend-69e38e113025-linux-arm64.tar.gz",
+      "sha256": "45abf97971b7648841adb38b0eb030ff402ddcaa56ce02e06efccf0b00a1547a",
+      "bytes": 29768629
     }
   }
 }
