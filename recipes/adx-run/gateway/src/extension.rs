@@ -73,7 +73,7 @@ impl AgentExtension {
             H_ACCESS_KIND,
             "x-adx-binding-urn",
             "x-adx-admission-id",
-            "x-adx-session-revision",
+            "x-adx-affinity-revision",
             "x-adx-request-id",
         ] {
             request.headers_mut().remove(name);
@@ -81,20 +81,20 @@ impl AgentExtension {
         if let Target::Instance(id) = &access.target {
             if request
                 .headers()
-                .contains_key(adx_agent_core::session::SESSION_HEADER)
+                .contains_key(adx_agent_core::affinity::AFFINITY_HEADER)
             {
                 return Err(response_text(
                     StatusCode::BAD_REQUEST,
-                    "shared sessions require a service alias target",
+                    "shared affinities require a service alias target",
                 ));
             }
             request
                 .headers_mut()
-                .remove(adx_agent_core::session::SESSION_TTL_HEADER);
+                .remove(adx_agent_core::affinity::AFFINITY_TTL_HEADER);
             if adx_agent_store::is_pool_environment(id) {
                 return Err(response_text(
                     StatusCode::FORBIDDEN,
-                    "shared member requires Session access",
+                    "shared member requires Affinity access",
                 ));
             }
             let port = access.port.ok_or_else(|| {
@@ -124,14 +124,14 @@ impl AgentExtension {
                 None,
             ));
         };
-        let prepared_session = api
-            .prepare_session(request, &tenant, &self.incarnation, &access)
+        let prepared_affinity = api
+            .prepare_affinity(request, &tenant, &self.incarnation, &access)
             .await
-            .map_err(agent_response::session_error_response)?;
+            .map_err(agent_response::affinity_error_response)?;
         request
             .headers_mut()
-            .remove(adx_agent_core::session::SESSION_TTL_HEADER);
-        if prepared_session {
+            .remove(adx_agent_core::affinity::AFFINITY_TTL_HEADER);
+        if prepared_affinity {
             return Ok(PrepareOutcome::ForwardDirect {
                 direct_override: None,
                 retryable: true,
@@ -228,10 +228,10 @@ impl IngressExtension for AgentExtension {
     ) -> Response<ProxyBody> {
         if let Some(prepared) = request
             .extensions_mut()
-            .remove::<crate::session_access::PreparedSession>()
+            .remove::<crate::affinity_access::PreparedAffinity>()
         {
             if let Some(api) = &self.api {
-                return api.proxy_session(ingress, request, prepared).await;
+                return api.proxy_affinity(ingress, request, prepared).await;
             }
         }
         if request.headers().contains_key(header::UPGRADE) {
