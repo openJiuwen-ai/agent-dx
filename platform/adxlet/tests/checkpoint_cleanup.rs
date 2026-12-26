@@ -253,6 +253,59 @@ async fn cleanup_rpc_requires_coordinator_identity_current_session_and_ready_nod
 }
 
 #[tokio::test]
+async fn owner_reclaim_requires_coordinator_session_epoch_and_exact_backend() {
+    use adx_protocol::control::node_service_server::NodeService;
+    use tonic::Code;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(RecordingStore {
+        local: LocalCheckpointStore::new(root.path().into()).unwrap(),
+        fail_remove_call: AtomicUsize::new(0),
+        remove_calls: Mutex::new(vec![]),
+    });
+    let manager = Arc::new(
+        test_node()
+            .with_checkpointing(store.clone(), Arc::new(Noop))
+            .unwrap(),
+    );
+    let service = adxlet::rpc::NodeRpc::new(manager.clone(), Peers::network(), "session".into());
+    let request = |session: &str, epoch, authenticated| {
+        let mut request = Request::new(pb::ReclaimOwnerCheckpointRequest {
+            artifact: Some(pb::CheckpointArtifact {
+                storage: "afs".into(),
+                scope: "afs-ownerfs:v1:aaaaaaaa-2222-4222-8222-aaaaaaaaaaaa:aaaaaaaa-3333-4333-8333-aaaaaaaaaaaa".into(),
+                location: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa".into(),
+                size_bytes: 1,
+            }),
+            node_session_id: session.into(),
+            coordinator_epoch: epoch,
+        });
+        if authenticated {
+            request
+                .metadata_mut()
+                .insert("adx-component", "coordinator".parse().unwrap());
+        }
+        request
+    };
+
+    for (session, epoch, authenticated, expected) in [
+        ("session", 1, false, Code::Unauthenticated),
+        ("old", 1, true, Code::FailedPrecondition),
+        ("session", 0, true, Code::FailedPrecondition),
+        // A valid command still cannot delete via a cache-only store.
+        ("session", 3, true, Code::FailedPrecondition),
+        ("session", 2, true, Code::FailedPrecondition),
+    ] {
+        let status = service
+            .reclaim_owner_checkpoint(request(session, epoch, authenticated))
+            .await
+            .expect_err("reclaim must fail closed");
+        assert_eq!(status.code(), expected);
+    }
+    assert!(store.remove_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn cleanup_retries_the_full_idempotent_sequence_after_partial_remove_failure() {
     let root = tempfile::tempdir().unwrap();
     let store = Arc::new(RecordingStore {

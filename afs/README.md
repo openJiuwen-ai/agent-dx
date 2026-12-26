@@ -46,6 +46,27 @@ DFS Peer 客户端允许接收 128 KiB HTTP/2 DATA 帧；业务消息、流控�
 来源、路径映射和许可证记录保存在 `docs/migration/`；它们不定义当前运行合同。
 FUSE 依赖使用根工作区声明的官方固定 `fuser =0.18.0`。
 
+## ADX checkpoint 存储导入
+
+`afs-node` 可为 ADX 提供独立于 workspace 的快照存储登记和导入控制面。不配置
+`[checkpoint_store]` 时不启动该服务。启用要求 OwnerFs Node、全程 mTLS 和 Meta；
+`export_host` 必须是该 AFS Node 身份绑定的 IPv4 地址。`socket_path`、`data_root`、
+`import_root` 是无链接的绝对路径；UDS 父目录与专用导入根应预先创建为 AFS 服务
+用户拥有的 `0700` 目录。套接字为 `0600`，ADX 与 AFS 使用同一服务 UID。
+`export_path` 是该节点 NFS 服务实际导出的路径，需由部署方预先提供；AFS 不修改
+NFS 导出表。目标服务的挂载命名空间必须能看到 AFS 建立的导入。
+
+- 待注册的本地数据根内由 ADX 写入普通文件 `.adx-checkpoint-instance`，JSON 为
+  `{ "store_id": "…", "incarnation": "…" }`。换盘或重建数据根须换实例标识。
+- 私有 HTTP `POST /v1/checkpoint-stores` 接受上述身份对象，成功响应包含本地数据根
+  `path`。`GET /v1/checkpoint-stores/{store_id}?incarnation=…` 查询同一实例；未准备
+  好的导入不返回 `path`，GET 不挂载。`POST /v1/checkpoint-stores/{store_id}/imports`
+  对指定 `incarnation` 按需建立或复用只读导入，只在验证来源、挂载类型、只读属性
+  和 marker 后返回目标本机路径。ADX 按制品 ID 读取文件，快照字节不经 AFS HTTP。
+- 源 AFS 重启后用有效 marker 重新登记当前进程会话；重新登记前无法从 Meta 获取
+  可用位置。v1 不提供卸载／删除接口，不覆盖或自动回收旧导入；运行进程可能仍需
+  旧路径，维护时只能在确认没有使用者后清理。源存储不可达不提供副本接管。
+
 ## 模式选择与运行边界
 
 - `fs = "ownerfs"`：小规模 Agent workspace，以 Home 节点真实目录为权威，

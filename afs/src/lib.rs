@@ -6,6 +6,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod checkpoint;
 pub mod clock;
 pub mod dfs;
 pub mod format;

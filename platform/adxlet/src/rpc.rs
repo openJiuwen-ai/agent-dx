@@ -784,6 +784,47 @@ impl pb::node_service_server::NodeService for NodeRpc {
             })
             .await
     }
+    async fn reclaim_owner_checkpoint(
+        &self,
+        request: Request<pb::ReclaimOwnerCheckpointRequest>,
+    ) -> std::result::Result<Response<pb::ReclaimOwnerCheckpointResponse>, Status> {
+        let trace = adx_observability::trace::Trace::rpc("node.reclaim_owner_checkpoint", &request);
+        trace
+            .run_result(async {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::Coordinator)
+                {
+                    return Err(Status::permission_denied("Coordinator identity required"));
+                }
+                let gate = self.manager.lifecycle_ready.read().await;
+                if !*gate {
+                    return Err(Status::unavailable("node is reconciling"));
+                }
+                let request = request.into_inner();
+                if self.session_id.is_empty() || request.node_session_id != self.session_id {
+                    return Err(Status::failed_precondition("node process session changed"));
+                }
+                if request.coordinator_epoch == 0 {
+                    return Err(Status::failed_precondition("Coordinator epoch required"));
+                }
+                self.fence_coordinator_epoch(request.coordinator_epoch)?;
+                let artifact: adx_core::CheckpointArtifact = request
+                    .artifact
+                    .ok_or_else(|| Status::invalid_argument("checkpoint artifact required"))?
+                    .try_into()
+                    .map_err(status)?;
+                self.manager
+                    .reclaim_owner_checkpoint(&artifact)
+                    .await
+                    .map_err(status)?;
+                Ok(Response::new(pb::ReclaimOwnerCheckpointResponse {
+                    artifact: Some(artifact.into()),
+                }))
+            })
+            .await
+    }
     async fn create_environment(
         &self,
         request: Request<pb::StartAssignedEnvironmentRequest>,

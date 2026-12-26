@@ -584,9 +584,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let mut checkpoint_scopes = Vec::new();
+    let mut ownerfs_capability = None;
+    let mut ownerfs_scope = None;
     if let Some(storage) = checkpoint_storage {
         let storage = storage.build_for_node(config.node_id.clone(), session_id.clone())?;
-        checkpoint_scopes.extend(storage.shared_scope().map(str::to_owned));
+        storage.register_afs_ownerfs().await?;
+        let shared_scope = storage.shared_scope().map(str::to_owned);
+        ownerfs_capability = storage.afs_ownerfs_capability().map(str::to_owned);
+        ownerfs_scope = storage
+            .ownerfs_checkpoint_identity()
+            .map(|(_, scope)| scope.to_owned());
+        checkpoint_scopes.extend(shared_scope);
+        checkpoint_scopes.extend(ownerfs_capability.clone());
         manager = manager
             .with_checkpointing(storage, Arc::new(control.clone()))?
             .with_snapshot_catalog(sink.clone())?;
@@ -640,9 +649,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Do not gate ordinary node admission on an optional Egress listener.
     let mut labels = config.labels;
-    labels.retain(|key, _| !key.starts_with("ADX_RECOVERY_") && key != "ADX_CHECKPOINT_SCOPE");
+    labels.retain(|key, _| {
+        !key.starts_with("ADX_RECOVERY_")
+            && !matches!(
+                key.as_str(),
+                "ADX_CHECKPOINT_SCOPE"
+                    | "ADX_CHECKPOINT_AFS_OWNERFS"
+                    | "ADX_AFS_OWNERFS_CHECKPOINT_SCOPE"
+                    | "ADX_CHECKPOINT_STORAGE"
+            )
+    });
     labels.extend(runtime.recovery_labels());
-    if let Some(scope) = checkpoint_scopes.first() {
+    if let Some(scope) = ownerfs_scope {
+        labels.insert("ADX_AFS_OWNERFS_CHECKPOINT_SCOPE".into(), scope);
+    }
+    if let Some(capability) = ownerfs_capability {
+        labels.insert("ADX_CHECKPOINT_AFS_OWNERFS".into(), capability);
+    } else if let Some(scope) = checkpoint_scopes.first() {
         labels.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
     }
     labels.remove(NODE_HOST_UUID_LABEL);

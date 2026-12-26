@@ -78,11 +78,31 @@ impl FilesystemCheckpointStore {
             mount_guard,
         })
     }
+    pub(crate) fn for_ownerfs(alias: String, scope: String, root: PathBuf) -> Result<Self> {
+        for name in ["artifacts", "manifests"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).map_err(io_error)?;
+            if std::fs::canonicalize(&dir).map_err(io_error)? != dir {
+                return Err(Error::Invalid("checkpoint directory is a symlink".into()));
+            }
+        }
+        Ok(Self {
+            alias,
+            scope,
+            root,
+            mount_guard: None,
+        })
+    }
     fn ready(&self) -> Result<()> {
         if let Some(guard) = &self.mount_guard {
             guard.verify()?;
         }
-        if read_namespace_scope(&self.root)? != self.scope {
+        let actual = if self.scope.starts_with("afs-ownerfs:v1:") {
+            super::afs_ownerfs::read_identity(&self.root)?.scope()
+        } else {
+            read_namespace_scope(&self.root)?
+        };
+        if actual != self.scope {
             return Err(Error::Invalid(
                 "filesystem namespace identity changed".into(),
             ));
@@ -335,66 +355,11 @@ impl CheckpointAccess for FilesystemCheckpointStore {
     }
     async fn prepare_restore(&self, artifact: &CheckpointArtifact) -> Result<RestoreAccess> {
         let path = self.artifact_path(artifact)?;
-        if artifact.size_bytes == 0 {
-            return Err(Error::Invalid(
-                "incomplete capture cannot be restored".into(),
-            ));
-        }
-        use tokio::io::AsyncReadExt;
-        let manifest_file = tokio::fs::File::open(
-            self.root
-                .join("manifests")
-                .join(format!("{}.json", artifact.location)),
-        )
-        .await
-        .map_err(io_error)?;
-        let mut bytes = Vec::new();
-        manifest_file
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
+        let root = self.root.clone();
+        let artifact = artifact.clone();
+        tokio::task::spawn_blocking(move || open_sealed_artifact(&root, &artifact, path))
             .await
-            .map_err(io_error)?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err(Error::Invalid("manifest too large".into()));
-        }
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io_error)?;
-        if manifest.version != 1 || manifest.size_bytes != artifact.size_bytes {
-            return Err(Error::Conflict);
-        }
-        let canonical = tokio::fs::canonicalize(&path).await.map_err(io_error)?;
-        if canonical != path {
-            return Err(Error::Invalid("artifact directory is a symlink".into()));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        let mut total = 0u64;
-        // No content scan or copying: the filesystem resolves data on demand.
-        for (file, size) in &manifest.files {
-            if file.as_os_str().is_empty()
-                || !file.components().all(|c| matches!(c, Component::Normal(_)))
-            {
-                return Err(Error::Invalid("invalid manifest path".into()));
-            }
-            if !seen.insert(file) {
-                return Err(Error::Invalid("duplicate manifest file".into()));
-            }
-            let resolved = tokio::fs::canonicalize(path.join(file))
-                .await
-                .map_err(io_error)?;
-            if resolved != path.join(file) {
-                return Err(Error::Invalid("symlink in artifact path".into()));
-            }
-            total = total.checked_add(*size).ok_or(Error::Conflict)?;
-            let m = tokio::fs::symlink_metadata(path.join(file))
-                .await
-                .map_err(io_error)?;
-            if !m.is_file() || m.len() != *size {
-                return Err(Error::Conflict);
-            }
-        }
-        if total != artifact.size_bytes {
-            return Err(Error::Conflict);
-        }
-        Ok(RestoreAccess::local(path))
+            .map_err(io_error)?
     }
     async fn validate_artifact(&self, artifact: &CheckpointArtifact) -> Result<()> {
         self.prepare_restore(artifact).await.map(|_| ())
@@ -402,6 +367,74 @@ impl CheckpointAccess for FilesystemCheckpointStore {
     async fn release(&self, _: &CheckpointArtifact) -> Result<()> {
         Ok(())
     }
+}
+pub(crate) fn open_sealed_artifact(
+    root: &Path,
+    artifact: &CheckpointArtifact,
+    path: PathBuf,
+) -> Result<RestoreAccess> {
+    if artifact.size_bytes == 0 {
+        return Err(Error::Invalid(
+            "incomplete capture cannot be restored".into(),
+        ));
+    }
+    use std::io::Read;
+    let manifest_path = root
+        .join("manifests")
+        .join(format!("{}.json", artifact.location));
+    if std::fs::canonicalize(&manifest_path).map_err(io_error)? != manifest_path
+        || !std::fs::symlink_metadata(&manifest_path)
+            .map_err(io_error)?
+            .is_file()
+    {
+        return Err(Error::Invalid(
+            "checkpoint manifest must be a regular, contained file".into(),
+        ));
+    }
+    let manifest_file = std::fs::File::open(manifest_path).map_err(io_error)?;
+    let mut bytes = Vec::new();
+    manifest_file
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(Error::Invalid("manifest too large".into()));
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|_| Error::Invalid("malformed checkpoint manifest".into()))?;
+    if manifest.version != 1 || manifest.size_bytes != artifact.size_bytes {
+        return Err(Error::Conflict);
+    }
+    let canonical = std::fs::canonicalize(&path).map_err(io_error)?;
+    if canonical != path {
+        return Err(Error::Invalid("artifact directory is a symlink".into()));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    // No content scan or copying: the filesystem resolves data on demand.
+    for (file, size) in &manifest.files {
+        if file.as_os_str().is_empty()
+            || !file.components().all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(Error::Invalid("invalid manifest path".into()));
+        }
+        if !seen.insert(file) {
+            return Err(Error::Invalid("duplicate manifest file".into()));
+        }
+        let resolved = std::fs::canonicalize(path.join(file)).map_err(io_error)?;
+        if resolved != path.join(file) {
+            return Err(Error::Invalid("symlink in artifact path".into()));
+        }
+        total = total.checked_add(*size).ok_or(Error::Conflict)?;
+        let m = std::fs::symlink_metadata(path.join(file)).map_err(io_error)?;
+        if !m.is_file() || m.len() != *size {
+            return Err(Error::Conflict);
+        }
+    }
+    if total != artifact.size_bytes {
+        return Err(Error::Conflict);
+    }
+    Ok(RestoreAccess::local(path))
 }
 #[cfg(test)]
 mod tests {

@@ -10,6 +10,35 @@ service Meta {
   rpc LookupNode(LookupNodeRequest) returns (LookupNodeReply);
 }
 
+// Checkpoint location is separate from workspace authority.
+service CheckpointStores {
+  rpc Register(CheckpointStoreRegister) returns (CheckpointStoreLocation);
+  rpc Lookup(CheckpointStoreLookup) returns (CheckpointStoreLocation);
+}
+
+message CheckpointStoreLookup {
+  string node_id = 1;
+  string session_id = 2;
+  string store_id = 3;
+  string incarnation = 4;
+}
+
+message CheckpointStoreRegister {
+  CheckpointStoreLookup identity = 1;
+  string request_id = 2;
+  string export_host = 3;
+  string export_path = 4;
+}
+
+message CheckpointStoreLocation {
+  string store_id = 1;
+  string incarnation = 2;
+  string home_node_id = 3;
+  string export_host = 4;
+  string export_path = 5;
+  string home_session_id = 6;
+}
+
 message PingRequest {
   string node_id = 1;
 }

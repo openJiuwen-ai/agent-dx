@@ -216,6 +216,7 @@ service_impl!(pb::node_service_server::NodeService, {
     reload_environment(ReloadEnvironmentRequest) -> EnvironmentResult,
     collect_snapshot(CollectSnapshotRequest) -> CollectSnapshotResponse,
     collect_checkpoint_cleanup(CollectCheckpointCleanupRequest) -> CollectCheckpointCleanupResponse,
+    reclaim_owner_checkpoint(ReclaimOwnerCheckpointRequest) -> ReclaimOwnerCheckpointResponse,
 ]);
 
 struct Fixture {

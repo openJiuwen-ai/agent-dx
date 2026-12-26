@@ -48,8 +48,8 @@ pub use observability::{
     BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
 };
 pub(crate) use recovery::scoped_migration_receiver;
-pub(crate) use recovery::validate_checkpoint_target;
 pub(crate) use recovery::{checkpoint_requirements, recovery_profile_requirements};
+pub(crate) use recovery::{ownerfs_capability, validate_checkpoint_target, OWNERFS_LABEL};
 pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
 mod checkpoint_contention_tests;
@@ -287,7 +287,8 @@ pub struct StoredNode {
     /// Effective administrator or task-owned pause. Heartbeats cannot clear it.
     #[serde(default)]
     pub scheduling_paused: bool,
-    /// Shared checkpoint backends declared by the current authenticated session.
+    /// Shared checkpoint identities and typed backend capabilities declared by
+    /// the current authenticated session. Capabilities are not artifact scopes.
     #[serde(default)]
     pub checkpoint_scopes: BTreeSet<String>,
     /// Set by durable invalidation; an unfenced routable session is required

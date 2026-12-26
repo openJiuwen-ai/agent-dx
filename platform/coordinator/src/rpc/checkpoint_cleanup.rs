@@ -152,14 +152,6 @@ impl CoordinatorRpc {
                         return Err(Error::Conflict);
                     }
                 }
-                let reclaimers = self
-                    .0
-                    .reclaimers
-                    .read()
-                    .map_err(|_| {
-                        Error::Unavailable("checkpoint reclaimer registry unavailable".into())
-                    })?
-                    .clone();
                 for artifact in task
                     .artifacts
                     .iter()
@@ -168,7 +160,8 @@ impl CoordinatorRpc {
                     let _deletion = session
                         .claim_maintenance_artifact_deletion(artifact, None)
                         .await?;
-                    reclaimers.remove(artifact).await?;
+                    self.remove_guarded_shared_artifact(&session, artifact)
+                        .await?;
                     session.forget_artifact(artifact).await?;
                 }
                 session.finish_checkpoint_cleanup(&task).await

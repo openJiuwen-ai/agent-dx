@@ -37,7 +37,7 @@ cargo test --locked -p adx-coordinator --test storage checkpoint_publication_rou
 源 Environment 后仍可取得快照恢复引用；阶段计时只包含 Coordinator 元数据操作，不执行
 运行时捕获／恢复，不能作为集群端到端 checkpoint 延迟或持久化性能结果。
 
-## 三种模式
+## 存储后端
 
 | 模式 | 捕获 | 恢复 | 物理回收 |
 | --- | --- | --- | --- |
@@ -123,9 +123,21 @@ Meta 校验固定源版本、同 namespace、源/目标范围及完整布局；�
 验收同时检查 COW 提交日志、系统调用和延迟触页的远端数据增量；
 `copy_file_range` 返回逻辑字节数或 guest RSS 增长本身都不代表实际数据已按需读取。
 
+### OwnerFS 节点本地快照（可选）
+
+```json
+{"checkpoint_storage":{"kind":"afs_ownerfs","alias":"owner-checkpoints","root":"/var/lib/adx/checkpoint-store","socket":"/run/afs/checkpoints/control.sock"}}
+```
+
+OwnerFS 不要求所有节点提前挂载同一个 namespace。保持各执行节点 alias 一致，给每台节点配置独立的本地 `root` 和专用只读 NFS 导出。启用 AFS Node 的 `[checkpoint_store]`，使其 `data_root` 和 `socket_path` 分别与 ADX 的 `root`、`socket` 对应；按节点配置 `export_host`、`export_path` 和 `import_root`。Node 通过私有 Unix socket 服务本地 adxlet，通过认证后的 AFS Meta 会话登记存储实例。NFS 导出仅允许受信执行节点访问，运行时必须能看到目标机导入的绝对路径，并具备读取源节点制品的权限。不要将 checkpoint 导出放在用户 workspace 目录树中。
+
+捕获只写本地盘并封存制品。跨节点恢复时由目标 adxlet 查询存储实例，要求 AFS 验证或建立指定实例的只读 NFS 导入，再由运行时打开文件。导入不复制快照；存储实例标识不匹配就拒绝，不回退旧挂载。Coordinator 保留制品引用并授权归属节点执行物理回收；没有可用归属节点时不删除、不确认完成。`configured` 和 `shared` 可用，显式 `local` 应选择独立的 `local` 后端。
+
+该路径不提供独立副本或计划升级迁移。源计算进程可以停止，但远端恢复仍要求 AFS 可解析归属且源 NFS 与原 workspace 可达。Linux hard NFS 的内核 I/O 不能由应用超时强制取消。组件测试不替代真实双节点 NFS、挂载命名空间、权限和沙箱恢复验收。
+
 ### Coordinator 配置
 
-本地模式使用默认空列表。共享模式必须配置对应的回收后端，配置中没有节点缓存目录：
+本地模式和 `afs_ownerfs` 不配置 `checkpoint_reclaimers`；OwnerFS 由 Coordinator 授权归属节点回收。S3 和 `distributed_fs` 必须配置对应的回收后端，配置中没有节点缓存目录：
 
 ```json
 {"checkpoint_reclaimers":[{"kind":"s3","alias":"obs","bucket":"adx-checkpoints","region":"cn-north-4","endpoint":"https://obs.cn-north-4.myhuaweicloud.com","allow_http":false,"prefix":"production/checkpoints"}]}

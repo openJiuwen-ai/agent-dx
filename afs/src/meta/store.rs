@@ -77,11 +77,11 @@ use engine::*;
 pub use engine::{Store, unavailable_meta_store};
 use metrics::*;
 pub use model::{
-    BackendPersistence, BackendReadiness, MetaEntity, MetaKey, MetaRead, MetaSnapshot, NodeSession,
-    NodeSessionLease, OwnerRootScan, RecoveryCursor, RecoveryReason, RecoveryScan, RequestKey,
-    RootAccessGrant, RootCommandAck, RootCommandRecord, RootCommandType, RootRecord,
-    RootReservationRecord, RootRight, RootTombstoneRecord, StoreRevision, WatchBatch, WatchChange,
-    WatchEvent,
+    BackendPersistence, BackendReadiness, CheckpointStoreRecord, MetaEntity, MetaKey, MetaRead,
+    MetaSnapshot, NodeSession, NodeSessionLease, OwnerRootScan, RecoveryCursor, RecoveryReason,
+    RecoveryScan, RequestKey, RootAccessGrant, RootCommandAck, RootCommandRecord, RootCommandType,
+    RootRecord, RootReservationRecord, RootRight, RootTombstoneRecord, StoreRevision, WatchBatch,
+    WatchChange, WatchEvent,
 };
 pub(crate) use model::{
     WATCH_RESPONSE_BASE_BYTES, WATCH_RESPONSE_MAX_BYTES, WATCH_RESPONSE_MAX_EVENTS,

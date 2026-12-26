@@ -260,6 +260,14 @@ pub async fn run(cfg: Config, obs: Observability) -> Result<(), BoxError> {
     );
     let dfs_service =
         afs_protocol::meta::dfs_meta_server::DfsMetaServer::new(rpc::DfsMetaRpc(state.clone()));
+    let checkpoint_service = (cfg.ownerfs
+        && cfg.auth_mode == crate::config::AuthMode::Mtls
+        && cfg.tls_encryption_enabled)
+        .then(|| {
+            afs_protocol::meta::checkpoint_stores_server::CheckpointStoresServer::new(
+                rpc::checkpoint::CheckpointStoresRpc(state.clone()),
+            )
+        });
     let incoming = security.incoming(incoming)?;
     let server = grpc_config.configure_server(tonic::transport::Server::builder());
     let rpc_counts = rpc_metrics::MetaRpcCountLayer::register(&state.observability.registry)?;
@@ -270,6 +278,7 @@ pub async fn run(cfg: Config, obs: Observability) -> Result<(), BoxError> {
             .add_service(meta_service)
             .add_service(owner_service)
             .add_service(dfs_service)
+            .add_optional_service(checkpoint_service)
             .serve_with_incoming_shutdown(incoming, cancelled(stop))
             .await
             .map_err(Into::into)
