@@ -1230,21 +1230,7 @@ impl Controller {
             }
             Command::Resume(request) => self.resume(request).await,
             Command::EnsureRunning(operation_id, run_timeout_seconds) => {
-                self.idle = None;
-                if self.record.state == EnvironmentState::Running {
-                    self.sync().await
-                } else {
-                    self.resume(ResumeRequest {
-                        run_timeout_seconds,
-                        operation_id,
-                        expected_revision: self
-                            .capture_preparation
-                            .as_ref()
-                            .filter(|(op, _)| op.kind == adx_core::LifecycleKind::Resume)
-                            .map_or(self.record.revision, |(op, _)| op.expected_revision),
-                    })
-                    .await
-                }
+                self.ensure_running(operation_id, run_timeout_seconds).await
             }
             Command::Network {
                 policy,

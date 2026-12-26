@@ -93,6 +93,8 @@ struct Backend {
     fail_inventory: AtomicBool,
     unsupported_checkpoint: AtomicBool,
     missing_recovery_profile: AtomicBool,
+    lose_profile_after_input: AtomicBool,
+    incompatible_restore: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -208,6 +210,11 @@ impl RuntimeDriver for Backend {
         path: &Path,
         _: Option<&adx_core::runtime::RuntimeIdentity>,
     ) -> Result<std::net::IpAddr> {
+        if self.incompatible_restore.swap(false, Ordering::SeqCst) {
+            return Err(adx_core::Error::Invalid(
+                "checkpoint EROFS superblock is incompatible".into(),
+            ));
+        }
         let spec = launch.spec;
         assert_eq!(
             std::fs::read(path.join("memory")).unwrap(),
@@ -348,6 +355,11 @@ impl StateSink for RestorePublicationFault {
             if let Some(commit_first) = lost_ack {
                 if commit_first {
                     self.coordinator.commit_releasing(record, stopped).await?;
+                }
+                if self.backend.lose_profile_after_input.load(Ordering::SeqCst) {
+                    self.backend
+                        .missing_recovery_profile
+                        .store(true, Ordering::SeqCst);
                 }
                 return Ok(Durability::Journaled);
             }
@@ -1438,26 +1450,71 @@ async fn multiple_ingress_and_manual_resume_restore_once_on_original_node() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn incompatible_resume_stays_paused_until_new_demand() {
-    let rig = Rig::new(Duration::from_secs(2)).await;
-    let paused = rig.session.get("sleep").await.unwrap();
+    for (lost_ack, backend_rejects) in [
+        (None, false),
+        (Some(false), false),
+        (Some(true), false),
+        (None, true),
+    ] {
+        let rig = Rig::new(Duration::from_secs(2)).await;
+        let paused = rig.session.get("sleep").await.unwrap().result.unwrap();
+        let backend = &rig.source.backend;
+        *backend.restore_input_publication.lock().unwrap() = lost_ack;
+        backend
+            .lose_profile_after_input
+            .store(lost_ack.is_some(), Ordering::SeqCst);
+        backend
+            .missing_recovery_profile
+            .store(lost_ack.is_none() && !backend_rejects, Ordering::SeqCst);
+        backend
+            .incompatible_restore
+            .store(backend_rejects, Ordering::SeqCst);
+        let error = rig.resume(false).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let reason = if backend_rejects {
+            "checkpoint EROFS superblock"
+        } else {
+            "checkpoint recovery profile"
+        };
+        assert!(error.message().contains(reason));
+
+        backend
+            .missing_recovery_profile
+            .store(false, Ordering::SeqCst);
+        let rejected = rig.session.get("sleep").await.unwrap();
+        assert!(rejected.resume.is_none());
+        let result = rejected.result.unwrap();
+        assert_eq!(result.state, adx_core::EnvironmentState::Paused);
+        assert_eq!(result.checkpoint, paused.checkpoint);
+        if lost_ack.is_none() && !backend_rejects {
+            assert_eq!(result, paused);
+        }
+        assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);
+        assert_eq!(backend.restored.load(Ordering::SeqCst), 0);
+        rig.resume(false).await.unwrap();
+        assert_eq!(backend.restored.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn background_resume_keeps_demand_while_profile_is_incompatible() {
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
+    let pending = rig.session.request_resume("sleep", 1).await.unwrap();
+    rig.restart_coordinator(true).await;
     let backend = &rig.source.backend;
     backend
         .missing_recovery_profile
         .store(true, Ordering::SeqCst);
-    let error = rig.resume(false).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(error.message().contains("checkpoint recovery profile"));
-
+    assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);
+    assert_eq!(
+        rig.session.get("sleep").await.unwrap().resume,
+        pending.resume
+    );
     backend
         .missing_recovery_profile
         .store(false, Ordering::SeqCst);
-    let rejected = rig.session.get("sleep").await.unwrap();
-    assert!(rejected.resume.is_none());
-    assert_eq!(rejected.result, paused.result);
-    assert_eq!(rig.rpc.resume_pending().await.unwrap(), 0);
-    assert_eq!(backend.restored.load(Ordering::SeqCst), 0);
-
-    rig.resume(false).await.unwrap();
+    assert_eq!(rig.rpc.resume_pending().await.unwrap(), 1);
     assert_eq!(backend.restored.load(Ordering::SeqCst), 1);
 }
 
@@ -2989,8 +3046,9 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
     )
     .await
     .unwrap()
-    .with_volume_domains(domains)
+    .with_volume_domains(domains.clone())
     .unwrap();
+    let config = rpc.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let server = tokio::spawn(async move {
@@ -3069,6 +3127,23 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
             .storage,
         "local"
     );
+    // A missing storage domain is rejected before sending a restore RPC.
+    config.clone().with_volume_domains(BTreeMap::new()).unwrap();
+    let error = client
+        .ensure_running(pb::EnsureRunningRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            timeout_seconds: 5,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("unknown Volume storage domain"));
+    config.clone().with_volume_domains(domains).unwrap();
+    assert!(session.get("sleep").await.unwrap().resume.is_none());
+    assert_eq!(config.resume_pending().await.unwrap(), 0);
+
     let mut holder = desired;
     holder.id = "holder".into();
     let holder = client

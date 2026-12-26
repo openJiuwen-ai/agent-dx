@@ -20,7 +20,7 @@ enum ResumeMutation {
     Reject {
         assignment: adx_core::Assignment,
         operation_id: String,
-        rejection: ResumeRejection,
+        retry: bool,
     },
 }
 
@@ -187,11 +187,26 @@ impl CoordinatorRpc {
                 ResumeMutation::Reject {
                     assignment,
                     operation_id,
-                    rejection,
-                } => session
-                    .record_resume_rejection(&assignment, &operation_id, now, rejection)
-                    .await
-                    .map(ResumeAdmission::Demanded),
+                    retry,
+                } => {
+                    // Pinning an input or rolling back a failed restore can advance
+                    // Paused. Fence the CAS at the revision read under publication.
+                    let rejection = if retry {
+                        ResumeRejection::Retry
+                    } else {
+                        let record = before
+                            .result
+                            .as_ref()
+                            .ok_or_else(|| status(Error::Conflict))?;
+                        ResumeRejection::Invalid {
+                            revision: record.revision,
+                        }
+                    };
+                    session
+                        .record_resume_rejection(&assignment, &operation_id, now, rejection)
+                        .await
+                        .map(ResumeAdmission::Demanded)
+                }
             };
             let inspection_ready = session.inspection_ready().await;
             let mut state = service.0.state.lock().await;
@@ -366,7 +381,7 @@ impl CoordinatorRpc {
             Duration::from_secs(seconds),
             Box::pin(async {
                 let _guard = lock.lock().await;
-                loop {
+                let demand = loop {
                     let (admission, evidence) = self
                         .resume_mutation(
                             &request.environment_id,
@@ -379,7 +394,7 @@ impl CoordinatorRpc {
                             request.caller.as_ref(),
                         )
                         .await?;
-                    let waiting_for_upgrade = {
+                    {
                         let state = self.0.state.lock().await;
                         let stored = match &admission {
                             ResumeAdmission::Running(stored)
@@ -393,7 +408,7 @@ impl CoordinatorRpc {
                             ResumeAdmission::Idle => {
                                 return Err(Status::aborted("resume intent disappeared"))
                             }
-                            ResumeAdmission::Upgrading => true,
+                            ResumeAdmission::Upgrading => {}
                             ResumeAdmission::Running(stored) => {
                                 let node = state
                                     .nodes
@@ -408,11 +423,17 @@ impl CoordinatorRpc {
                                     relay_address,
                                 });
                             }
-                            ResumeAdmission::Demanded(_) => false,
+                            ResumeAdmission::Demanded(stored) => {
+                                if stored.invalidated
+                                    || stored.recovery.as_ref().is_some_and(|r| r.pending)
+                                {
+                                    break None;
+                                }
+                                break stored
+                                    .resume
+                                    .map(|intent| (stored.assignment, intent.operation_id));
+                            }
                         }
-                    };
-                    if !waiting_for_upgrade {
-                        break;
                     }
                     // Never hold the state mutex while migration/rollback needs it.
                     // Polling also covers durable task updates without a notification;
@@ -421,10 +442,29 @@ impl CoordinatorRpc {
                         _ = self.0.changed.notified() => {},
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {},
                     }
-                }
-                match self.drive_resume(&request.environment_id, true).await? {
-                    ResumeDrive::Running(response) => Ok(*response),
-                    ResumeDrive::Idle => Err(Status::aborted("resume intent disappeared")),
+                };
+                match self.drive_resume(&request.environment_id, true).await {
+                    Ok(ResumeDrive::Running(response)) => Ok(*response),
+                    Ok(ResumeDrive::Idle) => Err(Status::aborted("resume intent disappeared")),
+                    // Only a foreground rejection ends demand. A background
+                    // sweep has no caller to notify and must preserve the wake.
+                    Err(error) if error.code() == tonic::Code::InvalidArgument => {
+                        if let Some((assignment, operation_id)) = demand {
+                            self.resume_mutation(
+                                &request.environment_id,
+                                ResumeMutation::Reject {
+                                    assignment,
+                                    operation_id,
+                                    retry: false,
+                                },
+                                true,
+                                None,
+                            )
+                            .await?;
+                        }
+                        Err(error)
+                    }
+                    Err(error) => Err(error),
                 }
             }),
         )
@@ -782,8 +822,6 @@ impl CoordinatorRpc {
             let mut client =
                 pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel));
             let transferred = stored.recovery.as_ref().is_some_and(|r| r.pending);
-            let revision = record.revision;
-            let paused = record.state == EnvironmentState::Paused;
             let result = if transferred {
                 client
                     .recover_environment(pb::RecoverEnvironmentRequest {
@@ -828,24 +866,6 @@ impl CoordinatorRpc {
                     // existing owner and recheck the same Volume wait condition.
                     continue;
                 }
-                // Only the original owner can definitively refuse this wake.
-                // A transferred restore belongs to the recovery state machine.
-                Err(error)
-                    if paused && !transferred && error.code() == tonic::Code::InvalidArgument =>
-                {
-                    self.resume_mutation(
-                        id,
-                        ResumeMutation::Reject {
-                            assignment: stored.assignment,
-                            operation_id: intent.operation_id,
-                            rejection: ResumeRejection::Invalid { revision },
-                        },
-                        true,
-                        None,
-                    )
-                    .await?;
-                    return Err(error);
-                }
                 Err(error)
                     if matches!(
                         error.code(),
@@ -858,7 +878,7 @@ impl CoordinatorRpc {
                             ResumeMutation::Reject {
                                 assignment: stored.assignment.clone(),
                                 operation_id: intent.operation_id.clone(),
-                                rejection: ResumeRejection::Retry,
+                                retry: true,
                             },
                             // Record a definitive response even when a local writer is busy.
                             true,
