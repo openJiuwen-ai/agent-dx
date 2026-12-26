@@ -101,6 +101,7 @@ struct Backend {
     restore_entered: tokio::sync::Notify,
     fail_after_gate: AtomicBool,
     restore_input_publication: Mutex<Option<bool>>,
+    restore_input_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     lose_restore_result_ack: AtomicBool,
     lose_restore_result_publication: AtomicBool,
     forbid_overlapping_restore: AtomicBool,
@@ -346,6 +347,10 @@ impl StateSink for RestorePublicationFault {
         if record.state == adx_core::EnvironmentState::Paused
             && !record.execution_artifacts.is_empty()
         {
+            let gate = self.backend.restore_input_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             let lost_ack = self
                 .backend
                 .restore_input_publication
@@ -1696,30 +1701,29 @@ async fn transient_owner_rpc_deadline_waits_within_the_resume_budget() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn ambiguous_resume_deadline_retains_owner_and_never_starts_another_node() {
-    for ttl in [3600, 2] {
-        ambiguous_resume_deadline(ttl).await;
+    for (ttl, before_input) in [(3600, false), (2, false), (2, true)] {
+        ambiguous_resume_deadline(ttl, before_input).await;
     }
 }
 
-async fn ambiguous_resume_deadline(ttl: u64) {
+async fn ambiguous_resume_deadline(ttl: u64, before_input: bool) {
     let rig = Rig::with_ttl(Duration::from_millis(150), ttl).await;
     let gate = Arc::new(tokio::sync::Notify::new());
-    *rig.source.backend.restore_gate.lock().unwrap() = Some(gate.clone());
-    // The restore may still be executing when its checkpoint expires.
+    // A timed-out restore may be preparing its input or already executing.
+    let blocked = if before_input {
+        &rig.source.backend.restore_input_gate
+    } else {
+        &rig.source.backend.restore_gate
+    };
+    *blocked.lock().unwrap() = Some(gate.clone());
     let error = rig.resume(true).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::DeadlineExceeded, "{error}");
+    let pending = rig.session.get("sleep").await.unwrap();
+    assert_eq!(pending.assignment.node_id, "a");
+    assert!(!pending.resume.unwrap().local_rejected);
     assert_eq!(
-        rig.session.get("sleep").await.unwrap().assignment.node_id,
-        "a"
-    );
-    assert!(
-        !rig.session
-            .get("sleep")
-            .await
-            .unwrap()
-            .resume
-            .unwrap()
-            .local_rejected
+        pending.result.unwrap().execution_artifacts.is_empty(),
+        before_input
     );
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
     gate.notify_one();

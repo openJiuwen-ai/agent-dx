@@ -198,15 +198,16 @@ impl Session {
             {
                 return Ok(ResumeAdmission::Running(stored));
             }
-            let point = record
-                .checkpoint
-                .as_ref()
-                .or(record.snapshot_source.as_ref());
-            if record.state == EnvironmentState::Paused && point.is_none_or(|cp| cp.expired(now)) {
-                // After publishing its input, a worker can outlive both the
-                // RPC and the checkpoint TTL. Expiry cannot cancel that restore.
-                if stored.resume.is_some()
-                    && point.is_some_and(|cp| record.execution_artifacts.contains(&cp.artifact))
+            if record.state == EnvironmentState::Paused
+                && record
+                    .checkpoint
+                    .as_ref()
+                    .or(record.snapshot_source.as_ref())
+                    .is_none_or(|cp| cp.expired(now))
+            {
+                // A worker can outlive the RPC and checkpoint TTL even while
+                // downloading the input. Only a definitive refusal settles it.
+                if !stored.invalidated && stored.resume.as_ref().is_some_and(|r| !r.local_rejected)
                 {
                     return Err(Error::ResponseTimeout(
                         "checkpoint expired while resume outcome is unknown".into(),
