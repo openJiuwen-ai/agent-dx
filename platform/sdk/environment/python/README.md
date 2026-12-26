@@ -19,6 +19,78 @@ The context manager explicitly calls `kill()` on exit; garbage collection does
 not make a remote delete request. If the block raises, its original exception
 remains visible even when cleanup also fails.
 
+## Environment CLI
+
+Install the wheel or source distribution produced by the SDK build into a
+clean Python 3.10+ environment. Both `adx-environment` and
+`python -m adx_environment.cli` provide the same six commands. Run the
+following in a disposable tenant with `ADX_TOKEN` supplied by your secret
+manager and an endpoint that serves both `/api` and `/direct`.
+
+```bash
+export ADX_SERVER_ADDRESS=https://localhost:8443
+export ADX_VERIFY_TLS=1
+# Set SSL_CERT_FILE for a private CA, or pass --ca-file before the subcommand.
+adx-environment resources --debug
+id=$(adx-environment create --cpu 500 --memory 512)
+adx-environment list
+adx-environment list --quiet
+adx-environment exec "$id" "printf hello > /tmp/greeting" --timeout 10
+adx-environment ls "$id" /tmp
+adx-environment exec -it "$id" -- sh -c 'printf "%s" "$1"' sh 'a b'
+adx-environment delete "$id"
+```
+
+- `resources` shows capacity and allocations (capacity minus allocatable).
+  Nodes below 1000m CPU are omitted. A dash denotes missing disk data.
+  `--debug` includes the original response from the same request.
+- `list` reads all visible pages before printing running environments.
+  `-q` or `--quiet` emits one ID per line and zero bytes for an empty set.
+  An ID can include spaces and literal URL punctuation. Pass each complete
+  line as one quoted argument. The CLI rejects empty IDs, leading hyphens,
+  non-printable characters, path separators, and the segments `.` and `..`.
+  Use `ls ID PATH` to inspect files in one environment.
+- `create --image IMAGE` requires a compatible runsc node and image.
+  Plain `exec ID "command"` has a 60-second default timeout, separate
+  stdout/stderr and the remote exit code. The timeout accepts integers
+  from 1 through 86400 seconds. Invalid response fields in `resources`,
+  `exec` or `ls` produce a diagnostic and exit status 1.
+- `exec -it ID` opens a PTY with `/bin/bash` by default. Use
+  `exec -it ID -- /bin/sh` for minimal images. Put options for the
+  remote program after `--`. A pipe also allocates a PTY and forwards
+  literal `0x1D` bytes. Only terminal input treats Ctrl+] as an escape. EOF closes
+  input and waits for final output. The 60-second startup deadline does
+  not limit an attached session. Ctrl+] sends any preceding bytes from
+  the same read and disconnects with status 0. In raw mode Ctrl-C goes to
+  the remote PTY. A local SIGINT returns 130 and connection failure returns 1.
+  Terminal bytes use stdout and diagnostics use stderr. Interactive
+  mode requires POSIX terminal support (use WSL on Windows).
+- `delete ID [ID ...]` processes each ID in order. HTTP 200, 202, 204
+  and 404 print `deleted: ID`. For 202, check the directory and capacity
+  separately for eventual reclamation. Failures go to stderr and set the
+  final exit code to 1. Recheck `outcome=unknown` using the SDK before
+  taking further action. Restrict bulk deletion to recorded, owned IDs.
+
+The CLI accepts a host, a host and port, or an HTTP(S) origin. TLS is on
+by default for bare hosts. Use `ADX_TLS=0` only for isolated HTTP development.
+Explicit TLS flags in the environment require a boolean value. Unset
+them to use defaults. An explicit scheme must agree with `ADX_TLS`. Use the primary service address
+for PTY access. `ADX_GATEWAY_ADDRESS` is reserved for tunnel traffic. If a
+deployment exposes separate services, point `ADX_SERVER_ADDRESS` at the API
+service for control operations and the ingress for `exec` and `ls`.
+
+Enable certificate verification in production. The compatibility default
+is off. Global `--verify-tls` and `--no-verify-tls` override
+`ADX_VERIFY_TLS` for HTTPS and WSS. `--ca-file PATH` enables verification
+and conflicts with an explicit `--no-verify-tls`. Global options precede
+the command. Help exits 0 and argument errors exit 2.
+
+When moving from AKernel, replace `ak` with `adx-environment`, switch
+`AKERNEL_SERVER_ADDRESS`, `AKERNEL_TOKEN` and `AKERNEL_VERIFY_TLS` to
+the corresponding `ADX_` variables, and change `ak exec ID -- sh` to
+`adx-environment exec -it ID -- sh`. Existing ADX command-string scripts
+retain plain `exec`. Image retention is outside the Environment CLI.
+
 ## Server compatibility
 
 The successful create result includes authoritative `newlyCreated` ownership.
@@ -48,7 +120,11 @@ set the request's `PATH` explicitly.
 
 Control-plane GET queries for Environment details, resource capacity, capabilities,
 Volumes and Snapshots retry transient connection/read/write failures and HTTP
-429/502/503/504. A response with `retry="never"` or `outcome="terminal"` stops
+429/502/503/504. A rejected TLS certificate stops the read immediately.
+Create, delete and direct invoke also stop on certificate rejection, without
+a catalog lookup. The outcome is `not_started` unless an earlier attempt
+may have reached the service, in which case it remains `unknown`.
+A response with `retry="never"` or `outcome="terminal"` stops
 immediately; other HTTP errors, including authentication and not-found errors,
 are not retried. Mutations, command execution and file streams keep their own
 existing retry policies.

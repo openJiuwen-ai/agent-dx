@@ -4,6 +4,53 @@ Buildkite deploys to **Kubernetes** through [kubernetes/run.py](kubernetes/READM
 It creates a dedicated namespace with two node Pods and Services, using immutable
 images from the build step. Each Pod runs the platform as processes.
 
+## Installed CLI acceptance
+
+The standalone `data-plane` scenario executes the bundle's
+`/opt/adx/client/bin/adx-environment` without a source `PYTHONPATH`.
+Use a disposable two-node Linux fixture with Bash, sh, tty, stty and mkfifo.
+The driver requires exactly one passing result for each CLI subcase in
+`case-results.json`, then checks both nodes for leftovers.
+
+| Subcase | Checks |
+| --- | --- |
+| `cli.entry` | Help, argument, timeout range and trust-option failures, empty directory |
+| `cli.resources` | Compare allocation changes with the independent SDK baseline |
+| `cli.list` | Tenant visibility, real one-item pages, named ID with a space and plus sign through exec, PTY, ls and delete, bad cursors and failed later pages |
+| `cli.exec` | Ordinary streams, timeout, remote argv, piped EOF, permissions, file metadata |
+| `cli.terminal` | Bash, raw diagnostic line endings, resize, detach, remote Ctrl-C, local SIGINT, lost connection, reconnect and concurrent commands |
+| `cli.delete` | Owned IDs only, duplicate and missing IDs, tenant isolation and restored capacity |
+
+```bash
+make platform-e2e BUNDLE_DIR="$bundle" EVIDENCE_DIR="$evidence" E2E_PROFILE=standalone
+```
+
+The Docker driver defaults to a private cgroup namespace. Set
+`E2E_CGROUPNS=host` only on an isolated host that requires it.
+Run the separate `execd-bind` scenario on a checkpoint-capable runsc
+fixture to cover `create --image`, paused state filtering and cleanup.
+Run `python3 -m unittest discover -s build/e2e/tests -p test_cli_gate.py`
+for the report rejection tests. SDK unit tests cover invalid response
+formats, retry identity, uncertain outcomes and mixed delete statuses.
+Record real cluster TLS, node boundary conditions, and comparisons with
+separately installed baseline CLIs independently of these checks.
+
+For the separate TLS and migration checks, install the candidate, AKernel
+and the previous ADX release in three clean virtual environments. Use an
+idle test tenant, two loopback listeners (or the same port for both),
+a private CA, and certificates valid for `localhost` only. Supply
+`ADX_TOKEN` through the environment. The following command tests both
+trust overrides and invalid certificates. It creates four disposable
+environments, records their IDs before use, and deletes only those IDs.
+The record path must be new.
+
+```bash
+env -u PYTHONPATH "$candidate/bin/python" build/e2e/cli_release.py \
+  --ak "$ak_venv/bin/ak" --old-adx "$old_adx/bin/adx-environment" \
+  --ca "$ca" --record "$evidence/cli-ids" \
+  --api-port "$api_port" --direct-port "$direct_port"
+```
+
 ## Fixed-package acceptance without Buildkite scheduling
 
 For an initial AFS component closure, use the fixed AFS component package and

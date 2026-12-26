@@ -455,8 +455,13 @@ elif runtime_artifact.is_file():
         _executable('python3'), str(package / 'lib/package_manifest.py'), '--host-architecture',
         '--install-prefix', str(BASE), str(package),
     ], check=True)
+    # The harness installs beside package/, whereas adxctl only infers that layout for current/.
+    files = json.loads((package / 'manifest.json').read_text())['files']
+    installed = BASE / 'runtime' / (files['runtime/adx-runtime-rootfs.img'] + '.erofs')
+    if not installed.is_file():
+        raise FileNotFoundError(installed)
     d['runtime_profile'] = {
-        'rootfs': {'runtime_class': 'runc', 'type': 'local', 'path': str(runtime_artifact), 'readonly': False},
+        'rootfs': {'runtime_class': 'runc', 'type': 'local', 'path': str(installed), 'readonly': False},
         'bootstrap': {
             'type': 'bind',
             'root': str(BASE / 'runtime/execd'),

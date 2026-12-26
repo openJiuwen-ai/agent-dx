@@ -185,6 +185,8 @@ Healthcheck 达到连续失败阈值后，由 adxlet 清理并按既有策略处
 
 ## SDK 契约
 
+Python SDK 在创建、删除和 direct invoke 时遇到 TLS 证书校验失败，会立即停止重试并跳过目录查询。若此前没有可能已送达的尝试，客户端抛出 `EnvironmentError`，标记为 `TLS_CERTIFICATE_REJECTED / never / not_started`。若此前尝试的结果仍不确定，则保留 `OUTCOME_UNKNOWN / same_operation / unknown` 和原请求标识。这些错误由客户端产生，HTTP 响应格式保持不变。
+
 Python SDK 对结构化错误抛出 `EnvironmentHTTPError`，并公开 `status_code`、`code`、`retry`、`outcome`、`request_id`、`operation_id`、`environment_id` 和可选的 `probe_failure`、`scheduling_failure`。自动重试只能发生在 `same_operation` 或 `after_backoff`，且复用原身份；`never` 立即返回调用方。创建重试耗尽若最后收到完整服务失败，仍抛出 `EnvironmentHTTPError` 并保留状态码、载荷与诊断；连接/流中断才使用传输失败文案。旧服务没有 `error` 对象时，SDK 保留原有 HTTP 状态兼容路径，但无法给出稳定码。
 
 命令的 `wait()` 和 `wait_async()` 在读取原命令的 `process.get` 收到 HTTP 504，且原始响应的 `error` 对象明确包含

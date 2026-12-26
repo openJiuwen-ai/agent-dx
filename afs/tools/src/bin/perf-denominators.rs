@@ -276,11 +276,19 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
-    #[test]
-    fn pending_client_can_connect_without_waiting_for_deadline() {
+    #[tokio::test]
+    async fn pending_client_can_connect_without_waiting_for_deadline() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let pending = tokio::io::unix::AsyncFd::new(listener).unwrap();
+        let listener = pending.get_ref();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (_server, address) = accept_with_timeout(&listener, Duration::ZERO).unwrap();
+        // connect() can return before the listener has queued the connection.
+        let _ready = tokio::time::timeout(Duration::from_secs(2), pending.readable())
+            .await
+            .expect("client did not reach the accept queue")
+            .unwrap();
+        let (_server, address) = accept_with_timeout(listener, Duration::ZERO).unwrap();
         assert_eq!(address, client.local_addr().unwrap());
     }
 }
