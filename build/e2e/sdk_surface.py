@@ -1,16 +1,5 @@
 """Machine-readable ownership of the public Environment SDK E2E surface."""
 
-_COMMAND_HANDLE_OPERATIONS = (
-    'id',
-    'environment_id',
-    'poll',
-    'wait',
-    'wait_async',
-    'wait_for_final_result',
-    'kill',
-    'send_stdin',
-    'close_stdin',
-)
 _FILESYSTEM_OPERATIONS = (
     'read',
     'write',
@@ -60,7 +49,10 @@ SURFACE = {
         'kill': 'standalone',
         'delete': 'standalone',
     },
-    'CommandHandle': {name: 'standalone' for name in _COMMAND_HANDLE_OPERATIONS},
+    'CommandHandle': {
+        name: 'standalone'
+        for name in ('id', 'environment_id', 'poll', 'wait', 'wait_async', 'kill', 'send_stdin', 'close_stdin')
+    },
     'Commands': {name: 'standalone' for name in ('run', 'get', 'list', 'kill', 'send_stdin', 'close_stdin')},
     'Filesystem': {name: 'standalone' for name in _FILESYSTEM_OPERATIONS},
     'PtySession': {
@@ -116,7 +108,6 @@ OPERATION_CASES = {
     'CommandHandle.poll': ('command.collection-stdin-async-wait',),
     'CommandHandle.wait': ('command.stdin-handle-recovery',),
     'CommandHandle.wait_async': ('command.collection-stdin-async-wait',),
-    'CommandHandle.wait_for_final_result': ('command.stdin-handle-recovery',),
     'CommandHandle.kill': ('command.not-found-and-wait-timeout',),
     'CommandHandle.send_stdin': ('command.stdin-handle-recovery',),
     'CommandHandle.close_stdin': ('command.stdin-handle-recovery',),

@@ -473,7 +473,7 @@ class CommandHandle:
                     raise
 
     def _initial_wait_error(
-        self, error: EnvironmentHTTPError, deadline: Optional[float], *, final: bool = False,
+        self, error: EnvironmentHTTPError, deadline: Optional[float], *, raise_on_timeout: bool = False,
     ) -> CommandResult:
         if deadline is None or time.monotonic() < deadline or not _forwarded_processing_timeout(error):
             raise error
@@ -482,13 +482,13 @@ class CommandHandle:
             "process.get HTTP 504 at wait deadline (command_id=%s request_id=%s code=%s)",
             self.command_id, error.request_id, error.code,
         )
-        if final:
+        if raise_on_timeout:
             raise error
         # No snapshot was obtained in this wait. RUNNING is the existing
         # WAIT_TIMEOUT convention, not an observation of the remote process.
         return _wait_timeout_result({"error_message": "Command status query exceeded wait deadline"})
 
-    def wait(self, timeout: Optional[float] = None) -> CommandResult:
+    def wait(self, timeout: Optional[float] = None, *, _raise_on_read_timeout: bool = False) -> CommandResult:
         """Wait with periodic activity reads without killing the command.
 
         A forwarded processing timeout (HTTP 504) at the wait deadline
@@ -496,28 +496,6 @@ class CommandHandle:
         A retryable periodic read at the deadline preserves the last observed
         output. A zero timeout remains a one-shot status query.
         """
-        return self._wait(timeout, final=False)
-
-    def wait_for_final_result(self) -> CommandResult:
-        """Allow one observation interval for publication of a terminal result.
-
-        Raise COMMAND_STATE_UNAVAILABLE if the interval expires without a
-        terminal result. Preserve the cause when a read exhausts the interval.
-        """
-        deadline = time.monotonic() + _POLL_INTERVAL
-        try:
-            result = self._wait(_POLL_INTERVAL, final=True)
-        except (httpx.TransportError, EnvironmentError) as error:
-            if not _wait_read_reached_deadline(error, deadline):
-                raise error
-            request_id = getattr(error, "request_id", None)
-            raise _wait_deadline_error(self._sid, self.id, request_id=request_id) from error
-        if result.status in (CommandStatus.PENDING, CommandStatus.RUNNING):
-            raise _wait_deadline_error(self._sid, self.id)
-        return result
-
-    def _wait(self, timeout: Optional[float], *, final: bool) -> CommandResult:
-        """Let the final foreground wait chain read errors instead of returning WAIT_TIMEOUT."""
         increment("command_wait_total")
         started = time.monotonic()
         connection = getattr(self._client, "_connection", None)
@@ -533,7 +511,7 @@ class CommandHandle:
             except EnvironmentHTTPError as error:
                 if deadline == started:
                     raise
-                return self._initial_wait_error(error, deadline, final=final)
+                return self._initial_wait_error(error, deadline, raise_on_timeout=_raise_on_read_timeout)
             if str(snapshot.get("status", "")).upper() in ("PENDING", "RUNNING"):
                 if connection is None:
                     try:
@@ -572,8 +550,8 @@ class CommandHandle:
                         try:
                             snapshot = self._wait_snapshot(deadline)
                         except (httpx.TransportError, EnvironmentError) as error:
-                            if final or not _wait_read_reached_deadline(error, deadline):
-                                raise error
+                            if _raise_on_read_timeout or not _wait_read_reached_deadline(error, deadline):
+                                raise
                             return _wait_timeout_result(snapshot)
             return _result(snapshot)
         finally:
@@ -798,6 +776,20 @@ class Commands:
         _raise_observation_error(response, self._sid)
         return _result(response)
 
+    def _wait_for_final_result(self, handle: CommandHandle) -> CommandResult:
+        # A foreground caller has no handle. Keep the command ID for recovery
+        # and the failed read's request ID for diagnostics.
+        deadline = time.monotonic() + _POLL_INTERVAL
+        try:
+            result = handle.wait(_POLL_INTERVAL, _raise_on_read_timeout=True)
+        except (httpx.TransportError, EnvironmentError) as error:
+            if not _wait_read_reached_deadline(error, deadline):
+                raise
+            raise _wait_deadline_error(self._sid, handle.id, request_id=getattr(error, "request_id", None)) from error
+        if result.status in (CommandStatus.PENDING, CommandStatus.RUNNING):
+            raise _wait_deadline_error(self._sid, handle.id)
+        return result
+
     def _run_with_poll(
         self, cmd: str, envs: Optional[Dict[str, str]], cwd: Optional[str], timeout: int
     ) -> CommandResult:
@@ -821,7 +813,7 @@ class Commands:
                         raise
                     killed = False
                 if not killed:
-                    return handle.wait_for_final_result()
+                    return self._wait_for_final_result(handle)
                 return CommandResult(
                     "",
                     f"Command timed out after {timeout} seconds",

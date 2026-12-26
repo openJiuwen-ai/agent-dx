@@ -1093,16 +1093,13 @@ eviction wakes pending waits and releases their output budget for other commands
 Output written after the capture deadline is discarded from the command result.
 To retain output beyond that budget, redirect it to a file and download it.
 The capture deadline does not terminate a background child that outlives the
-tracked process. The `run()` and `wait()` call signatures are unchanged. Use SDK
+tracked process. Existing `run()` and `wait()` calls need no changes. Use SDK
 0.1.0rc18 or later for foreground runs: after the local execution deadline it
 allows one normal observation interval to retrieve a result still being
 published. This does not renew the execution or output-capture budget.
 If `kill()` returns `False` and this final interval expires without a terminal
 result, foreground `run()` raises `EnvironmentError` with
 `code="COMMAND_STATE_UNAVAILABLE"`, `retry="same_operation"` and `outcome="unknown"`.
-The same final observation is available as `handle.wait_for_final_result()`.
-It waits up to 10 seconds without submitting or killing a command and raises
-the same error if the result is still pending.
 If a retryable read exception exhausts this interval, the SDK preserves its
 `request_id` and chains the original exception. Nonretryable errors and reads
 that exhaust their retry attempts before the deadline still raise the original error.

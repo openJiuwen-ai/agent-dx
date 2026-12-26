@@ -2,10 +2,8 @@
 """Installed SDK functional acceptance for the complete data-plane surface."""
 
 import asyncio
-import importlib.metadata
 import json
 import logging
-import re
 import ssl
 import sys
 import tempfile
@@ -239,24 +237,9 @@ def run(connection, image, output, ca_path, *, runtime='runc', node_ids=('node1'
         stdin_result = stdin_handle.wait(timeout=20)
         if not (stdin_result.exit_code == 0 and stdin_result.stdout == 'line-one\nline-two\n'):
             raise AssertionError()
-        recovered_handle = environment.commands.get('functional-stdin')
-        recovered = recovered_handle.wait(timeout=2)
+        recovered = environment.commands.get('functional-stdin').wait(timeout=2)
         if not (recovered.stdout == stdin_result.stdout):
             raise AssertionError()
-        # A current harness can replay immutable images built before rc26.
-        if hasattr(recovered_handle, 'wait_for_final_result'):
-            final_result = recovered_handle.wait_for_final_result()
-            if final_result.status != CommandStatus.SUCCEEDED or final_result.exit_code != 0:
-                raise AssertionError('recovered command did not return a successful terminal result')
-            if final_result.stdout != stdin_result.stdout:
-                raise AssertionError('recovered command output changed during the final wait')
-        else:
-            sdk_version = importlib.metadata.version('adx-environment')
-            release = re.fullmatch(r'0\.1\.0rc(\d+)', sdk_version)
-            if release is None or int(release.group(1)) >= 26:
-                raise AssertionError(f'adx-environment {sdk_version} lacks wait_for_final_result')
-            checks['wait_for_final_result'] = f'not available in {sdk_version}'
-            case_log.info('[SDK OP SKIP] wait_for_final_result unavailable in %s', sdk_version)
         if not (any(command.id == 'functional-stdin' for command in environment.commands.list())):
             raise AssertionError()
         if not (stdin_handle.id == 'functional-stdin'):
