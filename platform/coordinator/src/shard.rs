@@ -731,7 +731,7 @@ impl ShardScheduler {
         // A large peer set is expensive to scan on every request. Let the
         // existing journal update a tenant/image-specific ranking instead.
         // At capacity keep using the shared ranking for new groups to avoid
-        // cache churn. Both paths consider ALL peers and give identical scores.
+        // cache churn. Both paths give identical scores.
         const DIRECT_PEER_LOOKUPS: usize = 16;
         if peers.is_some_and(|group| group.nodes().len() > DIRECT_PEER_LOOKUPS) {
             if let Some(image) = request.rootfs_image() {
@@ -758,7 +758,9 @@ impl ShardScheduler {
             // Newly cacheable policies may reuse a ranking or fill a free slot,
             // but must not evict the original scalar workload on a miss.
             if self.cache.len() >= config.candidate_cache_entries {
-                if key.disk != 0
+                if request.access.is_some()
+                    || !request.scheduling.labels.is_empty()
+                    || key.disk != 0
                     || !key.devices.is_empty()
                     || !key.required_node.is_empty()
                     || !key.preferred_node.is_empty()
@@ -819,25 +821,35 @@ impl ShardScheduler {
                         supports_inline_access(&state.node.labels, &request.runtime_class)
                     }))
         };
-        let Some((base, winner)) = cached.ranked.iter().find(|(_, id)| allowed(id)) else {
+        let mut ranked = cached.ranked.iter();
+        let Some((base, winner)) = ranked.find(|(_, id)| allowed(id)) else {
             return Ok(None);
         };
-        if let Some(peers) = peers {
-            if !peers.contains_node(winner) {
-                let best_peer = peers
+        if let Some(peers) = peers.filter(|group| !group.contains_node(winner)) {
+            // A fixed bonus preserves peer order. Bound the ranked search by
+            // the cost of checking the peers directly, even on sparse images.
+            let peer_count = peers.nodes().len();
+            let ranked_peer = if peer_count > DIRECT_PEER_LOOKUPS {
+                ranked
+                    .take(peer_count)
+                    .find(|(_, id)| peers.contains_node(id) && allowed(id))
+                    .map(|(score, id)| (*score, id))
+            } else {
+                None
+            };
+            let best_peer = ranked_peer.or_else(|| {
+                peers
                     .nodes()
                     .filter_map(|id| {
                         let (id, score) = cached.scores.get_key_value(id)?;
-                        allowed(id).then_some((
-                            Reverse(*score + u64::from(adx_scheduling::IMAGE_AFFINITY_SCORE)),
-                            id,
-                        ))
+                        allowed(id).then_some((Reverse(*score), id))
                     })
-                    .min();
-                if let Some((score, id)) = best_peer {
-                    if (score, id) < (*base, winner) {
-                        return Ok(Some(id.clone()));
-                    }
+                    .min()
+            });
+            if let Some((Reverse(score), id)) = best_peer {
+                let boosted = Reverse(score + u64::from(adx_scheduling::IMAGE_AFFINITY_SCORE));
+                if (boosted, id) < (*base, winner) {
+                    return Ok(Some(id.clone()));
                 }
             }
         }

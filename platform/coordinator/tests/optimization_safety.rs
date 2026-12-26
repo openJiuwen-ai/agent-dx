@@ -138,13 +138,30 @@ fn labels_and_access_share_ranking_but_recheck_runtime_capability() {
 }
 
 #[test]
-fn full_cache_keeps_scalar_rankings_on_node_policy_misses() {
+fn full_cache_keeps_scalar_rankings_on_policy_misses() {
     for enabled in [false, true] {
         let mut m = scheduler(1, 1, enabled, &["a", "b"]);
         place(&mut m, spec("seed"), "a");
         let mut pinned = spec("pinned");
         pinned.scheduling.required_node.push(host("b"));
         place(&mut m, pinned, "b");
+
+        let mut labeled = spec("labeled");
+        labeled.resources.cpu_millis = 2;
+        labeled.scheduling.labels.insert("job".into(), "x".into());
+        let assignment = place(&mut m, labeled, "a");
+        m.release(&assignment).unwrap();
+
+        let mut b = node("b");
+        b.labels
+            .insert(NODE_INLINE_ACCESS_LABEL.into(), "v1".into());
+        m.register(b).unwrap();
+        let mut managed = spec("managed");
+        managed.runtime_class = "runsc".into();
+        managed.access = Some(Default::default());
+        let assignment = place(&mut m, managed, "b");
+        m.release(&assignment).unwrap();
+
         place(&mut m, spec("again"), "a");
         let stats = m.stats(0).unwrap();
         assert_eq!((stats.cache_builds, stats.cache_hits), (1, 1));
@@ -622,7 +639,9 @@ fn image_affinity_reuses_scalar_ranking_across_urls_and_tenants_without_sharing_
 
 #[test]
 fn image_affinity_hot_image_ranking_tracks_last_release_and_tenant_switches() {
-    for cache in [0, 1, 32] {
+    // The 32 pinned seeds and the shared ranking need 33 slots before
+    // the image-specific ranking can be built.
+    for cache in [0, 1, 32, 34] {
         let mut m = scheduler(1, cache, true, &[]);
         let mut seeds = Vec::new();
         for i in 0..32 {
@@ -639,11 +658,22 @@ fn image_affinity_hot_image_ranking_tracks_last_release_and_tenant_switches() {
         warm.image = "unrelated".into();
         let warm = place(&mut m, warm, "empty");
         m.release(&warm).unwrap();
+        let builds = m.stats(0).unwrap().cache_builds;
         place(&mut m, spec("first"), "n00");
+        assert_eq!(
+            m.stats(0).unwrap().cache_builds - builds,
+            u64::from(cache == 34)
+        );
         m.release(&seeds[1]).unwrap();
         let mut other = spec("other");
         other.tenant_id = "second".into();
         place(&mut m, other, "empty");
+        // Put every peer beyond the fast probe on the shared ranking.
+        for i in 0..32 {
+            m.register(node(&format!("empty{i}"))).unwrap();
+        }
+        let hits = m.stats(0).unwrap().cache_hits;
         place(&mut m, spec("again"), "n02");
+        assert_eq!(m.stats(0).unwrap().cache_hits - hits, u64::from(cache != 0));
     }
 }
