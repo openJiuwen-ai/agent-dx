@@ -283,7 +283,8 @@ pub(crate) struct ShardScheduler {
     assigned: BTreeMap<String, Assignment>,
     framework: Arc<Framework>,
     cache: BTreeMap<Signature, Candidates>,
-    cache_order: VecDeque<Signature>,
+    // The flag marks a policy ranking admitted on a repeat at capacity.
+    cache_order: VecDeque<(Signature, bool)>,
     skipped_signature: Option<Signature>,
     excluded: BTreeMap<String, BTreeSet<String>>,
     pub stats: SchedulingStats,
@@ -671,7 +672,13 @@ impl ShardScheduler {
         let mut prepared = Prepared::new(request, snapshot);
         prepared.preferred_peers = image_peers.cloned();
         let mut best: Option<(u64, String)> = None;
-        for state in self.nodes.values() {
+        // Skip negative label matches before taking resource locks. After
+        // the first match, leave the check to the regular NodeAffinity filter.
+        let nodes = self
+            .nodes
+            .values()
+            .skip_while(|state| !request.scheduling.matches_node(&state.node.labels));
+        for state in nodes {
             if excluded.contains(&state.node.id)
                 || placement.is_some_and(|placement| !placement.allows(&state.node.id))
             {
@@ -769,23 +776,22 @@ impl ShardScheduler {
                 self.skipped_signature = selected.as_ref().map(|_| key);
                 return Ok(selected);
             }
-            // Use opposite ends of the same FIFO. When scalar traffic resumes
-            // it reclaims the policy slot instead of evicting the next scalar.
             if full {
-                let old = if policy_miss {
-                    self.cache_order.pop_back()
+                // Scalar traffic reclaims the oldest repeat admission first.
+                // Otherwise evict in FIFO order, including for new policies.
+                let victim = if policy_miss {
+                    0
                 } else {
-                    self.cache_order.pop_front()
+                    self.cache_order
+                        .iter()
+                        .position(|(_, policy)| *policy)
+                        .unwrap_or(0)
                 };
-                if let Some(old) = old {
+                if let Some((old, _)) = self.cache_order.remove(victim) {
                     self.cache.remove(&old);
                 }
             }
-            if policy_miss {
-                self.cache_order.push_front(key.clone());
-            } else {
-                self.cache_order.push_back(key.clone());
-            }
+            self.cache_order.push_back((key.clone(), policy_miss));
             (self.cache.entry(key).or_default(), None)
         };
         self.skipped_signature = None;
@@ -843,12 +849,16 @@ impl ShardScheduler {
             // Walk both orders until either proves the best peer. The bonus
             // preserves rank order, and later peer IDs lose score ties.
             let mut best_peer = None;
+            let last_peer = peers.last_node().unwrap_or_default();
             for ((upper, node), peer) in ranked.zip(peers.nodes()) {
                 if best_peer.is_some_and(|(score, _)| score >= upper.0) {
                     break;
                 }
-                // Every smaller peer ID has already been checked directly.
-                if node.as_str() >= peer && peers.contains_node(node) && allowed(node) {
+                // Only IDs in the unvisited part of the peer list can match.
+                if (peer..=last_peer).contains(&node.as_str())
+                    && peers.contains_node(node)
+                    && allowed(node)
+                {
                     best_peer = Some((upper.0, node));
                     break;
                 }

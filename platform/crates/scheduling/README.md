@@ -65,7 +65,8 @@ the highest eligible base score with the best eligible peer plus the fixed bonus
 When a Shard has more than 16 matching nodes, a free cache slot can hold a
 tenant/image-specific ranking updated through the existing node mutation journal.
 For a shared ranking, the Shard walks the remaining ranked nodes and the
-same-image nodes in ID order together. The first eligible peer in the ranking
+same-image nodes in ID order together. It skips membership checks outside
+the remaining range of peer IDs. The first eligible peer in the ranking
 wins among peers. The ID lookup can also stop when an eligible peer reaches
 the current rank's score, since later IDs lose ties. The search ends when
 either list runs out.

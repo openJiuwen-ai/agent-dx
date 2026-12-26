@@ -49,6 +49,9 @@ impl LabelPeers {
     pub fn contains_node(&self, node: &str) -> bool {
         self.by_node.contains_key(node)
     }
+    pub fn last_node(&self) -> Option<&str> {
+        self.by_node.get_max().map(|(id, _)| id.as_str())
+    }
     pub fn nodes(&self) -> impl ExactSizeIterator<Item = &str> {
         self.by_node.keys().map(String::as_str)
     }

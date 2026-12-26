@@ -206,14 +206,29 @@ fn full_cache_policy_burst_does_not_flush_scalar_rankings() {
         scalar(&mut m, 1);
         assert_eq!(m.stats(0).unwrap().cache_hits, 3);
 
-        for i in 0..2 {
-            let mut r = spec(&format!("policy-{i}"));
-            r.scheduling.required_node.push(host("a"));
-            let a = place(&mut m, r, "a");
-            m.release(&a).unwrap();
-        }
+        let burst = |m: &mut Coordinator, pass| {
+            for i in 0..2 {
+                let mut r = spec(&format!("policy-{pass}-{i}"));
+                r.scheduling.required_node.push(host("a"));
+                let a = place(m, r, "a");
+                m.release(&a).unwrap();
+            }
+        };
+        burst(&mut m, 0);
         scalar(&mut m, 2);
         assert_eq!(m.stats(0).unwrap().cache_hits, 5);
+
+        // A new policy and the newest scalar must not evict each other.
+        let mut m = scheduler(1, 3, enabled, &["a"]);
+        scalar(&mut m, 0);
+        burst(&mut m, 1);
+        let hits = m.stats(0).unwrap().cache_hits;
+        let mut active = spec("active");
+        active.resources.cpu_millis = 3;
+        let a = place(&mut m, active, "a");
+        m.release(&a).unwrap();
+        burst(&mut m, 2);
+        assert_eq!(m.stats(0).unwrap().cache_hits - hits, 3);
     }
 }
 
