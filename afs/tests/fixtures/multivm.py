@@ -846,7 +846,7 @@ class Cluster:
         )
         self.record("write." + role, {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
 
-    def cleanup(self):
+    def cleanup(self, *, discard_sample=False):
         results = {}
         errors = []
         # Helper FDs must be retired before normal FUSE unmount, on every host.
@@ -883,6 +883,11 @@ class Cluster:
                 if host in self.roots:
                     for name, value in ch.call("collect").items():
                         (self.output / (host + "-" + name)).write_bytes(base64.b64decode(value["data"]))
+                    if discard_sample and not errors and result["status"] == "PASS":
+                        retired = ch.call("discard_sample", token=self.token, timeout=60)
+                        if retired.get("removed") != self.roots[host]:
+                            raise RuntimeError("sample removal unconfirmed")
+                        result["removed"] = retired["removed"]
             except Exception as exc:
                 errors.append(host + ": cleanup unconfirmed: " + str(exc))
             try:

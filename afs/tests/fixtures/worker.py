@@ -28,6 +28,7 @@ def digest(path):
 class Worker:
     def __init__(self):
         self.root = None
+        self.root_identity = None
         self.processes = {}
         self.receipts = []
         self.listeners = []
@@ -105,6 +106,7 @@ class Worker:
                 raise ValueError("unsafe run directory")
             root.mkdir(parents=True, exist_ok=False, mode=0o755)
             self.root = root
+            self.root_identity = root.stat()
             (root / ".afs-test-owner").write_text(req["token"])
             return {"root": str(root)}
         if action == "put":
@@ -194,10 +196,29 @@ class Worker:
                     stream.seek(max(0, size - 4 * 1024 * 1024))
                     result[path.name] = {"data": base64.b64encode(stream.read()).decode(), "original_bytes": size}
             return result
+        if action == "discard_sample":
+            return self.discard_sample(req["token"])
         if action == "cleanup":
             self.allow_meta = req.get("allow_meta", self.allow_meta)
             return self.cleanup()
         raise ValueError("unknown worker action: " + str(action))
+
+    def discard_sample(self, token):
+        """Retire only this worker's fresh sample after the controller exported its logs."""
+        root = self.root
+        if root is None or self.processes or self.dispatch({"action": "snapshot"})["mounts"]:
+            raise RuntimeError("sample still active or uninitialized")
+        if not re.fullmatch("afs-test-[a-f0-9]{32}", token) or root.parent.name != token:
+            raise ValueError("wrong test owner")
+        marker = root / ".afs-test-owner"
+        if root.resolve() != root or not os.path.samestat(self.root_identity, root.stat()):
+            raise ValueError("sample directory was replaced")
+        if marker.is_symlink() or marker.read_text() != token or not re.fullmatch("[a-f0-9]{12}", root.name):
+            raise ValueError("sample ownership is not confirmed")
+        shutil.rmtree(root)
+        root.parent.rmdir()
+        self.root = None
+        return {"removed": str(root)}
 
     def stop(self, role, timeout=30, terminate=True):
         proc = self.processes.get(role)
@@ -254,28 +275,28 @@ class Worker:
         return dict(snap, errors=errors, status="FAIL" if errors else "PASS")
 
 
+def reply(record):
+    sys.stdout.writelines((json.dumps(record), "\n"))
+    sys.stdout.flush()
+
+
 def main():
     worker = Worker()
-    print(json.dumps({"ready": True, "protocol": 1}), flush=True)
+    reply({"ready": True, "protocol": 1})
     try:
         for line in sys.stdin:
             request = None
             try:
                 request = json.loads(line)
                 value = worker.dispatch(request)
-                print(json.dumps({"id": request.get("id"), "ok": True, "value": value}), flush=True)
+                reply({"id": request.get("id"), "ok": True, "value": value})
             except Exception as exc:
-                print(
-                    json.dumps(
-                        {
-                            "id": request.get("id") if isinstance(request, dict) else None,
-                            "ok": False,
-                            "error": f"{type(exc).__name__}: {exc}",
-                            "traceback": traceback.format_exc(),
-                        }
-                    ),
-                    flush=True,
-                )
+                reply({
+                    "id": request.get("id") if isinstance(request, dict) else None,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "traceback": traceback.format_exc(),
+                })
     finally:
         if worker.processes:
             worker.cleanup()
