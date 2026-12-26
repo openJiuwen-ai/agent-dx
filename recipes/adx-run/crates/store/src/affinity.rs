@@ -1,4 +1,4 @@
-//! Session affinity, admission receipts and pool capacity share a conditional transaction.
+//! Affinity keys, admission receipts and pool capacity share a conditional transaction.
 use crate::{
     service_pool::member_key,
     state::{check, put},
@@ -6,11 +6,11 @@ use crate::{
     ServiceMemberPhase, Transaction,
 };
 use adx_agent_core::{
-    limits,
-    session::{
-        Admission, AdmissionRequest, Receipt, ReceiptPhase, ReceiptUpdateKind, Session,
-        SessionMapping, SessionPhase, SessionScope,
+    affinity::{
+        Admission, AdmissionRequest, Affinity, AffinityMapping, AffinityPhase, AffinityScope,
+        Receipt, ReceiptPhase, ReceiptUpdateKind,
     },
+    limits,
 };
 
 pub const LEASE_MS: u64 = 15_000;
@@ -42,35 +42,40 @@ pub(crate) struct AdmissionScan {
 
 const RECEIPT_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
-fn session_key(scope: &SessionScope) -> Result<Key> {
+fn affinity_key(scope: &AffinityScope) -> Result<Key> {
     Key::new(
-        "service-session",
-        &[&scope.tenant, &scope.template, &scope.alias, &scope.session],
+        "service-affinity",
+        &[
+            &scope.tenant,
+            &scope.template,
+            &scope.alias,
+            &scope.affinity,
+        ],
     )
 }
 
-pub(crate) fn receipt_key(scope: &SessionScope, request_id: &str) -> Result<Key> {
+pub(crate) fn receipt_key(scope: &AffinityScope, request_id: &str) -> Result<Key> {
     Key::new(
         "service-receipt",
         &[
             &scope.tenant,
             &scope.template,
             &scope.alias,
-            &scope.session,
+            &scope.affinity,
             request_id,
         ],
     )
 }
 
-fn active_key(scope: &SessionScope, mapping: &SessionMapping) -> Result<Key> {
+fn active_key(scope: &AffinityScope, mapping: &AffinityMapping) -> Result<Key> {
     Key::new(
-        "service-active-session",
+        "service-active-affinity",
         &[
             &scope.tenant,
             &scope.template,
             &scope.alias,
             &mapping.member_id,
-            &scope.session,
+            &scope.affinity,
         ],
     )
 }
@@ -84,7 +89,7 @@ fn unsettled_key(receipt: &Receipt) -> Result<Key> {
             &scope.template,
             &scope.alias,
             &receipt.mapping.member_id,
-            &scope.session,
+            &scope.affinity,
             &receipt.request.request_id,
         ],
     )
@@ -98,10 +103,10 @@ fn missing(key: &Key) -> Check {
 }
 
 impl AgentState {
-    async fn detach_session(
+    async fn detach_affinity(
         &self,
-        scope: &SessionScope,
-        mapping: &SessionMapping,
+        scope: &AffinityScope,
+        mapping: &AffinityMapping,
         member: &mut ServiceMember,
         checks: &mut Vec<Check>,
         deletes: &mut Vec<Key>,
@@ -110,16 +115,16 @@ impl AgentState {
         let Some(record) = self.store.get(&key).await? else {
             return Ok(false);
         };
-        decrement(&mut member.sessions)?;
+        decrement(&mut member.affinities)?;
         checks.push(check(&key, &record));
         deletes.push(key);
         Ok(true)
     }
 
-    pub async fn session(&self, scope: &SessionScope) -> Result<Option<Session>> {
+    pub async fn affinity(&self, scope: &AffinityScope) -> Result<Option<Affinity>> {
         scope.validate().map_err(Error::Invalid)?;
         self.store
-            .get(&session_key(scope)?)
+            .get(&affinity_key(scope)?)
             .await?
             .map(|record| record.decode())
             .transpose()
@@ -152,7 +157,7 @@ impl AgentState {
             "service-pool",
             &[&scope.tenant, &scope.template, &scope.alias],
         )?;
-        let session_key = session_key(scope)?;
+        let affinity_key = affinity_key(scope)?;
         let receipt_key = receipt_key(&request.scope, &request.request_id)?;
         let mut wait_started: Option<u64> = None;
         for _ in 0..limits::CAS_ATTEMPTS {
@@ -187,7 +192,7 @@ impl AgentState {
             let (queue_check, mut queue) = self
                 .queue_snapshot(&scope.tenant, &scope.template, &scope.alias)
                 .await?;
-            let stored = self.load::<Session>(&session_key).await?;
+            let stored = self.load::<Affinity>(&affinity_key).await?;
             let now = self.store.time_ms().await?;
             if let Some(w) = queue.items.iter().find(|w| w.matches(request)) {
                 if w.until <= now {
@@ -204,43 +209,43 @@ impl AgentState {
                 return Err(Error::Conflict("admission wait is no longer active".into()));
             }
             queue.prune(now);
-            if let Some((record, session)) = &stored {
-                if session.phase == SessionPhase::Closing {
-                    return Err(Error::Conflict("session is no longer open".into()));
+            if let Some((record, affinity)) = &stored {
+                if affinity.phase == AffinityPhase::Closing {
+                    return Err(Error::Conflict("affinity is no longer open".into()));
                 }
-                if session
+                if affinity
                     .idle_deadline_unix_ms
                     .is_some_and(|expiry| expiry <= now)
                 {
-                    self.release_idle_session(&session_key, record, session, now)
+                    self.release_idle_affinity(&affinity_key, record, affinity, now)
                         .await?;
-                    // Re-read the pool and Session before admitting against the current alias.
+                    // Re-read the pool and affinity key before admitting against the current alias.
                     continue;
                 }
             }
             let existing = stored.as_ref().map(|(_, s)| s);
-            let session_check = stored.as_ref().map_or_else(
-                || missing(&session_key),
-                |(row, _)| check(&session_key, row),
+            let affinity_check = stored.as_ref().map_or_else(
+                || missing(&affinity_key),
+                |(row, _)| check(&affinity_key, row),
             );
             let queue_key = queue_check.key.clone();
             let mut checks = vec![
                 check(&pool_key, &pool_record),
                 receipt_check,
-                session_check,
+                affinity_check,
                 queue_check,
             ];
             let requested = request.member_id.as_deref();
             let pinned = existing.map(|s| s.mapping.member_id.as_str()).or(requested);
-            let directed = if let Some((record, session)) = &stored {
-                let k = mapped_member_key(scope, &session.mapping)?;
+            let directed = if let Some((record, affinity)) = &stored {
+                let k = mapped_member_key(scope, &affinity.mapping)?;
                 match self.load::<ServiceMember>(&k).await? {
-                    Some((_, member)) if member.can_release(session) => {
-                        self.release_idle_session(&session_key, record, session, now)
+                    Some((_, member)) if member.can_release(affinity) => {
+                        self.release_idle_affinity(&affinity_key, record, affinity, now)
                             .await?;
                         continue;
                     }
-                    Some((row, member)) if member.can_route(&session.mapping) => {
+                    Some((row, member)) if member.can_route(&affinity.mapping) => {
                         Some((k, row, member))
                     }
                     _ => None,
@@ -257,7 +262,7 @@ impl AgentState {
             if let Some(id) = requested {
                 if pinned != Some(id) {
                     return Err(Error::Conflict(
-                        "requested member differs from Session affinity".into(),
+                        "requested member differs from affinity binding".into(),
                     ));
                 }
                 if existing.is_none()
@@ -267,12 +272,12 @@ impl AgentState {
                     })
                 {
                     return Err(Error::Unavailable(
-                        "requested member unavailable for new session".into(),
+                        "requested member unavailable for new affinity".into(),
                     ));
                 }
             }
-            let version = if let Some(session) = existing {
-                session.mapping.version.clone()
+            let version = if let Some(affinity) = existing {
+                affinity.mapping.version.clone()
             } else if let (Some((_, _, member)), Some(_)) = (&directed, requested) {
                 member.binding.template_ref.name().to_owned()
             } else {
@@ -316,7 +321,7 @@ impl AgentState {
                 // An unavailable member keeps its waiters pinned until the mapping is released.
                 None
             } else {
-                self.new_session_candidate(scope, &version, &pool, earlier, scan)
+                self.new_affinity_candidate(scope, &version, &pool, earlier, scan)
                     .await?
             };
             let Some((key, member_record, mut member)) = available else {
@@ -334,10 +339,10 @@ impl AgentState {
                 let group_size = queue
                     .items
                     .iter()
-                    .filter(|w| w.session == scope.session)
+                    .filter(|w| w.affinity == scope.affinity)
                     .count();
                 if queue.items.len() >= self.queue_limits.pool
-                    || group_size >= self.queue_limits.session
+                    || group_size >= self.queue_limits.affinity
                 {
                     return Ok(Admission::QueueFull);
                 }
@@ -345,7 +350,7 @@ impl AgentState {
                     queue.changed(now);
                 }
                 queue.items.push(crate::waiting::Waiter {
-                    session: scope.session.clone(),
+                    affinity: scope.affinity.clone(),
                     id: request.request_id.clone(),
                     owner: request.owner.clone(),
                     pinned: pinned.map(str::to_owned),
@@ -355,12 +360,12 @@ impl AgentState {
                 });
                 self.renew_waiters(scope, &mut queue, now).await;
                 let mut writes = vec![put(&queue_key, &queue)?];
-                if let Some(mut session) = stored
+                if let Some(mut affinity) = stored
                     .map(|(_, s)| s)
                     .filter(|s| s.idle_deadline_unix_ms.is_some())
                 {
-                    session.idle_deadline_unix_ms = None;
-                    writes.push(put(&session_key, &session)?);
+                    affinity.idle_deadline_unix_ms = None;
+                    writes.push(put(&affinity_key, &affinity)?);
                 }
                 let tx = Transaction::new(checks, writes)?.with_time_bounds(None, Some(until));
                 if !self.store.commit(&tx).await? {
@@ -373,30 +378,33 @@ impl AgentState {
             let idle_cutoff = existing.and_then(|s| s.idle_deadline_unix_ms);
             let ttl = request.effective_ttl_seconds();
             let (mapping, in_flight) = match stored {
-                Some((_, session)) => (session.mapping, session.in_flight),
-                None => (member.session_mapping(uuid::Uuid::new_v4().to_string())?, 0),
+                Some((_, affinity)) => (affinity.mapping, affinity.in_flight),
+                None => (
+                    member.affinity_mapping(uuid::Uuid::new_v4().to_string())?,
+                    0,
+                ),
             };
-            let mut session = Session {
+            let mut affinity = Affinity {
                 scope: scope.clone(),
                 mapping,
                 phase: if ttl == 0 {
-                    SessionPhase::Closing
+                    AffinityPhase::Closing
                 } else {
-                    SessionPhase::Active
+                    AffinityPhase::Active
                 },
                 effective_ttl_seconds: ttl,
                 in_flight,
                 idle_deadline_unix_ms: None,
                 last_activity_unix_ms: now,
             };
-            increment(&mut session.in_flight)?;
+            increment(&mut affinity.in_flight)?;
             increment(&mut member.running_requests)?;
             let receipt = Receipt {
                 attempt,
                 unsent: false,
                 admission_id: uuid::Uuid::new_v4().to_string(),
                 request: request.clone(),
-                mapping: session.mapping.clone(),
+                mapping: affinity.mapping.clone(),
                 port,
                 phase: ReceiptPhase::Reserved,
                 updated_unix_ms: now,
@@ -406,7 +414,7 @@ impl AgentState {
             let unsettled = unsettled_key(&receipt)?;
             checks.extend([check(&key, &member_record), missing(&unsettled)]);
             let mut writes = vec![
-                put(&session_key, &session)?,
+                put(&affinity_key, &affinity)?,
                 put(&receipt_key, &receipt)?,
                 put(&unsettled, &receipt.request)?,
             ];
@@ -415,7 +423,7 @@ impl AgentState {
                 writes.push(put(&queue_key, &queue)?);
             }
             if attach {
-                member.attach_session(&session, &mut checks, &mut writes)?;
+                member.attach_affinity(&affinity, &mut checks, &mut writes)?;
             }
             writes.push(put(&key, &member)?);
             let tx = Transaction::new(checks, writes)?.with_time_bounds(
@@ -537,9 +545,9 @@ impl AgentState {
             .transpose()
     }
 
-    async fn new_session_candidate(
+    async fn new_affinity_candidate(
         &self,
-        scope: &SessionScope,
+        scope: &AffinityScope,
         version: &str,
         pool: &PoolIntent,
         earlier: &[crate::waiting::Waiter],
@@ -628,15 +636,17 @@ impl AgentState {
         Ok(candidate)
     }
 
-    async fn release_idle_session(
+    async fn release_idle_affinity(
         &self,
         key: &Key,
         record: &Record,
-        saved: &Session,
+        saved: &Affinity,
         now: u64,
     ) -> Result<()> {
         if saved.in_flight != 0 {
-            return Err(Error::Corrupt("active session has an idle deadline".into()));
+            return Err(Error::Corrupt(
+                "active affinity has an idle deadline".into(),
+            ));
         }
         let member_key = mapped_member_key(&saved.scope, &saved.mapping)?;
         let member_record = self.store.get(&member_key).await?;
@@ -645,7 +655,7 @@ impl AgentState {
             return Ok(());
         };
         let member_record =
-            member_record.ok_or_else(|| Error::Corrupt("session member missing".into()))?;
+            member_record.ok_or_else(|| Error::Corrupt("affinity member missing".into()))?;
         let mut member: ServiceMember = member_record.decode()?;
         let cutoff = saved
             .idle_deadline_unix_ms
@@ -653,8 +663,8 @@ impl AgentState {
         if cutoff.is_none() && !member.can_release(saved) {
             return Ok(());
         }
-        if let Err(error) = decrement(&mut member.sessions) {
-            // The old Session may be gone and its active key may already belong to a new Session.
+        if let Err(error) = decrement(&mut member.affinities) {
+            // The old affinity key may be gone and its active key may already belong to a new one.
             let unchanged = self
                 .store
                 .get(key)
@@ -674,7 +684,7 @@ impl AgentState {
                 .queue_snapshot(&s.tenant, &s.template, &s.alias)
                 .await?;
             queue.prune(now);
-            if queue.unpin(&s.session, now) {
+            if queue.unpin(&s.affinity, now) {
                 writes.push(put(&qcheck.key, &queue)?);
             }
             checks.push(qcheck);
@@ -721,45 +731,49 @@ impl AgentState {
         Err(Error::Conflict("member isolation contention".into()))
     }
 
-    /// Reconcile idle affinities and abandoned receipts against the Store clock.
+    /// Reconcile idle affinity keys and abandoned receipts against the Store clock.
     pub async fn sweep_service_activity(&self, member: &ServiceMember) -> Result<()> {
         let mut receipts = self.scan(member.activity_index("service-unsettled-receipt"));
         while let Some(row) = receipts.next().await? {
             self.sweep_abandoned_receipt(&row.decode()?, member).await?;
         }
-        let mut sessions = self.scan(member.activity_index("service-active-session"));
-        while let Some(row) = sessions.next().await? {
+        let mut affinities = self.scan(member.activity_index("service-active-affinity"));
+        while let Some(row) = affinities.next().await? {
             let scope = row.decode()?;
-            self.sweep_idle_session(&scope, member).await?;
+            self.sweep_idle_affinity(&scope, member).await?;
         }
         Ok(())
     }
 
-    async fn sweep_idle_session(&self, scope: &SessionScope, member: &ServiceMember) -> Result<()> {
-        let key = session_key(scope)?;
-        let Some((record, session)) = self.load::<Session>(&key).await? else {
+    async fn sweep_idle_affinity(
+        &self,
+        scope: &AffinityScope,
+        member: &ServiceMember,
+    ) -> Result<()> {
+        let key = affinity_key(scope)?;
+        let Some((record, affinity)) = self.load::<Affinity>(&key).await? else {
             return Ok(());
         };
         let now = self.store.time_ms().await?;
-        if session.in_flight != 0 || !member.matches_mapping(&session.mapping) {
+        if affinity.in_flight != 0 || !member.matches_mapping(&affinity.mapping) {
             return Ok(());
         }
         if member.fenced
-            || session
+            || affinity
                 .idle_deadline_unix_ms
                 .is_some_and(|cutoff| now >= cutoff)
         {
             return self
-                .release_idle_session(&key, &record, &session, now)
+                .release_idle_affinity(&key, &record, &affinity, now)
                 .await;
         }
-        if session.idle_deadline_unix_ms.is_none() {
+        if affinity.idle_deadline_unix_ms.is_none() {
             let (qcheck, mut queue) = self
                 .queue_snapshot(&scope.tenant, &scope.template, &scope.alias)
                 .await?;
             queue.prune(now);
-            if !queue.items.iter().any(|w| w.session == scope.session) {
-                let mut idle = session;
+            if !queue.items.iter().any(|w| w.affinity == scope.affinity) {
+                let mut idle = affinity;
                 idle.idle_deadline_unix_ms =
                     Some(now.saturating_add(u64::from(idle.effective_ttl_seconds) * 1000));
                 self.store
@@ -949,7 +963,7 @@ impl AgentState {
         let expired = settlement == Settlement::Expired;
         let guarded = matches!(guard, CompletionGuard::FencedUnforwarded { .. });
         let receipt_key = receipt_key(&request.scope, &request.request_id)?;
-        let session_key = session_key(&request.scope)?;
+        let affinity_key = affinity_key(&request.scope)?;
         for _ in 0..limits::CAS_ATTEMPTS {
             let (receipt_record, mut receipt) = self
                 .load::<Receipt>(&receipt_key)
@@ -981,7 +995,7 @@ impl AgentState {
             if receipt.phase == ReceiptPhase::Completed {
                 return Ok(true);
             }
-            let session = self.load::<Session>(&session_key).await?;
+            let affinity = self.load::<Affinity>(&affinity_key).await?;
             let member_key = mapped_member_key(&request.scope, &receipt.mapping)?;
             let member = self.load::<ServiceMember>(&member_key).await?;
             // A concurrent settlement can delete or replace the mapping after we read the receipt.
@@ -996,9 +1010,9 @@ impl AgentState {
                 }
                 continue;
             };
-            let (session_record, mut session) =
-                session.ok_or_else(|| Error::Corrupt("receipt session missing".into()))?;
-            if receipt.mapping.revision != session.mapping.revision {
+            let (affinity_record, mut affinity) =
+                affinity.ok_or_else(|| Error::Corrupt("receipt affinity missing".into()))?;
+            if receipt.mapping.revision != affinity.mapping.revision {
                 return Err(Error::Conflict("receipt mapping has been replaced".into()));
             }
             let (member_record, mut member) =
@@ -1008,8 +1022,8 @@ impl AgentState {
             }
             let now = self.store.time_ms().await?;
             decrement(&mut member.running_requests)?;
-            decrement(&mut session.in_flight)?;
-            session.last_activity_unix_ms = now;
+            decrement(&mut affinity.in_flight)?;
+            affinity.last_activity_unix_ms = now;
             receipt.updated_unix_ms = now;
             receipt.unsent = receipt.phase == ReceiptPhase::Reserved
                 && member.fenced
@@ -1023,7 +1037,7 @@ impl AgentState {
             };
             let mut checks = vec![
                 check(&receipt_key, &receipt_record),
-                check(&session_key, &session_record),
+                check(&affinity_key, &affinity_record),
                 check(&member_key, &member_record),
                 check(&unsettled, &unsettled_record),
             ];
@@ -1039,13 +1053,13 @@ impl AgentState {
             let update = put(&receipt_key, &receipt)?;
             let expected = update.record.revision.clone();
             let mut writes = vec![update];
-            if session.in_flight == 0
-                && (session.phase == SessionPhase::Closing || member.can_release(&session))
+            if affinity.in_flight == 0
+                && (affinity.phase == AffinityPhase::Closing || member.can_release(&affinity))
             {
                 if !self
-                    .detach_session(
-                        &session.scope,
-                        &session.mapping,
+                    .detach_affinity(
+                        &affinity.scope,
+                        &affinity.mapping,
                         &mut member,
                         &mut checks,
                         &mut deletes,
@@ -1054,23 +1068,23 @@ impl AgentState {
                 {
                     continue;
                 }
-                if queue.unpin(&session.scope.session, now) {
+                if queue.unpin(&affinity.scope.affinity, now) {
                     writes.push(put(&qcheck.key, &queue)?);
                 }
-                deletes.push(session_key.clone());
+                deletes.push(affinity_key.clone());
             } else {
-                if session.in_flight == 0
+                if affinity.in_flight == 0
                     && !queue
                         .items
                         .iter()
-                        .any(|w| w.session == request.scope.session)
+                        .any(|w| w.affinity == request.scope.affinity)
                 {
-                    session.idle_deadline_unix_ms = Some(
-                        now.checked_add(u64::from(session.effective_ttl_seconds) * 1000)
-                            .ok_or_else(|| Error::Corrupt("session deadline overflow".into()))?,
+                    affinity.idle_deadline_unix_ms = Some(
+                        now.checked_add(u64::from(affinity.effective_ttl_seconds) * 1000)
+                            .ok_or_else(|| Error::Corrupt("affinity deadline overflow".into()))?,
                     );
                 }
-                writes.push(put(&session_key, &session)?);
+                writes.push(put(&affinity_key, &affinity)?);
             }
             checks.push(qcheck);
             writes.push(put(&member_key, &member)?);
@@ -1105,7 +1119,7 @@ impl AgentState {
     }
 }
 
-fn mapped_member_key(scope: &SessionScope, mapping: &SessionMapping) -> Result<Key> {
+fn mapped_member_key(scope: &AffinityScope, mapping: &AffinityMapping) -> Result<Key> {
     member_key(
         &scope.tenant,
         &scope.template,
@@ -1128,27 +1142,27 @@ impl ServiceMember {
         ))
     }
 
-    fn can_release(&self, session: &Session) -> bool {
+    fn can_release(&self, affinity: &Affinity) -> bool {
         self.fenced
             && self.running_requests == 0
-            && session.in_flight == 0
-            && self.matches_mapping(&session.mapping)
+            && affinity.in_flight == 0
+            && self.matches_mapping(&affinity.mapping)
     }
 
-    fn matches_mapping(&self, m: &SessionMapping) -> bool {
+    fn matches_mapping(&self, m: &AffinityMapping) -> bool {
         self.binding.binding_id == m.member_id
             && self.generation == m.binding_generation
             && self.environment_id == m.environment_id
             && self.runtime_id.as_ref() == Some(&m.runtime_id)
     }
-    fn can_route(&self, m: &SessionMapping) -> bool {
+    fn can_route(&self, m: &AffinityMapping) -> bool {
         (self.ready_for_admission()
             || (self.phase == ServiceMemberPhase::Draining && self.draining_ready))
             && self.matches_mapping(m)
     }
 
-    fn session_mapping(&self, revision: String) -> Result<SessionMapping> {
-        Ok(SessionMapping {
+    fn affinity_mapping(&self, revision: String) -> Result<AffinityMapping> {
+        Ok(AffinityMapping {
             version: self.binding.template_ref.name().into(),
             member_id: self.binding.binding_id.clone(),
             binding_generation: self.generation.clone(),
@@ -1160,16 +1174,16 @@ impl ServiceMember {
             revision,
         })
     }
-    pub(crate) fn attach_session(
+    pub(crate) fn attach_affinity(
         &mut self,
-        session: &Session,
+        affinity: &Affinity,
         checks: &mut Vec<Check>,
         writes: &mut Vec<Put>,
     ) -> Result<()> {
-        let key = active_key(&session.scope, &session.mapping)?;
-        increment(&mut self.sessions)?;
+        let key = active_key(&affinity.scope, &affinity.mapping)?;
+        increment(&mut self.affinities)?;
         checks.push(missing(&key));
-        writes.push(put(&key, &session.scope)?);
+        writes.push(put(&key, &affinity.scope)?);
         Ok(())
     }
 }

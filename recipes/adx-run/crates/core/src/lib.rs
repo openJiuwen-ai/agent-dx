@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub mod activator;
+pub mod affinity;
 pub mod cache;
 pub mod capabilities;
 pub mod environment;
@@ -15,7 +16,6 @@ pub mod parameters;
 pub mod prewarm;
 pub mod probes;
 pub mod service_pool;
-pub mod session;
 pub use adx_core::redis_url;
 pub mod target;
 pub mod transport;
@@ -216,7 +216,7 @@ pub struct TemplateDraft {
     pub name: String,
     pub image: String,
     pub isolation_runtime: String,
-    /// Opt in to serving isolated Sessions from a shared Harness.
+    /// Opt in to serving isolated affinity keys from a shared Harness.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_service: bool,
     /// Default admission wait for this published version, in milliseconds.
@@ -258,7 +258,7 @@ pub struct TemplateVersion {
     pub version: String,
     pub image: String,
     pub isolation_runtime: String,
-    /// Opt in to serving isolated Sessions from a shared Harness.
+    /// Opt in to serving isolated affinity keys from a shared Harness.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_service: bool,
     /// Default admission wait for this published version, in milliseconds.

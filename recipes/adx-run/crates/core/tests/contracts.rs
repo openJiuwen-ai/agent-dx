@@ -17,7 +17,7 @@ fn legacy_receipt_without_retry_fields_deserializes_safely() {
                 "tenant": "tenant",
                 "template": "chat",
                 "alias": "prod",
-                "session": "S1"
+                "affinity": "S1"
             },
             "request_id": "request-1",
             "owner": "ingress",
@@ -38,7 +38,7 @@ fn legacy_receipt_without_retry_fields_deserializes_safely() {
         "lease_until_unix_ms": 2000,
         "forwarding_unix_ms": null
     });
-    let receipt: adx_agent_core::session::Receipt = serde_json::from_value(legacy).unwrap();
+    let receipt: adx_agent_core::affinity::Receipt = serde_json::from_value(legacy).unwrap();
     assert_eq!(receipt.attempt, 0);
     assert!(!receipt.unsent);
 }
@@ -253,7 +253,7 @@ fn shared_service_publication_freezes_optional_wait_budget() {
         ("service", json!([])),
         ("lifecycle", json!({"idle_timeout_seconds":60})),
         ("env", json!({"WORKSPACE":"${workspace}"})),
-        ("session_idle_timeout_seconds", json!(30)),
+        ("affinity_idle_timeout_seconds", json!(30)),
     ] {
         let mut invalid_wire = wire.clone();
         invalid_wire[field] = invalid;

@@ -125,13 +125,13 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
         );
         if std::env::var_os("ADX_TEST_SPRING_HARNESS_PORT").is_some() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let proof = "Spring Harness through TLS Ingress and Relay: concurrent sessions share one process, with separate files and credentials";
+            let proof = "Spring Harness through TLS Ingress and Relay: concurrent affinities share one process, with separate files and credentials";
             assert!(
                 stderr.contains(proof),
                 "missing Spring Harness verification evidence"
             );
             eprintln!("{proof}");
-            let ws_proof = "Spring WebSocket: 101 keeps the TTL 0 Session Closing; relay close finalizes its receipt";
+            let ws_proof = "Spring WebSocket: 101 keeps the TTL 0 Affinity Closing; relay close finalizes its receipt";
             assert!(
                 stderr.contains(ws_proof),
                 "missing Spring WebSocket verification evidence"
@@ -183,7 +183,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 .await
                 .unwrap();
             let api = Arc::new(AgentApi {
-                managed: Arc::new(ManagedService::new(control).with_sessions(state.clone())),
+                managed: Arc::new(ManagedService::new(control).with_affinities(state.clone())),
                 request_timeout: timeout,
                 execd_http_port: adx_agent_gateway::agent_api::DEFAULT_EXECD_HTTP_PORT,
                 execd_access: false,
@@ -263,7 +263,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             assert_eq!(response.status(), hyper::StatusCode::NOT_IMPLEMENTED);
             use adx_agent_core::{
                 activator::{AliasUpdate, ServiceSelector},
-                session::{AdmissionRequest, SessionScope},
+                affinity::{AdmissionRequest, AffinityScope},
                 Protocol, TemplateDraft,
             };
             use adx_agent_store::ServiceMemberPhase;
@@ -303,11 +303,11 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let mut occupied = Vec::new();
             for index in 0..8 {
                 let input = AdmissionRequest {
-                    scope: SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S1".into() },
+                    scope: AffinityScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), affinity:"S1".into() },
                     request_id: format!("existing-{index}"), owner:"fixture".into(),
                     service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), member_id: None,transient:false,retry_of:None,metadata_digest: None,
                 };
-                let adx_agent_core::session::Admission::Reserved(receipt) =
+                let adx_agent_core::affinity::Admission::Reserved(receipt) =
                     state.try_admit_service(&input, adx_agent_core::unix_time_millis()+1000).await.unwrap()
                 else { panic!("expected fixture reservation") };
                 occupied.push((input, receipt));
@@ -337,15 +337,15 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             page_member_ids.sort();
             let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
             let details = format!("{pool_path}/members");
-            let session = format!("{pool_path}/sessions/S1");
-            let receipt = format!("{session}/requests/existing-0");
+            let affinity = format!("{pool_path}/affinities/S1");
+            let receipt = format!("{affinity}/requests/existing-0");
             for (path, token, expected) in [
                 (pool_path, None, hyper::StatusCode::UNAUTHORIZED),
                 (pool_path, Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
                 (pool_path, Some("Bearer test-user"), hyper::StatusCode::OK),
                 (details.as_str(), Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
                 (details.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
-                (session.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
+                (affinity.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
                 (receipt.as_str(), Some("Bearer test-user"), hyper::StatusCode::OK),
             ] {
                 let mut request = hyper::Request::get(path).header("Host", "localhost");
@@ -372,14 +372,14 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             assert_eq!(status, hyper::StatusCode::OK);
             assert!(members["members"].is_array());
             assert!(members.get("next_page_token").is_some());
-            let (status, session_body) =
-                get_json(&mut sender, session.as_str(), Some("Bearer test-user")).await;
+            let (status, affinity_body) =
+                get_json(&mut sender, affinity.as_str(), Some("Bearer test-user")).await;
             assert_eq!(status, hyper::StatusCode::OK);
             assert_eq!(
-                session_body["session"]["mapping"]["member_id"],
+                affinity_body["affinity"]["mapping"]["member_id"],
                 member.binding.binding_id.as_str()
             );
-            assert_eq!(session_body["session"]["in_flight"], 8);
+            assert_eq!(affinity_body["affinity"]["in_flight"], 8);
             let (status, receipt_body) =
                 get_json(&mut sender, receipt.as_str(), Some("Bearer test-user")).await;
             assert_eq!(status, hyper::StatusCode::OK);
@@ -450,7 +450,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             }
             for path in [
                 format!("{pool_path}?page_size=1"),
-                format!("{session}?page_size=1"),
+                format!("{affinity}?page_size=1"),
                 format!("{receipt}?page_size=1"),
             ] {
                 let (status, _) = get_json(&mut sender, &path, Some("Bearer test-user")).await;
@@ -458,12 +458,12 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             }
             for path in [
                 "/api/agent/v2/templates/chat/aliases/missing/service-pool".to_owned(),
-                format!("{pool_path}/sessions/missing"),
-                format!("{pool_path}/sessions/S1/requests/missing"),
-                format!("{pool_path}/sessions/S1"),
+                format!("{pool_path}/affinities/missing"),
+                format!("{pool_path}/affinities/S1/requests/missing"),
+                format!("{pool_path}/affinities/S1"),
                 receipt.clone(),
             ] {
-                let token = if path.ends_with("/sessions/S1") || path.ends_with("existing-0") {
+                let token = if path.ends_with("/affinities/S1") || path.ends_with("existing-0") {
                     "Bearer other-user"
                 } else {
                     "Bearer test-user"
@@ -489,7 +489,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let rejected = sender.send_request(bypass).await.unwrap();
             assert_eq!(rejected.status(), hyper::StatusCode::FORBIDDEN);
             let _ = http_body_util::BodyExt::collect(rejected.into_body()).await.unwrap();
-            let direct = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:1").header("X-ADX-Session", "S2")
+            let direct = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:1").header("X-ADX-Affinity", "S2")
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
                 .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
             let response = sender.send_request(direct).await.unwrap();
@@ -499,9 +499,9 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             // Pool traffic, including queue timeout and settlement, survives a control outage.
             offline.send(true).unwrap();
             for protocol in ["http", "ws"] {
-                let mut request = hyper::Request::get(format!("/agent/{protocol}/chat?target=urn:adx:template:chat:prod")).header("X-ADX-Session", "S1")
+                let mut request = hyper::Request::get(format!("/agent/{protocol}/chat?target=urn:adx:template:chat:prod")).header("X-ADX-Affinity", "S1")
                     .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
-                    .header("X-Request-Id", format!("waiting-{protocol}")).header("X-ADX-Session-TTL-Seconds", "0");
+                    .header("X-Request-Id", format!("waiting-{protocol}")).header("X-ADX-Affinity-TTL-Seconds", "0");
                 if protocol == "ws" {
                     request = request.header("Connection", "Upgrade").header("Upgrade", "websocket")
                         .header("Sec-WebSocket-Version", "13").header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
@@ -516,10 +516,10 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 assert_eq!(error["reason"], "admission_wait_timeout");
                 assert_eq!(error["outcome"], "not_started");
             }
-            let scope = SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S1".into() };
-            let session = state.session(&scope).await.unwrap().unwrap();
-            assert_eq!(session.effective_ttl_seconds, 120);
-            assert_eq!(session.in_flight, 8);
+            let scope = AffinityScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), affinity:"S1".into() };
+            let affinity = state.affinity(&scope).await.unwrap().unwrap();
+            assert_eq!(affinity.effective_ttl_seconds, 120);
+            assert_eq!(affinity.in_flight, 8);
             for (request, receipt) in occupied {
                 state.complete_service_request(&request, &receipt.admission_id).await.unwrap();
             }
@@ -528,7 +528,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             assert_eq!(status, hyper::StatusCode::OK);
             assert_eq!(completed_receipt["phase"], "completed");
             // No local route: the admitted request must expire without being sent or moving S1.
-            let missing = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:prod").header("X-ADX-Session", "S1")
+            let missing = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:prod").header("X-ADX-Affinity", "S1")
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
                 .header("X-Request-Id", "route-timeout")
                 .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
@@ -539,11 +539,11 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let bytes = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
             let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(error["outcome"], "not_started");
-            assert_eq!(error["reason"], "session_unavailable");
+            assert_eq!(error["reason"], "affinity_unavailable");
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    let current = state.session(&scope).await.unwrap().unwrap();
-                    assert_eq!(current.mapping, session.mapping);
+                    let current = state.affinity(&scope).await.unwrap().unwrap();
+                    assert_eq!(current.mapping, affinity.mapping);
                     if current.in_flight == 0 {
                         assert_eq!(state.service_member_by_binding(&member.binding).await.unwrap().unwrap().running_requests, 0);
                         break;
@@ -587,7 +587,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 let app_request = |id: &str, business_id: &str, value: Option<&'static str>| {
                     let method = if value.is_some() { "POST" } else { "GET" };
                     hyper::Request::builder().method(method)
-                        .uri(format!("/agent/http/state?target=urn:adx:template:chat:prod&sessionId={id}")).header("X-ADX-Session", id)
+                        .uri(format!("/agent/http/state?target=urn:adx:template:chat:prod&sessionId={id}")).header("X-ADX-Affinity", id)
                         .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
                         .header("Authorization", format!("Bearer fixture-{business_id}"))
                         .header("Content-Type", "text/plain")
@@ -607,8 +607,8 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                     http_body_util::BodyExt::collect(right.into_body()),
                 );
                 assert_eq!(left.unwrap().to_bytes(), right.unwrap().to_bytes());
-                for (session, expected) in [("S1", "alpha"), ("S2", "beta")] {
-                    let response = sender.send_request(app_request(session, session, None)).await.unwrap();
+                for (affinity, expected) in [("S1", "alpha"), ("S2", "beta")] {
+                    let response = sender.send_request(app_request(affinity, affinity, None)).await.unwrap();
                     assert_eq!(response.status(), hyper::StatusCode::OK);
                     let data = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
                     let state: serde_json::Value = serde_json::from_slice(&data).unwrap();
@@ -616,21 +616,21 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 }
                 let rejected = second.send_request(app_request("S1", "S2", Some("cross-access"))).await.unwrap();
                 assert_eq!(rejected.status(), hyper::StatusCode::FORBIDDEN);
-                eprintln!("Spring Harness through TLS Ingress and Relay: concurrent sessions share one process, with separate files and credentials");
+                eprintln!("Spring Harness through TLS Ingress and Relay: concurrent affinities share one process, with separate files and credentials");
                 let ws_tcp = tokio::net::TcpStream::connect(address).await.unwrap();
                 let ws_io = connector.connect("localhost".try_into().unwrap(), ws_tcp).await.unwrap();
                 let (mut ws_sender, ws_connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ws_io)).await.unwrap();
                 let ws_client = tokio::spawn(ws_connection.with_upgrades());
-                let ws_request = hyper::Request::get("/agent/ws/echo?target=urn:adx:template:chat:prod&sessionId=S3").header("X-ADX-Session", "S3")
+                let ws_request = hyper::Request::get("/agent/ws/echo?target=urn:adx:template:chat:prod&sessionId=S3").header("X-ADX-Affinity", "S3")
                     .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user").header("Authorization", "Bearer fixture-S3")
                     .header("Connection", "Upgrade").header("Upgrade", "websocket").header("Sec-WebSocket-Version", "13")
-                    .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("X-ADX-Session-TTL-Seconds", "0")
+                    .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("X-ADX-Affinity-TTL-Seconds", "0")
                     .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
                 let mut response = ws_sender.send_request(ws_request).await.unwrap();
                 assert_eq!(response.status(), hyper::StatusCode::SWITCHING_PROTOCOLS);
-                let websocket = SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S3".into() };
-                let saved = state.session(&websocket).await.unwrap().unwrap();
-                assert_eq!(saved.phase, adx_agent_core::session::SessionPhase::Closing);
+                let websocket = AffinityScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), affinity:"S3".into() };
+                let saved = state.affinity(&websocket).await.unwrap().unwrap();
+                assert_eq!(saved.phase, adx_agent_core::affinity::AffinityPhase::Closing);
                 assert_eq!(saved.in_flight, 1);
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut wire = hyper_util::rt::TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
@@ -646,14 +646,14 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 drop(wire);
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
-                        if state.session(&websocket).await.unwrap().is_none() {
+                        if state.affinity(&websocket).await.unwrap().is_none() {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }).await.expect("closing the upgraded connection releases the original slot");
                 ws_client.abort();
-                eprintln!("Spring WebSocket: 101 keeps the TTL 0 Session Closing; relay close finalizes its receipt");
+                eprintln!("Spring WebSocket: 101 keeps the TTL 0 Affinity Closing; relay close finalizes its receipt");
                 second_client.abort();
                 relay_task.abort();
             }

@@ -3,8 +3,8 @@
 mod support;
 use adx_agent_core::{
     activator::{AliasRequest, AliasUpdate, ServiceSelector},
+    affinity::{Admission, AdmissionRequest, AffinityScope, ReceiptUpdateKind},
     service_pool::{PoolQuery, PoolQueryKind},
-    session::{Admission, AdmissionRequest, ReceiptUpdateKind, SessionScope},
     Protocol,
 };
 use adx_agent_store::{AgentState, Error, MemoryRepository, ServiceMemberPhase};
@@ -187,13 +187,18 @@ async fn member_page_parameters_are_validated() {
         .is_none());
 }
 
-fn session_request(tenant: &str, alias: &str, session: &str, request_id: &str) -> AdmissionRequest {
+fn affinity_request(
+    tenant: &str,
+    alias: &str,
+    affinity: &str,
+    request_id: &str,
+) -> AdmissionRequest {
     AdmissionRequest {
-        scope: SessionScope {
+        scope: AffinityScope {
             tenant: tenant.into(),
             template: "chat".into(),
             alias: alias.into(),
-            session: session.into(),
+            affinity: affinity.into(),
         },
         request_id: request_id.into(),
         owner: "test-ingress".into(),
@@ -213,7 +218,7 @@ async fn receipt_query(
     state: &AgentState,
     tenant: &str,
     alias: &str,
-    session: &str,
+    affinity: &str,
     request_id: &str,
 ) -> Value {
     state
@@ -221,7 +226,7 @@ async fn receipt_query(
             tenant,
             alias,
             PoolQueryKind::Receipt {
-                session_id: session.into(),
+                affinity_id: affinity.into(),
                 request_id: request_id.into(),
             },
         ))
@@ -231,7 +236,7 @@ async fn receipt_query(
 }
 
 async fn admit(state: &AgentState, tenant: &str, alias: &str) -> (AdmissionRequest, Value) {
-    let request = session_request(tenant, alias, "S1", "req-1");
+    let request = affinity_request(tenant, alias, "S1", "req-1");
     let deadline = state.service_time_ms().await.unwrap() + 10_000;
     let Admission::Reserved(receipt) = state.try_admit_service(&request, deadline).await.unwrap()
     else {
@@ -246,41 +251,41 @@ async fn admit(state: &AgentState, tenant: &str, alias: &str) -> (AdmissionReque
 }
 
 #[tokio::test]
-async fn session_and_receipt_queries_return_scoped_fields() {
+async fn affinity_and_receipt_queries_return_scoped_fields() {
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     create_pool(&state, "tenant", "prod", 1).await;
     create_pool(&state, "tenant", "beta", 1).await;
     create_pool(&state, "other", "prod", 1).await;
     let (request, receipt) = admit(&state, "tenant", "prod").await;
 
-    let session = state
+    let affinity = state
         .query_service_pool(&pool_query(
             "tenant",
             "prod",
-            PoolQueryKind::Session {
-                session_id: "S1".into(),
+            PoolQueryKind::Affinity {
+                affinity_id: "S1".into(),
             },
         ))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        session["session"]["mapping"]["member_id"],
+        affinity["affinity"]["mapping"]["member_id"],
         receipt["mapping"]["member_id"]
     );
     assert_eq!(
-        session["session"]["mapping"]["environment_id"],
+        affinity["affinity"]["mapping"]["environment_id"],
         receipt["mapping"]["environment_id"]
     );
-    assert_eq!(session["session"]["in_flight"], 1);
-    assert_eq!(session["session"]["phase"], "active");
+    assert_eq!(affinity["affinity"]["in_flight"], 1);
+    assert_eq!(affinity["affinity"]["phase"], "active");
 
     let forwarding = state
         .query_service_pool(&pool_query(
             "tenant",
             "prod",
             PoolQueryKind::Receipt {
-                session_id: "S1".into(),
+                affinity_id: "S1".into(),
                 request_id: "req-1".into(),
             },
         ))
@@ -308,7 +313,7 @@ async fn session_and_receipt_queries_return_scoped_fields() {
             "tenant",
             "prod",
             PoolQueryKind::Receipt {
-                session_id: "S1".into(),
+                affinity_id: "S1".into(),
                 request_id: "req-1".into(),
             },
         ))
@@ -323,8 +328,8 @@ async fn session_and_receipt_queries_return_scoped_fields() {
             .query_service_pool(&pool_query(
                 tenant,
                 alias,
-                PoolQueryKind::Session {
-                    session_id: "S1".into(),
+                PoolQueryKind::Affinity {
+                    affinity_id: "S1".into(),
                 },
             ))
             .await
@@ -335,7 +340,7 @@ async fn session_and_receipt_queries_return_scoped_fields() {
                 tenant,
                 alias,
                 PoolQueryKind::Receipt {
-                    session_id: "S1".into(),
+                    affinity_id: "S1".into(),
                     request_id: "req-1".into(),
                 },
             ))
@@ -345,11 +350,11 @@ async fn session_and_receipt_queries_return_scoped_fields() {
     }
 
     for query in [
-        PoolQueryKind::Session {
-            session_id: "missing".into(),
+        PoolQueryKind::Affinity {
+            affinity_id: "missing".into(),
         },
         PoolQueryKind::Receipt {
-            session_id: "S1".into(),
+            affinity_id: "S1".into(),
             request_id: "missing".into(),
         },
     ] {
@@ -367,7 +372,7 @@ async fn settled_receipts_distinguish_forwarding_history() {
     create_pool(&state, "tenant", "prod", 1).await;
     let deadline = state.service_time_ms().await.unwrap() + 10_000;
 
-    let direct_request = session_request("tenant", "prod", "S1", "direct");
+    let direct_request = affinity_request("tenant", "prod", "S1", "direct");
     let Admission::Reserved(direct_receipt) = state
         .try_admit_service(&direct_request, deadline)
         .await
@@ -386,7 +391,7 @@ async fn settled_receipts_distinguish_forwarding_history() {
     assert_eq!(completed["phase"], "completed");
     assert!(completed["forwarding_unix_ms"].is_null());
 
-    let forwarded_request = session_request("tenant", "prod", "S2", "forwarded");
+    let forwarded_request = affinity_request("tenant", "prod", "S2", "forwarded");
     let Admission::Reserved(forwarded_receipt) = state
         .try_admit_service(&forwarded_request, deadline)
         .await

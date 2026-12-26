@@ -205,7 +205,7 @@ impl Activator {
         let drain_order = |member: &ServiceMember| {
             (
                 !member.needs_replacement(),
-                member.sessions,
+                member.affinities,
                 member.running_requests,
             )
         };
@@ -224,7 +224,7 @@ impl Activator {
                 tracing::warn!(
                     tenant = %pool.config.tenant, template = %pool.config.template, alias = %pool.config.alias,
                     member = %member.binding.binding_id, phase = ?member.phase,
-                    in_flight = member.running_requests, sessions = member.sessions,
+                    in_flight = member.running_requests, affinities = member.affinities,
                     "Service member drain exceeded its observation threshold"
                 );
             }
