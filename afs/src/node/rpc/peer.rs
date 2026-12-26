@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(feature = "ownerfs")]
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::{OsStr, OsString},
     os::unix::ffi::{OsStrExt, OsStringExt},
@@ -1894,10 +1895,21 @@ impl RemoteFiles for OwnerPeerClient {
         data: &[u8],
         options: WriteOptions,
     ) -> afs_error::Result<usize> {
+        self.write_payload(grant, file, offset, Cow::Borrowed(data), options)
+    }
+
+    fn write_payload(
+        &self,
+        grant: &RootGrant,
+        file: &RemoteFile,
+        offset: u64,
+        data: Cow<'_, [u8]>,
+        options: WriteOptions,
+    ) -> afs_error::Result<usize> {
         validate_length(data.len()).map_err(|error| error.0)?;
         let started = std::time::Instant::now();
         let result = (|| -> PeerResult<usize> {
-            if let Some(written) = self.try_hixl_write(grant, file, offset, data, options)? {
+            if let Some(written) = self.try_hixl_write(grant, file, offset, &data, options)? {
                 return Ok(written);
             }
             if !data.is_empty() && self.ordinary_backend() == Backend::Rdma {
@@ -1905,7 +1917,7 @@ impl RemoteFiles for OwnerPeerClient {
                 match negotiated {
                     Ok(window) => {
                         let written = self.runtime.block_on(self.owner_write_with_rdma_window(
-                            window, grant, file, offset, data, options,
+                            window, grant, file, offset, &data, options,
                         ))?;
                         if let Some(metrics) = &self.metrics {
                             metrics.record_payload("client", "write", "rdma", written as u64);
@@ -1926,20 +1938,9 @@ impl RemoteFiles for OwnerPeerClient {
             let mut client = self.cloned_client()?;
             let reply = self.runtime.block_on(async move {
                 client
-                    .write(request_with_current_context(OwnerWriteRequest {
-                        access: Some(root_access(grant)),
-                        handle: Some(file_handle(file)),
-                        offset,
-                        data: data.to_vec(),
-                        length: len as u32,
-                        plane: Some(grpc_plane()),
-                        kill_suidgid: options.kill_suidgid,
-                        data_checksum: if data.is_empty() {
-                            Vec::new()
-                        } else {
-                            blake3::hash(data).as_bytes().to_vec()
-                        },
-                    }))
+                    .write(request_with_current_context(owner_grpc_write_request(
+                        grant, file, offset, data, options,
+                    )))
                     .await
                     .map_err(owner_dispatched_write_status)
                     .map(|reply| reply.into_inner())
@@ -2685,6 +2686,31 @@ fn file_handle(file: &RemoteFile) -> OwnerHandle {
 fn directory_handle(directory: &RemoteDirectory) -> OwnerDirectoryHandle {
     OwnerDirectoryHandle {
         opaque: directory.handle.clone(),
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+fn owner_grpc_write_request(
+    grant: &RootGrant,
+    file: &RemoteFile,
+    offset: u64,
+    data: Cow<'_, [u8]>,
+    options: WriteOptions,
+) -> OwnerWriteRequest {
+    OwnerWriteRequest {
+        access: Some(root_access(grant)),
+        handle: Some(file_handle(file)),
+        offset,
+        // write_payload validates the 1 MiB transfer limit before transport selection.
+        length: data.len() as u32,
+        plane: Some(grpc_plane()),
+        kill_suidgid: options.kill_suidgid,
+        data_checksum: if data.is_empty() {
+            Vec::new()
+        } else {
+            blake3::hash(&data).as_bytes().to_vec()
+        },
+        data: data.into_owned(),
     }
 }
 

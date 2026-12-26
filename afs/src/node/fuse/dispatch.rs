@@ -152,21 +152,31 @@ pub(super) struct FuseDispatchShared {
 
 pub(super) struct FuseWriteInput {
     data: Vec<u8>,
-    shared: Arc<FuseDispatchShared>,
+    _charge: WriteInputCharge,
 }
 
 impl FuseWriteInput {
+    #[cfg(test)]
     pub(super) fn as_slice(&self) -> &[u8] {
         &self.data
     }
+
+    /// Keep the byte reservation until the worker returns, even if the RPC
+    /// encoder consumes the allocation before Home replies.
+    pub(super) fn with_data(self, write: impl FnOnce(Vec<u8>)) {
+        write(self.data);
+    }
 }
 
-impl Drop for FuseWriteInput {
+struct WriteInputCharge {
+    bytes: usize,
+    shared: Arc<FuseDispatchShared>,
+}
+
+impl Drop for WriteInputCharge {
     fn drop(&mut self) {
-        let bytes = self.data.len();
-        drop(std::mem::take(&mut self.data));
         if let Ok(mut queue) = self.shared.queue.lock() {
-            queue.write_input_bytes = queue.write_input_bytes.saturating_sub(bytes);
+            queue.write_input_bytes = queue.write_input_bytes.saturating_sub(self.bytes);
         }
         self.shared.capacity.notify_all();
     }
@@ -330,7 +340,10 @@ impl FuseDispatch {
         drop(queue);
         Ok(FuseWriteInput {
             data: data.to_vec(),
-            shared: self.shared.clone(),
+            _charge: WriteInputCharge {
+                bytes: data.len(),
+                shared: self.shared.clone(),
+            },
         })
     }
 
