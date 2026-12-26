@@ -170,8 +170,8 @@ impl OwnerFs {
         resolve_workspace_defaults(self.workspace_defaults.as_ref())
     }
 
-    pub(crate) fn reserve_workspace(&self, name: &OsStr) -> Result<root::RootReservation> {
-        self.require_local()?.roots.reserve_workspace(name)
+    pub(crate) fn reserve_workspace(&self, name: &OsStr) -> Result<root::WorkspaceClaim> {
+        self.require_local()?.roots.claim_workspace(name)
     }
 
     /// Attributes of a workspace root on this Home.
@@ -5508,7 +5508,7 @@ impl LocalOwnerFs {
                 // 门禁回落到默认 limit。
                 quota_limit_bytes: None,
             };
-            let reservation = self.roots.reserve_workspace(name)?;
+            let reservation = self.roots.claim_workspace(name)?;
             if reservation.home_node_id == self.roots.node_id() {
                 self.prepare_workspace(self.roots.node_id(), &reservation, &params)?;
             } else {
