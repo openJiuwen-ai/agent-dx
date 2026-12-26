@@ -3005,6 +3005,48 @@ async fn periodic_authority_retires_failed_controller_and_reaps_late_runtime() {
 }
 
 #[tokio::test]
+async fn startup_reuses_empty_inventory_for_released_failed_records() {
+    let server = Server {
+        invalid_argument: true,
+        ..Default::default()
+    };
+    let (old, harness) = connect(server.clone()).await;
+    let hooks = Arc::new(LifecycleHooks::default());
+    let old_node = lifecycle_node(old, &hooks);
+    let environment = old_node
+        .environment(spec(), lifecycle_assignment())
+        .unwrap();
+    assert!(environment.create().await.is_err());
+    let failed = environment.sync().await.unwrap().record;
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert!(!failed.resources_held);
+    drop(environment);
+    drop(old_node);
+    server.requests.lock().unwrap().clear();
+
+    let adapter = Sandboxd::connect(
+        harness._directory.path().join("rpc.sock"),
+        Config::default(),
+    )
+    .await
+    .unwrap();
+    let router = adxlet::runtime_router::RuntimeRouter::new(Some(adapter), None).unwrap();
+    let node = authority::manager(Arc::new(router));
+    let records = (0..16)
+        .map(|index| {
+            let mut record = failed.clone();
+            let id = format!("failed-{index}");
+            record.spec.id = id.clone();
+            record.assignment.environment_id = id.clone();
+            record.runtime.id = format!("{id}-1");
+            record
+        })
+        .collect();
+    node.reconcile_catalog(records, vec![]).await.unwrap();
+    assert_eq!(*server.requests.lock().unwrap(), ["list:"]);
+}
+
+#[tokio::test]
 async fn restart_inventory_reclaims_late_start_after_initial_empty_scan() {
     let server = Server {
         transport_error: true,

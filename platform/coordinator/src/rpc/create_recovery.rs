@@ -1,11 +1,104 @@
 //! Reconcile incomplete startup against durable publication before releasing or retrying ownership.
 use super::*;
+use lifecycle::ReservationDeadline;
+
+pub(super) fn ordinary_create(spec: &EnvironmentSpec) -> bool {
+    spec.snapshot_id.is_none() && !crate::storage::has_volumes(spec)
+}
+
+fn unconfirmed_ordinary(owner: &StoredEnvironment) -> bool {
+    ordinary_create(&owner.spec)
+        && owner.result.is_none()
+        && !owner.invalidated
+        && owner.recovery.is_none()
+        && owner.resume.is_none()
+        && owner.volume_execution.is_none()
+}
+
+impl State {
+    pub(super) fn track_central_assignment(&self, assignment: &adx_core::Assignment) {
+        if let Some(session) = self
+            .nodes
+            .get(&assignment.node_id)
+            .and_then(|node| node.session.as_ref())
+        {
+            self.lifecycle
+                .track_central_deadline(assignment, &session.id);
+        }
+    }
+
+    pub(super) fn fail_ordinary_create(
+        &mut self,
+        spec: &EnvironmentSpec,
+    ) -> Option<Arc<ReservationDeadline>> {
+        let id = &spec.id;
+        if let Some(owner) = self.lifecycle.environments.get(id) {
+            if owner.spec == *spec && unconfirmed_ordinary(&owner) {
+                self.lifecycle
+                    .mark_central_create_failed(&owner.assignment, None);
+                return self.lifecycle.deadlines.get(id);
+            }
+        } else if !self.ordinary_queue_blocked(id) {
+            let Some((_, queued)) = self.scheduler.requests.get(id) else {
+                if !self.specs.contains_key(id) && !self.scheduling_deadlines.contains_key(id) {
+                    // The generic Create path registers its request ID before submitting.
+                    self.lifecycle.requests.remove(id);
+                }
+                return None;
+            };
+            if queued != spec {
+                return None;
+            }
+            // Recovery may already have taken the spec. The queue deadline
+            // stays with State and is rechecked when recovery installs it.
+            self.scheduling_deadlines.insert(id.clone(), None);
+            let cancelled = self.remove_pending_create(id);
+            if !self.needs_recovery {
+                if cancelled {
+                    self.scheduling_deadlines.remove(id);
+                } else {
+                    // A reservation staged off State cannot become a
+                    // dispatchable owner after its Create has failed.
+                    self.recover_scheduler();
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn cancel_ordinary_queue(&mut self, id: &str) -> bool {
+        !self.lifecycle.environments.contains_key(id)
+            && !self.ordinary_queue_blocked(id)
+            && self
+                .scheduler
+                .requests
+                .get(id)
+                .is_some_and(|(_, spec)| ordinary_create(spec))
+            && self.remove_pending_create(id)
+    }
+
+    fn ordinary_queue_blocked(&self, id: &str) -> bool {
+        self.claims_in_flight.contains_key(id)
+            || self.scheduler.recovery_requests.contains(id)
+            || self.scheduler.volume_placement.contains_key(id)
+    }
+
+    fn remove_pending_create(&mut self, id: &str) -> bool {
+        if !self.scheduler.cancel_pending(id) {
+            return false;
+        }
+        self.specs.remove(id);
+        self.lifecycle.requests.remove(id);
+        true
+    }
+}
 
 // Keep identity evidence across Redis awaits. Heartbeat timestamps and sequence
 // counters deliberately do not participate: an ordinary heartbeat may advance.
 pub(super) struct ReconciliationEvidence {
     epoch: u64,
     recovery_generation: u64,
+    transport_generation: u64,
     environment: Option<Arc<StoredEnvironment>>,
     absent_generation: Option<u64>,
     nodes: BTreeMap<String, WorkerEvidence>,
@@ -61,18 +154,25 @@ impl WorkerEvidence {
 
 impl ReconciliationEvidence {
     pub(super) fn capture(state: &State, id: &str) -> Result<Self> {
+        Self::capture_nodes(state, id, state.nodes.keys().map(String::as_str))
+    }
+
+    fn capture_nodes<'a>(
+        state: &State,
+        id: &str,
+        nodes: impl Iterator<Item = &'a str>,
+    ) -> Result<Self> {
         state.healthy()?;
         let environment = state.lifecycle.environments.get(id);
         Ok(Self {
             epoch: state.session.epoch(),
             recovery_generation: state.recovery_generation,
+            transport_generation: state.session.transport_generation(),
             absent_generation: environment.is_none().then_some(state.scheduler.generation),
             environment,
-            nodes: state
-                .nodes
-                .keys()
+            nodes: nodes
                 .filter_map(|id| {
-                    WorkerEvidence::capture(state, id).map(|worker| (id.clone(), worker))
+                    WorkerEvidence::capture(state, id).map(|worker| (id.to_owned(), worker))
                 })
                 .collect(),
         })
@@ -87,6 +187,7 @@ impl ReconciliationEvidence {
         if state.needs_recovery
             || state.session.epoch() != self.epoch
             || state.recovery_generation != self.recovery_generation
+            || state.session.transport_generation() != self.transport_generation
             || self
                 .absent_generation
                 .is_some_and(|generation| state.scheduler.generation != generation)
@@ -127,17 +228,34 @@ impl CoordinatorRpc {
             };
             (state.session.clone(), evidence)
         };
+        self.discard_with_evidence(spec, &session, &evidence).await;
+    }
+
+    async fn discard_with_evidence(
+        &self,
+        spec: &EnvironmentSpec,
+        session: &Session,
+        evidence: &ReconciliationEvidence,
+    ) {
         if !session.inspection_ready().await {
             return;
         }
         let stored = session.get(&spec.id).await;
         let mut state = self.0.state.lock().await;
-        if !evidence.valid(&state, &spec.id, stored.as_ref().ok()) {
+        if state.claims_in_flight.contains_key(&spec.id) || !evidence.valid(&state, &spec.id, None)
+        {
             return;
         }
         match stored {
             Ok(stored) => {
-                let _ = state.accept_stored_claim(stored);
+                if evidence.valid(&state, &spec.id, Some(&stored)) {
+                    let _ = state.accept_stored_claim(stored);
+                } else if !evidence.nodes.contains_key(&stored.assignment.node_id) {
+                    // A different owner requires a fresh authoritative view,
+                    // rather than applying a record with uncaptured node evidence.
+                    state.set_recovery(true);
+                }
+                self.0.changed.notify_waiters();
                 return;
             }
             Err(Error::NotFound) => (),
@@ -180,6 +298,74 @@ impl CoordinatorRpc {
         self.0.changed.notify_waiters();
     }
 
+    pub(super) async fn expire_central_reservation(&self, deadline: &Arc<ReservationDeadline>) {
+        if let Ok(_create) = self
+            .create_lock(format!("environment:{}", deadline.0.environment_id))
+            .try_lock_owned()
+        {
+            self.withdraw_failed_central_reservation(deadline).await;
+        }
+        self.0
+            .lifecycle
+            .defer_central_check(&deadline.0.environment_id, deadline);
+    }
+
+    /// Called under the per-Environment Create guard, at failure or on the sweep.
+    pub(super) async fn withdraw_failed_central_reservation(
+        &self,
+        deadline: &Arc<ReservationDeadline>,
+    ) {
+        if !matches!(
+            deadline.2,
+            lifecycle::ReservationKind::Central { failed: true, .. }
+        ) || deadline.1 > tokio::time::Instant::now()
+        {
+            return;
+        }
+        let assignment = &deadline.0;
+        let id = &assignment.environment_id;
+        // Serialize revocation and its Redis read with Commit. Whichever wins
+        // either installs the durable result or removes the old owner's right to publish.
+        let Ok(_publication) = self
+            .create_lock(format!("publication:{id}"))
+            .try_lock_owned()
+        else {
+            return;
+        };
+        let (session, evidence, owner) = {
+            let state = self.0.state.lock().await;
+            if state.claims_in_flight.contains_key(id)
+                || state
+                    .lifecycle
+                    .deadlines
+                    .get(id)
+                    .is_none_or(|current| !Arc::ptr_eq(&current, deadline))
+            {
+                return;
+            }
+            let Ok(evidence) = ReconciliationEvidence::capture_nodes(
+                &state,
+                id,
+                std::iter::once(assignment.node_id.as_str()),
+            ) else {
+                return;
+            };
+            let Some(owner) = evidence
+                .environment
+                .as_ref()
+                .filter(|owner| owner.assignment == *assignment && unconfirmed_ordinary(owner))
+                .cloned()
+            else {
+                state.lifecycle.clear_central_deadline(assignment);
+                return;
+            };
+            (state.session.clone(), evidence, owner)
+        };
+        // The worker retires executions whose assignment disappears from authority.
+        self.discard_with_evidence(&owner.spec, &session, &evidence)
+            .await;
+    }
+
     pub(super) async fn retry_initial(
         &self,
         id: &str,
@@ -202,6 +388,9 @@ impl CoordinatorRpc {
         if !evidence.valid(&state, id, stored.as_ref().ok()) {
             return Err(stale_reconciliation());
         }
+        // Preserve a central assignment when retrying delivery or replaying
+        // an uncertain response. Only terminal failure can withdraw it.
+        let central = state.lifecycle.tracks_central_assignment(assignment);
         match stored {
             Ok(stored) if stored.result.is_some() => {
                 state.accept_stored_claim(stored).map_err(status)?;
@@ -215,6 +404,9 @@ impl CoordinatorRpc {
                 {
                     state.accept_stored_claim(stored).map_err(status)?;
                     self.0.changed.notify_waiters();
+                    return Ok(());
+                }
+                if central {
                     return Ok(());
                 }
                 // The storage CAS retires only this exact pending assignment.
@@ -252,6 +444,7 @@ impl CoordinatorRpc {
                     None => return Err(stale_reconciliation()),
                 }
             }
+            Err(Error::NotFound) if central => return Ok(()),
             Err(Error::NotFound) => (),
             Err(error) => return Err(status(error)),
         }

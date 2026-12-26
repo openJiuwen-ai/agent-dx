@@ -556,7 +556,7 @@ async fn run_primary(
     let maintenance_retention = Duration::from_secs(config.node_retention_seconds);
     let maintenance_rpc = rpc.clone();
     let mut maintenance_stop = stop_rx.clone();
-    let mut maintenance = tokio::spawn(async move {
+    let node_maintenance = async move {
         let mut tick = tokio::time::interval(maintenance_tick);
         loop {
             tokio::select! {
@@ -582,6 +582,26 @@ async fn run_primary(
                 adx_observability::debug!(expired, retired, "node maintenance pass completed");
             }
         }
+    };
+    let reservation_rpc = rpc.clone();
+    let mut reservation_stop = stop_rx.clone();
+    let reservation_maintenance = async move {
+        let mut tick = tokio::time::interval(maintenance_tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = reservation_stop.changed() => {
+                    if changed.is_err() || *reservation_stop.borrow() {
+                        return;
+                    }
+                }
+                _ = tick.tick() => reservation_rpc.expire_central_reservations().await,
+            }
+        }
+    };
+    let mut maintenance = tokio::spawn(async move {
+        tokio::join!(node_maintenance, reservation_maintenance);
     });
     let recovery_rpc = rpc.clone();
     let mut recovery_stop = stop_rx.clone();

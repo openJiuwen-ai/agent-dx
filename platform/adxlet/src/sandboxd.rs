@@ -2089,7 +2089,37 @@ impl RuntimeDriver for Sandboxd {
     }
 
     async fn remove(&self, runtime_id: &str) -> Result<()> {
+        self.remove_runtime(runtime_id, false).await
+    }
+
+    async fn remove_after_inventory_absence(&self, runtime_id: &str) -> Result<()> {
+        self.remove_runtime(runtime_id, true).await
+    }
+}
+
+impl Sandboxd {
+    async fn remove_runtime(
+        &self,
+        runtime_id: &str,
+        absent_from_startup_inventory: bool,
+    ) -> Result<()> {
         let mut state = self.cell(runtime_id).lock_owned().await;
+        // A newer Start or discovered backend takes precedence over the startup
+        // inventory. Periodic reconciliation still collects late executions.
+        let mut reuse_absence = absent_from_startup_inventory
+            && matches!(*state, StartState::Idle)
+            && !self
+                .backend_ids
+                .lock()
+                .expect("shared state lock poisoned")
+                .contains_key(runtime_id);
+        if reuse_absence {
+            if let Some(connector) = &self.overlaybd_connector {
+                // Recheck the backend just before releasing a recorded host
+                // reference. Late backend work may still be using it.
+                reuse_absence = !connector.has_reference(runtime_id).await.unwrap_or(true);
+            }
+        }
         let failed_start = matches!(*state, StartState::Failed | StartState::UncertainStart);
         if matches!(*state, StartState::UncertainStart) {
             // A failed create is terminal locally, not proof that backend work
@@ -2109,7 +2139,12 @@ impl RuntimeDriver for Sandboxd {
                 StartState::Settled
             };
         }
-        if let Some(physical) = self.physical_id(runtime_id).await? {
+        let physical = if reuse_absence {
+            None
+        } else {
+            self.physical_id(runtime_id).await?
+        };
+        if let Some(physical) = physical {
             match self
                 .client
                 .clone()
@@ -2127,18 +2162,20 @@ impl RuntimeDriver for Sandboxd {
                 Err(error) => return Err(unavailable(error)),
             }
         }
-        if self
-            .list_id(runtime_id)
-            .await?
-            .iter()
-            .any(|x| x.id == runtime_id)
-        {
-            return Err(unavailable("runtime remains after Delete"));
+        if !reuse_absence {
+            if self
+                .list_id(runtime_id)
+                .await?
+                .iter()
+                .any(|x| x.id == runtime_id)
+            {
+                return Err(unavailable("runtime remains after Delete"));
+            }
+            self.backend_ids
+                .lock()
+                .expect("shared state lock poisoned")
+                .remove(runtime_id);
         }
-        self.backend_ids
-            .lock()
-            .expect("shared state lock poisoned")
-            .remove(runtime_id);
         if let Some(connector) = &self.overlaybd_connector {
             connector.release_after_delete(runtime_id).await?;
         }
@@ -2151,9 +2188,7 @@ impl RuntimeDriver for Sandboxd {
         };
         Ok(())
     }
-}
 
-impl Sandboxd {
     async fn capture_checkpoint(
         &self,
         runtime_id: &str,

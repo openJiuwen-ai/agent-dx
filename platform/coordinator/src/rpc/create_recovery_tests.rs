@@ -185,3 +185,29 @@ async fn delayed_retry_and_discard_leave_state_available_and_reject_replacement(
         );
     }
 }
+
+#[test]
+fn central_reservation_keeps_original_session_after_failure() {
+    let assignment = adx_core::Assignment {
+        environment_id: "pending".into(),
+        node_id: "node".into(),
+        shard_id: 0,
+        generation: 1,
+        devices: vec![],
+    };
+    let lifecycle = lifecycle::Lifecycle::default();
+    lifecycle.track_central_deadline(&assignment, "boot");
+    let now = tokio::time::Instant::now();
+    let journal_grace = now + Duration::from_secs(10);
+    lifecycle.mark_central_create_failed(&assignment, Some(journal_grace));
+    lifecycle.track_central_deadline(&assignment, "replacement");
+    assert!(lifecycle.expired_central_reservations(now).next().is_none());
+    assert_eq!(
+        lifecycle
+            .expired_central_reservations(journal_grace)
+            .count(),
+        1
+    );
+    assert!(lifecycle.central_session_matches(&assignment, Some("boot")));
+    assert!(!lifecycle.central_session_matches(&assignment, Some("replacement")));
+}

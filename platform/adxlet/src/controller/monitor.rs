@@ -4,13 +4,16 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 impl Controller {
-    pub(super) async fn tick(&mut self) -> Result<Option<crate::OperationResult>> {
+    pub(super) async fn tick(
+        &mut self,
+        absent_from_startup_inventory: bool,
+    ) -> Result<Option<crate::OperationResult>> {
         // Keep lifecycle-sized state out of the caller's dispatch future.
-        Box::pin(self.tick_inner()).await?;
+        Box::pin(self.tick_inner(absent_from_startup_inventory)).await?;
         Ok(self.published_delete())
     }
 
-    async fn tick_inner(&mut self) -> Result<()> {
+    async fn tick_inner(&mut self, absent_from_startup_inventory: bool) -> Result<()> {
         let demand = self.sync_demand();
         if self.held && self.record.resources_held {
             let mut admission = self
@@ -183,15 +186,24 @@ impl Controller {
                 self.start_attempt(true, false, None).await?;
             }
         } else if self.record.state == EnvironmentState::Failed {
-            self.cleanup_failed().await?;
+            self.cleanup_failed(absent_from_startup_inventory).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn cleanup_failed(&mut self) -> Result<()> {
+    pub(super) async fn cleanup_failed(
+        &mut self,
+        absent_from_startup_inventory: bool,
+    ) -> Result<()> {
         let held = self.record.resources_held;
         let input_count = self.record.execution_artifacts.len();
-        let cleanup = self.cleanup_runtime(EgressTeardown::Terminal, true).await;
+        let cleanup = self
+            .cleanup_runtime(
+                EgressTeardown::Terminal,
+                true,
+                absent_from_startup_inventory,
+            )
+            .await;
         if held != self.record.resources_held
             || input_count != self.record.execution_artifacts.len()
         {
@@ -287,7 +299,8 @@ impl Controller {
         let cleanup = if restarting {
             self.cleanup(EgressTeardown::RestartPending).await
         } else {
-            self.cleanup_runtime(EgressTeardown::Terminal, true).await
+            self.cleanup_runtime(EgressTeardown::Terminal, true, false)
+                .await
         };
         self.transition(Event::Fail)?;
         if self.record.spec.execution.failover {

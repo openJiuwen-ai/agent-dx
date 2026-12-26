@@ -518,9 +518,16 @@ impl Adxlet {
 
         // Phase two uses the same serial authority operation as live comparison.
         // An individual publication/readiness failure cannot cancel its peers.
+        let present: BTreeSet<_> = actual
+            .iter()
+            .map(|runtime| runtime.runtime_id.as_str())
+            .collect();
         let results = stream::iter(controllers)
             .map(|(id, (_, assignment, handle))| {
                 let current = catalog.get(&id).cloned();
+                let absent_from_startup_inventory = current
+                    .as_ref()
+                    .is_some_and(|record| !present.contains(record.runtime.id.as_str()));
                 let references = references.clone();
                 async move {
                     let result = self
@@ -531,6 +538,7 @@ impl Adxlet {
                                 record: current,
                                 references,
                                 recover: true,
+                                absent_from_startup_inventory,
                             },
                         )
                         .await
@@ -688,6 +696,7 @@ impl Adxlet {
                     record: Some(record.clone()),
                     references: None,
                     recover: false,
+                    absent_from_startup_inventory: false,
                 },
             )
             .await?;

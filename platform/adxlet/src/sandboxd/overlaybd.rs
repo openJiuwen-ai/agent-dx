@@ -107,6 +107,10 @@ impl OverlaybdConnector {
         Ok(rootfs)
     }
 
+    pub(super) async fn has_reference(&self, runtime_id: &str) -> io::Result<bool> {
+        fs::try_exists(self.record_path(runtime_id)).await
+    }
+
     pub(super) async fn release_after_delete(&self, runtime_id: &str) -> Result<()> {
         let path = self.record_path(runtime_id);
         let guard = self.releases.lock().await;
@@ -229,6 +233,13 @@ fn acquire_deadline_ms() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        sandboxd::{SandboxServiceClient, Sandboxd},
+        RuntimeDriver,
+    };
+    use hyper_util::rt::TokioIo;
+    use tokio::net::UnixStream;
+    use tonic::transport::Endpoint;
 
     #[tokio::test]
     async fn offline_release_survives_adxlet_restart_without_enrolling_unrelated_sandbox() {
@@ -238,7 +249,36 @@ mod tests {
         connector.release_after_delete("unrelated").await.unwrap();
         assert!(!connector.journal.exists());
         assert!(connector.acquire("managed", "image").await.is_err());
+        let channel = Endpoint::from_static("http://localhost").connect_with_connector_lazy(
+            tower::service_fn(|_| async {
+                Err::<TokioIo<UnixStream>, _>(io::Error::other("backend is offline"))
+            }),
+        );
+        let runtime = Sandboxd {
+            client: SandboxServiceClient::new(channel),
+            config: Default::default(),
+            history: None,
+            rootfs_identity: None,
+            recovery_profiles: Default::default(),
+            starts: Default::default(),
+            backend_ids: Default::default(),
+            overlaybd_connector: Some(connector.clone()),
+        };
+        runtime
+            .remove_after_inventory_absence("unrelated")
+            .await
+            .unwrap();
+        assert!(runtime
+            .remove_after_inventory_absence("managed")
+            .await
+            .is_err());
+        let retained = OverlaybdConnector::read(&connector.record_path("managed"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!retained.release_pending);
         connector.release_after_delete("managed").await.unwrap();
+        drop(runtime);
         drop(connector);
         let restarted = OverlaybdConnector::new(socket, Duration::from_secs(1)).unwrap();
         let pending = OverlaybdConnector::read(&restarted.record_path("managed"))

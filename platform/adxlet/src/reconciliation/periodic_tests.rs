@@ -187,6 +187,7 @@ async fn periodic_comparison_keeps_a_published_pause_without_recommitting() {
             record: Some(record.clone()),
             references: None,
             recover: false,
+            absent_from_startup_inventory: false,
         })
         .await
         .unwrap();
@@ -244,6 +245,7 @@ async fn live_comparison_preserves_an_already_registered_unstarted_create() {
         handle
             .check_authority(AuthorityCheck {
                 recover: false,
+                absent_from_startup_inventory: false,
                 record: Some(record),
                 references: None,
             })
@@ -376,6 +378,7 @@ async fn live_comparison_does_not_exempt_pending_records_with_execution_evidence
         handle
             .check_authority(AuthorityCheck {
                 recover: false,
+                absent_from_startup_inventory: false,
                 record: Some(record),
                 references: None,
             })
@@ -453,6 +456,7 @@ async fn adopted_controller_requires_authority_check_before_exposing_lifecycle()
         let result = handle
             .check_authority(AuthorityCheck {
                 recover: false,
+                absent_from_startup_inventory: false,
                 record: Some(record),
                 references: None,
             })
