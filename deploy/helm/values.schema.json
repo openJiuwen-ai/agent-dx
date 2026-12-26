@@ -164,6 +164,33 @@
             "relay": {"$ref": "#/definitions/artifact"}
           }
         },
+        "pressure": {
+          "type": "object",
+          "properties": {
+            "memory_enabled": {"type": "boolean"},
+            "disk_enabled": {"type": "boolean"},
+            "require_distinct_mounts": {"type": "boolean"},
+            "disk_path": {"type": "string", "minLength": 1},
+            "disk_paths": {"type": "array", "items": {"type": "string"}}
+          },
+          "not": {"required": ["disk_path", "disk_paths"]},
+          "if": {"properties": {"disk_enabled": {"const": true}}},
+          "then": {
+            "anyOf": [{"required": ["disk_path"]}, {"required": ["disk_paths"]}],
+            "properties": {
+              "disk_paths": {
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {"pattern": "^/", "not": {"pattern": "(^|/)\\.\\.(/|$)|\u0000"}}
+              }
+            },
+            "if": {
+              "required": ["require_distinct_mounts"],
+              "properties": {"require_distinct_mounts": {"const": true}}
+            },
+            "then": {"required": ["disk_paths"]}
+          }
+        },
         "oci_zero_ref_ttl": {
           "type": "string"
         },

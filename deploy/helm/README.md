@@ -123,6 +123,37 @@ Coordinator loads the Ingress peer certificate from `secrets.runtime`. Set
 `secrets.ingress_der_key` when the binary leaf certificate is stored under a
 different key. It must match the certificate presented by Ingress for mTLS.
 
+## Node pressure
+
+The optional `node.pressure` object accepts the [adxlet pressure settings](../../build/config/examples/README.md).
+Omit it to keep pressure sampling and pressure-based admission disabled.
+For example, `node.pressure.disk_enabled: false` enables memory pressure
+and its admission thresholds without disk sampling. With memory sampling enabled,
+Helm also sets `pressure.sandbox_cgroup_root` from the same release namespace
+as sandboxd's `cgroup_root_name`. Admission, heartbeat reports and enabled
+automatic Pause use the higher of the host and sandbox pressure readings.
+The chart reuses the existing cgroup name and leaves its memory budget unchanged.
+Only a finite, positive `memory.max` on that parent can supply sandbox pressure.
+When the parent is unlimited (`max`), missing or stale, or when sandboxd is
+absent, adxlet uses host pressure alone. It does not search ancestor cgroups
+for a limit. The `memory.events` counters remain diagnostic only.
+
+Upgrade adxlet before enabling memory sampling. Older binaries reject
+`sandbox_cgroup_root`. To roll back only the binary, first remove `node.pressure`
+or set `node.pressure.memory_enabled: false` and verify the rendered node config
+no longer contains the automatically injected field.
+
+Disk sampling defaults to enabled in a supplied pressure block. Specify either
+`disk_path` or a nonempty `disk_paths` list. With `require_distinct_mounts: true`,
+use the list. The chart rejects missing or conflicting path settings and
+duplicates such as `/work` and `/work/` after path normalization.
+
+Node readiness stays healthy when a complete pressure observation alone blocks
+new allocations. This lets an OrderedReady StatefulSet add capacity while a
+busy node waits for low water. The probe still checks resource and device
+freshness and the RPC listener. For older adxlets without `adx_node_ready`,
+it retains the original `adx_node_accepting_allocations` check.
+
 ## Node OCI image cache
 
 Set `node.oci_zero_ref_ttl` to a Go duration such as `"240h"` to retain cached

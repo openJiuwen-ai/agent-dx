@@ -173,16 +173,19 @@ CPU 或内存为零的新鲜样本仍可保持这两个标志为真，但不满�
 Access 的新调度，不修改节点的通用准入条件。
 
 `pressure` 为可选配置，`memory_enabled` 和 `disk_enabled` 分别控制内存和磁盘，默认均为 `true`。
-内存 pressure 只读取当前 Linux 节点的 `/proc/meminfo`，使用
-`(MemTotal - MemAvailable) * 100 / MemTotal` 的整数百分比；普通容器与 Pod 部署中
-这是所在 Linux 节点的水位，在虚拟机中则是该虚拟机的水位。该指标不读取进程或祖先
-cgroup 的内存用量与上限；自动容量探测仍按 cgroup 限额计算可分配容量。
-整节点 pressure 不提供局部 cgroup 的 OOM 提前保护：即使节点水位低，服务 slice 或容器
-仍可能触及各自的硬内存上限。容量账本限制 Environment 的资源预留，无法代替这些
-cgroup 中系统服务、文件缓存等实际用量的监控；部署时仍需分别设置和监控相应上限。
+内存 pressure 取宿主机和沙箱父组有效压力的较大值，供准入、心跳和已启用的自动 Pause 共用。
+宿主机压力来自当前 Linux 节点的 `/proc/meminfo`，按
+`(MemTotal - MemAvailable) * 100 / MemTotal` 计算。虚拟机中读取的是虚拟机水位。
+沙箱父组未配置或没有有效样本时只用宿主机压力。两者在决策时均向下取整，最高为 100%。
+自动容量探测仍按 cgroup 限额计算可分配容量。节点和沙箱父组水位都低时，
+单个沙箱或其他服务仍可能触及自己的内存上限。
 仅对启用资源进行采样和阈值校验，高／低阈值默认分别为 90%／80%。
 有效样本中任一启用资源达到高阈值时关闭 pressure 准入，所有启用资源都降到低阈值或以下时恢复。
 正常连续采样时，高低阈值之间保持先前的准入状态。
+Helm 的节点就绪探针使用 `adx_node_ready`，同时检查资源和设备观测新鲜度及 RPC 端口。
+完整采样触发的压力隔离只关闭新分配，健康 Pod 仍可保持 Ready，允许 StatefulSet 扩容。
+多盘初次采样尚未完成、采样不完整导致的隔离以及维护、升级或后端故障等其他阻塞仍会使探针失败。
+旧版 adxlet 缺少就绪指标时，探针沿用 `adx_node_accepting_allocations`。
 仅内存模式配置 `memory_enabled: true`、`disk_enabled: false`，允许省略 `disk_path`，
 不调用磁盘空间采样。两项均关闭时不运行 pressure 采样。关闭磁盘采样时可保留 `disk_paths` 和 `require_distinct_mounts`。
 启用磁盘时必须在字符串 `disk_path` 和数组 `disk_paths` 中二选一。
@@ -192,6 +195,44 @@ cgroup 中系统服务、文件缓存等实际用量的监控；部署时仍需�
 恢复采样后的首次有效观测重新建立各资源的滞回状态，需要新的高阈值样本才能再次隔离；
 处于高低阈值之间的样本保持放行，并将对应资源等级更新为 Normal。
 容量与设备账本、维护状态及其他节点准入条件独立生效。
+
+### 沙箱父 cgroup 内存观测
+
+启用内存采样时，Helm 用同一个值生成 sandboxd 的
+`[plugin.resource].cgroup_root_name` 和 adxlet 的 `pressure.sandbox_cgroup_root`。
+例如父组名为 `/akernel` 时，adxlet 在自己的 `/sys/fs/cgroup/akernel` 读取父组及后代的汇总值。
+两个进程需要能看到同一棵 cgroup v2 子树。其他部署工具应在生成配置时复用同一个父组名，
+禁用 sandboxd cgroup 或未配置父组时省略这个字段。父组变更后需要同步更新配置并重启相关进程。
+
+Helm 只复用父组名，保留部署已有的内存预算。adxlet 只读取该父组自身的 `memory.max`。
+取值为 `max` 时，即使祖先 cgroup 有限额，也只使用宿主机水位。
+此时仍可上报父组的 `memory.events` 计数，不参与准入和自动 Pause。
+
+未配置 `sandboxd_socket`、缺少父组名或父组名无效（如根目录、含 `..` 路径分量）时，
+只保留原有宿主机采样。adxlet 每个上报周期复用 sandboxd 健康检查，成功后在后台读取父组文件，
+失败时立即撤下沙箱指标，恢复后重新采样。读取不阻塞健康检查或宿主机采样。
+同一父组连续健康时，跨周期完成的读取仍可发布。读取期间若健康检查失败，即使已恢复也会丢弃这次旧结果。
+每轮节点压力采样取最近一次父组读数。父组读取失败、硬限制无效、健康检查失败或样本年龄
+达到两个上报周期时，该轮回退到宿主机水位。父组采样本身不触发额外的准入判断或 Pause 预算窗口。
+降压仍遵循原有低水位恢复规则。宿主机采样失败、多盘采样不完整及 sandboxd 健康检查
+各自沿用原有处理规则。
+
+设 M 为父组 `memory.max`，C 为
+`memory.current`，F 为 `memory.stat` 的 `active_file + inactive_file`，S 为
+`slab_reclaimable`，单位均为字节。使用文件页计数避免将共享内存作为可回收缓存。
+T 为整机 `MemTotal` 换算的字节数，L 为 `/proc/zoneinfo` 各区 `low` 页数之和乘系统页大小。
+文件页和 Slab 分别估算可回收量。
+
+```text
+W = floor(L × min(M, T) / T)
+R(x) = x − min(floor(x / 2), W)
+沙箱压力百分比 = 100 × max(0, C − R(F) − R(S)) / M
+```
+
+W 是估算参数，回收速度仍取决于实际负载。直接使用父组硬限制，不再扣除 sandboxd 预留量。
+在文件写入密集的场景中，低压力水位仍可能伴随频繁回收。adxlet 同时读取父组
+`memory.events` 的 `max` 和 `oom_kill` 累计计数，便于与原始占用率、Working Set
+和估算水位对照。事件计数、原始占用率和 Working Set 不参与决策。详见[指标说明](sandbox-observability.md)。
 
 ### 多盘压力准入
 

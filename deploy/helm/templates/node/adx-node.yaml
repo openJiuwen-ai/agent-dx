@@ -58,8 +58,9 @@ spec:
             - -c
             - import urllib.request,socket; text=urllib.request.urlopen('http://127.0.0.1:17091/metrics',timeout=2).read().decode();
               metrics=dict(line.split() for line in text.splitlines() if line and
-              not line.startswith('#') and len(line.split())==2); assert all(metrics.get(name)=='1'
-              for name in ('adx_node_accepting_allocations','adx_node_resource_observation_fresh','adx_node_device_observation_fresh'));
+              not line.startswith('#') and len(line.split())==2);
+              assert metrics.get('adx_node_ready',metrics.get('adx_node_accepting_allocations'))=='1';
+              assert all(metrics.get(name)=='1' for name in ('adx_node_resource_observation_fresh','adx_node_device_observation_fresh'));
               socket.create_connection(('127.0.0.1',17001),timeout=1).close()
           failureThreshold: 3
           initialDelaySeconds: 15
