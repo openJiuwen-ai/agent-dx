@@ -112,6 +112,22 @@ Local directory binds can set `create_if_missing: true` (default false). With a 
 
 Volume endpoints and reference mounts are documented in the [Volume API](../../platform/api/http/volumes.md). The API Server forwards occupancy and initialization decisions to Coordinator.
 
+## Memory reclamation
+
+GNU/Linux builds enable `apiserver-jemalloc` by default for the API and embedded
+Ingress. Startup enables one background reclamation thread for all arenas. If
+initialization fails, startup continues with a warning only after confirming
+background threads are disabled; foreground decay then depends on allocation
+activity and does not guarantee idle-time reclamation. Unknown state, failed
+rollback or external `_RJEM_MALLOC_CONF` pre-enablement stops startup.
+
+Build with `cargo build -p adx-apiserver --no-default-features --bin adx-apiserver`
+to retain the system allocator; other targets use it automatically. Reclamation
+returns unused pages, not live objects.
+
+The GNU/Linux binary startup regression uses `nm`/`objdump` (binutils) to verify
+allocator wiring in the unstripped Cargo test executable.
+
 ## Creation metrics
 
 Set the optional private `metrics_listen` address (example `127.0.0.1:19093`) to expose creation request counters, final application-call outcomes, in-flight calls and duration histograms at `GET /metrics`. SSE acceptance is separate from background completion. Successful actual-new-call latency excludes replay/reuse and unknown outcomes. Bounded errors include scheduling failures; rejections are separate from admitted calls. First committed creation success is counted by Coordinator. See the [Sandbox metric contract](../../docs/testing/sandbox-observability.md) for the call success ratio, Redis authority boundaries and local collection tests. See [observability capacity](../../docs/testing/observability-capacity.md) for dashboard queries and collection.
