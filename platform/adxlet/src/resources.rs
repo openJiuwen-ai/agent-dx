@@ -1,6 +1,8 @@
 //! Node capacity sources. Observations replace capacity, never allocated usage.
 mod multi_disk;
+mod sandbox_memory;
 pub use multi_disk::DiskSamples;
+pub use sandbox_memory::SandboxMemory;
 
 use adx_core::{
     scheduling::{Device, DeviceKind},
@@ -214,6 +216,10 @@ fn optional(path: &Path) -> Result<Option<String>> {
 }
 fn memory_info(key: &str) -> Result<u64> {
     let mem = std::fs::read_to_string("/proc/meminfo").map_err(unavailable)?;
+    parse_memory_info(&mem, key)
+}
+
+fn parse_memory_info(mem: &str, key: &str) -> Result<u64> {
     let line = mem
         .lines()
         .find_map(|line| line.strip_prefix(key))

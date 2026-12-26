@@ -108,7 +108,7 @@ fn sample_disk(
 #[derive(Debug)]
 pub struct DiskSamples {
     started_at: Option<u64>,
-    memory: Result<u8>,
+    pub(crate) memory: Result<u8>,
     pub(crate) disks: Vec<Result<Usage>>,
 }
 

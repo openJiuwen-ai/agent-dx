@@ -63,8 +63,15 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 | `adx_environment_operation_unknown` | gauge/env | 新增；操作意图已发布、节点随后失联的当前对象 | Coordinator 当前目录 |
 | `adx_environment_lifecycle_operations_total` | counter/操作调用 | 新增 operation=reload、delete、pause；intent=user、idle、pressure、policy；outcome=success、failure、unknown、cancelled | adxlet 操作结束 |
 | `adx_node_pressure_pause_skipped_total` | counter/次评估 | 新增 reason=budget_exhausted、in_flight_exhausted、window_too_young；启动即导出零基线 | adxlet 压力暂停评估被拒或豁免 |
+| `adx_node_ready` | gauge/布尔 | 资源与设备观测新鲜，且节点可接收新分配或仅因完整的压力采样而隔离时为 1 | adxlet 节点就绪探针 |
 | `adx_node_pressure_level` | gauge/等级 | 新增 resource=memory、disk；0=Normal、1=High；仅对已启用压力采样的资源导出 | adxlet 当前板值 |
 | `adx_node_pressure_percent` | gauge/百分比 | 新增 resource=memory、disk；0-100 | adxlet 当前板值 |
+| `adx_node_host_memory_pressure_percent` | gauge/百分比 | 最近一次完整节点采样的宿主机内存压力 | adxlet 读取 `/proc/meminfo` |
+| `adx_node_sandbox_memory_sample_available` | gauge/布尔 | 父组压力百分比采样成功且未过期为 1，否则为 0 | adxlet 沙箱父组 |
+| `adx_node_sandbox_memory_pressure_percent` | gauge/百分比 | 扣除估算可回收文件页和 Slab 后的用量占硬限制的比例 | adxlet 沙箱父组 |
+| `adx_node_sandbox_memory_usage_percent` | gauge/百分比 | `100 × memory.current / memory.max` | adxlet 沙箱父组 |
+| `adx_node_sandbox_memory_working_set_percent` | gauge/百分比 | `100 × max(0, memory.current − inactive_file) / memory.max` | adxlet 沙箱父组 |
+| `adx_node_sandbox_memory_events_total` | counter/次 | `event="max"` 为内存用量将超出硬限制的事件次数，`event="oom_kill"` 为内核 OOM killer 杀死的进程数 | adxlet 读取父组 `memory.events` |
 | `adx_node_disk_usage_percent` | gauge/百分比 | disk=配置下标，0–100，最近有效值 | 列表模式逐盘采样 |
 | `adx_node_disk_available_bytes` | gauge/字节 | disk=配置下标，最近有效的可用空间 | 列表模式逐盘采样 |
 | `adx_node_disk_sample_success` | gauge/布尔 | disk=配置下标，本轮读取和挂载检查均成功为 1，否则为 0 | 列表模式逐盘采样 |
@@ -82,11 +89,32 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 Grafana 的 Wait Age Validity 面板同时显示未知年龄计数与时钟偏移标志。存在未来创建时间时，计数不可用；使用 `clock_skew=1` 判断原因，不能把缺失样本补成 0。
 
 `pressure.memory_enabled` 和 `pressure.disk_enabled` 默认均为 `true`。
-`resource="memory"` 的 pressure 百分比来自 `/proc/meminfo` 的整节点
-`(MemTotal - MemAvailable) / MemTotal`，与 cgroup 限额和 Environment 资源预留独立。
+`adx_node_pressure_percent{resource="memory"}` 显示准入、心跳和自动 Pause 共用的整数水位。
+每轮取宿主机和有效沙箱父组估算压力的较大值。没有有效父组样本时只用宿主机压力。
+`adx_node_host_memory_pressure_percent` 单独显示整节点的
+`(MemTotal - MemAvailable) * 100 / MemTotal`。
 禁用资源的 `level`、`percent`、`last_transition_unix_seconds` 序列省略；
 同时禁用两种资源时，pressure gauge 整组省略。启用资源的采样失败仍通过共享的
 观测时间和连续失败计数保持可见。
+
+仅在启用内存采样、部署层提供有效的 `pressure.sandbox_cgroup_root` 且 sandboxd 健康检查成功时采样。
+未配置 sandboxd 或父组、健康检查失败或首次采样完成前，沙箱父组指标整组省略。
+父组不可见、`memory.max` 为 `max` 或无效、必需字段缺失、读取失败或
+从采样开始已过两个上报周期时，`sample_available` 为 0，三个百分比序列省略。
+有效的空组会显示 0% 且 `sample_available` 为 1。沙箱样本失效不增加宿主机连续失败次数。
+父组压力使用[缩放水位算法](node-lifecycle.md)。父组指标异步刷新，可能比最近一次节点决策更新。
+原始占用率和 Working Set 只用于对照。
+
+事件计数直接使用内核累计值，父组重建后可能重置。即使父组没有硬限制或压力百分比不可用，
+仍导出可读的事件。文件不可读时省略两个事件，单个字段缺失或无效时只省略该字段。
+样本过期或 sandboxd 健康检查失败时不保留旧值。事件不参与准入和自动 Pause。
+
+单次分配可能多次触发 `max`，之后回收成功时 `oom_kill` 可以保持不变。
+例如用以下查询对照最近 5 分钟的事件增量和压力百分比。
+
+```promql
+increase(adx_node_sandbox_memory_events_total{event=~"max|oom_kill"}[5m])
+```
 
 `disk_paths` 模式中，`adx_node_pressure_percent{resource="disk"}` 是最近完整轮次的最高使用率。
 首个完整样本前省略资源等级、使用率和转换时间，观测时间为 0。采样不完整时，结合连续失败次数、

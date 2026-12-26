@@ -1,3 +1,4 @@
+import io
 import json
 import posixpath
 import shutil
@@ -186,6 +187,7 @@ class CoreHelmChartTests(unittest.TestCase):
                           deployment["services"][0]["config"]["proxy_mode"],
                           [service["role"] for service in deployment["services"]]),
                          ("${POD_NAME}", "standalone", ["adxlet", "relay"]))
+        self.assertNotIn("pressure", deployment["services"][0]["config"])
         self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
         self.assertNotIn("execd_cache_bytes", deployment["services"][0]["config"])
         self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
@@ -221,6 +223,63 @@ class CoreHelmChartTests(unittest.TestCase):
                 )
                 config = tomllib.loads(core[("ConfigMap", bootstrap)]["data"]["config.toml"])
                 self.assertEqual(config["plugin"]["image"]["oci_zero_ref_ttl"], ttl)
+
+    def test_node_pressure_uses_the_sandboxd_parent_only_for_memory(self):
+        for mode, pressure in (
+            ("embedded", {"disk_enabled": False}),
+            ("embedded", {"disk_enabled": False, "disk_paths": ["/work", "/work/"]}),
+            ("embedded", {"disk_paths": ["/work", "/data"], "require_distinct_mounts": True}),
+            ("embedded", {"disk_enabled": False, "memory_enabled": False}),
+            ("standalone", {"memory_enabled": True, "disk_path": "/work"}),
+            ("embedded", {"memory_enabled": False, "disk_path": "/work"}),
+        ):
+            with self.subTest(mode=mode, pressure=pressure):
+                docs = _render_core(extra=[f"node.mode={mode}"], extra_json=[f"node.pressure={json.dumps(pressure)}"])
+                files = next(d["data"] for d in docs if d["kind"] == "ConfigMap" and "config.toml" in d["data"])
+                resource = tomllib.loads(files["config.toml"])["plugin"]["resource"]
+                config = json.loads(files["deployment.yaml"])["services"][0]["config"]
+                self.assertNotIn("memory_limit", resource)
+                self.assertNotIn("memory_limit", config)
+                expected = pressure.copy()
+                if pressure.get("memory_enabled", True):
+                    expected["sandbox_cgroup_root"] = resource["cgroup_root_name"]
+                self.assertEqual(config["pressure"], expected)
+
+    def test_node_rejects_incomplete_pressure_settings(self):
+        for pressure in (
+            {}, {"memory_enabled": True}, {"disk_enabled": True}, {"disk_paths": []},
+            {"disk_path": "/work", "disk_paths": ["/work"]},
+            {"disk_path": "/work", "require_distinct_mounts": True},
+            {"disk_paths": ["/work", "/work"]}, {"disk_paths": ["/work/../data"]},
+            {"disk_paths": ["/work", "/work/"]}, {"disk_paths": ["/a/b", "/a//./b/"]},
+        ):
+            with self.subTest(pressure=pressure), self.assertRaisesRegex(AssertionError, "pressure"):
+                _render_core(extra_json=[f"node.pressure={json.dumps(pressure)}"])
+
+    def test_node_probe_allows_pressure_isolation_and_falls_back_for_older_nodes(self):
+        core = _by_kind_name(_render_core(extra=["node.pressure.disk_enabled=false"]))
+        spec = core[("StatefulSet", "adx-node")]["spec"]
+        self.assertEqual(spec["podManagementPolicy"], "OrderedReady")
+        command = spec["template"]["spec"]["containers"][0]["readinessProbe"]["exec"]["command"]
+        probe = compile(command[-1], "node-readiness", "exec")
+        for ready, accepting, fresh, devices, expected in (
+            (1, 0, 1, 1, True), (0, 0, 1, 1, False), (1, 0, 0, 1, False), (1, 0, 1, 0, False),
+            (None, 1, 1, 1, True), (None, 0, 1, 1, False),
+        ):
+            metrics = (f"adx_node_accepting_allocations {accepting}\n"
+                       f"adx_node_resource_observation_fresh {fresh}\n"
+                       f"adx_node_device_observation_fresh {devices}\n")
+            if ready is not None:
+                metrics += f"adx_node_ready {ready}\n"
+            with self.subTest(metrics=metrics), patch("socket.create_connection") as connect, \
+                    patch("urllib.request.urlopen", return_value=io.BytesIO(metrics.encode())):
+                if expected:
+                    exec(probe, {})
+                    connect.assert_called_once_with(("127.0.0.1", 17001), timeout=1)
+                else:
+                    with self.assertRaises(AssertionError):
+                        exec(probe, {})
+                    connect.assert_not_called()
 
     def test_node_renders_checkpoint_recovery_settings(self):
         runsc_path = "/usr/local/bin/runsc"

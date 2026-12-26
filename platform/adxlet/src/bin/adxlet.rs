@@ -118,6 +118,24 @@ fn reconciliation_batch_size() -> usize {
 }
 
 impl Config {
+    fn sandbox_cgroup_parent(&self) -> Option<PathBuf> {
+        self.sandboxd_socket.as_ref()?;
+        let pressure = self.pressure.as_ref().filter(|p| p.memory_enabled)?;
+        let name = pressure
+            .sandbox_cgroup_root
+            .as_deref()?
+            .trim_start_matches('/');
+        // Only accept a non-root cgroup name relative to the cgroup v2 mount.
+        if name.contains('\0')
+            || name
+                .split('/')
+                .any(|part| matches!(part.trim(), "" | "." | ".."))
+        {
+            return None;
+        }
+        Some(Path::new("/sys/fs/cgroup").join(name))
+    }
+
     fn execd_cache_bytes(&self) -> u64 {
         if let Some(bytes) = self.execd_cache_bytes {
             return bytes;
@@ -153,6 +171,7 @@ struct Discovery {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct PressureConfig {
+    sandbox_cgroup_root: Option<String>,
     memory_enabled: bool,
     disk_enabled: bool,
     disk_path: Option<PathBuf>,
@@ -165,6 +184,7 @@ struct PressureConfig {
 impl Default for PressureConfig {
     fn default() -> Self {
         Self {
+            sandbox_cgroup_root: None,
             memory_enabled: true,
             disk_enabled: true,
             disk_path: None,
@@ -370,6 +390,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, Some(source)) => source,
         _ => return Err("configure exactly one of capacity_file and resource_source".into()),
     };
+    let sandbox_parent = config.sandbox_cgroup_parent();
     let mut pressure_gate = match &config.pressure {
         Some(pressure) => pressure.gate()?,
         None => None,
@@ -495,7 +516,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(backend) => Some(Jiuwenbox::connect(backend, runtime_config.clone()).await?),
         None => None,
     };
-    let sandboxd_configured = config.sandboxd_socket.is_some();
     let sandboxd = match config.sandboxd_socket {
         Some(socket) => Some(tokio::select! {
             result = connect_when_ready(socket, runtime_config,
@@ -505,6 +525,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         None => None,
     };
+    let sandboxd_configured = sandboxd.is_some();
     let runtime = Arc::new(RuntimeRouter::new(sandboxd, jiuwenbox)?);
     // The sandboxd network plugin may create the configured bridge during
     // initialization. Bind only after backend readiness, before admitting work.
@@ -713,6 +734,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             observations::publish_capabilities(&manager, &observed, mounts, classes)
         },
     );
+    // Forward only the latest health response. A slow cgroup read must not
+    // delay the next health check or build up a backlog of sampling work.
+    let (parents, parent_updates) =
+        tokio::sync::watch::channel(observations::SandboxParent::default());
     let sandboxd_health_samples = async {
         if sandboxd_configured {
             observations::observe(
@@ -728,7 +753,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Err(error) = &result {
                         adx_observability::warn!(%error, "sandboxd health check failed");
                     }
-                    sandboxd_health.update(&manager, result.is_ok())
+                    sandboxd_health.update(&manager, result.is_ok())?;
+                    if let Some(parent) = sandbox_parent.as_deref() {
+                        observations::publish_sandbox_parent(
+                            &manager,
+                            &parents,
+                            result.ok().map(|()| parent),
+                        );
+                    }
+                    Ok(())
                 },
             )
             .await
@@ -790,18 +823,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     })
                 },
                 |result| {
-                    let update = match result {
-                        Ok(Ok(pressure)) => gate.update(pressure),
+                    match result {
+                        Ok(Ok(pressure)) => manager.record_pressure(gate, pressure),
                         Ok(Err(error)) => {
                             adx_observability::warn!(%error, "pressure sample failed; pressure gate is open");
-                            gate.fail()
+                            manager.set_pressure_state(&gate.fail())
                         }
                         Err(error) => {
                             adx_observability::warn!(%error, "pressure sampling task failed; pressure gate is open");
-                            gate.fail()
+                            manager.set_pressure_state(&gate.fail())
                         }
-                    };
-                    manager.set_pressure_state(&update);
+                    }
                     Ok(())
                 },
             )
@@ -815,6 +847,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capacity_samples,
             capability_samples,
             sandboxd_health_samples,
+            observations::observe_sandbox_memory(
+                &manager,
+                parent_updates,
+                period,
+                |path| async move {
+                    tokio::task::spawn_blocking(move || {
+                        adxlet::resources::SandboxMemory::read(&path, Path::new("/proc"))
+                    })
+                    .await
+                    .map_err(|error| {
+                        adx_observability::warn!(%error, "sandbox memory sampling task failed");
+                        adx_core::Error::Unavailable(error.to_string())
+                    })?
+                },
+            ),
             egress_replay,
             pressure_samples
         )?;
@@ -961,6 +1008,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_sampling_requires_a_backend_memory_and_a_non_root_cgroup() {
+        let mut config: Config = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node.json"
+        )))
+        .unwrap();
+        assert_eq!(config.sandbox_cgroup_parent(), None);
+        for root in [
+            "",
+            "  ",
+            "/",
+            "/.",
+            "./",
+            "/a/../b",
+            "bad\0name",
+            "//../pool",
+        ] {
+            config.pressure.as_mut().unwrap().sandbox_cgroup_root = Some(root.into());
+            assert_eq!(config.sandbox_cgroup_parent(), None, "{root:?}");
+        }
+        for root in ["tenant/pool", "/tenant/pool"] {
+            config.pressure = Some(
+                serde_json::from_value(serde_json::json!({
+                    "disk_enabled": false, "sandbox_cgroup_root": root,
+                }))
+                .unwrap(),
+            );
+            assert_eq!(
+                config.sandbox_cgroup_parent(),
+                Some(PathBuf::from("/sys/fs/cgroup/tenant/pool"))
+            );
+        }
+        config.pressure.as_mut().unwrap().memory_enabled = false;
+        assert_eq!(config.sandbox_cgroup_parent(), None);
+        config.pressure.as_mut().unwrap().memory_enabled = true;
+        config.sandboxd_socket = None;
+        assert_eq!(config.sandbox_cgroup_parent(), None);
+    }
 
     #[test]
     fn pressure_validates_disk_lists_without_probing_mounts() {
