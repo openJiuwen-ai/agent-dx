@@ -2223,6 +2223,7 @@ async fn paused_e2b_connect_carries_duration_through_recovery_and_only_extends_a
             assert!(updates[0].extend_only);
             let requests = fixture.state.resume_requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
+            assert!(!requests[0].explicit_resume);
             assert_eq!(requests[0].run_timeout_seconds, Some(73));
             assert_eq!(
                 requests[0].timeout_seconds, 300,
@@ -2478,6 +2479,7 @@ async fn e2b_snapshot_clone_uses_the_persisted_spec_after_alias_resolution() {
     original.compatibility.as_mut().unwrap().template_id = "deleted-alias".into();
     original.envd.as_mut().unwrap().version = "0.9.1".into();
     *fixture.state.snapshot.lock().unwrap() = Some(pb::ReusableSnapshot {
+        mode: 0,
         id: "snapshot-1".into(),
         template: Some(original.clone()),
         state: pb::SnapshotState::Ready as i32,
@@ -2600,6 +2602,7 @@ async fn legacy_e2b_snapshot_clone_is_rejected_before_create() {
     envd.access_token = Some("legacy-token-012345678901234567890123456789".into());
     envd.ingress_sources.clear();
     *fixture.state.snapshot.lock().unwrap() = Some(pb::ReusableSnapshot {
+        mode: 0,
         id: "legacy-snapshot".into(),
         template: Some(source),
         state: pb::SnapshotState::Ready as i32,

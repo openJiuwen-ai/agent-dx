@@ -7,6 +7,11 @@ pub(crate) struct SnapshotTombstone {
     pub(crate) source_node_id: String,
     pub(crate) revision: u64,
     pub(crate) kind: adx_core::snapshots::SnapshotKind,
+    #[serde(
+        default,
+        skip_serializing_if = "adx_core::checkpoint::CaptureMode::is_full"
+    )]
+    pub(crate) mode: adx_core::checkpoint::CaptureMode,
 }
 
 impl From<&Snapshot> for SnapshotTombstone {
@@ -16,6 +21,7 @@ impl From<&Snapshot> for SnapshotTombstone {
             source_node_id: s.source_node_id.clone(),
             revision: s.revision,
             kind: s.kind,
+            mode: s.mode,
         }
     }
 }

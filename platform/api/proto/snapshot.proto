@@ -42,6 +42,7 @@ message AgentTemplateReference { string name = 1; string version = 2; }
 message AgentBindingReference { string binding_id = 1; string environment_id = 2; }
 
 message ReusableSnapshot {
+  CaptureMode mode = 15;
   map<string,string> recovery_profile = 14;
   bool agent_retiring = 12;
   uint64 agent_admission_revision = 13;
@@ -100,6 +101,7 @@ message CollectSnapshotRequest { ReusableSnapshot snapshot = 1; string node_sess
 message CollectSnapshotResponse { string snapshot_id = 1; uint64 revision = 2; }
 
 message CreateSnapshotRequest {
+  CaptureMode mode = 10;
   Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3;
   uint64 expected_revision = 4; repeated string names = 5; uint64 timeout_seconds = 6; SnapshotKind kind = 7;
   // Required for Coordinator-originated capture; binds the owner process session.

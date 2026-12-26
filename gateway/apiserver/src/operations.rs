@@ -73,7 +73,7 @@ impl Operations {
         caller: &pb::CallerContext,
         seconds: u64,
     ) -> Result<Value, Status> {
-        self.resume(id, caller, Some(seconds)).await
+        self.resume(id, caller, Some(seconds), false).await
     }
 
     async fn resume(
@@ -81,6 +81,7 @@ impl Operations {
         id: &str,
         caller: &pb::CallerContext,
         run_timeout_seconds: Option<u64>,
+        explicit_resume: bool,
     ) -> Result<Value, Status> {
         let observed = self.clients.owner(id, caller, false).await?;
         let expected_runtime_id = observed
@@ -97,6 +98,7 @@ impl Operations {
                 "apiserver.ensure_running",
                 Duration::from_secs(300),
                 coordinator.ensure_running(trace::inject(pb::EnsureRunningRequest {
+                    explicit_resume,
                     run_timeout_seconds,
                     expected_runtime_id,
                     environment_id: id.into(),
@@ -146,7 +148,7 @@ impl Operations {
         caller: &pb::CallerContext,
     ) -> Result<Value, Status> {
         if kind == Kind::Resume {
-            return self.resume(id, caller, None).await;
+            return self.resume(id, caller, None, true).await;
         }
         let network = if kind == Kind::Network {
             crate::contract::network_policy(body.clone())?.map(Into::into)
@@ -208,7 +210,18 @@ impl Operations {
         caller: &pb::CallerContext,
         required_revision: Option<u64>,
     ) -> Result<Value, Status> {
-        let OperationInput { body, network } = input;
+        let OperationInput { mut body, network } = input;
+        let mode = if matches!(kind, Kind::Pause | Kind::Snapshot) {
+            let mode = capture_mode(&body)?;
+            if mode == adx_core::checkpoint::CaptureMode::Full {
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("mode");
+                }
+            }
+            mode
+        } else {
+            adx_core::checkpoint::CaptureMode::Full
+        };
         let termination = if kind == Kind::Delete {
             crate::contract::delete_termination(&body, caller)?
         } else {
@@ -242,6 +255,13 @@ impl Operations {
         } else {
             pb::SnapshotKind::Regular
         };
+        if snapshot_kind == pb::SnapshotKind::Golden
+            && mode == adx_core::checkpoint::CaptureMode::Filesystem
+        {
+            return Err(Status::invalid_argument(
+                "golden snapshots require full capture",
+            ));
+        }
         let expected_generation = if kind == Kind::Stop {
             Some(
                 body.get("generation")
@@ -441,6 +461,7 @@ impl Operations {
                         "apiserver.pause",
                         clients.config.timeout() + Duration::from_secs(seconds),
                         node.pause_environment(trace::inject(pb::PauseEnvironmentRequest {
+                            mode: pb::CaptureMode::from(mode) as i32,
                             assignment,
                             caller: caller_context,
                             operation_id: request_id.into(),
@@ -459,6 +480,7 @@ impl Operations {
                         "apiserver.snapshot",
                         clients.config.timeout() + Duration::from_secs(seconds),
                         node.create_snapshot(trace::inject(pb::CreateSnapshotRequest {
+                            mode: pb::CaptureMode::from(mode) as i32,
                             node_session_id: String::new(),
                             assignment,
                             caller: caller_context,
@@ -568,6 +590,7 @@ impl Operations {
                                 .as_ref()
                                 .filter(|checkpoint| {
                                     checkpoint.id == request_id
+                                        && checkpoint.mode == pb::CaptureMode::from(mode) as i32
                                         && checkpoint.expires_at_unix_seconds != Some(0)
                                 })
                                 .ok_or_else(|| Status::data_loss("invalid recovery point"))?;
@@ -583,6 +606,7 @@ impl Operations {
                             json!({
                                 "environmentId": id,
                                 "snapshotId": checkpoint.id,
+                                "mode": adx_protocol::capture_mode(checkpoint.mode).map_err(adx_protocol::status)?,
                                 "size": size,
                                 "state": "paused",
                                 "expiresAt": checkpoint.expires_at_unix_seconds,
@@ -604,6 +628,7 @@ impl Operations {
                                 .try_into()
                                 .map_err(adx_protocol::status)?;
                             if saved.state != adx_core::snapshots::SnapshotState::Ready
+                                || saved.mode != mode
                                 || !saved.matches_template(&source)
                             {
                                 return Err(Status::data_loss("invalid snapshot source"));
@@ -723,9 +748,20 @@ pub fn snapshot_value(
         .ok_or_else(|| Status::data_loss("invalid snapshot creation time"))?;
     Ok(json!({
         "revision":s.revision, "snapshotId": s.id, "names": s.names, "kind": kind, "state": state,
+        "mode": adx_protocol::capture_mode(s.mode).map_err(adx_protocol::status)?,
         "createdAt": created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
         "image": spec.image, "runtime": spec.runtime_class
     }))
+}
+
+fn capture_mode(body: &Value) -> Result<adx_core::checkpoint::CaptureMode, Status> {
+    body.get("mode").cloned().map_or_else(
+        || Ok(Default::default()),
+        |value| {
+            serde_json::from_value(value)
+                .map_err(|_| Status::invalid_argument("invalid capture mode"))
+        },
+    )
 }
 
 fn capture_kind(body: &Value) -> Result<pb::SnapshotKind, Status> {
@@ -815,6 +851,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capture_mode_is_exact_and_defaults_to_full() {
+        let full = adx_core::checkpoint::CaptureMode::Full;
+        let filesystem = adx_core::checkpoint::CaptureMode::Filesystem;
+        assert_eq!(capture_mode(&json!({})).unwrap(), full);
+        assert_eq!(capture_mode(&json!({"mode": "full"})).unwrap(), full);
+        assert_eq!(
+            capture_mode(&json!({"mode": "filesystem"})).unwrap(),
+            filesystem
+        );
+        for value in [Value::Null, json!(""), json!("Filesystem"), json!(1)] {
+            assert!(capture_mode(&json!({"mode": value})).is_err());
+        }
+    }
+
+    #[test]
     fn named_capture_kind_defaults_to_regular_and_rejects_invalid_values() {
         assert_eq!(capture_kind(&json!({})).unwrap(), pb::SnapshotKind::Regular);
         assert_eq!(
@@ -875,6 +926,7 @@ mod tests {
             ..Default::default()
         };
         let snapshot = pb::ReusableSnapshot {
+            mode: 0,
             id: "snapshot".into(),
             names: vec!["base".into()],
             kind: pb::SnapshotKind::Golden as i32,

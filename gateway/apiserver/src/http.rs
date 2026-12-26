@@ -1712,6 +1712,15 @@ pub(crate) fn instance_view(
         "creation_generation": (record.creation_generation != 0).then_some(record.creation_generation),
         "node_ip": node_ip,
     });
+    if record.state == pb::EnvironmentState::Paused as i32 {
+        let mode = record
+            .checkpoint
+            .as_ref()
+            .or(record.snapshot_source.as_ref())
+            .map_or(0, |cp| cp.mode);
+        view["checkpointMode"] =
+            json!(adx_protocol::capture_mode(mode).map_err(adx_protocol::status)?);
+    }
     if include_configuration {
         let execution = spec
             .execution

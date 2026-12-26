@@ -681,6 +681,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 let handle = self.owned_handle(r.assignment, r.caller.as_ref())?;
                 let saved = handle
                     .snapshot(crate::checkpoint::SnapshotRequest {
+                        mode: adx_protocol::capture_mode(r.mode).map_err(status)?,
                         kind: pb::SnapshotKind::try_from(r.kind)
                             .map_err(|_| Status::invalid_argument("invalid snapshot kind"))?
                             .into(),
@@ -930,6 +931,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 response(
                     handle
                         .pause(crate::checkpoint::PauseRequest {
+                            mode: adx_protocol::capture_mode(r.mode).map_err(status)?,
                             disconnect_streams_after_seconds: r.disconnect_streams_after_seconds,
                             operation_id: r.operation_id,
                             expected_revision: r.expected_revision,

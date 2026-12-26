@@ -634,6 +634,7 @@ impl super::resolver::DemandResolver for CoordinatorConnection {
             .ok_or(ResolveError::NotReady)?;
         let deadline = route.processing.clone().unwrap_or_default();
         let mut request = tonic::Request::new(pb::EnsureRunningRequest {
+            explicit_resume: false,
             run_timeout_seconds: None,
             expected_runtime_id: route.target.workload_id.clone(),
             environment_id: route.target.instance_id.clone(),

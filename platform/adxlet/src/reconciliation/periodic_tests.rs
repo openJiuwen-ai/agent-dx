@@ -169,6 +169,7 @@ async fn periodic_comparison_keeps_a_published_pause_without_recommitting() {
     record.revision = 1;
     record.resources_held = false;
     record.checkpoint = Some(adx_core::RestorePoint {
+        mode: adx_core::checkpoint::CaptureMode::Full,
         id: "pause".into(),
         artifact: adx_core::CheckpointArtifact {
             storage: "local".into(),

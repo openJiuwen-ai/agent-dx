@@ -35,6 +35,24 @@ class ReusableSnapshotTests(unittest.TestCase):
         self.assertEqual(result, adx_environment.SnapshotInfo("snap-1", ("base",)))
         self.assertEqual(environment._client.request, ("default-source", "base", 300))
 
+    def test_filesystem_snapshot_round_trips_public_mode(self):
+        from adx_environment.environment_api import Environment
+
+        class Client:
+            def create_snapshot(self, environment_id, *, name, timeout_seconds, mode):
+                self.mode = mode
+                return {"snapshotId": "filesystem-ready", "names": [name], "mode": mode}
+
+        environment = Environment.__new__(Environment)
+        environment._sid = "source"
+        environment._closed = False
+        environment._client = Client()
+        snapshot = environment.create_snapshot(name="base", mode="filesystem")
+        self.assertEqual(snapshot.mode, "filesystem")
+        self.assertEqual(environment._client.mode, "filesystem")
+        with self.assertRaises(ValueError):
+            environment.create_snapshot(mode=None)
+
     def test_create_snapshot_marks_tunnel_checkpoint_inflight_without_reconnecting(self):
         class Scope:
             def __init__(self):

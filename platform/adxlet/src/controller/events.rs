@@ -541,6 +541,7 @@ impl Controller {
                                 self.record.spec.lifecycle.pause.clone().unwrap_or_default();
                             self.auto_pause(
                                 crate::checkpoint::PauseRequest {
+                                    mode: adx_core::checkpoint::CaptureMode::Full,
                                     disconnect_streams_after_seconds: None,
                                     operation_id: format!(
                                         "idle-{}-{}",
@@ -687,6 +688,7 @@ impl Controller {
         let result = self
             .auto_pause(
                 crate::checkpoint::PauseRequest {
+                    mode: adx_core::checkpoint::CaptureMode::Full,
                     disconnect_streams_after_seconds: None,
                     operation_id: format!(
                         "pressure-{}-{}-{}",

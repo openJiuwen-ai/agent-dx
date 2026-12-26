@@ -253,6 +253,7 @@ async fn authority_cycles_are_silent_and_log_diagnostics() {
 
     let paused = handle
         .pause(PauseRequest {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             disconnect_streams_after_seconds: None,
             operation_id: "pause-trace".into(),
             expected_revision: running.revision,

@@ -167,17 +167,22 @@ impl Controller {
                 .await?;
             return Err(error);
         }
-        let recovery_profile =
-            match before_deadline(deadline, "Execd archive", self.capture_profile(storage)).await {
-                Ok(profile) => profile,
-                Err(error) => {
-                    services
-                        .cooperation
-                        .finish_workload(&self.record, &id, Some(error.to_string()))
-                        .await?;
-                    return Err(error);
-                }
-            };
+        let recovery_profile = match before_deadline(
+            deadline,
+            "Execd archive",
+            self.capture_profile(storage, adx_core::checkpoint::CaptureMode::Full),
+        )
+        .await
+        {
+            Ok(profile) => profile,
+            Err(error) => {
+                services
+                    .cooperation
+                    .finish_workload(&self.record, &id, Some(error.to_string()))
+                    .await?;
+                return Err(error);
+            }
+        };
         let staged = match before_deadline(
             deadline,
             "checkpoint allocation",
@@ -186,8 +191,9 @@ impl Controller {
                 &id,
                 self.capture_preparation
                     .as_ref()
-                    .map_or(self.record.revision, |(op, _)| op.expected_revision),
+                    .map_or(self.record.revision, |(op, _, _)| op.expected_revision),
                 adx_core::LifecycleKind::Snapshot,
+                adx_core::checkpoint::CaptureMode::Full,
             ),
         )
         .await
@@ -349,6 +355,7 @@ impl Controller {
         }
         self.record.snapshot_source = None;
         self.record.checkpoint = Some(RestorePoint {
+            mode: adx_core::checkpoint::CaptureMode::Full,
             recovery_profile,
             id: id.clone(),
             artifact,
